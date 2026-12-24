@@ -12,6 +12,12 @@ Architecture mirrors mxfp8_config.py:
     NPUMxfp4DualScaleLinearMethod         – NPU dual-scale offline (W4A4 MXFP4 DualScale)
       NPUMxfp4DualScaleOnlineLinearMethod – NPU dual-scale online (BF16 → FP4)
 
+XPU reuses vLLM's own MXFP4 method and adds only what diffusion needs on top.
+Offline AutoRound MXFP4 checkpoints never reach this file: they are served by
+vLLM's INC path (see inc_config.py).
+
+  VllmMxfp4OnlineLinearMethod           – vLLM Mxfp4OnlineLinearMethod plus the (B, S, K) reshape
+
 Quantization configs:
 
   DiffusionMXFP4Config            – single-scale online/offline (quant_method="mxfp4")
@@ -154,6 +160,7 @@ class DiffusionMXFP4Config(QuantizationConfig):
         require_smooth_scale: bool = False,
         w4a8_fallback_layers: list[str] | None = None,
         mxfp4_scale_alg: int = 0,
+        mxfp4_recipe: str = "default",
     ) -> None:
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
@@ -168,6 +175,16 @@ class DiffusionMXFP4Config(QuantizationConfig):
         if type(mxfp4_scale_alg) is not int or mxfp4_scale_alg not in (0, 2):
             raise ValueError("mxfp4_scale_alg must be 0 (OCP MX) or 2 (UOS with dst_type_max=7.25).")
         self.mxfp4_scale_alg = mxfp4_scale_alg
+        if mxfp4_recipe not in {"default", "mxfp4_c7"}:
+            raise ValueError("mxfp4_recipe must be default or mxfp4_c7")
+        if mxfp4_recipe == "mxfp4_c7" and (
+            is_checkpoint_mxfp4_serialized
+            or mxfp4_scale_alg != 0
+            or self.w4a8_fallback_steps
+            or self.w4a8_fallback_layers
+        ):
+            raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
+        self.mxfp4_recipe = mxfp4_recipe
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -202,7 +219,14 @@ class DiffusionMXFP4Config(QuantizationConfig):
             w4a8_fallback_layers=config.get("w4a8_fallback_layers"),
             require_smooth_scale=config.get("require_smooth_scale", False),
             mxfp4_scale_alg=config.get("mxfp4_scale_alg", 0),
+            mxfp4_recipe=config.get("mxfp4_recipe", "default"),
         )
+
+    _XPU_OFFLINE_UNSUPPORTED = (
+        "Native MXFP4 offline mode is not supported on XPU. "
+        "Use AutoRound MXFP4 checkpoints (quant_method='auto-round', data_type='mx_fp') instead, "
+        "or use online MXFP4 mode without is_checkpoint_mxfp4_serialized."
+    )
 
     def get_quant_method(
         self,
@@ -216,6 +240,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return UnquantizedLinearMethod()
+            if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
+                raise NotImplementedError("native C7 execution requires Ascend NPU")
             if current_omni_platform.is_npu():
                 if self.is_checkpoint_mxfp4_serialized:
                     return NPUMxfp4LinearMethod(self, prefix=prefix)
@@ -233,9 +259,19 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 if self.is_checkpoint_mxfp4_serialized:
                     raise NotImplementedError("Pre-quantized MXFP4 checkpoints are not yet supported on ROCm.")
                 return ROCmMxfp4OnlineLinearMethod(self)
+            if current_omni_platform.is_xpu():
+                if self.mxfp4_scale_alg != 0:
+                    raise NotImplementedError("MXFP4 UOS quantization is currently only supported on NPU (Ascend).")
+                if self.w4a8_fallback_steps or self.w4a8_fallback_layers:
+                    raise NotImplementedError(
+                        "MXFP4 W4A8 step/layer fallback is currently only supported on NPU (Ascend)."
+                    )
+                if self.is_checkpoint_mxfp4_serialized:
+                    raise NotImplementedError(self._XPU_OFFLINE_UNSUPPORTED)
+                return VllmMxfp4OnlineLinearMethod()
             raise NotImplementedError(
                 "DiffusionMXFP4Config (W4A4 MXFP4) is currently only supported "
-                "on NPU (Ascend) and ROCm (AMD, gfx950) platforms."
+                "on NPU (Ascend), ROCm (AMD, gfx950) and XPU (Intel) platforms."
             )
         return None
 
@@ -245,9 +281,15 @@ class DiffusionMXFP4Config(QuantizationConfig):
 # ---------------------------------------------------------------------------
 
 
-def _npu_quantize_mxfp4(x: torch.Tensor, scale_alg: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _npu_quantize_mxfp4(x: torch.Tensor, scale_alg: int, recipe: str = "default") -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize weight or activation using the same explicit FP4 algorithm."""
     import torch_npu
+
+    if recipe == "mxfp4_c7":
+        from vllm_omni.quantization.mxfp4_c7 import pack_mxfp4_c7
+
+        packed, scales = pack_mxfp4_c7(x)
+        return packed, scales.reshape(*scales.shape[:-1], -1, 2).contiguous()
 
     # Universal Optimal Scaling (Qmax=7.25), MXAttention Section 4.1:
     # https://arxiv.org/abs/2607.24377
@@ -435,7 +477,9 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         return super()._apply_inner(layer, x, bias, ori_dtype)
 
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return _npu_quantize_mxfp4(x, self.quant_config.mxfp4_scale_alg)
+        if self.quant_config.mxfp4_recipe == "mxfp4_c7" and x.dtype == torch.float16:
+            raise ValueError("native C7 activation does not support torch.float16; use a BF16 model")
+        return _npu_quantize_mxfp4(x, self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_recipe)
 
     def _quant_matmul(
         self,
@@ -452,7 +496,7 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         # FP4 differences vs FP8:
         #   weight (N,K) transposed inline → (K,N); scale (N,S/2,2) transposed inline → (S/2,N,2).
         #   x1_dtype / x2_dtype required — FP4 dtype not inferred from tensor dtype.
-        return torch_npu.npu_quant_matmul(
+        output = torch_npu.npu_quant_matmul(
             x_q,
             layer.weight.transpose(0, 1),  # (K, N) inline
             layer.weight_scale.transpose(0, 1),  # (S/2, N, 2) inline
@@ -465,6 +509,10 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
             output_dtype=ori_dtype,
             group_sizes=[1, 1, 32],
         )
+
+        if self.quant_config.mxfp4_recipe == "mxfp4_c7":
+            logger.info_once("Executed native C7 MXFP4 W4A4 npu_quant_matmul; packed FP4 operands, E8M0 scales")
+        return output
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +531,29 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
       apply / ops     : NPUMxfp4LinearMethod / MXFPLinearMethodBase (shared)
     """
 
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        """Validate the recipe dtype before the shared lazy loader allocates weights."""
+        if self.quant_config.mxfp4_recipe == "mxfp4_c7" and params_dtype == torch.float16:
+            raise ValueError("native C7 weight does not support torch.float16; use a BF16 model")
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
@@ -500,7 +571,7 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
 
         # Prepare once; offline checkpoints keep their existing weight algorithm.
         weight_fp4, weight_scale_raw = _npu_quantize_mxfp4(
-            cast(torch.Tensor, layer.weight), self.quant_config.mxfp4_scale_alg
+            cast(torch.Tensor, layer.weight), self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_recipe
         )
 
         # Weight stays (N, K) — no pre-transpose for FP4 packed format.
@@ -1047,3 +1118,45 @@ class DiffusionMXFP4DualScaleMixedConfig(QuantizationConfig):
                 "DiffusionMXFP4DualScaleMixedConfig is currently only supported on NPU (Ascend) platforms."
             )
         return NPUMxfp4DualScaleOnlineLinearMethod(self)
+
+
+# ---------------------------------------------------------------------------
+# XPU method — vLLM's online MXFP4 method plus what diffusion needs on top
+#
+# Weight quantization, the e8m0 scale relayout and the fp4_gemm call are all
+# vLLM's (Mxfp4OnlineLinearMethod -> XPUMxFp4LinearKernel), and so is the
+# layer-by-layer meta-device loading. Only the (B, S, K) activation reshape is
+# added here.
+# ---------------------------------------------------------------------------
+
+try:
+    from vllm.model_executor.layers.quantization.online.mxfp4 import (
+        Mxfp4OnlineLinearMethod,
+    )
+except ImportError as e:
+    raise ImportError(
+        "vLLM MXFP4 support is not available. "
+        "MXFP4 quantization requires vLLM with Mxfp4OnlineLinearMethod support. "
+        "Please upgrade vLLM or use a compatible build."
+    ) from e
+
+
+class VllmMxfp4OnlineLinearMethod(Mxfp4OnlineLinearMethod):
+    """Online MXFP4 linear method: BF16 checkpoint, quantized at load time.
+
+    Weight creation (meta device, materialized and quantized layer by layer),
+    the BF16 -> MXFP4 quantization and the GEMM are all vLLM's.
+    """
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Flatten the diffusion (B, S, K) hidden states the MX GEMMs reject."""
+        if x.dim() <= 2:
+            return super().apply(layer, x, bias)
+        ori_shape = x.shape
+        output = super().apply(layer, x.reshape(-1, ori_shape[-1]), bias)
+        return output.reshape(*ori_shape[:-1], -1)

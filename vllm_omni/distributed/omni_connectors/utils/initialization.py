@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Utilities for OmniConnector configuration and validation."""
 
 import json
 import os
+import uuid
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -195,7 +196,9 @@ def create_connectors_from_config(
                 replica_id = max(int(os.environ.get("VLLM_OMNI_REPLICA_ID", "0")), 0)
                 resolved_spec = resolve_connector_spec(
                     ConnectorSpec(name=connector_spec.name, extra=extra),
-                    stage_id=int(caller_stage_id) if str(caller_stage_id).isdigit() else from_stage_id,
+                    stage_id=int(caller_stage_id)
+                    if caller_stage_id is not None and str(caller_stage_id).isdigit()
+                    else from_stage_id,
                     role=role,
                     purpose=resolved_purpose,
                     local_rank=local_rank,
@@ -266,6 +269,7 @@ def get_connectors_config_for_stage(transfer_config: OmniTransferConfig | None, 
 def load_omni_transfer_config(
     config_path: str | Path | None = None,
     config_dict: dict[str, Any] | None = None,
+    deployment_scope: str | None = None,
 ) -> OmniTransferConfig | None:
     """Load OmniTransferConfig from file or dict."""
     if config_path is None and config_dict is None:
@@ -308,14 +312,27 @@ def load_omni_transfer_config(
         config_dict = normalized
 
     # Parse connectors
-    connectors = {}
+    connectors: dict[tuple[str, str], ConnectorSpec] = {}
     runtime_config = config_dict.get("runtime", {})
 
     # Parse global connectors (from runtime.connectors)
     global_connectors = runtime_config.get("connectors", {})
+    # Transfer config is also loaded directly from the resolved YAML, without
+    # DeployConfig. Apply the same named-connector overlay on this path.
+    from vllm_omni.config.stage_config import _merge_connectors, _merge_stage_lists
+    from vllm_omni.platforms import current_omni_platform
+
+    platform = (current_omni_platform.device_name or "").lower()
+    platform_section = (config_dict.get("platforms") or {}).get(platform) or {}
+    platform_connectors = platform_section.get("connectors")
+    if platform_connectors:
+        global_connectors = _merge_connectors(global_connectors, platform_connectors) or {}
 
     # Parse stage-level connectors
     stage_args = config_dict.get("stage_args", [])
+    platform_stages = platform_section.get("stages")
+    if platform_stages:
+        stage_args = _merge_stage_lists(stage_args, platform_stages)
     expected_edges: set[tuple[str, str]] = set()
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
@@ -429,6 +446,14 @@ def load_omni_transfer_config(
             f"{missing_str}. Define connectors or allow auto SHM creation for these edges."
         )
 
+    # One scope per deployment. Head generates it and registration hands the
+    # same value to --headless; hashing each side's master address would
+    # split 127.0.0.1 from a hostname for the same endpoint. An explicit
+    # extra still wins. A caller with no scope keeps one UUID for this load.
+    wakeup_scope = deployment_scope or uuid.uuid4().hex
+    for spec in connectors.values():
+        if spec.name == "SharedMemoryConnector":
+            spec.extra.setdefault("wakeup_scope", wakeup_scope)
     config = OmniTransferConfig(connectors=connectors)
 
     logger.info(f"Loaded OmniTransferConfig with {len(connectors)} connector configurations")
@@ -505,7 +530,7 @@ def build_stage_connectors(
     # Convert dictionary-formatted config to ConnectorSpec objects.
     # Only instantiate INPUT connectors ("from_stage_X") — the stage worker
     # only receives via connectors.  Output connectors are handled at the
-    # orchestrator level (try_send_via_connector uses orchestrator connectors).
+    # orchestrator level.
     stage_connector_specs = {}
     for key, config in connectors_config.items():
         if not key.startswith("from_stage_"):

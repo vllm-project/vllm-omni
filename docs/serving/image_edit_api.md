@@ -100,12 +100,25 @@ Content-Type: multipart/form-data
 | ----------- | ------ | --------- | ------------- |
 | `url` | string or array | None | The image(s) to edit. |
 | `negative_prompt` | string | null | Text describing what to avoid in the image |
-| `num_inference_steps` | integer | model defaults | Number of diffusion steps |
-| `guidance_scale` | float | model defaults | Classifier-free guidance scale (typically 0.0-20.0) |
-| `true_cfg_scale` | float | model defaults | True CFG scale (model-specific parameter, may be ignored if not supported) |
-| `seed` | integer | null | Random seed for reproducibility |
+| `num_inference_steps` | integer | model defaults | Number of diffusion steps (1-200) |
+| `guidance_scale` | float | model defaults | Classifier-free guidance scale (0.0-20.0) |
+| `guidance_scale_2` | float | model defaults | Secondary guidance scale, such as image guidance (0.0-20.0; model-specific parameter, may be ignored if not supported) |
+| `true_cfg_scale` | float | model defaults | True CFG scale (0.0-20.0; model-specific parameter, may be ignored if not supported) |
+| `seed` | integer | null | Random seed for reproducibility (signed 64-bit integer) |
 | `reference_image` | string or array | null | Reference image for inpainting |
 | `mask_image` | string or array | null | Mask for inpainting (white areas will be inpainted) |
+
+Numeric ranges in these tables are inclusive. A value outside its range is
+rejected with HTTP 400.
+
+URL and base64 data-URL inputs are bounded before image decoding. Image inputs
+use vLLM's `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` limit, which defaults to 256 MiB;
+set that environment variable before starting the server to change it. A
+non-positive value disables this general image limit.
+Oversized or continuously streamed HTTP responses are rejected with a client
+error. Remote URLs must resolve to a public IP address and are fetched directly
+with a 60-second total time limit. For private media, use an upload or a data
+URL. Responses with non-identity `Content-Encoding` are rejected before decoding.
 
 ### Response Format
 

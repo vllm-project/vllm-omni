@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Generic paging mechanics + chunk-window eviction spec for the AR-Diffusion engine.
 
 Engine-generic, model-agnostic primitives — the layer a second model (e.g. the
@@ -9,7 +10,7 @@ Cosmos port) reuses unchanged. Three concerns live here:
   (pos % block_size)``.
 * **Pool I/O** — allocate per-layer FlashAttention-compatible paged K/V pools
   plus flat compatibility views for direct slot writes.
-* **Chunk-window eviction** — a ``SlidingWindowSpec`` subclass whose unit is a
+* **Chunk-window eviction** — a sliding-window ``AttentionSpec`` whose unit is a
   *chunk* (``sliding_window = window_chunks * chunk_size``) plus a manager that
   evicts at chunk boundaries. Memory policy / refcounting / ``null_block``
   replacement stay in vLLM's ``BlockPool``; only the token-skip math is here.
@@ -17,13 +18,13 @@ Cosmos port) reuses unchanged. Three concerns live here:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
-from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 # ── Slot mapping ────────────────────────────────────────────────────────────
 
@@ -196,12 +197,35 @@ def chunk_window_skipped_tokens(
     return (skipped // chunk_size) * chunk_size
 
 
+def visible_window_blocks(*, chunk_size: int, block_size: int, sink_tokens: int, window_tokens: int) -> int:
+    """Most blocks a sink plus a recent window can span; see ``max_video_blocks``.
+
+    Each range is converted on its own: the sink ends at a fixed position, and
+    the recent range starts on a chunk boundary, so at most
+    ``block_size - gcd(chunk_size, block_size)`` tokens past a block edge.
+    """
+    worst_start_offset = block_size - math.gcd(chunk_size, block_size)
+    sink_blocks = -(-sink_tokens // block_size)
+    recent_blocks = -(-(window_tokens + worst_start_offset) // block_size)
+    return sink_blocks + recent_blocks
+
+
 class ChunkWindowManager(SlidingWindowManager):
     """``SlidingWindowManager`` that evicts at chunk boundaries.
 
-    ``self.sliding_window`` is set by the base ``__init__``; the chunk fields are
-    read from ``self.kv_cache_spec`` (a :class:`ChunkWindowSpec`).
+    The window size (``self.sliding_window``) and the chunk geometry both come
+    from the selected cache spec, ``self.kv_cache_spec`` (a
+    :class:`ChunkWindowSpec`).
     """
+
+    def __init__(self, kv_cache_group, **kwargs) -> None:
+        # The chunk-window policy is uniform per group, so any layer spec
+        # carries the chunk geometry this subclass reads.
+        super().__init__(kv_cache_group, **kwargs)
+        self.kv_cache_spec = next(iter(kv_cache_group.kv_cache_specs.values()))
+        # The chunk-window policy's window size, in tokens, taken from the
+        # selected cache spec alongside the chunk geometry.
+        self.sliding_window: int = self.kv_cache_spec.sliding_window
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec
@@ -219,14 +243,26 @@ class ChunkWindowManager(SlidingWindowManager):
         Call only after commit/eviction, then shift the request's storage
         position by the returned amount. Physical pages and model positions
         are unchanged, including any allocated but not yet committed tail.
+
+        The gap starts where :meth:`remove_skipped_blocks` starts freeing: after
+        the sink's blocks, which are ``sink_chunks`` only while a frame is a
+        block. Its removal is also rounded down to a whole number of chunks.
+        Eviction snaps to chunk boundaries and reads its position in storage
+        coordinates, and paged attention reads each block's offset there too;
+        shifting storage by whole chunks *and* whole blocks leaves both exactly
+        as they were in model positions. When a frame is a block, every gap
+        already is one.
         """
         if self.enable_caching:
             raise RuntimeError("AR block-table compaction requires prefix caching to be disabled")
         blocks = self.req_to_blocks.get(request_id, [])
-        start = self.kv_cache_spec.sink_chunks
+        spec = self.kv_cache_spec
+        start = -(-(spec.sink_chunks * spec.chunk_size) // self.block_size)
         end = start
         while end < len(blocks) and blocks[end] == self._null_block:
             end += 1
+        blocks_per_step = spec.chunk_size // math.gcd(spec.chunk_size, self.block_size)
+        end = start + (end - start) // blocks_per_step * blocks_per_step
         if end == start:
             return 0
         del blocks[start:end]
@@ -241,28 +277,40 @@ class ChunkWindowManager(SlidingWindowManager):
         total_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
-        """Free the middle gap while preserving the leading attention sink."""
+        """Free the middle gap while preserving the leading attention sink.
+
+        ``sink_chunks`` counts frames while the block table is indexed in
+        blocks, so the sink is converted before it is used as an index. The two
+        were interchangeable while a frame was a block; this commit is what
+        separates them.
+
+        Neither boundary is guaranteed to land on a block edge -- 832x480 is
+        1560 tokens per frame against a 16-token block -- so a block can hold
+        the end of one frame and the start of the next. The sink end rounds up
+        so a straddling block stays protected, and the freed range ends on a
+        rounded-down boundary so only wholly-skipped blocks are released. Both
+        are exact when the sizes divide, which is every geometry that paged one
+        frame per block before.
+        """
         del num_prompt_tokens
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         if num_skipped_tokens <= 0:
             return
-        sink_blocks = self.kv_cache_spec.sink_chunks
-        num_skipped_blocks = num_skipped_tokens // self.block_size
+        sink_tokens = self.kv_cache_spec.sink_chunks * self.kv_cache_spec.chunk_size
+        first_live_block = -(-sink_tokens // self.block_size)
+        last_freed_block = (sink_tokens + num_skipped_tokens) // self.block_size
         self._remove_blocks_in_range(
             request_id,
-            sink_blocks,
-            sink_blocks + num_skipped_blocks,
+            first_live_block,
+            last_freed_block,
         )
 
 
-# Register so KVCacheManager resolves ChunkWindowSpec to ChunkWindowManager.
-# Dispatch walks the spec's MRO, so without explicit registration the subclass
-# would silently fall back to the parent SlidingWindowManager (override ignored).
-# uniform_type_base_spec=None => its own KV cache group.
-@register_kv_cache_spec(manager_class=ChunkWindowManager, uniform_type_base_spec=None)
 @dataclass(frozen=True, kw_only=True)
-class ChunkWindowSpec(SlidingWindowSpec):
-    # sliding_window (inherited) MUST equal window_chunks * chunk_size.
+class ChunkWindowSpec(AttentionSpec):
+    # Allocated by ``ChunkWindowManager.layer_config(spec, sliding_window=...)``.
+    # sliding_window MUST equal window_chunks * chunk_size.
+    sliding_window: int
     chunk_size: int
     window_chunks: int
     sink_chunks: int = 0

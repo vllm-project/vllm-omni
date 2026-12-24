@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for chat endpoint speaker validation."""
 
 import asyncio
@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from pytest_mock import MockerFixture
 
-from vllm_omni.entrypoints.openai.utils import (
+from vllm_omni.utils.speakers import (
     get_supported_speakers_from_hf_config,
+    set_prompt_speaker,
     validate_requested_speaker,
 )
 
@@ -52,6 +53,20 @@ def test_validate_requested_speaker_skips_validation_when_supported_empty():
     assert validate_requested_speaker("  ", {"vivian"}) is None
 
 
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ({}, {"speaker": ["vivian"]}),
+        ({"additional_information": {"language": ["en"]}}, {"language": ["en"], "speaker": ["vivian"]}),
+        ({"additional_information": None}, {"speaker": ["vivian"]}),
+        ({"additional_information": "legacy"}, {"speaker": ["vivian"]}),
+    ],
+)
+def test_set_prompt_speaker_writes_speaker(prompt, expected):
+    set_prompt_speaker(prompt, "vivian")
+    assert prompt["additional_information"] == expected
+
+
 def test_get_supported_speakers_from_hf_config_uses_spk_id_fallback(mocker: MockerFixture):
     hf_config = _make_hf_config(mocker, speaker_id=None, spk_id={"Serena": 0})
     assert get_supported_speakers_from_hf_config(hf_config) == {"serena"}
@@ -66,6 +81,18 @@ def test_get_supported_speakers_caches_normalized_keys(mocker: MockerFixture, se
     # Cached value should be reused even if the config changes afterwards.
     serving_chat.model_config.hf_config.talker_config.speaker_id = {"Serena": 2}
     assert serving_chat._get_supported_speakers() == {"vivian", "ethan"}
+
+
+def test_get_supported_speakers_reads_outer_config_for_unwrapped_thinker(mocker: MockerFixture, serving_chat):
+    # vLLM serves Qwen3-Omni as the bare thinker config, without talker_config.
+    serving_chat.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_omni_moe_thinker"))
+    outer = _make_hf_config(mocker, speaker_id={"Chelsie": 0, "Ethan": 1})
+    load = mocker.patch("vllm_omni.config.model.load_outer_hf_config", return_value=outer)
+
+    assert serving_chat._get_supported_speakers() == {"chelsie", "ethan"}
+    with pytest.raises(ValueError, match="Invalid speaker"):
+        validate_requested_speaker("speaker_unknown", serving_chat._get_supported_speakers())
+    load.assert_called_once_with(serving_chat.model_config)
 
 
 def test_create_chat_completion_converts_value_error_to_error_response(mocker: MockerFixture, serving_chat):

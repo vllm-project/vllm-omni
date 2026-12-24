@@ -5,6 +5,7 @@
 
 import hashlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -19,10 +20,12 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
     Qwen2_5OmniAudioEncoder,
 )
+from transformers.utils import is_flash_attn_2_available
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalHashes
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -34,7 +37,6 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniAudioFeatureInputs,
     Qwen2_5OmniThinkerDummyInputsBuilder,
-    check_interleaved_audio_video,
     create_qwen2_5_omni_thinker_field_factory,
     merge_interleaved_embeddings,
 )
@@ -78,7 +80,7 @@ from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems, Vide
 from vllm.multimodal.processing.context import TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import (
-    MultiModalProcessingInfo,
+    MultiModalProcessingResult,
     MultiModalPromptUpdates,
     PlaceholderFeaturesInfo,
     PromptReplacement,
@@ -88,14 +90,12 @@ from vllm.multimodal.processing.processor import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 
+from vllm_omni.model_executor.models.common.audio_in_video import check_interleaved_audio_video
 from vllm_omni.quantization.component_config import (
+    ComponentQuantizationConfig,
     resolve_encoder_quant_config,
 )
 
-try:
-    import flash_attn
-except (ImportError, ModuleNotFoundError):
-    flash_attn = None
 logger = init_logger(__name__)
 
 _PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY = "_vllm_omni_per_video_use_audio_in_video"
@@ -294,6 +294,38 @@ def _presampled_videos_hf_kwargs(
     return mm_kwargs
 
 
+def get_audio_in_video_t_index(grid_t: int, second_per_grid_t: float, tokens_per_second: int) -> list[int]:
+    """Temporal position of each video grid, computed as in HF `get_rope_index`.
+
+    The prompt and the M-RoPE positions of an audio-in-video item must use the
+    same values, as these decide which chunk each grid falls in.
+    """
+    t_index = torch.arange(grid_t, dtype=torch.float32) * second_per_grid_t
+    return (t_index * tokens_per_second).long().tolist()
+
+
+def get_audio_in_video_chunks(
+    values: Sequence[int], counts: Sequence[int], tokens_per_chunk: int
+) -> list[tuple[int, int]]:
+    """Split audio-in-video tokens into chunks the way HF `get_chunked_index` does.
+
+    `values[i]` is the temporal position shared by `counts[i]` consecutive tokens
+    (a video frame or one audio token). HF starts at most one new chunk per token,
+    so a grid that skips a chunk boundary splits its frame over two chunks instead
+    of leaving an empty chunk. Returns (start, end) token ranges.
+    """
+    bounds = [0]
+    chunk = 1
+    start = 0
+    for value, count in zip(values, counts):
+        num_splits = min(count, max(0, int(value) // tokens_per_chunk - chunk + 1))
+        bounds.extend(range(start, start + num_splits))
+        chunk += num_splits
+        start += count
+    bounds.append(start)
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
 class Qwen2_5OmniVideoProcessorItems(VideoProcessorItems):
     """Video items that carry the loader's ``(frames, metadata)`` tuples."""
 
@@ -364,10 +396,44 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
 ):
     """Override to fix use_audio_in_video detection when mm cache returns None."""
 
+    @classmethod
+    def omni_get_updates_use_audio_in_video(
+        cls,
+        thinker_config: Qwen2_5OmniThinkerConfig,
+        audio_len: int,
+        video_grid_thw: list[int] | torch.Tensor,
+        video_second_per_grid_t: float,
+    ) -> list[int]:
+        """Interleave video and audio placeholders in chunks, as HF does.
+
+        <|video_bos|><|VIDEO|><|video_eos|> =>
+        <|video_bos|><|audio_bos|>(... chunks ...)<|audio_eos|><|video_eos|>
+        """
+        tokens_per_second = getattr(thinker_config.vision_config, "tokens_per_second", 25)
+        spatial_merge_size = thinker_config.vision_config.spatial_merge_size
+        t_ntoken_per_chunk = int(tokens_per_second * thinker_config.seconds_per_chunk)
+        grid_t, grid_h, grid_w = (int(x) for x in video_grid_thw)
+
+        t_index = get_audio_in_video_t_index(grid_t, video_second_per_grid_t, tokens_per_second)
+        tokens_per_frame = grid_h * grid_w // (spatial_merge_size**2)
+        video_chunks = get_audio_in_video_chunks(t_index, [tokens_per_frame] * grid_t, t_ntoken_per_chunk)
+        audio_chunks = get_audio_in_video_chunks(range(audio_len), [1] * audio_len, t_ntoken_per_chunk)
+
+        updates = [thinker_config.audio_start_token_id]
+        for j in range(max(len(video_chunks), len(audio_chunks))):
+            if j < len(video_chunks):
+                start, end = video_chunks[j]
+                updates.extend([thinker_config.video_token_index] * (end - start))
+            if j < len(audio_chunks):
+                start, end = audio_chunks[j]
+                updates.extend([thinker_config.audio_token_index] * (end - start))
+        updates.append(thinker_config.audio_end_token_id)
+        return updates
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
         """Apply omni-specific HF kwargs before the upstream Qwen2.5-Omni
         processor runs.
@@ -378,23 +444,30 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
         per-video ``use_audio_in_video`` mask handling have to run here.
         """
         valid_mm_items = mm_items.select({k for k, c in mm_items.get_all_counts().items() if c > 0})
-        processor_data, _ = self._get_hf_mm_data(valid_mm_items)
+        # Upstream removed `_get_hf_mm_data`; extract the raw processor data
+        # (still keyed as `videos`/`video_metadata`/`audios`) for the omni
+        # kwargs helpers below, instead of `_get_hf_mm_inputs` which renames
+        # and injects a dummy text key.
+        processor_data: dict[str, object] = {}
+        for items in valid_mm_items.values():
+            if items:
+                processor_data.update(items.get_processor_data())
 
-        hf_processor_mm_kwargs = _presampled_videos_hf_kwargs(
+        hf_kwargs = _presampled_videos_hf_kwargs(
             processor_data,
-            hf_processor_mm_kwargs,
+            hf_kwargs,
         )
-        hf_processor_mm_kwargs = _coerce_use_audio_in_video_for_hf_processor(
+        hf_kwargs = _coerce_use_audio_in_video_for_hf_processor(
             processor_data,
-            hf_processor_mm_kwargs,
+            hf_kwargs,
         )
 
         processed_data = super()._apply_hf_processor_main(
             mm_items,
-            hf_processor_mm_kwargs,
+            hf_kwargs,
         )
 
-        per_video_mask = hf_processor_mm_kwargs.get(_PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY)
+        per_video_mask = hf_kwargs.get(_PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY)
         if per_video_mask is not None:
             processed_data["use_audio_in_video"] = torch.tensor(per_video_mask)
         return processed_data
@@ -564,32 +637,6 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
             ),
         ]
 
-    def _apply_hf_processor_mm_only(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
-        tokenization_kwargs: Mapping[str, object],
-    ):
-        mm_counts = mm_items.get_all_counts()
-
-        if "video" in mm_counts:
-            video_use_audio_in_video = _get_request_video_use_audio_in_video(
-                hf_processor_mm_kwargs,
-                mm_counts["video"],
-            )
-            if any(video_use_audio_in_video):
-                assert "audio" in mm_counts
-                mm_counts["audio"] -= sum(video_use_audio_in_video)
-
-        _, mm_processed_data, _ = self._apply_hf_processor_text_mm(
-            prompt_text=self.dummy_inputs.get_dummy_text(mm_counts),
-            mm_items=mm_items,
-            hf_processor_mm_kwargs=hf_processor_mm_kwargs,
-            tokenization_kwargs=tokenization_kwargs,
-        )
-
-        return mm_processed_data
-
     def _get_audio_in_video_pairs(
         self,
         mm_data_items: MultiModalDataItems,
@@ -639,14 +686,14 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
         self,
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
-    ) -> MultiModalProcessingInfo:
+    ) -> MultiModalProcessingResult:
         """Cache-aware: processes video/audio pairs as units,
         using pair-specific cache keys. Falls back to standard cache if no pairs."""
 
-        cache = self.cache
+        cache = inputs.cache
 
-        _, passthrough_data = self._get_hf_mm_data(inputs.mm_data_items)
-        if cache is None or passthrough_data:
+        has_passthrough_data = any(len(items.get_passthrough_data()) > 0 for items in inputs.mm_data_items.values())
+        if cache is None or has_passthrough_data:
             return self._apply_hf_processor(inputs, timing_ctx)
 
         aiv_pairs = self._get_audio_in_video_pairs(
@@ -694,7 +741,7 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
         with timing_ctx.record("apply_hf_processor"):
             mm_missing_processed_data = self._apply_hf_processor_main(
                 mm_items=mm_missing_data_items,
-                hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+                hf_kwargs=hf_processor_mm_kwargs,
             )
 
         mm_missing_kwargs = MultiModalKwargsItems.from_hf_inputs(
@@ -720,7 +767,8 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
                 mm_missing_prompt_updates=mm_missing_prompt_updates,
             )
 
-        mm_info = MultiModalProcessingInfo(
+        mm_info = MultiModalProcessingResult(
+            prompt_ids=self._postprocess_prompt(inputs.prompt),
             kwargs=mm_kwargs,
             hashes=mm_hashes,
             prompt_updates=mm_prompt_updates,
@@ -819,11 +867,12 @@ class Qwen2_5OmniThinkerMultiModalProcessor(
     def _maybe_apply_prompt_updates(
         self,
         mm_items: MultiModalDataItems,
-        prompt_ids: list[int],
-        mm_kwargs: MultiModalKwargsItems,
-        mm_prompt_updates: MultiModalPromptUpdates,
+        mm_res: MultiModalProcessingResult,
     ) -> tuple[list[int], Mapping[str, list[PlaceholderFeaturesInfo]]]:
         mm_item_counts = mm_items.get_all_counts()
+        prompt_ids = mm_res.prompt_ids
+        mm_kwargs = mm_res.kwargs
+        mm_prompt_updates = mm_res.prompt_updates
         self._validate_mm_kwargs(mm_kwargs, mm_item_counts)
         self._validate_mm_updates(mm_prompt_updates, mm_item_counts)
 
@@ -1067,7 +1116,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         # force "use_flash_attention_2=True" to audio tower to align
         # the results.
-        if flash_attn is not None:
+        # NOTE: availability must match transformers' own dispatch decision.
+        # A bare `import flash_attn` succeeds spuriously when a namespace
+        # package (e.g. flashinfer's flash_attn/cute) is installed without
+        # the flash-attn distribution, and transformers would then raise
+        # ImportError while building the audio tower.
+        if is_flash_attn_2_available():
             audio_config = thinker_config.audio_config
             audio_config._attn_implementation_autoset = True
             audio_config._attn_implementation = "flash_attention_2"
@@ -1078,13 +1132,26 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                 "in the audio tower part."
             )
 
-        self.quant_config = quant_config
+        # Online quantization (e.g. --quantization fp8 on a BF16 checkpoint)
+        # only targets the Thinker LM. Serialized checkpoint configs are kept
+        # as they are: pre-quantized ones (modelopt NVFP4/FP8/MXFP8) leave the
+        # vision encoder in BF16 without scale tensors, so it gets None there.
+        visual_prefix = maybe_prefix(prefix, "visual")
+        language_prefix = maybe_prefix(prefix, "language_model")
+        if isinstance(quant_config, ComponentQuantizationConfig):
+            visual_quant_config = quant_config.resolve(visual_prefix)
+        elif isinstance(quant_config, OnlineQuantizationConfig):
+            quant_config = ComponentQuantizationConfig(
+                component_configs={language_prefix: quant_config},
+                default_config=None,
+            )
+            vllm_config = replace(vllm_config, quant_config=quant_config)
+            visual_quant_config = None
+        else:
+            visual_quant_config = resolve_encoder_quant_config(quant_config)
 
-        # Pre-quantized checkpoints (modelopt NVFP4/FP8/MXFP8) only quantize
-        # the Thinker LM. Vision encoder weights remain in BF16 with no FP8
-        # scale tensors; passing quant_config causes FP8 kernels to run on
-        # BF16 weights, producing garbage embeddings. Keep None for encoders.
-        visual_quant_config = resolve_encoder_quant_config(quant_config)
+        self.vllm_config = vllm_config
+        self.quant_config = quant_config
 
         with self._mark_tower_model(vllm_config, "audio"):
             if multimodal_config.get_limit_per_prompt("audio"):
@@ -1098,7 +1165,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     vision_config=thinker_config.vision_config,
                     norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
                     quant_config=visual_quant_config,
-                    prefix=maybe_prefix(prefix, "visual"),
+                    prefix=visual_prefix,
                 )
             else:
                 self.visual = None
@@ -1106,7 +1173,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
-                prefix=maybe_prefix(prefix, "language_model"),
+                prefix=language_prefix,
                 hf_config=thinker_config.text_config,
                 architectures=["Qwen2ForCausalLM"],
             )
@@ -1197,6 +1264,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                         "grid_h": h // spatial_merge_size,
                         "grid_w": w // spatial_merge_size,
                         "t_factor": second_per_grid_ts * tokens_per_second,
+                        "second_per_grid_t": second_per_grid_ts,
                         "use_audio_in_video": use_audio_in_video,
                         "audio_feature_length": audio_for_video.get(offset),
                     },
@@ -1210,7 +1278,6 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         grid_t = data["grid_t"]
         grid_h = data["grid_h"]
         grid_w = data["grid_w"]
-        t_factor = data["t_factor"]
         audio_len = data["audio_feature_length"]
 
         thinker_config = self.config
@@ -1218,41 +1285,28 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         seconds_per_chunk = thinker_config.seconds_per_chunk
         t_ntoken_per_chunk = int(tokens_per_second * seconds_per_chunk)
 
-        t_index = (np.arange(grid_t) * t_factor).astype(np.int64)
-        t_index_split_chunk: list[list[int]] = [[] for _ in range((int(t_index.max()) // t_ntoken_per_chunk) + 1)]
-        for t_val in t_index:
-            idx = int(t_val) // t_ntoken_per_chunk
-            t_index_split_chunk[idx].append(int(t_val))
+        t_index = np.array(
+            get_audio_in_video_t_index(grid_t, data["second_per_grid_t"], tokens_per_second),
+            dtype=np.int64,
+        )
+        h_indices = np.tile(np.arange(grid_h).reshape(1, -1, 1), (grid_t, 1, grid_w)).flatten()
+        w_indices = np.tile(np.arange(grid_w).reshape(1, 1, -1), (grid_t, grid_h, 1)).flatten()
+        t_indices = np.repeat(t_index, grid_h * grid_w)
+        vision_pos = np.stack([t_indices, h_indices, w_indices]) + start_idx
 
         pure_audio_len = self._compute_audio_token_count(audio_len)
-        added_audio_len = 0
+        audio_pos = np.broadcast_to(np.arange(pure_audio_len), (3, pure_audio_len)) + start_idx
+
+        video_chunks = get_audio_in_video_chunks(t_index.tolist(), [grid_h * grid_w] * grid_t, t_ntoken_per_chunk)
+        audio_chunks = get_audio_in_video_chunks(range(pure_audio_len), [1] * pure_audio_len, t_ntoken_per_chunk)
         pos_ids_list: list[np.ndarray] = []
-        audio_start_idx = start_idx
-
-        for t_chunk in t_index_split_chunk:
-            if not t_chunk:
-                continue
-
-            chunk_t = len(t_chunk)
-
-            h_indices = np.tile(np.arange(grid_h).reshape(1, -1, 1), (chunk_t, 1, grid_w)).flatten()
-            w_indices = np.tile(np.arange(grid_w).reshape(1, 1, -1), (chunk_t, grid_h, 1)).flatten()
-            t_indices = np.repeat(np.array(t_chunk), grid_h * grid_w)
-
-            vision_pos = np.stack([t_indices, h_indices, w_indices]) + start_idx
-            pos_ids_list.append(vision_pos)
-
-            audio_chunk_size = min(t_ntoken_per_chunk, pure_audio_len - added_audio_len)
-            if audio_chunk_size > 0:
-                audio_pos = np.broadcast_to(np.arange(audio_chunk_size), (3, audio_chunk_size)) + audio_start_idx
-                pos_ids_list.append(audio_pos)
-                audio_start_idx = audio_start_idx + audio_chunk_size
-                added_audio_len += audio_chunk_size
-
-        if added_audio_len < pure_audio_len:
-            remaining = pure_audio_len - added_audio_len
-            remaining_audio_pos = np.broadcast_to(np.arange(remaining), (3, remaining)) + audio_start_idx
-            pos_ids_list.append(remaining_audio_pos)
+        for j in range(max(len(video_chunks), len(audio_chunks))):
+            if j < len(video_chunks):
+                start, end = video_chunks[j]
+                pos_ids_list.append(vision_pos[:, start:end])
+            if j < len(audio_chunks):
+                start, end = audio_chunks[j]
+                pos_ids_list.append(audio_pos[:, start:end])
 
         vision_tokens = grid_t * grid_h * grid_w
         total_tokens = vision_tokens + pure_audio_len
@@ -1304,9 +1358,19 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     llm_pos_ids_list.append(grid_indices.reshape(3, -1) + st_idx)
                     st = offset + grid_t * grid_h * grid_w
                 else:
-                    pos_ids, token_count = self._compute_interleaved_positions(st_idx, data)
+                    vision_start_id = getattr(self.config, "vision_start_token_id", None)
+                    vision_end_id = getattr(self.config, "vision_end_token_id", None)
+                    bos_pos = st_idx - 1 if offset > 0 and input_tokens[offset - 1] == vision_start_id else st_idx
+                    llm_pos_ids_list.append(np.full((3, 1), bos_pos, dtype=np.int64))
+                    pos_ids, token_count = self._compute_interleaved_positions(bos_pos + 1, data)
                     llm_pos_ids_list.append(pos_ids)
-                    st = offset + token_count
+                    after_audio_eos = offset + token_count + 2
+                    shares_vision_eos = (
+                        after_audio_eos < len(input_tokens) and input_tokens[after_audio_eos] == vision_end_id
+                    )
+                    eos_pos = int(pos_ids[:, -1].max()) + 1
+                    llm_pos_ids_list.append(np.full((3, 1 + shares_vision_eos), eos_pos, dtype=np.int64))
+                    st = after_audio_eos + shares_vision_eos
 
         if st < len(input_tokens):
             st_idx = int(llm_pos_ids_list[-1].max()) + 1 if llm_pos_ids_list else 0
@@ -1365,8 +1429,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         video_token_id = self.config.video_token_index
         audio_token_id = self.config.audio_token_index
 
-        # The interleaving check reads scalar positions in a Python loop.
-        # Keep its masks on CPU to avoid repeated CUDA synchronization.
+        # Keep the masks on CPU: the counts below and the per-modality counts
+        # in merge_interleaved_embeddings then read back without CUDA syncs.
         input_ids_cpu = input_ids.cpu()
         is_video = is_multimodal & (input_ids_cpu == video_token_id)
         is_audio = is_multimodal & (input_ids_cpu == audio_token_id)

@@ -1,13 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Utilities for handling multimodal outputs / building multimodal output
 payloads, most of which are shared by the prefix cache / no prefix cache path.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 import torch
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 # Flat payload keys partitioned at worker output into inter-stage connector
 # payloads vs client-facing multimodal outputs.  Only final output roots are
@@ -17,6 +17,8 @@ _CLIENT_MM_ROOT_KEYS: frozenset[str] = frozenset(
         "model_outputs",
         "sr",
         "audio",
+        # The codec frames a code2wav stage decoded, beside the audio they cover.
+        "codec_frames",
         "image",
         "images",
         "video",
@@ -41,8 +43,16 @@ _CLIENT_MM_META_KEYS: frozenset[str] = frozenset(
 
 def partition_flat_payload(
     payload: Mapping[str, object],
+    client_keys: Collection[str] = (),
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Split a flattened per-request payload into inter-stage vs client mm dicts."""
+    """Split a flattened per-request payload into inter-stage vs client mm dicts.
+
+    The fixed allowlists match on a key's root. ``client_keys`` (the model's
+    ``omni_client_multimodal_output_keys``) instead names complete flattened
+    keys the client must also receive; a declared ``codes.audio`` does not
+    pull in its ``codes.ref`` sibling. Declared keys stay in the inter-stage
+    payload too, so stage-input processors that read them are unaffected.
+    """
     if not payload:
         return {}, {}
     inter_stage: dict[str, object] = {}
@@ -50,6 +60,9 @@ def partition_flat_payload(
     for key, value in payload.items():
         root = key.split(".", 1)[0]
         if root in _CLIENT_MM_ROOT_KEYS:
+            client_mm[key] = value
+        elif key in client_keys:
+            inter_stage[key] = value
             client_mm[key] = value
         elif root == "meta" and "." in key and key.split(".", 1)[1] in _CLIENT_MM_META_KEYS:
             # Small final-output metadata needed by serving (for example
@@ -61,49 +74,6 @@ def partition_flat_payload(
         else:
             inter_stage[key] = value
     return inter_stage, client_mm
-
-
-def partition_payload_list(
-    payloads: list[dict[str, object]],
-) -> tuple[list[dict[str, object] | None] | None, list[dict[str, object] | None] | None]:
-    inter_stage_list: list[dict[str, object] | None] = []
-    client_mm_list: list[dict[str, object] | None] = []
-    for payload in payloads:
-        inter_stage, client_mm = partition_flat_payload(payload)
-        inter_stage_list.append(inter_stage or None)
-        client_mm_list.append(client_mm or None)
-    return (
-        None if all(item is None for item in inter_stage_list) else inter_stage_list,
-        None if all(item is None for item in client_mm_list) else client_mm_list,
-    )
-
-
-def build_mm_cpu(multimodal_outputs: dict) -> dict[str, object]:
-    """Pre-copies multimodal tensor to CPU once (not per-request) to avoid
-    redundant D2H transfers when gpu_resident_buffer_keys keeps them on GPU.
-
-    In the case of prefix caching, the multimodal outputs provided will
-    only contain the passthrough data.
-
-    Args:
-        multimodal_outputs: Multimodal dict mapping strings to objects.
-    """
-    if not multimodal_outputs:
-        return {}
-
-    # Pre-copy multimodal tensors to CPU once (not per-request) to avoid
-    # redundant D2H transfers when gpu_resident_buffer_keys keeps them on GPU.
-    mm_cpu: dict[str, object] = {}
-    # Currently there are some cases where this is true at the
-    # moment, which should be fixed.
-    if not isinstance(multimodal_outputs, Mapping):
-        logger.warning("Multimodal outputs are not a dict and will not be passed")
-
-    for k, v in multimodal_outputs.items():
-        cpu_v = _to_cpu(v)
-        if cpu_v is not None:
-            mm_cpu[k] = cpu_v
-    return mm_cpu
 
 
 def snapshot_mm_payload(multimodal_outputs: dict) -> dict[str, object]:
@@ -160,24 +130,6 @@ def _snapshot_payload_value(value):
     return value
 
 
-def _to_cpu(value):
-    """Recursively detach + move tensors to CPU; preserve dict/list nesting."""
-    if isinstance(value, torch.Tensor):
-        return value.detach().to("cpu").contiguous()
-    if isinstance(value, dict):
-        out = {}
-        for k, v in value.items():
-            cpu_v = _to_cpu(v)
-            if cpu_v is not None:
-                out[k] = cpu_v
-        return out or None
-    if isinstance(value, list):
-        if not value:
-            return value
-        return [_to_cpu(v) for v in value]
-    return value
-
-
 def to_payload_element(
     element: object,
     idx: int,
@@ -214,9 +166,13 @@ def to_payload_element(
     # Cached per-token tensors are merged elsewhere; here a first dim equal to
     # either the hidden-aligned or scheduler-aligned batch length means a
     # per-request slice is required.
-    if isinstance(element, torch.Tensor) and (
-        (seq_len is not None and element.shape[0] == seq_len)
-        or (scheduled_seq_len is not None and element.shape[0] == scheduled_seq_len)
+    if (
+        isinstance(element, torch.Tensor)
+        and element.ndim > 0
+        and (
+            (seq_len is not None and element.shape[0] == seq_len)
+            or (scheduled_seq_len is not None and element.shape[0] == scheduled_seq_len)
+        )
     ):
         return element[start:end].contiguous()
     # Every other case is shared between prefix cache (passthrough data)

@@ -42,6 +42,9 @@ Notes:
 - `--omni` is required.
 - The default deploy config `vllm_omni/deploy/qwen3_omni_moe.yaml` is loaded
   automatically by model registry.
+- CUDA, ROCm, NPU and XPU use Model Runner V2. The Thinker prefix
+  cache stays off on ROCm, NPU and XPU with this default. XPU selection does
+  not establish final-release hardware validation.
 - `async_chunk` is enabled by default in this deploy config.
 - Platform deltas under `platforms:` (NPU/ROCm/XPU) are merged automatically on
   matching runtimes.
@@ -73,7 +76,17 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
     "1": {"max_num_seqs": 4},
     "2": {"max_num_seqs": 4}
   }'
+
+# Enable CUDA graphs for the thinker's image encoder
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
+  --stage-overrides '{"0": {"compilation_config": {"cudagraph_mm_encoder": true}}}'
 ```
+
+Model Runner V2 can replay eligible image inputs from CUDA graphs. To tune
+capture sizes, set `encoder_cudagraph_token_budgets` and
+`encoder_cudagraph_max_vision_items_per_batch` in the same
+`compilation_config`. Each captured budget uses memory on the Thinker's GPU.
+Audio and video run eagerly.
 
 ### Stage-based launch (one stage per process)
 

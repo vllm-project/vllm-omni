@@ -4,26 +4,28 @@ This guide explains how to calculate GPU memory requirements and properly config
 
 ## Overview
 
-`gpu_memory_utilization` is a cache-sizing budget, not an instruction to reserve
-that fraction of VRAM at startup or a hard runtime memory limit. Its effect
-depends on the stage:
+`gpu_memory_utilization` is a cache-sizing budget, written as a fraction of the
+device's total memory. It does not reserve that memory at startup and is not a
+hard runtime limit. What it does depends on the stage:
 
-- Autoregressive and LLM-generation workers calculate a requested memory
-  budget. Only stages that expose KV-cache specifications use the remaining
-  budget for automatic cache sizing.
-- Diffusion stages use it for KV-cache sizing only with
-  `diffusion_kv_mode: paged_scheduler`.
-- Diffusion stages using the default `dense_legacy` mode do not use it to size
-  or pre-allocate memory.
+| Stage | Effect |
+| --- | --- |
+| Autoregressive, or generation with a vLLM-managed KV cache | Sizes the KV cache |
+| Generation without a vLLM-managed KV cache, such as Qwen3-Omni Code2Wav | No KV cache is allocated from it |
+| Diffusion with `diffusion_kv_mode: paged_scheduler` | Sizes the paged KV pool |
+| Diffusion with the default `dense_legacy` mode, such as OmniVoice | Does not size or pre-allocate memory |
 
-Paged-scheduler diffusion is a model integration capability, not a reservation
-mode that can be enabled for every pipeline. It currently supports HunyuanImage3;
-OmniVoice does not support it and cannot use it to reserve or cap VRAM.
+With `--parallel-stage-init`, every local stage's value, including a
+`dense_legacy` one, is also counted by the
+[startup admission check](#initializing-stages-that-share-a-gpu-in-parallel).
 
-For example, `0.8` represents an 80% cache-sizing budget on a stage that
-supports automatic sizing. It does not guarantee that `nvidia-smi` will show
-80% usage after startup, or prevent visible runtime usage from growing or
-falling as allocations and caches change.
+`paged_scheduler` needs model support and cannot be turned on for every pipeline
+just to reserve memory. See [Scheduler-Managed Paged KV Cache](../user_guide/diffusion/paged_kv_cache.md)
+for the supported models.
+
+For example, `0.8` gives a cache-sized stage a budget of 80% of the device. It
+does not mean `nvidia-smi` shows 80% after startup, or that usage stays below it.
+A value of `1.0` leaves no margin for memory outside the budget.
 
 ## How Memory is Calculated
 
@@ -37,27 +39,34 @@ requested_memory = total_gpu_memory × gpu_memory_utilization
 ```
 
 This value is a budget from which model weights, activation peaks, and other
-non-cache allocations are subtracted. The remaining memory is available to the
-KV cache; the full requested amount is not allocated as an idle reservation.
+non-cache allocations are subtracted. What remains is available to the KV cache;
+the full amount is not held as an idle reservation. `dense_legacy` diffusion
+stages skip this calculation.
 
-Paged-scheduler diffusion requires:
+On discrete GPUs, when other stages already occupy the same GPU, Omni caps the
+budget of autoregressive and generation stages:
 
 ```text
-free_memory ≥ requested_memory
+requested_memory = min(requested_memory, free_memory)
 ```
 
-If this condition is not met, paged-scheduler diffusion fails to initialize.
-On CUDA, ROCm, and MUSA, autoregressive and LLM-generation workers instead cap
-their requested budget at the available free memory and log a warning. Other
-platform workers may enforce a strict startup check. Diffusion stages in
-`dense_legacy` mode skip this calculation.
+The worker logs a warning when it caps the budget. Initialization can still fail
+if the remaining budget cannot hold the required cache. Raising
+`gpu_memory_utilization` does not increase a budget already capped to free memory.
 
-Setting `kv_cache_memory_bytes` explicitly overrides automatic KV-cache sizing
-from `gpu_memory_utilization` and skips automatic memory profiling used to
-derive the cache capacity. Paged-scheduler diffusion still calls `profile_run`
-to warm up lazy kernels and communication buffers, but does not measure that
-run to calculate the cache budget. The startup memory checks described above
-still apply because they run before cache sizing.
+On integrated GPUs, GPU allocations share memory with the host OS and other
+processes. Omni preserves upstream startup validation: if the requested budget
+exceeds free memory, initialization raises `ValueError` instead of capping the
+budget. Reduce `gpu_memory_utilization` for each stage and leave headroom for the
+host, other stages, and runtime allocations. A budget equal to free memory passes
+this check, but the check itself does not reserve any headroom.
+
+`paged_scheduler` diffusion stages use the same upstream validation on every GPU,
+so they fail to start instead of capping the budget.
+
+Setting `kv_cache_memory_bytes` sizes the KV cache directly and skips the memory
+profiling that would otherwise derive it from `gpu_memory_utilization`. The
+free-memory checks above run earlier and still apply.
 
 ### Memory Components
 
@@ -68,6 +77,23 @@ The total memory used by a stage includes:
 3. **Activation and Workspace Memory**: Temporary memory for intermediate computations
 4. **Allocator and CUDA Graph Pools**: Cached PyTorch allocations and captured graph memory
 5. **Non-Torch Memory**: Memory allocated by CUDA libraries and other system components
+
+When a stage captures CUDA graphs, the pool the runner captures through its
+CUDA-graph dispatcher is profiled during startup and subtracted from the KV cache
+budget, so `gpu_memory_utilization` covers those graphs as well. Set
+`VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0` to skip that profiling pass and leave the pool unreserved. A stage tuned
+before this reserve existed keeps its previous KV cache size by raising
+`gpu_memory_utilization` by the graph pool's share of the device. The startup log
+prints the value to use when the raised budget still fits in the memory free at
+startup, and otherwise says that no value restores the previous size, for example
+when co-located stages already hold part of the device. On CUDA and ROCm, the reserve also covers the
+talker MTP graphs, which are profiled with the rest, and, on stages that size a KV
+cache, the graphs of models that implement both `capture_auxiliary_graphs` and
+`release_auxiliary_graphs`, which are captured once while profiling, released, and
+captured again at warmup.
+Graphs a model captures on its own outside these paths, or on a stage without a KV
+cache, are not part of it, and stages using them need those pools free on top of
+their utilization.
 
 ### Example Calculation
 
@@ -103,43 +129,34 @@ AR stage memory commonly includes:
 
 #### For Non-Autoregressive (NAR) Stages
 
-Non-diffusion NAR stages use the stage's resolved engine configuration. Omitting
-`gpu_memory_utilization` from an override keeps the value from the model's
-deployment configuration, if present. For example, the Qwen3-Omni-MoE Code2Wav
-stage sets `0.1`. If no value is configured, the stage inherits vLLM's
-`CacheConfig` default (`0.92` in vLLM 0.28.0); there is no separate NAR default.
-Check the installed vLLM version and deployment configuration when tuning it.
+Non-diffusion NAR stages take `gpu_memory_utilization` from the model's deploy
+YAML when you do not set it. For example, the Qwen3-Omni-MoE Code2Wav stage uses
+`0.06` on CUDA and `0.10` elsewhere. If the YAML does not set it either, the stage
+gets the same vLLM default as an AR stage; there is no separate NAR default.
 
-The effect depends on the model's attention implementation:
+What the value does depends on whether the stage's attention layers use vLLM's KV
+cache manager:
 
-- If the stage exposes KV-cache specifications through vLLM's attention and
-  cache manager, the budget sizes that cache, as for an AR stage. Account for
-  it when sharing a GPU with other stages.
-- If the stage does not expose a KV cache, as with Qwen3-Omni Code2Wav, the
-  engine skips KV-cache memory profiling and allocation. This includes
-  attention implementations that do not use vLLM-managed KV cache. GPU worker
-  initialization still calculates the requested budget, but weights,
-  activations, workspaces, and graph pools determine actual usage. Measure
-  representative peak usage instead of lowering this value to try to cap it.
+- If they do, the budget sizes that cache, as for an AR stage. Count it when the
+  stage shares a GPU.
+- If they do not, or the stage has no attention layers, no KV cache is profiled
+  or allocated. Weights, activations, workspaces, and graph pools determine actual
+  usage, so lowering the value does not cap it. Measure peak usage instead.
 
 #### For Diffusion Stages
 
-Diffusion stages have a different runtime memory profile from autoregressive
-stages. Model weights, shape-dependent activations and workspaces, and CUDA
-graph or allocator caches all contribute to their observed usage.
-
-Diffusion pipelines that keep the default `dense_legacy` mode, including
-OmniVoice, should size capacity from measured peak usage after representative
-warmup and inference rather than `gpu_memory_utilization`.
+Model weights, shape-dependent activations and workspaces, and CUDA graph or
+allocator caches determine what a `dense_legacy` diffusion stage uses. Plan its
+capacity from peak usage measured after representative warmup and inference, not
+from `gpu_memory_utilization`.
 
 ### Step 3: Consider Multi-Stage Scenarios
 
-When multiple cache-sized stages share the same GPU, keeping the sum of their
-`gpu_memory_utilization` values below 1.0 is a useful starting point. It is not
-an isolation guarantee: lazy CUDA graph captures, runtime workspaces, and the
-PyTorch caching allocator can increase visible memory after startup, while
-`dense_legacy` diffusion stages do not use this value at all. Leave headroom
-and use GPU-level isolation such as
+Keep the sum of `gpu_memory_utilization` over the cache-sized stages on a device
+below `1.0`, and leave room for the measured peak of the other stages on it. This
+is not an isolation guarantee: graphs captured outside the startup reserve,
+runtime workspaces, and the PyTorch caching allocator can still grow after
+startup. Use GPU-level isolation such as
 [NVIDIA MIG](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/) when
 workloads must not contend for memory.
 
@@ -154,12 +171,58 @@ stages:
   - stage_id: 1
     devices: "0"
     gpu_memory_utilization: 0.3  # 30% cache-sizing budget on GPU 0
-    # Total cache-sizing budget: 90% of GPU 0
+    # Total: 90% of GPU 0; check whether the remaining 10% is enough headroom
 ```
 
-**Important:** If stages run on different GPUs, each cache-sized stage can use
-an independent budget. A value of `1.0` leaves no margin outside the profiled
-budget for unprofiled runtime growth or co-resident workloads.
+**Important:** Stages on discrete GPUs with separate memory pools can budget
+independently, while leaving headroom on each GPU. Devices that share a host memory
+pool must also account for their combined allocations and host memory use; separate
+device IDs do not make those budgets independent.
+
+#### Initializing stages that share a GPU in parallel
+
+Stages on the same GPU initialize one after another by default. On a GPU dedicated
+to the deployment, `vllm serve --omni --parallel-stage-init` (or
+`parallel_stage_init=True` in the Python API) overlaps them:
+
+- Before any stage starts, each GPU must fit the sum of `gpu_memory_utilization`
+  times its capacity, plus 2 GiB per stage that captures CUDA graphs, plus 1 GiB
+  external reserve and 1 GiB safety margin. Otherwise startup fails with
+  `StageAdmissionError`. The reserve and margin are per GPU, but each stage
+  process also holds memory outside its share (about 0.75 GiB for Qwen3-Omni:
+  CUDA context, kernel modules, stream pool), so leave more headroom as more
+  stages share a GPU.
+- Diffusion stages are counted too, including `dense_legacy` ones that do not
+  size a cache from the value. Startup fails if a local diffusion stage does not
+  set `gpu_memory_utilization`, so add it to deploy configs that omit it, such as
+  the one for OmniVoice.
+- Each stage measures its KV cache budget under an exclusive device lock, over
+  that profiling window only, so memory its peers allocate before or after the
+  window is not charged to it. If a peer's concurrent warmup temporarily capped
+  this stage's `requested_memory` at `init_device`, the exclusive window
+  restores it up to the stage's admitted share (bounded by quiescent free
+  memory). Non-torch memory the stage itself allocated before the window, such
+  as kernel modules loaded by its first kernel launches (about 0.2 GiB per
+  stage for Qwen3-Omni), is not charged either; like the CUDA context, it sits
+  outside the stage's `gpu_memory_utilization` share, so a stage gets slightly
+  more KV cache than when stages start one after another.
+- LLM stages that share a GPU with other LLM stages do not use vLLM's extensible
+  KV cache, which is sized after warmup from the device's free memory and would
+  count the peers' memory. Their KV cache is sized from the profiling above.
+  Diffusion stages finish initializing first and don't count. A stage that requests
+  `enable_extensible_kv_cache`, or whose KV connector needs it, fails at startup.
+- Startup log lines that read the device's free memory can include the peers'
+  memory: "Free memory on device ... on startup", the CUDA graph capture size
+  and the `--kv-cache-memory` suggestion. Start the stages one after another to
+  read them.
+- A process started with `--stage-id` (including `--headless` or standalone
+  `--stage-id <N>`) launches one stage, so `vllm serve` accepts
+  `--parallel-stage-init`, logs a warning, and degrades to serial init;
+  overlapping initialization across separate `vllm serve` processes on the same
+  GPU is not supported, so those stages still initialize one after another.
+- It is not supported with Ray executors or across nodes, and it disables
+  NVIDIA MPS. Platforms whose workers size the KV cache their own way log a
+  warning; put their stages on separate GPUs.
 
 ### Step 4: Account for Tensor Parallelism
 
@@ -201,22 +264,18 @@ stages:
     gpu_memory_utilization: 0.1
 ```
 
-**Note:** Keep the sum of automatically KV-cache-sized stage budgets below
-`1.0` per device, and leave room for other stages and runtime growth. Here the
-Thinker and Talker budgets sum to `0.9` on GPU 1. On GPU 0, the Thinker budget
-is `0.6`; also allow for the measured Code2Wav peak. Code2Wav does not expose a
-KV cache, so its `0.1` does not create an 8GB cache or reservation. These values
-guide cache sizing; they do not predict total physical usage or enforce hard
-device quotas.
+**Note:** Stage 0 uses GPUs 0 and 1, so the budgets of the cache-sized stages sum
+to `0.6` on GPU 0 and `0.9` on GPU 1. Code2Wav has no KV cache, so its `0.1` does
+not reserve 8GB on GPU 0; leave room for its measured peak instead.
 
 ## Troubleshooting
 
 ### Warning or error about insufficient free memory
 
-This means the GPU has less free memory than the configured cache-sizing
-budget. CUDA, ROCm, and MUSA autoregressive or LLM-generation workers cap their
-budget to the available memory and warn; other platform workers may fail the
-startup check. Paged-scheduler diffusion fails initialization.
+The stage's budget exceeds the free memory on the GPU when it starts.
+Autoregressive and generation stages on discrete GPUs log a warning and continue
+with the capped budget described above. Integrated GPUs and `paged_scheduler`
+diffusion stages raise an error.
 
 **Solutions:**
 
