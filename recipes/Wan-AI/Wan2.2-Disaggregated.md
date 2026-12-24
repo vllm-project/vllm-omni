@@ -130,3 +130,9 @@ Notes:
   (`384×384`, 33 frames, 16 steps), one CPU encode replica (`max_num_seqs: 1`)
   can feed roughly **12–15 TP4 generation replicas** before becoming the
   bottleneck.
+- On a shared host/container where accelerators are visible to the CPU encode
+  process, `transformers`' `is_tracing()` check calls
+  `torch.{cuda,xpu}.is_current_stream_capturing()` during the first UMT5
+  forward, which creates a small driver context on device 0 (~174 MiB on B70).
+  In Kubernetes/disaggregated deployments where the CPU encode pod has no
+  accelerator devices mounted, no device context is created.
