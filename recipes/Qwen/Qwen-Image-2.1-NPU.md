@@ -251,16 +251,17 @@ vllm serve /path/to/Qwen-Image-2.1 \
 Lowering `residual_diff_threshold` via
 `--cache-config '{"residual_diff_threshold": 0.12}'` reduces the number of
 cached steps (`33–34 / 50` vs `35 / 50`); in our single-prompt measurements
-below it increased PSNR/SSIM on `CFG=1.0` T2I and `CFG=4.0` image editing,
+below it increased PSNR/SSIM on `CFG=1.0` T2I and `CFG=1.0` image editing,
 whereas `CFG=4.0` T2I PSNR/SSIM varied non-monotonically when positive and
 negative branches skipped different early steps.
 
 Measured on 2× Ascend 910B3 (Atlas A2, 64 GB HBM, HCCS) with CANN `9.3.0.P253`,
 `torch_npu 2.13.0.post1`, `vllm 0.35.0`, `vllm-ascend 0.30.0.post2.dev232+ge1ee54b6c`,
 `mindiesd 3.3.4`, `cache-dit 1.5.11`, vLLM-Omni commit `ac8feb01b`, BF16 eager,
-`Qwen/Qwen-Image-2.1` base at `1024×1024`, 50 steps, `seed=42`, prompt
-`"A ceramic teapot on a wooden table"` (`negative_prompt: "low quality, blurry"`
-when `CFG=4.0`; image edit reused the `CFG=4.0` baseline output with prompt
+`Qwen/Qwen-Image-2.1` base at `1024×1024`, 50 steps, prompt
+`"A ceramic teapot on a wooden table"` (`seed=42`,
+`negative_prompt: "low quality, blurry"` when `CFG=4.0`; image edit reused the
+`CFG=4.0` T2I baseline output with `CFG=1.0`, `seed=123`, and prompt
 `"Change the ceramic teapot to deep cobalt blue porcelain with gold trim, keeping the wooden table and lighting unchanged."`),
 median latency over 3 steady-state runs after 1 warmup:
 
@@ -272,9 +273,9 @@ median latency over 3 steady-state runs after 1 warmup:
 | T2I | 1 card | `none` | 1.0 | 0 / 50 | 19.78 s / 19.80 s | 1.00x | 40972 | — | — |
 | T2I | 1 card | `rdt=0.24` (default) | 1.0 | 35 / 50 | **6.60 s / 6.63 s** | **2.99x** | 40995 | 27.43 | 0.9370 |
 | T2I | 1 card | `rdt=0.12` | 1.0 | 33 / 50 | **7.35 s / 7.37 s** | **2.69x** | 41055 | 30.85 | 0.9649 |
-| Image Edit | 1 card | `none` | 4.0 | 0 / 50 | 48.96 s / 49.00 s | 1.00x | 42882 | — | — |
-| Image Edit | 1 card | `rdt=0.24` (default) | 4.0 | 35 / 50 | **16.99 s / 17.03 s** | **2.88x** | 42941 | 36.71 | 0.9936 |
-| Image Edit | 1 card | `rdt=0.12` | 4.0 | 34 / 50 | **17.85 s / 17.89 s** | **2.74x** | 42941 | 37.51 | 0.9956 |
+| Image Edit | 1 card | `none` | 1.0 | 0 / 50 | 24.62 s / 24.67 s | 1.00x | 41581 | — | — |
+| Image Edit | 1 card | `rdt=0.24` (default) | 1.0 | 35 / 50 | **8.65 s / 8.69 s** | **2.84x** | 41621 | 40.38 | 0.9825 |
+| Image Edit | 1 card | `rdt=0.12` | 1.0 | 34 / 50 | **9.10 s / 9.14 s** | **2.70x** | 41580 | 41.73 | 0.9874 |
 | T2I | 2 cards (`cfg=2`) | `none` | 4.0 | 0 / 50 | 19.73 s / 19.76 s | 1.00x | 41387 / 41385 | — | — |
 | T2I | 2 cards (`cfg=2`) | `rdt=0.24` (default) | 4.0 | 35 / 50 | **6.70 s / 6.75 s** | **2.93x** (5.80x vs 1-card) | 41408 / 41407 | 27.88 | 0.9334 |
 | T2I | 2 cards (`cfg=2`) | `rdt=0.12` | 4.0 | 33 / 50 | **8.39 s / 8.46 s** | **2.34x** (4.63x vs 1-card) | 41448 / 41447 | 24.61 | 0.9116 |
