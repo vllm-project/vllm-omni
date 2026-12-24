@@ -1715,58 +1715,20 @@ def test_image_edit_rejects_eleven_qwen_image_21_references_before_loading(async
     load.assert_not_called()
 
 
-def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511(async_omni_test_client):
+def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511_before_loading(async_omni_test_client, mocker):
     engine = async_omni_test_client.app.state.engine_client
     engine.get_diffusion_od_config = lambda: SimpleNamespace(
-        supports_multimodal_inputs=True,
-        max_multimodal_image_inputs=4,
+        supports_multimodal_inputs=True, max_multimodal_image_inputs=4
     )
-
+    load = mocker.patch.object(image_router, "_load_input_images")
     response = async_omni_test_client.post(
         "/v1/images/edits",
-        files=[
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-        ],
+        files=[("image", make_test_image_bytes((16, 16))) for _ in range(5)],
         data={"prompt": "hello world."},
     )
-
     assert response.status_code == 400
     assert response.json()["detail"] == "Received 5 input images. At most 4 images are supported by this model."
-    assert engine.captured_prompt is None
-
-
-def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511_before_loading(
-    async_omni_test_client, monkeypatch: pytest.MonkeyPatch
-):
-    engine = async_omni_test_client.app.state.engine_client
-    engine.get_diffusion_od_config = lambda: SimpleNamespace(
-        supports_multimodal_inputs=True,
-        max_multimodal_image_inputs=4,
-    )
-
-    def _fail_load(*args, **kwargs):
-        raise AssertionError("_load_input_images should not run for over-limit requests")
-
-    monkeypatch.setattr(image_router, "_load_input_images", _fail_load)
-
-    response = async_omni_test_client.post(
-        "/v1/images/edits",
-        files=[
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-            ("image", make_test_image_bytes((16, 16))),
-        ],
-        data={"prompt": "hello world."},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == "Received 5 input images. At most 4 images are supported by this model."
+    load.assert_not_called()
     assert engine.captured_prompt is None
 
 
@@ -2095,20 +2057,7 @@ def test_image_edit_parameter_default_single_stage(test_client):
     assert response.status_code == 400
 
 
-def test_image_edit_explicit_size_marks_canvas_provided_single_stage(test_client):
-    response = test_client.post(
-        "/v1/images/edits",
-        files=[("image", make_test_image_bytes((24, 16)))],
-        data={"prompt": "hello world.", "size": "16x24"},
-    )
-
-    assert response.status_code == 200
-    sampling = test_client.app.state.engine_client.captured_sampling_params_list[0]
-    assert (sampling.height, sampling.width) == (24, 16)
-    assert (sampling.height_not_provided, sampling.width_not_provided) == (False, False)
-
-
-def test_image_edit_response_size_reports_generated_image_single_stage(test_client):
+def test_image_edit_distinguishes_requested_canvas_from_generated_size(test_client):
     response = test_client.post(
         "/v1/images/edits",
         files=[("image", make_test_image_bytes((24, 16)))],
@@ -2117,6 +2066,9 @@ def test_image_edit_response_size_reports_generated_image_single_stage(test_clie
 
     assert response.status_code == 200
     assert response.json()["size"] == "64x64"
+    sampling = test_client.app.state.engine_client.captured_sampling_params_list[0]
+    assert (sampling.height, sampling.width) == (24, 16)
+    assert (sampling.height_not_provided, sampling.width_not_provided) == (False, False)
 
 
 def test_generate_images_response_size_reports_generated_image(test_client):
@@ -2601,28 +2553,6 @@ def test_image_edits_omitted_bot_task_stop_tokens_match_prompt_default(
     )
 
 
-def test_generate_images_mammoth_moda2_llm_dit_pipeline_accepted(mammoth_moda2_test_client):
-    """Regression: /v1/images/generations must not 503 on generation-LLM DiT stages.
-
-    A generation-LLM DiT stage (``stage_type == "llm"`` with
-    ``final_output_type == "image"``, MammothModa2's topology before #7134):
-    stage discovery previously required a classical diffusion stage and
-    returned 503 (issue #7199).
-    """
-    response = mammoth_moda2_test_client.post(
-        "/v1/images/generations",
-        json={
-            "prompt": "a mammoth in the snow",
-            "n": 1,
-            "size": "1024x1024",
-            "seed": 7,
-        },
-    )
-    assert response.status_code == 200, response.text
-    data = response.json()
-    assert len(data["data"]) == 1
-
-
 def test_generate_images_mammoth_moda2_llm_dit_rejects_multiple_outputs(mammoth_moda2_test_client):
     """Regression: n > 1 must be rejected on the LLM-typed DiT path.
 
@@ -2660,6 +2590,7 @@ def test_generate_images_mammoth_moda2_t2i_envelope_and_max_tokens(mammoth_moda2
         },
     )
     assert response.status_code == 200, response.text
+    assert len(response.json()["data"]) == 1
 
     engine = mammoth_moda2_test_client.app.state.engine_client
     captured_prompt = engine.captured_prompt
