@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 import torch
@@ -152,6 +153,61 @@ async def test_step_engine_cancels_non_step_fallback_request(monkeypatch):
         assert step_out[0].finished and not step_out[0].aborted
         assert step_out[0].error is None and step_out[0].output is not None
         assert decode_calls == 1
+    finally:
+        engine.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_duplicate_step_request_preserves_active_fallback_signal(monkeypatch, mocker):
+    model = pipeline()
+    engine = _make_step_engine(monkeypatch, model)
+    forward_steps = 0
+    decode = mocker.Mock()
+    original_step = model.scheduler_step_maybe_with_cfg
+
+    def step(*args, **kwargs):
+        nonlocal forward_steps
+        result = original_step(*args, **kwargs)
+        if kwargs.get("per_request_scheduler") is None:
+            forward_steps += 1
+            if forward_steps == 1:
+                engine.abort("active")
+        return result
+
+    monkeypatch.setattr(model, "scheduler_step_maybe_with_cfg", step)
+    monkeypatch.setattr(model, "_vae_decode", decode)
+
+    async def collect(request_id):
+        return [output async for output in engine.get_output_stream(request_id)]
+
+    try:
+        fallback_params = sampling()
+        fallback_params.num_inference_steps = 2
+        fallback_req = request(fallback_params, "active")
+        fallback_req.use_step_execution = False
+        engine.add_request(fallback_req)
+        signal_name = fallback_req.cancellation_signal
+        assert signal_name is not None
+
+        duplicate_step_req = request(sampling(), "active")
+        duplicate_step_req.cancellation_signal = "stale"
+        with pytest.raises(ValueError, match="already active"):
+            engine.add_request(duplicate_step_req)
+        assert duplicate_step_req.cancellation_signal is None
+        assert fallback_req.cancellation_signal == signal_name
+
+        reader = SharedMemory(name=signal_name)
+        try:
+            assert reader.buf[0] == 0
+        finally:
+            reader.close()
+
+        await engine._check_and_start_background_loop()
+        outputs = await asyncio.wait_for(collect("active"), timeout=10)
+        assert len(outputs) == 1
+        assert outputs[0].finished and outputs[0].aborted
+        assert forward_steps == 1
+        decode.assert_not_called()
     finally:
         engine.close()
 
