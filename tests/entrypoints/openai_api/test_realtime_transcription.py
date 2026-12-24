@@ -541,56 +541,22 @@ async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None
 
 
 @pytest.mark.asyncio
-async def test_vad_committed_turn_transcribes_without_create_response() -> None:
-    """A VAD turn committed under create_response=false still reaches ASR.
-
-    The knob only gates the conversation response a transcription session
-    never creates; without this routing the committed audio would be
-    dropped from ASR with nothing but input_audio_buffer.committed sent.
-    """
+@pytest.mark.parametrize(
+    ("transcription_only", "create_response"),
+    [(True, False), (True, True), (False, False)],
+    ids=["transcription-no-response", "transcription-auto-response", "conversation-input-asr"],
+)
+async def test_vad_commit_transcribes_without_conversation_response(transcription_only, create_response) -> None:
     websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
-    connection._absorb_transcription_session(_transcription_update())
-    connection._commit_transcription_session()
-    connection._turn_detector = FakeTurnDetector(
-        [
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                should_commit=True,
-                create_response=False,
-            )
-        ]
-    )
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
+    if transcription_only:
+        connection._absorb_transcription_session(_transcription_update())
+        connection._commit_transcription_session()
+    else:
+        session = types.RealtimeSessionCreateRequest.model_validate(
+            {"type": "realtime", "audio": {"input": {"transcription": {"language": "en"}}}}
         )
-    )
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
-
-    events = _sent_events(websocket)
-    completed = [e for e in events if e["type"] == "conversation.item.input_audio_transcription.completed"]
-    assert len(completed) == 1
-    assert completed[0]["transcript"] == "hello"
-
-
-@pytest.mark.asyncio
-async def test_realtime_session_vad_commit_transcribes() -> None:
-    """A VAD commit in a conversation session also reaches input ASR."""
-    websocket = ScriptedWebSocket()
-    connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
-    session = types.RealtimeSessionCreateRequest.model_validate(
-        {
-            "type": "realtime",
-            "audio": {"input": {"transcription": {"language": "en"}}},
-        }
-    )
-    await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
+        await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
     connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
@@ -598,7 +564,7 @@ async def test_realtime_session_vad_commit_transcribes() -> None:
                 speech_active=False,
                 speech_stopped=True,
                 should_commit=True,
-                create_response=False,
+                create_response=create_response,
             )
         ]
     )
@@ -615,44 +581,8 @@ async def test_realtime_session_vad_commit_transcribes() -> None:
     completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
     assert len(completed) == 1
     assert completed[0]["transcript"] == "hello"
-    assert connection._transcription_mode is False
+    assert connection._transcription_mode is transcription_only
     assert not [e for e in _sent_events(websocket) if e["type"].startswith("response.")]
-
-
-@pytest.mark.asyncio
-async def test_server_vad_committed_turn_transcribes() -> None:
-    """A VAD end-of-speech commit routes to ASR, not response.create."""
-    websocket = ScriptedWebSocket()
-    connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
-    connection._absorb_transcription_session(_transcription_update())
-    connection._commit_transcription_session()
-    connection._turn_detector = FakeTurnDetector(
-        [
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                should_commit=True,
-                create_response=True,
-            )
-        ]
-    )
-
-    await connection._handle_audio_append(
-        types.InputAudioBufferAppendEvent(
-            type="input_audio_buffer.append",
-            audio=base64.b64encode(b"\x01\x02" * 100).decode("ascii"),
-        )
-    )
-    await asyncio.wait_for(connection._transcription_queue.join(), timeout=5.0)
-    await connection._cancel_active_transcription()
-
-    events = _sent_events(websocket)
-    completed = [e for e in events if e["type"] == "conversation.item.input_audio_transcription.completed"]
-    assert len(completed) == 1
-    assert completed[0]["transcript"] == "hello"
-    # No response lifecycle events leak into a transcription session.
-    assert not [e for e in events if e["type"].startswith("response.")]
 
 
 @pytest.mark.asyncio

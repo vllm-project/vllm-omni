@@ -1329,8 +1329,8 @@ async def test_run_response_strips_reasoning_from_text_output(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_run_response_accepts_tool_choice_without_tools(monkeypatch) -> None:
-    """Clearing a session's tools must not leave a tool_choice that rejects the request."""
+@pytest.mark.parametrize("tool_choice", ["auto", "none", None], ids=["auto", "none", "unset"])
+async def test_run_response_after_closed_reasoning_without_tools(monkeypatch, tool_choice) -> None:
     websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
@@ -1339,43 +1339,7 @@ async def test_run_response_accepts_tool_choice_without_tools(monkeypatch) -> No
         connection,
         [_text_output("Hello", [7])],
         prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-        tool_choice="auto",
-    )
-
-    events = _websocket_events(websocket)
-    deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
-    assert deltas == ["Hello"]
-
-
-@pytest.mark.asyncio
-async def test_run_response_emits_content_when_prompt_already_ended_reasoning(monkeypatch) -> None:
-    websocket = ScriptedWebSocket()
-    connection = _make_run_connection(websocket)
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
-
-    await _run_text_response(
-        connection,
-        [_text_output("Hello", [7])],
-        prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-    )
-
-    events = _websocket_events(websocket)
-    deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
-    assert deltas == ["Hello"]
-
-
-@pytest.mark.asyncio
-async def test_run_response_accepts_unset_tool_choice(monkeypatch) -> None:
-    """A session that never sets tool_choice must not fail request construction."""
-    websocket = ScriptedWebSocket()
-    connection = _make_run_connection(websocket)
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
-
-    await _run_text_response(
-        connection,
-        [_text_output("Hello", [7])],
-        prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-        tool_choice=None,
+        tool_choice=tool_choice,
     )
 
     events = _websocket_events(websocket)
