@@ -548,8 +548,9 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          1 35 30m rocm-fp8-dispatch
+          1 88 30m rocm-fp8-dispatch
           tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_rotation.py
           -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
     # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
@@ -564,7 +565,7 @@ steps:
       timeout_in_minutes: 40
       commands:
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 259
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 291
           tests/diffusion/ar_diffusion
           tests/diffusion/layers
           tests/diffusion/test_diffusion_model_runner.py
@@ -598,7 +599,7 @@ steps:
         # H3 VAE ops run on ROCm except the CUDA operator-set cases (nvidia_only).
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 264
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 273
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
