@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 
 import vllm_omni.worker_v2.omni_ar_model_runner as omni_ar_model_runner
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
 from vllm_omni.worker_v2.output_snapshot import pack_output_snapshot
@@ -1034,6 +1035,52 @@ def test_build_async_chunk_outputs_slices_padded_axis_and_splits_channels() -> N
 
 
 @pytest.mark.cpu
+def test_async_output_preserves_declared_client_side_channel(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    function_tokens = [torch.tensor([20]), torch.tensor([21])]
+    acknowledgements = [torch.tensor([3]), torch.tensor([5])]
+    fast_paths = [torch.tensor([1]), torch.tensor([0])]
+    output = _async_output(
+        req_ids=("one", "other"),
+        sampler_output=SamplerOutput(
+            torch.tensor([[1], [2]]), None, None, torch.ones(2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
+        ),
+        input_batch=SimpleNamespace(
+            num_reqs=2,
+            query_start_loc_np=np.array([0, 2, 3]),
+            num_scheduled_tokens=np.array([2, 1]),
+            num_tokens_after_padding=4,
+        ),
+        multimodal_outputs={
+            "nvc_function_token": function_tokens,
+            "nvc_function_response_consumed_generation": acknowledgements,
+            "nvc_function_fast_path": fast_paths,
+            "codes": {"audio": torch.arange(4).reshape(4, 1)},
+        },
+        async_chunk=True,
+        client_output_keys=(
+            "nvc_function_token",
+            "nvc_function_response_consumed_generation",
+            "nvc_function_fast_path",
+        ),
+    ).get_output()
+
+    for index in range(2):
+        client = output.multimodal_outputs[index]
+        inter = output.inter_stage_outputs[index]
+        assert set(client) == {
+            "nvc_function_token",
+            "nvc_function_response_consumed_generation",
+            "nvc_function_fast_path",
+        }
+        torch.testing.assert_close(client["nvc_function_token"], function_tokens[index])
+        torch.testing.assert_close(client["nvc_function_response_consumed_generation"], acknowledgements[index])
+        torch.testing.assert_close(client["nvc_function_fast_path"], fast_paths[index])
+        torch.testing.assert_close(inter["nvc_function_token"], function_tokens[index])
+        assert "codes.audio" in inter
+
+
+@pytest.mark.cpu
 def test_scheduler_dflash_payload_preserves_prefill_and_committed_decode_rows(monkeypatch):
     from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
         apply_speculative_payload,
@@ -1937,6 +1984,8 @@ def test_stream_history_allocates_only_for_scheduled_requests():
     "method, aux, async_chunk, payload_model, data_plane, session_mode, expected",
     [
         pytest.param("dflash", True, True, True, False, "turn", True, id="dflash"),
+        pytest.param("dflash", True, True, True, True, "turn", True, id="dflash-native-turn"),
+        pytest.param("dflash", True, True, True, True, "duplex", False, id="dflash-native-duplex"),
         pytest.param("dflash", False, True, True, False, "turn", False, id="dflash-without-shared-aux"),
         pytest.param("ngram_gpu", False, True, True, False, "turn", True, id="ngram_gpu"),
         pytest.param("ngram_gpu", False, True, True, True, "turn", True, id="ngram_gpu-native-turn"),
@@ -1960,12 +2009,25 @@ def test_scheduler_speculative_payload_gate(
     runner.model = SimpleNamespace(extract_aux_hidden_states=lambda output: None)
     if payload_model:
         runner.model.supports_speculative_payload = True
+    runner._omni_data_plane = object() if data_plane else None
     runner.model_config = SimpleNamespace(
         async_chunk=async_chunk,
-        use_v2_model_runner=True,
         supports_native_mrv2_data_plane=data_plane,
+        supports_resumable_speech=True,
         session_mode=session_mode,
+    )
+    assert runner._uses_scheduler_speculative_payload() is expected
+    if data_plane and expected:
+        runner.model_config.supports_resumable_speech = False
+        assert not runner._uses_scheduler_speculative_payload()
+
+
+@pytest.mark.cpu
+def test_native_resumable_requires_declared_speech_support():
+    config = SimpleNamespace(
+        async_chunk=True,
+        supports_native_mrv2_data_plane=True,
+        session_mode="turn",
         hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
     )
-    runner._omni_data_plane = object() if data_plane else None
-    assert runner._uses_scheduler_speculative_payload() is expected
+    assert not uses_native_resumable_speech(config)

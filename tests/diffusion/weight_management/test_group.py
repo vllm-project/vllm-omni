@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +64,15 @@ def test_world_size_one_skips_distributed_and_rejects_allgather(monkeypatch):
     payload = group.Point1Payload(fp, frozenset(), frozenset())
     with pytest.raises(GroupConfirmationError, match="at least 2 ranks"):
         group.create_allgather_groups((fp,), (payload,), backend="gloo")
+
+
+def test_confirmation_uses_existing_rendezvous_keys():
+    store = dist.HashStore()
+    store.add("weight-stack/round/ready", 1)
+    channel = group.GroupConfirmation(world_size=2, cpu_group=SimpleNamespace(get_group_store=lambda: store))
+    assert channel._confirm("round", time.monotonic() + 2)
+    assert store.check(["weight-stack/round"])
+    assert store.get("weight-stack/round") == b"commit"
 
 
 def test_exchange_point_mismatch_peer_failure_and_transport_passthrough(monkeypatch):
@@ -269,7 +279,6 @@ def test_indeterminate_final_barrier_disables_confirmation(monkeypatch):
 @pytest.mark.parametrize("stall", ["add", "get", "compare_set"])
 def test_confirmation_bounds_store_calls(monkeypatch, stall):
     import threading
-    import time
 
     release = threading.Event()
     entered = threading.Event()

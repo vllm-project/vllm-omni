@@ -61,11 +61,10 @@ def get_batch_token_config(default_path):
     )
 
 
-# CI deploy YAML (single file; xpu deltas applied via ``platforms:`` section).
-# The overlay explicitly sets ``async_chunk: False``, so ``default`` tests the
-# sync path and ``async_chunk`` tests the streaming path with a longer thinker
-# output — two distinct scenarios, kept as separate parametrizations.
-default_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+# 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
+# Remove once both modes reliably start at 64K on two H100s with the default batch budget.
+default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
     pytest.param(
@@ -94,7 +93,7 @@ reduced_token_params = [
     pytest.param(
         OmniServerParams(
             model=model,
-            stage_config_path=get_batch_token_config(default_path),
+            stage_config_path=get_batch_token_config(base_path),
             use_stage_cli=True,
             server_args=["--async-chunk"],
         ),
