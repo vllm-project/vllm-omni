@@ -62,8 +62,9 @@ Shared selection and lifecycle behavior is defined in the
 ## Optional low-host-memory loading
 
 The compact configuration accepts `low_cpu_mem_usage: true` for ordinary,
-rank-local layerwise text-encoder offload. It is disabled by default. It is
-not supported with resident-layer or AllGather transfer policies.
+rank-local layerwise text-encoder offload with the legacy weight backend.
+It is disabled by default and does not support resident-layer or AllGather
+transfer policies.
 
 Before ordinary checkpoint loading, declared encoder sources may prepare
 flat CPU buffers that already back eligible encoder blocks. Preparation

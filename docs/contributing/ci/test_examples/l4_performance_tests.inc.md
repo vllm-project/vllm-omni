@@ -67,7 +67,7 @@ Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk sca
 | mark               | No        | Pytest marks; see **`mark` field** below                                                 |
 | server_params      | Yes       | Server-side configuration parameters                                                     |
 | benchmark_params   | Yes       | Benchmark running parameters                                                             |
-| server_type        | No        | Omit. The removed diffusion script was the only reader                                  |
+| server_type        | No        | Omit. The removed diffusion script was the only reader                                   |
 | benchmark_endpoint | No        | Omit. Set `benchmark_params[].endpoint` instead                                          |
 
 Omit `mark` only for configs not meant to be filtered by `-m`. Cases that call `/v1/images/edits`, `/v1/images/generations`, or `/v1/videos` use the same `benchmark_params` schema as Omni/TTS (`dataset_name`, `endpoint`, `extra_body`) and are executed by `run_benchmark.py` — do not set `server_type` or `task` on those cases.
@@ -223,6 +223,15 @@ entry point and those cases skip threshold validation until baselines are added.
 The two Qwen3-Omni NPU nightly random-workload jobs intentionally omit
 `--assert-baseline` while the known performance issue
 [#10055](https://github.com/vllm-project/vllm-omni/issues/10055) is evaluated.
+The LingBot World A2 eight-card nightly job also omits `--assert-baseline` and
+records measurements only until its limits are validated on the eight-card
+runtime. Launch, session and missing-measurement failures still fail that job.
+
+A `benchmark_params` entry may set `baseline_tolerance` (a number in `[0, 1)`)
+to replace the default 10% for that entry only. Use `0` when the recorded values
+are limits that already include their margin, as in the LingBot World A2
+eight-card case. Comparisons are inclusive at the limit for every tolerance, so
+a measurement equal to the limit passes and anything beyond it fails.
 
 AMD calibration uses the recorded runtime label `MI300`, even though existing
 selection expressions contain the `MI325` pytest marker. An actual MI325 device

@@ -112,7 +112,8 @@ offload consume the same `OffloadPlan` metadata.
 
 ## Opt-in loading with less host duplication
 
-For ordinary layerwise text-encoder offload, set the compact policy:
+With the legacy weight backend, set the compact policy for ordinary
+layerwise text-encoder offload:
 
 ```json
 {

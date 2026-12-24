@@ -141,6 +141,23 @@ def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypat
     assert cache.manager.block_pool.get_num_free_blocks() == original_free
 
 
+def test_condition_rows_written_in_place_survive_assemble():
+    cache = make_cache()
+    state = make_state(cache).segmented("main")
+    append(state, (4,))
+    state.prepare_layer_views(4, 3)
+    key_view, value_view = state.condition_views(1)
+    assert key_view.shape == (3, 2, 4)
+    key_view.copy_(rows(3, 7))
+    value_view.copy_(-rows(3, 7))
+    keys, values = state.assemble(1, None, None, rows(4, 1), -rows(4, 1))
+    # [history | media | condition]: the in-place condition rows are untouched.
+    assert torch.equal(keys[8:], rows(3, 7)) and torch.equal(values[8:], -rows(3, 7))
+    assert torch.equal(keys[4:8], rows(4, 1))
+    with pytest.raises(ValueError, match="or neither"):
+        state.assemble(1, rows(3), None, rows(4), rows(4))
+
+
 @pytest.mark.parametrize("lengths", [(1, 1), (15, 3), (17, 5)])
 def test_ragged_pages_match_dense_attention_without_padding(lengths):
     cache = make_cache()
