@@ -201,14 +201,14 @@ async def test_recent_visual_retention(max_images, compression_trigger_tokens, r
 
 
 @pytest.mark.parametrize(
-    "clock, limits",
+    "clock, limits, expected_compressed",
     [
-        (False, {}),
-        (True, {"keep_recent_dialogue_tokens": 350, "keep_recent_image_tokens": 350}),
-        (False, {"dialogue_input_tokens_per_summary": 32, "keep_recent_image_tokens": 350}),
+        (False, {}, 1),
+        (True, {"keep_recent_dialogue_tokens": 350, "keep_recent_image_tokens": 350}, 8),
+        (False, {"dialogue_input_tokens_per_summary": 32, "keep_recent_image_tokens": 350}, 8),
     ],
 )
-async def test_camera_burst_compresses_before_recent_dialogue(clock, limits):
+async def test_camera_burst_compresses_before_recent_dialogue(clock, limits, expected_compressed):
     owner = runtime(camera_timestamps=clock, compression_trigger_tokens=1200, **limits)
     owner.max_images = 100
     state = owner.create_state()
@@ -223,9 +223,9 @@ async def test_camera_burst_compresses_before_recent_dialogue(clock, limits):
     request = await owner.prepare(state)
     assert ("seconds>" in request.prompt["prompt"]) is clock
     compressed = len(request.prompt["multi_modal_data"]["image"])
-    assert compressed == (8 if owner.limits.keep_recent_image_tokens is not None else 1)
+    assert compressed == expected_compressed
     assert owner.apply(state, request, completion("Two players on court."))
-    if owner.limits.keep_recent_image_tokens is not None:
+    if limits.get("keep_recent_image_tokens") is not None:
         frames.append(image_message("green"))
         sync_history(state, [*qa, *frames])
         assert await owner.prepare(state) is None
@@ -237,7 +237,7 @@ async def test_camera_burst_compresses_before_recent_dialogue(clock, limits):
     assert "white shirt" in text and "served the ball first" in text
     assert [m["role"] for m in json.loads(text)][-2:] == ["assistant", "user"]
     assert len(prompt["multi_modal_data"]["image"]) == len(frames) - compressed
-    if owner.limits.keep_recent_image_tokens is not None:
+    if limits.get("keep_recent_image_tokens") is not None:
         assert prompt["multi_modal_data"]["image"][-1].getpixel((0, 0)) == (0, 128, 0)
     assert all(len(frame["content"]) == 1 for frame in frames)
 
