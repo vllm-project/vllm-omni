@@ -1397,11 +1397,12 @@ alone does not implement per-request TTS skipping.
 Targeted playback ACKs for text-only items
 and audio truncation on text-only deployments fail with `unsupported_operation`
 without modifying history. The default MiniCPM three-stage deployment continues
-to advertise text and audio. `minicpmo_4_5_duplex_thinker_only.yaml`
-advertises text only. Text arrives as `response.output_text.delta` events; a
-delta does not mark a unit or reply boundary. `response.done` carries engine
-metrics under `metadata.vllm_omni.stage_metrics`, and the first non-empty text
-delta carries server TTFT under `metadata.vllm_omni.response_request_metrics`.
+to advertise text and audio. `minicpmo_4_5_duplex_thinker_only.yaml` and
+`qwen3_omni_duplex_thinker_only.yaml` advertise text only. Text arrives as
+`response.output_text.delta` events; a delta does not mark a unit or reply
+boundary. The first non-empty text delta carries server TTFT under
+`metadata.vllm_omni.response_request_metrics`. On MiniCPM, `response.done` also
+carries engine metrics under `metadata.vllm_omni.stage_metrics`.
 A reply that ends without audio (continuation limit, failure, cancellation, or
 `conversation: "none"`) releases its playback state; uncommitted text is
 discarded. A late ACK for it fails with `playback_item_not_found` (or

@@ -287,6 +287,11 @@ The first text delta carries server TTFT under
 `metadata.vllm_omni.response_request_metrics`, including responses already
 opened by `response.create` or `input_audio_buffer.commit`.
 
+A deploy config likewise selects `qwen3_omni_moe_duplex_thinker_only` for
+Qwen3-Omni. Each committed utterance is a fresh Stage 0 request, and the Stage 0
+text is the reply. The separate key keeps Captioner and Thinking checkpoints
+turn-based and usable without a deploy config.
+
 `DuplexEngineSession` owns response snapshots and playback cursors. Output
 completion and a client's full `playback.ack` can arrive in either order.
 On all deployments, continuation-limit endings discard uncommitted text and

@@ -80,6 +80,46 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 Captioner / Thinking checkpoints (`enable_audio_output=false`) still auto-select
 the same single-stage pipeline without `--deploy-config`.
 
+For a live `/v1/realtime` session with text replies, use the Thinker-only duplex
+profile. It takes speech, `input_image` items and tools, has no audio output, and
+serves one session at a time unless `duplex_session.max_sessions` is raised:
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/qwen3_omni_duplex_thinker_only.yaml
+```
+
+The full weights alone take about 60 GiB. A 4-bit checkpoint fits on one 24 GB card
+with smaller limits. It needs `moe_backend: auto`, because vLLM refuses `triton`, the
+default for Qwen3-Omni, for this checkpoint. Save this as `qwen3_omni_24gb.yaml`:
+
+```yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_thinker_only.yaml
+stages:
+  - stage_id: 0
+    moe_backend: auto
+    gpu_memory_utilization: 0.97
+    max_model_len: 16384
+    max_num_seqs: 1
+    max_num_batched_tokens: 2048
+    enforce_eager: true
+    mm_processor_cache_gb: 1
+    limit_mm_per_prompt: {image: 64, audio: 32, video: 0}
+    mm_processor_kwargs:
+      size: {shortest_edge: 3136, longest_edge: 1048576}
+```
+
+```bash
+vllm serve Intel/Qwen3-Omni-30B-A3B-Instruct-int4-AutoRound --omni --port 8091 \
+    --trust-remote-code --deploy-config qwen3_omni_24gb.yaml
+```
+
+For sessions with tools, `history_policy: incremental` keeps recent finished tool
+calls in the prompt, see [history policy](../../../docs/design/fullduplex.md#experimental-qwen-history-policy).
+
+The profile carries the CUDA settings of `qwen3_omni_duplex.yaml` for Stage 0. NPU
+and XPU need their own Stage 0 overrides, as in `qwen3_omni_moe.yaml`.
+
 ### Thinking checkpoint chat template
 
 Serving `Qwen/Qwen3-Omni-30B-A3B-Thinking` with function tools through
