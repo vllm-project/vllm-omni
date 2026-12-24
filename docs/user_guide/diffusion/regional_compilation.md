@@ -35,6 +35,36 @@ that provide their own `setup_compile()` implementation manage their compilation
 policy independently. Compilation is lazy, so backend or graph errors can first
 surface on the initial request.
 
+## MAGI-2 compiler settings
+
+MAGI-2 can select its compiler and compiler-assisted weight offload through the
+same stage `additional_config` mapping used by deploy YAML. The nested form is
+validated after base configs, platform overlays, and CLI stage overrides are
+merged:
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      diffusion:
+        compilation:
+          backend: magi
+          cudagraph_mode: PIECEWISE
+          aot: false
+          whole_block: true
+        offload:
+          enabled: false
+          resident_ratio: 0.3
+          policy: COST_EFFECTIVE
+          keep_on_device_mib: 0
+```
+
+The older flat `magi2_*` keys and the `MAGI2_*`/`MAGI_COMPILE_*` environment
+variables remain lower-precedence compatibility fallbacks while deployments
+migrate to the nested form. They are deprecated and will be removed after the
+migration period. A nested value takes precedence over a flat key, and a flat
+key takes precedence over its environment variable.
+
 ## Pinning one packed shape (MiniMax-H3)
 
 Compiled regions are keyed by input shape. MiniMax-H3 packs a request into a

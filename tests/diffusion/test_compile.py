@@ -5,7 +5,13 @@ import pytest
 import torch.nn as nn
 
 import vllm_omni.diffusion.compile as compile_module
-from vllm_omni.diffusion.compile import regionally_compile
+from vllm_omni.diffusion.compile import (
+    DiffusionCompilationConfig,
+    DiffusionCompileConfig,
+    DiffusionOffloadConfig,
+    parse_diffusion_compile_config,
+    regionally_compile,
+)
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -140,3 +146,60 @@ def test_compiled_block_preserves_forward_signature_for_inspection(monkeypatch):
     assert set(sig.parameters.keys()) == {"hidden_states", "encoder_hidden_states"}
     assert "torch.Tensor" in str(sig.return_annotation)
     assert model.blocks[0].forward("x") == "x"
+
+
+def test_parse_nested_diffusion_compiler_config() -> None:
+    config = parse_diffusion_compile_config(
+        {
+            "diffusion": {
+                "compilation": {
+                    "backend": "MAGI",
+                    "cudagraph_mode": "piecewise",
+                    "aot": True,
+                    "whole_block": False,
+                    "cache_root_dir": "/tmp/magi-cache",
+                    "inductor_backend": "eager",
+                },
+                "offload": {
+                    "enabled": False,
+                    "resident_ratio": 0.3,
+                    "policy": "cost_effective",
+                    "keep_on_device_mib": 512,
+                },
+            }
+        }
+    )
+
+    assert config == DiffusionCompileConfig(
+        compilation=DiffusionCompilationConfig(
+            backend="magi",
+            cudagraph_mode="PIECEWISE",
+            aot=True,
+            whole_block=False,
+            cache_root_dir="/tmp/magi-cache",
+            inductor_backend="eager",
+        ),
+        offload=DiffusionOffloadConfig(
+            enabled=False,
+            resident_ratio=0.3,
+            policy="COST_EFFECTIVE",
+            keep_on_device_mib=512,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"diffusion": {"compilaton": {"backend": "magi"}}}, "additional_config.diffusion.compilaton"),
+        ({"diffusion": {"compilation": {"backend": "unknown"}}}, "additional_config.diffusion.compilation.backend"),
+        ({"diffusion": {"compilation": {"aot": "true"}}}, "additional_config.diffusion.compilation.aot"),
+        ({"diffusion": {"offload": {"resident_ratio": 1.1}}}, "additional_config.diffusion.offload.resident_ratio"),
+        ({"diffusion": {"offload": {"keep_on_device_mib": -1}}}, "additional_config.diffusion.offload.keep_on_device_mib"),
+    ],
+)
+def test_parse_nested_diffusion_compiler_config_rejects_invalid_values(
+    config: dict[str, object], message: str
+) -> None:
+    with pytest.raises((TypeError, ValueError), match=message):
+        parse_diffusion_compile_config(config)
