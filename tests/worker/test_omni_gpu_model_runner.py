@@ -6,7 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
+from vllm_omni.worker.omni_connector_model_runner_mixin import (
+    OmniConnectorModelRunnerMixin,
+    should_accumulate_full_payload_output,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -146,27 +149,23 @@ def test_accumulate_full_payload_output_keeps_all_zero_qwen3_omni_prefill_placeh
 
 
 def test_full_payload_output_accumulation_hook_matrix():
-    assert _make_full_payload_accumulation_runner(model_stage="thinker")._should_accumulate_full_payload_output()
-    assert _make_full_payload_accumulation_runner(model_stage="talker")._should_accumulate_full_payload_output()
+    def _should_accumulate(**kwargs) -> bool:
+        runner = _make_full_payload_accumulation_runner(**kwargs)
+        return should_accumulate_full_payload_output(runner.model_config, runner._custom_process_func)
+
+    assert _should_accumulate(model_stage="thinker")
+    assert _should_accumulate(model_stage="talker")
     # A stage may publish a user-visible output and still feed another stage
     # (Qwen3-Omni thinker publishes text while sending audio state to talker).
-    assert _make_full_payload_accumulation_runner(
-        model_stage="thinker", final_output=True
-    )._should_accumulate_full_payload_output()
-    assert not _make_full_payload_accumulation_runner(
-        model_stage="token2audio",
-        custom_process_next_stage_input_func=None,
-    )._should_accumulate_full_payload_output()
-    assert not _make_full_payload_accumulation_runner(
-        model_stage="talker", async_chunk=True
-    )._should_accumulate_full_payload_output()
+    assert _should_accumulate(model_stage="thinker", final_output=True)
+    assert not _should_accumulate(model_stage="token2audio", custom_process_next_stage_input_func=None)
+    assert not _should_accumulate(model_stage="talker", async_chunk=True)
     for model_arch in (
         "Qwen3TTSForConditionalGeneration",
         "Qwen2_5OmniForConditionalGeneration",
     ):
         runner = _make_full_payload_accumulation_runner(model_arch=model_arch)
-        runner._custom_process_func = None
-        assert not runner._should_accumulate_full_payload_output()
+        assert not should_accumulate_full_payload_output(runner.model_config, None)
 
 
 # ---------------------------------------------------------------------------

@@ -37,7 +37,6 @@ x-runtime-common: &runtime_common
   - vllm_omni/distributed/omni_connectors/connectors/shm_connector.py
   - vllm_omni/distributed/omni_connectors/connectors/yuanrong_connector.py
   - vllm_omni/distributed/omni_connectors/model_runner/
-  - vllm_omni/distributed/omni_connectors/transfer_adapter/
   - vllm_omni/distributed/omni_connectors/utils/
   - vllm_omni/data_entry_keys.py
   - vllm_omni/engine/__init__.py
@@ -742,6 +741,11 @@ source_file_dependencies:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
 
+  rocm_fp8_d256_long:
+    - tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip_long.py
+    - vllm_omni/diffusion/attention/
+    - tests/helpers/mark.py
+
   rocm_aiter_mha_prewarm:
     - .buildkite/amd/scripts/prewarm_aiter_mha.py
     - .buildkite/amd/scripts/aiter_mha_cache.py
@@ -912,9 +916,13 @@ source_file_dependencies:
     - tests/helpers/runtime.py
     - tests/helpers/stage_config.py
     - vllm_omni/core/sched/omni_ar_scheduler.py
+    - vllm_omni/core/sched/omni_scheduler_mixin.py
+    - vllm_omni/core/sched/omni_scheduling_coordinator.py
     - vllm_omni/core/sched/preemption_reserve.py
     - vllm_omni/distributed/omni_connectors/connectors/shm_connector.py
-    - vllm_omni/distributed/omni_connectors/transfer_adapter/chunk_transfer_adapter.py
+    - vllm_omni/worker_v2/omni_data_plane.py
+    - vllm_omni/distributed/omni_connectors/model_runner/omni_connector_payload_transport.py
+    - vllm_omni/distributed/omni_connectors/model_runner/omni_connector_runtime.py
     - vllm_omni/engine/orchestrator.py
     - vllm_omni/engine/stage_engine_core_proc.py
     - vllm_omni/engine/stage_pool.py
