@@ -1252,8 +1252,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         raise ValueError("Only image, video or audio modality is supported")
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
+        from vllm_omni.platforms import current_omni_platform
+
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
         thinker_config: Qwen3OmniMoeThinkerConfig = getattr(hf_config, "thinker_config", None) or hf_config
@@ -1263,6 +1265,30 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.config = thinker_config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
+
+        options = getattr(vllm_config, "additional_config", None) or {}
+        endpoints = options.get("duplex_encoder_endpoints")
+        self.encoder_config = options.get("duplex_encoder_config")
+        if self.encoder_config is not None:
+            if endpoints is not None or vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError(
+                    "duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints"
+                )
+            from vllm_omni.distributed.ec_transfer.client import validate_encoder_config
+
+            validate_encoder_config(self.encoder_config)
+        if endpoints is not None:
+            from vllm_omni.distributed.ec_transfer.client import validate_encoder_endpoints
+
+            self.encoder_endpoints = validate_encoder_endpoints(endpoints)
+        else:
+            self.encoder_endpoints = ()
+        self.uses_encoder_engine = (not encoder_only) and (
+            self.encoder_config is not None or bool(self.encoder_endpoints)
+        )
+        if self.uses_encoder_engine and not current_omni_platform.is_cuda():
+            raise ValueError("An independent Qwen3-Omni encoder engine requires a CUDA Thinker")
+        self._encoder_adapter = None
 
         # Pre-quantized checkpoints (modelopt NVFP4/FP8/MXFP8) only quantize
         # the Thinker LM (language model). Vision and audio encoder weights
@@ -1298,36 +1324,28 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             visual_quant_config = None
             language_quant_config = None
 
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = Qwen3OmniMoeAudioEncoder(
-                thinker_config.audio_config,
-                quant_config=audio_quant_config,
-                prefix=maybe_prefix(prefix, "audio_tower"),
-            )
+        if self.uses_encoder_engine:
+            self.audio_tower = None
+        else:
+            with self._mark_tower_model(vllm_config, "audio"):
+                self.audio_tower = Qwen3OmniMoeAudioEncoder(
+                    thinker_config.audio_config,
+                    quant_config=audio_quant_config,
+                    prefix=maybe_prefix(prefix, "audio_tower"),
+                )
 
-        self.use_deepstack = hasattr(thinker_config.vision_config, "deepstack_visual_indexes")
+        self.use_deepstack = hasattr(thinker_config.vision_config, "deepstack_visual_indexes") and bool(
+            thinker_config.vision_config.deepstack_visual_indexes
+        )
         self.deepstack_num_level = (
             len(thinker_config.vision_config.deepstack_visual_indexes) if self.use_deepstack else 0
         )
         self.visual_dim = thinker_config.vision_config.out_hidden_size
         self.multiscale_dim = self.visual_dim * self.deepstack_num_level
 
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Qwen3Omni_VisionTransformer(
-                vision_config=thinker_config.vision_config,
-                norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
-                quant_config=visual_quant_config,
-                prefix=maybe_prefix(prefix, "visual"),
-            )
-
-            # register buffer for deepstack
+        if self.uses_encoder_engine:
+            self.visual = None
             if self.use_deepstack:
-                # Create the buffers on the target device explicitly. They are
-                # built inside the `_mark_tower_model` block, which runs under
-                # vLLM's meta-device `no_init_weights` context when the image and
-                # video limits are both 0 (audio-only serving), so a bare
-                # torch.zeros(...) would stay on meta and the first profile_run
-                # fails with "Tensor on device meta is not on the expected device".
                 self.deepstack_input_embeds = [
                     torch.zeros(
                         vllm_config.scheduler_config.max_num_batched_tokens,
@@ -1337,22 +1355,72 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                     for _ in range(self.deepstack_num_level)
                 ]
                 self.deepstack_input_embeds_num_tokens = 0
+        else:
+            with self._mark_tower_model(vllm_config, {"image", "video"}):
+                self.visual = Qwen3Omni_VisionTransformer(
+                    vision_config=thinker_config.vision_config,
+                    norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
+                    quant_config=visual_quant_config,
+                    prefix=maybe_prefix(prefix, "visual"),
+                )
 
-        self._enable_image_encoder_cudagraph()
+                # register buffer for deepstack
+                if self.use_deepstack and not encoder_only:
+                    # Create the buffers on the target device explicitly. They are
+                    # built inside the `_mark_tower_model` block, which runs under
+                    # vLLM's meta-device `no_init_weights` context when the image and
+                    # video limits are both 0 (audio-only serving), so a bare
+                    # torch.zeros(...) would stay on meta and the first profile_run
+                    # fails with "Tensor on device meta is not on the expected device".
+                    self.deepstack_input_embeds = [
+                        torch.zeros(
+                            vllm_config.scheduler_config.max_num_batched_tokens,
+                            thinker_config.text_config.hidden_size,
+                            device=vllm_config.device_config.device,
+                        )
+                        for _ in range(self.deepstack_num_level)
+                    ]
+                    self.deepstack_input_embeds_num_tokens = 0
 
-        with self._mark_language_model(vllm_config):
-            lm_vllm_config = vllm_config.with_hf_config(
-                thinker_config.text_config,
-                architectures=["Qwen3MoeForCausalLM"],
+            if not encoder_only:
+                self._enable_image_encoder_cudagraph()
+
+        if encoder_only:
+            self.language_model = None
+            self.make_empty_intermediate_tensors = None
+        else:
+            with self._mark_language_model(vllm_config):
+                lm_vllm_config = vllm_config.with_hf_config(
+                    thinker_config.text_config,
+                    architectures=["Qwen3MoeForCausalLM"],
+                )
+                if language_quant_config is not quant_config:
+                    lm_vllm_config = replace(lm_vllm_config, quant_config=language_quant_config)
+                self.language_model = Qwen3MoeLLMForCausalLM(
+                    vllm_config=lm_vllm_config,
+                    prefix=maybe_prefix(prefix, "language_model"),
+                )
+
+            self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+
+    def get_encoder_adapter(self):
+        if not self.uses_encoder_engine:
+            return None
+        if self._encoder_adapter is None:
+            from .encoder_client import Qwen3OmniEncoderClient
+
+            self._encoder_adapter = Qwen3OmniEncoderClient(
+                self.vllm_config,
+                encoder_config=self.encoder_config,
+                encoder_endpoints=self.encoder_endpoints,
+                device=self.vllm_config.device_config.device,
             )
-            if language_quant_config is not quant_config:
-                lm_vllm_config = replace(lm_vllm_config, quant_config=language_quant_config)
-            self.language_model = Qwen3MoeLLMForCausalLM(
-                vllm_config=lm_vllm_config,
-                prefix=maybe_prefix(prefix, "language_model"),
-            )
+        return self._encoder_adapter
 
-        self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+    def close_encoder_adapter(self) -> None:
+        if self._encoder_adapter is not None:
+            self._encoder_adapter.close()
+            self._encoder_adapter = None
 
     def _get_deepstack_input_embeds(
         self,
@@ -1433,6 +1501,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
+        if self.uses_encoder_engine:
+            return self.get_encoder_adapter().embed_multimodal(**kwargs)
         mm_input_by_modality = self._parse_and_validate_multimodal_inputs(**kwargs)
         if not mm_input_by_modality:
             return []
@@ -1487,9 +1557,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         has_vision_embeddings = [
             embeddings.shape[-1] != self.config.text_config.hidden_size for embeddings in multimodal_embeddings
         ]
-        has_deepstack_embeddings = self.visual.deepstack_visual_indexes is not None and any(has_vision_embeddings)
+        has_deepstack_embeddings = self.use_deepstack and self.deepstack_num_level > 0 and any(has_vision_embeddings)
         if has_deepstack_embeddings:
-            multiscale_len = len(self.visual.deepstack_visual_indexes)
+            multiscale_len = self.deepstack_num_level
             multimodal_embeddings_multiscale = []
 
             if is_interleaved:
@@ -1641,6 +1711,12 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model.compute_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.uses_encoder_engine:
+            weights = (
+                (name, weight)
+                for name, weight in weights
+                if not name.startswith(("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."))
+            )
         loader = AutoWeightsLoader(self)
         loaded_weights = loader.load_weights(
             weights,
