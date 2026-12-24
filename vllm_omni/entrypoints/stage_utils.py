@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 _LIVE_DEVICE_ENV = object()
 
 
+def _is_cpu_devices(devices: Any) -> bool:
+    return isinstance(devices, str) and devices.strip().lower() == "cpu"
+
+
 def resolve_stage_physical_devices(
     stage_id: int,
     devices: str | int | None,
@@ -35,7 +39,7 @@ def resolve_stage_physical_devices(
     Parallel stage init must pass the captured value: another thread may have
     already narrowed ``CUDA_VISIBLE_DEVICES`` for a different stage.
     """
-    if devices in (None, "cpu"):
+    if devices is None or _is_cpu_devices(devices):
         return None
 
     if not isinstance(devices, (int, str)):
@@ -83,7 +87,7 @@ def set_stage_devices(
         The list of physical devices that were set for the given stage
         or None if we have no passed devices / are using cpu.
     """
-    if devices in (None, "cpu"):
+    if devices is None or _is_cpu_devices(devices):
         logger.debug("[Stage-%s] Using default device visibility (devices=%s)", stage_id, devices)
         return None
 

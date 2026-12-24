@@ -253,6 +253,30 @@ def test_build_diffusion_config_preserves_accelerator_execution(monkeypatch):
     assert result.num_gpus == 1
 
 
+@pytest.mark.parametrize("devices", ["cpu", "CPU", " cpu "])
+def test_stage_utils_normalizes_cpu_devices(monkeypatch, devices):
+    from vllm_omni.entrypoints import stage_utils
+
+    set_env = MagicMock()
+    monkeypatch.setattr(
+        stage_utils,
+        "current_omni_platform",
+        types.SimpleNamespace(device_control_env_var="CUDA_VISIBLE_DEVICES", set_device_control_env_var=set_env),
+    )
+
+    assert stage_utils.resolve_stage_physical_devices(0, devices) is None
+    assert stage_utils.set_stage_devices(0, devices) is None
+    set_env.assert_not_called()
+
+
+@pytest.mark.parametrize("devices", ["cpu", "CPU", " cpu ", "cpu,cpu"])
+def test_split_devices_for_replicas_rejects_multiple_cpu_replicas(devices):
+    from vllm_omni.engine.stage_init_utils import split_devices_for_replicas
+
+    with pytest.raises(ValueError, match="CPU execution does not support multiple local replicas"):
+        split_devices_for_replicas(devices, num_replicas=2, devices_per_replica=1, stage_id=0)
+
+
 @pytest.mark.parametrize(
     "invalid_key,invalid_value",
     [("INVALID=ENV", "value"), ("INVALID\0ENV", "value"), ("INVALID_ENV", "value\0")],

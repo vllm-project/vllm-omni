@@ -927,6 +927,11 @@ def split_devices_for_replicas(
         return [devices_str]
 
     device_list = [d.strip() for d in devices_str.split(",") if d.strip()]
+    if any(d.lower() == "cpu" for d in device_list):
+        raise ValueError(
+            f"Stage {stage_id}: CPU execution does not support multiple local replicas "
+            f"(got num_replicas={num_replicas} with devices={devices_str!r})."
+        )
 
     if len(device_list) == num_replicas * devices_per_replica:
         return [
