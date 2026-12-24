@@ -1459,8 +1459,6 @@ class OpenAIFullDuplexConnection:
         prompt_token_ids = engine_input.get("prompt_token_ids") or []
         parser_request = ChatCompletionRequest(
             messages=[],
-            # vLLM 0.35's before-validator expects the raw JSON shapes here:
-            # it rejects typed tool_choice values and indexes tools as dicts.
             tools=parser_tools,  # type: ignore[arg-type]
             # Chat completions rejects tool_choice without tools, but a session
             # can still carry "auto" after the client clears its tool list.
