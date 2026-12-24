@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,7 +17,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.layer import Attention
-from vllm_omni.quantization import resolve_component_quant_config
+from vllm_omni.quantization import ComponentQuantizationConfig, resolve_component_quant_config
 
 from .kernels.fused import swiglu
 from .kernels.gemm import (
@@ -93,6 +93,23 @@ def enable_sm90_int8(model: nn.Module, device: torch.device) -> bool:
     return True
 
 
+def validate_online_mxfp8(config: QuantizationConfig | None, device: torch.device, prefix: str) -> None:
+    if config is None:
+        return
+    from vllm_omni.platforms.npu import is_a5
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    if not is_a5(device):
+        raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
+    if isinstance(config, ComponentQuantizationConfig):
+        entries = {prefix: config.default_config, **config.component_configs}
+    else:
+        entries = {prefix: config}
+    for name, value in entries.items():
+        if value is not None and (not isinstance(value, DiffusionMXFP8Config) or value.is_checkpoint_mxfp8_serialized):
+            raise ValueError(f"Vidu S3 {name} expects online MXFP8")
+
+
 class ViduOnlineLinear(ReplicatedLinear):
     def forward(self, x: Tensor) -> Tensor:
         if x.numel() == 0:
@@ -107,6 +124,20 @@ class ViduProjections:
     config: QuantizationConfig | None = None
     device: torch.device = torch.device("cpu")
     prefix: str = ""
+    _targets: set[str] = field(default_factory=set, repr=False, compare=False)
+
+    def _resolve(self, prefix: str) -> QuantizationConfig | None:
+        if isinstance(self.config, ComponentQuantizationConfig):
+            self._targets.add(prefix)
+        return resolve_component_quant_config(self.config, prefix)
+
+    def check_overrides(self, names: Iterable[str] = ()) -> None:
+        """Reject overrides that matched no quantizable projection in this model variant."""
+        if isinstance(self.config, ComponentQuantizationConfig):
+            self._targets.update(f"{self.prefix}.{name}" for name in names)
+            for key in self.config.component_configs:
+                if not any(name == key or name.startswith(f"{key}.") for name in self._targets):
+                    raise ValueError(f"Unknown Vidu S3 projection prefix {key!r}")
 
     def child(self, name: str) -> ViduProjections:
         return replace(self, prefix=f"{self.prefix}.{name}")
@@ -123,7 +154,7 @@ class ViduProjections:
                 outputs,
                 bias=False,
                 params_dtype=dtype,
-                quant_config=resolve_component_quant_config(self.config, prefix),
+                quant_config=self._resolve(prefix),
                 prefix=prefix,
                 disable_tp=True,
                 return_bias=False,
@@ -131,8 +162,9 @@ class ViduProjections:
 
     def grouped(self, name: str, native: type[nn.Module], experts: int, inputs: int, outputs: int) -> nn.Module:
         prefix = f"{self.prefix}.{name}"
-        config = resolve_component_quant_config(self.config, prefix)
+        config = self._resolve(prefix)
         if config is not None:
+            validate_online_mxfp8(config, self.device, prefix)
             from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
             from vllm_omni.platforms.npu.models.vidu_s3 import ViduGroupedMXFP8Linear

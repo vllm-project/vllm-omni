@@ -32,6 +32,7 @@ from .layers import (
     ViduProjections,
     build_vidu_attention,
     precompute_adaln,
+    validate_online_mxfp8,
 )
 from .utils import (
     ViduS3AvatarRefinerRequest,
@@ -109,9 +110,11 @@ class ViduS3DenseRefiner(nn.Module):
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Refiner requires BF16 activations")
         self.device = resolve_gpu_device(device)
+        validate_online_mxfp8(quant_config, self.device, "refiner")
+        projections = ViduProjections(quant_config, self.device, "refiner")
         if not is_accelerator_device(self.device):
             raise ValueError("Refiner requires a GPU or Ascend NPU device")
-        if quant_config is not None and (gemm_backend != "int8" or self.device.type != "npu"):
+        if quant_config is not None and gemm_backend != "int8":
             raise ValueError("Online MXFP8 requires an INT8 refiner checkpoint on Ascend NPU")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
@@ -166,9 +169,10 @@ class ViduS3DenseRefiner(nn.Module):
             )
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+        projections.check_overrides(name for name, layer in self.named_modules() if isinstance(layer, Int8Linear))
         load_weights(self, self.path)
         if quant_config is not None:
-            self._convert_int8_projections(ViduProjections(quant_config, self.device, "refiner"))
+            self._convert_int8_projections(projections)
         prepare_quantized_weights(self, self.device)
         precompute_device = precompute_adaln(
             self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype

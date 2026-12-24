@@ -32,6 +32,7 @@ from .layers import (
     ViduS3BackboneBlock,
     build_vidu_attention,
     precompute_adaln,
+    validate_online_mxfp8,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -104,6 +105,8 @@ class ViduS3DenseBackbone(nn.Module):
             raise ValueError("Vidu S3 online quantization requires BF16 backbone weights")
         self.task, self.gemm_backend = task, gemm_backend
         self.device = resolve_gpu_device(device)
+        validate_online_mxfp8(quant_config, self.device, "transformer")
+        projections = ViduProjections(quant_config, self.device, "transformer")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
         self.dtype = torch.bfloat16
@@ -181,7 +184,7 @@ class ViduS3DenseBackbone(nn.Module):
                     ffn,
                     avatar=avatar,
                     last=i == depth - 1,
-                    projections=ViduProjections(quant_config, self.device, f"transformer.vidu_blocks.{i}"),
+                    projections=projections.child(f"vidu_blocks.{i}"),
                     quantized=gemm_backend == "int8",
                     dtype=self.dtype,
                     cp_group=cp_group,
@@ -212,6 +215,7 @@ class ViduS3DenseBackbone(nn.Module):
             unused_checkpoint_keys.update(
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
+        projections.check_overrides()
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
         prepare_quantized_weights(self, self.device)
         precompute_device = precompute_adaln(

@@ -177,7 +177,7 @@ def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone)
     assert pipe.checkpoint.backbone.name == ("bf16" if backbone else "quantized")
     assert pipe.checkpoint.refiner.name == "quantized"
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
     monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: kwargs)
     kwargs = pipe.load_refiner()
     assert kwargs["gemm_backend"] == "int8"
@@ -194,13 +194,21 @@ def test_online_projection_overrides(od_config, monkeypatch, component, attr):
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     monkeypatch.setattr(layers, "ViduOnlineLinear", lambda *args, **kwargs: SimpleNamespace(**kwargs))
     prefix = f"{component}.vidu_blocks.0.self_attention"
-    od_config.quantization_config = build_quant_config({component: {"method": "mxfp8"}, f"{prefix}.x_qkv": None})
+    od_config.quantization_config = build_quant_config(
+        {component: {"method": "mxfp8"}, f"{prefix}.x_qkv": None, f"{component}.vidu_blocks.1": None}
+    )
     pipeline = ViduS3Pipeline(od_config=od_config)
-    projections = layers.ViduProjections(getattr(pipeline, attr), prefix=prefix)
-    excluded = projections.linear("x_qkv", torch.nn.Linear, 128, 384, dtype=torch.bfloat16)
-    enabled = projections.linear("x_proj", torch.nn.Linear, 128, 128, dtype=torch.bfloat16)
-    assert excluded.quant_config is None
-    assert enabled.quant_config.get_name() == "mxfp8"
+    projections = layers.ViduProjections(getattr(pipeline, attr), prefix=component)
+
+    def config_for(index, name):
+        attention = projections.child(f"vidu_blocks.{index}.self_attention")
+        return attention.linear(name, torch.nn.Linear, 128, 128, dtype=torch.bfloat16).quant_config
+
+    assert config_for(0, "x_qkv") is None
+    assert config_for(0, "x_proj").get_name() == "mxfp8"
+    assert config_for(1, "x_qkv") is None
+    assert config_for(10, "x_qkv").get_name() == "mxfp8"
+    projections.check_overrides()
 
 
 def test_online_refiner_child_does_not_inherit_global_default(od_config, monkeypatch):
@@ -214,6 +222,45 @@ def test_online_refiner_child_does_not_inherit_global_default(od_config, monkeyp
     refiner = ViduS3Pipeline(od_config=od_config).refiner_quant_config
     assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc1").get_name() == "mxfp8"
     assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc2") is None
+
+
+@pytest.mark.parametrize("key", ["backbone", "vae", "trans"])
+def test_online_rejects_unknown_component(od_config, key):
+    from vllm_omni.quantization import build_quant_config
+
+    od_config.quantization_config = build_quant_config({key: {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match=key):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_online_rejects_unmatched_refiner_prefix():
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.quantization import build_quant_config
+
+    config = build_quant_config({"refiner.vidu_blocks.1": {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match="refiner.vidu_blocks.1"):
+        ViduProjections(config, prefix="refiner").check_overrides(["vidu_blocks.10.x_mlp.linear_fc1"])
+
+
+@pytest.mark.parametrize(
+    "a5,spec,error",
+    [
+        (False, "mxfp8", "Ascend A5"),
+        (True, "fp8", "online MXFP8"),
+        (True, {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}, "online MXFP8"),
+    ],
+)
+def test_online_direct_construction_guards(monkeypatch, a5, spec, error):
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear, ViduS3MoEBackbone
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    config = build_quant_config(spec)
+    with pytest.raises(ValueError, match=error):
+        ViduS3MoEBackbone(quant_config=config, device="cpu")
+    with pytest.raises(ValueError, match=error):
+        ViduProjections(config).grouped("linear_fc1", GroupedBF16Linear, 2, 64, 64)
 
 
 def test_online_rejects_serialized_child(od_config, monkeypatch):
@@ -1619,6 +1666,9 @@ def test_vidu_s3_npu_uses_shared_attention_and_accepts_attention_config(tmp_path
 
         def is_out_of_tree(self) -> bool:
             return False
+
+        def get_attn_backend_impl_path(self, backend_name: str) -> str | None:
+            return None
 
         def resolve_diffusion_attn_backend(
             self, selected_backend, head_size, allow_trtllm_default=True, *, method="dense", implementation="auto"

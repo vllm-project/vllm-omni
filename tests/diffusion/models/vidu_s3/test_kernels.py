@@ -367,6 +367,13 @@ def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -
     assert rel_err < 0.05
 
 
+def _assert_mxfp8_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
+    actual, reference = actual.float().flatten(), reference.float().flatten()
+    assert torch.nn.functional.cosine_similarity(actual, reference, dim=0) > 0.995
+    rel_err = (actual - reference).norm() / reference.norm()
+    assert rel_err < 0.05
+
+
 @pytest.fixture(params=["ignored_layers", "prefix"])
 def online_config(request):
     from vllm_omni.quantization import build_quant_config
@@ -408,7 +415,11 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
         )
     proj = block.self_attention.x_qkv
     assert proj.weight.is_meta
-    weights = {key: torch.randn(value.shape, dtype=value.dtype) for key, value in block.state_dict().items()}
+    generator = torch.Generator().manual_seed(42)
+    weights = {
+        key: torch.randn(value.shape, dtype=value.dtype, generator=generator)
+        for key, value in block.state_dict().items()
+    }
     path = tmp_path / "model.safetensors"
     save_file(weights, path)
     load_weights(block, path)
@@ -417,12 +428,12 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
     assert block.self_attention.c_qkv.weight.dtype == torch.bfloat16
     torch.testing.assert_close(block.self_attention.c_qkv.weight.cpu(), weights["self_attention.c_qkv.weight"])
     assert block.x_adamod.modulate_proj.weight.dtype == torch.bfloat16
-    values = torch.randn(2, 7, 128, device=device, dtype=torch.bfloat16)
+    values = torch.randn(2, 7, 128, generator=generator, dtype=torch.bfloat16).to(device)
     reference = torch.nn.functional.linear(values, weights["self_attention.x_qkv.weight"].to(device))
     assert proj(values[:, :0]).shape == (2, 0, 384)
     actual = proj(values)
     assert actual.dtype == reference.dtype
-    assert torch.nn.functional.cosine_similarity(actual.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+    _assert_mxfp8_close(actual, reference)
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
@@ -460,7 +471,7 @@ def test_online_refiner_converts_groupwise_weights(device, monkeypatch, online_c
     assert fc1(x[:, :0]).shape == (2, 0, 512)
     result = fc1(x)
     reference = torch.nn.functional.linear(x, expected[0].to(device))
-    assert torch.nn.functional.cosine_similarity(result.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+    _assert_mxfp8_close(result, reference)
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
@@ -479,8 +490,10 @@ def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
         experts = GroupedMLP(3, 480, 128, quantized=False, projections=ViduProjections(config, device, prefix))
     experts.linear_fc1.tp_partition, experts.linear_fc2.tp_partition = "column", "row"
     assert experts.linear_fc1.weight.is_meta
+    generator = torch.Generator().manual_seed(42)
     weights = {
-        key: torch.randn((2, *value.shape), dtype=value.dtype) * 0.05 for key, value in experts.state_dict().items()
+        key: torch.randn((2, *value.shape), dtype=value.dtype, generator=generator) * 0.05
+        for key, value in experts.state_dict().items()
     }
     path = tmp_path / "model.safetensors"
     save_file(weights, path)
@@ -489,7 +502,7 @@ def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
     assert isinstance(experts.linear_fc2, GroupedBF16Linear)
     torch.testing.assert_close(experts.linear_fc2.weight, weights["linear_fc2.weight"][1])
     assert experts.linear_fc1.weight.dtype == torch.float8_e4m3fn
-    x = torch.randn(4, 480, dtype=torch.bfloat16, device=device)
+    x = torch.randn(4, 480, generator=generator, dtype=torch.bfloat16).to(device)
     routing = SimpleNamespace(
         token_indices=torch.tensor([3, 1, 0, 1, 2], device=device),
         row_offsets=torch.tensor([0, 2, 2, 5], device=device),
@@ -497,7 +510,7 @@ def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
     ordered = x.index_select(0, routing.token_indices)
     reference = torch.cat((ordered[:2] @ source[0], ordered[2:] @ source[2]))
     actual = experts.linear_fc1(x, routing, gather=True)
-    assert torch.nn.functional.cosine_similarity(actual.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+    _assert_mxfp8_close(actual, reference)
     assert experts.linear_fc1(x[:0], routing).shape == (0, 128)
 
 

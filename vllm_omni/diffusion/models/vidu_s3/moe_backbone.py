@@ -34,6 +34,7 @@ from .layers import (
     W4A8Linear,
     build_vidu_attention,
     precompute_adaln,
+    validate_online_mxfp8,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -79,6 +80,8 @@ class ViduS3MoEBackbone(nn.Module):
             raise ValueError("Pro requires BF16 activations")
         self.task, self.dtype = task, torch.bfloat16
         self.device = resolve_gpu_device(device)
+        validate_online_mxfp8(quant_config, self.device, "transformer")
+        projections = ViduProjections(quant_config, self.device, "transformer")
         avatar = task == "avatar"
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
@@ -166,13 +169,14 @@ class ViduS3MoEBackbone(nn.Module):
                     quantized=backend == "w4a8",
                     first=i == 0,
                     last=i == depth - 1,
-                    projections=ViduProjections(quant_config, self.device, f"transformer.vidu_blocks.{i}"),
+                    projections=projections.child(f"vidu_blocks.{i}"),
                     tp_group=tp_group,
                 )
                 for i in range(depth)
             )
             self.final_layer = FinalLayer(hidden, config["video_channels"], norm=RMSNorm(hidden, affine=False))
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
+        projections.check_overrides()
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
         prepare_quantized_weights(self, self.device, path=self.path, tp_rank=tp_rank, tp_size=tp_size)
 

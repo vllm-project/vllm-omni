@@ -320,6 +320,7 @@ def test_component_config_routing():
     assert config.resolve("transformer.blocks.0.attn") is fp8
     assert config.resolve("vae.encoder.conv_in") is None
     assert config.resolve("unknown.layer") is None
+    assert config.resolve("transformer_2.blocks.0") is None
 
 
 def test_component_config_with_default():

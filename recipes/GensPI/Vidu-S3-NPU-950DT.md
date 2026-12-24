@@ -81,6 +81,9 @@ this conversion.
 
 ### Override individual projections
 
+Prefixes match complete path segments. For example, `vidu_blocks.1` does
+not select `vidu_blocks.10`. Unknown active components and overrides that
+match no supported projection in the selected variant raise an error.
 The longest matching prefix wins. For example, this configuration keeps
 the first video QKV projection in each component at BF16 and quantizes
 its sibling output projection to MXFP8.

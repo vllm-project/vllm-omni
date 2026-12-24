@@ -109,7 +109,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
-from .layers import enable_fp8_linear, enable_sm90_int8
+from .layers import enable_fp8_linear, enable_sm90_int8, validate_online_mxfp8
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -210,15 +210,9 @@ def _projection_quant_config(
     if root is None and all(value is None for value in children.values()):
         return None
 
-    from vllm_omni.platforms.npu import is_a5
-    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
-
-    if not is_a5(device):
-        raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
-    for prefix, value in {component: root, **children}.items():
-        if value is not None and (not isinstance(value, DiffusionMXFP8Config) or value.is_checkpoint_mxfp8_serialized):
-            raise ValueError(f"Vidu S3 {prefix} expects online MXFP8")
-    return ComponentQuantizationConfig(children, default_config=root) if children else root
+    scoped = ComponentQuantizationConfig(children, default_config=root) if children else root
+    validate_online_mxfp8(scoped, device, component)
+    return scoped
 
 
 def resolve_avatar_dac_device(
@@ -381,6 +375,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
         self.revision = od_config.revision
         quant_config = od_config.quantization_config
+        if isinstance(quant_config, ComponentQuantizationConfig):
+            for key, value in quant_config.component_configs.items():
+                if value is not None and key.partition(".")[0] not in ("transformer", "refiner"):
+                    raise ValueError(f"Unsupported Vidu S3 quantization component {key!r}. Use transformer or refiner.")
         self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
         self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
         backbone_precision = cfg.get("backbone_precision")
