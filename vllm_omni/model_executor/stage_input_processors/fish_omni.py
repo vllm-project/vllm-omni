@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.errors import OmniClientError
 
 SEMANTIC_BEGIN_ID = 248099
 CODEBOOK_SIZE = 4096
@@ -98,7 +99,7 @@ def fish_omni_to_dac_decoder_async_chunk_batch(
     pooling_outputs: list[Any],
     requests: list[Any],
     is_finished: list[bool],
-) -> list[OmniPayloadStruct | None]:
+) -> list[OmniPayloadStruct | OmniClientError | None]:
     """One model step of :func:`fish_omni_to_dac_decoder_async_chunk`, in request order.
 
     The step's frames are validated in one NumPy pass instead of one small
@@ -124,10 +125,13 @@ def fish_omni_to_dac_decoder_async_chunk_batch(
                 mask = keep[offset : offset + count]
                 rows[index] = stacked[offset : offset + count][mask, 1:] if any(mask) else None
             offset += count
-    return [
-        _advance(transfer_manager, _request_id(request), rows[index], bool(is_finished[index]))
-        for index, request in enumerate(requests)
-    ]
+    payloads: list[OmniPayloadStruct | OmniClientError | None] = []
+    for index, request in enumerate(requests):
+        try:
+            payloads.append(_advance(transfer_manager, _request_id(request), rows[index], bool(is_finished[index])))
+        except OmniClientError as exc:
+            payloads.append(exc)
+    return payloads
 
 
 def _advance(
@@ -154,7 +158,7 @@ def _advance(
         # decode again.
         return OmniPayloadStruct(
             codes=CodesStruct(audio=torch.empty((NUM_CODEBOOKS, 0), dtype=torch.long)),
-            meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
+            meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool), next_stage_prompt_ids=[]),
         )
     end = total if finished else emitted + window
     context = min(emitted, left_context)
@@ -182,14 +186,11 @@ def _advance(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             left_context_size=context,
+            next_stage_prompt_ids=[0],
             chunk_seq=seq,
             finished=torch.tensor(done, dtype=torch.bool),
         ),
     )
 
-
-# Per-step saves (OmniChunkTransferAdapter.save_async_batch) skip the request
-# snapshot: this batch form reads only request ids and the finish flags given.
-fish_omni_to_dac_decoder_async_chunk_batch.per_step_batch = True  # type: ignore[attr-defined]
 
 __all__ = ["fish_omni_to_dac_decoder_async_chunk", "fish_omni_to_dac_decoder_async_chunk_batch"]

@@ -22,7 +22,7 @@ from vllm_omni.attention.fish_kvcache_backend import (
     attach_fish_kvcache_seq_lens_upper_bound_mrv2,
     prewarm_fish_kvcache_attn_capture_workspaces,
 )
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 class FishSpeechModelState(OmniModelState):

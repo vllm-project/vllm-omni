@@ -125,7 +125,7 @@ def test_eager_text_step_is_cached_in_the_embedding_dtype():
 @pytest.mark.parametrize("for_capture", [False, True])
 def test_mrv2_state_hands_the_batch_bound_to_fish_attention(monkeypatch, for_capture):
     from vllm_omni.model_executor.models.fish_speech.model_state import FishSpeechModelState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
     calls = []
@@ -150,7 +150,7 @@ def test_mrv2_state_hands_the_batch_bound_to_fish_attention(monkeypatch, for_cap
 def test_fast_ar_buffers_are_stable_before_and_after_graph_capture(monkeypatch, sizes):
     from vllm_omni.model_executor.models.fish_speech import model_state
     from vllm_omni.model_executor.models.fish_speech.fish_speech_fast_ar import FishSpeechFastAR
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = _model()
     fast = object.__new__(FishSpeechFastAR)

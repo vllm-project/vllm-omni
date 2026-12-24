@@ -233,7 +233,8 @@ def slow_ar_to_dac_decoder_async_chunk(
     # a single placeholder token and consumes the real codes from runtime info.
     stacked_frames = torch.stack(window_frames, dim=0)
     codes_qf = stacked_frames.transpose(0, 1).contiguous()
-    if _use_tensor_code_payload(transfer_manager):
+    tensor_payload = _use_tensor_code_payload(transfer_manager)
+    if tensor_payload:
         code_predictor_codes = codes_qf
     else:
         code_predictor_codes = codes_qf.reshape(-1)
@@ -244,6 +245,7 @@ def slow_ar_to_dac_decoder_async_chunk(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=MetaStruct(
             left_context_size=left_context_size,
+            next_stage_prompt_ids=[0] if tensor_payload else None,
             finished=torch.tensor(finished, dtype=torch.bool),
         ),
     )

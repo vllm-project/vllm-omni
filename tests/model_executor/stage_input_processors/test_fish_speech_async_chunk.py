@@ -92,6 +92,7 @@ def test_slow_ar_to_dac_async_chunk_can_emit_tensor_codes():
     assert audio_codes.dtype == torch.long
     assert torch.equal(audio_codes, torch.tensor([[1, 4], [2, 5], [3, 6]], dtype=torch.long))
     assert payload.meta.left_context_size == 0
+    assert payload.meta.next_stage_prompt_ids == [0]
 
 
 def test_slow_ar_to_dac_async_chunk_uses_valid_mask_for_zero_codes():
@@ -139,6 +140,7 @@ def test_slow_ar_to_dac_async_chunk_keeps_flat_codes_by_default():
 
     assert payload is not None
     assert torch.equal(payload.codes.audio, torch.tensor([1, 3, 2, 4], dtype=torch.long))
+    assert payload.meta.next_stage_prompt_ids is None
 
 
 def test_qwen3_style_single_initial_chunk_only_emits_first_chunk_early():
@@ -336,7 +338,7 @@ def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows(chunk_f
 
     tm = _make_transfer_manager(tensor_payload=True, chunk_frames=chunk_frames, left_context=25, initial_chunk_frames=4)
     request = _make_request()
-    adapter = DefaultSchedulingMetadataAdapter(window_codes_as_placeholder=True)
+    adapter = DefaultSchedulingMetadataAdapter()
     decoder = FishSpeechDACDecoder(vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="test")))
     decoder._codec = SimpleNamespace(decode=lambda codes: codes[:, :1].repeat_interleave(2, dim=-1))
 

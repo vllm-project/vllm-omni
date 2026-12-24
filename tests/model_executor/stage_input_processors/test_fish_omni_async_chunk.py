@@ -107,7 +107,10 @@ def test_native_mrv2_schedules_one_placeholder_token_per_window():
 def test_native_mrv2_window_placeholder_overrides_next_stage_prompt_len():
     # The coordinator applies the resize first and the prompt ids last, so a window sent with
     # meta.next_stage_prompt_len is still one token. Fish producers do not set that field.
-    payload = {"codes": {"audio": torch.zeros((10, 96), dtype=torch.long)}, "meta": {"next_stage_prompt_len": 960}}
+    payload = {
+        "codes": {"audio": torch.zeros((10, 96), dtype=torch.long)},
+        "meta": {"next_stage_prompt_len": 960, "next_stage_prompt_ids": [0]},
+    }
     assert _native_prompt(payload) == ([0], False)
 
 
