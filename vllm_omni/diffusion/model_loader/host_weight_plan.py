@@ -103,6 +103,15 @@ def has_online_quantization(model: nn.Module) -> bool:
     return any(getattr(getattr(module, "quant_method", None), "uses_meta_device", False) for module in model.modules())
 
 
+def _has_int8_convrot_quantization(model: nn.Module) -> bool:
+    """Whether direct mmap would skip required ConvRot finalization."""
+    from vllm_omni.quantization.int8_convrot_config import (
+        Int8ConvRotLinearMethod,
+    )
+
+    return any(isinstance(getattr(module, "quant_method", None), Int8ConvRotLinearMethod) for module in model.modules())
+
+
 def _resolve_source_root(source: object, allow_patterns: Sequence[str] | None) -> str:
     source_root = os.fspath(getattr(source, "model_or_path"))
     subfolder = getattr(source, "subfolder", None)
@@ -493,6 +502,11 @@ def build_checkpoint_binding_plan(
         # tensors while load_weights() streams them. A direct-mmap plan would
         # install the base checkpoint and silently skip that fusion.
         return HostWeightPlanResult(None, "load-time weight fusion requires the ordinary loader")
+    if _has_int8_convrot_quantization(pipeline):
+        return HostWeightPlanResult(
+            None,
+            "INT8 ConvRot requires the ordinary loader to run quantization post-processing",
+        )
 
     adapter = get_direct_mmap_adapter(pipeline)
     component_modules = tuple(dit_modules) + tuple(encoder_modules)

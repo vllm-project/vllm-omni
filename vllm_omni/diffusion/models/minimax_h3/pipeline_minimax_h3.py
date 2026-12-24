@@ -143,6 +143,11 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .comfy_checkpoint import (
+    MiniMaxH3ComfyCheckpoint,
+    inspect_comfy_checkpoint,
+    resolve_comfy_checkpoint_path,
+)
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -306,6 +311,22 @@ MINIMAX_H3_DIFFUSION_DOWNLOAD_PATTERNS = {
 }
 
 
+def _validate_int8_convrot_override_pair(
+    transformer_override: bool,
+    transformer_quant_config: QuantizationConfig | None,
+) -> None:
+    uses_int8_convrot = transformer_quant_config is not None and transformer_quant_config.get_name() == "int8_convrot"
+    if transformer_override and not uses_int8_convrot:
+        raise ValueError(
+            "A Comfy INT8 ConvRot transformer checkpoint requires component quantization "
+            '`{"transformer":{"method":"int8_convrot"}}`.'
+        )
+    if uses_int8_convrot and not transformer_override:
+        raise ValueError(
+            'MiniMax-H3 int8_convrot quantization requires a validated Comfy checkpoint in model_paths["transformer"].'
+        )
+
+
 def _resolve_minimax_h3_text_encoder_quant_config(
     quant_config: QuantizationConfig | None,
 ) -> QuantizationConfig | None:
@@ -326,13 +347,26 @@ def _resolve_minimax_h3_model_root(
     partition: str,
     *,
     load_text_encoder: bool,
+    skip_transformer: bool = False,
 ) -> Path:
+    if skip_transformer and is_minimax_h3_modular(model, revision):
+        # FastH3 modular releases replace the whole native transformer.
+        raise ValueError("A MiniMax-H3 transformer override requires a native FL2VA/Ref2VA release, not FastH3.")
     path = Path(model)
     if path.is_dir():
         if path.name in {"FL2VA", "Ref2VA"}:
             return path.parent
         return path
-    if is_minimax_h3_modular(model, revision):
+    if skip_transformer:
+        if partition == "combined":
+            raise ValueError("A MiniMax-H3 transformer override does not support combined mode.")
+        prefix = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}[partition]
+        components = ["model_index.json"]
+        if load_text_encoder:
+            components.extend(["tokenizer/**", "processor/**", "text_encoder/**"])
+        components.extend(["transformer/config.json", "video_vae/**", "audio_vae/**"])
+        allow_patterns = [f"{prefix}/{component}" for component in components]
+    elif is_minimax_h3_modular(model, revision):
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
         component = minimax_h3_transformer_subfolder(model=model, revision=revision)
@@ -417,6 +451,9 @@ def resolve_minimax_h3_diffusion_model_path(
     model: str,
     revision: str | None,
     task_type: str | None,
+    *,
+    model_paths: Mapping[str, str] | None = None,
+    use_hsdp: bool | None = None,
 ) -> str:
     """Resolve a repository root or Hub ID to its startup partition."""
     partition = (
@@ -424,11 +461,15 @@ def resolve_minimax_h3_diffusion_model_path(
         if str(task_type or "").lower() == "combined"
         else resolve_minimax_h3_partition(model, task_type, auto_partition="fl2va")
     )
+    transformer_override = bool(model_paths and model_paths.get("transformer"))
+    if transformer_override and use_hsdp:
+        raise ValueError("MiniMax-H3 INT8 ConvRot currently supports tensor parallelism, not HSDP/FSDP.")
     model_root = _resolve_minimax_h3_model_root(
         model,
         revision,
         partition,
         load_text_encoder=False,
+        skip_transformer=transformer_override,
     )
     if is_minimax_h3_modular(str(model_root), revision):
         return str(model_root)
@@ -1476,11 +1517,15 @@ class MiniMaxH3Pipeline(
         self._turbo_lora_specs: dict[int, TurboSpec] = {}
         self._native_lora_specs: dict[int, NativeDistilledLoRASpec] = {}
         self._lora_manager_ref = None
+        transformer_override = (getattr(od_config, "model_paths", None) or {}).get("transformer")
+        if transformer_override and bool(getattr(self.parallel_config, "use_hsdp", False)):
+            raise ValueError("MiniMax-H3 INT8 ConvRot currently supports tensor parallelism, not HSDP/FSDP.")
         model_root = _resolve_minimax_h3_model_root(
             str(od_config.model),
             od_config.revision,
             self.partition,
             load_text_encoder=self.load_text_encoder,
+            skip_transformer=bool(transformer_override),
         )
         if modular:
             model_path = model_root
@@ -1579,15 +1624,47 @@ class MiniMaxH3Pipeline(
             if self._transformer_checkpoint is not None
             else model_path / transformer_component
         )
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
-                subfolder=None if self._transformer_checkpoint is not None else transformer_component,
-                revision=None if self._transformer_checkpoint is not None else od_config.revision,
-                prefix="transformer.",
-                fall_back_to_pt=False,
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        _validate_int8_convrot_override_pair(
+            bool(transformer_override),
+            requested_quant_config,
+        )
+        transformer_checkpoint: MiniMaxH3ComfyCheckpoint | None = None
+        if transformer_override:
+            if self.partition == "combined":
+                raise ValueError(
+                    "A Comfy MiniMax-H3 transformer override currently supports one partition at a time; "
+                    "start FL2VA or Ref2VA instead of combined mode."
+                )
+            checkpoint_path = resolve_comfy_checkpoint_path(transformer_override)
+            transformer_checkpoint = inspect_comfy_checkpoint(
+                checkpoint_path,
+                expected_partition=expected_partition,
             )
-        ]
+            configure_layers = getattr(requested_quant_config, "configure_layers", None)
+            if configure_layers is None:
+                raise TypeError("The active int8_convrot config cannot consume checkpoint layer metadata.")
+            configure_layers(transformer_checkpoint.layer_configs)
+            self.weights_sources = [
+                DiffusersPipelineLoader.ComponentSource(
+                    model_or_path=str(checkpoint_path.parent),
+                    subfolder=None,
+                    revision=None,
+                    prefix="transformer.",
+                    fall_back_to_pt=False,
+                    allow_patterns_overrides=[checkpoint_path.name],
+                )
+            ]
+        else:
+            self.weights_sources = [
+                DiffusersPipelineLoader.ComponentSource(
+                    model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
+                    subfolder=None if self._transformer_checkpoint is not None else transformer_component,
+                    revision=None if self._transformer_checkpoint is not None else od_config.revision,
+                    prefix="transformer.",
+                    fall_back_to_pt=False,
+                )
+            ]
         if control_path:
             self.weights_sources.append(
                 DiffusersPipelineLoader.ComponentSource(
@@ -1611,13 +1688,12 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
         quantization_disabled = (
             isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
         transformer_quant_config = resolve_h3_transformer_quant_config(
             requested_quant_config,
-            read_transformer_quant_metadata(transformer_path),
+            None if transformer_checkpoint is not None else read_transformer_quant_metadata(transformer_path),
             diffusers_weights=modular,
             runtime_lora=bool(od_config.lora_path),
             require_dense=bool(control_path),
@@ -1691,11 +1767,16 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
+        transformer_kwargs: dict[str, Any] = {
+            "diffusers_weights": offline_transformer.diffusers_weights if offline_transformer is not None else modular,
+        }
+        if transformer_checkpoint is not None:
+            transformer_kwargs["arch_overrides"] = transformer_checkpoint.arch_overrides
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
-                diffusers_weights=offline_transformer.diffusers_weights if offline_transformer is not None else modular,
+                **transformer_kwargs,
             )
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if offline_transformer is not None:
@@ -1742,6 +1823,12 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
+        if transformer_checkpoint is not None and (
+            self._vdn is not None or self._fasth3 is not None or self._regenerate is not None
+        ):
+            raise ValueError(
+                "FastH3/VDN-H3/Regenerate weight deltas cannot be fused into rotated INT8 ConvRot weights."
+            )
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
