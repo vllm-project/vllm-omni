@@ -487,10 +487,17 @@ async def test_server_and_semantic_detectors_share_the_realtime_append_path() ->
 
 
 @pytest.mark.asyncio
-async def test_server_vad_unavailable_clears_detector_and_rejects_append() -> None:
+@pytest.mark.parametrize(
+    ("kind", "detector", "message"),
+    [
+        ("server_vad", _UnavailableTurnDetector, "fake VAD backend is unavailable"),
+        ("semantic_vad", _UnavailableSemanticTurnDetector, "fake Smart Turn backend is unavailable"),
+    ],
+)
+async def test_unavailable_vad_clears_detector_and_rejects_append(kind, detector, message) -> None:
     websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _UnavailableTurnDetector(TurnDetectionConfig())
+    connection._turn_detector = detector(TurnDetectionConfig(type=kind))
     connection._speech_item_id = "item_existing"
 
     await connection._handle_audio_append(_audio_event(b"\x00\x00"))
@@ -500,30 +507,8 @@ async def test_server_vad_unavailable_clears_detector_and_rejects_append() -> No
     assert events[0]["type"] == "error"
     assert events[0]["error"] == {
         "type": "invalid_request_error",
-        "code": "server_vad_unavailable",
-        "message": "fake VAD backend is unavailable",
-    }
-    assert connection._turn_detector is None
-    assert connection._speech_item_id is None
-    assert connection.session.input_audio_buffer == bytearray()
-
-
-@pytest.mark.asyncio
-async def test_semantic_vad_unavailable_clears_detector_and_rejects_append() -> None:
-    websocket = ScriptedWebSocket()
-    connection = _make_connection(websocket)
-    connection._turn_detector = _UnavailableSemanticTurnDetector(TurnDetectionConfig(type="semantic_vad"))
-    connection._speech_item_id = "item_existing"
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x00"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert len(events) == 1
-    assert events[0]["type"] == "error"
-    assert events[0]["error"] == {
-        "type": "invalid_request_error",
-        "code": "semantic_vad_unavailable",
-        "message": "fake Smart Turn backend is unavailable",
+        "code": f"{kind}_unavailable",
+        "message": message,
     }
     assert connection._turn_detector is None
     assert connection._speech_item_id is None
@@ -553,10 +538,11 @@ async def test_server_vad_speech_started_interrupts_active_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_vad_coalesced_stop_restart_without_item_stays_open_until_later_stop() -> None:
+@pytest.mark.parametrize("open_item", [False, True], ids=["new", "open"])
+async def test_server_vad_coalesced_stop_restart_stays_open_until_later_stop(mocker, open_item) -> None:
     websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = FakeTurnDetector(
+    detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=True,
@@ -579,83 +565,25 @@ async def test_server_vad_coalesced_stop_restart_without_item_stays_open_until_l
         ],
         config=TurnDetectionConfig(interrupt_response=True),
     )
-    cancellations = []
-
-    async def _cancel_active_response() -> None:
-        cancellations.append(True)
-
-    connection._cancel_active_response = _cancel_active_response
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x00"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == ["input_audio_buffer.speech_started"]
-    started = events[0]
-    item_id = started["item_id"]
-    assert connection._speech_item_id == item_id
-    assert connection.session.input_audio_buffer == bytearray(b"\x00\x00")
-    assert cancellations == [True]
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x40"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == [
-        "input_audio_buffer.speech_started",
-        "input_audio_buffer.speech_stopped",
-        "input_audio_buffer.committed",
-        "conversation.item.added",
-        "conversation.item.done",
-    ]
-    stopped, committed = events[1:3]
-    assert stopped["item_id"] == committed["item_id"] == item_id
-    assert stopped["audio_end_ms"] == 500
-    assert connection.session.items[0].id == item_id
-    assert connection.session.input_audio_buffer == bytearray()
-    assert connection._speech_item_id is None
-    assert cancellations == [True]
-
-
-@pytest.mark.asyncio
-async def test_server_vad_coalesced_stop_restart_with_open_item_stays_open_until_later_stop() -> None:
-    websocket = ScriptedWebSocket()
-    connection = _make_connection(websocket)
-    detector = FakeTurnDetector(
-        [
-            _speech_started_result(),
-            TurnDetectionResult(
-                is_speech=True,
-                speech_active=True,
-                speech_started=True,
-                speech_stopped=True,
-                speech_probability=0.9,
-                audio_start_ms=300,
-                audio_end_ms=200,
-            ),
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                speech_probability=0.1,
-                audio_end_ms=500,
-                should_commit=True,
-                create_response=False,
-            ),
-        ]
-    )
     connection._turn_detector = detector
+    cancel = mocker.patch.object(connection, "_cancel_active_response", new_callable=mocker.AsyncMock)
+    if open_item:
+        detector.results.insert(0, _speech_started_result())
 
     await connection._handle_audio_append(_audio_event(b"\x00\x00"))
     started = json.loads(websocket.messages[0])
     assert started["type"] == "input_audio_buffer.speech_started"
     item_id = started["item_id"]
     assert connection._speech_item_id == item_id
+    expected = b"\x00\x00"
+    if open_item:
+        await connection._handle_audio_append(_audio_event(b"\x00\x20"))
+        expected += b"\x00\x20"
 
-    await connection._handle_audio_append(_audio_event(b"\x00\x20"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == ["input_audio_buffer.speech_started"]
+    assert len(websocket.messages) == 1
     assert connection._speech_item_id == item_id
-    assert connection.session.input_audio_buffer == bytearray(b"\x00\x00\x00\x20")
+    assert connection.session.input_audio_buffer == expected
+    cancel.assert_awaited_once_with()
 
     await connection._handle_audio_append(_audio_event(b"\x00\x40"))
 
@@ -674,6 +602,7 @@ async def test_server_vad_coalesced_stop_restart_with_open_item_stays_open_until
     assert connection.session.input_audio_buffer == bytearray()
     assert connection._speech_item_id is None
     assert detector.reset_count == 1
+    cancel.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
