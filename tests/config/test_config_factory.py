@@ -2162,8 +2162,21 @@ stages:
         [
             ({}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_1_enable_distributed_layerwise_offload": False}, [], []),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_layerwise_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_submodule_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
             ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_layerwise_offload": False}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_submodule_offload": False}, ["vae", "text_encoder"], []),
             (
                 {"stage_2_diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
                 ["vae", "text_encoder"],
@@ -2210,7 +2223,11 @@ stages:
             assert decoder.diffusion_config.diffusion_offload_config == overrides["stage_2_diffusion_offload_config"]
             assert "_h3_staged_components" not in decoder.diffusion_config.additional_config
         if "stage_2_enable_layerwise_offload" in overrides:
-            assert decoder.diffusion_config.enable_layerwise_offload
+            assert decoder.diffusion_config.enable_layerwise_offload is overrides["stage_2_enable_layerwise_offload"]
+        assert decoder.diffusion_config.pin_cpu_memory is overrides.get("stage_2_pin_cpu_memory", True)
+        for field in ("enable_distributed_layerwise_offload", "enable_layerwise_offload", "enable_submodule_offload"):
+            if f"stage_1_{field}" in overrides:
+                assert getattr(dit.diffusion_config, field) is overrides[f"stage_1_{field}"]
         if "stage_1_diffusion_offload_config" in overrides:
             assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
         assert not decoder.diffusion_config.enable_distributed_layerwise_offload
