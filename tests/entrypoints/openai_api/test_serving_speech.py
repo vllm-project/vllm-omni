@@ -69,6 +69,7 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _audio_format_headers,
     _coerce_sample_rate,
 )
+from vllm_omni.entrypoints.openai.speech import voices
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
     PreparedRequest,
@@ -1289,7 +1290,7 @@ class TestSpeechAPI:
 
     def test_upload_voice_unrecognized_payload_skips_vllm_loader(self, client, real_audio_decoder, mocker):
         """Only AAC/WebM/MP4 content falls through to the vLLM loader after soundfile fails."""
-        loader = mocker.patch.object(serving_speech_module, "AudioMediaIO")
+        loader = mocker.patch.object(voices, "AudioMediaIO")
         files = {"audio_sample": ("ref.aac", b"ffconcat version 1.0\nfile ref.wav\n", "audio/aac")}
         response = client.post("/v1/audio/voices", files=files, data={"consent": "c1", "name": "text_payload"})
         assert response.status_code == 400
@@ -3949,8 +3950,6 @@ class TestTTSMethods:
     def test_get_uploaded_audio_data(self, speech_server, mocker: MockerFixture):
         """Returns a data URL by loading audio via safetensors + re-encoding WAV."""
         mocker.patch("pathlib.Path.exists", return_value=True)
-        mocker.patch("soundfile.write")
-        mocker.patch("base64.b64encode", return_value=b"ZmFrZWF1ZGlv")
         mock_ctx = mocker.MagicMock()
         mock_ctx.keys.return_value = ["audio"]
         mock_ctx.get_tensor.return_value = torch.zeros(88200)
@@ -3969,7 +3968,10 @@ class TestTTSMethods:
             }
         }
         result = speech_server._get_uploaded_audio_data("test_voice")
-        assert result == "data:audio/wav;base64,ZmFrZWF1ZGlv"
+        assert result is not None and result.startswith("data:audio/wav;base64,")
+        samples, rate = _REAL_SF_READ(io.BytesIO(base64.b64decode(result.split(",", 1)[1], validate=True)))
+        assert rate == 44100 and samples.shape == (88200,)
+        assert not samples.any()
 
     def test_get_uploaded_audio_data_missing_file(self, speech_server, mocker: MockerFixture):
         """Test _get_uploaded_audio_data when file is missing."""
