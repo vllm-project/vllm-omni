@@ -2505,13 +2505,9 @@ async def generate_images(
 def _validate_image_generation_request(request: ImageGenerationRequest, raw_request: Request):
     if "x2i" not in raw_request.app.state.supported_tasks:
         raise HTTPException(503, "The model does not support image generation")
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, request.model)
     if request.model == "auto":
         request.model = None
-    if request.model is not None and request.model != model_name:
-        raise HTTPException(
-            400, f"Model mismatch: request specifies '{request.model}' but server is running '{model_name}'."
-        )
     return engine_client, model_name, stage_configs
 
 
@@ -2855,14 +2851,7 @@ async def edit_images(
 
     # 1. get engine and model
     request_timestamp = float(getattr(raw_request.state, "request_timestamp", time.time()))
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model == "auto":
-        model = None
-    if model is not None and model != model_name:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=(f"Model mismatch: request specifies '{model}' but server is running '{model_name}'."),
-        )
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, model)
     # 2. get output format & compression
     output_format = _choose_output_format(output_format, background)
     if response_format != "b64_json":
@@ -3149,6 +3138,48 @@ async def edit_images(
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Image edit failed: {str(e)}")
 
 
+def _media_analysis_error(raw_request: Request, exc: Exception, operation: str) -> JSONResponse:
+    if isinstance(exc, (EngineGenerateError, EngineDeadError)):
+        return _create_engine_error_json_response(raw_request, exc)
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, OmniClientError):
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+    logger.exception("%s failed: %s", operation, exc)
+    raise HTTPException(
+        status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"{operation} failed: {exc}"
+    ) from exc
+
+
+@asynccontextmanager
+async def _video_analysis_result(
+    engine_client: EngineClient | AsyncOmni,
+    stage_configs: list[object],
+    request_id: str,
+    video: UploadFile,
+    *,
+    max_bytes: int,
+    extra_args: dict[str, object],
+    prompt: str = "",
+) -> AsyncIterator[object]:
+    """Keep the uploaded file available through generation and response encoding."""
+    suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
+    path = await _persist_uploaded_reference(video, field_name="video", suffix=suffix, max_bytes=max_bytes)
+    try:
+        yield await _generate_with_async_omni(
+            engine_client=engine_client,
+            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
+            stage_configs=stage_configs,
+            prompt=OmniTextPrompt(prompt=prompt, multi_modal_data={"video": path}),
+            request_id=request_id,
+        )
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+
+
 @router.post(
     "/v1/images/segmentations",
     response_model=None,
@@ -3172,12 +3203,7 @@ async def segment_image(
     model: str | None = Form(None),
 ) -> ImageSegmentationResponse:
     """Segment every instance of a text and/or exemplar-box concept in one image."""
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
-        )
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, model)
     if not _supports_segmentation(raw_request, engine_client):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -3221,19 +3247,8 @@ async def segment_image(
             mask_format=mask_format,
             data=_extract_segmentation_instances(result, mask_format),
         )
-    except (EngineGenerateError, EngineDeadError) as exc:
-        return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
-        raise
-    except OmniClientError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
-    except Exception as e:
-        logger.exception("Image segmentation failed: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Image segmentation failed: {e}"
-        ) from e
+    except Exception as exc:
+        return _media_analysis_error(raw_request, exc, "Image segmentation")
 
 
 @router.post(
@@ -3256,12 +3271,7 @@ async def segment_video(
     model: str | None = Form(None),
 ) -> Response:
     """Track every instance of one or more text concepts through a video."""
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
-        )
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, model)
     if not supports_video_segmentation(raw_request, engine_client):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -3272,43 +3282,24 @@ async def segment_video(
     extra_prompts = _parse_json_list_form(prompts, "prompts")
     if not prompt.strip() and not extra_prompts:
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail="Provide a text 'prompt'.")
-    path = None
     try:
         request_id = f"vid_seg-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
-        suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
-        path = await _persist_uploaded_reference(
-            video, field_name="video", suffix=suffix, max_bytes=VIDEO_SEGMENTATION_MAX_BYTES
-        )
-        omni_prompt = OmniTextPrompt(prompt=prompt.strip(), multi_modal_data={"video": path})
-        extra_args: dict[str, Any] = {"prompts": extra_prompts} if extra_prompts else {}
-        result = await _generate_with_async_omni(
-            engine_client=engine_client,
-            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
-            stage_configs=stage_configs,
-            prompt=omni_prompt,
-            request_id=request_id,
-        )
-        payload = extract_video_segmentation(result)
-        # Build and serialize off the event loop: a long video's response can be tens of MB.
-        body = await asyncio.to_thread(render_video_segmentation_response, payload, model_name, mask_video)
-        return Response(content=body, media_type="application/json")
-    except (EngineGenerateError, EngineDeadError) as exc:
-        return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
-        raise
-    except OmniClientError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
-    except Exception as e:
-        logger.exception("Video segmentation failed: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Video segmentation failed: {e}"
-        ) from e
-    finally:
-        if path is not None and os.path.exists(path):
-            os.unlink(path)
+        extra_args: dict[str, object] = {"prompts": extra_prompts} if extra_prompts else {}
+        async with _video_analysis_result(
+            engine_client,
+            stage_configs,
+            request_id,
+            video,
+            max_bytes=VIDEO_SEGMENTATION_MAX_BYTES,
+            extra_args=extra_args,
+            prompt=prompt.strip(),
+        ) as result:
+            payload = extract_video_segmentation(result)
+            body = await asyncio.to_thread(render_video_segmentation_response, payload, model_name, mask_video)
+            return Response(content=body, media_type="application/json")
+    except Exception as exc:
+        return _media_analysis_error(raw_request, exc, "Video segmentation")
 
 
 @router.post(
@@ -3357,12 +3348,7 @@ async def estimate_video_depth(
             support, a missing upload, an unknown colormap or a request the
             pipeline rejects; 500 for other failures.
     """
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
-        )
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, model)
     if not supports_video_depth(raw_request, engine_client):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -3375,44 +3361,20 @@ async def estimate_video_depth(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"colormap must be one of {', '.join(VIDEO_DEPTH_COLORMAPS)}, got {colormap!r}.",
         )
-    path = None
     try:
         request_id = f"vid_depth-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
-        suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
-        path = await _persist_uploaded_reference(
-            video, field_name="video", suffix=suffix, max_bytes=VIDEO_DEPTH_MAX_BYTES
-        )
         options = (("input_size", input_size), ("max_res", max_res), ("frame_stride", frame_stride))
-        extra_args = {key: value for key, value in options if value is not None}
+        extra_args: dict[str, object] = {key: value for key, value in options if value is not None}
         extra_args["return_confidence"] = return_depth
-        result = await _generate_with_async_omni(
-            engine_client=engine_client,
-            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
-            stage_configs=stage_configs,
-            prompt=OmniTextPrompt(prompt="", multi_modal_data={"video": path}),
-            request_id=request_id,
-        )
-        payload = extract_video_depth(result)
-        # Encode off the event loop: a long video's depth video and raw maps can be hundreds of MB.
-        body = await asyncio.to_thread(render_video_depth_response, payload, model_name, colormap, return_depth)
-        return Response(content=body, media_type="application/json")
-    except (EngineGenerateError, EngineDeadError) as exc:
-        return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
-        raise
-    except OmniClientError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
-    except Exception as e:
-        logger.exception("Video depth estimation failed: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Video depth estimation failed: {e}"
-        ) from e
-    finally:
-        if path is not None and os.path.exists(path):
-            os.unlink(path)
+        async with _video_analysis_result(
+            engine_client, stage_configs, request_id, video, max_bytes=VIDEO_DEPTH_MAX_BYTES, extra_args=extra_args
+        ) as result:
+            payload = extract_video_depth(result)
+            body = await asyncio.to_thread(render_video_depth_response, payload, model_name, colormap, return_depth)
+            return Response(content=body, media_type="application/json")
+    except Exception as exc:
+        return _media_analysis_error(raw_request, exc, "Video depth estimation")
 
 
 @router.post(
@@ -3457,12 +3419,7 @@ async def estimate_video_bodies(
             missing video, or invalid ``frames`` or ``intrinsics``; 500 when
             estimation fails.
     """
-    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
-        )
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, model)
     if not supports_video_bodies(raw_request, engine_client):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -3470,7 +3427,6 @@ async def estimate_video_bodies(
         )
     if video is None:
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail="Upload the input 'video'.")
-    path = None
     try:
         request_id = f"vid_bodies-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -3481,36 +3437,14 @@ async def estimate_video_bodies(
             return_vertices,
         )
         extra_args.update(use_masks=use_masks, return_vertices=return_vertices)
-        suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
-        path = await _persist_uploaded_reference(
-            video, field_name="video", suffix=suffix, max_bytes=VIDEO_BODIES_MAX_BYTES
-        )
-        result = await _generate_with_async_omni(
-            engine_client=engine_client,
-            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
-            stage_configs=stage_configs,
-            prompt=OmniTextPrompt(prompt="", multi_modal_data={"video": path}),
-            request_id=request_id,
-        )
-        payload = extract_video_bodies(result)
-        body = await asyncio.to_thread(render_video_bodies_response, payload, model_name)
-        return Response(content=body, media_type="application/json")
-    except (EngineGenerateError, EngineDeadError) as exc:
-        return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
-        raise
-    except OmniClientError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.message) from e
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
-    except Exception as e:
-        logger.exception("3D body estimation failed: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"3D body estimation failed: {e}"
-        ) from e
-    finally:
-        if path is not None and os.path.exists(path):
-            os.unlink(path)
+        async with _video_analysis_result(
+            engine_client, stage_configs, request_id, video, max_bytes=VIDEO_BODIES_MAX_BYTES, extra_args=extra_args
+        ) as result:
+            payload = extract_video_bodies(result)
+            body = await asyncio.to_thread(render_video_bodies_response, payload, model_name)
+            return Response(content=body, media_type="application/json")
+    except Exception as exc:
+        return _media_analysis_error(raw_request, exc, "3D body estimation")
 
 
 @router.post(
