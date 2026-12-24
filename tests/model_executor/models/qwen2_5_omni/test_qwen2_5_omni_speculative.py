@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit tests for Qwen2.5-Omni Thinker speculative decoding support on MRv2."""
 
 from __future__ import annotations
 
@@ -8,13 +7,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from prometheus_client import CollectorRegistry, generate_latest
 from torch import nn
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3, supports_eagle3
 
+import vllm_omni.metrics.stat_logger as stat_logger_module
+from tests.e2e.online_serving.test_qwen2_5_omni_speculative import _parse_stage0_spec_counters
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
     Qwen2_5OmniForConditionalGeneration,
 )
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniThinkerForConditionalGeneration,
 )
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
@@ -61,6 +64,7 @@ class _FakeThinker(nn.Module):
 def _bare_omni(stage: str, thinker: nn.Module | None = None) -> Qwen2_5OmniForConditionalGeneration:
     model = object.__new__(Qwen2_5OmniForConditionalGeneration)
     nn.Module.__init__(model)
+    model.have_multimodal_outputs = True
     model.model_stage = stage
     model._returns_aux_hidden_states = False
     model._num_aux_hidden_states = 0
@@ -74,15 +78,20 @@ def _bare_omni(stage: str, thinker: nn.Module | None = None) -> Qwen2_5OmniForCo
 def test_qwen2_5_omni_declares_supports_eagle3() -> None:
     assert supports_eagle3(Qwen2_5OmniForConditionalGeneration)
     assert supports_eagle3(Qwen2_5OmniThinkerForConditionalGeneration)
+    assert issubclass(Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniEagle3Mixin)
+    assert issubclass(Qwen2_5OmniThinkerForConditionalGeneration, Qwen2_5OmniEagle3Mixin)
     assert isinstance(_bare_omni("thinker"), SupportsEagle3)
 
 
 def test_set_aux_hidden_state_layers_arms_thinker_and_rejects_other_stages() -> None:
+    from vllm_omni.worker_v2.omni_model_runner import _needs_capture_tensor_unwrap
+
     thinker = _FakeThinker(output=torch.zeros(2, 4))
     model = _bare_omni("thinker", thinker=thinker)
 
     assert model.mrv2_forward_returns_tensor is True
     assert model.mrv2_forward_returns_native_aux is False
+    assert _needs_capture_tensor_unwrap(model) is False
     assert model.get_eagle3_default_aux_hidden_state_layers() == (2, 14, 25)
     model.set_aux_hidden_state_layers((2, 14, 25))
     assert thinker.language_model.model.aux_hidden_state_layers == (2, 14, 25)
@@ -90,11 +99,13 @@ def test_set_aux_hidden_state_layers_arms_thinker_and_rejects_other_stages() -> 
     assert model._num_aux_hidden_states == 3
     assert model.mrv2_forward_returns_tensor is False
     assert model.mrv2_forward_returns_native_aux is True
+    assert _needs_capture_tensor_unwrap(model) is False
 
     for non_thinker in ("talker", "code2wav"):
         other = _bare_omni(non_thinker)
         assert other.mrv2_forward_returns_native_aux is False
         assert other.mrv2_forward_returns_tensor is (non_thinker == "talker")
+        assert _needs_capture_tensor_unwrap(other) is (non_thinker == "code2wav")
         with pytest.raises(NotImplementedError, match="thinker"):
             other.set_aux_hidden_state_layers((2, 14, 25))
 
@@ -105,7 +116,6 @@ def test_standalone_thinker_arms_aux_hidden_states_and_mrv2_contract() -> None:
     thinker = object.__new__(Qwen2_5OmniThinkerForConditionalGeneration)
     nn.Module.__init__(thinker)
     thinker.language_model = _FakeLanguageModel()
-    thinker._returns_aux_hidden_states = False
 
     assert thinker.mrv2_forward_returns_tensor is True
     assert thinker.mrv2_forward_returns_native_aux is False
@@ -113,6 +123,8 @@ def test_standalone_thinker_arms_aux_hidden_states_and_mrv2_contract() -> None:
 
     thinker.set_aux_hidden_state_layers((2, 14, 25))
     assert thinker.language_model.model.aux_hidden_state_layers == (2, 14, 25)
+    assert thinker._returns_aux_hidden_states is True
+    assert thinker._num_aux_hidden_states == 3
     assert thinker.mrv2_forward_returns_tensor is False
     assert thinker.mrv2_forward_returns_native_aux is True
     assert _needs_capture_tensor_unwrap(thinker) is False
@@ -157,7 +169,6 @@ def test_thinker_forward_rejects_mismatched_aux_layer_count() -> None:
 
 
 def test_thinker2talker_full_payload_trims_verified_eos_draft_row() -> None:
-    """When EOS is accepted as a draft token, its computed hidden row is trimmed cleanly."""
     prompt = [1, 2, 3]
     output = [10, 11, 12]
     request = SimpleNamespace(
@@ -177,12 +188,16 @@ def test_thinker2talker_full_payload_trims_verified_eos_draft_row() -> None:
     torch.testing.assert_close(payload["hidden_states"]["output"], hidden[3:5])
 
 
-def test_eagle3_deploy_overlay_enables_stage0_spec_without_changing_default() -> None:
+def test_eagle3_deploy_overlay_enables_stage0_spec_without_changing_default(monkeypatch) -> None:
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.omni_config import VllmOmniConfig
     from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.model_executor.models.qwen2_5_omni.pipeline import QWEN2_5_OMNI_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    if current_omni_platform.is_unspecified():
+        monkeypatch.setattr(current_omni_platform, "get_omni_ar_worker_cls", lambda: "unused")
 
     default_deploy = load_deploy_config(get_deploy_config_path("qwen2_5_omni.yaml"))
     default_stages = merge_pipeline_deploy(QWEN2_5_OMNI_PIPELINE, default_deploy)
@@ -199,3 +214,38 @@ def test_eagle3_deploy_overlay_enables_stage0_spec_without_changing_default() ->
     structured = VllmOmniConfig.from_pipeline_config(QWEN2_5_OMNI_PIPELINE, user_deploy_config=eagle_deploy)
     stage0_args = build_engine_args_dict_from_omni_stage_config(structured.stage_by_id(0), model="unused")
     assert stage0_args["speculative_config"]["method"] == "eagle3"
+
+
+def test_stage0_spec_counter_scraper_matches_omni_prometheus_relabeler(monkeypatch) -> None:
+    registry = CollectorRegistry()
+    monkeypatch.setitem(stat_logger_module._ENGINE_INDEX_MAP, 0, ("0", "0"))
+    monkeypatch.setitem(stat_logger_module._ENGINE_INDEX_MAP, 1, ("1", "0"))
+
+    drafts = stat_logger_module._RelabelCounter(
+        name="vllm:spec_decode_num_drafts",
+        documentation="spec drafts",
+        labelnames=["model_name", "engine"],
+        registry=registry,
+    )
+    draft_tokens = stat_logger_module._RelabelCounter(
+        name="vllm:spec_decode_num_draft_tokens",
+        documentation="spec draft tokens",
+        labelnames=["model_name", "engine"],
+        registry=registry,
+    )
+    accepted_tokens = stat_logger_module._RelabelCounter(
+        name="vllm:spec_decode_num_accepted_tokens",
+        documentation="spec accepted tokens",
+        labelnames=["model_name", "engine"],
+        registry=registry,
+    )
+
+    drafts.labels(model_name="m", engine=0).inc(2)
+    draft_tokens.labels(model_name="m", engine=0).inc(6)
+    accepted_tokens.labels(model_name="m", engine=0).inc(4)
+    draft_tokens.labels(model_name="m", engine=1).inc(99)
+    accepted_tokens.labels(model_name="m", engine=1).inc(1)
+
+    exposition = generate_latest(registry).decode("utf-8")
+    parsed = _parse_stage0_spec_counters(exposition)
+    assert parsed == {"drafts": 2.0, "draft_tokens": 6.0, "accepted_tokens": 4.0}

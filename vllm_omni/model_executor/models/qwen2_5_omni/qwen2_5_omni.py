@@ -20,7 +20,7 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 )
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsMRoPE, SupportsMultiModal, SupportsPP
+from vllm.model_executor.models.interfaces import SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniConditionalGenerationMixin,
 )
@@ -40,6 +40,7 @@ from vllm_omni.model_executor.layers.rotary_embedding.mrope import (
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniThinkerDummyInputsBuilder,
     Qwen2_5OmniThinkerMultiModalProcessor,
     Qwen2_5OmniThinkerProcessingInfo,
@@ -91,7 +92,7 @@ class Qwen2_5OmniForConditionalGeneration(
     SupportsMultiModal,
     SupportsPP,
     SupportsMRoPE,
-    SupportsEagle3,
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniConditionalGenerationMixin,
     CustomProcessMixin,
 ):
@@ -217,34 +218,6 @@ class Qwen2_5OmniForConditionalGeneration(
         if hasattr(self.model, "get_language_model"):
             return self.model.get_language_model()
         return self.model
-
-    @property
-    def mrv2_forward_returns_tensor(self) -> bool:
-        """Whether MRv2 forward returns a bare tensor rather than aux/OmniOutput."""
-        return self.model_stage == "talker" or (self.model_stage == "thinker" and not self._returns_aux_hidden_states)
-
-    @property
-    def mrv2_forward_returns_native_aux(self) -> bool:
-        """Whether MRv2 forward returns native drafter auxiliary hidden states."""
-        return self.model_stage == "thinker" and self._returns_aux_hidden_states
-
-    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        """Arm the Thinker decoder to return auxiliary hidden states for EAGLE-3."""
-        if self.model_stage != "thinker":
-            raise NotImplementedError(
-                "Qwen2.5-Omni drafters that read target hidden layers (EAGLE-3, DFlash) require the thinker stage"
-            )
-        super().set_aux_hidden_state_layers(layers)
-        language_model = self.get_language_model()
-        decoder = getattr(language_model, "model", language_model)
-        stored = getattr(decoder, "aux_hidden_state_layers", None)
-        if stored is None:
-            raise RuntimeError(
-                f"Qwen2.5-Omni Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
-                "for the drafter's target layers"
-            )
-        self._returns_aux_hidden_states = True
-        self._num_aux_hidden_states = len(stored)
 
     # -------------------- Device utilities --------------------
     @staticmethod

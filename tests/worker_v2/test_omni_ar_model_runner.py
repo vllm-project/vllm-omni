@@ -1367,14 +1367,13 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
 
 @pytest.mark.cpu
 def test_full_payload_token_ranges_uses_gpu_computed_tokens_under_async_spec(monkeypatch):
-    """Async speculative steps must use GPU pre-step token counts, not stale CPU upper bounds."""
     from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
 
     class _Accumulator(OmniConnectorModelRunnerMixin):
         def __init__(self) -> None:
-            self._pending_full_payload_send = {}
+            self._pending_full_payload_send: dict[str, Any] = {}
             self._custom_process_func = None
 
     acc = _Accumulator()
@@ -1422,7 +1421,6 @@ def test_full_payload_token_ranges_uses_gpu_computed_tokens_under_async_spec(mon
 
 @pytest.mark.cpu
 def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(monkeypatch) -> None:
-    """sample_tokens gathers req_states.num_computed_tokens.gpu by idx_mapping before postprocess mutates it."""
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     input_batch = SimpleNamespace(
         req_ids=["a", "b"],

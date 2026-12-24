@@ -1048,6 +1048,40 @@ class Qwen2_5OmniConditionalGenerationMixin(Qwen2_5OmniConditionalGenerationMixi
         return video_embeds.split(sizes.tolist())
 
 
+class Qwen2_5OmniEagle3Mixin(SupportsEagle3):
+    _returns_aux_hidden_states: bool = False
+    _num_aux_hidden_states: int = 0
+
+    def get_language_model(self) -> nn.Module:
+        raise NotImplementedError
+
+    @property
+    def mrv2_forward_returns_tensor(self) -> bool:
+        stage = getattr(self, "model_stage", "thinker")
+        return stage == "talker" or (stage == "thinker" and not self._returns_aux_hidden_states)
+
+    @property
+    def mrv2_forward_returns_native_aux(self) -> bool:
+        return getattr(self, "model_stage", "thinker") == "thinker" and self._returns_aux_hidden_states
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if getattr(self, "model_stage", "thinker") != "thinker":
+            raise NotImplementedError(
+                "Qwen2.5-Omni drafters that read target hidden layers (EAGLE-3, DFlash) require the thinker stage"
+            )
+        super().set_aux_hidden_state_layers(layers)
+        language_model = self.get_language_model()
+        decoder = getattr(language_model, "model", language_model)
+        stored = getattr(decoder, "aux_hidden_state_layers", None)
+        if stored is None:
+            raise RuntimeError(
+                f"Qwen2.5-Omni Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
+                "for the drafter's target layers"
+            )
+        self._returns_aux_hidden_states = True
+        self._num_aux_hidden_states = len(stored)
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen2_5OmniThinkerMultiModalProcessor,
     info=Qwen2_5OmniThinkerProcessingInfo,
@@ -1059,7 +1093,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     SupportsPP,
     SupportsLoRA,
     SupportsMRoPE,
-    SupportsEagle3,
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniConditionalGenerationMixin,
 ):
     hf_to_vllm_mapper = WeightsMapper(
@@ -1182,6 +1216,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self._returns_aux_hidden_states = False
+        self._num_aux_hidden_states = 0
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
         mm_input_by_modality = {}
@@ -1199,28 +1234,6 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
     def get_language_model(self) -> torch.nn.Module:
         return self.language_model
-
-    @property
-    def mrv2_forward_returns_tensor(self) -> bool:
-        """Whether MRv2 forward returns a bare tensor rather than native aux hidden states."""
-        return not self._returns_aux_hidden_states
-
-    @property
-    def mrv2_forward_returns_native_aux(self) -> bool:
-        """Whether MRv2 forward returns native drafter auxiliary hidden states."""
-        return self._returns_aux_hidden_states
-
-    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        """Arm the Thinker decoder to return auxiliary hidden states for EAGLE-3."""
-        super().set_aux_hidden_state_layers(layers)
-        language_model = self.get_language_model()
-        decoder = getattr(language_model, "model", language_model)
-        if getattr(decoder, "aux_hidden_state_layers", None) is None:
-            raise RuntimeError(
-                f"Qwen2.5-Omni Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
-                "for the drafter's target layers"
-            )
-        self._returns_aux_hidden_states = True
 
     def _get_audio_for_video_mapping(self, mm_features: list[MultiModalFeatureSpec]) -> tuple[dict[int, int], set[int]]:
         """

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Online serving e2e coverage for Qwen2.5-Omni Thinker speculative decoding on MRv2."""
 
 import os
 import time
@@ -45,9 +44,7 @@ def _system_prompt() -> dict:
     }
 
 
-def _fetch_stage0_spec_counters(host: str, port: int) -> dict[str, float]:
-    with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
+def _parse_stage0_spec_counters(body: str) -> dict[str, float]:
     totals = dict.fromkeys(_SPEC_COUNTER_NAMES, 0.0)
     by_metric = {metric: key for key, metric in _SPEC_COUNTER_NAMES.items()}
     for family in text_string_to_metric_families(body):
@@ -56,6 +53,12 @@ def _fetch_stage0_spec_counters(host: str, port: int) -> dict[str, float]:
             if key is not None and sample.labels.get("stage") == "0":
                 totals[key] += float(sample.value)
     return totals
+
+
+def _fetch_stage0_spec_counters(host: str, port: int) -> dict[str, float]:
+    with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+    return _parse_stage0_spec_counters(body)
 
 
 def _wait_for_stage0_spec_counter_deltas(
@@ -116,7 +119,6 @@ _SERVER_PARAMS = [
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_text_and_mix_to_audio_eagle3(omni_server, online_client) -> None:
-    """Verify EAGLE-3 Thinker speculation rejects at least one draft token and serves text + speech end-to-end."""
     before = _fetch_stage0_spec_counters(omni_server.host, omni_server.port)
 
     text_request = {
