@@ -5,6 +5,7 @@ import json
 
 import pytest
 import torch
+import vllm.envs as vllm_envs
 from safetensors.torch import save_file
 from vllm.config import LoadConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
@@ -140,3 +141,27 @@ def test_mixed_decoder_stacking_and_fp8_execution(
             pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"),
         ):
             build_decoder(config, device, fp8_checkpoint=path)
+
+        per_quant_options = OmniDiffusionConfig(model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True)
+        per_quant_vllm_config = create_diffusion_vllm_config(device, per_quant_options)
+        per_quant_vllm_config.kernel_config.linear_backend_per_quant = {"fp8_block_w8a8": "marlin"}
+        with (
+            set_current_vllm_config(per_quant_vllm_config),
+            set_current_diffusion_config(per_quant_options),
+            pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"),
+        ):
+            build_decoder(config, device, fp8_checkpoint=path)
+
+        disabled_block_kernels = [
+            "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
+            "DeepGemmFp8BlockScaledMMKernel",
+            "CutlassFp8BlockScaledMMKernel",
+            "B12xFp8BlockScaledMMKernel",
+            "TritonFp8BlockScaledMMKernel",
+            "BlockWiseTorchFP8ScaledMMLinearKernel",
+        ]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))
+            mp.setattr(vllm_envs, "VLLM_DISABLED_KERNELS", disabled_block_kernels, raising=False)
+            with pytest.raises(ValueError, match="no supported block-FP8 kernel is available"):
+                build_decoder(config, device, fp8_checkpoint=path)

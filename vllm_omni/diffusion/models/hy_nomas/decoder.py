@@ -67,52 +67,56 @@ LATENT_TOKEN_GRID = 2
 _QK_CHUNK_INPUT_BYTES = 16 * 2**20
 
 
+@contextmanager
+def _strict_fp8_quant_scheme() -> Iterator[None]:
+    import vllm.envs as vllm_envs
+
+    had_override = "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__
+    previous = vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME")
+    vllm_envs.VLLM_STRICT_QUANT_SCHEME = True
+    try:
+        yield
+    finally:
+        if had_override:
+            vllm_envs.VLLM_STRICT_QUANT_SCHEME = previous
+        else:
+            vllm_envs.__dict__.pop("VLLM_STRICT_QUANT_SCHEME", None)
+
+
 def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None:
     if isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
         return
 
-    from vllm.config import get_current_vllm_config_or_none
-    from vllm.model_executor.kernels.linear import (
-        _LINEAR_BACKEND_KERNEL_MAP,
-        _POSSIBLE_FP8_BLOCK_KERNELS,
-        choose_scaled_mm_linear_kernel,
-    )
+    from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
     from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
 
-    vllm_config = get_current_vllm_config_or_none()
-    backend = "auto"
-    if vllm_config is not None:
-        overrides = vllm_config.kernel_config.linear_backend_per_quant
-        backend = (overrides or {}).get("fp8_block_w8a8") or vllm_config.kernel_config.linear_backend
-
     previous_kernel = type(method.fp8_linear)
-    if backend != "auto" and previous_kernel in _LINEAR_BACKEND_KERNEL_MAP.get(backend, set()):
-        raise ValueError(f"PixelUMM requires block-FP8 compute, got {previous_kernel.__name__}")
-
-    block_kernels = {
-        platform: [kernel for kernel in kernels if issubclass(kernel, Fp8BlockScaledMMLinearKernel)]
-        for platform, kernels in _POSSIBLE_FP8_BLOCK_KERNELS.items()
-    }
     try:
-        kernel_cls = choose_scaled_mm_linear_kernel(
-            config=method.fp8_linear.config,
-            possible_kernels=block_kernels,
-            quantization="fp8_block_w8a8",
-            activation_quant_key=method.activation_quant_key,
-        )
+        with _strict_fp8_quant_scheme():
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=method.activation_quant_key,
+                weight_quant_key=method.weight_quant_key,
+                input_dtype=method.input_dtype,
+                out_dtype=method.out_dtype,
+                weight_shape=tuple(module.weight.shape),
+                module_name=method.__class__.__name__,
+            )
     except ValueError as exc:
         raise ValueError(
             f"PixelUMM requires block-FP8 compute, got {previous_kernel.__name__}; "
             f"no supported block-FP8 kernel is available: {exc}"
         ) from exc
 
+    if not isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+        raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(kernel).__name__}")
+
     logger.info_once(
         "Overriding %s with block-FP8 kernel %s for PixelUMM",
         previous_kernel.__name__,
-        kernel_cls.__name__,
+        type(kernel).__name__,
         scope="global",
     )
-    method.fp8_linear = kernel_cls(method.fp8_linear.config)
+    method.fp8_linear = kernel
     method.use_marlin = False
     expose_input_quant_key(module, method.fp8_linear)
 
