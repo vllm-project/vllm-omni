@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.helpers.cudnn import ieee_cudnn_fp32
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.common.alias_free_activation import AliasFreeActivation1d
 from vllm_omni.model_executor.models.common.snake_activation import Snake, SnakeBeta
@@ -60,14 +61,29 @@ def test_snake_upsample_view_does_not_copy():
     x = module.upsample(torch.randn(2, 8, 127, device="cuda"))
     assert x.stride(-1) == 1 and not x.is_contiguous()
     assert module.act._init_triton()
-    module.act._triton_forward(x)  # warm caches and JIT before profiling
+    module.act(x)  # warm caches and JIT before profiling
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        module.act._triton_forward(x)
+        module.act(x)
+    assert module.act._triton_kernel is not False
     assert "aten::contiguous" not in {event.key for event in profile.key_averages()}
+
+
+@torch.inference_mode()
+def test_snake_preserves_packed_channels_last():
+    module = SnakeBeta(8).to("cuda").eval()
+    x = torch.randn(2, 57, 8, device="cuda").transpose(1, 2)
+    assert module._init_triton()
+    expected = module._triton_forward(x)
+    assert expected.is_contiguous()
+    module.preserve_channels_last = True
+    actual = module._triton_forward(x)
+    assert actual.transpose(1, 2).is_contiguous()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @torch.inference_mode()
+@ieee_cudnn_fp32()
 def test_alias_free_activation_cuda_graph(dtype):
     module = AliasFreeActivation1d(SnakeBeta(8)).to(device="cuda", dtype=dtype).eval()
     x = torch.randn(2, 8, 127, device="cuda", dtype=dtype)
