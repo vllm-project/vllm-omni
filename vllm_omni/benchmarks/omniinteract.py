@@ -156,6 +156,9 @@ def _run_media_command(
             command,
             capture_output=True,
             check=False,
+            # ffmpeg polls stdin; as a background process group on a CI pod's tty it
+            # is stopped by SIGTTIN and never returns.
+            stdin=subprocess.DEVNULL,
             text=text,
             timeout=timeout_s,
         )

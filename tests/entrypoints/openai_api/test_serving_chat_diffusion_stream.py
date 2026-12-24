@@ -3,13 +3,16 @@
 """Pure-diffusion chat completions must honor ``stream=true`` (issue #4049)."""
 
 import asyncio
+import base64
 import json
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from pydantic import ValidationError
 
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -52,8 +55,8 @@ def _serving_chat(result, **kwargs) -> tuple[OmniOpenAIServingChat, _FakeDiffusi
     return serving_chat, engine
 
 
-def _request(modalities: list[str], **kwargs) -> ChatCompletionRequest:
-    return ChatCompletionRequest(
+def _request(modalities: list[str], **kwargs) -> OmniChatCompletionRequest:
+    return OmniChatCompletionRequest(
         model="sensenova",
         messages=[{"role": "user", "content": "Describe this image"}],
         modalities=modalities,
@@ -142,3 +145,50 @@ def test_non_stream_request_still_returns_full_response():
     response = asyncio.run(serving_chat._create_chat_completion(_request(["text"])))
 
     assert response.choices[0].message.content == "A cat on a mat."
+
+
+@pytest.mark.parametrize("multistage", [False, True])
+@pytest.mark.parametrize(
+    ("request_options", "pillow_compress_level"),
+    [
+        pytest.param({}, None, id="default"),
+        pytest.param({"output_compression": 33}, 6, id="compressed"),
+        pytest.param({"output_compression": 100}, None, id="uncompressed"),
+    ],
+)
+def test_generated_images_respect_output_compression(multistage, request_options, pillow_compress_level, monkeypatch):
+    result = _image_result()
+    result.images.extend([Image.new("L", (4, 3), 128), Image.new("RGBA", (2, 3), (12, 34, 56, 78))])
+    serving_chat, _ = _serving_chat(result)
+    request = _request(["image"], **request_options)
+    pillow_compress_levels = []
+    original_save = Image.Image.save
+
+    def track_save(image, fp, format=None, **kwargs):
+        assert format == "PNG"
+        pillow_compress_levels.append(kwargs.get("compress_level"))
+        return original_save(image, fp, format=format, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", track_save)
+    if multistage:
+        choices = serving_chat._create_image_choice(result, "assistant", request)
+    else:
+        choices = asyncio.run(serving_chat._create_chat_completion(request)).choices
+
+    expected_saves = [] if request.output_compression == 100 else [pillow_compress_level] * len(result.images)
+    assert pillow_compress_levels == expected_saves
+    parts = choices[0].message.content
+    for part, source in zip(parts, result.images, strict=True):
+        assert part["type"] == "image_url"
+        prefix, payload = part["image_url"]["url"].split(",", 1)
+        assert prefix == "data:image/png;base64"
+        with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as decoded:
+            assert decoded.format == "PNG"
+            assert (decoded.mode, decoded.size) == (source.mode, source.size)
+            assert decoded.tobytes() == source.tobytes()
+
+
+@pytest.mark.parametrize("value", [-1, 101, 33.5, "100", True])
+def test_chat_output_compression_rejects_invalid_values(value):
+    with pytest.raises(ValidationError, match="output_compression"):
+        _request(["image"], output_compression=value)

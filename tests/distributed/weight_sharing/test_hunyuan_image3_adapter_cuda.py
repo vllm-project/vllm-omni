@@ -22,7 +22,7 @@ from tests.distributed.weight_sharing.helpers import load_weight_sharing, relay_
 from tests.helpers.mark import hardware_marks
 
 require_cuda(1)
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
 DIM = 8
 

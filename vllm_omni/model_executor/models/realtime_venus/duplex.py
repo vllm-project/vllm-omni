@@ -14,7 +14,7 @@ from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConf
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence, ToolCallAbandonReason
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntimeConfigError, EncodeAudio
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import TOKENIZER_KEY, MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
 from vllm_omni.model_executor.models.realtime_venus.delegation import DelegateParser
 
@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 _RESULTS = "venus_function_results"
 _GENERATION = "venus_function_generation"
-_TOKENIZER = "venus_tokenizer_ref"
 _SUBMITTED = "_venus_submitted_result_generation"
 _MAX_RESULT_CHARS = 4000
 _MAX_QUEUED_TOKENS = 4096
@@ -91,6 +90,7 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                         yield {
                             "data_plane_request_id": request_id,
                             "function_call": True,
+                            "model_turn_id": result.get("model_turn_id"),
                             "call_id": f"call_{uuid4().hex}",
                             "name": "delegate",
                             "arguments": json.dumps({"question": query}, ensure_ascii=False),
@@ -100,11 +100,16 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
 
 
 class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
+    def interruption_payload(self) -> None:
+        # Tool cancellation still owns an epoch boundary.
+        return None
+
     plugin_id = "realtime_venus_omni"
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         _RESULTS,
         _GENERATION,
-        _TOKENIZER,
+        "duplex_preserve_tool_frames",
+        "duplex_tool_frame_lengths",
     }
     abandoned_tool_call_reasons = frozenset(
         {
@@ -132,7 +137,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
-        runtime[_TOKENIZER] = getattr(model_config, "model", "")
+        runtime["duplex_preserve_tool_frames"] = True
         return runtime
 
     def validate_client_extra_body(self, extra_body: object) -> None:
@@ -171,7 +176,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
             raise DuplexRuntimeConfigError(
                 "delegate output exceeds 4000 characters", code="invalid_function_call_output"
             )
-        tokenizer = self._tokenizers.get(str(current.get(_TOKENIZER, "")))
+        tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
         if tokenizer is None:
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
         # Quoted protocol tags in tool data must remain ordinary text. Encode
@@ -213,6 +218,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         if records:
             runtime_config = {
                 **runtime_config,
+                "duplex_tool_frame_lengths": [len(record["token_ids"]) for record in records],
                 APPEND_TEXT_TOKEN_IDS_KEY: [token_id for record in records for token_id in record["token_ids"]],
             }
         plan = super().plan_append(

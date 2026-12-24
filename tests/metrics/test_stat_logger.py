@@ -18,6 +18,9 @@ from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
+from tests.helpers.stage_metadata import make_stage_metadata
+from vllm_omni.engine.orchestrator import Orchestrator
+from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.metrics.stat_logger import (
     _ENGINE_INDEX_MAP,
@@ -701,13 +704,9 @@ def test_register_replica_preserves_existing_metrics(stats_config, initial_map):
     new_idx = len(initial_map)
     stat_logger.register_replica(new_idx, "0", "4")
     scheduler = SchedulerStats(num_running_reqs=2, num_waiting_reqs=3)
-    scheduler.spec_decoding_stats = SpecDecodingStats(
-        num_spec_tokens=3,
-        num_drafts=1,
-        num_draft_tokens=3,
-        num_accepted_tokens=2,
-        num_accepted_tokens_per_pos=[1, 1, 0],
-    )
+    spec_stats = SpecDecodingStats.new(num_spec_tokens=3)
+    spec_stats.observe_draft_stats_per_req(num_draft_tokens=3, num_accepted_tokens=2, num_verified_tokens=3)
+    scheduler.spec_decoding_stats = spec_stats
     stat_logger.record(scheduler, iteration, engine_idx=new_idx)
     stat_logger.register_replica(new_idx, "0", "4")  # Rejoin keeps the same counters.
     stat_logger.record(None, iteration, engine_idx=new_idx)
@@ -731,9 +730,6 @@ def test_register_replica_preserves_existing_metrics(stats_config, initial_map):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial_replicas", [0, 1])
 async def test_orchestrator_records_stats_from_late_replica(stats_config, initial_replicas):
-    from vllm_omni.engine.orchestrator import Orchestrator
-    from vllm_omni.engine.stage_pool import StagePool
-
     pool = Mock(spec=StagePool, num_replicas=initial_replicas, stage_vllm_config=stats_config)
     pool.available_replica_ids.return_value = list(range(initial_replicas))
     pool.process_llm_raw_outputs = AsyncMock(return_value=[])
@@ -742,6 +738,7 @@ async def test_orchestrator_records_stats_from_late_replica(stats_config, initia
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[make_stage_metadata()],
         log_stats=True,
     )
     raw = EngineCoreOutputs(outputs=[], scheduler_stats=SchedulerStats(num_running_reqs=5))

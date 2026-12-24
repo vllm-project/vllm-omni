@@ -637,6 +637,15 @@ def test_signal_turn_playback_ack_updates_cursor_and_close_marks_session_closing
     assert session.state.value == "closing"
 
 
+def test_fence_is_frozen_value_identity():
+    fence = DuplexFence(session_id="s1")
+    assert (fence.epoch, fence.turn_id) == (0, 0)
+    with pytest.raises(FrozenInstanceError):
+        fence.epoch = 1  # type: ignore[misc]
+    assert DuplexFence("s1", 1, 2) == DuplexFence("s1", 1, 2)
+    assert DuplexFence("s1", 1, 2) != DuplexFence("s1", 2, 2)
+
+
 def test_complete_model_turn_advances_turn_id_and_fence():
     session = _session()
     assert session.fence == DuplexFence(session.session_id, epoch=0, turn_id=0)
@@ -851,7 +860,8 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
     assert config.speed == 1.25
     assert config.max_tokens is None
     assert config.response_format == "pcm"
-    assert config.modalities == ["text", "audio"]
+    assert config.modalities is None
+    assert config.with_output_capabilities(DuplexCapabilities()).modalities == ["text", "audio"]
     assert config.extra_body["custom"] is True
     assert config.extra_body["realtime_tools"] == [{"type": "function", "name": "lookup"}]
     assert config.extra_body["realtime_tool_choice"] == "auto"
@@ -1095,6 +1105,13 @@ def test_overlap_policy_defaults_and_invalid_values_to_listen_only():
         == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
     )
     assert DuplexSessionConfig.from_event({"session": {"overlap_policy": "bogus"}}).overlap_policy == "listen_only"
+
+
+@pytest.mark.parametrize("barge_in", [True, False])
+def test_positional_plugin_capabilities_preserve_barge_in(barge_in):
+    caps = DuplexCapabilities(True, frozenset({"text"}), ("text",), False, True, True, barge_in)
+    assert caps.supports_barge_in is barge_in
+    assert caps.supports_input_processing_ack is False
 
 
 def test_capabilities_as_dict_reports_declared_implementation():

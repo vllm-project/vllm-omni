@@ -39,6 +39,11 @@ from tests.helpers.mark import hardware_test
 if TYPE_CHECKING:
     from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
 
+skip_pending_natten_build = pytest.mark.skipif(
+    torch.version.cuda is not None,
+    reason="Temporarily skipped on CUDA pending https://github.com/SHI-Labs/NATTEN/issues/356",
+)
+
 OFFICIAL_REPOSITORY = "https://github.com/Lightricks/LTX-2.git"
 LTX25_OFFICIAL_REVISION = "7954dcb0d986bdc36ef272564a9789ade07fcc65"
 LTX25_OMNI_MODEL_ID = "Lightricks/LTX-2.5-Diffusers"
@@ -176,6 +181,8 @@ def test_ltx_reference_runner_unwraps_audio_only_output() -> None:
     assert sample_rate == 48_000
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_ltx_reference_runner_resolves_gemma4_rope_layer_config(monkeypatch: pytest.MonkeyPatch) -> None:
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
     from transformers.models.gemma4_unified.modeling_gemma4_unified import (
@@ -284,6 +291,31 @@ def test_ltx_reference_runner_uses_platform_vocoder_determinism(
         with _official_vocoder_deterministic_cudnn("cuda"):
             assert torch.backends.cudnn.deterministic is expected_deterministic
         assert torch.backends.cudnn.deterministic is previous
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_ltx_reference_runner_preserves_full_attention_rope_width() -> None:
+    from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig
+    from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedTextRotaryEmbedding
+
+    from .run_ltx25_reference import _official_proportional_rope_parameters
+
+    config = Gemma4UnifiedTextConfig(
+        hidden_size=3840,
+        num_attention_heads=16,
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        global_head_dim=512,
+    )
+    rotary = Gemma4UnifiedTextRotaryEmbedding(config)
+    inv_freq, scaling = _official_proportional_rope_parameters(
+        config, layer_type="full_attention", head_dim_key="global_head_dim"
+    )
+
+    assert inv_freq.shape == (256,)
+    torch.testing.assert_close(inv_freq, rotary.full_attention_inv_freq)
+    assert scaling == rotary.full_attention_attention_scaling
 
 
 def test_connector_weight_index_is_authoritative(tmp_path: Path) -> None:
@@ -911,6 +943,7 @@ def _assert_strict_similarity(
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("task", ["t2v", "i2v"])
+@skip_pending_natten_build
 def test_ltx25_distilled_two_stage_matches_official(accuracy_artifact_root: Path, task: str) -> None:
     """Compare Omni with official canonical DiffVAE and matching connector weights."""
     artifact_parent = accuracy_artifact_root / "ltx_official"
@@ -1037,6 +1070,7 @@ def test_ltx25_distilled_two_stage_matches_official(accuracy_artifact_root: Path
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("task", ["t2v", "i2v"])
 @pytest.mark.parametrize("pipeline_mode", ["full_one_stage", "full_two_stage"])
+@skip_pending_natten_build
 def test_ltx25_full_matches_official(accuracy_artifact_root: Path, task: str, pipeline_mode: str) -> None:
     """Compare raw official Full/SFT and DiffVAE weights with Omni."""
     artifact_parent = accuracy_artifact_root / "ltx_official"

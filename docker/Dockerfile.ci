@@ -1,8 +1,21 @@
-# Use the official v0.34.0 release image and verify its package identity.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-ARG VLLM_VERSION=0.34.0
+# Target vLLM v0.35.0 (release tag at the commit below).
+# The published vllm/vllm-openai:v0.35.0 image ships Python 3.14, which
+# vLLM-Omni (requires-python <3.14) does not support yet, so the digest-pinned
+# v0.34.0 image (Python 3.12) stays as the builder/runtime base and its vLLM is
+# replaced by the exact release wheel from the commit-scoped index. Package
+# identity is verified below. Move the base once Omni supports Python 3.14.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_VERSION=0.35.0
+# CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
+# build of vLLM's compiled extensions is installed; the commit publishes cu132
+# for x86_64 and aarch64 and no cu130 index.
+ARG VLLM_CUDA_WHEEL_VARIANT=cu132
+# The Torch index supplies the release wheel's matching Torch dependencies.
+ARG TORCH_BACKEND=cu132
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai
 ARG VLLM_BASE_TAG=v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
 
 # We use registry-based layer caching for the dependencies,
 # where the tag is determined based on the hash of the contents
@@ -15,6 +28,8 @@ FROM ${VLLM_BASE_IMAGE}:${VLLM_BASE_TAG} AS deps
 ENV UV_OVERRIDE=""
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT
 ARG VLLM_VERSION
+ARG VLLM_CUDA_WHEEL_VARIANT
+ARG TORCH_BACKEND
 # Keep APP_DIR outside /workspace so k8s Buildkite workspace mounts cannot
 # shadow the editable install target (#5364). Docker WORKDIR creates /opt if
 # needed.
@@ -49,11 +64,19 @@ ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
 # Do NOT use a non-editable install here — that copies an empty stub into
 # site-packages and breaks ``import vllm_omni.entrypoints``.
 RUN python3 tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
+# Select the commit-scoped vLLM wheel and the matching PyTorch packages.
 RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
+    --index-strategy unsafe-first-match \
+    --extra-index-url "https://wheels.vllm.ai/${VLLM_PRECOMPILED_WHEEL_COMMIT}/${VLLM_CUDA_WHEEL_VARIANT}" \
+    --extra-index-url "https://download.pytorch.org/whl/${TORCH_BACKEND}" \
+    --reinstall-package torch --reinstall-package torchvision --reinstall-package torchaudio \
     "nvidia-nccl-cu13==2.30.7" \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
     "vllm==${VLLM_VERSION}" \
     -e ".[dev]"
+# The v0.34 base carries FlashInfer 0.7.3 kernel wheels; match them to the
+# flashinfer-python installed above, as vLLM's own Dockerfile does.
+RUN flashinfer download-kernels
 # Rebuild LMCache against the selected Torch ABI instead of relying on a
 # precompiled connector wheel with the same Python package version.
 RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
@@ -81,6 +104,11 @@ RUN uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
 ENV LD_PRELOAD="/opt/vllm-omni-cudnn/nvidia/cudnn/lib/libcudnn.so.9 ${LD_PRELOAD:-}"
 ENV LD_LIBRARY_PATH="/opt/vllm-omni-cudnn/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-/usr/local/nvidia/lib:/usr/local/nvidia/lib64}"
 
+# The v0.34 builder image has an older PTX JIT. Keep the 13.2 forward
+# compatibility libraries separate so CUDA jobs can select them by driver.
+COPY --from=cuda-compat /usr/local/cuda-13.2/compat/ /opt/vllm-omni-cuda-compat/
+COPY --from=cuda-compat /usr/share/doc/cuda-compat-13-2/ /usr/share/doc/cuda-compat-13-2/
+
 # PAN 2 guardrails stay on for the image-to-video doc test. This file is not
 # part of the published extras: a git URL in pyproject optional-dependencies
 # would be Requires-Dist, which PyPI rejects. --no-deps keeps the already
@@ -94,6 +122,8 @@ RUN uv pip install --system --no-deps -r requirements/ci-pan2-guardrail.txt \
 # The CPU builder has no NVIDIA driver; CUDA imports are checked at the start
 # of each GPU test job by .buildkite/cuda/scripts/check_vllm_runtime.py.
 RUN python3 -c "from vllm._version import __commit_id__, __version__; commit = (__commit_id__ or '').removeprefix('g'); assert len(commit) >= 8 and '${VLLM_PRECOMPILED_WHEEL_COMMIT}'.startswith(commit), __commit_id__; assert __version__ == '${VLLM_VERSION}', __version__"
+# Fail if a later install left or restored a Torch build from another backend.
+RUN python3 -c "import torch; assert torch.__version__.endswith('+${TORCH_BACKEND}'), torch.__version__; print('torch', torch.__version__, 'built for CUDA', torch.version.cuda)"
 
 # Exercise ordinary tools and Torch CPU operations with the preload enabled.
 # Record driver/device visibility so a CPU-builder result has an explicit scope.

@@ -49,6 +49,9 @@ self-check.
   shared feature-guide links, exact commands, and qualification evidence
 - [`add-tts-model`](add-tts-model/SKILL.md): covers integration of new TTS
   models and related serving workflows
+- [`add-world-model`](add-world-model/SKILL.md): guides causal and stateful
+  world-model integration, including strict loading, shared AR-Diffusion
+  state, conditioning, and requested continuation or streaming output
 - [`diffusion-perf-opt`](diffusion-perf-opt/SKILL.md): guides diffusion model
   performance optimization, including profiling traces, parallel strategies,
   stage timing analysis, and benchmark-driven tuning
@@ -71,6 +74,10 @@ self-check.
   optimization, including stage attribution, TTFT / AUDIO_TTFP / AUDIO_RTF
   tuning, async_chunk codec chunking, CUDA graphs, MRv2, replicas, and
   quality-gated A/B evidence
+- [`inference-perf-optimization`](inference-perf-optimization/SKILL.md)
+  helps contributors estimate the end-to-end benefit of a candidate,
+  diagnose an inconclusive experiment, and decide when to revisit it after
+  a bottleneck changes. Includes worked multi-stage inference examples.
 - [`omni-perf-ceiling`](omni-perf-ceiling/SKILL.md): estimates the best
   reachable omni serving performance (for example AUDIO_RTF at a target
   concurrency) from measured cells and per-stage calibrated roofline estimates, and reports the remaining unattributed gap, on CUDA GPUs

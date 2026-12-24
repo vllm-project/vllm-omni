@@ -207,6 +207,7 @@ class TestComputeMaxTokensMatchesParser:
     @pytest.mark.parametrize(
         "height,width",
         [
+            (256, 256),
             (1024, 1024),
             (768, 768),
             (1536, 1536),
@@ -295,6 +296,14 @@ class TestUpsampleTokenIds:
 
 
 class TestParseGeneratedTokens:
+    def test_t2i_uses_preview_when_it_matches_diffusion_grid(self):
+        preview = list(range(256))
+        target = [1000] * 64
+        prior, height, width = _parse_generated_tokens(preview + target + [16385], 256, 256)
+
+        assert (height, width) == (256, 256)
+        torch.testing.assert_close(prior, torch.tensor(preview))
+
     def test_t2i_standard(self):
         # 1024x1024, t2i: small(256) + large(1024) + EOS
         # Generate 256 + 1024 + 1 = 1281 tokens, last is EOS (16385)
@@ -307,7 +316,7 @@ class TestParseGeneratedTokens:
         assert h == 1024
         assert w == 1024
         # Prior tokens should be upsampled: 1024 tokens -> 4*1024 = 4096
-        assert prior.shape[0] == 1024 * 4
+        torch.testing.assert_close(prior, _upsample_token_ids(torch.tensor(large_tokens), 32, 32))
 
     def test_i2i_standard(self):
         # 1024x1024, i2i: large(1024) + EOS

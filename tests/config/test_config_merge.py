@@ -4,16 +4,62 @@
 from copy import deepcopy
 
 import pytest
+import yaml
 
 from vllm_omni.config.stage_config import (
     DeployConfig,
     StageDeployConfig,
     _apply_platform_overrides,
     _merge_config_fields,
+    load_deploy_config,
     resolve_deploy_yaml,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("model", ["higgs", "moss"])
+def test_legacy_talker_tuning_keys_round_trip_as_canonical_names(model):
+    from vllm_omni.model_executor.models.moss_tts.configuration_moss_tts import MossTTSLocalConfig
+    from vllm_omni.transformers_utils.configs.higgs_audio_v3 import HiggsAudioV3Config
+
+    config_cls = HiggsAudioV3Config if model == "higgs" else MossTTSLocalConfig
+    aliases = config_cls.attribute_map
+    legacy = dict.fromkeys(aliases, False)
+    canonical = dict.fromkeys(aliases.values(), True)
+    config = config_cls.from_dict(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
+    config.update(canonical)
+    saved = config.to_dict()
+    assert all(saved[name] is True for name in canonical)
+    assert not legacy.keys() & saved.keys()
+    mixed = config_cls(**(canonical | legacy))
+    assert all(getattr(mixed, name) is True for name in canonical)
+    config.update(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
+
+
+@pytest.mark.parametrize("platform", ["cuda", "rocm", "musa"])
+def test_stage_defaults_yield_to_explicit_device_and_engine_args(tmp_path, platform):
+    root = tmp_path / "base.yaml"
+    root.write_text(
+        "stages:\n"
+        "  - stage_id: 0\n"
+        '    devices: {default: "1", cuda: "0"}\n'
+        "    compilation_config: {default: null, cuda: {prefill_cudagraph_capture_token_sizes: [1, 2]}}\n"
+    )
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        "base_config: base.yaml\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        '    devices: "2"\n'
+        "    engine_args:\n"
+        "      compilation_config: {cudagraph_mode: NONE}\n"
+    )
+    stage = _apply_platform_overrides(load_deploy_config(overlay), platform).stages[0]
+    assert stage.devices == "2"
+    assert stage.compilation_config == {"cudagraph_mode": "NONE"}
 
 
 def test_selected_fields_merge_recursively_without_mutating_inputs():
@@ -41,6 +87,35 @@ def test_recursive_deploy_inheritance(tmp_path):
     merged = resolve_deploy_yaml(leaf)
     assert merged["speech_cache"] == {"nested": {"a": 1, "b": 0}}
     assert merged["async_chunk"] is False
+
+
+@pytest.mark.parametrize(
+    "parent_flat",
+    [{}, {"generation_max_wait_ms": 8}, {"generation_min_batch_size": 2, "generation_max_wait_ms": 8}],
+    ids=["cleared-parent", "mixed-parent", "mixed-parent-flat-wins"],
+)
+def test_inherited_platform_scheduling_after_flat_override(tmp_path, parent_flat):
+    original = {"generation_min_batch_size": 4, "generation_max_wait_ms": 8}
+    updated = {"generation_max_wait_ms": 0}
+    middle: dict[str, object] = {"additional_config": parent_flat}
+    if parent_flat:
+        middle.update(
+            additional_config_defaults={"generation_min_batch_size": 1},
+            engine_extras={"additional_config": {"generation_min_batch_size": 4}},
+        )
+    profiles: list[tuple[str, dict[str, object], dict[str, object]]] = [
+        ("base.yaml", {"stages": [{"stage_id": 0}]}, {"engine_extras": {"additional_config": original}}),
+        ("middle.yaml", {"base_config": "base.yaml"}, middle),
+        ("leaf.yaml", {"base_config": "middle.yaml"}, {"additional_config": updated}),
+    ]
+    for filename, profile, settings in profiles:
+        stage = {"stage_id": 0, **settings}
+        (tmp_path / filename).write_text(yaml.safe_dump({**profile, "platforms": {"cuda": {"stages": [stage]}}}))
+
+    expected_middle = original | parent_flat if parent_flat else {}
+    for filename, expected in [("middle.yaml", expected_middle), ("leaf.yaml", expected_middle | updated)]:
+        config = _apply_platform_overrides(load_deploy_config(tmp_path / filename), platform="cuda")
+        assert config.stages[0].engine_extras["additional_config"] == expected
 
 
 def test_platform_stage_engine_extras_merge_recursively():
@@ -88,6 +163,58 @@ def test_platform_stage_engine_extras_merge_recursively():
     }
 
 
+def test_empty_nested_platform_configs_clear_shared_settings_without_defaults():
+    fields = {
+        "hf_overrides": {"vision_cuda_graph": True},
+        "additional_config": {"generation_min_batch_size": 2},
+    }
+    cleared: dict[str, dict[str, object]] = {key: {} for key in fields}
+    deploy = DeployConfig(
+        stages=[StageDeployConfig(stage_id=0, engine_extras=fields)],
+        platforms={"cuda": {"stages": [{"stage_id": 0, "engine_extras": cleared}]}},
+    )
+
+    resolved = _apply_platform_overrides(deploy, platform="cuda").stages[0]
+
+    assert resolved.engine_extras == cleared
+
+
+@pytest.mark.parametrize("nested_first", [True, False])
+@pytest.mark.parametrize("with_defaults", [True, False])
+@pytest.mark.parametrize("flat_hf", [{}, {"flat": True}])
+def test_platform_uses_flat_settings_after_nested_extras(nested_first, with_defaults, flat_hf):
+    nested: dict[str, object] = {
+        "engine_extras": {"hf_overrides": {"nested": True}, "additional_config": {"keep": 1, "wait": 8}}
+    }
+    flat: dict[str, object] = {"hf_overrides": flat_hf, "additional_config": {"wait": 0}}
+    stage = {
+        "stage_id": 0,
+        **(nested | flat if nested_first else flat | nested),
+    }
+    if with_defaults:
+        stage.update(hf_overrides_defaults={"default": True}, additional_config_defaults={"target": 4})
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0)], platforms={"cuda": {"stages": [stage]}})
+    resolved = _apply_platform_overrides(deploy, platform="cuda").stages[0].engine_extras
+    assert resolved["hf_overrides"] == flat_hf
+    expected = {"keep": 1, "wait": 0}
+    if with_defaults:
+        expected["target"] = 4
+    assert resolved["additional_config"] == expected
+
+
+def test_empty_flat_platform_config_clears_nested_scheduling_options():
+    stage = {
+        "stage_id": 0,
+        "engine_extras": {"additional_config": {"generation_min_batch_size": 4}},
+        "additional_config": {},
+    }
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0)], platforms={"npu": {"stages": [stage]}})
+
+    resolved = _apply_platform_overrides(deploy, platform="npu").stages[0]
+
+    assert resolved.engine_extras["additional_config"] == {}
+
+
 def test_single_stage_streaming_capability_uses_central_async_resolver():
     from vllm_omni.config.stage_config import DeployConfig, _resolve_pipeline_async_chunk_enabled
     from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE
@@ -100,7 +227,7 @@ def test_single_stage_streaming_capability_uses_central_async_resolver():
 @pytest.mark.parametrize(
     "pipeline_key,profile,stage_count",
     [
-        ("qwen3_tts", "qwen3_tts_high_concurrency_mrv2_single_gpu.yaml", 2),
+        ("qwen3_tts", "qwen3_tts_high_concurrency_single_gpu.yaml", 2),
         ("qwen3_tts_fused", "qwen3_tts_fused_single_gpu.yaml", 1),
     ],
 )

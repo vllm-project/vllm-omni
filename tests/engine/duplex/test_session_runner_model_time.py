@@ -1142,6 +1142,42 @@ async def test_an_append_that_fails_after_acceptance_settles_its_unit_before_the
 # ---- timeouts ----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("overrides", [{}, {"input_clock_unit_timeout_s": 0.5}, {"input_clock_unit_max_s": 0.5}])
+async def test_wall_clock_receipts_ignore_input_clock_timeouts(overrides: dict[str, float]) -> None:
+    h, now = await _open_with_fake_time(extra_body={"unit_receipts": True, **overrides})
+    try:
+        start = now[0]
+        now[0] = start + 0.96
+        await h.run(append_audio())
+        now[0] = start + 1.06
+        await _deliver_listen(h, h.stage0_request_id())
+        now[0] = start + 1.25
+        await h.run(append_audio(samples=4000))
+        await h.run(commands.Commit())
+        now[0] = start + 1.96
+        await _check_timeouts(h)
+        now[0] = start + 2.05
+        await _deliver_listen(h, h.stage0_request_id())
+        receipts = [e for e in h.events if e.type == "input_audio_buffer.unit_done"]
+        assert [(e.audio_end_us, e.decision) for e in receipts] == [(1_000_000, "listen"), (1_250_000, "listen")]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.parametrize(
+    "key,reason", [("input_clock_unit_timeout_s", "no_progress"), ("input_clock_unit_max_s", "max_age")]
+)
+async def test_input_clock_honors_timeout_overrides(key: str, reason: str) -> None:
+    h, now = await _open_with_fake_time(extra_body={**INPUT_CLOCK, key: 0.5})
+    try:
+        await h.run(append_audio())
+        now[0] += 1.0
+        (ack,) = _acks(await _check_timeouts(h))
+        assert _units(ack) == [("timed_out", reason)]
+    finally:
+        await close_harness(h)
+
+
 @pytest.mark.usefixtures("input_clock_model")
 async def test_a_unit_the_model_never_finishes_is_settled_by_the_liveness_valve() -> None:
     h, now = await _open_with_fake_time(extra_body=INPUT_CLOCK)

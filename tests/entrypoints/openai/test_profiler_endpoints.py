@@ -35,3 +35,28 @@ def test_profiler_endpoint_forwards_selected_stages(path: str, engine_method: st
     assert response.status_code == 200
     assert response.json() == {"status": "SUCCESS"}
     getattr(engine_client, engine_method).assert_awaited_once_with(stages=[1])
+
+
+@pytest.mark.parametrize("endpoint", ["start_profile", "stop_profile"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_profiler_endpoint_reports_replica_failure_for_configured_stages(endpoint, fail):
+    """Only configured stages receive default requests, and replica failures reach HTTP."""
+    worker_results = [None, {"supported": False, "error": "injected replica failure"}] if fail else [None]
+    rpc = AsyncMock(return_value=[worker_results])
+    app = FastAPI()
+    app.include_router(api_server.profiler_router)
+    app.state.engine_client = SimpleNamespace(
+        stage_configs=[
+            {"stage_id": 0},
+            SimpleNamespace(stage_id=1, profiler_config=SimpleNamespace(profiler="torch")),
+            {"stage_id": 2, "engine_args": {"profiler_config": {"profiler": None}}},
+        ],
+        **{endpoint: rpc},
+    )
+
+    response = TestClient(app).post(f"/{endpoint}")
+
+    assert response.status_code == (500 if fail else 200)
+    if fail:
+        assert "injected replica failure" in response.json()["detail"]
+    rpc.assert_awaited_once_with(stages=[1])

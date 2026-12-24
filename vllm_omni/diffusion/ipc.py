@@ -46,6 +46,10 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
 _UNSET = object()
 
 
+class LingBotRingRGB(np.ndarray):
+    """One contiguous RGB chunk sent through the local MP result ring."""
+
+
 class _SharedMemoryLease:
     """Keep an unlinked shared-memory mapping alive while array views use it."""
 
@@ -317,6 +321,11 @@ def _pack_tensor_if_large(
     Pickle serializes a view's whole storage, so a batch of small views costs
     the full batch tensor once per request. Size the decision on the storage
     to keep those views off the wire; packing copies just the view.
+
+    Tensors below the threshold are pickled inline. On platforms whose
+    ``supports_device_tensor_ipc()`` is False, device tensors are moved to CPU
+    first, so the receiver gets CPU tensors for every size, as it does for SHM
+    handles, and never unpickles onto the accelerator.
     """
     view_bytes = val.nelement() * val.element_size()
     try:
@@ -325,6 +334,11 @@ def _pack_tensor_if_large(
         storage_bytes = view_bytes
     if max(view_bytes, storage_bytes) > _SHM_TENSOR_THRESHOLD:
         return _tensor_to_shm(val, d2h_stream=d2h_stream, created=created, enable_registered_shm=enable_registered_shm)
+    if val.device.type != "cpu":
+        from vllm_omni.platforms import current_omni_platform
+
+        if not current_omni_platform.supports_device_tensor_ipc():
+            return val.detach().cpu().contiguous()
     return val
 
 
@@ -357,6 +371,18 @@ def _pack_value_if_large(
     """
     if isinstance(val, torch.Tensor):
         return _pack_tensor_if_large(val, d2h_stream=d2h_stream, created=created)
+    if isinstance(val, LingBotRingRGB):
+        if (
+            val.dtype != np.uint8
+            or not val.flags.c_contiguous
+            or val.shape
+            not in (
+                (9, 480, 832, 3),
+                (12, 480, 832, 3),
+            )
+        ):
+            raise ValueError("Unexpected LingBot ring RGB shape, layout or dtype.")
+        return np.asarray(val)
     if isinstance(val, np.ndarray):
         return (
             _ndarray_to_shm(val, created=created)

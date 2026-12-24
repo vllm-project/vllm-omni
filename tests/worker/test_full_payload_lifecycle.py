@@ -60,10 +60,6 @@ def _host(replace_keys: frozenset[str] = frozenset()) -> OmniRunnerDataPlane:
         host._cached_ic = {}
         host._ramp_chunk_count = {}
         host._adaptive_states = {}
-        host._kv_pending_transfers = {}
-        host._kv_active_transfers = set()
-        host._kv_completed_transfers = set()
-        host._kv_triggered_requests = set()
         host._get_req_chunk = {}
         host._pending_load_reqs = {}
         host._finished_load_reqs = set()
@@ -293,12 +289,10 @@ def _ar_scheduler() -> OmniARScheduler:
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
     sched._free_input_coordinator_request = MagicMock()
-    sched.chunk_transfer_adapter = None
     sched.requests = {}
     sched._discarded_req_ids = set()
     sched._pending_data_plane_terminal_req_ids = set()
     sched._pending_request_prewarms = {}
-    sched._finished_req_output_token_ids = {}
     sched.input_coordinator = None
     return sched
 

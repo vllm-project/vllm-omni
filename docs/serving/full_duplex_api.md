@@ -28,7 +28,7 @@ The deployment must resolve to `session_mode: duplex`. The option is independent
 of the model plugin, stage count, and stage worker backend.
 
 Enabling this option makes the deployment **session-only**, including when the
-model also supports chat. It serves the duplex WebSocket routes, `/v1/models`,
+model also supports chat. It serves the Realtime WebSocket, `/v1/models`,
 `/health`, and metrics. Chat and other generation routes are unavailable.
 The model's reported `DuplexCapabilities` remain unchanged. Keep the default
 `duplex_engine_backend_as_process=False` to serve chat alongside sessions.
@@ -97,8 +97,14 @@ resume support.
 | Endpoint | Protocol | Recommended use |
 | --- | --- | --- |
 | `WS /v1/realtime?duplex=1` | OpenAI Realtime-style events (the normative contract) | Applications and browser clients |
-| `WS /v1/duplex` | Alias of `/v1/realtime?duplex=1` (same protocol, same handler) | Clients that prefer a dedicated path |
 | Python: `DuplexOmni` / `InlineDuplexClient` | Typed commands and events through local session handles | Embedding the model without a server |
+
+If your client used `/v1/duplex`, change the WebSocket URL to
+`/v1/realtime?duplex=1`. Keep any other query parameters, for example
+`/v1/realtime?duplex=1&autostart=0`. With `autostart=0`, the server waits
+for the first client event even when the URL includes `model`. Send
+`session.update` to start a session or `session.resume` to reconnect.
+The session events are unchanged.
 
 ## Enable Full Duplex
 
@@ -106,7 +112,7 @@ A model is served full duplex when its registered pipeline declares a
 `duplex_plugin` (the model's `DuplexModelPlugin`) and its deploy configuration
 sets `session_mode: duplex`. `vllm serve --omni` constructs `DuplexOmni`
 instead of `AsyncOmni`. It serves
-`/v1/realtime?duplex=1` (and its alias `/v1/duplex`),
+`/v1/realtime` (optionally with `?duplex=1`),
 `POST /v1/chat/completions`, `/v1/models` and `/health`; every other
 turn-based HTTP route (speech, batch, embeddings, video, ...) answers "not
 available". Set `session_mode: turn` to select the ordinary online serving
@@ -146,23 +152,19 @@ WebSocket query parameters cannot switch engines.
 
 !!! warning
 
-    On a deployment that is *not* duplex, `WS /v1/duplex` fails with
-    `Duplex API is not available` and `/v1/realtime?duplex=1` falls back to the
-    ordinary turn-based realtime handler. Confirm that
-    `session.created.session.capabilities` is present before treating the
-    connection as full duplex.
+    Use `/v1/realtime?duplex=1` when your client requires full duplex.
+    A turn-based deployment returns an `unsupported` error and closes the
+    WebSocket with code `1008`. A bare `/v1/realtime` connection uses the
+    deployment's default mode.
 
 **MiniCPM-o 4.5** (`vllm_omni/deploy/minicpmo_4_5.yaml`),
 **Realtime-Venus Omni** (`vllm_omni/deploy/realtime_venus_omni.yaml`, the default), **Qwen3-Omni**
 (`vllm_omni/deploy/qwen3_omni_duplex.yaml`), and **Nemotron VoiceChat**
 (`vllm_omni/deploy/nemotron_labs_voicechat_duplex.yaml`) are served
-over this endpoint today. CUDA Qwen3-Omni deployments can use
-`vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml` to run the same duplex session
-on Model Runner V2; non-CUDA platforms in that profile stay on V1. PersonaPlex
-carries its pre-framework duplex code: its pipeline declares no `duplex_plugin`,
-so it runs turn-based until the
-follow-up PR ports it to the plugin contract
-(RFC [vllm-omni#7181](https://github.com/vllm-project/vllm-omni/issues/7181)).
+over this endpoint today. Qwen3-Omni's duplex profile selects Model Runner V2
+on every platform.
+**PersonaPlex** uses `vllm_omni/deploy/personaplex.yaml` and its
+`PersonaPlexDuplexPlugin` on CUDA, with duplex mode and `async_chunk` enabled.
 
 For Nemotron VoiceChat Python clients, use
 `vllm_omni.clients.nemotron_voicechat.create_duplex_session_config()` with
@@ -171,8 +173,10 @@ and automatic responses. Append 1,280-sample (80 ms) input frames; when using
 `stream_pcm`, set `chunk_ms=80`. Pass `instructions` and optional `tools` to
 the preset before opening the session.
 
-JoyVL is a separate HTTP interaction orchestrator and does not use these
-WebSocket endpoints. See [Standalone Experimental Servers](standalone_servers.md).
+For **JoyAI-VL-Interaction**, select `joyai_vl_interaction_duplex.yaml` for
+camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech input.
+See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
+for the deployment commands and client events.
 
 ## MiniCPM-o Quick Start
 
@@ -184,6 +188,114 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --trust-remote-code \
   --port 8091
 ```
+
+All encoder modes use the standard `minicpmo_4_5.yaml`.
+
+### Run MiniCPM-o E and PD on one GPU
+
+The default MiniCPM-o 4.5 native duplex deployment starts a managed
+audio/vision encoder (E) alongside the Thinker (PD). It also enables early
+CPU frame preparation and local P/D rotation. These defaults apply when all
+three stages run locally on one CUDA GPU without parallel sharding and the
+Thinker has one replica. Code2Wav replicas can share that GPU.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091
+```
+
+The duplex plugin applies these defaults after resolving Stage 0 overrides.
+The managed encoder uses `max_num_seqs=1`, `max_num_batched_tokens=16384`
+and `gpu_memory_utilization=0.15`. One encoder request can batch multiple
+sessions. Explicit `duplex_encoder_endpoints` selects external encoders.
+Set `duplex_encoder_config` to `null` to keep both towers inside the Thinker.
+Each setting can be changed independently. To disable all three, append
+
+```bash
+--stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":null,"minicpmo_duplex_early_cpu_preprocessing":false,"minicpmo_duplex_split_prefill_decode":false}}}'
+```
+
+An explicit `"duplex_encoder_config": {}` selects the underlying E engine
+defaults shown below. A partial object also uses these values for omitted keys.
+
+| Encoder option | Default | Effect |
+| --- | --- | --- |
+| `max_num_seqs` | `16` | Maximum number of encoder requests scheduled together. A request may already contain multiple sessions. |
+| `max_num_batched_tokens` | `16384` | Token budget for an encoder step. A single duplex batch must fit this budget. |
+| `gpu_memory_utilization` | `0.2` | Memory fraction passed to the E engine. Leave headroom for the other stages on the same GPU. |
+| `ec_transfer_config` | Automatic CUDA IPC with host fallback | Set an explicit `ECExampleConnector` producer configuration to use host storage only. |
+
+These settings apply only to E. The default deployment still governs session
+admission and PD scheduling. Both engines use TP1 and the same model,
+revision, dtype and CUDA device. By default, each of the scheduled and
+background vision channels can use one 16 MiB CUDA IPC buffer. CUDA events
+order the GPU copies. An unavailable channel or oversized output falls back
+to the host-backed EC connector under `/dev/shm` (or the system temporary
+directory if `/dev/shm` is unavailable). Vision can run ahead of prefill,
+and managed single-rank PD can pipeline the next complete streaming audio
+unit per session while deferring admission for up to 40 ms when other PD
+requests are running. Streaming audio stays ordered and PD joins any
+in-flight work before building the language input.
+
+The default CUDA deployment sets `cuda_mps: true`. The stage launcher tries
+to start a private NVIDIA MPS daemon for colocated stages and continues
+without MPS if it is unavailable. Check the startup log for
+`Started private MPS` to verify that the daemon started.
+
+Restart the service to change these settings, reload weights, or recover
+from an encoder process failure. Keep `duplex_encoder_endpoints` unset in
+this mode.
+
+### Run independent MiniCPM-o encoder engines
+
+Start E first. Use a private socket directory accessible only to the user
+running both processes. In one terminal, run
+
+```bash
+mkdir -m 700 /tmp/minicpmo-e
+CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine \
+  --model openbmb/MiniCPM-o-4_5 --trust-remote-code \
+  --socket-path /tmp/minicpmo-e/0.sock
+```
+
+Once the socket exists, run the combined prefill/decode service in a second
+terminal with the standard deployment file.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
+```
+
+E uses one CUDA GPU per process. Set its `--max-num-seqs`,
+`--max-num-batched-tokens` and `--gpu-memory-utilization` independently.
+These limits govern encoder work. The deployment's duplex session limit
+still governs admission. To add a replica, launch another E with its own
+device and socket and add that absolute socket path to the list. Use the
+same model, revision and dtype on both sides. Restart the service and its
+encoders together when changing weights or the endpoint list. If E goes
+down, restore it at the same socket path and reopen affected audio
+sessions. Remove a stale socket file only after confirming the old E
+process has stopped. The PD worker reconnects on the next request. A
+failed connection loses its audio history, while sessions owned by other
+healthy replicas keep their history.
+
+For either encoder deployment, Stage 0 waits up to 10 seconds per online
+encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
+`additional_config` to a positive number of seconds. Increase it for slow
+encoders or large media batches. A stalled replica can delay other rows
+until the timeout. Stateless work can then try another replica. Audio is
+never replayed after a timeout. The managed encoder has a separate
+600-second startup timeout.
+
+This mode uses vLLM's `ECExampleConnector` on a single host. The default
+cache root is `/dev/shm`. To use another shared directory, pass E
+`--ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/path/to/cache"}}'`.
+The PD worker connects as the consumer. Both processes need access to the
+cache directory. Allow space for concurrent embedding batches. The connector
+copies through host memory, so a second GPU may add transfer latency.
+
+### Stream audio to MiniCPM-o
 
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 
@@ -242,3 +354,65 @@ behind the `DuplexClient` API. See the
 See the [MiniCPM-o example](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/minicpmo)
 and the [full-duplex runtime design](../design/fullduplex.md)
 for model-specific validation and architecture details.
+
+## MiniCPM-o CPU frame preprocessing
+
+For native MiniCPM-o duplex, Stage 0 can prepare incoming video frames on CPU
+threads before their scheduled model step. Set this independent option on
+Stage 0 in your deployment overlay (merged onto the platform defaults under
+`platforms.cuda.stages`):
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+```
+
+This boolean defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
+and `false` elsewhere. It also works with the encoders inside the Thinker.
+It changes CPU preparation timing and preserves encoder placement, model
+precision and the API protocol. Turn mode is unchanged.
+Early preparation requires the in-process executor (`uni`, or a subclass of
+`UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
+turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
+budgets below four cores logs a warning once and leaves the hook unbound,
+keeping scheduled preparation.
+Unfinished, failed or mismatched work falls back to scheduled preparation.
+An independent encoder also requests CPU frame prefetch when workers are
+available. Setting this boolean to `false` alone leaves that path active.
+For scheduled-only CPU preparation on CUDA, also use integrated encoding
+(`duplex_encoder_config: null` with no external endpoints).
+Measure first-audio latency, throughput, busyRTF and output quality for the
+target workload before enabling it in production.
+
+## MiniCPM-o local P/D rotation
+
+In native duplex, the Stage 0 deployment overlay can additionally set:
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+      minicpmo_duplex_split_prefill_decode: true
+```
+
+The second option rotates prefill and decode batches inside the existing
+Thinker/PD worker without additional P or D services or KV transfer. It
+defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
+and `false` elsewhere. CPU preprocessing and encoder placement are independent
+of rotation.
+
+Rotation applies only while the Thinker has exclusively native duplex work.
+If an ordinary `/v1/chat/completions` request is running or queued, the
+Thinker uses its normal scheduling policy for both chat and WebSocket
+requests. Rotation resumes when only native duplex requests remain.
+
+Note that the default CUDA Stage 0 profile enables AR generation coalescing
+(`ar_default_generation_min_batch_size: 4`, `generation_max_wait_ms: 8`),
+which counts combined prefill and decode readiness before rotation splits the
+step into a single phase; under moderate concurrency this can increase stall
+time if the remaining phase drops below the target batch size. Validate
+correction quality as well as busyRTF, first-audio latency and throughput
+before recommending this experimental combination.

@@ -33,6 +33,38 @@ def _load_demo_module():
     return module
 
 
+@pytest.mark.parametrize("audio_type", ["response.output_audio.delta", "response.audio.delta"])
+def test_cancelled_audio_is_scoped_to_response_in_a_retained_epoch(audio_type):
+    state = _load_demo_module().DemoState()
+    state.events = [
+        {"type": "response.output_audio.delta", "response_id": "old", "metadata": {"epoch": 0}},
+        {"type": "response.done", "response": {"id": "old", "status": "cancelled", "metadata": {"cancelled_epoch": 0}}},
+        {"type": "response.output_audio.delta", "response_id": "new", "metadata": {"epoch": 0}},
+    ]
+    assert state.stale_audio_delta_count() == 0
+    state.events.extend(
+        [{"type": "session.closed"}, {"type": audio_type, "response_id": "old", "metadata": {"epoch": 0}}]
+    )
+    assert state.stale_audio_delta_count() == 1
+
+
+@pytest.mark.parametrize(
+    "transcript,valid",
+    [
+        ("Robin.", True),
+        ("The secret word is robin.", True),
+        ("Five. Robin.", False),
+        ("5, robin", False),
+        ("Robin or squirrel.", False),
+        ("Squirrel.", False),
+    ],
+)
+def test_interrupted_recall_transcript(transcript, valid):
+    from tests.e2e.online_serving.test_minicpmo_4_5_duplex_concurrency import _recalls_own_secret
+
+    assert _recalls_own_secret(transcript, "robin", ("robin", "squirrel")) is valid
+
+
 def _load_multi_demo_module():
     spec = importlib.util.spec_from_file_location("minicpmo_realtime_duplex_multi_session_test", MULTI_DEMO_PATH)
     assert spec is not None and spec.loader is not None
@@ -1149,6 +1181,43 @@ def test_realtime_duplex_demo_resolves_transcript_labels_for_requested_turns():
 
     assert demo._turn_transcripts("first", turns=1) == ["first"]
     assert demo._turn_transcripts("first", turns=4) == ["first", "继续", "再说一次", "turn-4"]
+
+
+def test_realtime_duplex_demo_reports_playback_progress_before_done():
+    demo = _load_demo_module()
+    state = demo.DemoState()
+    stop = asyncio.Event()
+    progress = []
+
+    class FakeWebSocket:
+        # A later response can have a smaller cursor than the previous one.
+        chunks = iter([("first", 400), ("first", 900), ("second", 300)])
+
+        async def recv(self):
+            chunk = next(self.chunks, None)
+            if chunk is None:
+                stop.set()
+                return demo.json.dumps({"type": "response.done", "response": {"id": "second"}})
+            response_id, sent_ms = chunk
+            return demo.json.dumps(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": response_id,
+                    "delta": "YQ==",
+                    "metadata": {"playback": {"sent_ms": sent_ms}},
+                }
+            )
+
+        async def send(self, payload):
+            ack = demo.json.loads(payload)
+            assert not state.response_done(ack["response_id"])
+            assert ack["type"] == "playback.ack"
+            assert ack["item_id"] == f"item_{ack['response_id']}"
+            assert ack["committed_ms"] == 0
+            progress.append((ack["response_id"], ack["played_ms"]))
+
+    asyncio.run(demo._reader(FakeWebSocket(), state, stop))
+    assert progress == [("first", 400), ("first", 900), ("second", 300)]
 
 
 def test_realtime_duplex_demo_reads_response_playback_cursor():
@@ -2659,7 +2728,7 @@ def test_server_vad_interrupt_validates_generation_and_playback(
     ref_audio.write_bytes(b"reference")
     monkeypatch.setattr(driver, "RealtimeDuplexClient", Client)
     monkeypatch.setattr(driver, "read_pcm16_wav", lambda path: b"\0\0")
-    monkeypatch.setattr(driver, "wait_for", wait_for)
+    monkeypatch.setattr(driver, "wait_for_condition", wait_for)
     result = asyncio.run(
         driver.run_server_vad_interrupt(
             SimpleNamespace(

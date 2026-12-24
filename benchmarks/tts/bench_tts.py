@@ -329,7 +329,7 @@ def main() -> None:
         help="Root of seed-tts-eval dataset (required for voice_clone/default_voice)",
     )
     parser.add_argument("--wer-eval", action="store_true", help="Enable WER/SIM/UTMOS quality eval")
-    parser.add_argument("--output-dir", default=None, help="Directory to save result JSON files")
+    parser.add_argument("--output-dir", default=".", help="Directory to save result JSON files")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
@@ -435,10 +435,9 @@ def main() -> None:
                     result["_task_type"] = task_type
                 all_results.append(result)
                 # Persist the metadata so plot_results.py can pick it up.
-                if args.output_dir and result_filename:
-                    result_path = Path(args.output_dir) / result_filename
-                    if result_path.is_file():
-                        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                result_path = Path(args.output_dir) / result_filename
+                if result_path.is_file():
+                    result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     print_summary_table(all_results)
 

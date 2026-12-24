@@ -18,9 +18,11 @@ from transformers import (
     Qwen3VLConfig,
     Qwen3VLForConditionalGeneration,
 )
+from transformers.models.qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
 
 from vllm_omni.diffusion.distributed import text_encoder_tp
 from vllm_omni.diffusion.distributed.text_encoder_tp import (
+    GatherShardedLinear,
     RowShardedLinear,
     maybe_shard_text_encoder,
     shard_text_encoder,
@@ -45,6 +47,34 @@ class _ThreadGroup:
         output = torch.stack(slots).sum(dim=0)
         barrier.wait()
         return output
+
+    def all_gather(self, input_: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        barrier, slots = self._shared["barrier"], self._shared["slots"]
+        slots[self.rank_in_group] = input_
+        barrier.wait()
+        output = torch.cat(list(slots), dim=dim)
+        barrier.wait()
+        return output
+
+
+def _tiny_qwen3_5() -> Qwen3_5TextModel:
+    """Qwen3.5 layout: Gated DeltaNet layers plus GQA full attention (2 KV heads) with an output gate."""
+    config = Qwen3_5TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        max_position_embeddings=64,
+    )
+    torch.manual_seed(0)
+    return Qwen3_5TextModel(config).eval()
 
 
 def _tiny_qwen25_vl() -> Qwen2_5_VLForConditionalGeneration:
@@ -146,7 +176,8 @@ def test_shard_layout():
 
 def test_qwen3_vl_uses_fallback_plan():
     model = _tiny_qwen3_vl()
-    assert not getattr(model.config.get_text_config(decoder=True), "base_model_tp_plan", None)
+    upstream_plan = getattr(model.config.get_text_config(decoder=True), "base_model_tp_plan", None) or {}
+    assert not any(style in ("colwise", "rowwise", "colwise_gather_output") for style in upstream_plan.values())
     model = shard_text_encoder(model, _ThreadGroup(2, 0, {}))
     layer = model.model.language_model.layers[0]
     assert layer.self_attn.q_proj.weight.shape == (32, 64)
@@ -301,3 +332,58 @@ def test_text_encoder_tp_real_process_groups(tmp_path, world_size, dp_size, tp_s
         nprocs=world_size,
         join=True,
     )
+
+
+def _run_sharded(base: nn.Module, tp_size: int, input_ids: torch.Tensor, **kwargs: Any) -> list[torch.Tensor]:
+    barrier = threading.Barrier(tp_size)
+    shared: dict[str, Any] = {"barrier": barrier, "slots": [None] * tp_size}
+    results: list[torch.Tensor | None] = [None] * tp_size
+    errors: list[BaseException] = []
+
+    def run(rank: int) -> None:
+        try:
+            model = shard_text_encoder(copy.deepcopy(base), _ThreadGroup(tp_size, rank, shared), **kwargs)
+            results[rank] = _last_hidden(model, input_ids)
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(tp_size)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=300)
+    assert not errors, errors
+    return results
+
+
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_qwen3_5_sharded_matches_unsharded(tp_size):
+    base = _tiny_qwen3_5()
+    input_ids = torch.randint(0, 128, (2, 9))
+    expected = _last_hidden(base, input_ids)
+    for result in _run_sharded(base, tp_size, input_ids, replicate_kv=True):
+        torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_qwen3_5_shard_layout_replicates_kv_heads():
+    model = shard_text_encoder(_tiny_qwen3_5(), _ThreadGroup(8, 5, {}), replicate_kv=True)
+    linear, full = model.layers[0].linear_attn, model.layers[3].self_attn
+    assert isinstance(linear.in_proj_qkv, GatherShardedLinear)
+    assert linear.in_proj_qkv.weight.shape == (16, 64)  # (2 * 32 + 64) / 8
+    assert linear.in_proj_a.weight.shape == (1, 64)
+    assert isinstance(linear.out_proj, GatherShardedLinear)
+    assert linear.out_proj.weight.shape == (8, 64)
+    # q_proj packs [query, gate] per head: 8 heads * 8 * 2 / 8 ranks = one head per rank.
+    assert full.q_proj.weight.shape == (16, 64)
+    # TP8 over 2 KV heads: one whole KV head per rank, shared by 4 ranks.
+    assert full.k_proj.weight.shape == (8, 64)
+    assert full.v_proj.weight.shape == (8, 64)
+    assert full.num_key_value_groups == 1
+    assert isinstance(full.o_proj, RowShardedLinear)
+    assert full.q_norm.weight.shape == (8,)
+
+
+def test_qwen3_5_tp_beyond_kv_heads_needs_opt_in():
+    with pytest.raises(ValueError, match="num_key_value_heads"):
+        shard_text_encoder(_tiny_qwen3_5(), _ThreadGroup(8, 0, {}))

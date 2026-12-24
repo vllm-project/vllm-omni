@@ -10,20 +10,39 @@ tokenizer is unavailable or missing required specials, the load raises.
 
 from __future__ import annotations
 
-import logging
 import os
+from dataclasses import dataclass
 from typing import Any
 
 import transformers
 from transformers import AutoConfig, PretrainedConfig
 
-__all__ = ["HiggsAudioV3Config"]
+__all__ = ["HiggsAudioV3Config", "HiggsAudioOptions"]
 
-logger = logging.getLogger(__name__)
 
 _QWEN3_ROPE_THETA = 1_000_000
 
 _REQUIRED_SPECIALS = ("<|tts|>", "<|text|>", "<|audio|>")
+
+
+@dataclass(frozen=True)
+class HiggsAudioOptions:
+    """Resolved Higgs audio feature switches (see ``HiggsAudioV3Config.resolve_audio_options``)."""
+
+    audio_async_prompt_mode: bool
+    audio_async_payload: bool
+    audio_static_inputs: bool
+    audio_slot_parameters: bool
+    audio_direct_payload: bool
+    audio_sample_graph_buckets: bool
+    audio_async_state_indices: bool
+    audio_fused_state: bool
+
+
+# Tri-state config fields resolved by ``resolve_audio_options``.
+_AUDIO_OPTION_FIELDS = tuple(HiggsAudioOptions.__dataclass_fields__)
+# An explicit False raises instead of silently degrading the sampler.
+_REQUIRED_AUDIO_OPTIONS = frozenset({"audio_async_payload", "audio_async_prompt_mode"})
 
 
 def _build_text_config(raw: Any) -> PretrainedConfig:
@@ -77,6 +96,14 @@ class HiggsAudioV3Config(PretrainedConfig):
 
     model_type: str = "higgs_multimodal_qwen3"
     is_composition = True
+    attribute_map = {
+        "audio_mrv2_static_inputs": "audio_static_inputs",
+        "audio_mrv2_slot_parameters": "audio_slot_parameters",
+        "audio_mrv2_direct_payload": "audio_direct_payload",
+        "audio_mrv2_sample_graph_buckets": "audio_sample_graph_buckets",
+        "audio_mrv2_async_state_indices": "audio_async_state_indices",
+        "audio_mrv2_fused_state": "audio_fused_state",
+    }
 
     def __init__(
         self,
@@ -97,6 +124,14 @@ class HiggsAudioV3Config(PretrainedConfig):
         enable_mlp_cudagraph: bool = True,
         audio_full_sample_graph: bool | None = None,
         codec_cuda_graph: bool | None = None,
+        audio_async_prompt_mode: bool | None = None,
+        audio_async_payload: bool | None = None,
+        audio_static_inputs: bool | None = None,
+        audio_slot_parameters: bool | None = None,
+        audio_direct_payload: bool | None = None,
+        audio_sample_graph_buckets: bool | None = None,
+        audio_async_state_indices: bool | None = None,
+        audio_fused_state: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # Legacy perf knob removed: Higgs v3 scheduler tokens now come from
@@ -135,15 +170,38 @@ class HiggsAudioV3Config(PretrainedConfig):
         self.enable_mlp_cudagraph = bool(enable_mlp_cudagraph)
         self.audio_full_sample_graph = audio_full_sample_graph
         self.codec_cuda_graph = codec_cuda_graph
+        # Unset audio options default to enabled at model initialization.
+        self.audio_async_prompt_mode = audio_async_prompt_mode
+        self.audio_async_payload = audio_async_payload
+        self.audio_static_inputs = audio_static_inputs
+        self.audio_slot_parameters = audio_slot_parameters
+        self.audio_direct_payload = audio_direct_payload
+        self.audio_sample_graph_buckets = audio_sample_graph_buckets
+        self.audio_async_state_indices = audio_async_state_indices
+        self.audio_fused_state = audio_fused_state
 
+        # Canonical overrides take precedence over names from older checkpoints.
+        for legacy, canonical in self.attribute_map.items():
+            if getattr(self, canonical) is not None:
+                kwargs.pop(legacy, None)
         super().__init__(**kwargs)
 
-    def resolve_graph_defaults(self, *, use_v2_model_runner: bool) -> tuple[bool, bool]:
+    def resolve_graph_defaults(self) -> tuple[bool, bool]:
         """Resolve sampler/codec graphs without mutating shared checkpoint config."""
         return (
-            use_v2_model_runner if self.audio_full_sample_graph is None else self.audio_full_sample_graph,
-            use_v2_model_runner if self.codec_cuda_graph is None else self.codec_cuda_graph,
+            True if self.audio_full_sample_graph is None else self.audio_full_sample_graph,
+            True if self.codec_cuda_graph is None else self.codec_cuda_graph,
         )
+
+    def resolve_audio_options(self) -> HiggsAudioOptions:
+        """Enable unspecified options and validate the sampler's required features."""
+        resolved: dict[str, bool] = {}
+        for name in _AUDIO_OPTION_FIELDS:
+            explicit = getattr(self, name)
+            if explicit is False and name in _REQUIRED_AUDIO_OPTIONS:
+                raise ValueError(f"{name} cannot be disabled: the Higgs v3 sampler requires it")
+            resolved[name] = True if explicit is None else bool(explicit)
+        return HiggsAudioOptions(**resolved)
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> HiggsAudioV3Config:

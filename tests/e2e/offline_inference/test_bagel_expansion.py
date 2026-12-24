@@ -56,6 +56,7 @@ _OMNI_RUNNER_PARAM = (
 def _configure_sampling_params(omni: Omni, num_inference_steps: int = 10) -> list[OmniSamplingParams]:
     params_list = omni.default_sampling_params_list
     if len(params_list) > 1:
+        params_list[1].seed = 52
         params_list[1].num_inference_steps = num_inference_steps
         params_list[1].extra_args = {
             "cfg_text_scale": 4.0,

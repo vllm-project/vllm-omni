@@ -536,7 +536,7 @@ def test_inline_zero_draft_handoff_accumulates_full_payload_without_missing_or_d
         config=SimpleNamespace(hf_config=SimpleNamespace(talker_config=SimpleNamespace(accept_hidden_layer=24)))
     )
     result = thinker2talker_full_payload(manager, combined, request)
-    assert result["embed"]["prefill"].flatten().tolist() == request.all_token_ids[:-1]
+    assert result["embed"]["prefill"].flatten().tolist() == request.all_token_ids
 
 
 @pytest.mark.parametrize(
@@ -604,7 +604,7 @@ def test_full_payload_flush_honors_scheduler_stop_boundary(samples, stop_ids, ma
     [(terminal_request, payload)] = entries
     result = thinker2talker_full_payload(manager, payload, terminal_request)
     assert result["ids"]["all"] == [1, 2, 3, *final_ids]
-    assert result["embed"]["prefill"].flatten().tolist() == [1, 2, 3, *final_ids][:-1]
+    assert result["embed"]["prefill"].flatten().tolist() == [1, 2, 3, *final_ids]
     assert request.output_token_ids is final_ids
     assert request.output_token_ids == list(scheduled_request.output_token_ids)
     assert not runner._pending_full_payload_send
