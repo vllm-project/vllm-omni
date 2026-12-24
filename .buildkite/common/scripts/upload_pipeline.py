@@ -58,6 +58,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from time import sleep
@@ -1027,8 +1028,19 @@ def _fetch_comment_page(request: Request) -> list[dict[str, Any]]:
                         raise
                     delay = max(delay, int(retry_after))
             retries += 1
-            _log(f"GitHub comment lookup failed ({exc}), retry {retries}/2 in {delay}s")
+            _log(f"GitHub declaration lookup failed ({exc}), retry {retries}/2 in {delay}s")
             sleep(delay)
+
+
+def _iter_github_items(url: str, headers: dict[str, str]) -> Iterator[dict[str, Any]]:
+    page = 1
+    while True:
+        request = Request(f"{url}?per_page=100&page={page}", headers=headers)
+        items = _fetch_comment_page(request)
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
 
 
 def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:
@@ -1052,20 +1064,26 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
-    url = f"https://api.github.com/repos/{repository}/issues/{number}/comments"
+    base = f"https://api.github.com/repos/{repository}"
+    sources = (
+        (f"{base}/pulls/{number}/reviews", "submitted_at"),
+        (f"{base}/issues/{number}/comments", "created_at"),
+    )
+    latest = ""
     selector = None
-    page = 1
-    while True:
-        request = Request(f"{url}?per_page=100&page={page}", headers=headers)
-        comments = _fetch_comment_page(request)
-        for comment in comments:
-            if str((comment.get("user") or {}).get("id")) not in allowed_ids:
+    for url, timestamp in sources:
+        for item in _iter_github_items(url, headers):
+            if str((item.get("user") or {}).get("id")) not in allowed_ids:
                 continue
-            if declared := _ready_declaration(comment["body"], platform, head):
+            if timestamp == "submitted_at" and item.get("state") not in {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}:
+                continue
+            published = item.get(timestamp)
+            if not published or published < latest:
+                continue
+            if declared := _ready_declaration(item.get("body") or "", platform, head):
+                latest = published
                 selector = declared
-        if len(comments) < 100:
-            return selector
-        page += 1
+    return selector
 
 
 def _render_comment_ready_bootstrap(path: Path) -> str:

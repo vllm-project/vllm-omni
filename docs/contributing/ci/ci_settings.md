@@ -54,8 +54,11 @@ the checked-out revision, so enforcing this rule against changes to the
 uploader itself requires a trusted bootstrap outside the PR.
 
 To choose the Ready tests for subsequent builds, post one declaration per line
-in the PR conversation. CUDA and NPU declarations can share a comment or use
-separate comments. Review headings and explanations can appear on other lines.
+in a PR conversation comment or the body of a submitted pull request review.
+CUDA and NPU declarations can share a single body. Headings and explanations
+can appear on other lines. To accept a review bot's declarations, include its
+numeric GitHub user ID in the same allowlist. A review alone does not start CI.
+Pending and dismissed reviews and inline code comments are ignored.
 Only standalone declaration lines count. Inline mentions and Markdown blockquotes
 are ignored. If multiple lines match the same platform and commit, the last one
 wins. Use the full PR head SHA even when Buildkite checks out a temporary merge commit.
@@ -72,7 +75,9 @@ When the PR has `ready`, adding a hardware label (`cuda-test`, `npu-test`,
 pipeline that Buildkite starts uses its own declaration, even when a different
 hardware label triggered the build.
 Each uploader uses the latest declaration from a listed GitHub user for its
-own platform and the PR head SHA. Job selectors are restricted
+own platform and the PR head SHA. It compares review submission times with
+comment creation times. Edits do not change precedence. A conversation comment
+wins a tie with a review published in the same second. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`
 prefix. Slash commands naming one or more jobs run those jobs directly and skip
 the declaration lookup, even when a declaration exists. Without a matching
@@ -85,9 +90,9 @@ A build triggered by the Ready label combination reports the normal platform com
 so the declared jobs are its merge gate. A slash comment build reports the
 comment status. When declarations are enabled, the bootstrap queue needs
 access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
-to read PR comments can be supplied to avoid the anonymous rate limit.
+to read both PR reviews and conversation comments can be supplied to avoid the anonymous rate limit.
 
-The uploader reads comments in pages of 100. It retries a failed page up to
+The uploader reads both sources in pages of 100. It retries a failed page up to
 twice for network errors, HTTP 408, 429 and 5xx. The delays are one and two
 seconds, extended for numeric `Retry-After` values up to 15 seconds. Longer or
 non-numeric retry instructions stop the lookup. If a page cannot be read,

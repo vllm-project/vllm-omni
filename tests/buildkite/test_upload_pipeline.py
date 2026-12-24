@@ -440,11 +440,13 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     ]
 
     def list_comments(request, *, timeout):
+        if "/pulls/123/reviews?" in request.full_url:
+            return StringIO("[]")
         assert (
             request.full_url
             == "https://api.github.com/repos/vllm-project/vllm-omni/issues/123/comments?per_page=100&page=1"
         )
-        return StringIO(json.dumps(comments))
+        return StringIO(json.dumps([dict(c, created_at="2026-01-01T00:00:00Z") for c in comments]))
 
     uploads: list[str] = []
     monkeypatch.setattr(upload_pipeline, "urlopen", list_comments)
@@ -502,8 +504,9 @@ def test_explicit_comment_skips_declaration_lookup(monkeypatch, bootstrap, body,
 
 
 @pytest.mark.parametrize("trigger", ["ready", "/ci-cuda", "/ci-cuda ready"])
+@pytest.mark.parametrize("source", ["comments", "reviews"])
 @pytest.mark.parametrize("outcome", ["success", "timeout", "unavailable", "forbidden"])
-def test_ready_declaration_pagination_and_retries(monkeypatch, trigger, outcome):
+def test_ready_declaration_pagination_and_retries(monkeypatch, trigger, outcome, source):
     head = "a" * 40
     label = trigger == "ready"
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request" if label else "issue_comment")
@@ -518,15 +521,28 @@ def test_ready_declaration_pagination_and_retries(monkeypatch, trigger, outcome)
     else:
         payload.update(action="created", issue={"number": 123}, comment={"body": trigger})
     monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: payload)
+    monkeypatch.setattr(upload_pipeline, "resolve_ci_context_from_git", lambda: pytest.fail("unexpected fallback"))
     pages: list[int] = []
     delays: list[int] = []
     uploads: list[str] = []
 
+    def entry(job, second):
+        item = {"user": {"id": 101}, "body": f"ci-cuda {head} {job}"}
+        timestamp = f"2026-01-01T00:00:0{second}Z"
+        if source == "reviews":
+            return dict(item, state="COMMENTED", submitted_at=timestamp)
+        return dict(item, created_at=timestamp)
+
     def list_comments(request, *, timeout):
+        if f"/{source}?" not in request.full_url:
+            if source == "comments":
+                prior = dict(entry("Simple Test", 0), state="COMMENTED", submitted_at="2026-01-01T00:00:00Z")
+                return StringIO(json.dumps([prior]))
+            return StringIO("[]")
         page = int(request.full_url.rsplit("=", 1)[1])
         pages.append(page)
         if page == 1:
-            return StringIO(json.dumps([{"user": {"id": 101}, "body": f"ci-cuda {head} Simple Test"}] * 100))
+            return StringIO(json.dumps([entry("Simple Test", 1)] * 100))
         assert page == 2
         if outcome == "forbidden":
             raise HTTPError(request.full_url, 403, "Forbidden", Message(), None)
@@ -536,7 +552,7 @@ def test_ready_declaration_pagination_and_retries(monkeypatch, trigger, outcome)
             raise HTTPError(request.full_url, 503, "Unavailable", Message(), None)
         if len(pages) == 3:
             raise URLError("connection reset")
-        return StringIO(json.dumps([{"user": {"id": 101}, "body": f"ci-cuda {head} Diffusion · Cache Test"}]))
+        return StringIO(json.dumps([entry("Diffusion · Cache Test", 2)]))
 
     monkeypatch.setattr(upload_pipeline, "urlopen", list_comments)
     monkeypatch.setattr(upload_pipeline, "sleep", delays.append)
@@ -575,7 +591,7 @@ def test_comment_page_respects_bounded_retry_after(monkeypatch, retry_after):
 
 @pytest.mark.parametrize("merge_checkout", [False, True])
 @pytest.mark.parametrize("event", ["pull_request", "issue_comment"])
-def test_ready_declarations_share_one_comment_for_pr_head(monkeypatch, merge_checkout, event):
+def test_ready_declarations_share_one_review_for_pr_head(monkeypatch, merge_checkout, event):
     head, merge = "a" * 40, "b" * 40
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
     monkeypatch.setenv("BUILDKITE_COMMIT", merge if merge_checkout else head)
@@ -603,9 +619,63 @@ def test_ready_declarations_share_one_comment_for_pr_head(monkeypatch, merge_che
         {"user": {"id": 101}, "body": f"Example: ci-npu {head} inline\n> ci-cuda {head} quoted"},
         {"user": {"id": 303}, "body": f"ci-cuda {head} ignored\nci-npu {head} ignored"},
     ]
-    monkeypatch.setattr(upload_pipeline, "urlopen", lambda request, timeout: StringIO(json.dumps(comments)))
+
+    def list_declarations(request, *, timeout):
+        if "/pulls/123/reviews?" in request.full_url:
+            return StringIO(
+                json.dumps([dict(c, state="COMMENTED", submitted_at="2026-01-01T00:00:00Z") for c in comments])
+            )
+        return StringIO("[]")
+
+    monkeypatch.setattr(upload_pipeline, "urlopen", list_declarations)
     assert upload_pipeline._declared_ready_jobs("cuda", payload, {"101"}) == cuda
     assert upload_pipeline._declared_ready_jobs("npu", payload, {"101"}) == npu
+
+
+@pytest.mark.parametrize(
+    ("state", "submitted_at", "expected"),
+    [
+        ("COMMENTED", "2026-01-01T00:00:03Z", "review-job"),
+        ("APPROVED", "2026-01-01T00:00:03Z", "review-job"),
+        ("CHANGES_REQUESTED", "2026-01-01T00:00:03Z", "review-job"),
+        ("COMMENTED", "2026-01-01T00:00:01Z", "comment-job"),
+        ("COMMENTED", "2026-01-01T00:00:02Z", "comment-job"),
+        ("PENDING", None, "comment-job"),
+        ("DISMISSED", "2026-01-01T00:00:03Z", "comment-job"),
+    ],
+)
+def test_latest_ready_declaration_across_comments_and_reviews(monkeypatch, state, submitted_at, expected):
+    head = "a" * 40
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", head)
+    payload = {"repository": {"full_name": "vllm-project/vllm-omni"}, "issue": {"number": 123}}
+    comment = {
+        "user": {"id": 101},
+        "created_at": "2026-01-01T00:00:02Z",
+        "updated_at": "2026-01-01T00:00:05Z",
+        "body": f"ci-cuda {head} comment-job",
+    }
+    review = {
+        "user": {"id": 202, "type": "Bot"},
+        "state": state,
+        "submitted_at": submitted_at,
+        "body": f"**Recommended CI**\n\nci-cuda {head} review-job",
+    }
+    responses = {
+        "issues/123/comments": [comment],
+        "pulls/123/reviews": [
+            review,
+            dict(review, body=None),
+            dict(review, user={"id": 303}, body=f"ci-cuda {head} ignored"),
+        ],
+    }
+
+    def fetch(request, *, timeout):
+        endpoint = request.full_url.split("/vllm-omni/")[1].split("?")[0]
+        return StringIO(json.dumps(responses[endpoint]))
+
+    monkeypatch.setattr(upload_pipeline, "urlopen", fetch)
+    assert upload_pipeline._declared_ready_jobs("cuda", payload, {"101", "202"}) == expected
 
 
 def test_ready_declaration_rejects_mismatched_webhook_head(monkeypatch):
