@@ -122,11 +122,14 @@ class MiniCPMODuplexEncoder(EncoderProducerMixin, MiniCPMO45OmniLLMForConditiona
                 self.runtime.sessions.pop(session, None)
 
     def load_weights(self, weights):
-        return super().load_weights(
+        loaded = super().load_weights(
             (key, value)
             for key, value in weights
             if key.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer."))
         )
+        if torch.device(self.encoder_device).type == "cuda":
+            self.runtime.build_audio_cuda_graph()
+        return loaded
 
     def dispatch_encoder_work(self, operation: str, payload):
         return self.runtime.dispatch(operation, payload)

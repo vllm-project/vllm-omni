@@ -362,6 +362,12 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         finally:
             self.inbox.put(None)
 
+    @staticmethod
+    def _fail_pending_works(works: Iterable[EncoderWork]) -> None:
+        for item in works:
+            if item.operation != "release" and not item.result.done():
+                item.reply(False, "Encoder server shutting down")
+
     def run(self, owner: socket.socket | None = None) -> None:
         if owner is not None:
             from vllm.platforms import current_platform
@@ -391,14 +397,21 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
                     if work.operation != "release":
                         scheduled += 1
                 if stopping:
-                    for item in batch:
-                        if item.operation != "release" and not item.result.done():
-                            item.reply(False, "Encoder server shutting down")
+                    self._fail_pending_works(batch)
                     return
                 run_encoder_step(self.engine, self.model, batch)
         finally:
             self.shutdown()
             thread.join()
+            leftover: list[EncoderWork] = []
+            while True:
+                try:
+                    item = self.inbox.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    leftover.append(item)
+            self._fail_pending_works(leftover)
 
 
 def _set_death_signal(sig: int) -> None:
@@ -544,6 +557,7 @@ def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
         target_cls = _load_registered_model_cls(ModelRegistry, [spec.model_arch]) if spec.model_arch else outer_cls
     producer_cls = make_generic_encoder_producer(target_cls, spec)
     ModelRegistry.register_model(producer_cls.__name__, producer_cls)
+    # Generic stateless encoders stay eager (no LM CUDA graphs or model-specific tower graphs).
     overrides: dict[str, Any] = {"enforce_eager": True}
     if spec.limit_mm_per_prompt is not None:
         overrides["limit_mm_per_prompt"] = dict(spec.limit_mm_per_prompt)

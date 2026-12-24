@@ -457,3 +457,67 @@ def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch
     finally:
         release.set()
         prefetcher.close()
+
+
+def test_prefetch_release_request_features_drops_prefix_covered_and_unblocks_readiness(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+    encoded: list[float] = []
+
+    def encode(modality, kwargs, tokens):
+        vals = [float(row.reshape(-1)[0].item()) for row in kwargs["pixel_values"]]
+        encoded.extend(vals)
+        if 1.0 in vals:
+            started.set()
+            assert release.wait(timeout=5)
+        return [torch.ones(4, 2) for _ in vals]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4, max_retained_tokens=16)
+    try:
+        shared = _mm_feature("shared", length=4, value=1.0)
+        prefix = _mm_feature("prefix", length=4, value=2.0)
+        suffix = _mm_feature("suffix", length=4, value=3.0)
+        suffix.mm_position = PlaceholderRange(offset=4, length=4)
+
+        req_a = _request("a", shared)
+        req_b = _request("b", shared, prefix, suffix)
+        prefetcher.prefetch_request(req_a)
+        assert started.wait(timeout=5)
+        prefetcher.prefetch_request(req_b)
+        assert not prefetcher.is_request_ready(req_a)
+        assert not prefetcher.is_request_ready(req_b)
+
+        # Prefix cache covers [0, 4): drop b's ownership of shared and cancel b-only prefix, keeping suffix.
+        prefetcher.release_request_features("b", req_b.mm_features, num_computed_tokens=4)
+        assert (
+            "shared" in prefetcher._entries and "prefix" not in prefetcher._entries and "suffix" in prefetcher._entries
+        )
+        assert not prefetcher.is_request_ready(req_a)
+        # req_b still owns suffix (unstarted), so once suffix is also covered req_b becomes ready immediately
+        # even while req_a's shared RPC is still in flight.
+        prefetcher.release_request_features("b", [suffix], num_computed_tokens=8)
+        assert prefetcher.is_request_ready(req_b)
+        assert not prefetcher.is_request_ready(req_a)
+
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert encoded == [1.0]
+    finally:
+        release.set()
+        prefetcher.close()
+
+
+def test_prefetcher_uses_device_bound_executor(monkeypatch):
+    from vllm_omni.distributed.ec_transfer import prefetch as prefetch_mod
+
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    bound: list[int] = []
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
+
+    prefetcher = prefetch_mod.ExternalMMFeaturePrefetcher(lambda *_: [], "cuda:1", max_tokens_per_batch=8)
+    try:
+        assert prefetcher._executor.submit(lambda: "ok").result(timeout=5) == "ok"
+    finally:
+        prefetcher.close()
+    assert bound == [1]

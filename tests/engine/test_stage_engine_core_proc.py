@@ -404,9 +404,50 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     ext_client = SimpleNamespace(
         early_request_prefetch=Mock(),
         request_input_ready=Mock(return_value=True),
+        release_request_features=Mock(),
+        finish_requests=Mock(),
         input_defer_seconds=0.080,
     )
     proc2, scheduler2 = make_proc(SimpleNamespace(), SimpleNamespace(external_encoder_client=ext_client))
     assert proc2._early_request_prefetch is ext_client.early_request_prefetch
+    assert proc2._finish_request_prefetch is ext_client.finish_requests
     assert scheduler2.request_input_ready is ext_client.request_input_ready
     assert scheduler2.input_defer_seconds == pytest.approx(0.080)
+
+    # Prefix-release hook is bound when the scheduler declares the attribute, and ABORT/error release prefetch.
+    scheduler_with_prefix = SimpleNamespace(
+        request_input_ready=None,
+        input_defer_seconds=0.0,
+        flush_encoder_inputs=None,
+        release_encoder_prefix_features=None,
+        finish_requests=Mock(),
+    )
+    proc3, _ = make_proc(SimpleNamespace(), SimpleNamespace(external_encoder_client=ext_client))
+    proc3.scheduler = scheduler_with_prefix
+    executor = proc3.model_executor
+    runner = executor.driver_worker.worker.model_runner
+    assert runner.model_state.external_encoder_client is ext_client
+
+    # Re-run __init__ with scheduler that exposes release_encoder_prefix_features.
+    def init_with_prefix_scheduler(self, *args, **kwargs):
+        self.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architectures=["Dummy"],
+                registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
+            )
+        )
+        self.model_executor = executor
+        self.scheduler = scheduler_with_prefix
+        self.output_queue = Mock()
+        self.input_queue = Mock()
+
+    monkeypatch.setattr(EngineCoreProc, "__init__", init_with_prefix_scheduler)
+    proc4 = StageEngineCoreProc()
+    assert scheduler_with_prefix.release_encoder_prefix_features is ext_client.release_request_features
+
+    proc4._handle_client_request(EngineCoreRequestType.ABORT, ["r1", "r2"])
+    ext_client.finish_requests.assert_called_once_with({"r1", "r2"})
+
+    ext_client.finish_requests.reset_mock()
+    proc4._send_input_stream_error(SimpleNamespace(request_id="bad", client_index=0), "invalid stream")
+    ext_client.finish_requests.assert_called_once_with({"bad"})

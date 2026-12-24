@@ -223,6 +223,14 @@ class StatelessEncoderClient:
     def request_input_ready(self, request: Any) -> bool:
         return True if self.prefetcher is None else self.prefetcher.is_request_ready(request)
 
+    def release_request_features(self, request_id: str, mm_features: Sequence[Any], num_computed_tokens: int) -> None:
+        if self.prefetcher is not None:
+            self.prefetcher.release_request_features(request_id, mm_features, num_computed_tokens)
+
+    def finish_requests(self, request_ids: set[str]) -> None:
+        if self.prefetcher is not None:
+            self.prefetcher.finish_requests(request_ids)
+
     def encode_mm_inputs(
         self,
         modality: str,

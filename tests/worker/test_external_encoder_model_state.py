@@ -340,3 +340,52 @@ def test_stateless_invalid_embedding_is_request_local(state, shape):
     assert mask.tolist() == [True, False]
     assert "embedding" in reasons["image"]
     assert not state.encoder_cache.encoder_outputs
+
+
+def test_get_request_lifecycle_releases_prefix_covered_prefetched_features(state):
+    prefetcher = Mock()
+    state._external_encoder_client = Mock(prefetcher=prefetcher)
+    hit_features = [_image("h_hit")]
+    miss_features = [_image("h_miss")]
+    step = SchedulerOutput.make_empty()
+    step.scheduled_new_reqs = [
+        Mock(spec=NewRequestData, req_id="r_hit", mm_features=hit_features, num_computed_tokens=4),
+        Mock(spec=NewRequestData, req_id="r_miss", mm_features=miss_features, num_computed_tokens=0),
+    ]
+    state.get_request_lifecycle(step)
+    prefetcher.release_request_features.assert_called_once_with("r_hit", hit_features, 4)
+
+
+def test_split_retry_preserves_cached_modality_without_recording_stale_error(state):
+    from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
+
+    cache = state.encoder_cache
+    audio = replace(_image("a1"), modality="audio", mm_position=PlaceholderRange(offset=0, length=1))
+    img_bad = replace(_image("i1"), mm_position=PlaceholderRange(offset=1, length=1))
+    img_ok = _image("i2")
+    cache.add_request("mixed", [audio, img_bad])
+    cache.add_request("shared_audio", [replace(audio, data=None)])
+    cache.add_request("good_img", [img_ok])
+
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.side_effect = [
+        # Initial batch: audio succeeds, batched images rejected.
+        [torch.ones(1, 2)],
+        EncoderBatchRejectedError("bad image batch"),
+        # Split retry for "mixed": audio is already cached, only image runs and fails.
+        EncoderBatchRejectedError("bad i1"),
+        # Split retry for "good_img": succeeds.
+        [torch.full((1, 2), 2.0)],
+    ]
+    state._external_encoder_client = client
+
+    batch = _batch("mixed", "shared_audio", "good_img")
+    batch.prefill_len_np[0] = 2
+    batch.num_scheduled_tokens[0] = 2
+    state.prepare_inputs_embeds({"mixed": [0, 1], "good_img": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    mask, reasons = state.get_request_errors()
+    assert mask.tolist() == [True, False, False]
+    assert reasons == {"mixed": "bad i1"}
+    assert set(cache.encoder_outputs) == {"a1", "i2"}
+    assert state._missing_cache_keys == {"i1"}

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Container, Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
@@ -17,6 +17,7 @@ from vllm.multimodal.inputs import BatchedTensorInputs, MultiModalFeatureSpec
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
 from .errors import EncoderBatchRejectedError, EncoderRequestError
+from .transport import create_device_executor
 
 logger = init_logger(__name__)
 
@@ -86,7 +87,7 @@ class ExternalMMFeaturePrefetcher:
         self._worker_scheduled = False
         self._closed = False
         self._stream = torch.Stream(device=self._device)
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_name_prefix)
+        self._executor = create_device_executor(self._device, max_workers=1, thread_name_prefix=thread_name_prefix)
 
     def _remove(self, entry: _PrefetchedFeature) -> None:
         if self._entries.get(entry.mm_hash) is entry:
@@ -156,13 +157,15 @@ class ExternalMMFeaturePrefetcher:
         mm_features = getattr(request, "mm_features", None)
         if not mm_features:
             return True
+        req_id = getattr(request, "request_id", None)
         with self._lock:
             for feature in mm_features:
                 if feature.identifier in self._cached_hashes:
                     continue
                 entry = self._entries.get(feature.identifier)
                 if entry is not None and not entry.future.done() and entry.matches(feature):
-                    return False
+                    if req_id is None or req_id in entry.owners:
+                        return False
         return True
 
     @torch.inference_mode()
@@ -280,6 +283,26 @@ class ExternalMMFeaturePrefetcher:
             with self._lock:
                 if self._entries.get(mm_hash) is entry:
                     encoder_cache.encoder_outputs[mm_hash] = tensor
+                    self._remove(entry)
+
+    def release_request_features(self, request_id: str, mm_features: Sequence[Any], num_computed_tokens: int) -> None:
+        """Drop *request_id*'s ownership of features covered by computed/cached prefix tokens."""
+        if num_computed_tokens <= 0 or not mm_features:
+            return
+        covered = [
+            feature.identifier
+            for feature in mm_features
+            if feature.mm_position.offset + feature.mm_position.length <= num_computed_tokens
+        ]
+        if not covered:
+            return
+        with self._lock:
+            for mm_hash in covered:
+                entry = self._entries.get(mm_hash)
+                if entry is None:
+                    continue
+                entry.owners.discard(request_id)
+                if not entry.owners:
                     self._remove(entry)
 
     def finish_requests(self, request_ids: set[str]) -> None:

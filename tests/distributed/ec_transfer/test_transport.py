@@ -20,6 +20,7 @@ from vllm_omni.distributed.ec_transfer.transport import (
     IpcInputs,
     IpcSlot,
     consume_embeddings,
+    create_device_executor,
     create_ec_connector,
     cuda_ipc_buffer,
     mapped_tensors,
@@ -277,3 +278,89 @@ def test_pack_and_consume_heterogeneous_embeddings_via_ipc_and_ec(tmp_path, monk
         send_message(writer, (key, layout, meta))
         ec_restored = consume_embeddings(consumer, tmp_path, receive_message(reader))
     torch.testing.assert_close(ec_restored, output, atol=0, rtol=0)
+
+
+def test_cuda_ipc_buffer_switches_active_device_for_alloc_open_and_release(monkeypatch):
+    from vllm.distributed.device_communicators.cuda_wrapper import cudaIpcMemHandle_t
+
+    active: list[torch.device] = []
+    seen: list[tuple[str, torch.device | None]] = []
+
+    @contextmanager
+    def fake_device(dev):
+        active.append(torch.device(dev))
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def record(name, ret=None):
+        def _fn(*args, **kwargs):
+            seen.append((name, active[-1] if active else None))
+            return ret
+
+        return _fn
+
+    ptr = SimpleNamespace(value=1234)
+    raw_handle = bytes(range(len(bytes(cudaIpcMemHandle_t()))))
+    lib = SimpleNamespace(
+        cudaMalloc=record("cudaMalloc", ptr),
+        cudaIpcGetMemHandle=record("cudaIpcGetMemHandle", raw_handle),
+        cudaFree=record("cudaFree"),
+        cudaIpcOpenMemHandle=record("cudaIpcOpenMemHandle", ptr),
+        cudaIpcCloseMemHandle=record("cudaIpcCloseMemHandle"),
+        cudaGetLastError=record("cudaGetLastError"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    monkeypatch.setattr(torch, "as_tensor", record("as_tensor", torch.empty(16, dtype=torch.uint8)))
+    monkeypatch.setattr("vllm.distributed.device_communicators.cuda_wrapper.CudaRTLibrary", lambda: lib)
+
+    target = torch.device("cuda:1")
+    with cuda_ipc_buffer("cuda:1", size_bytes=16) as (buf, handle):
+        assert buf is not None and handle == raw_handle
+    with cuda_ipc_buffer("cuda:1", handle=raw_handle, size_bytes=16) as (buf, handle):
+        assert buf is not None and handle == raw_handle
+    assert seen == [
+        ("cudaMalloc", target),
+        ("cudaIpcGetMemHandle", target),
+        ("as_tensor", target),
+        ("cudaFree", target),
+        ("cudaIpcOpenMemHandle", target),
+        ("as_tensor", target),
+        ("cudaIpcCloseMemHandle", target),
+    ]
+
+    seen.clear()
+    lib.cudaIpcGetMemHandle = Mock(side_effect=RuntimeError("boom"))
+    with cuda_ipc_buffer("cuda:1", size_bytes=16) as (buf, handle):
+        assert buf is None and handle is None
+    assert seen == [("cudaMalloc", target), ("cudaGetLastError", target), ("cudaFree", target)]
+
+
+def test_create_device_executor_binds_cuda_device_index(monkeypatch):
+    bound: list[int] = []
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
+
+    with create_device_executor("cuda:1", max_workers=1, thread_name_prefix="test-cuda") as pool:
+        assert pool.submit(lambda: 42).result(timeout=5) == 42
+    with create_device_executor("cuda", max_workers=1, thread_name_prefix="test-default") as pool:
+        assert pool.submit(lambda: 7).result(timeout=5) == 7
+    with create_device_executor("cpu", max_workers=1, thread_name_prefix="test-cpu") as pool:
+        assert pool.submit(lambda: 9).result(timeout=5) == 9
+    assert bound == [1, 2]
+
+
+def test_pack_and_consume_single_scalar_tensor(tmp_path):
+    scalar = torch.tensor(3.5, dtype=torch.float32)
+    packed, layout, meta = pack_embeddings([scalar])
+    assert packed is not None and packed.ndim == 2 and packed.dtype == torch.uint8
+    slot_buf = torch.zeros(packed.nbytes + 16, dtype=torch.uint8)
+    slot_buf[: packed.nbytes].view_as(packed).copy_(packed)
+    restored = consume_embeddings(
+        None, tmp_path, ({"dtype": "uint8", "shape": list(packed.shape)}, layout, meta), slot_buf
+    )
+    assert len(restored) == 1 and restored[0].shape == ()
+    torch.testing.assert_close(restored[0], scalar, atol=0, rtol=0)

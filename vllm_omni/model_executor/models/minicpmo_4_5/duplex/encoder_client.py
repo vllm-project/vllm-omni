@@ -25,7 +25,11 @@ from vllm_omni.distributed.ec_transfer.client import (
     resolve_tp_group,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.transport import EncoderChannel, capture_encoder_work
+from vllm_omni.distributed.ec_transfer.transport import (
+    EncoderChannel,
+    capture_encoder_work,
+    create_device_executor,
+)
 
 from ..config import resolve_vision_resampler_max_frames
 from .encoder_inputs import _DEFAULT_ENCODER_TOKEN_BUDGET, _audio_rows, vision_inputs
@@ -50,19 +54,6 @@ def _owner_index(session_id: Any, count: int) -> int:
     if isinstance(session_id, int):
         return session_id % count
     return zlib.crc32(str(session_id).encode()) % count
-
-
-def _create_replica_executor(device: torch.device | str, max_workers: int) -> ThreadPoolExecutor:
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        device_index = dev.index if dev.index is not None else torch.accelerator.current_device_index()
-        return ThreadPoolExecutor(
-            max_workers=max_workers,
-            thread_name_prefix="minicpmo-replica",
-            initializer=torch.accelerator.set_device_index,
-            initargs=(device_index,),
-        )
-    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="minicpmo-replica")
 
 
 def _encoder_options(vc, config: dict) -> dict:
@@ -132,7 +123,15 @@ class _Endpoint(EncoderEndpoint):
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
         if operation != "audio":
             return super()._invoke(channel, operation, payload)
-        stale = {i for i, (sid, idx, _) in enumerate(payload) if sid is not None and idx and sid not in self._sessions}
+        created: set[Any] = set()
+        stale: set[int] = set()
+        for i, (sid, idx, _) in enumerate(payload):
+            if sid is None:
+                continue
+            if idx == 0:
+                created.add(sid)
+            elif sid not in self._sessions and sid not in created:
+                stale.add(i)
         valid = [unit for i, unit in enumerate(payload) if i not in stale] if stale else payload
         if not valid:
             return [EncoderRequestError(_LOST_HISTORY) for _ in payload]
@@ -168,7 +167,7 @@ class _VisionBatcher:
         self._queue: list[_PendingVision] = []
         self._lock = Lock()
         self._stream = torch.Stream(device=device)
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
+        self._executor = create_device_executor(device, max_workers=1, thread_name_prefix="minicpmo-vision")
 
     def close(self) -> None:
         with self._lock:
@@ -321,14 +320,18 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 client.register_teardown(self._vision_batcher.close)
             self._batch_audio = all(client.capabilities)
             if tp_group is None and len(client.main) > 1:
-                self._replica_executor = _create_replica_executor(self.device, len(client.main))
+                self._replica_executor = create_device_executor(
+                    self.device, max_workers=len(client.main), thread_name_prefix="minicpmo-replica"
+                )
                 client.register_teardown(self._replica_executor.shutdown)
             if self.pipelines_audio:
                 self._audio_budget = self.thinker.encoder_config.get(
                     "max_num_batched_tokens", _DEFAULT_ENCODER_TOKEN_BUDGET
                 )
                 self._audio_stream = torch.Stream(device=self.device)
-                self._audio_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-audio")
+                self._audio_executor = create_device_executor(
+                    self.device, max_workers=1, thread_name_prefix="minicpmo-audio"
+                )
                 client.register_teardown(self._audio_executor.shutdown)
         except Exception:
             client.close()

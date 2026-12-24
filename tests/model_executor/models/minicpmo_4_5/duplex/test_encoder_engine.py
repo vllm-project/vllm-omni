@@ -1248,3 +1248,53 @@ def test_audio_batch_excludes_stale_continuations_after_reconnect(monkeypatch, p
     assert calls == [[("b", 0)], [("b", 1)], [("b", 2)]]
     runtime._client.main[0].close()
     assert runtime._client.main[0]._sessions == set()
+
+
+@pytest.mark.parametrize(("device", "should_capture"), [("cuda:0", True), ("cpu", False)])
+def test_duplex_encoder_load_weights_captures_audio_cuda_graph_on_cuda(monkeypatch, device, should_capture):
+    model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)
+    torch.nn.Module.__init__(model)
+    model.runtime = Mock(device=device)
+    loaded_keys = []
+
+    def fake_load(self, weights):
+        loaded_keys.extend(k for k, _ in weights)
+        return set(loaded_keys)
+
+    monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "load_weights", fake_load)
+    result = model.load_weights([("apm.conv.weight", torch.ones(2)), ("llm.ignored", torch.ones(2))])
+    assert result == {"apm.conv.weight"}
+    assert loaded_keys == ["apm.conv.weight"]
+    assert model.runtime.build_audio_cuda_graph.call_count == int(should_capture)
+
+
+def test_endpoint_audio_batch_allows_chunk_zero_and_continuation_in_same_payload():
+    endpoint = _Endpoint.__new__(_Endpoint)
+    endpoint._sessions = set()
+    channel = Mock()
+    channel.call.return_value = [torch.full((1, 2), 0.0), torch.full((1, 2), 1.0)]
+    payload = [("s1", 0, {"f": 0}), ("s1", 1, {"f": 1}), ("stale", 1, {"f": 2})]
+
+    outputs = endpoint._invoke(channel, "audio", payload)
+
+    channel.call.assert_called_once_with("audio", [("s1", 0, {"f": 0}), ("s1", 1, {"f": 1})])
+    torch.testing.assert_close(outputs[0], torch.full((1, 2), 0.0))
+    torch.testing.assert_close(outputs[1], torch.full((1, 2), 1.0))
+    assert isinstance(outputs[2], EncoderRequestError)
+    assert endpoint._sessions == {"s1"}
+
+
+def test_external_encoder_runtime_binds_cuda_device_on_background_executors(monkeypatch):
+    bound: list[int] = []
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
+
+    runtime = _managed_runtime(monkeypatch, device="cuda:1", connect=lambda *a: (Mock(slot=None), True))
+    try:
+        assert runtime._vision_batcher is not None and runtime._audio_executor is not None
+        assert runtime._vision_batcher._executor.submit(lambda: 1).result(timeout=5) == 1
+        assert runtime._audio_executor.submit(lambda: 2).result(timeout=5) == 2
+    finally:
+        runtime.close()
+    assert bound == [1, 1]

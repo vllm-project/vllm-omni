@@ -11,7 +11,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from math import prod
@@ -132,32 +133,76 @@ def receive_message(channel: socket.socket, deadline: float | None = None):
     return decoder.decode(read_exactly(size))
 
 
+def _bind_accelerator_device(device_index: int) -> None:
+    if torch.accelerator.is_available():
+        torch.accelerator.set_device_index(device_index)
+
+
+def create_device_executor(
+    device: torch.device | str,
+    *,
+    max_workers: int,
+    thread_name_prefix: str,
+) -> ThreadPoolExecutor:
+    """Create a thread pool whose workers bind the target CUDA device index."""
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        if dev.index is not None:
+            device_index: int | None = dev.index
+        elif torch.accelerator.is_available():
+            device_index = torch.accelerator.current_device_index()
+        else:
+            device_index = None
+        if device_index is not None:
+            return ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix=thread_name_prefix,
+                initializer=_bind_accelerator_device,
+                initargs=(device_index,),
+            )
+    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+
+
+def _cuda_device_context(device: torch.device):
+    if device.type == "cuda" and device.index is not None and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
+def _release_cuda_ipc(device: torch.device, fn: Callable[[Any], Any], ptr: Any) -> None:
+    with _cuda_device_context(device):
+        fn(ptr)
+
+
 @contextmanager
 def cuda_ipc_buffer(device, *, handle=None, size_bytes: int = IPC_BUFFER_BYTES):
     """Own or map one channel's dedicated allocation."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary, cudaIpcMemHandle_t
 
+    dev = torch.device(device)
     lib: Any = CudaRTLibrary()
     with ExitStack() as resources:
         try:
-            if handle is None:
-                ptr = lib.cudaMalloc(size_bytes)
-                resources.callback(lib.cudaFree, ptr)
-                handle = bytes(lib.cudaIpcGetMemHandle(ptr))
-            else:
-                ptr = lib.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(handle))
-                resources.callback(lib.cudaIpcCloseMemHandle, ptr)
-            array = SimpleNamespace(
-                __cuda_array_interface__={
-                    "version": 3,
-                    "shape": (size_bytes,),
-                    "typestr": "|u1",
-                    "data": (ptr.value, False),
-                }
-            )
-            buffer = torch.as_tensor(array, device=device)
+            with _cuda_device_context(dev):
+                if handle is None:
+                    ptr = lib.cudaMalloc(size_bytes)
+                    resources.callback(_release_cuda_ipc, dev, lib.cudaFree, ptr)
+                    handle = bytes(lib.cudaIpcGetMemHandle(ptr))
+                else:
+                    ptr = lib.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(handle))
+                    resources.callback(_release_cuda_ipc, dev, lib.cudaIpcCloseMemHandle, ptr)
+                array = SimpleNamespace(
+                    __cuda_array_interface__={
+                        "version": 3,
+                        "shape": (size_bytes,),
+                        "typestr": "|u1",
+                        "data": (ptr.value, False),
+                    }
+                )
+                buffer = torch.as_tensor(array, device=device)
         except (RuntimeError, OSError) as exc:
-            lib.cudaGetLastError()
+            with _cuda_device_context(dev):
+                lib.cudaGetLastError()
             resources.close()
             logger.warning("Encoder using tmpfs EC after CUDA IPC setup failure: %s", exc)
             buffer, handle = None, None
@@ -237,7 +282,7 @@ def pack_embeddings(output):
     if not tensors:
         return None, layout, [None] * len(leaves)
     first = tensors[0]
-    if len(tensors) == 1:
+    if len(tensors) == 1 and first.ndim > 0:
         return first.contiguous(), layout, [None if t is None else t.shape[0] for t in leaves]
     if first.ndim > 0 and all(t.dtype == first.dtype and t.shape[1:] == first.shape[1:] for t in tensors[1:]):
         return torch.cat(tensors), layout, [None if t is None else t.shape[0] for t in leaves]

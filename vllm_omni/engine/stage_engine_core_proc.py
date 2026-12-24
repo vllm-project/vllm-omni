@@ -14,6 +14,7 @@ import contextlib
 import math
 import os
 import signal
+from collections.abc import Iterable
 from typing import Any
 
 import msgspec
@@ -182,6 +183,7 @@ class StageEngineCoreProc(EngineCoreProc):
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
         self._early_input_prefetch = None
         self._early_request_prefetch = None
+        self._finish_request_prefetch = None
         if isinstance(self.model_executor, UniProcExecutor):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model_runner = getattr(worker, "model_runner", None)
@@ -191,6 +193,14 @@ class StageEngineCoreProc(EngineCoreProc):
             self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or (
                 None if ext_client is None else ext_client.early_request_prefetch
             )
+            self._finish_request_prefetch = getattr(model, "finish_request_prefetch", None) or getattr(
+                ext_client, "finish_requests", None
+            )
+            release_prefix = getattr(model, "release_encoder_prefix_features", None) or getattr(
+                ext_client, "release_request_features", None
+            )
+            if callable(release_prefix) and hasattr(self.scheduler, "release_encoder_prefix_features"):
+                self.scheduler.release_encoder_prefix_features = release_prefix
             ready_hook = adapt_request_input_ready(
                 getattr(model, "input_ready", None),
                 getattr(model, "request_input_ready", None)
@@ -223,10 +233,27 @@ class StageEngineCoreProc(EngineCoreProc):
                 return
 
         super().add_request(request, request_wave)
-        if stream is not None and not request.is_finished():
+        is_finished = getattr(request, "is_finished", None)
+        finished = bool(callable(is_finished) and is_finished())
+        if finished:
+            self._release_request_prefetch(request.request_id)
+        elif stream is not None:
             self.scheduler.register_input_stream(request.request_id, stream)
 
+    def _release_request_prefetch(self, request_ids: Iterable[str] | str) -> None:
+        finish_prefetch = getattr(self, "_finish_request_prefetch", None)
+        if not callable(finish_prefetch) or not request_ids:
+            return
+        req_ids = {request_ids} if isinstance(request_ids, str) else set(request_ids)
+        if not req_ids:
+            return
+        try:
+            finish_prefetch(req_ids)
+        except Exception:  # noqa: BLE001
+            logger.debug("External encoder prefetch cleanup failed for %s", req_ids, exc_info=True)
+
     def _send_input_stream_error(self, request: Any, reason: str) -> None:
+        self._release_request_prefetch(request.request_id)
         self.output_queue.put_nowait(
             (
                 request.client_index,
@@ -252,6 +279,7 @@ class StageEngineCoreProc(EngineCoreProc):
             release_overflowed = getattr(self.scheduler, "release_overflowed_requests", None)
             if release_overflowed is not None:
                 release_overflowed(request)
+            self._release_request_prefetch(request)
 
     def omni_release_session_window(self, session_id: str) -> None:
         policy = getattr(self.scheduler, "_window_policy", None)

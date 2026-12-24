@@ -161,6 +161,19 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
         server.run()
     assert pending_work.result.done() and pending_work.result.result() == (False, "Encoder server shutting down")
 
+    # Works queued right behind the shutdown sentinel are drained and failed on exit.
+    seen_batches.clear()
+    with EncoderServer(tmp_path / "e4", tmp_path, engine, capabilities=True) as server:
+        trailing_a = EncoderWork("dense", [])
+        trailing_b = EncoderWork("dense", [])
+        server.inbox.put(None)
+        server.inbox.put(trailing_a)
+        server.inbox.put(trailing_b)
+        server.run()
+    assert seen_batches == []
+    for work in (trailing_a, trailing_b):
+        assert work.result.done() and work.result.result() == (False, "Encoder server shutting down")
+
 
 def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, monkeypatch):
     import signal
