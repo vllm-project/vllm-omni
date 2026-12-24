@@ -2591,3 +2591,135 @@ class MiniCPMO45Stage0DuplexRuntime:
         payload = duplex.get("payload")
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
         return encoded if isinstance(frames, list) and tuple(frames) == frames_payload else None
+
+
+def recover_preempted_stage0_prompt(
+    helper: Any,
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    *,
+    prompt_len: int,
+    device: Any,
+    dtype: Any,
+) -> tuple[Any, list[int]] | None:
+    """Rebuild a full physical Stage-0 prompt after KV preemption resets ``token_offset`` to 0."""
+    import torch
+
+    cfg = duplex["runtime_config"]["duplex_window_config"]
+    rebuild: dict[str, Any] = {
+        "replace": True,
+        "mode": cfg["sliding_window_mode"],
+        "previous_token_ids": state.window_previous_ids,
+        "previous_marker_token_ids": state.window_previous_marker,
+        # Reserve surplus rows at the start of the pending unit so accepted
+        # prefix rows stay at their original positions.
+        "recompute": True,
+        "replacement_prompt_len": prompt_len,
+    }
+    parts = helper._window_replacement_parts(state, rebuild)
+    if parts is None:
+        return None
+    parts_embeds, rebuilt_ids = parts
+    restored = torch.cat(parts_embeds, dim=0).to(device=device, dtype=dtype)
+    state.prepared_inputs_embeds = restored
+    state.prepared_input_token_ids = rebuilt_ids
+    return restored, rebuilt_ids
+
+
+def align_first_stage0_header(
+    state: _MiniCPMO45Stage0SessionState,
+    *,
+    embeds: Any,
+    token_ids: list[int],
+    prompt_len: int,
+    start: int,
+    pad_token_id: int,
+    pad_embed_fn: Any,
+) -> tuple[Any, list[int], int]:
+    """Align the first unit's context header + unit body to ``open_input_start``.
+
+    Uses a single expanded 1-row pad embedding instead of embedding ``pad_len``
+    tokens on device, and updates ``state.prepared_inputs_embeds`` /
+    ``state.prepared_input_token_ids`` when padding is inserted.
+    """
+    import torch
+
+    pad_len = max(0, prompt_len - int(embeds.shape[0]))
+    header_rows = len(state.context_token_ids)
+    header_padding = min(pad_len, max(0, start - header_rows))
+    if not pad_len:
+        return embeds, token_ids, header_padding
+
+    pad_vec = pad_embed_fn()
+    if pad_vec.ndim == 1:
+        pad_vec = pad_vec.unsqueeze(0)
+    if header_padding < pad_len:
+        unit_padding = pad_len - header_padding
+        aligned_embeds = torch.cat(
+            (
+                pad_vec.expand(header_padding, -1),
+                embeds[:header_rows],
+                pad_vec.expand(unit_padding, -1),
+                embeds[header_rows:],
+            ),
+            dim=0,
+        )
+        aligned_ids = list(token_ids)
+        aligned_ids[header_rows:header_rows] = [pad_token_id] * unit_padding
+        aligned_ids[:0] = [pad_token_id] * header_padding
+    else:
+        aligned_embeds = torch.cat((pad_vec.expand(pad_len, -1), embeds), dim=0)
+        aligned_ids = [pad_token_id] * pad_len + list(token_ids)
+    state.prepared_inputs_embeds = aligned_embeds
+    state.prepared_input_token_ids = aligned_ids
+    return aligned_embeds, aligned_ids, header_padding
+
+
+def record_stage0_replay_snapshot(
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    prompt: Any,
+    *,
+    seq: int | None,
+    start: int | None,
+    first_header: bool,
+    header_padding: int,
+    pad_embed_fn: Any,
+) -> None:
+    """Capture the runner-aligned unit slice and context header for replay/barge-in."""
+    if seq is None or not state.window_enabled or not isinstance(start, int) or seq in state.replay_inputs:
+        return
+    # Use the positions the runner actually consumes, including reserved
+    # padding. A single physical slice can end inside an audio tensor.
+    if first_header:
+        prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
+        prefix_embeds, prefix_ids = prompt.slice_range(0, prefix_len, pad_embed_fn=pad_embed_fn)
+        suffix_embeds, suffix_ids = prompt.slice_range(prefix_len, start, pad_embed_fn=pad_embed_fn)
+        state.context_prefix_embeds = [prefix_embeds.clone()]
+        state.context_prefix_token_ids = prefix_ids
+        state.context_suffix_embeds = [suffix_embeds.clone()]
+        state.context_suffix_token_ids = suffix_ids
+        state.context_embeds = [*state.context_prefix_embeds, *state.context_suffix_embeds]
+        state.context_token_ids = state.context_prefix_token_ids + state.context_suffix_token_ids
+
+    rows = max(0, prompt.prompt_len - start)
+    tensor, ids = prompt.slice_range(start, prompt.prompt_len, pad_embed_fn=pad_embed_fn)
+    if rows == len(ids) == tensor.shape[0] and rows and state.pending_window_unit is not None:
+        if tensor.untyped_storage().nbytes() > 2 * tensor.numel() * tensor.element_size():
+            tensor = tensor.clone()
+        state.pending_window_unit.embeds = [tensor]
+        state.pending_window_unit.token_ids = ids
+        lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+        state.replay_inputs[seq] = (
+            list(state.window_units),
+            start,
+            ids,
+            tensor,
+            lengths,
+            list(state.archived_tools),
+        )
+        state.replay_samples[seq] = (list(state.generated_tokens), [])
+        if len(state.replay_samples) > 2:
+            del state.replay_samples[min(state.replay_samples)]
+        if len(state.replay_inputs) > 2:
+            del state.replay_inputs[min(state.replay_inputs)]
