@@ -239,200 +239,73 @@ def test_client(mock_async_diffusion):
     return TestClient(app)
 
 
-@pytest.fixture
-def async_omni_test_client():
-    """Create test client with mocked AsyncOmni engine."""
-    from fastapi import FastAPI
+class _ImageEngine(AsyncOmni):
+    def __init__(self, stages, defaults):
+        self.engine = SimpleNamespace(stage_configs=stages, default_sampling_params_list=defaults, stage_clients=[])
+        self.default_sampling_params_list = defaults
+        self.captured_sampling_params_list = None
+        self.captured_prompt = None
+        self._images = [Image.new("RGB", (64, 64), color="green")]
 
-    from vllm_omni.entrypoints.async_omni import AsyncOmni
-    from vllm_omni.entrypoints.openai.api_server import router
-    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+    async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
+        self.captured_prompt = prompt
+        self.captured_sampling_params_list = (
+            sampling_params_list if sampling_params_list is not None else [sampling_params]
+        )
+        yield MockGenerationResult([img.copy() for img in self._images])
 
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
+
+class _DiffusionImageEngine(_ImageEngine):
+    def __init__(self, **diffusion_defaults):
+        super().__init__(
+            [
                 SimpleNamespace(stage_type="llm", is_comprehension=True),
                 SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-            ]
-            default_sampling_params_list = [
-                SamplingParams(temperature=0.1),
-                OmniDiffusionSamplingParams(
-                    num_inference_steps=4,
-                    guidance_scale=7.5,
-                    generator_device="cpu",
-                ),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self._images = [Image.new("RGB", (64, 64), color="green")]
-            self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
+            ],
+            [SamplingParams(temperature=0.1), OmniDiffusionSamplingParams(**diffusion_defaults)],
+        )
+        self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
 
-        async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-            if sampling_params_list is not None:
-                self.captured_sampling_params_list = sampling_params_list
-            else:
-                self.captured_sampling_params_list = [sampling_params]
-            self.captured_prompt = prompt
-            images = [img.copy() for img in self._images]
-            yield MockGenerationResult(images)
+    def get_diffusion_od_config(self):
+        return self.od_config
 
-        def __class_getitem__(cls, item):
-            return cls
 
-        def get_diffusion_od_config(self):
-            return self.od_config
-
+def _image_client(engine, *, max_pixels=1024 * 1024):
     app = FastAPI()
     app.include_router(router)
     app.state.supported_tasks = ("x2i",)
-
-    engine = FakeAsyncOmniClass()
     chat_handler = object.__new__(OmniOpenAIServingChat)
     chat_handler.engine_client = engine
     chat_handler._diffusion_engine = None
     app.state.openai_serving_chat = chat_handler
     app.state.engine_client = engine
-    app.state.stage_configs = [
-        SimpleNamespace(stage_type="llm"),
-        SimpleNamespace(stage_type="diffusion"),
-    ]
+    app.state.stage_configs = [SimpleNamespace(stage_type=stage.stage_type) for stage in engine.engine.stage_configs]
     app.state.args = Namespace(
         default_sampling_params='{"1": {"num_inference_steps":4, "guidance_scale":7.5, "generator_device":"cpu"}}',
-        max_generated_image_size=1048576,  # 1024*1024 to support resolution tests
+        max_generated_image_size=max_pixels,
     )
     return TestClient(app)
+
+
+@pytest.fixture
+def async_omni_test_client():
+    return _image_client(_DiffusionImageEngine(num_inference_steps=4, guidance_scale=7.5, generator_device="cpu"))
 
 
 @pytest.fixture
 def async_omni_rgba_test_client():
-    """Create test client with mocked AsyncOmni engine returning RGBA output."""
-    from fastapi import FastAPI
-
-    from vllm_omni.entrypoints.async_omni import AsyncOmni
-    from vllm_omni.entrypoints.openai.api_server import router
-    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
-                SimpleNamespace(stage_type="llm", is_comprehension=True),
-                SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-            ]
-            default_sampling_params_list = [
-                SamplingParams(temperature=0.1),
-                OmniDiffusionSamplingParams(),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self._images = [Image.new("RGBA", (64, 64), color=(0, 255, 0, 128))]
-            self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
-
-        async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-            if sampling_params_list is not None:
-                self.captured_sampling_params_list = sampling_params_list
-            else:
-                self.captured_sampling_params_list = [sampling_params]
-            self.captured_prompt = prompt
-            images = [img.copy() for img in self._images]
-            yield MockGenerationResult(images)
-
-        def __class_getitem__(cls, item):
-            return cls
-
-        def get_diffusion_od_config(self):
-            return self.od_config
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.supported_tasks = ("x2i",)
-
-    engine = FakeAsyncOmniClass()
-    chat_handler = object.__new__(OmniOpenAIServingChat)
-    chat_handler.engine_client = engine
-    chat_handler._diffusion_engine = None
-    app.state.openai_serving_chat = chat_handler
-    app.state.engine_client = engine
-    app.state.stage_configs = [
-        SimpleNamespace(stage_type="llm"),
-        SimpleNamespace(stage_type="diffusion"),
-    ]
-    app.state.args = Namespace(
-        default_sampling_params='{"1": {"num_inference_steps":4, "guidance_scale":7.5, "generator_device":"cpu"}}',
-        max_generated_image_size=1048576,
-    )
-    return TestClient(app)
+    engine = _DiffusionImageEngine()
+    engine._images = [Image.new("RGBA", (64, 64), color=(0, 255, 0, 128))]
+    return _image_client(engine)
 
 
 @pytest.fixture
 def async_omni_stage_configs_only_client():
-    """Create test client with refactored AsyncOmni compatibility surface only."""
-    from fastapi import FastAPI
-
-    from vllm_omni.entrypoints.async_omni import AsyncOmni
-    from vllm_omni.entrypoints.openai.api_server import router
-    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
-                SimpleNamespace(stage_type="llm", is_comprehension=True),
-                SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-            ]
-            default_sampling_params_list = [
-                SamplingParams(temperature=0.1),
-                OmniDiffusionSamplingParams(),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self._images = [Image.new("RGB", (64, 64), color="green")]
-            self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
-
-        async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-            if sampling_params_list is not None:
-                self.captured_sampling_params_list = sampling_params_list
-            else:
-                self.captured_sampling_params_list = [sampling_params]
-            self.captured_prompt = prompt
-            images = [img.copy() for img in self._images]
-            yield MockGenerationResult(images)
-
-        def __class_getitem__(cls, item):
-            return cls
-
-        def get_diffusion_od_config(self):
-            return self.od_config
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.supported_tasks = ("x2i",)
-
-    engine = FakeAsyncOmniClass()
+    engine = _DiffusionImageEngine()
     assert not hasattr(engine, "stage_list")
-    app.state.engine_client = engine
-    chat_handler = object.__new__(OmniOpenAIServingChat)
-    chat_handler.engine_client = engine
-    chat_handler._diffusion_engine = None
-    app.state.openai_serving_chat = chat_handler
-    app.state.args = Namespace(
-        default_sampling_params='{"1": {"num_inference_steps":4, "guidance_scale":7.5, "generator_device":"cpu"}}',
-        max_generated_image_size=1024 * 1792,
-    )
-    return TestClient(app)
+    client = _image_client(engine, max_pixels=1024 * 1792)
+    del client.app.state.stage_configs
+    return client
 
 
 @pytest.fixture
@@ -445,109 +318,35 @@ def mammoth_moda2_test_client():
     runtime. Regression guard for the 503 (stage discovery) and the T2I
     envelope / max_tokens wiring on that compat path.
     """
-    from fastapi import FastAPI
-
-    from vllm_omni.entrypoints.async_omni import AsyncOmni
-    from vllm_omni.entrypoints.openai.api_server import router
-    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
-                SimpleNamespace(
-                    stage_type="llm",
-                    is_comprehension=False,
-                    engine_args=SimpleNamespace(model_arch="MammothModa2ForConditionalGeneration"),
-                ),
-                SimpleNamespace(
-                    stage_type="llm",
-                    is_comprehension=False,
-                    final_output=True,
-                    final_output_type="image",
-                    engine_args=SimpleNamespace(model_arch="MammothModa2ForConditionalGeneration"),
-                ),
-            ]
-            default_sampling_params_list = [
-                SamplingParams(temperature=1.0, max_tokens=16),
-                OmniDiffusionSamplingParams(),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-                # Real AsyncOmni engines always carry stage_clients (read by
-                # get_diffusion_od_config); edits-endpoint tests walk through
-                # helpers that touch it before any stage-type gate.
-                stage_clients=[],
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self._images = [Image.new("RGB", (64, 64), color="green")]
-
-        async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-            if sampling_params_list is not None:
-                self.captured_sampling_params_list = sampling_params_list
-            else:
-                self.captured_sampling_params_list = [sampling_params]
-            self.captured_prompt = prompt
-            images = [img.copy() for img in self._images]
-            yield MockGenerationResult(images)
-
-        def __class_getitem__(cls, item):
-            return cls
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.supported_tasks = ("x2i",)
-
-    engine = FakeAsyncOmniClass()
-    chat_handler = object.__new__(OmniOpenAIServingChat)
-    chat_handler.engine_client = engine
-    chat_handler._diffusion_engine = None
-    app.state.openai_serving_chat = chat_handler
-    app.state.engine_client = engine
-    app.state.stage_configs = [
-        SimpleNamespace(stage_type="llm"),
-        SimpleNamespace(stage_type="llm", final_output=True, final_output_type="image"),
+    stages = [
+        SimpleNamespace(
+            stage_type="llm",
+            is_comprehension=False,
+            engine_args=SimpleNamespace(model_arch="MammothModa2ForConditionalGeneration"),
+        ),
+        SimpleNamespace(
+            stage_type="llm",
+            is_comprehension=False,
+            final_output=True,
+            final_output_type="image",
+            engine_args=SimpleNamespace(model_arch="MammothModa2ForConditionalGeneration"),
+        ),
     ]
-    app.state.openai_serving_models = _DiffusionServingModels(
+    engine = _ImageEngine(stages, [SamplingParams(temperature=1.0, max_tokens=16), OmniDiffusionSamplingParams()])
+    client = _image_client(engine)
+    state = client.app.state
+    state.stage_configs[1].final_output = True
+    state.stage_configs[1].final_output_type = "image"
+    state.openai_serving_models = _DiffusionServingModels(
         [BaseModelPath(name="Mammoth/MammothModa2-Preview", model_path="Mammoth/MammothModa2-Preview")]
     )
-    app.state.args = Namespace(
-        default_sampling_params='{"1": {"num_inference_steps":50, "generator_device":"cpu"}}',
-        max_generated_image_size=1024 * 1024,
-    )
-    return TestClient(app)
+    state.args.default_sampling_params = '{"1": {"num_inference_steps":50, "generator_device":"cpu"}}'
+    return client
 
 
 @pytest.fixture
 def streaming_image_edit_client():
-    """Create a multi-stage client whose engine yields AR text before image output."""
-    from fastapi import FastAPI
-
-    from vllm_omni.entrypoints.async_omni import AsyncOmni
-    from vllm_omni.entrypoints.openai.api_server import router
-    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
-                SimpleNamespace(stage_type="llm", is_comprehension=True),
-                SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-            ]
-            default_sampling_params_list = [
-                SamplingParams(temperature=0.1),
-                OmniDiffusionSamplingParams(),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
-
+    class StreamingEngine(_DiffusionImageEngine):
         async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
             self.captured_prompt = prompt
             self.captured_sampling_params_list = sampling_params_list or [sampling_params]
@@ -560,31 +359,7 @@ def streaming_image_edit_client():
                 images=[Image.new("RGB", (32, 24), color="purple")],
             )
 
-        def __class_getitem__(cls, item):
-            return cls
-
-        def get_diffusion_od_config(self):
-            return self.od_config
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.supported_tasks = ("x2i",)
-
-    engine = FakeAsyncOmniClass()
-    chat_handler = object.__new__(OmniOpenAIServingChat)
-    chat_handler.engine_client = engine
-    chat_handler._diffusion_engine = None
-    app.state.openai_serving_chat = chat_handler
-    app.state.engine_client = engine
-    app.state.stage_configs = [
-        SimpleNamespace(stage_type="llm"),
-        SimpleNamespace(stage_type="diffusion"),
-    ]
-    app.state.args = Namespace(
-        default_sampling_params='{"1": {"num_inference_steps":4, "guidance_scale":7.5, "generator_device":"cpu"}}',
-        max_generated_image_size=1024 * 1792,
-    )
-    return TestClient(app)
+    return _image_client(StreamingEngine(), max_pixels=1024 * 1792)
 
 
 def test_health_endpoint(test_client):
@@ -985,61 +760,15 @@ def test_generate_images_async_omni_glm_image_sets_stage0_max_tokens():
     ceiling (4353, the 2048x2048 upper bound).
     """
 
-    class FakeAsyncOmniClass(AsyncOmni):
-        def __init__(self):
-            stage_configs = [
-                SimpleNamespace(stage_type="llm", is_comprehension=True, model_arch="GlmImageForConditionalGeneration"),
-                SimpleNamespace(stage_type="diffusion", is_comprehension=False, model_arch="GlmImagePipeline"),
-            ]
-            # YAML default: 2048x2048 t2i ceiling; the AR cap must replace this with 1281
-            default_sampling_params_list = [
-                SamplingParams(temperature=0.1, seed=42, max_tokens=4353),
-                OmniDiffusionSamplingParams(height=1024, width=1024),
-            ]
-            self.engine = SimpleNamespace(
-                stage_configs=stage_configs,
-                default_sampling_params_list=default_sampling_params_list,
-            )
-            self.default_sampling_params_list = default_sampling_params_list
-            self.captured_sampling_params_list = None
-            self.captured_prompt = None
-            self._images = [Image.new("RGB", (64, 64), color="green")]
-            self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
-
-        async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-            self.captured_sampling_params_list = (
-                sampling_params_list if sampling_params_list is not None else [sampling_params]
-            )
-            self.captured_prompt = prompt
-            yield MockGenerationResult([img.copy() for img in self._images])
-
-        def __class_getitem__(cls, item):
-            return cls
-
-        def get_diffusion_od_config(self):
-            return self.od_config
-
-    app = FastAPI()
-    app.include_router(router)
-    app.state.supported_tasks = ("x2i",)
-    engine = FakeAsyncOmniClass()
-    chat_handler = object.__new__(OmniOpenAIServingChat)
-    chat_handler.engine_client = engine
-    chat_handler._diffusion_engine = None
-    app.state.openai_serving_chat = chat_handler
-    app.state.engine_client = engine
-    app.state.stage_configs = [
-        SimpleNamespace(stage_type="llm", model_arch="GlmImageForConditionalGeneration"),
-        SimpleNamespace(stage_type="diffusion", model_arch="GlmImagePipeline"),
-    ]
-    app.state.openai_serving_models = _DiffusionServingModels(
+    engine = _DiffusionImageEngine(height=1024, width=1024)
+    engine.default_sampling_params_list[0] = SamplingParams(temperature=0.1, seed=42, max_tokens=4353)
+    client = _image_client(engine)
+    for stages in (engine.engine.stage_configs, client.app.state.stage_configs):
+        stages[0].model_arch = "GlmImageForConditionalGeneration"
+        stages[1].model_arch = "GlmImagePipeline"
+    client.app.state.openai_serving_models = _DiffusionServingModels(
         [BaseModelPath(name="THUDM/GLM-4.5V", model_path="THUDM/GLM-4.5V")]
     )
-    app.state.args = Namespace(
-        default_sampling_params='{"1": {"num_inference_steps":4, "guidance_scale":7.5, "generator_device":"cpu"}}',
-        max_generated_image_size=1048576,
-    )
-    client = TestClient(app)
 
     response = client.post(
         "/v1/images/generations",
