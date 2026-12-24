@@ -3042,7 +3042,8 @@ The JSON snapshot contains:
   `max_events` records. Event counts and response milestones cover only those
   retained records; a nonzero drop count means the trace is incomplete.
 - `event_counts`: counts keyed by direction and event type, such as
-  `receive:response.done`.
+  `receive:response.done`. Events without a retained type (missing, not a
+  string, or over 256 characters) are counted under `<direction>:unknown`.
 - `responses`: first observed `created_s`, `first_audio_s`, `cancel_sent_s`,
   and `done_s` for each explicitly identified response, plus terminal status
   when supplied. Missing milestones remain absent. A cancel without an explicit
