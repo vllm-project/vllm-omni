@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
-from collections.abc import Callable, Coroutine
+from collections import defaultdict
+from collections.abc import Callable, Coroutine, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -27,10 +28,12 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni._rust_control import native_control
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
+from vllm_omni.engine._python_duplex_policy import PythonDuplexPolicy
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexInputCapacity,
@@ -40,8 +43,6 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageRequestContext,
     DuplexStageSubmission,
     DuplexStageSubmissionResult,
-    duplex_is_auxiliary_request,
-    duplex_is_turn_controller_request,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
@@ -57,12 +58,13 @@ from vllm_omni.engine.messages import EngineQueueMessage, OutputMessage
 from vllm_omni.engine.orchestrator import (
     Orchestrator,
     OrchestratorRequestState,
+    SubmissionIdentity,
     _build_terminal_empty_output,
     build_engine_core_request_from_tokens,
     stamp_downstream_stage_submit,
     stamp_stage_submit,
 )
-from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.engine.stage_pool import DeadSubmitError, StageUnavailableError
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.tracing import RequestTrace
 
@@ -75,6 +77,17 @@ if TYPE_CHECKING:
     from vllm_omni.metrics.stats import StageRequestStats
 
 logger = init_logger(__name__)
+
+
+def _native_duplex_control() -> Any | None:
+    """Return the native duplex decision core when ``OMNI_CONTROL_BACKEND=rust``."""
+    native = native_control()
+    if native is None:
+        return None
+    control = getattr(native, "DuplexControl", None)
+    if control is None:
+        raise RuntimeError("OMNI_CONTROL_BACKEND=rust requires DuplexControl in the _omni_control extension")
+    return control()
 
 
 @dataclass
@@ -92,6 +105,8 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # Decoupled control-plane sidecar (e.g. Fish ATD): survives data-plane barge-in epoch resets.
     is_control_plane: bool = False
     downstream_worker_ids: dict[int, str] = field(default_factory=dict)
+    restart_stages: set[int] = field(default_factory=set)
+    forward_locks: dict[int, asyncio.Lock] = field(default_factory=lambda: defaultdict(asyncio.Lock), repr=False)
 
 
 class DuplexOrchestrator(Orchestrator, DuplexStagePort):
@@ -102,6 +117,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     dependency runs duplex -> turn-based and never the reverse, which is what
     keeps ``Orchestrator`` free of duplex code.
     """
+
+    _native_duplex: Any = None
+    _duplex_policy: Any = PythonDuplexPolicy
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> DuplexOrchestrator:
+        if cls is DuplexOrchestrator and native_control() is not None:
+            from vllm_omni.engine._native_duplex_orchestrator import RustDuplexOrchestrator
+
+            return object.__new__(RustDuplexOrchestrator)
+        return object.__new__(cls)
 
     def __init__(
         self,
@@ -114,7 +139,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         frontend_index: int = 0,
         **kwargs: Any,
     ) -> None:
+        native_duplex = _native_duplex_control()
         super().__init__(*args, **kwargs)
+        self._native_duplex = native_duplex
+        self._duplex_policy = PythonDuplexPolicy if native_duplex is None else native_duplex
         self.plugin = plugin
         self.duplex_session_config = duplex_session_config
         self.replica_placement: DuplexReplicaPlacement | None = None
@@ -220,7 +248,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         both reach the same placement/eviction/session-failure sequence.
         """
         owners = getattr(self, "_window_replicas", {})
-        window_sessions = [sid for sid, (index, _) in owners.items() if stage_id == 0 and index == replica_id]
+        window_sessions = self._duplex_policy.window_sessions_on_retire(
+            stage_id, replica_id, [(sid, index) for sid, (index, _) in owners.items()]
+        )
         for sid in window_sessions:
             owners.pop(sid)
             release = self._window_releases.pop(sid, None)
@@ -243,28 +273,46 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             pool.evict_replica(replica_id)
         await self.session_manager.fail_sessions(affected, reason=reason)
 
-    async def _handle_dead_replica(
-        self,
-        stage_id: int,
-        replica_id: int,
-        error: EngineDeadError,
-        *,
-        failed_request_id: str | None = None,
+    async def _on_replica_removed(
+        self, stage_id: int, replica_id: int, *, error: EngineDeadError | None = None
     ) -> None:
-        await self._retire_replica(
-            stage_id,
-            replica_id,
-            f"Stage-{stage_id} replica-{replica_id} is unavailable: {error}",
-        )
-        await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
+        """Retire session routes after the base snapshots stranded registrations."""
+        reason = "left the pool" if error is None else f"is unavailable: {error}"
+        await self._retire_replica(stage_id, replica_id, f"Stage-{stage_id} replica-{replica_id} {reason}")
 
-    async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
-        """A replica left the pool (hub-reported detach), not necessarily an engine death."""
-        await self._retire_replica(
-            stage_id,
-            replica_id,
-            f"Stage-{stage_id} replica-{replica_id} left the pool",
-        )
+    def _forward_turn_current(self, state: OrchestratorRequestState, guard: SubmissionIdentity) -> bool:
+        if not self._registration_current(state, guard):
+            return False
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.is_control_plane:
+            return True
+        if not state.streaming.enabled or not isinstance(guard.fence, DuplexFence):
+            return True
+        _, runner = self._session_target(state)
+        return runner is None or runner.session.accepts_fence(guard.fence)
+
+    def _streaming_forward_lock(self, state: OrchestratorRequestState, stage_id: int) -> asyncio.Lock | None:
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.is_control_plane:
+            return None
+        if not state.streaming.enabled or state.fence is None:
+            return None
+        return state.forward_locks[stage_id]
+
+    def _forward_current(
+        self, state: OrchestratorRequestState, identity: SubmissionIdentity, stage_id: int, lock: asyncio.Lock | None
+    ) -> bool:
+        if lock is None:
+            return self._registration_current(state, identity)
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.forward_locks.get(stage_id) is not lock:
+            return False
+        issued, current = identity.fence, state.fence
+        if not isinstance(issued, DuplexFence) or current is None or not identity.owns_registration(self, state):
+            return False
+        if issued.session_id != current.session_id or issued.epoch != current.epoch or issued.turn_id > current.turn_id:
+            return False
+        _, runner = self._session_target(state)
+        if runner is None:
+            return False
+        return runner.session.can_record_stage_forward(stage_id, identity.request_id, fence=issued)
 
     def _on_stage_submitted(
         self,
@@ -272,27 +320,31 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         request_id: str,
         replica_id: int,
         req_state: OrchestratorRequestState,
+        *,
+        submission: SubmissionIdentity | None = None,
     ) -> None:
         del replica_id
-        if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
+        session_state, runner = self._session_target(req_state, request_id)
+        if session_state is None or runner is None:
             return
-        runner = self.session_manager.runner_for_request_id(request_id)
-        if runner is None:
-            return
-        fence = req_state.fence
-        req_state.stage_fences[stage_id] = fence
+        fence = session_state.fence if submission is None else submission.fence
+        assert isinstance(fence, DuplexFence)
         try:
-            runner.session.bind_stage_request(stage_id, request_id, fence=fence)
+            if submission is not None:
+                runner.session.record_stage_forward(stage_id, request_id, fence=fence)
+            else:
+                runner.session.bind_stage_request(stage_id, request_id, fence=fence)
         except DuplexFenceMismatchError:
             # The session already advanced past this request's epoch (cancel
             # raced the submit); the cancel path aborts the stale request id.
             logger.debug("[DuplexOrchestrator] stale stage binding ignored for %s stage-%s", request_id, stage_id)
             return
-        stamp_stage_submit(req_state, stage_id, refresh=False)
-        if req_state.request_timestamp <= 0.0:
-            req_state.request_timestamp = req_state.stage_submit_ts[stage_id]
-        self._register_running_request(req_state)
-        self.session_manager.register_request(request_id, req_state.session_id)
+        session_state.stage_fences[stage_id] = fence
+        stamp_stage_submit(session_state, stage_id, refresh=False)
+        if session_state.request_timestamp <= 0.0:
+            session_state.request_timestamp = session_state.stage_submit_ts[stage_id]
+        self._register_running_request(session_state)
+        self.session_manager.register_request(request_id, session_state.session_id)
 
     async def _intercept_stage_output(
         self,
@@ -304,28 +356,21 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         submit_ts: float | None,
     ) -> bool:
         del replica_id, submit_ts
-        if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
-            return False
         request_id = output.request_id
-        runner = self.session_manager.runner_for_request_id(request_id)
-        if runner is None:
+        session_state, runner = self._session_target(req_state, request_id)
+        segment = req_state.streaming.segment(stage_id)
+        action, clear_output_finished, finished, attach_model_turn_id = self._intercept_decision(
+            stage_id, output, req_state, session_state, runner, segment
+        )
+        if action == "not_session_owned" or session_state is None:
+            return False
+        if action == "drop":
             # Session gone: nothing may forward or reach a client.
             return True
-        if req_state.is_control_plane or duplex_is_turn_controller_request(request_id):
+        if action == "turn_controller":
             return runner.on_turn_controller_output(stage_id, output, request_id=request_id)
-        segment = req_state.streaming.segment(stage_id)
-        # A codec segment stop is not the utterance. Clear RequestOutput.finished
-        # only when THIS poll is a segment park. Leave it for a real request-end
-        # (is_segment_finished is false on that poll), including when
-        # streaming.segments still holds a leftover True from an earlier sentence.
-        poll_segment_finished = getattr(output, "is_segment_finished", None)
-        if poll_segment_finished is None:
-            poll_segment_finished = bool(req_state.streaming.enabled and segment.finished)
-        else:
-            poll_segment_finished = bool(poll_segment_finished)
-        if req_state.streaming.enabled and poll_segment_finished and getattr(output, "finished", False):
+        if clear_output_finished:
             output.finished = False
-        finished = bool(getattr(output, "finished", False)) or (req_state.streaming.enabled and poll_segment_finished)
         transcript = self.plugin.user_transcript(
             stage_id=stage_id,
             output=output,
@@ -337,17 +382,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         item_id = info.get("realtime_item_id") if isinstance(info, dict) else None
         duplex_bridge = req_state.streaming.bridge_states.get("duplex", {})
         model_turn_id = duplex_bridge.get("model_turn_id") if isinstance(duplex_bridge, dict) else None
+        assert session_state.fence is not None
         context = DuplexOutputContext(
             identity=DuplexRequestIdentity(
-                session_id=req_state.session_id,
-                fence=req_state.stage_fences.get(stage_id, req_state.fence),
+                session_id=session_state.session_id,
+                fence=session_state.stage_fences.get(stage_id, session_state.fence),
             ),
             final_stage_id=req_state.final_stage_id,
             segment_finished=finished,
             segment_token_ids=tuple(segment.token_ids),
             segment_output_metadata=segment.output_metadata,
-            perf_chunks=self._take_perf_chunks(req_state, stage_id),
-            model_turn_id=model_turn_id if stage_id == 0 and isinstance(model_turn_id, int) else None,
+            perf_chunks=self._take_perf_chunks(session_state, stage_id),
+            model_turn_id=model_turn_id if attach_model_turn_id and isinstance(model_turn_id, int) else None,
         )
         return runner.on_stage_output(
             stage_id,
@@ -358,6 +404,48 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             streaming_context=req_state.streaming,
             input_transcript=transcript,
             input_item_id=item_id if isinstance(item_id, str) else None,
+        )
+
+    def _session_target(
+        self, req_state: Any, request_id: str | None = None
+    ) -> tuple[DuplexOrchestratorRequestState | None, Any]:
+        """Return a fenced session request's state and live runner (``None`` when absent).
+
+        ``request_id`` defaults to the state's own id.
+        """
+        if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
+            return None, None
+        return req_state, self.session_manager.runner_for_request_id(
+            req_state.request_id if request_id is None else request_id
+        )
+
+    def _intercept_decision(
+        self,
+        stage_id: int,
+        output: RequestOutput,
+        req_state: OrchestratorRequestState,
+        session_state: DuplexOrchestratorRequestState | None,
+        runner: Any,
+        segment: Any,
+    ) -> tuple[str, bool, bool, bool]:
+        """Return ``(action, clear_output_finished, segment_finished, attach_model_turn_id)``.
+
+        ``action`` is ``not_session_owned``, ``drop`` (the session is gone),
+        ``turn_controller`` or ``stage_output``.
+        """
+        streaming = req_state.streaming.enabled
+        poll_segment_finished = getattr(output, "is_segment_finished", None)
+        output_finished = getattr(output, "finished", False)
+        return self._duplex_policy.intercept_stage_output(
+            request_id=output.request_id,
+            stage_id=stage_id,
+            fenced=session_state is not None,
+            runner_present=runner is not None,
+            control_plane=session_state is not None and bool(session_state.is_control_plane),
+            streaming_enabled=bool(streaming),
+            poll_segment_finished=None if poll_segment_finished is None else bool(poll_segment_finished),
+            segment_finished=bool(segment.finished),
+            output_finished=bool(output_finished),
         )
 
     def _collect_duplex_stage_work(
@@ -415,14 +503,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         eco: OmniEngineCoreOutput,
         req_state: OrchestratorRequestState,
     ) -> bool:
-        if not req_state.session_owned or getattr(eco, "finish_reason", None) != FinishReason.ERROR:
+        error = self._duplex_policy.session_request_error(
+            session_owned=bool(req_state.session_owned),
+            error_finish=getattr(eco, "finish_reason", None) == FinishReason.ERROR,
+            segment_finished=bool(getattr(eco, "is_segment_finished", False)),
+            stop_reason=getattr(eco, "stop_reason", None),
+        )
+        if error is None:
             return False
-        # Segment boundaries do not terminate a resumable request. Context
-        # overflow emits a separate terminal ERROR with is_segment_finished=False.
-        if getattr(eco, "is_segment_finished", False):
-            return False
-        reason = getattr(eco, "stop_reason", None)
-        error = reason if isinstance(reason, str) and reason else "duplex session request failed"
         # Duplex sessions receive session events, not the ordinary request queue's
         # ErrorMessage. Close a resident session before another append can recreate
         # its finished stage request without the model's voice/persona prefill.
@@ -440,31 +528,26 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         wins over a later eco in the same poll so ``RequestOutput.finished`` is
         not stripped before ``response.done``.
         """
-        poll_is_segment_finished: dict[str, bool] = {}
-        poll_segment_generation: dict[str, int] = {}
-        poll_request_end: set[str] = set()
-        for eco in getattr(raw_outputs, "outputs", ()) or ():
-            rid = getattr(eco, "request_id", None)
-            if not isinstance(rid, str):
-                continue
-            segment_finished = bool(getattr(eco, "is_segment_finished", False))
-            poll_is_segment_finished[rid] = segment_finished
-            generation = getattr(eco, "segment_generation", None)
-            if not isinstance(generation, bool) and isinstance(generation, int):
-                poll_segment_generation[rid] = generation
-            if getattr(eco, "finish_reason", None) is not None and not segment_finished:
-                poll_request_end.add(rid)
-
+        records = [
+            (
+                eco.request_id,
+                bool(getattr(eco, "is_segment_finished", False)),
+                getattr(eco, "segment_generation", None),
+                getattr(eco, "finish_reason", None) is not None,
+            )
+            for eco in getattr(raw_outputs, "outputs", ()) or ()
+            if isinstance(getattr(eco, "request_id", None), str)
+        ]
+        stamps = self._poll_stamps(records)
         for output in processed:
             rid = getattr(output, "request_id", None)
             if not isinstance(rid, str):
                 continue
-            this_poll_segment = bool(poll_is_segment_finished.get(rid)) and rid not in poll_request_end
+            this_poll_segment, generation, request_end = stamps.get(rid, (False, None, False))
             setattr(output, "is_segment_finished", this_poll_segment)
-            generation = poll_segment_generation.get(rid)
             if generation is not None:
                 setattr(output, "segment_generation", generation)
-            if rid not in poll_request_end:
+            if not request_end:
                 continue
             req_state = self.request_states.get(rid)
             if req_state is None or not req_state.streaming.enabled:
@@ -473,14 +556,23 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             if snap is not None:
                 snap.finished = False
 
+    def _poll_stamps(self, records: list[tuple[str, bool, Any, bool]]) -> dict[str, tuple[bool, int | None, bool]]:
+        """Return each request's ``(segment_finished, segment_generation, request_end)`` stamp.
+
+        ``records`` are one poll's ``(request_id, segment_finished, segment_generation,
+        has_finish_reason)`` in order.
+        """
+        return self._duplex_policy.stamp_poll(records)
+
     def _note_routed_stage_output(
         self,
         stage_id: int,
         output: object,
         req_state: OrchestratorRequestState,
     ) -> None:
-        final_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-        if req_state.session_owned and stage_id in final_ids and getattr(output, "finished", False):
+        if self._duplex_policy.routes_final_finished(
+            req_state, stage_id=stage_id, output_finished=bool(getattr(output, "finished", False))
+        ):
             req_state.routed_final_finished = True
 
     async def _finish_session_owned_raw_terminal(
@@ -498,12 +590,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         empty fallback on the client queue and do not cleanup here: the mailbox
         still has to project ``response.done``.
         """
-        if req_state.routed_final_finished:
-            return
-        if not pool.final_output:
-            return
-        final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
-        if not final_output_stage_ids.issubset(req_state.finished_final_output_stage_ids):
+        if not self._duplex_policy.routes_raw_terminal(req_state, pool_final_output=bool(pool.final_output)):
             return
         final_output_type = getattr(pool.stage_client, "final_output_type", None)
         logger.info(
@@ -543,7 +630,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
         close_session = (
-            not duplex_is_auxiliary_request(req_id)
+            self._duplex_policy.failure_may_close_session(req_id)
             and self.plugin.capabilities(
                 max_sessions=self.duplex_session_config.max_sessions
             ).supports_core_resumable_request
@@ -569,7 +656,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     ) -> list[OutputMessage]:
         if not request_ids:
             return []
-        cleanup_ids = list(dict.fromkeys(request_ids))
+        cleanup_ids = self._cleanup_order(request_ids)
         closing_session_ids: list[str] = []
         if release_owners:
             closed_sessions = self.session_manager.close_sessions_for_request_ids(
@@ -578,14 +665,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 cleanup_in_progress=True,
             )
             closing_session_ids.extend(closed_sessions)
+            stale_ids: list[str] = []
             for session_id, stale_request_ids in closed_sessions.items():
                 logger.info(
                     "[DuplexOrchestrator] closed duplex session %s while cleaning failed request ids %s",
                     session_id,
                     stale_request_ids,
                 )
-                cleanup_ids.extend(stale_request_ids)
-            cleanup_ids = list(dict.fromkeys(cleanup_ids))
+                stale_ids.extend(stale_request_ids)
+            cleanup_ids = self._cleanup_order(cleanup_ids, stale_ids)
         try:
             outputs = await super()._cleanup_request_ids(
                 cleanup_ids, abort=abort, release_owners=release_owners, trace_error=trace_error
@@ -597,8 +685,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 self.session_manager.defer_request_cleanups(closing_session_ids)
             raise
         for request_id in cleanup_ids:
-            self.session_manager.unregister_request(request_id)
+            if self._native_registry is None or request_id not in self._native_registry:
+                self.session_manager.unregister_request(request_id)
         return outputs
+
+    def _cleanup_order(self, request_ids: Iterable[str], stale_request_ids: Iterable[str] = ()) -> list[str]:
+        """First-seen order of ``request_ids`` followed by closed sessions' stale ids."""
+        return self._duplex_policy.cleanup_request_ids(list(request_ids), list(stale_request_ids))
+
+    def _data_plane_request_ids(self, request_ids: Iterable[str], *, dedup: bool) -> list[str]:
+        """Request ids a data-plane cleanup or abort may touch; control-plane sidecars stay alive."""
+        return self._duplex_policy.data_plane_request_ids(list(request_ids), dedup=dedup)
 
     # ------------------------------------------------------------------ #
     # DuplexStagePort                                                    #
@@ -642,13 +739,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Session expiry and runtime failure can bypass graceful runner.close.
         # Sidecars outlive data-plane epochs, never the session admission.
         # An exception leaves ownership with the manager's cleanup retry.
-        sidecars = [
-            rid
-            for rid, state in self.request_states.items()
-            if isinstance(state, DuplexOrchestratorRequestState)
-            and state.is_control_plane
-            and state.session_id == session_id
-        ]
+        if self._native_registry is None:
+            sidecars = [
+                rid
+                for rid, state in self.request_states.items()
+                if isinstance(state, DuplexOrchestratorRequestState)
+                and state.is_control_plane
+                and state.session_id == session_id
+            ]
+        else:
+            sidecars = self._native_registry.session_sidecars(session_id)
         for rid in sidecars:
             await self.close_turn_controller(rid, abort=True)
         owners = getattr(self, "_window_replicas", {})
@@ -716,6 +816,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def _sync_bridge_state(
         request_state: OrchestratorRequestState,
         context: DuplexStageRequestContext,
+        *,
+        policy: Any = PythonDuplexPolicy,
     ) -> None:
         duplex_state = request_state.streaming.bridge_states.setdefault("duplex", {})
         if not isinstance(duplex_state, dict):
@@ -723,10 +825,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             request_state.streaming.bridge_states["duplex"] = duplex_state
         previous_epoch = duplex_state.get("epoch")
         current_model_turn_id = duplex_state.get("model_turn_id")
-        if (
-            not isinstance(current_model_turn_id, int)
-            or previous_epoch != context.fence.epoch
-            or current_model_turn_id < context.fence.turn_id
+        if policy.model_turn_catch_up(
+            current_model_turn_id if isinstance(current_model_turn_id, int) else None,
+            previous_epoch == context.fence.epoch,
+            context.fence.turn_id,
         ):
             # A safety boundary can close a response before the model emits
             # its normal turn_eos. Catch up the engine-owned identity when the
@@ -774,11 +876,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 request_state.config_generation = context.config_generation
             request_state.session_id = context.session_id
             request_state.fence = context.fence
+            if self._native_registry is not None:
+                self._native_registry.refresh(context.request_id)
             if request_state.request_timestamp <= 0.0:
                 request_state.request_timestamp = _time.time()
         else:
             raise RuntimeError(f"request {context.request_id} is not session-owned")
-        self._sync_bridge_state(request_state, context)
+        self._sync_bridge_state(request_state, context, policy=self._duplex_policy)
         self.session_manager.register_request(context.request_id, context.session_id)
 
     def _upgrade_processed_stage_request(self, request, raw_prompt):
@@ -857,6 +961,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             request_state = self.request_states.get(context.request_id)
             if not isinstance(request_state, DuplexOrchestratorRequestState):
                 raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
+            identity = self._capture_registration(request_state)
             pinned_replica_id = self._session_route(context.stage_id, request_state)
             pool = self.stage_pools[context.stage_id]
             model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
@@ -979,9 +1084,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         **route_kwargs,
                     )
             except EngineDeadError as exc:
-                if pinned_replica_id is not None:
+                if isinstance(exc, DeadSubmitError):
+                    current = self._registration_current(request_state, identity)
+                    await self._retire_failed_submit(
+                        context.stage_id, exc, excluded_request_id=None if current else context.request_id
+                    )
+                elif pinned_replica_id is not None:
                     await self._handle_dead_replica(context.stage_id, pinned_replica_id, exc)
                 raise
+            if not self._registration_current(request_state, identity):
+                raise RuntimeError("duplex request cancelled during stage submission")
             stamp_downstream_stage_submit(
                 request_state,
                 context.stage_id,
@@ -992,25 +1104,28 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
         # The current-stage send has completed. Downstream prewarm
         # must not hold up another session's use of this stage's sender cache.
-        if (
-            not submission.already_submitted
-            and self.async_chunk
-            and context.stage_id == request_state.entry_stage_id
-            and request_state.final_stage_id > context.stage_id
-            and self.plugin.prewarms_downstream_stages(context.request_id)
-        ):
+        may_prewarm = self._duplex_policy.may_prewarm_downstream(
+            already_submitted=bool(submission.already_submitted),
+            async_chunk=bool(self.async_chunk),
+            stage_id=context.stage_id,
+            entry_stage_id=request_state.entry_stage_id,
+            final_stage_id=request_state.final_stage_id,
+        )
+        if may_prewarm and self.plugin.prewarms_downstream_stages(context.request_id):
             if self._isolates_draining_requests():
                 draining = self.plugin.draining_stage_ids(stage_count=len(self.stage_pools))
                 draining_ids = [sid for sid in draining if isinstance(sid, int)] if draining else []
                 if draining_ids:
                     self._bind_downstream_workers(request_state, min(draining_ids))
-            prewarmed = await self._prewarm_async_chunk_stages(context.request_id, request, request_state)
-            if not prewarmed:
-                # The prewarm already failed the request, aborted it and
-                # popped its state; the runner turns this into an append
-                # error instead of writing onto an orphaned object.
+            prewarmed = await self._prewarm_async_chunk_stages(
+                context.request_id, request, request_state, submission=identity
+            )
+            if not prewarmed and (
+                not self._registration_current(request_state, identity)
+                or self._forward_turn_current(request_state, identity)
+            ):
                 raise RuntimeError(
-                    f"async-chunk prewarm failed for duplex request {context.request_id}; the request was aborted"
+                    f"async-chunk prewarm failed or was superseded for duplex request {context.request_id}"
                 )
         request_state.stage_fences[context.stage_id] = context.fence
         now = _time.time()
@@ -1037,11 +1152,35 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
         return getattr(model_config, "model_stage", None) == "turn_controller"
 
-    @staticmethod
-    def _partial_forward_source_stage(plan: PartialStageForward, stage_id: int) -> int:
-        """Stage to forward from. ``None`` means the producing stage."""
-        source = plan.source_stage_id
-        return stage_id if source is None else source
+    def _turn_scoped_stages(self, first_stage_id: int, final_stage_id: int) -> list[int]:
+        """Non-auxiliary stages from ``first_stage_id`` through ``final_stage_id``, in order."""
+        auxiliary = {stage_id for stage_id in range(len(self.stage_pools)) if self._is_auxiliary_stage(stage_id)}
+        return self._duplex_policy.turn_scoped_stages(first_stage_id, final_stage_id, auxiliary)
+
+    def _plan_partial_forward(
+        self, stage_id: int, plan: PartialStageForward, *, queue_close_after: bool
+    ) -> tuple[int, bool, bool]:
+        """Return ``(source_stage_id, deferred, is_final_update)`` of ``plan`` produced at ``stage_id``.
+
+        A ``None`` plan source is the producing stage. A deferred plan forwards
+        from another stage after this poll is routed. A queued close follow-up
+        carries the end of the stream.
+        """
+        return self._duplex_policy.plan_partial_forward(
+            stage_id, plan.source_stage_id, bool(plan.is_final_update), bool(queue_close_after)
+        )
+
+    def _partial_forward_restarts(self, target_stage: int, req_state: OrchestratorRequestState) -> bool:
+        """Whether turn-scoped downstream stages restart before a partial forward to ``target_stage``."""
+        if isinstance(req_state, DuplexOrchestratorRequestState) and target_stage in req_state.restart_stages:
+            return True
+        return self._duplex_policy.partial_forward_restart(
+            req_state,
+            target_stage_id=target_stage,
+            async_chunk=bool(self.async_chunk),
+            downstream_stage_ids=self._stage_graph().prewarm_stages(target_stage, req_state.final_stage_id),
+            receives_async_chunks=self._stage_receives_async_chunks,
+        )
 
     def _partial_forward_source_replica(
         self,
@@ -1056,9 +1195,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def _bind_downstream_workers(self, req_state: DuplexOrchestratorRequestState, first_stage: int) -> None:
         """Share one physical ID across a freshly admitted connector chain."""
         worker_id = f"{req_state.request_id}.g.{uuid4().hex}"
-        for stage_id in range(first_stage, req_state.final_stage_id + 1):
-            if self._is_auxiliary_stage(stage_id):
-                continue
+        for stage_id in self._turn_scoped_stages(first_stage, req_state.final_stage_id):
             self.stage_pools[stage_id].bind_worker_request_id(req_state.request_id, worker_id)
             req_state.downstream_worker_ids[stage_id] = worker_id
 
@@ -1072,8 +1209,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         live = []
         for eco in raw_outputs.outputs:
             worker_id = eco.request_id
-            logical_id, sep, _ = worker_id.rpartition(".g.")
-            if sep and logical_id.startswith("duplex-s."):
+            logical_id = self._duplex_policy.draining_logical_id(worker_id)
+            if logical_id is not None:
                 state = self.request_states.get(logical_id)
                 if not isinstance(state, DuplexOrchestratorRequestState):
                     continue
@@ -1089,72 +1226,91 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         plan: PartialStageForward,
         *,
         source_stage_id: int,
+        is_final_update: bool,
         replica_id: int,
         req_state: OrchestratorRequestState,
+        submission: SubmissionIdentity | None = None,
     ) -> None:
         """Submit ``plan`` (and an optional close follow-up) from ``source_stage_id``.
 
         The orchestrator owns this await so abort cancels the submit with the
         poll, and a failed submit surfaces instead of a fire-and-forget task.
+        Steps after an await run only while ``req_state`` is still current, so a
+        failed or rebound request is neither prewarmed nor submitted again.
         """
+        guard = submission if submission is not None else self._capture_registration(req_state)
         target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
-        needs_downstream_restart = target_stage in req_state.finished_stage_ids or (
-            self.async_chunk
-            and target_stage not in req_state.stage_submit_ts
-            and any(
-                self._stage_receives_async_chunks(stage_idx)
-                and stage_idx not in req_state.stage_submit_ts
-                and not self._is_auxiliary_stage(stage_idx)
-                for stage_idx in range(target_stage + 1, req_state.final_stage_id + 1)
-            )
-        )
-        if needs_downstream_restart:
+
+        def can_continue(chunk: PartialStageForward, target: int, final: bool) -> bool:
+            if self._forward_turn_current(req_state, guard):
+                return True
+            if (
+                (chunk.queue_close_after or final)
+                and isinstance(req_state, DuplexOrchestratorRequestState)
+                and guard.owns_registration(self, req_state)
+                and req_state.stage_fences.get(target) == guard.fence
+            ):
+                req_state.restart_stages.add(target)
+            return False
+
+        if not can_continue(plan, target_stage, is_final_update):
+            return
+        if self._partial_forward_restarts(target_stage, req_state):
             # Resumable upstream stage (e.g. Fish Thinker) starting a new turn after
             # non-resumable downstream TTS/DAC stages finished or were cancelled on a
             # prior turn: abort any still-open downstream stage, clear stale markers,
             # and freshly prewarm downstream async-chunk stages.
             await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
+            if not self._forward_turn_current(req_state, guard):
+                return
             if self.async_chunk:
                 from types import SimpleNamespace as _SimpleNamespace
 
                 if self._isolates_draining_requests() and isinstance(req_state, DuplexOrchestratorRequestState):
                     self._bind_downstream_workers(req_state, target_stage)
+                reset_lock = self._streaming_forward_lock(req_state, target_stage)
                 prewarmed = await self._prewarm_async_chunk_stages(
                     req_state.request_id,
                     _SimpleNamespace(prompt_token_ids=[0]),
                     req_state,
+                    submission=guard,
                 )
+                if not self._forward_turn_current(req_state, guard):
+                    if reset_lock is not None and self._forward_current(req_state, guard, target_stage, reset_lock):
+                        await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
+                    return
                 if not prewarmed:
                     return
-        await self._forward_to_next_stage(
-            req_state.request_id,
-            source_stage_id,
-            plan.output,
-            req_state,
-            src_replica_id=self._partial_forward_source_replica(source_stage_id, req_state, replica_id),
-            is_streaming_session=True,
-            is_final_update=plan.is_final_update and not plan.queue_close_after,
-            target_stage_id=plan.target_stage_id,
-        )
-        followup = self.plugin.partial_stage_followup(plan, req_state)
-        if followup is None:
+
+        async def submit(chunk: PartialStageForward, source: int, final: bool) -> bool:
+            target = self._resolve_next_stage_id(source, chunk.target_stage_id)
+            lock = self._streaming_forward_lock(req_state, target)
+            await self._forward_to_next_stage(
+                req_state.request_id,
+                source,
+                chunk.output,
+                req_state,
+                src_replica_id=self._partial_forward_source_replica(source, req_state, replica_id),
+                is_streaming_session=True,
+                is_final_update=final,
+                target_stage_id=chunk.target_stage_id,
+                submission=guard,
+            )
+            if lock is not None and not self._forward_current(req_state, guard, target, lock):
+                return False
+            return can_continue(chunk, target, final)
+
+        if not await submit(plan, source_stage_id, is_final_update):
             return
-        followup_source = self._partial_forward_source_stage(followup, source_stage_id)
-        await self._forward_to_next_stage(
-            req_state.request_id,
-            followup_source,
-            followup.output,
-            req_state,
-            src_replica_id=self._partial_forward_source_replica(followup_source, req_state, replica_id),
-            is_streaming_session=True,
-            is_final_update=followup.is_final_update,
-            target_stage_id=followup.target_stage_id,
-        )
+        followup = self.plugin.partial_stage_followup(plan, req_state)
+        if followup is not None:
+            followup_source, _, followup_final = self._plan_partial_forward(
+                source_stage_id, followup, queue_close_after=False
+            )
+            await submit(followup, followup_source, followup_final)
 
     async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
-        if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
-            return
-        runner = self.session_manager.runner_for_request_id(req_state.request_id)
+        _, runner = self._session_target(req_state)
         if runner is None:
             return
         payload = getattr(eco, "action_capture_payload", None)
@@ -1182,18 +1338,25 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         stage_metrics: Any,
     ) -> None:
         plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
-        deferred: PartialStageForward | None = None
+        deferred: tuple[PartialStageForward, int, bool] | None = None
         if plan is not None:
-            source_stage_id = self._partial_forward_source_stage(plan, stage_id)
-            if source_stage_id == stage_id:
+            guard = self._capture_registration(req_state)
+            source_stage_id, defer, is_final_update = self._plan_partial_forward(
+                stage_id, plan, queue_close_after=plan.queue_close_after
+            )
+            if not defer:
                 # This stage's output is the sentence itself. Submit it now
                 # and skip the legacy full-text forward.
                 await self._submit_partial_stage_forward(
                     plan,
                     source_stage_id=source_stage_id,
+                    is_final_update=is_final_update,
                     replica_id=replica_id,
                     req_state=req_state,
+                    submission=guard,
                 )
+                if not self._registration_current(req_state, guard):
+                    return
                 # Sentence TTS already handed this Stage1 result to Talker. The
                 # legacy path below would run aura2tts on the original full text
                 # again when the next stage is not connector-fed (AURA Talker is
@@ -1202,17 +1365,20 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             else:
                 # Talker-park follow-up: keep routing this poll to Code2Wav,
                 # then submit the next sentence from the thinker stage.
-                deferred = plan
+                deferred = (plan, source_stage_id, is_final_update)
         try:
             await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
         finally:
             req_state.skip_legacy_stage_forward = False
-        if deferred is not None:
+        if deferred is not None and guard.owns_registration(self, req_state):
+            plan, source_stage_id, is_final_update = deferred
             await self._submit_partial_stage_forward(
-                deferred,
-                source_stage_id=self._partial_forward_source_stage(deferred, stage_id),
+                plan,
+                source_stage_id=source_stage_id,
+                is_final_update=is_final_update,
                 replica_id=replica_id,
                 req_state=req_state,
+                submission=guard,
             )
 
     async def submit_turn_controller(
@@ -1247,6 +1413,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.session_manager.register_request(context.request_id, context.session_id)
         elif isinstance(request_state, DuplexOrchestratorRequestState):
             request_state.is_control_plane = True
+            if self._native_registry is not None:
+                self._native_registry.refresh(context.request_id)
             request_state.prompt = dict(prompt)
         else:
             raise RuntimeError(f"control-plane request {context.request_id} collides with non-duplex state")
@@ -1289,7 +1457,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None:
         # Data-plane epoch resets / barge-ins must never tear down control-plane sidecars.
-        data_plane_ids = [rid for rid in request_ids if not duplex_is_turn_controller_request(rid)]
+        data_plane_ids = self._data_plane_request_ids(request_ids, dedup=False)
         if data_plane_ids:
             await self._cleanup_request_ids(data_plane_ids, abort=abort)
 
@@ -1299,45 +1467,60 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if req_state is None:
             return
         failure: Exception | None = None
-        for stage_idx in range(max(0, int(from_stage_id)), req_state.final_stage_id + 1):
-            if self._is_auxiliary_stage(stage_idx):
-                continue
-            was_submitted = stage_idx in req_state.stage_submit_ts
-            if stage_idx < len(self.stage_pools):
-                pool = self.stage_pools[stage_idx]
-                try:
-                    if was_submitted:
-                        # A finished segment may still own a parked worker.
-                        await pool.abort_requests([request_id])
-                    out_proc = getattr(pool, "output_processor", None)
-                    if out_proc is not None and (
-                        request_id in getattr(out_proc, "external_req_ids", ())
-                        or request_id in getattr(out_proc, "request_states", ())
-                    ):
-                        out_proc.abort_requests([request_id], internal=False)
-                except Exception as exc:
-                    # Keep the failed binding for a retry. Still stop every
-                    # peer, then fail the turn before admitting a replacement.
-                    logger.exception("Downstream abort failed for %s stage-%d", request_id, stage_idx)
-                    failure = failure or exc
-                    continue
-            req_state.stage_submit_ts.pop(stage_idx, None)
-            req_state.finished_stage_ids.discard(stage_idx)
-            req_state.streaming.segments.pop(stage_idx, None)
-            if isinstance(req_state, DuplexOrchestratorRequestState):
-                if req_state.downstream_worker_ids.pop(stage_idx, None) is not None:
-                    self.stage_pools[stage_idx].retire_worker_request_id(request_id)
-                req_state.stage_submit_perf.pop(stage_idx, None)
-                req_state.finished_final_output_stage_ids.discard(stage_idx)
-                req_state.routed_final_finished = False
-                req_state.pending_perf_chunks.pop(stage_idx, None)
-                req_state.stage_output_chunks.pop(stage_idx, None)
-                req_state.stage_fences.pop(stage_idx, None)
+        for stage_idx in self._turn_scoped_stages(max(0, int(from_stage_id)), req_state.final_stage_id):
+            lock = self._streaming_forward_lock(req_state, stage_idx)
+            stage_guard: asyncio.Lock | nullcontext[None] = lock or nullcontext()
+            async with stage_guard:
+                if self.request_states.get(request_id) is not req_state:
+                    break
+                if lock is not None and isinstance(req_state, DuplexOrchestratorRequestState):
+                    if req_state.forward_locks.get(stage_idx) is not lock:
+                        continue
+                was_submitted = stage_idx in req_state.stage_submit_ts
+                if stage_idx < len(self.stage_pools):
+                    pool = self.stage_pools[stage_idx]
+                    try:
+                        if was_submitted:
+                            # A finished segment may still own a parked worker.
+                            await pool.abort_requests([request_id])
+                        out_proc = getattr(pool, "output_processor", None)
+                        if out_proc is not None and (
+                            request_id in getattr(out_proc, "external_req_ids", ())
+                            or request_id in getattr(out_proc, "request_states", ())
+                        ):
+                            out_proc.abort_requests([request_id], internal=False)
+                    except Exception as exc:
+                        # Keep the failed binding for a retry. Still stop every
+                        # peer, then fail the turn before admitting a replacement.
+                        logger.exception("Downstream abort failed for %s stage-%d", request_id, stage_idx)
+                        if isinstance(req_state, DuplexOrchestratorRequestState):
+                            req_state.forward_locks.pop(stage_idx, None)
+                            req_state.restart_stages.add(stage_idx)
+                        failure = failure or exc
+                        continue
+                req_state.stage_submit_ts.pop(stage_idx, None)
+                req_state.finished_stage_ids.discard(stage_idx)
+                req_state.streaming.segments.pop(stage_idx, None)
+                if isinstance(req_state, DuplexOrchestratorRequestState):
+                    if req_state.downstream_worker_ids.pop(stage_idx, None) is not None:
+                        self.stage_pools[stage_idx].retire_worker_request_id(request_id)
+                    req_state.stage_submit_perf.pop(stage_idx, None)
+                    req_state.finished_final_output_stage_ids.discard(stage_idx)
+                    req_state.routed_final_finished = False
+                    req_state.pending_perf_chunks.pop(stage_idx, None)
+                    req_state.stage_output_chunks.pop(stage_idx, None)
+                    fence = req_state.stage_fences.pop(stage_idx, None)
+                    if fence is not None:
+                        _, runner = self._session_target(req_state)
+                        if runner is not None:
+                            runner.session.release_stage_request(stage_idx, request_id, fence=fence)
+                    req_state.restart_stages.discard(stage_idx)
+                    req_state.forward_locks.pop(stage_idx, None)
         if failure is not None:
             raise failure
 
     async def abort_requests(self, request_ids: list[str]) -> None:
-        data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]
+        data_plane_ids = self._data_plane_request_ids(request_ids, dedup=True)
         if data_plane_ids:
             await self._abort_request_ids(data_plane_ids)
 

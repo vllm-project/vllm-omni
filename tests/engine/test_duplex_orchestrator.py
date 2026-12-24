@@ -588,7 +588,8 @@ async def test_ephemeral_prewarm_does_not_hold_stage_input_lock(ephemeral_submis
     release = asyncio.Event()
     clear_cache = mocker.spy(orchestrator, "_clear_stage_input_cache")
 
-    async def prewarm(request_id, request, request_state):
+    async def prewarm(request_id, request, request_state, *, submission):
+        assert orchestrator._registration_current(request_state, submission)
         if request_id == "first":
             prewarming.set()
             await release.wait()
@@ -620,6 +621,23 @@ async def test_ephemeral_prewarm_does_not_hold_stage_input_lock(ephemeral_submis
     finally:
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_retired_ephemeral_submit_cannot_prewarm(ephemeral_submissions, mocker):
+    orchestrator, clients, submissions, _ = ephemeral_submissions
+    orchestrator.async_chunk = True
+    send = clients[0].add_request_async
+
+    async def retire_after_accept(request, **kwargs):
+        await send(request, **kwargs)
+        await orchestrator.cleanup([request.request_id])
+
+    mocker.patch.object(clients[0], "add_request_async", side_effect=retire_after_accept)
+    with pytest.raises(RuntimeError, match="cancelled during stage submission"):
+        await orchestrator.submit(submissions[0])
+    assert "first" not in orchestrator.request_states
+    assert not clients[1].add_request_calls
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
 import logging
@@ -8,6 +8,8 @@ from time import sleep, time
 from typing import Any
 
 import zmq
+
+from vllm_omni._rust_control import native_wire
 
 from .messages import ReplicaInfo, ReplicaList, ReplicaStatus
 
@@ -24,6 +26,7 @@ class OmniCoordClientForHub:
 
     def __init__(self, coord_zmq_addr: str) -> None:
         """Initialize client and start receive thread (socket created in thread)."""
+        self._wire = native_wire()
         self._coord_zmq_addr = coord_zmq_addr
 
         self._ctx = zmq.Context()
@@ -43,6 +46,9 @@ class OmniCoordClientForHub:
 
     def _decode_replica_list(self, payload: dict[str, Any]) -> ReplicaList:
         """Convert a JSON-decoded dict into a :class:`ReplicaList`."""
+        wire = getattr(self, "_wire", None)
+        if wire is not None:
+            return wire.replica_list_from_payload(payload, ReplicaList, ReplicaInfo, ReplicaStatus, time)
         replicas_payload = payload.get("replicas", [])
         replicas: list[ReplicaInfo] = []
         for rep in replicas_payload:

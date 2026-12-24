@@ -118,6 +118,13 @@ class UnregisterRemoteReplicaMessage(EngineQueueMessage, kw_only=True):
     input_addr: str
 
 
+class MMCacheInvalidationMessage(EngineQueueMessage, kw_only=True):
+    """Invalidate frontend sender entries without delivering a request error."""
+
+    type: Literal["mm_cache_invalidation"] = "mm_cache_invalidation"
+    mm_cache_miss_hashes: list[str]
+
+
 class ErrorMessage(EngineQueueMessage, kw_only=True):
     type: Literal["error"] = "error"
     error: str

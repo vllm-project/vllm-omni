@@ -1,0 +1,23 @@
+{
+  "cursors": {
+    "0": 0,
+    "1": 0
+  },
+  "snapshots": {
+    "484eda527217ab19cfc41a86678119b8ce6bd6bc55ed8c0176326650b66258b8": "{\"replicas\": [{\"input_addr\": \"tcp://s0-a:7000\", \"output_addr\": \"tcp://s0-a:7001\", \"stage_id\": 0, \"status\": \"up\", \"queue_length\": 0, \"last_heartbeat\": 1700000000.25, \"registered_at\": 1699999969.5}], \"timestamp\": 1700000000.1}",
+    "7601434121f377ef4ef44a048563e344aff65c8505e3b1c20f76062a48455220": "{\"replicas\": [], \"timestamp\": 1700000000.0}",
+    "e67394149a34412802d334bf172659c4f1dc6208f2def520e18a50ee7fecf438": "{\"replicas\": [{\"input_addr\": \"tcp://s0-a:7000\", \"output_addr\": \"tcp://s0-a:7001\", \"stage_id\": 0, \"status\": \"up\", \"queue_length\": 0, \"last_heartbeat\": 1700000000.25, \"registered_at\": 1699999969.5}, {\"input_addr\": \"tcp://s1-x:7000\", \"output_addr\": \"tcp://s1-x:7001\", \"stage_id\": 1, \"status\": \"up\", \"queue_length\": 0, \"last_heartbeat\": 1700000000.25, \"registered_at\": 1699999969.5}], \"timestamp\": 1700000000.5}"
+  },
+  "steps": [
+    {"attached": [], "event": {"id": "r1", "kind": "start"}, "expected": [{"candidates": [], "id": "r1", "kind": "route", "selected": null, "stage": 0}, {"id": "r1", "kind": "deferred", "stage": 0}], "snapshot": "7601434121f377ef4ef44a048563e344aff65c8505e3b1c20f76062a48455220", "time_ms": 100},
+    {"attached": [], "event": {"id": "r1", "kind": "start"}, "expected": [{"candidates": [], "id": "r1", "kind": "route", "selected": null, "stage": 0}, {"id": "r1", "kind": "deferred", "stage": 0}], "snapshot": "484eda527217ab19cfc41a86678119b8ce6bd6bc55ed8c0176326650b66258b8", "time_ms": 200},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}], "event": {"id": "r1", "kind": "start"}, "expected": [{"candidates": ["tcp://s0-a:7000"], "id": "r1", "kind": "route", "selected": "tcp://s0-a:7000", "stage": 0}, {"id": "r1", "kind": "submit", "replica_id": 0, "stage": 0}], "snapshot": "484eda527217ab19cfc41a86678119b8ce6bd6bc55ed8c0176326650b66258b8", "time_ms": 300},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}], "event": {"id": "r1", "kind": "start"}, "expected": [], "snapshot": "484eda527217ab19cfc41a86678119b8ce6bd6bc55ed8c0176326650b66258b8", "time_ms": 400},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}], "event": {"id": "r1", "kind": "complete", "stage": 0}, "expected": [{"candidates": [], "id": "r1", "kind": "route", "selected": null, "stage": 1}, {"id": "r1", "kind": "deferred", "stage": 1}], "snapshot": "484eda527217ab19cfc41a86678119b8ce6bd6bc55ed8c0176326650b66258b8", "time_ms": 500},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}, {"input_addr": "tcp://s1-x:7000", "replica_id": 0, "stage_id": 1}], "event": {"id": "r1", "kind": "complete", "stage": 0}, "expected": [{"candidates": ["tcp://s1-x:7000"], "id": "r1", "kind": "route", "selected": "tcp://s1-x:7000", "stage": 1}, {"id": "r1", "kind": "submit", "replica_id": 0, "stage": 1}], "snapshot": "e67394149a34412802d334bf172659c4f1dc6208f2def520e18a50ee7fecf438", "time_ms": 600},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}, {"input_addr": "tcp://s1-x:7000", "replica_id": 0, "stage_id": 1}], "event": {"id": "r1", "kind": "complete", "stage": 1}, "expected": [{"id": "r1", "kind": "release"}, {"id": "r1", "kind": "terminal", "status": "completed"}], "snapshot": "e67394149a34412802d334bf172659c4f1dc6208f2def520e18a50ee7fecf438", "time_ms": 700},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}], "event": {"id": "r2", "kind": "start"}, "expected": [{"candidates": ["tcp://s0-a:7000"], "id": "r2", "kind": "route", "selected": "tcp://s0-a:7000", "stage": 0}, {"id": "r2", "kind": "submit", "replica_id": 0, "stage": 0}], "snapshot": "e67394149a34412802d334bf172659c4f1dc6208f2def520e18a50ee7fecf438", "time_ms": 800},
+    {"attached": [{"input_addr": "tcp://s0-a:7000", "replica_id": 0, "stage_id": 0}], "event": {"id": "r2", "kind": "complete", "stage": 0}, "expected": [{"candidates": [], "id": "r2", "kind": "route", "selected": null, "stage": 1}, {"id": "r2", "kind": "deferred", "stage": 1}], "snapshot": "e67394149a34412802d334bf172659c4f1dc6208f2def520e18a50ee7fecf438", "time_ms": 900}
+  ],
+  "version": 1
+}

@@ -7,9 +7,11 @@ import logging
 import threading
 from dataclasses import asdict
 from time import time
-from typing import Any
+from typing import Any, cast
 
 import zmq
+
+from vllm_omni._rust_control import native_wire
 
 from .messages import ReplicaEvent, ReplicaInfo, ReplicaList, ReplicaStatus
 
@@ -43,6 +45,7 @@ class OmniCoordinator:
             heartbeat_timeout: Seconds before a replica is considered
                 unhealthy if no heartbeat / update is received.
         """
+        self._wire = native_wire()
         self._heartbeat_timeout = heartbeat_timeout
 
         # Dedicated ZMQ context for this coordinator instance.
@@ -115,7 +118,8 @@ class OmniCoordinator:
             socket not ready when using ``zmq.NOBLOCK``).
         """
         active_list = self.get_active_replicas()
-        payload = asdict(active_list)
+        wire = getattr(self, "_wire", None)
+        payload = asdict(active_list) if wire is None else wire.replica_list_to_payload(active_list)
         data = json.dumps(payload).encode("utf-8")
 
         with self._pub_lock:
@@ -211,14 +215,17 @@ class OmniCoordinator:
 
     def _parse_replica_event(self, data: dict[str, Any]) -> ReplicaEvent | None:
         """Parse wire payload dict into ReplicaEvent. Returns None if invalid."""
+        wire = getattr(self, "_wire", None)
         try:
+            if wire is not None:
+                return wire.replica_event_from_payload(data, ReplicaEvent, ReplicaStatus)
             return ReplicaEvent(
                 input_addr=str(data["input_addr"]),
                 output_addr=str(data["output_addr"]),
                 stage_id=int(data["stage_id"]),
                 event_type=str(data["event_type"]),
                 status=ReplicaStatus(data.get("status")),
-                queue_length=data.get("queue_length"),
+                queue_length=cast(int, data.get("queue_length")),
             )
         except (KeyError, ValueError, TypeError):
             return None

@@ -20,6 +20,13 @@ primary_code_paths:
   - vllm_omni/engine/async_omni_engine.py
   - vllm_omni/engine/async_engine_utils.py
   - vllm_omni/engine/orchestrator.py
+  - vllm_omni/engine/_python_graph_policy.py
+  - vllm_omni/engine/_python_lifecycle_policy.py
+  - vllm_omni/engine/_python_duplex_policy.py
+  - vllm_omni/engine/_native_orchestrator.py
+  - vllm_omni/engine/_native_duplex_orchestrator.py
+  - vllm_omni/engine/_native_requests.py
+  - vllm_omni/engine/_native_outputs.py
   - vllm_omni/engine/cfg_companion_tracker.py
   - vllm_omni/engine/rpc_result_router.py
 related_code_paths:
@@ -85,6 +92,29 @@ verify and maintain these contracts.
 The orchestration loop is [event-driven by default](https://github.com/vllm-project/vllm-omni/pull/8675).
 `VLLM_OMNI_EVENT_DRIVEN_ORCH=0` selects the legacy 1 ms poll loop. Both
 loops share the routing and terminal handling described below.
+
+Set `OMNI_CONTROL_BACKEND=rust` before engine construction to run the Rust
+request and output schedulers in turn-based and duplex mode. Rust owns the
+request registry, stage progress and reader reconciliation. Python supplies
+the asyncio tasks, queues, session actors and stage operations. A separate `OMNI_WIRE_BACKEND=rust` selection
+controls how coordinator messages are projected onto the existing JSON
+transport. Both default to `python`. See `rust/docs/runtime.md` for the build,
+the precise boundaries and the differential tests.
+
+The graph policy plans routing, stage marks, prewarming and cleanup.
+The lifecycle policy classifies admission and dispatch failures. The duplex
+policy handles turn and segment decisions. The host applies each plan once.
+Both backends check the registration and session fence across stage awaits.
+A streaming downstream LLM forward can finish across a turn change within
+the same registration and epoch. The original turn owns the send, so later
+updates and aborts reach the worker. A downstream reset invalidates a pending
+build and waits for a send already in progress. Follow-ups and failures still
+belong only to the originating turn. When a final send or queued close
+overlaps a turn change, the next sentence starts on a fresh stream.
+While a stage abort is pending, both backends suppress ordinary output
+routing for that ID. The abort handler still delivers eligible partial tokens.
+The native request queue preserves the order of same-ID streaming updates
+and retries during an abort. Other requests can still make progress.
 
 ## Ownership boundary
 
@@ -166,6 +196,18 @@ the [replica loss path](stage_runtime.md#replica-loss). If stage 1 loses
 all replicas before the handoff, `_forward_to_next_stage_unguarded`
 checks the pool and fails the request before submitting. The
 [`test_forward_to_dead_downstream_stage_fails_request_not_server`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator_error_handling.py) covers this case.
+
+Midway interactions run on their own worker, outside the request loop. Each
+queued event keeps the registration that was current when it arrived and is
+dropped if that registration is gone or replaced before the event runs. An
+event goes only to the client that accepted the generation. The pool checks
+that client's identity before sending the event, even if the replica number
+is unchanged. A request without a binding rejects the event and never selects
+a new replica. `StagePool` tracks interaction and update calls separately.
+A rejected event yields a nonfatal `ErrorMessage` tagged with its `event_id`.
+If the worker disappears or its client changes before or during dispatch,
+the orchestrator fails the current request once. The replacement client
+receives no abort, and a newer registration of the same ID is unaffected.
 
 ## Stage-0 multimodal preprocessing caches
 

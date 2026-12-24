@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.duplex.plugin import PartialStageForward
-from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
+from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, _native_duplex_control
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.sentence_tts import (
     JOYAI_TTS_CLOSE_ONLY_KEY,
     JOYAI_TTS_FINISH_ON_NEXT_STOP_KEY,
@@ -187,7 +188,7 @@ class _FakeSegment:
 
 @dataclass
 class _FakeStreaming:
-    bridge_states: dict[str, object] = field(default_factory=dict)
+    bridge_states: dict[str, dict[str, Any]] = field(default_factory=dict)
     enabled: bool = False
     segments: dict[int, _FakeSegment] = field(default_factory=dict)
 
@@ -202,7 +203,7 @@ class _FakeReqState:
     session_owned: bool = True
     final_stage_id: int = 2
     request_id: str = "req-1"
-    prompt: dict[str, object] = field(default_factory=lambda: {"additional_information": {}})
+    prompt: dict[str, dict[str, Any]] = field(default_factory=lambda: {"additional_information": {}})
     streaming: _FakeStreaming = field(default_factory=_FakeStreaming)
 
 
@@ -229,13 +230,16 @@ class _FakeOutput:
     segment_generation: int | None = None
 
 
-@dataclass
-class _StampOwner:
-    request_states: dict[str, object] = field(default_factory=dict)
+def _stamp_owner() -> DuplexOrchestrator:
+    owner = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    owner.request_states = {}
+    owner._duplex_policy = _native_duplex_control() or owner._duplex_policy
+    return owner
 
 
 @dataclass
 class _FreshTalkerRequest:
+    _omni_segment_generation: int = field(init=False, repr=False)
     request_id: str = "req-1"
     resumable: bool = True
     trace_headers: object | None = None
@@ -264,7 +268,7 @@ def _stamp_talker_park(processed: _FakeOutput, *, generation: int) -> None:
             )
         ]
     )
-    DuplexOrchestrator._stamp_poll_segment_finished(_StampOwner(), 1, raw, [processed])
+    _stamp_owner()._stamp_poll_segment_finished(1, raw, [processed])
 
 
 def test_plan_partial_holds_a_prefix_of_the_previous_response():
@@ -704,9 +708,7 @@ def test_fresh_request_first_park_releases_next_sentence_inside_leftover_window(
 
     park_one = _stage0_output("park-1")
     park_one.outputs[0].token_ids = [2150]
-    DuplexOrchestrator._stamp_poll_segment_finished(
-        _StampOwner(), 1, OmniEngineCoreOutputs(outputs=[envelope]), [park_one]
-    )
+    _stamp_owner()._stamp_poll_segment_finished(1, OmniEngineCoreOutputs(outputs=[envelope]), [park_one])
     assert park_one.segment_generation == 0
     first = plan_partial_stage_output(orchestrator, 1, 0, park_one, req_state, joyai_stage_id=0)
     assert first is not None
