@@ -901,7 +901,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        265,
+        273,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1016,7 +1016,7 @@ def test_rocm_fp8_dispatch_selection() -> None:
         "bash",
         ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
         "1",
-        "70",
+        "88",
         "30m",
         "rocm-fp8-dispatch",
         "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
