@@ -4,8 +4,12 @@
 # ruff: noqa: N803  # Triton kernel arguments keep the math names X, M, K, BLOCK_*
 """Groupwise INT8 and W4A8 linear projections (Triton kernels)."""
 
+from __future__ import annotations
+
+from pathlib import Path
+
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
@@ -471,6 +475,42 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         num_stages=stages,
         enable_fp_fusion=False,
     )
+
+
+def prepare_quantized_weights(
+    model: nn.Module,
+    device: torch.device,
+    *,
+    path: Path | None = None,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+) -> None:
+    """Prepare loaded quantized weights for device-native GEMM kernels when applicable."""
+    if device.type != "npu":
+        return
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    vidu_s3.prepare_native_int8_weights(model, device)
+    if path is not None:
+        vidu_s3.load_native_w4_cache(model, path, tp_rank=tp_rank, tp_size=tp_size, device=device)
+
+
+def native_int8_linear(x: Tensor, weight_t: Tensor, weight_scale: Tensor, group_size: int) -> Tensor:
+    """Execute a pre-transposed device-native INT8 linear projection."""
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    return vidu_s3.native_int8_linear(x, weight_t, weight_scale, group_size)
+
+
+def swiglu_int8_supported(x: Tensor) -> bool:
+    """Return True when fused Triton SwiGLU + INT8 linear is supported for *x*."""
+    return is_gpu_tensor(x)
+
+
+def fused_w4a8_gelu_supported(x: Tensor, in_features: int) -> bool:
+    """Return True when fused GELU + W4A8 quantization is profitable for *x*."""
+    # A 16K-wide reduction with GELU was slower than separate kernels on A100.
+    return x.is_cuda and in_features <= 8192
 
 
 def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale: Tensor) -> tuple[int, int]:
@@ -1032,6 +1072,19 @@ def w4a8_linear(
     apply_gelu: bool = False,
 ) -> Tensor:
     """Optionally apply GELU before inverse smoothing and rowwise A8 quantization."""
+    if weight.dtype == torch.int32 and x.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
+
+        if apply_gelu:
+            x = F.gelu(x)
+        out_channels = group_scale.shape[-2]
+        flat = x.reshape(-1, x.shape[-1])
+        out = (
+            native_g16_linear(flat, weight, group_scale, channel_scale, inv_smooth)
+            if flat.shape[0]
+            else x.new_empty((0, out_channels))
+        )
+        return out.reshape(*x.shape[:-1], out_channels)
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
