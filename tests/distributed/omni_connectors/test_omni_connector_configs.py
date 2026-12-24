@@ -119,7 +119,6 @@ def test_multihop_shm_first_writes_share_deployment_scope(tmp_path, mocker):
             stack.callback(manager.close)
             managers.append(manager)
 
-        # The first write on each hop must precede lazy access to its receiver.
         for src, dst in ((0, 1), (1, 2)):
             edge = (str(src), str(dst))
             assert managers[src].send_stages == managers[dst].recv_stages == edge

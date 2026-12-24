@@ -33,7 +33,6 @@ async_chunk: false
 trust_remote_code: true
 distributed_executor_backend: mp
 
-# Only encoder_output uses SHM. diffusion2decoder passes the DiT latents in the decoder prompt.
 connectors:
   h3_shared_memory:
     name: SharedMemoryConnector
