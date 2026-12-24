@@ -289,6 +289,8 @@ def test_generation_payloads_keep_per_request_audio_and_shared_sample_rate(sr):
 
 
 def test_generation_from_cpu_isolates_shared_tensors_and_distinct_sample_rates():
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
+
     waveforms = [torch.full((4,), 1.0), torch.full((7,), 2.0)]
     sample_rates = [torch.tensor(16000, dtype=torch.int32), torch.tensor(24000, dtype=torch.int32)]
     shared_scale = torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32)
@@ -301,6 +303,7 @@ def test_generation_from_cpu_isolates_shared_tensors_and_distinct_sample_rates()
     assert len(distinct_payloads) == 2
     for payload, waveform, expected_sr in zip(distinct_payloads, waveforms, (16000, 24000), strict=True):
         assert payload is not None
+        assert payload["model_outputs"] is waveform
         torch.testing.assert_close(payload["model_outputs"], waveform)
         assert int(payload["sr"]) == expected_sr
 
@@ -316,6 +319,77 @@ def test_generation_from_cpu_isolates_shared_tensors_and_distinct_sample_rates()
     shared_payloads[0]["scale"].fill_(99.0)
     assert int(shared_payloads[1]["sr"]) == 24000
     torch.testing.assert_close(shared_payloads[1]["scale"], torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32))
+
+    # Fast path: repeated references in an aligned list (as produced by Audex
+    # Code2Wav and preserved by _async_copy_mm) must be isolated while distinct
+    # waveforms remain zero-copy.
+    raw_sr = torch.tensor(24000, dtype=torch.int32)
+    copied = _async_copy_mm(
+        {"model_outputs": [torch.full((4,), 1.0), torch.full((7,), 2.0)], "sr": [raw_sr, raw_sr]},
+        pin_memory=False,
+    )
+    assert copied["sr"][0] is copied["sr"][1]
+    fast_payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(copied, num_reqs=2)
+    assert len(fast_payloads) == 2
+    assert fast_payloads[0] is not None and fast_payloads[1] is not None
+    assert fast_payloads[0]["model_outputs"] is copied["model_outputs"][0]
+    assert fast_payloads[1]["model_outputs"] is copied["model_outputs"][1]
+    assert fast_payloads[0]["sr"].data_ptr() != fast_payloads[1]["sr"].data_ptr()
+    fast_payloads[0]["sr"].fill_(8000)
+    assert int(fast_payloads[1]["sr"]) == 24000
+    assert int(raw_sr) == 24000
+    torch.testing.assert_close(fast_payloads[0]["model_outputs"], torch.full((4,), 1.0))
+    torch.testing.assert_close(fast_payloads[1]["model_outputs"], torch.full((7,), 2.0))
+
+    # Fallback recursive path: a non-tensor sibling disables the fast path, yet
+    # top-level and nested repeated tensor lists must still be isolated while
+    # distinct waveforms stay zero-copy.
+    fallback_waveforms = [torch.full((4,), 3.0), torch.full((6,), 4.0)]
+    fallback_sr = torch.tensor(24000, dtype=torch.int32)
+    nested_sr = torch.tensor(48000, dtype=torch.int32)
+    expanded_sr = torch.tensor([16000], dtype=torch.int32).expand(2)
+    fallback_payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
+        {
+            "model_outputs": fallback_waveforms,
+            "sr": [fallback_sr, fallback_sr],
+            "expanded_sr": expanded_sr,
+            "meta": {"nested_sr": [nested_sr, nested_sr], "tag": "fallback"},
+        },
+        num_reqs=2,
+    )
+    assert len(fallback_payloads) == 2
+    assert fallback_payloads[0] is not None and fallback_payloads[1] is not None
+    assert fallback_payloads[0]["model_outputs"].data_ptr() == fallback_waveforms[0].data_ptr()
+    assert fallback_payloads[1]["model_outputs"].data_ptr() == fallback_waveforms[1].data_ptr()
+    assert fallback_payloads[0]["sr"].data_ptr() != fallback_payloads[1]["sr"].data_ptr()
+    assert fallback_payloads[0]["expanded_sr"].data_ptr() != fallback_payloads[1]["expanded_sr"].data_ptr()
+    assert fallback_payloads[0]["meta.nested_sr"].data_ptr() != fallback_payloads[1]["meta.nested_sr"].data_ptr()
+    fallback_payloads[0]["sr"].fill_(8000)
+    fallback_payloads[0]["expanded_sr"].fill_(11025)
+    fallback_payloads[0]["meta.nested_sr"].fill_(12000)
+    assert int(fallback_payloads[1]["sr"]) == 24000
+    assert int(fallback_payloads[1]["expanded_sr"]) == 16000
+    assert int(fallback_payloads[1]["meta.nested_sr"]) == 48000
+    assert fallback_payloads[0]["meta.tag"] == "fallback"
+    assert fallback_payloads[1]["meta.tag"] == "fallback"
+
+    # Packed disjoint slices stay zero-copy; overlapping slices and repeated
+    # empty tensors are isolated.
+    packed = torch.arange(8, dtype=torch.float32)
+    disjoint = [packed[:3], packed[3:]]
+    overlap_buf = torch.arange(7, dtype=torch.float32)
+    overlapping = [overlap_buf[:5], overlap_buf[2:]]
+    shared_empty = torch.empty(0, dtype=torch.float32)
+    view_payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
+        {"disjoint": disjoint, "overlapping": overlapping, "empty": [shared_empty, shared_empty]},
+        num_reqs=2,
+    )
+    assert view_payloads[0] is not None and view_payloads[1] is not None
+    assert view_payloads[0]["disjoint"] is disjoint[0]
+    assert view_payloads[1]["disjoint"] is disjoint[1]
+    assert view_payloads[0]["empty"] is not view_payloads[1]["empty"]
+    view_payloads[0]["overlapping"].fill_(-1.0)
+    torch.testing.assert_close(view_payloads[1]["overlapping"], torch.arange(2, 7, dtype=torch.float32))
 
 
 @pytest.mark.parametrize(

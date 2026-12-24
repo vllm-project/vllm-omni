@@ -13,6 +13,7 @@ Extends ``OmniGPUModelRunner`` with:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -1159,16 +1160,65 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
 _AUDIO_PAYLOAD_KEYS = frozenset({"model_outputs", "audio"})
 
 
-def _clone_pooler_value(value: Any) -> Any:
-    if isinstance(value, torch.Tensor):
-        return value.clone()
-    if isinstance(value, dict):
-        return {k: _clone_pooler_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_clone_pooler_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_clone_pooler_value(item) for item in value)
-    return value
+class _OwnedTensorTracker:
+    """Track claimed tensor storage intervals to isolate cross-request aliases.
+
+    Distinct tensors (including disjoint slices of a shared packed buffer) are
+    returned zero-copy. Any subsequent tensor whose storage overlaps an already
+    claimed interval — or repeats a 0-element tensor object — is cloned.
+    """
+
+    def __init__(self) -> None:
+        self._intervals: dict[torch.device, tuple[list[int], list[int]]] = {}
+        self._empty_ids: set[int] = set()
+
+    def _claim_interval(self, device: torch.device, start: int, end: int) -> bool:
+        starts, ends = self._intervals.setdefault(device, ([], []))
+        idx = bisect_right(starts, start)
+        if idx > 0 and ends[idx - 1] > start:
+            return False
+        if idx < len(starts) and starts[idx] < end:
+            return False
+        starts.insert(idx, start)
+        ends.insert(idx, end)
+        return True
+
+    def claim(self, tensor: torch.Tensor, *, source_id: int | None = None) -> torch.Tensor:
+        """Return ``tensor`` if unaliased, otherwise an owned clone."""
+        numel = tensor.numel()
+        if numel == 0:
+            key = id(tensor) if source_id is None else source_id
+            if key in self._empty_ids:
+                return tensor.clone()
+            self._empty_ids.add(key)
+            return tensor
+        if tensor.layout != torch.strided:
+            return tensor.clone()
+        start = tensor.data_ptr()
+        if tensor.is_contiguous():
+            span_elems = numel
+        else:
+            span_elems = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) + 1
+        end = start + span_elems * tensor.element_size()
+        if self._claim_interval(tensor.device, start, end):
+            return tensor
+        return tensor.clone()
+
+    def claim_sequence(
+        self,
+        tensors: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+        """Isolate any aliased tensors in a per-request tensor sequence."""
+        out: list[torch.Tensor] | None = None
+        for idx, tensor in enumerate(tensors):
+            claimed = self.claim(tensor)
+            if claimed is not tensor:
+                if out is None:
+                    out = list(tensors[:idx])
+                out.append(claimed)
+            elif out is not None:
+                out.append(claimed)
+        return tensors if out is None else out
 
 
 def _filter_aligned_pooler_lists(
@@ -1176,7 +1226,6 @@ def _filter_aligned_pooler_lists(
     expected: int,
     *,
     sparse: bool,
-    owned_snapshot: bool = False,
     prefix: str = "",
 ) -> dict[str, Any]:
     """Strip routing metadata and validate batch lists before indexing any row."""
@@ -1190,21 +1239,15 @@ def _filter_aligned_pooler_lists(
                 value,
                 expected,
                 sparse=sparse,
-                owned_snapshot=owned_snapshot,
                 prefix=f"{field}.",
             )
             if not value:
                 continue
         elif isinstance(value, list) and len(value) != expected:
             if not sparse and len(value) == 1 and field in SHARED_SINGLETON_PAYLOAD_KEYS:
-                item = value[0]
-                if owned_snapshot:
-                    # owned_snapshot skips per-request cloning in _slice_pooler_value,
-                    # so materialize independent copies for the extra batch slots here.
-                    value = [item, *(_clone_pooler_value(item) for _ in range(expected - 1))]
-                else:
-                    # Repeat references only; _slice_pooler_value clones per request.
-                    value = value * expected
+                # Repeat references only; _slice_pooler_value clones per request
+                # (and isolates repeated tensors under owned_snapshot).
+                value = value * expected
             else:
                 logger.error(
                     "Multimodal payload list misaligned for key %s: expected %d entries%s, "
@@ -1245,8 +1288,8 @@ def _iter_pooler_payloads(
         mm_outputs,
         expected,
         sparse=sparse_index is not None,
-        owned_snapshot=owned_snapshot,
     )
+    owned_tensors = _OwnedTensorTracker() if owned_snapshot and num_reqs > 1 else None
     for i in range(num_reqs):
         # Sparse indices enumerate the full declaration, including IDs outside
         # this batch. Token spans are always indexed by the scheduled row.
@@ -1272,6 +1315,7 @@ def _iter_pooler_payloads(
                 total_tokens=total_tokens,
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
+                owned_tensors=owned_tensors,
             )
             if suppress_hidden_audio_fallback and key in _AUDIO_PAYLOAD_KEYS:
                 if isinstance(sliced, torch.Tensor):
@@ -1295,6 +1339,7 @@ def _slice_pooler_value(
     total_tokens: int,
     padded_total_tokens: int | None = None,
     owned_snapshot: bool = False,
+    owned_tensors: _OwnedTensorTracker | None = None,
 ) -> Any:
     """Slice a validated batch value, preserving local axes inside request lists."""
     if isinstance(value, list) and req_index is not None:
@@ -1304,8 +1349,11 @@ def _slice_pooler_value(
         req_index = None
     if isinstance(value, torch.Tensor):
         if req_index is not None and value.ndim and value.shape[0] in (total_tokens, padded_total_tokens):
-            return value[start:end].contiguous()
-        return value if owned_snapshot and req_index is None else value.clone()
+            sliced = value[start:end].contiguous()
+            return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
+        if owned_snapshot and req_index is None:
+            return owned_tensors.claim(value) if owned_tensors is not None else value
+        return value.clone()
     if isinstance(value, dict):
         return {
             key: _slice_pooler_value(
@@ -1316,6 +1364,7 @@ def _slice_pooler_value(
                 total_tokens=total_tokens,
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
+                owned_tensors=owned_tensors,
             )
             for key, item in value.items()
         }
@@ -1329,9 +1378,24 @@ def _slice_pooler_value(
                 total_tokens=total_tokens,
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
+                owned_tensors=owned_tensors,
             )
             for item in value
         ]
+    if isinstance(value, tuple):
+        return tuple(
+            _slice_pooler_value(
+                item,
+                req_index=req_index,
+                start=start,
+                end=end,
+                total_tokens=total_tokens,
+                padded_total_tokens=padded_total_tokens,
+                owned_snapshot=owned_snapshot,
+                owned_tensors=owned_tensors,
+            )
+            for item in value
+        )
     return value
 
 

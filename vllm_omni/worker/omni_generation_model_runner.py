@@ -38,6 +38,7 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_ar_model_runner import (
     _async_copy_mm,
     _ensure_tensor_values,
+    _OwnedTensorTracker,
 )
 from vllm_omni.worker.omni_model_runner import (
     OmniGPUModelRunner,
@@ -84,15 +85,18 @@ def _materialize_generation_value(
     top_level: bool = True,
     copy_cpu: bool = True,
     payload_key: str | None = None,
+    owned_tensors: _OwnedTensorTracker | None = None,
 ) -> Any:
     """Recursively select and own one request's generation payload."""
     if isinstance(value, torch.Tensor):
-        shared_across_reqs = num_reqs > 1
         if value.ndim > 0 and value.shape[0] == num_reqs:
             value = value[req_index]
-            shared_across_reqs = False
-        need_copy = (copy_cpu or (shared_across_reqs and req_index > 0)) and value.device.type == "cpu"
-        return value.detach().to(device="cpu", copy=need_copy).contiguous()
+        need_copy = copy_cpu and value.device.type == "cpu"
+        reused_storage = not need_copy and value.device.type == "cpu" and value.is_contiguous()
+        result = value.detach().to(device="cpu", copy=need_copy).contiguous()
+        if owned_tensors is not None and reused_storage:
+            result = owned_tensors.claim(result, source_id=id(value))
+        return result
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for key, item in value.items():
@@ -104,6 +108,7 @@ def _materialize_generation_value(
                 top_level=False,
                 copy_cpu=copy_cpu,
                 payload_key=sub_key,
+                owned_tensors=owned_tensors,
             )
             if materialized is not _MISALIGNED_GENERATION_VALUE:
                 out[key] = materialized
@@ -128,6 +133,7 @@ def _materialize_generation_value(
                     top_level=False,
                     copy_cpu=copy_cpu,
                     payload_key=payload_key,
+                    owned_tensors=owned_tensors,
                 )
             # Fail closed when a per-request list does not align with the batch
             # instead of slicing req 0's tensor across rows or broadcasting index 0.
@@ -149,6 +155,7 @@ def _materialize_generation_value(
                 top_level=False,
                 copy_cpu=copy_cpu,
                 payload_key=payload_key,
+                owned_tensors=owned_tensors,
             )
             for item in value
         ]
@@ -164,6 +171,7 @@ def _materialize_generation_value(
                 top_level=False,
                 copy_cpu=copy_cpu,
                 payload_key=payload_key,
+                owned_tensors=owned_tensors,
             )
             for item in value
         )
@@ -180,6 +188,7 @@ def _materialize_generation_payload_list(
     copy_cpu: bool,
 ) -> list[dict[str, Any] | None]:
     """Extract and flatten owned per-request generation payloads."""
+    owned_tensors = _OwnedTensorTracker() if (not copy_cpu and num_reqs > 1) else None
     pooler: list[dict[str, Any] | None] = []
     for i in range(num_reqs):
         payload: dict[str, Any] = {}
@@ -190,6 +199,7 @@ def _materialize_generation_payload_list(
                 num_reqs,
                 copy_cpu=copy_cpu,
                 payload_key=str(key),
+                owned_tensors=owned_tensors,
             )
             if materialized is not _MISALIGNED_GENERATION_VALUE:
                 payload[key] = materialized
@@ -767,7 +777,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             return [None] * num_reqs
 
         if multimodal_outputs and num_reqs > 1:
-            columns = []
+            columns: list[list[torch.Tensor] | tuple[torch.Tensor, ...]] = []
             for value in multimodal_outputs.values():
                 if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == num_reqs:
                     if value.device.type != "cpu" or not value.is_contiguous() or value.requires_grad:
@@ -788,6 +798,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 else:
                     break
             else:
-                return [dict(zip(multimodal_outputs, row, strict=True)) for row in zip(*columns, strict=True)]
+                owned_tensors = _OwnedTensorTracker()
+                isolated_columns = [owned_tensors.claim_sequence(column) for column in columns]
+                return [dict(zip(multimodal_outputs, row, strict=True)) for row in zip(*isolated_columns, strict=True)]
 
         return _materialize_generation_payload_list(multimodal_outputs, num_reqs, copy_cpu=False)

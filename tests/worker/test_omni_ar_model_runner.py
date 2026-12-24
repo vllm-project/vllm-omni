@@ -1427,11 +1427,18 @@ def test_pooler_singleton_request_list_does_not_broadcast_unregistered_key(async
 
 @pytest.mark.cpu
 def test_pooler_shared_singleton_keys_own_distinct_tensors_under_owned_snapshot() -> None:
-    """Expanding SHARED_SINGLETON_PAYLOAD_KEYS under owned_snapshot must not alias tensors across requests."""
+    """owned_snapshot isolates singleton and repeated-list tensors without copying disjoint slices."""
     tts_bos = torch.full((1, 1, 2), 3.0)
     tts_eos = torch.full((1, 1, 2), 4.0)
     tts_pad = torch.full((1, 1, 2), 5.0)
-    mm = {"embed": {"tts_bos": [tts_bos], "tts_eos": [tts_eos], "tts_pad": [tts_pad]}}
+    shared_sr = torch.tensor(24000, dtype=torch.int32)
+    packed = torch.arange(6, dtype=torch.float32)
+    disjoint_codes = [packed[:2], packed[2:]]
+    mm = {
+        "embed": {"tts_bos": [tts_bos], "tts_eos": [tts_eos], "tts_pad": [tts_pad]},
+        "sr": [shared_sr, shared_sr],
+        "codes": disjoint_codes,
+    }
 
     payloads = OmniARModelRunner._build_pooler_output_from_cpu(
         None,
@@ -1445,13 +1452,20 @@ def test_pooler_shared_singleton_keys_own_distinct_tensors_under_owned_snapshot(
     )
 
     assert len(payloads) == 2
-    for key, original in (("embed.tts_bos", tts_bos), ("embed.tts_eos", tts_eos), ("embed.tts_pad", tts_pad)):
+    for key, original in (
+        ("embed.tts_bos", tts_bos),
+        ("embed.tts_eos", tts_eos),
+        ("embed.tts_pad", tts_pad),
+        ("sr", shared_sr),
+    ):
         expected = original.clone()
         torch.testing.assert_close(payloads[0][key], expected)
         torch.testing.assert_close(payloads[1][key], expected)
         assert payloads[0][key].data_ptr() != payloads[1][key].data_ptr()
-        payloads[0][key].fill_(99.0)
+        payloads[0][key].fill_(99)
         torch.testing.assert_close(payloads[1][key], expected)
+    assert payloads[0]["codes"] is disjoint_codes[0]
+    assert payloads[1]["codes"] is disjoint_codes[1]
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
