@@ -10,6 +10,7 @@ import math
 import os
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -625,6 +626,37 @@ class VoiceRegistryMixin:
         self._speaker_cache.clear(voice_name_lower)
         logger.info("Speaker '%s' re-uploaded; previous cache and file overwritten", name)
 
+    @contextlib.asynccontextmanager
+    async def _voice_upload(self, name: str, consent: str) -> AsyncIterator[tuple[Path, dict[str, Any]]]:
+        async with self._voice_registry_lock():
+            voice_name_lower = name.lower()
+            self._check_registration_allowed(voice_name_lower, name)
+            if voice_name_lower not in self.uploaded_speakers:
+                self._check_upload_cap()
+
+            sanitized_name = _sanitize_filename(name)
+            sanitized_consent = _sanitize_filename(consent)
+            timestamp = self._next_upload_timestamp()
+            filename = f"{sanitized_name}_{sanitized_consent}_{timestamp}.safetensors"
+            file_path = self.uploaded_speakers_dir / filename
+            if not _validate_path_within_directory(file_path, self.uploaded_speakers_dir):
+                raise ValueError("Invalid file path: potential path traversal attack detected")
+
+            speaker_data: dict[str, Any] = {
+                "name": name,
+                "voice_name_lower": voice_name_lower,
+                "consent": consent,
+                "file_path": str(file_path),
+                "created_at": timestamp,
+            }
+            yield file_path, speaker_data
+
+            # Retire a previous upload only once its replacement is in place, so
+            # other API processes never see the voice missing.
+            self._evict_existing_upload(voice_name_lower, name)
+            self.uploaded_speakers[voice_name_lower] = speaker_data
+            self._remember_written_voice(voice_name_lower, file_path, speaker_data)
+
     async def upload_voice(
         self,
         audio_file: UploadFile,
@@ -664,26 +696,7 @@ class VoiceRegistryMixin:
         # Read content before acquiring the lock; decode happens inside.
         content = await audio_file.read()
 
-        async with self._voice_registry_lock():
-            voice_name_lower = name.lower()
-            self._check_registration_allowed(voice_name_lower, name)
-            if voice_name_lower not in self.uploaded_speakers:
-                self._check_upload_cap()
-
-            sanitized_name = _sanitize_filename(name)
-            sanitized_consent = _sanitize_filename(consent)
-            timestamp = self._next_upload_timestamp()
-            file_suffix = Path(audio_file.filename).suffix
-            file_ext = file_suffix[1:] if file_suffix and len(file_suffix) > 1 else "wav"
-            sanitized_ext = _sanitize_filename(file_ext)
-            if not sanitized_ext or sanitized_ext == "file":
-                sanitized_ext = "wav"
-
-            filename = f"{sanitized_name}_{sanitized_consent}_{timestamp}.safetensors"
-            file_path = self.uploaded_speakers_dir / filename
-            if not _validate_path_within_directory(file_path, self.uploaded_speakers_dir):
-                raise ValueError("Invalid file path: potential path traversal attack detected")
-
+        async with self._voice_upload(name, consent) as (file_path, speaker_data):
             try:
                 wav_np, sr = sf.read(io.BytesIO(content))
             except Exception as e:
@@ -697,19 +710,14 @@ class VoiceRegistryMixin:
             duration = len(wav_np) / sr if sr > 0 else 0.0
             _check_ref_audio_duration(duration)
 
-            speaker_data: dict[str, Any] = {
-                "name": name,
-                "voice_name_lower": voice_name_lower,
-                "consent": consent,
-                "file_path": str(file_path),
-                "created_at": timestamp,
-                "mime_type": mime_type,
-                "original_filename": audio_file.filename,
-                "file_size": file_size,
-                "sample_rate": int(sr),
-                "ref_text": ref_text,
-                "embedding_source": "audio",
-            }
+            speaker_data.update(
+                mime_type=mime_type,
+                original_filename=audio_file.filename,
+                file_size=file_size,
+                sample_rate=int(sr),
+                ref_text=ref_text,
+                embedding_source="audio",
+            )
             if speaker_description:
                 speaker_data["speaker_description"] = speaker_description
             if model_preset_fingerprint:
@@ -730,19 +738,13 @@ class VoiceRegistryMixin:
             except Exception as e:
                 raise ValueError(f"Failed to save voice file: {e}")
 
-            # Retire a previous upload only once its replacement is in place, so
-            # other API processes never see the voice missing.
-            self._evict_existing_upload(voice_name_lower, name)
-            self.uploaded_speakers[voice_name_lower] = speaker_data
-            self._remember_written_voice(voice_name_lower, file_path, speaker_data)
-
         logger.info("Uploaded new voice '%s' with consent ID '%s'", name, consent)
 
         # Return voice information without exposing the server file path
         result = {
             "name": name,
             "consent": consent,
-            "created_at": timestamp,
+            "created_at": speaker_data["created_at"],
             "mime_type": mime_type,
             "file_size": file_size,
         }
@@ -789,33 +791,14 @@ class VoiceRegistryMixin:
         if dim_err is not None:
             raise ValueError(dim_err)
 
-        async with self._voice_registry_lock():
-            voice_name_lower = name.lower()
-            self._check_registration_allowed(voice_name_lower, name)
-            if voice_name_lower not in self.uploaded_speakers:
-                self._check_upload_cap()
-
-            sanitized_name = _sanitize_filename(name)
-            sanitized_consent = _sanitize_filename(consent)
-            timestamp = self._next_upload_timestamp()
-
+        async with self._voice_upload(name, consent) as (file_path, speaker_data):
             tensor = torch.tensor(embedding, dtype=torch.float32)
-            filename = f"{sanitized_name}_{sanitized_consent}_{timestamp}.safetensors"
-            file_path = self.uploaded_speakers_dir / filename
-            if not _validate_path_within_directory(file_path, self.uploaded_speakers_dir):
-                raise ValueError("Invalid file path: potential path traversal attack detected")
-
-            speaker_data: dict[str, Any] = {
-                "name": name,
-                "voice_name_lower": voice_name_lower,
-                "consent": consent,
-                "file_path": str(file_path),
-                "created_at": timestamp,
-                "mime_type": "application/x-safetensors",
-                "original_filename": filename,
-                "embedding_source": "direct",
-                "embedding_dim": emb_dim,
-            }
+            speaker_data.update(
+                mime_type="application/x-safetensors",
+                original_filename=file_path.name,
+                embedding_source="direct",
+                embedding_dim=emb_dim,
+            )
             try:
                 from safetensors.torch import save_file
             except ImportError as exc:
@@ -828,18 +811,12 @@ class VoiceRegistryMixin:
             )
             speaker_data["file_size"] = file_path.stat().st_size
 
-            # Retire a previous upload only once its replacement is in place, so
-            # other API processes never see the voice missing.
-            self._evict_existing_upload(voice_name_lower, name)
-            self.uploaded_speakers[voice_name_lower] = speaker_data
-            self._remember_written_voice(voice_name_lower, file_path, speaker_data)
-
         logger.info("Uploaded voice '%s' from speaker embedding (%d-dim)", name, emb_dim)
 
         return {
             "name": name,
             "consent": consent,
-            "created_at": timestamp,
+            "created_at": speaker_data["created_at"],
             "embedding_source": "direct",
             "embedding_dim": emb_dim,
         }
