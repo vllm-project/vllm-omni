@@ -16,10 +16,10 @@ from starlette.websockets import WebSocketDisconnect
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.stage_params import get_default_sampling_params_list
-from vllm_omni.entrypoints.openpi.connection import await_policy
-from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic.codec import IMAGE_CODECS, pack, unpack
 from vllm_omni.entrypoints.positronic.praxis import parse_session, session_metadata
+from vllm_omni.entrypoints.robot.connection import await_policy
+from vllm_omni.entrypoints.robot.serving import RobotPolicyServing
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras.praxis1 import PraxisSessionOptions, decode_prompt
 
@@ -45,7 +45,7 @@ async def refuse(websocket: WebSocket, reason: str) -> None:
 
 
 def _build_policy_request(
-    serving: ServingRealtimeRobotOpenPI,
+    serving: RobotPolicyServing,
     obs: dict,
     prompt: str,
     session_id: str,
@@ -107,7 +107,7 @@ async def handle_session(websocket: WebSocket, model_id: str | None = None) -> N
         await websocket.close(code=1008, reason="Unauthorized")
         return
     await websocket.accept()
-    serving: ServingRealtimeRobotOpenPI | None = getattr(websocket.app.state, "openai_serving_realtime_robot", None)
+    serving: RobotPolicyServing | None = getattr(websocket.app.state, "openai_serving_realtime_robot", None)
     if serving is None or serving.policy_server_config.values.get("policy") != "praxis":
         await refuse(websocket, "Positronic serving requires the native Praxis deployment")
         return

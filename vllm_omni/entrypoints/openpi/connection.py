@@ -16,16 +16,14 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable
 from typing import Any
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 from vllm.logger import init_logger
 
-from vllm_omni.entrypoints.openpi.serving import (
-    ServingRealtimeRobotOpenPI,
-)
+from vllm_omni.entrypoints.robot.connection import await_policy
+from vllm_omni.entrypoints.robot.serving import RobotPolicyServing
 from vllm_omni.protocol.numpy_msgpack import pack as _pack
 from vllm_omni.protocol.numpy_msgpack import unpack as _unpack
 
@@ -35,28 +33,13 @@ _DEFAULT_IDLE_TIMEOUT = 30.0
 MAX_TRACKED_SESSIONS = 1024
 
 
-async def await_policy(operation: Awaitable[Any], receive: asyncio.Task, websocket: WebSocket) -> Any:
-    """Cancel in-flight policy work when the peer closes its socket."""
-    work = asyncio.ensure_future(operation)
-    try:
-        done, _ = await asyncio.wait((work, receive), return_when=asyncio.FIRST_COMPLETED)
-        if work not in done:
-            if receive.exception() is None and receive.result()["type"] != "websocket.disconnect":
-                await websocket.close(code=1008, reason="Wait for the policy reply before sending another request")
-            raise WebSocketDisconnect()
-        return await work
-    finally:
-        work.cancel()
-        await asyncio.gather(work, return_exceptions=True)
-
-
 class RobotRealtimeConnection:
     """WebSocket connection for robot policy inference."""
 
     def __init__(
         self,
         websocket: WebSocket,
-        serving: ServingRealtimeRobotOpenPI,
+        serving: RobotPolicyServing,
         idle_timeout: float | None = _DEFAULT_IDLE_TIMEOUT,
     ) -> None:
         self.websocket = websocket
