@@ -62,14 +62,6 @@ def test_policy_is_native_kv_only_unless_model_opts_in(opted_in):
     assert runner._omni_cache_policy.needs_full_hidden_states is opted_in
 
 
-def test_tracking_adapter_and_ledger_view():
-    runner = object.__new__(OmniGPUModelRunner)
-    adapter = runner._new_prefix_cache_adapter()
-    assert adapter._track
-    view = runner._build_prefix_cache_group_view(SimpleNamespace(block_size=16), adapter)
-    assert isinstance(view, MRv2FullAttentionGroupView) and view.block_size == 16
-
-
 def test_shutdown_releases_cache_after_runner_resources(monkeypatch):
     calls = []
     runner = object.__new__(OmniGPUModelRunner)
@@ -89,25 +81,25 @@ def _init_runner(monkeypatch, cfg, *, block_sizes=(16,), dcp_size=1, concurrent=
     runner.block_tables = SimpleNamespace(block_sizes=list(block_sizes))
     runner.dcp_size = dcp_size
     runner._shutdown_omni_prefix_cache = MagicMock()
-    runner._ensure_omni_prefix_cache = MagicMock()
+    runner._build_omni_prefix_cache = MagicMock()
     monkeypatch.setattr(mrv2_prefix_cache, "stage_prefix_cache_config", MagicMock(return_value=cfg))
     return runner
 
 
-def test_init_stages_config_with_async_depth(monkeypatch):
+def test_init_builds_cache_with_async_depth(monkeypatch):
     runner = _init_runner(monkeypatch, PrefixCacheConfig(num_blocks=8, block_size=16), concurrent=3)
     runner._init_omni_prefix_cache(is_profiling=False)
     runner._shutdown_omni_prefix_cache.assert_called_once()
-    runner._ensure_omni_prefix_cache.assert_called_once()
-    assert runner._omni_prefix_cache_cfg.staging_depth == 7
+    runner._build_omni_prefix_cache.assert_called_once()
+    assert runner._build_omni_prefix_cache.call_args.args[0].staging_depth == 7
 
     runner = _init_runner(monkeypatch, PrefixCacheConfig(num_blocks=8, block_size=16))
     runner._init_omni_prefix_cache(is_profiling=True)
-    runner._ensure_omni_prefix_cache.assert_not_called()
+    runner._build_omni_prefix_cache.assert_not_called()
 
     runner = _init_runner(monkeypatch, None)
     runner._init_omni_prefix_cache(is_profiling=False)
-    runner._ensure_omni_prefix_cache.assert_not_called()
+    runner._build_omni_prefix_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("extensible", [False, True])
@@ -178,7 +170,7 @@ def test_init_refuses_unmirrored_layouts(monkeypatch, block_sizes, dcp_size, mat
     runner = _init_runner(monkeypatch, cfg, block_sizes=block_sizes, dcp_size=dcp_size)
     with pytest.raises(OmniPrefixCacheUnmatchError, match=match):
         runner._init_omni_prefix_cache(is_profiling=False)
-    runner._ensure_omni_prefix_cache.assert_not_called()
+    runner._build_omni_prefix_cache.assert_not_called()
 
 
 @pytest.mark.parametrize(

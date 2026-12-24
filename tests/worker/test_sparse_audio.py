@@ -88,25 +88,19 @@ class TestSparseAudioMarkerRobustness:
         # must fail closed: no payload routed for the step (empty sparse
         # set), never dense misrouting.
         with patch.object(sparse_audio, "_logged_offenders", set()):
-            downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+            index = sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="audio",
-                req_ids_output_copy=["r0", "r1"],
-                downstream_req_ids=["r0", "r1"],
                 multimodal_outputs={
                     "meta": {"req_id": ["r0"], "sparse_audio": torch.tensor([1, 1])},
                     "model_outputs": [torch.zeros(1)],
                 },
             )
-        assert downstream == []
         assert index == {}
-        assert is_sparse is True
 
     def test_fail_closed_routing_error_remains_observable(self):
         def route_invalid_marker():
             return sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="audio",
-                req_ids_output_copy=["r0"],
-                downstream_req_ids=["r0"],
                 multimodal_outputs={
                     "meta": {"req_id": ["r0"], "sparse_audio": torch.tensor([1, 1])},
                     "model_outputs": [torch.zeros(1)],
@@ -121,7 +115,7 @@ class TestSparseAudioMarkerRobustness:
             patch.object(sparse_audio.logger, "error") as err,
         ):
             for _ in range(3):
-                assert route_invalid_marker() == ([], {}, True)
+                assert route_invalid_marker() == {}
 
         routing_errors = [call for call in err.call_args_list if "no multimodal payload" in call.args[0]]
         assert len(routing_errors) == 2
@@ -134,8 +128,6 @@ class TestSparseAudioMarkerRobustness:
         def route_invalid_marker():
             return sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="audio",
-                req_ids_output_copy=["r0"],
-                downstream_req_ids=["r0"],
                 multimodal_outputs={
                     "meta": {"req_id": ["r0"], "sparse_audio": torch.tensor([1, 1])},
                 },
@@ -154,10 +146,10 @@ class TestSparseAudioMarkerRobustness:
         ):
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 results = list(executor.map(route_concurrently, range(workers)))
-            assert results == [([], {}, True)] * workers
+            assert results == [{}] * workers
 
             clock.return_value = 161.0
-            assert route_invalid_marker() == ([], {}, True)
+            assert route_invalid_marker() == {}
 
         routing_errors = [call for call in err.call_args_list if "no multimodal payload" in call.args[0]]
         assert len(routing_errors) == 2
@@ -194,42 +186,31 @@ class TestSparseAudioMarkerRobustness:
                     sparse_audio.resolve_sparse_mm_req_ids(declaration)
 
     def test_conflicting_sparse_metadata_fails_closed_at_public_boundary(self):
-        downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+        index = sparse_audio.resolve_sparse_mm_routing(
             engine_output_type="audio",
-            req_ids_output_copy=["r1", "r2"],
-            downstream_req_ids=["r1", "r2"],
             multimodal_outputs={
                 "meta": {"req_id": ["r1"], "sparse_audio": ["1"]},
                 "meta.req_id": ["r2"],
             },
         )
-        assert downstream == []
         assert index == {}
-        assert is_sparse is True
 
     def test_flat_marker_with_nested_req_ids_is_not_erased(self):
-        downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+        index = sparse_audio.resolve_sparse_mm_routing(
             engine_output_type="audio",
-            req_ids_output_copy=["r0", "r1"],
-            downstream_req_ids=["r0", "r1"],
             multimodal_outputs={"meta": {"req_id": ["r1"]}, "meta.sparse_audio": ["1"]},
         )
-        assert downstream == ["r1"]
         assert index == {"r1": 0}
-        assert is_sparse is True
 
     def test_sparse_marker_with_unusable_req_ids_fails_closed(self):
         # The marker says "sparse" but the alignment list is unusable - the
         # declaration as a whole is out of contract; same fail-closed shape.
         with patch.object(sparse_audio, "_logged_offenders", set()):
-            downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+            index = sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="audio",
-                req_ids_output_copy=["r0"],
-                downstream_req_ids=["r0"],
                 multimodal_outputs={"meta": {"req_id": "r0", "sparse_audio": ["1"]}},
             )
-        assert downstream == []
-        assert is_sparse is True
+        assert index == {}
 
     def test_nested_marker_without_req_id_fails_closed(self):
         # {"meta": {"sparse_audio": ["1"]}} - marker set, req_id missing.
@@ -237,35 +218,34 @@ class TestSparseAudioMarkerRobustness:
         # (which used to silently demote the declaration to dense); this is
         # an unusable-req_id invalid declaration -> fail closed.
         with patch.object(sparse_audio, "_logged_offenders", set()):
-            downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+            index = sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="audio",
-                req_ids_output_copy=["r0"],
-                downstream_req_ids=["r0"],
                 multimodal_outputs={"meta": {"sparse_audio": ["1"]}},
             )
-        assert downstream == []
-        assert is_sparse is True
+        assert index == {}
 
     def test_invalid_marker_on_non_audio_pipeline_keeps_dense_routing(self):
         # Non-audio pipelines never consult sparse routing; the carrier
         # error is logged by the classifier but routing is unaffected.
         with patch.object(sparse_audio, "_logged_offenders", set()):
-            downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+            index = sparse_audio.resolve_sparse_mm_routing(
                 engine_output_type="latent",
-                req_ids_output_copy=["r0", "r1"],
-                downstream_req_ids=["r0", "r1"],
                 multimodal_outputs={"meta": {"req_id": ["r0"], "sparse_audio": torch.tensor([1, 1])}},
             )
-        assert downstream == ["r0", "r1"]
-        assert is_sparse is False
+        assert index is None
+
+    def test_empty_sparse_declaration_is_distinct_from_dense(self):
+        assert sparse_audio.resolve_sparse_mm_routing(engine_output_type="audio", multimodal_outputs={}) is None
+        assert (
+            sparse_audio.resolve_sparse_mm_routing(
+                engine_output_type="audio", multimodal_outputs={"meta.req_id": [], "meta.sparse_audio": ["1"]}
+            )
+            == {}
+        )
 
     def test_legal_marker_still_routes_sparse(self):
-        downstream, index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
+        index = sparse_audio.resolve_sparse_mm_routing(
             engine_output_type="audio",
-            req_ids_output_copy=["r0", "r1", "r2"],
-            downstream_req_ids=["r0", "r1", "r2"],
             multimodal_outputs={"meta": {"req_id": ["r1", "r2"], "sparse_audio": ["1"]}},
         )
-        assert downstream == ["r1", "r2"]
         assert index == {"r1": 0, "r2": 1}
-        assert is_sparse is True

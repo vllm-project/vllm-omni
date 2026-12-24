@@ -52,10 +52,9 @@ def _patch_pp(monkeypatch, is_last: bool) -> None:
 
 
 class _Runner(PrefixCacheRunnerMixin):
-    def __init__(self, cfg: PrefixCacheConfig | None = None):
+    def __init__(self):
         # Any: tests swap in _CacheStub for the manager.
         self.omni_prefix_cache: Any = None
-        self._omni_prefix_cache_cfg = cfg
         self.is_pooling_model = False
 
 
@@ -76,18 +75,20 @@ class _CacheStub:
         return 7
 
 
-def test_step_begin_builds_once_and_registers_snapshot_policy(monkeypatch):
+def test_cache_construction_registers_snapshot_policy_before_first_step(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
-    r = _Runner(_cfg())
+    r = _Runner()
     r._snapshot_prefix_cache_model_policy(
         SimpleNamespace(requires_full_prefix_cached_hidden_states=True, deferred_prefix_cache_mm_keys=("k",))
     )
-    r._prefix_cache_step_begin(_sched())
-    mgr = r.omni_prefix_cache
-    assert mgr is not None and r._omni_prefix_cache_cfg is None
-    assert mgr._policy is r._omni_cache_policy  # the load-time snapshot, same object
-    r._prefix_cache_step_begin(_sched())
-    assert r.omni_prefix_cache is mgr  # one-shot
+    r._build_omni_prefix_cache(_cfg())
+    try:
+        mgr = r.omni_prefix_cache
+        assert mgr is not None and mgr._policy is r._omni_cache_policy
+        r._prefix_cache_step_begin(_sched())
+        assert r.omni_prefix_cache is mgr
+    finally:
+        r._shutdown_omni_prefix_cache()
 
 
 def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
@@ -95,7 +96,8 @@ def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
     import numpy as np
 
     _patch_pp(monkeypatch, is_last=True)
-    r = _Runner(_cfg())
+    r = _Runner()
+    r._build_omni_prefix_cache(_cfg())
     try:
         arrival = SimpleNamespace(
             scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=0, block_ids=[[3, 5]])],
@@ -130,11 +132,11 @@ def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
 )
 def test_decode_batching_requires_opt_in_and_plain_policy(monkeypatch, enabled, model_attrs, expected):
     _patch_pp(monkeypatch, is_last=True)
-    runner = _Runner(_cfg())
+    runner = _Runner()
     runner._prefix_cache_coalesce_decode = enabled
     runner._snapshot_prefix_cache_model_policy(SimpleNamespace(**model_attrs))
+    runner._build_omni_prefix_cache(_cfg())
     try:
-        runner._prefix_cache_step_begin(_sched())
         assert (runner._prefix_cache_decode_cfg is not None) == expected
     finally:
         runner._shutdown_omni_prefix_cache()
@@ -150,15 +152,17 @@ def test_default_policy_isolated_per_instance():
     assert PrefixCacheRunnerMixin._omni_cache_policy.needs_full_hidden_states is True
 
 
-def test_non_last_rank_consumes_cfg_without_building(monkeypatch):
+def test_non_last_rank_skips_cache_construction(monkeypatch):
     _patch_pp(monkeypatch, is_last=False)
-    r = _Runner(_cfg())
+    r = _Runner()
+    r._build_omni_prefix_cache(_cfg())
     r._prefix_cache_step_begin(_sched())
-    assert r.omni_prefix_cache is None and r._omni_prefix_cache_cfg is None
+    assert r.omni_prefix_cache is None
+    assert r._prefix_cache_adapter is None and r._prefix_cache_group_view is None
 
 
 def test_disabled_cache_step_begin_is_a_noop():
-    r = _Runner(cfg=None)  # enable_prefix_caching off: nothing staged
+    r = _Runner()
     r._prefix_cache_step_begin(_sched())
     assert r.omni_prefix_cache is None
 
@@ -245,7 +249,7 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
 
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 
-    runner = _Runner(_cfg())
+    runner = _Runner()
     calls = []
 
     def shutdown():
@@ -272,7 +276,6 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
     assert runner._prefix_cache_adapter is None
     assert runner._prefix_cache_group_view is None
     assert runner._prefix_cache_step is None
-    assert runner._omni_prefix_cache_cfg is None
     assert ref() is None
     runner._shutdown_omni_prefix_cache()
     runner._prefix_cache_step_begin(_sched())
@@ -281,7 +284,8 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
 
 def test_negative_non_hit_step_is_a_noop_through_manager(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
-    runner = _Runner(_cfg())
+    runner = _Runner()
+    runner._build_omni_prefix_cache(_cfg())
     scheduler_output = SimpleNamespace(
         scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=0)],
         finished_req_ids=set(),

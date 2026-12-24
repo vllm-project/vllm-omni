@@ -192,13 +192,12 @@ def resolve_sparse_mm_req_ids(multimodal_outputs: Any) -> list[str] | None:
 def resolve_sparse_mm_routing(
     *,
     engine_output_type: str,
-    req_ids_output_copy: list[str],
-    downstream_req_ids: list[str],
     multimodal_outputs: Any,
-) -> tuple[list[str], dict[str, int], bool]:
-    """Resolve `(downstream_req_ids, sparse_mm_index, audio_sparse_output)`.
+) -> dict[str, int] | None:
+    """Return the declared row index, or None for dense routing.
 
-    The only entry point runners use; all protocol errors are absorbed here.
+    An empty dict is a sparse step with no deliverable rows, including
+    malformed declarations. It must never fall back to dense routing.
     """
     try:
         sparse_mm_req_ids = resolve_sparse_mm_req_ids(multimodal_outputs)
@@ -206,7 +205,7 @@ def resolve_sparse_mm_routing(
         if engine_output_type != "audio":
             # Non-audio pipelines never consult sparse routing; the carrier
             # error is already logged by the classifier.
-            return downstream_req_ids, {}, False
+            return None
         # FAIL CLOSED: a present-but-invalid sparse declaration most likely
         # belongs to a producer that INTENDED sparse output; routing it as
         # dense would batch-index-assign its payloads to the WRONG requests.
@@ -215,11 +214,7 @@ def resolve_sparse_mm_routing(
         # already-exercised path: the zero-audio sparse step ships
         # req_id=[] through the same shape.)
         _error_fail_closed_rate_limited(str(exc))
-        return [], {}, True
-    sparse_mm_index = {rid: i for i, rid in enumerate(sparse_mm_req_ids or [])}
+        return {}
     if engine_output_type != "audio" or sparse_mm_req_ids is None:
-        return downstream_req_ids, sparse_mm_index, False
-
-    sparse_req_id_set = set(sparse_mm_req_ids)
-    sparse_downstream_req_ids = [rid for rid in req_ids_output_copy if rid in sparse_req_id_set]
-    return sparse_downstream_req_ids, sparse_mm_index, True
+        return None
+    return {rid: i for i, rid in enumerate(sparse_mm_req_ids)}

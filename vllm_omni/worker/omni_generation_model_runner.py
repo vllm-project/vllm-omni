@@ -219,7 +219,6 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
             copy_stream.wait_stream(main_stream)
             self.multimodal_outputs_cpu = _async_copy_mm(
                 multimodal_outputs,
-                total_tokens=0,
                 copy_stream=copy_stream,
                 pin_memory=PIN_MEMORY,
             )

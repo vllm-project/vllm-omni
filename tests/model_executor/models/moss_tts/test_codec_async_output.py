@@ -254,7 +254,7 @@ def test_owned_input_copy_clamps_entire_ragged_batch():
         seq_token_counts=[6, 0, 2],
     )
     codes.fill_(-100)
-    cpu = _async_copy_mm(output.multimodal_outputs, 0, pin_memory=True)
+    cpu = _async_copy_mm(output.multimodal_outputs, pin_memory=True)
     torch.accelerator.synchronize()
     expected = torch.tensor([[0.0, 1025.0, 2049.0], [0.0, 2050.0, 4098.0]])
     torch.testing.assert_close(cpu["model_outputs"][0], expected, rtol=0, atol=0)
@@ -323,7 +323,7 @@ def test_output_copy_waits_for_private_codec_stream(explicit_copy_stream):
     # No explicit consumer wait here: the shared copier must honor readiness.
     copy_stream = torch.cuda.Stream()
     with torch.cuda.stream(copy_stream):
-        cpu = _async_copy_mm(payload, 0, copy_stream=copy_stream if explicit_copy_stream else None, pin_memory=True)
+        cpu = _async_copy_mm(payload, copy_stream=copy_stream if explicit_copy_stream else None, pin_memory=True)
     decoder.on_requests_finished(["live"])
     copy_stream.synchronize()
     torch.testing.assert_close(cpu["model_outputs"][0], torch.tensor([2.0, 4.0, 6.0]), rtol=0, atol=0)

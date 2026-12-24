@@ -506,8 +506,8 @@ non-positive-span no-op contract). A negative count for a `STARTED` prefix
 hit raises before manager prefetch; write layouts still reject negative
 counts supplied independently. Runner initialization creates manager,
 adapter and view together; a partial unit fails before the forward.
-Shutdown stops the manager and clears the adapter, view, step snapshot and
-staged config together, releasing the view's reference to the input batch.
+Shutdown stops the manager and clears the adapter, view and step snapshot
+together, releasing the view's reference to the input batch.
 
 Each step id is consumed exactly once. `req_ids` must be a subset of the save
 snapshot. At most `staging_depth` unused step ids may exist at once: every
@@ -524,9 +524,9 @@ to CPU at `save_outputs` so the builder never reads live CUDA-graph
 buffers. See
 [Async Omni Output Materialization](omni_async_output_materialization.md).
 
-The cache is constructed only on the last pipeline-parallel rank
-(`_ensure_omni_prefix_cache`). Other ranks skip it: they never call
-`save_outputs`, so a hit table there would resolve to absent slots.
+The runner calls `_build_omni_prefix_cache` during KV-cache initialization.
+Only the last pipeline-parallel rank constructs the cache. Other ranks never
+call `save_outputs`, so a hit table there would resolve to absent slots.
 
 Threads, locks, and what each may block on:
 

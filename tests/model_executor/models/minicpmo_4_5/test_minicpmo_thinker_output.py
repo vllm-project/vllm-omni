@@ -706,7 +706,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     assert out.multimodal_outputs["meta"]["turn_eos_token_id"][1].item() == 151704
     assert out.multimodal_outputs["meta"]["listen_token_id"][0].device.type == "cpu"
 
-    snapshot = _async_copy_mm(out.multimodal_outputs, total_tokens=2)
+    snapshot = _async_copy_mm(out.multimodal_outputs)
     inter_stage, client_mm = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         snapshot,
         query_start_loc_np=np.array([0, 1, 2]),
@@ -732,7 +732,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     )
     assert decode_out.text_hidden_states is hidden
     assert decode_out.multimodal_outputs == {}
-    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs, total_tokens=2)
+    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs)
     assert decode_snapshot == {}
     decode_inter, decode_client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         decode_snapshot,

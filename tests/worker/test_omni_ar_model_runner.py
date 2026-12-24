@@ -1204,9 +1204,14 @@ def test_async_output_slices_request_payloads_with_graph_padding(
 
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.cpu
-def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkeypatch, mocker, async_chunk) -> None:
+@pytest.mark.parametrize("declared_ids", [["req-b"], ["req-b", "req-a"]], ids=["absent", "explicit-none"])
+def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(
+    monkeypatch, mocker, async_chunk, declared_ids
+) -> None:
     """A Gepard delta must not expose neighbour hidden state as audio."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
+
+    from vllm_omni.outputs.mm_outputs import MultimodalPayload
 
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -1231,9 +1236,9 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
         num_sampled_tokens=torch.ones(2, dtype=torch.long),
         text_hidden=hidden,
         multimodal_outputs={
-            "model_outputs": [audio],
-            "sr": [sample_rate],
-            "meta": {"req_id": ["req-b"], "sparse_audio": ["1"]},
+            "model_outputs": [audio, None] if "req-a" in declared_ids else [audio],
+            "sr": [sample_rate] * len(declared_ids),
+            "meta": {"req_id": declared_ids, "sparse_audio": ["1"]},
         },
         input_batch=batch,
         async_chunk=async_chunk,
@@ -1244,7 +1249,15 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
     assert payloads is not None
     # Gepard hidden rows are 1024 wide. Returning one without model_outputs
     # made the speech frontend encode it as a 1024-channel audio chunk.
-    assert payloads[0] in ({}, None)
+    if "req-a" in declared_ids:
+        # An aligned list may still have no waveform for an individual row.
+        assert set(payloads[0]) == {"sr"}
+        assert set(output.multimodal_outputs[0]) == {"sr"}
+    else:
+        assert payloads[0] in ({}, None)
+    parsed = MultimodalPayload.from_raw(output.multimodal_outputs[1], "audio")
+    assert parsed is not None
+    torch.testing.assert_close(parsed.tensors["audio"], audio)
     if async_chunk:
         expected_keys = {"model_outputs", "sr"}
     else:
@@ -1807,8 +1820,8 @@ def test_async_chunk_output_stages_mm_on_copy_stream_before_get_output(monkeypat
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     calls = []
 
-    def copy_mm(mm_outputs, total_tokens, **ctx):
-        calls.append((total_tokens, ctx))
+    def copy_mm(mm_outputs, **ctx):
+        calls.append(ctx)
         return {"codes": {"audio": mm_outputs["codes"]["audio"].clone()}}
 
     monkeypatch.setattr(omni_ar_model_runner, "_async_copy_mm", copy_mm)
@@ -1821,8 +1834,8 @@ def test_async_chunk_output_stages_mm_on_copy_stream_before_get_output(monkeypat
         async_chunk=True,
     )
     # Staged once on the copy stream during construction, with one resolved pin-memory context for all D2H helpers.
-    [(total_tokens, ctx)] = calls
-    assert total_tokens == 1 and ctx["copy_stream"] is copy_stream and ctx["pin_memory"] is not None
+    [ctx] = calls
+    assert ctx["copy_stream"] is copy_stream and ctx["pin_memory"] is not None
     assert output._mm_snapshot["codes"]["audio"].device.type == "cpu"
     source_codes.fill_(99)  # a later graph replay cannot leak into the snapshot
     assert torch.equal(output.get_output().inter_stage_outputs[0]["codes.audio"], torch.tensor([[7, 8]]))

@@ -44,7 +44,7 @@ def test_async_copy_mm_preserves_nested_payload_dtypes_and_detaches():
         "scalar": 42,
     }
 
-    result = omni_ar_model_runner._async_copy_mm(payload, total_tokens=1, pin_memory=False)
+    result = omni_ar_model_runner._async_copy_mm(payload, pin_memory=False)
 
     inner = result["nested"]["inner_tensor"]
     assert inner.dtype == non_contig.dtype

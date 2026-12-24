@@ -1108,7 +1108,7 @@ def test_capture_aux_contract_preserves_payload(mode, consumer):
     output = captured["output"]
     hidden, aux = output if mode == CUDAGraphMode.PIECEWISE else runner._split_fullgraph_output(output)
     if consumer == "async_output":
-        aux = _async_copy_mm(aux, 4, pin_memory=False)
+        aux = _async_copy_mm(aux, pin_memory=False)
     flat = flatten_payload(aux)
     reference_hidden, reference_aux = _aux_output(4)
     assert torch.equal(hidden, reference_hidden)

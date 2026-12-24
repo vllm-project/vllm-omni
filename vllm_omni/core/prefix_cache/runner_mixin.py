@@ -14,7 +14,7 @@ call time) so ``tests/core`` keeps loading the package without vLLM.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -39,10 +39,8 @@ if TYPE_CHECKING:
 class PrefixCacheRunnerMixin:
     """Prefix-cache integration for a model runner (no state machine here).
 
-    Host-class contract — the runner must provide:
-        ``omni_prefix_cache``  set here; ``None`` until first-step build
-        ``_omni_prefix_cache_cfg``  staged by the runner's kv-cache init
-                               (``stage_prefix_cache_config``), consumed here
+    The runner builds the manager during KV-cache initialization so the
+    block ledger sees every request from its first scheduled step.
 
     No cooperative ``__init__``: the class attributes below are safe
     defaults (``ModelCachePolicy`` is frozen); runners keep initializing
@@ -53,12 +51,11 @@ class PrefixCacheRunnerMixin:
     is_pooling_model: bool
 
     omni_prefix_cache: OmniPrefixCacheManager | None = None
-    _omni_prefix_cache_cfg: PrefixCacheConfig | None = None
     # Snapshotted once at load_model; the hot path must not re-probe model
     # attributes every step. The same object is registered on the manager.
     _omni_cache_policy: ModelCachePolicy = ModelCachePolicy()
     _prefix_cache_adapter: PrefixCacheSchedulerAdapter | None = None
-    _prefix_cache_group_view: Any = None
+    _prefix_cache_group_view: MRv2FullAttentionGroupView | None = None
     _prefix_cache_step: PrefixCacheStep | None = None
     _prefix_cache_coalesce_decode = False
     _prefix_cache_coalesce_mm_only = False
@@ -82,8 +79,8 @@ class PrefixCacheRunnerMixin:
         """
         return self._omni_cache_policy.mm_outputs_written_in_sample
 
-    def _ensure_omni_prefix_cache(self) -> None:
-        """One-shot construction (caller gates on the staged config).
+    def _build_omni_prefix_cache(self, cfg: PrefixCacheConfig) -> None:
+        """Build the cache, scheduler adapter and block ledger view together.
 
         Only the last PP rank writes and materializes the cache. Other ranks
         would register hits they can never serve (save_outputs is last-rank
@@ -91,12 +88,10 @@ class PrefixCacheRunnerMixin:
         """
         from vllm.distributed.parallel_state import get_pp_group
 
-        cfg = self._omni_prefix_cache_cfg
-        self._omni_prefix_cache_cfg = None
-        if cfg is None or not get_pp_group().is_last_rank:
+        if not get_pp_group().is_last_rank:
             return
-        adapter = self._new_prefix_cache_adapter()
-        view = self._build_prefix_cache_group_view(cfg, adapter)
+        adapter = PrefixCacheSchedulerAdapter(track_requests=True)
+        view = MRv2FullAttentionGroupView(adapter, cfg.block_size)
         manager = OmniPrefixCacheManager(cfg)
         manager.register_policy(self._omni_cache_policy)
         self.omni_prefix_cache = manager
@@ -111,21 +106,10 @@ class PrefixCacheRunnerMixin:
             self._prefix_cache_decode_cfg = cfg
             self._prefix_cache_decode_steps = []
 
-    def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
-        return PrefixCacheSchedulerAdapter(track_requests=True)
-
-    def _build_prefix_cache_group_view(
-        self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter
-    ) -> MRv2FullAttentionGroupView:
-        """Group view over this runner's block ledger."""
-        return MRv2FullAttentionGroupView(adapter, cfg.block_size)
-
     def _prefix_cache_step_begin(self, scheduler_output: SchedulerOutput) -> None:
         """Per-step lifecycle entry; must run before ``_update_states``
         removes finished requests (finished/abort escalation happens inside
-        ``new_step_starts``). Builds the manager on the first real step."""
-        if self.omni_prefix_cache is None and self._omni_prefix_cache_cfg is not None:
-            self._ensure_omni_prefix_cache()
+        ``new_step_starts``)."""
         if self.omni_prefix_cache is not None:
             if self._prefix_cache_adapter is None or self._prefix_cache_group_view is None:
                 raise RuntimeError("prefix-cache adapter and view were not initialized together")
@@ -272,7 +256,6 @@ class PrefixCacheRunnerMixin:
             self._prefix_cache_adapter = None
             self._prefix_cache_group_view = None
             self._prefix_cache_step = None
-            self._omni_prefix_cache_cfg = None
             self._prefix_cache_decode_cfg = None
             self._prefix_cache_decode_steps = None
             self._prefix_cache_decode_reserved = 0
