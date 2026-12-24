@@ -2282,6 +2282,43 @@ def test_image_edit_resolution_and_size_conflict(async_omni_test_client):
     assert "size" in detail
 
 
+def test_multistage_edit_forwards_overrides_once(async_omni_test_client, mocker):
+    from vllm_omni.entrypoints.openai import utils
+
+    parse = mocker.spy(utils, "parse_lora_request")
+    adapter = {"name": "edit", "path": "/tmp/edit", "scale": 0.5}
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files={"image": make_test_image_bytes((24, 16))},
+        data={"prompt": "edit", "generator_device": "cuda", "strength": "0.25", "lora": json.dumps(adapter)},
+    )
+    assert response.status_code == 200
+    engine = async_omni_test_client.app.state.engine_client
+    params = engine.captured_sampling_params_list[-1]
+    assert params.generator_device == "cuda"
+    assert params.strength == 0.25
+    assert params.lora_request.lora_name == "edit"
+    assert params.lora_scale == 0.5
+    parse.assert_called_once_with(adapter)
+    assert engine.default_sampling_params_list[-1].generator_device == "cpu"
+    assert engine.default_sampling_params_list[-1].lora_request is None
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_multistage_images_reject_invalid_lora(async_omni_test_client, edit):
+    invalid = {"name": "missing-path"}
+    if edit:
+        response = async_omni_test_client.post(
+            "/v1/images/edits",
+            files={"image": make_test_image_bytes((24, 16))},
+            data={"prompt": "edit", "lora": json.dumps(invalid)},
+        )
+    else:
+        response = async_omni_test_client.post("/v1/images/generations", json={"prompt": "draw", "lora": invalid})
+    assert response.status_code == 400
+    assert "both name and path" in response.json()["detail"]
+
+
 def test_image_edit_parameter_default(async_omni_test_client):
     img_bytes_1 = make_test_image_bytes((24, 16))
 

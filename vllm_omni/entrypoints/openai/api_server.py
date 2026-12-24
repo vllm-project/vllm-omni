@@ -155,7 +155,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _update_if_not_none,
 )
 from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
-from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
+from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, apply_lora
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
     BatchSpeechRequest,
@@ -2545,8 +2545,6 @@ async def generate_images(
             if request.generator_device is not None:
                 extra_body["generator_device"] = request.generator_device
             if request.lora is not None:
-                # Keep /images validation semantics: invalid LoRA should fail with 400.
-                _parse_lora_requests(request.lora)
                 extra_body["lora"] = request.lora
             if request.bot_task is not None:
                 extra_body["bot_task"] = request.bot_task
@@ -2604,10 +2602,7 @@ async def generate_images(
             absorb_attention_schedule_extra_args(gen_params, override=True)
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
-        # Parse per-request LoRA (compatible with chat's extra_body.lora shape).
-        lora_requests, lora_scales = _parse_lora_requests(request.lora)
-        _update_if_not_none(gen_params, "lora_request", lora_requests)
-        _update_if_not_none(gen_params, "lora_scale", lora_scales)
+        apply_lora(request.lora, gen_params)
 
         # Parse and add size if provided
         if request.size:
@@ -2837,14 +2832,8 @@ async def edit_images(
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
                 detail="No diffusion stage found in multi-stage pipeline.",
             )
-        gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine_client))
         app_state_args = getattr(raw_request.app.state, "args", None)
-        _update_if_not_none(gen_params, "num_outputs_per_prompt", n)
-        # 3.1 Parse per-request LoRA (compatible with chat's extra_body.lora shape).
         lora_dict = _get_lora_from_json_str(lora)
-        lora_requests, lora_scales = _parse_lora_requests(lora_dict)
-        _update_if_not_none(gen_params, "lora_request", lora_requests)
-        _update_if_not_none(gen_params, "lora_scale", lora_scales)
         # 3.2 Validate resolution if provided
         if resolution is not None and resolution not in SUPPORTED_LAYERED_RESOLUTIONS:
             raise HTTPException(
@@ -2893,39 +2882,6 @@ async def edit_images(
             omni_prompt["height"] = height
             omni_prompt["width"] = width
 
-        _update_if_not_none(gen_params, "width", width)
-        _update_if_not_none(gen_params, "height", height)
-        gen_params.width_not_provided = size_was_auto
-        gen_params.height_not_provided = size_was_auto
-
-        # 3.4 Add optional parameters ONLY if provided
-        _update_if_not_none(gen_params, "num_inference_steps", num_inference_steps)
-        _update_if_not_none(gen_params, "guidance_scale", guidance_scale)
-        _update_if_not_none(gen_params, "guidance_scale_2", guidance_scale_2)
-        _update_if_not_none(gen_params, "strength", strength)
-        _update_if_not_none(gen_params, "true_cfg_scale", true_cfg_scale)
-        # If seed is not provided, generate a random one to ensure
-        # a proper generator is initialized in the backend.
-        # This fixes issues where using the default global generator
-        # might produce blurry images in some environments.
-        if seed is not None:
-            gen_params.seed = seed
-        elif gen_params.seed is None:
-            gen_params.seed = random.randint(0, MAX_UINT32_SEED)
-        _update_if_not_none(gen_params, "generator_device", generator_device)
-        _update_if_not_none(gen_params, "layers", layers)
-        _update_if_not_none(gen_params, "resolution", resolution)
-
-        extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
-        edit_extra_args = _build_hunyuan_edit_extra_args(
-            bot_task=bot_task,
-            sys_type=sys_type,
-            system_prompt=system_prompt,
-        )
-        extra_args.update(edit_extra_args)
-        if extra_args:
-            gen_params.extra_args = extra_args
-
         # 4. Generate images
         request_id = f"img_edit-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -2969,10 +2925,9 @@ async def edit_images(
                 extra_body["layers"] = layers
             if resolution is not None:
                 extra_body["resolution"] = resolution
-            if lora is not None:
-                # Validate LoRA, then pass through.
-                lora_dict = _get_lora_from_json_str(lora)
-                _parse_lora_requests(lora_dict)
+            if generator_device is not None:
+                extra_body["generator_device"] = generator_device
+            if lora_dict is not None:
                 extra_body["lora"] = lora_dict
             if bot_task is not None:
                 extra_body["bot_task"] = bot_task
@@ -3010,6 +2965,42 @@ async def edit_images(
             images, stage_durations, peak_memory_mb, cot_output, response_metrics = generation_result
         else:
             # Single-stage diffusion: use the direct path.
+            gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine_client))
+            _update_if_not_none(gen_params, "num_outputs_per_prompt", n)
+            apply_lora(lora_dict, gen_params)
+            _update_if_not_none(gen_params, "width", width)
+            _update_if_not_none(gen_params, "height", height)
+            gen_params.width_not_provided = size_was_auto
+            gen_params.height_not_provided = size_was_auto
+
+            # 3.4 Add optional parameters ONLY if provided
+            _update_if_not_none(gen_params, "num_inference_steps", num_inference_steps)
+            _update_if_not_none(gen_params, "guidance_scale", guidance_scale)
+            _update_if_not_none(gen_params, "guidance_scale_2", guidance_scale_2)
+            _update_if_not_none(gen_params, "strength", strength)
+            _update_if_not_none(gen_params, "true_cfg_scale", true_cfg_scale)
+            # If seed is not provided, generate a random one to ensure
+            # a proper generator is initialized in the backend.
+            # This fixes issues where using the default global generator
+            # might produce blurry images in some environments.
+            if seed is not None:
+                gen_params.seed = seed
+            elif gen_params.seed is None:
+                gen_params.seed = random.randint(0, MAX_UINT32_SEED)
+            _update_if_not_none(gen_params, "generator_device", generator_device)
+            _update_if_not_none(gen_params, "layers", layers)
+            _update_if_not_none(gen_params, "resolution", resolution)
+
+            extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
+            edit_extra_args = _build_hunyuan_edit_extra_args(
+                bot_task=bot_task,
+                sys_type=sys_type,
+                system_prompt=system_prompt,
+            )
+            extra_args.update(edit_extra_args)
+            if extra_args:
+                gen_params.extra_args = extra_args
+
             result = await _generate_with_async_omni(
                 engine_client=engine_client,
                 gen_params=gen_params,

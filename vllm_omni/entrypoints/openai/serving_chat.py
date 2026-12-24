@@ -19,48 +19,6 @@ from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from PIL import Image
 from pydantic import TypeAdapter
-from vllm.exceptions import RetryableRequestError
-from vllm.parser.utils import (
-    count_chat_history_tool_calls as get_history_tool_calls_cnt,
-)
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-    ConversationMessage,
-    make_tool_call_id,
-)
-
-from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
-from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
-from vllm_omni.entrypoints.async_omni import AsyncOmni
-from vllm_omni.entrypoints.openai.diffusion_request_utils import (
-    apply_normalized_diffusion_request_extra_args,
-    bound_diffusion_stage_args,
-    normalize_diffusion_request_args,
-)
-from vllm_omni.entrypoints.openai.protocol.chat_completion import (
-    OmniChatCompletionRequest,
-    OmniChatCompletionResponse,
-    OmniChatCompletionResponseChoice,
-    OmniChatCompletionResponseStreamChoice,
-)
-from vllm_omni.entrypoints.openai.reference_audio import reference_audio_uri
-from vllm_omni.entrypoints.utils import coerce_param_message_types
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
-from vllm_omni.metrics import definitions as _metric_defs
-from vllm_omni.metrics.modality import (
-    observe_audio_first_packet,
-    observe_audio_streaming_finalize,
-)
-from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
-from vllm_omni.model_extras import (
-    build_text_to_image_prompt,
-    get_ar_max_tokens_builder,
-    get_extra_body_params,
-    get_extra_output_params,
-    should_init_extra_args_for_non_diffusion_stages,
-)
-
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -100,14 +58,24 @@ from vllm.entrypoints.serve.utils.tool_calls_utils import (
     maybe_filter_parallel_tool_calls,
     resolve_finish_reason,
 )
+from vllm.exceptions import RetryableRequestError
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media.connector import MediaConnector
 from vllm.outputs import RequestOutput
 from vllm.parser.mistral import MistralToolCall
+from vllm.parser.utils import (
+    count_chat_history_tool_calls as get_history_tool_calls_cnt,
+)
 from vllm.reasoning import ReasoningParser
 from vllm.renderers import BaseRenderer, merge_kwargs
+from vllm.renderers.chat_utils import (
+    ChatCompletionMessageParam,
+    ChatTemplateContentFormatOption,
+    ConversationMessage,
+    make_tool_call_id,
+)
 from vllm.renderers.inputs import TokPrompt
 from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -124,12 +92,21 @@ from vllm.tool_parsers.streaming import RequiredToolCallScanner, extract_require
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
+from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
+from vllm_omni.entrypoints.openai.diffusion_request_utils import (
+    apply_normalized_diffusion_request_extra_args,
+    bound_diffusion_stage_args,
+    normalize_diffusion_request_args,
+)
 from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64,
     encode_image_base64_with_compression,
     validate_layered_layers,
 )
+from vllm_omni.entrypoints.openai.lora import apply_lora
 from vllm_omni.entrypoints.openai.protocol import OmniChatCompletionStreamResponse
 from vllm_omni.entrypoints.openai.protocol.audio import (
     DEFAULT_AUDIO_FORMAT,
@@ -137,12 +114,19 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
     CreateAudio,
 )
+from vllm_omni.entrypoints.openai.protocol.chat_completion import (
+    OmniChatCompletionRequest,
+    OmniChatCompletionResponse,
+    OmniChatCompletionResponseChoice,
+    OmniChatCompletionResponseStreamChoice,
+)
 from vllm_omni.entrypoints.openai.protocol.images import (
     ImageData,
     ImageEditARDeltaChunk,
     ImageEditImageChunk,
     ImageEditStreamError,
 )
+from vllm_omni.entrypoints.openai.reference_audio import reference_audio_uri
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -157,8 +141,23 @@ from vllm_omni.entrypoints.openai.utils import (
     parse_lora_requests,
     resolve_diffusion_od_config,
 )
+from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.lora.request import LoRARequest
+from vllm_omni.metrics import definitions as _metric_defs
+from vllm_omni.metrics.modality import (
+    observe_audio_first_packet,
+    observe_audio_streaming_finalize,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
+from vllm_omni.model_extras import (
+    build_text_to_image_prompt,
+    get_ar_max_tokens_builder,
+    get_extra_body_params,
+    get_extra_output_params,
+    should_init_extra_args_for_non_diffusion_stages,
+)
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, DiffusionMetadataValue
 from vllm_omni.platforms import current_omni_platform
@@ -3450,7 +3449,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         negative_prompt = extra_body.get("negative_prompt")
         num_frames = extra_body.get("num_frames")
         guidance_scale_2 = extra_body.get("guidance_scale_2")
-        lora_body = extra_body.get("lora")
         layers = extra_body.get("layers")
         resolution = extra_body.get("resolution")
         bot_task = extra_body.get("bot_task")
@@ -3669,6 +3667,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     guidance_scale=guidance_scale,
                     true_cfg_scale=true_cfg_scale,
                     num_frames=num_frames,
+                    strength=gen_params.strength,
                     guidance_scale_2=guidance_scale_2,
                     layers=layers,
                     resolution=resolution,
@@ -3678,14 +3677,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     self._get_diffusion_extra_body_params(),
                     extra_body,
                 )
-                if lora_body and isinstance(lora_body, (dict, list)):
-                    try:
-                        lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs and lora_scales is not None:
-                            default_stage_params.lora_request = lora_reqs
-                            default_stage_params.lora_scale = lora_scales
-                    except Exception as e:  # pragma: no cover - safeguard
-                        logger.warning("Failed to parse LoRA request: %s", e)
+                if gen_params.lora_request is not None:
+                    default_stage_params.lora_request = copy.deepcopy(gen_params.lora_request)
+                    default_stage_params.lora_scale = copy.copy(gen_params.lora_scale)
             elif stage_type == "llm" and idx > 0 and is_image_generation_stage(stage_cfg):
                 if num_outputs_per_prompt is not None and num_outputs_per_prompt > 1:
                     raise ValueError(
@@ -3757,7 +3751,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         seed = extra_body.get("seed")
         generator_device = extra_body.get("generator_device")
         negative_prompt = extra_body.get("negative_prompt")
-        lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
         for reference in reference_images:
@@ -3795,14 +3788,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             sigmas=extra_body.get("sigmas"),
         )
 
-        if lora_body and isinstance(lora_body, (dict, list)):
-            try:
-                lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                if lora_reqs and lora_scales is not None:
-                    gen_params.lora_request = lora_reqs
-                    gen_params.lora_scale = lora_scales
-            except Exception as e:  # pragma: no cover - safeguard
-                logger.warning("Failed to parse LoRA request: %s", e)
+        apply_lora(extra_body.get("lora"), gen_params)
 
         gen_prompt: OmniTextPrompt = OmniTextPrompt(
             prompt=prompt,
