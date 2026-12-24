@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from vllm_omni.entrypoints.openai.utils import parse_lora_requests
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 
 def _get_lora_from_json_str(lora_body):
@@ -36,3 +37,11 @@ def _parse_lora_requests(lora_body: Any):
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=str(e),
         ) from e
+
+
+def apply_lora(lora_body: object, params: OmniDiffusionSamplingParams) -> None:
+    """Apply explicit image or video adapters, preserving deployment defaults when omitted."""
+    requests, scales = _parse_lora_requests(lora_body)
+    if requests is not None and scales is not None:
+        params.lora_request = requests
+        params.lora_scale = scales

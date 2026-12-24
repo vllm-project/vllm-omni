@@ -107,7 +107,9 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
         "resolution": 1024,
         "lora": {"name": "adapter-a", "path": "/tmp/adapter-a", "scale": 0.6},
     }
-    gen_params = OmniDiffusionSamplingParams(height=768, width=1024, seed=0, num_outputs_per_prompt=2)
+    serving_chat._diffusion_engine = engine
+    extra_body.update(height=768, width=1024, seed=0)
+    _, _, gen_params, _ = serving_chat._prepare_diffusion_image_request(prompt="draw a robot", extra_body=extra_body)
 
     engine_prompt, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
         serving_chat,
@@ -151,7 +153,8 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert sampling_params_list[2].num_inference_steps == 28
     assert sampling_params_list[2].lora_request.name == "adapter-a"
     assert sampling_params_list[2].lora_scale == 0.6
-    assert gen_params.lora_request is None
+    assert sampling_params_list[1].lora_request is not sampling_params_list[2].lora_request
+    assert gen_params.lora_request.name == "adapter-a"
     assert engine.default_sampling_params_list[1].height is None
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
