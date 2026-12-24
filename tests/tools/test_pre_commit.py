@@ -466,6 +466,14 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
         assert expected in result.stdout
 
 
+_MANUAL_CAPTURE = """\
+    g.capture_begin()
+    try:
+        run_model()
+    finally:
+        g.capture_end()"""
+
+
 def _run_graph_capture_check(
     monkeypatch, cwd: Path, path: Path, *, full_scan: bool
 ) -> subprocess.CompletedProcess[str]:
@@ -487,8 +495,34 @@ def _run_graph_capture_check(
         ("vllm_omni/worker/new_graph.py", "g.capture_begin(pool=pool)", 1),
         ("vllm_omni/worker/new_graph.py", "with current_omni_platform.guarded_graph_capture(g): pass", 0),
         ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture(), torch.cuda.graph(g): pass", 0),
-        ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture():\n    g.capture_begin()", 0),
-        ("vllm_omni/worker/new_graph.py", "with freeze_gc_for_cudagraph_capture():\n    g.capture_begin()", 0),
+        ("vllm_omni/worker/new_graph.py", f"with pause_gc_during_capture():\n{_MANUAL_CAPTURE}", 0),
+        ("vllm_omni/worker/new_graph.py", f"with freeze_gc_for_cudagraph_capture():\n{_MANUAL_CAPTURE}", 0),
+        ("vllm_omni/worker/new_graph.py", f"if ready:\n{_MANUAL_CAPTURE}", 1),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "with pause_gc_during_capture():\n    g.capture_begin()\nrun_model()\ng.capture_end()",
+            1,
+        ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "with pause_gc_during_capture():\n    g.capture_begin()\n    run_model()\n    g.capture_end()",
+            1,
+        ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            f"with pause_gc_during_capture():\n{_MANUAL_CAPTURE.replace('g.capture_end', 'other.capture_end')}",
+            1,
+        ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "with pause_gc_during_capture():\n    capture = torch.cuda.graph(g)\nwith capture: pass",
+            1,
+        ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "with pause_gc_during_capture():\n    def record():\n        with torch.cuda.graph(g): pass\nrecord()",
+            1,
+        ),
         ("vllm_omni/worker/new_graph.py", "with torch.cuda.graph(g), pause_gc_during_capture(): pass", 1),
         ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture(): pass\ng.capture_begin()", 1),
         ("vllm_omni/worker/new_graph.py", "# torch.cuda.graph(g)\ntext = 'torch.cuda.graph(g)'", 0),

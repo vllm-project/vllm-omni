@@ -4,6 +4,7 @@
 import ast
 import sys
 from collections.abc import Collection, Iterator
+from itertools import pairwise
 
 import regex as re
 from git_baseline import check_new_findings
@@ -112,8 +113,20 @@ def scan_file(path: str) -> int:
     return 0
 
 
+def _walk_inline(node: ast.AST) -> Iterator[ast.AST]:
+    """Walk ``node`` without entering functions, which can run after the block that defines them."""
+    yield node
+    if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        for child in ast.iter_child_nodes(node):
+            yield from _walk_inline(child)
+
+
 def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    """Yield captures that leave automatic GC running.
+    """Yield captures that automatic GC can run during.
+
+    A capture passes when it both begins and ends inside one GC pause: either a
+    ``with`` item, or ``x.capture_begin()`` followed directly by a ``try`` whose
+    ``finally`` starts with ``x.capture_end()``.
 
     ``with <anything>.graph(...)`` counts too, so an alias of the graph API is
     seen and a plain ``self.graph(x)`` call is not. NPU captures are left out,
@@ -124,16 +137,24 @@ def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, s
     """
     tree = ast.parse(source, filename=path)
     contexts: set[ast.AST] = set()
-    guarded: set[ast.AST] = set()
+    ended: set[ast.AST] = set()
+    paused: set[ast.AST] = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.With):
-            continue
-        for index, item in enumerate(node.items):
-            contexts.add(item.context_expr)
-            match item.context_expr:
-                case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name in _GC_PAUSES:
-                    for covered in (*node.items[index + 1 :], *node.body):
-                        guarded.update(ast.walk(covered))
+        if isinstance(node, ast.With):
+            for index, item in enumerate(node.items):
+                contexts.add(item.context_expr)
+                match item.context_expr:
+                    case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name in _GC_PAUSES:
+                        for covered in (*node.items[index + 1 :], *node.body):
+                            paused.update(_walk_inline(covered))
+        for _, block in ast.iter_fields(node):
+            for pair in pairwise(block) if isinstance(block, list) else ():
+                match pair:
+                    case (
+                        ast.Expr(ast.Call(func=ast.Attribute(value=begun, attr="capture_begin")) as begin),
+                        ast.Try(finalbody=[ast.Expr(ast.Call(func=ast.Attribute(value=done, attr="capture_end"))), *_]),
+                    ) if ast.dump(begun) == ast.dump(done):
+                        ended.add(begin)
 
     for node in ast.walk(tree):
         match node:
@@ -147,13 +168,13 @@ def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, s
                 pass
             case _:
                 continue
-        if node in guarded:
+        if node in paused and node in contexts | ended:
             continue
         yield (
             node.lineno,
             "unguarded graph capture",
-            "Use current_omni_platform.guarded_graph_capture(graph, ...), or capture inside "
-            "`with pause_gc_during_capture():`, to keep automatic GC out of the capture.",
+            "Use current_omni_platform.guarded_graph_capture(graph, ...), or begin and end the capture inside "
+            "one `with pause_gc_during_capture():`, to keep automatic GC out of it.",
         )
 
 

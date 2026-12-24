@@ -117,6 +117,8 @@ out. Capture through `current_omni_platform.guarded_graph_capture(graph, ...)`,
 which takes the same `pool`, `stream` and `capture_error_mode` options. Platform
 adapters and code that needs `capture_begin` directly can capture inside
 `with pause_gc_during_capture():` or vLLM's `freeze_gc_for_cudagraph_capture()`.
+The whole capture has to sit in that block: follow `graph.capture_begin(...)`
+directly with a `try` whose `finally` starts with `graph.capture_end()`.
 Existing calls are counted per file against the Git baseline.
 
 The API hook also flags direct writes to the caller's `hf_config` in the
