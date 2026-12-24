@@ -815,16 +815,17 @@ flatten keys are omitted. Compare them only on a single-host deployment that col
 OmniInteract, Omni-DuplexEval and the long-video dataset also read that snapshot per chunk, pooled over every session:
 `duplex_chunk_in_engine_ms` (a chunk's submission to its `done_ns`) and `duplex_chunk_queue_ms` (submission to its
 first stage span, which is the encoder dispatch when the encoder runs separately), as `num_/mean_/median_/p99_` keys.
-Submission is when the server takes the append off the session queue. In a session that reports `units_expected`
-(`unit_receipts` or `clock: input`, above) only its first `units_expected` chunks, the clip's units, are pooled: the
-silence the client appends after the commit always queues behind the last clip unit, and `num_duplex_chunk_after_input`
-counts those chunks. A silence unit the server adds itself while an append is late takes a chunk number too and shifts
-that cut by one. Failed sessions with `units_expected` are left out. Without `units_expected` every chunk is pooled, and
-the silence sets the queue p99. The server keeps a session's last 256 turns, so a longer session reports only those. Chunks without stage spans, and chunks of
-turns that the final-turn and missing-stage rules of `duplex_busy_rtf` leave out, have no times;
-`num_duplex_chunk_untimed` counts them. Each session row lists all its chunks under `chunk_metrics`. For turn-commit
-plugins such as Qwen3-Omni a chunk is a whole turn. These keys show where a unit's time goes inside the server;
-`unit_miss_rate` says whether it was late for the client.
+Submission is when the server takes the append off the session queue, so queue time includes prompt preparation, which
+the server TTFT timer leaves out. In a session that reports `units_expected` (`unit_receipts` or `clock: input`, above)
+only its first `units_expected` chunks, the clip's units, are pooled. The client appends silence after the commit, and
+the first such unit queues behind the last clip unit; `num_duplex_chunk_after_input` counts those chunks. A silence unit
+the server adds itself while an append is late, or a barge-in, shifts that cut. Failed sessions with `units_expected`
+are left out. Omni-DuplexEval without `unit_receipts` pools the silence too, which sets the queue p99. The server keeps
+a session's last 256 turns, so a longer session reports only those. Chunks without stage spans, and chunks of turns that
+the final-turn and missing-stage rules of `duplex_busy_rtf` leave out, have no times; `num_duplex_chunk_untimed` counts
+them. Each session row lists all its chunks under `chunk_metrics`. For turn-commit plugins such as Qwen3-Omni a chunk is
+a whole turn. These keys show where a unit's time goes inside the server; `unit_miss_rate` says whether it was late for
+the client.
 
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
 audio and vision dispatch intervals of prefetched embeddings used by the turn.

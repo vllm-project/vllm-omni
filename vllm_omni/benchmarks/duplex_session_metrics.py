@@ -521,8 +521,8 @@ def duplex_chunk_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dic
 
     A session with ``units_expected`` contributes its first ``units_expected``
     chunks, the input's units. The silence units its client appends after the
-    final commit reach the server a few ms behind the last input unit and
-    always queue; they are counted, not timed. Failed sessions are left out, as
+    final commit are counted, not timed: the first one reaches the server a few
+    ms behind the last input unit and queues. Failed sessions are left out, as
     from ``unit_lag_s``.
     """
     rows: list[Mapping[str, object]] = []
