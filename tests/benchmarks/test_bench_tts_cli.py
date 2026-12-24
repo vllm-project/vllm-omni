@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -129,6 +130,32 @@ def test_indextts25_is_registered_in_shared_model_configs() -> None:
     assert config["task_extra_body"]["voice_clone"]["extra_params"]["lang"] == "en"
 
 
+def test_step_audio2_mini_is_registered_in_shared_model_configs() -> None:
+    config_path = Path(bench_tts.__file__).with_name("model_configs.yaml")
+    config = bench_tts.load_model_configs(config_path)["stepfun-ai/Step-Audio-2-mini"]
+
+    assert config["supported_tasks"] == ["default_voice"]
+    assert config["trust_remote_code"] is True
+    cmd = bench_tts.build_bench_args(
+        host="localhost",
+        port=8091,
+        model="stepfun-ai/Step-Audio-2-mini",
+        task="default_voice",
+        model_cfg=config,
+        locale="zh",
+        num_prompts=4,
+        concurrency=8,
+        dataset_path="/data/seedtts_testset",
+        wer_eval=False,
+        output_dir=None,
+        result_filename=None,
+        extra_cli_args=[],
+    )
+    assert cmd[cmd.index("--dataset-name") + 1] == "seed-tts-text"
+    assert json.loads(cmd[cmd.index("--extra-body") + 1]) == {"voice": "default"}
+    assert "--trust-remote-code" in cmd
+
+
 def test_build_bench_args_voice_clone(model_configs_path: Path) -> None:
     configs = bench_tts.load_model_configs(model_configs_path)
     cmd = bench_tts.build_bench_args(
@@ -155,7 +182,9 @@ def test_build_bench_args_voice_clone(model_configs_path: Path) -> None:
     assert extra_body.get("task_type") == "Base"
 
 
-def test_build_bench_args_default_voice_has_voice_param(model_configs_path: Path) -> None:
+def test_build_bench_args_default_voice_has_voice_param(
+    model_configs_path: Path,
+) -> None:
     configs = bench_tts.load_model_configs(model_configs_path)
     cmd = bench_tts.build_bench_args(
         host="localhost",
@@ -198,7 +227,9 @@ def test_build_bench_args_wer_eval_adds_flag(model_configs_path: Path) -> None:
     assert "--seed-tts-wer-eval" in cmd
 
 
-def test_build_bench_args_supports_local_model_and_shared_sweep_options(model_configs_path: Path) -> None:
+def test_build_bench_args_supports_local_model_and_shared_sweep_options(
+    model_configs_path: Path,
+) -> None:
     configs = bench_tts.load_model_configs(model_configs_path)
     cmd = bench_tts.build_bench_args(
         host="localhost",
@@ -226,6 +257,139 @@ def test_build_bench_args_supports_local_model_and_shared_sweep_options(model_co
     assert extra_body == {"task_type": "Base", "seed": 42}
 
 
+def test_build_bench_args_requests_median_and_p99_by_default(
+    model_configs_path: Path,
+) -> None:
+    """Per-concurrency first-audio latency needs median + P99 in each result JSON."""
+    configs = bench_tts.load_model_configs(model_configs_path)
+    cmd = bench_tts.build_bench_args(
+        host="localhost",
+        port=8000,
+        model="test/ModelA",
+        task="voice_clone",
+        model_cfg=configs["test/ModelA"],
+        locale="en",
+        num_prompts=10,
+        concurrency=1,
+        dataset_path="/data/seed-tts",
+        wer_eval=False,
+        output_dir=None,
+        result_filename=None,
+        extra_cli_args=[],
+    )
+    assert "--metric-percentiles" in cmd
+    assert cmd[cmd.index("--metric-percentiles") + 1] == "50,99"
+    # audio_ttfp must stay in the percentile-metrics set.
+    pct_metrics = cmd[cmd.index("--percentile-metrics") + 1]
+    assert "audio_ttfp" in pct_metrics.split(",")
+
+
+def test_build_bench_args_custom_metric_percentiles(model_configs_path: Path) -> None:
+    configs = bench_tts.load_model_configs(model_configs_path)
+    cmd = bench_tts.build_bench_args(
+        host="localhost",
+        port=8000,
+        model="test/ModelA",
+        task="voice_clone",
+        model_cfg=configs["test/ModelA"],
+        locale="en",
+        num_prompts=10,
+        concurrency=1,
+        dataset_path="/data/seed-tts",
+        wer_eval=False,
+        output_dir=None,
+        result_filename=None,
+        extra_cli_args=[],
+        metric_percentiles="25,50,75,99",
+    )
+    assert cmd[cmd.index("--metric-percentiles") + 1] == "25,50,75,99"
+
+
+def test_percentile_value_extracts_target_row() -> None:
+    rows = [[50.0, 123.4], [99.0, 987.6]]
+    assert bench_tts._percentile_value(rows, 50.0) == 123.4
+    assert bench_tts._percentile_value(rows, 99.0) == 987.6
+
+
+def test_percentile_value_is_nan_for_absent_rows() -> None:
+    import math
+
+    assert math.isnan(bench_tts._percentile_value(None, 99.0))
+    assert math.isnan(bench_tts._percentile_value([[50.0, 1.0]], 99.0))
+    assert math.isnan(bench_tts._percentile_value("garbage", 99.0))
+    assert math.isnan(bench_tts._percentile_value([[99.0, "bad"]], 99.0))
+
+
+def test_print_summary_table_reports_median_and_p99(
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """vllm-omni flattens percentile rows into per-percentile JSON keys."""
+    results = [
+        {
+            "_task": "voice_clone",
+            "_concurrency": 1,
+            "mean_audio_ttfp_ms": 100.0,
+            "median_audio_ttfp_ms": 90.0,
+            "p50_audio_ttfp_ms": 90.0,
+            "p99_audio_ttfp_ms": 150.0,
+            "mean_audio_rtf": 0.5,
+            "audio_throughput": 10.0,
+        },
+        {
+            "_task": "voice_clone",
+            "_concurrency": 4,
+            "mean_audio_ttfp_ms": 200.0,
+            "median_audio_ttfp_ms": 180.0,
+            "p50_audio_ttfp_ms": 180.0,
+            "p99_audio_ttfp_ms": 350.0,
+            "mean_audio_rtf": 0.6,
+            "audio_throughput": 12.0,
+        },
+        # Legacy run without percentile data: median/P99 fall back to n/a.
+        {
+            "_task": "voice_clone",
+            "_concurrency": 8,
+            "mean_audio_ttfp_ms": float("nan"),
+            "mean_audio_rtf": float("nan"),
+            "audio_throughput": float("nan"),
+        },
+    ]
+    bench_tts.print_summary_table(results)
+    out = capsys.readouterr().out
+
+    assert "TTFP p50" in out
+    assert "TTFP p99" in out
+    # Per-concurrency median + P99 are both shown for concurrency 1 and 4.
+    assert "90" in out  # median @ c1
+    assert "150" in out  # p99 @ c1
+    assert "180" in out  # median @ c4
+    assert "350" in out  # p99 @ c4
+    # Missing percentile data degrades to n/a instead of crashing.
+    assert "n/a" in out
+
+
+def test_first_audio_latency_rows_flat_keys() -> None:
+    """Flat per-percentile keys are read directly from the result JSON."""
+    flat = {
+        "median_audio_ttfp_ms": 90.0,
+        "p50_audio_ttfp_ms": 90.0,
+        "p99_audio_ttfp_ms": 150.0,
+    }
+    assert bench_tts._first_audio_latency_rows(flat) == (90.0, 150.0)
+
+
+def test_first_audio_latency_rows_falls_back_to_row_list() -> None:
+    """Raw percentiles_audio_ttfp_ms row lists are understood as fallback."""
+    row_list = {"percentiles_audio_ttfp_ms": [[50.0, 90.0], [99.0, 150.0]]}
+    assert bench_tts._first_audio_latency_rows(row_list) == (90.0, 150.0)
+
+    empty: dict = {}
+    p50, p99 = bench_tts._first_audio_latency_rows(empty)
+    import math
+
+    assert math.isnan(p50) and math.isnan(p99)
+
+
 def test_unsupported_task_exits(model_configs_path: Path, capsys: pytest.CaptureFixture, mocker) -> None:
     # ModelB does not support voice_design
     mocker.patch.object(
@@ -245,6 +409,35 @@ def test_unsupported_task_exits(model_configs_path: Path, capsys: pytest.Capture
         bench_tts.main()
 
 
+@pytest.mark.parametrize("output_dir", [None, "results"], ids=["default", "explicit"])
+def test_saved_result_includes_sweep_metadata(
+    model_configs_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_dir: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = ["bench_tts.py", "--model", "test/ModelA", "--task", "voice_clone", "--concurrency", "4"]
+    args.extend(["--model-configs", str(model_configs_path)])
+    if output_dir is not None:
+        args.extend(["--output-dir", output_dir])
+    monkeypatch.setattr(sys, "argv", args)
+
+    def write_result(cmd: list[str], *, check: bool) -> subprocess.CompletedProcess:
+        directory = Path(cmd[cmd.index("--result-dir") + 1])
+        filename = cmd[cmd.index("--result-filename") + 1]
+        (directory / filename).write_text('{"mean_audio_ttfp_ms": 100}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", write_result)
+    bench_tts.main()
+
+    (result_path,) = (tmp_path / (output_dir or ".")).glob("bench_tts_*.json")
+    assert json.loads(result_path.read_text(encoding="utf-8")) == {
+        "mean_audio_ttfp_ms": 100,
+        "_task": "voice_clone",
+        "_concurrency": 4,
+        "_task_type": "Base",
+    }
+
+
 def test_summary_table_includes_task_type(capsys: pytest.CaptureFixture) -> None:
     bench_tts.print_summary_table(
         [
@@ -260,3 +453,22 @@ def test_summary_table_includes_task_type(capsys: pytest.CaptureFixture) -> None
     assert "Task Type" in output
     assert "voice_clone" in output
     assert "Base" in output
+
+
+def test_summary_table_reports_seed_tts_quality_metrics(capsys: pytest.CaptureFixture) -> None:
+    # Quality keys as saved by --seed-tts-wer-eval; SIM is null when no
+    # reference audio could be embedded.
+    bench_tts.print_summary_table(
+        [
+            {
+                "_task": "voice_clone",
+                "_concurrency": 1,
+                "seed_tts_content_error_mean": 0.0234,
+                "seed_tts_sim_mean": None,
+                "seed_tts_utmos_mean": 3.912,
+            }
+        ]
+    )
+
+    row = capsys.readouterr().out.splitlines()[-2]
+    assert row.split()[-3:] == ["0.023", "n/a", "3.912"]

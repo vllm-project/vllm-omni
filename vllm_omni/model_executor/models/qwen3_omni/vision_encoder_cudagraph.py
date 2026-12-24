@@ -12,9 +12,17 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
+
+_FLASH_BACKENDS = {
+    AttentionBackendEnum.FLASH_ATTN,
+    AttentionBackendEnum.ROCM_AITER_FA,
+    AttentionBackendEnum.TRITON_ATTN,
+}
+_IMAGE_PATH = "default"
 
 
 def _pad_cu_seqlens(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -24,17 +32,15 @@ def _pad_cu_seqlens(dst: torch.Tensor, src: torch.Tensor) -> None:
 
 
 class Qwen3OmniVisionEncoderCudaGraphMixin:
-    """Image-only protocol methods; video and audio retain embed_multimodal.
+    """Image protocol methods; audio and video retain embed_multimodal.
 
+    Model Runner V2 builds the upstream manager, which neither checks whether
+    padding short audio clips changes the encoder output nor keeps a group
+    that misses one graph in a single eager call, so only images replay.
     The capability attribute is set on eligible model instances after tower
     construction. It is deliberately absent from this mixin's class: the
     runtime protocol checks attribute presence, not the value of a false flag.
     """
-
-    # The eager tower is launch-bound, so a group that needs several replays
-    # or per-image eager calls runs as one eager call instead; see
-    # SingleReplayEncoderCudaGraphManager.
-    encoder_cudagraph_single_replay = True
 
     def _enable_image_encoder_cudagraph(self) -> None:
         # Only the first pipeline rank runs the encoder. Dynamic-scale FP8 ViT
@@ -45,12 +51,7 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
             not self.multimodal_config.enable_mm_embeds
             and self.multimodal_config.mm_encoder_attn_dtype is None
             and self.multimodal_config.get_limit_per_prompt("image") > 0
-            and getattr(self.visual, "attn_backend", None)
-            in {
-                AttentionBackendEnum.FLASH_ATTN,
-                AttentionBackendEnum.ROCM_AITER_FA,
-                AttentionBackendEnum.TRITON_ATTN,
-            }
+            and getattr(self.visual, "attn_backend", None) in _FLASH_BACKENDS
             and get_pp_group().is_first_rank
         ):
             self.supports_encoder_cudagraph = True
@@ -64,10 +65,11 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
             buffer_keys=keys,
             out_hidden_size=self.visual_dim + self.multiscale_dim,
             padding_logics={"cu_seqlens": _pad_cu_seqlens},
+            paths={_IMAGE_PATH: EncoderCudaGraphPathConfig(allow_zero_tokens=False)},
         )
 
     def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
-        return "image"
+        return "audio" if "input_audio_features" in mm_kwargs else "image"
 
     def get_max_frames_per_video(self) -> int:
         return 1
@@ -118,8 +120,10 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
         path: str = "default",
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
-        if path != "default" or axis_keys:
-            raise ValueError("Qwen3-Omni images use one encoder path without capture axes")
+        if axis_keys:
+            raise ValueError("Qwen3-Omni encoder graphs use no capture axes")
+        if path != _IMAGE_PATH:
+            raise ValueError(f"Unknown Qwen3-Omni encoder graph path: {path!r}")
         visual = self.visual
         merge = visual.spatial_merge_size
         patches = token_budget * merge**2
@@ -179,4 +183,5 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
         clone: bool = False,
         batch_mm_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        scatter_output_slices(outputs["default"], indices, per_item_out_tokens, dest, clone)
+        (output,) = outputs.values()
+        scatter_output_slices(output, indices, per_item_out_tokens, dest, clone)

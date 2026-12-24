@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 from vllm.multimodal.processing import ProcessorInputs
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.ming_image.pipeline import (
     MingImageDiffusionPipeline,
     _validate_variant_config,
@@ -16,6 +20,7 @@ from vllm_omni.diffusion.models.z_image.pipeline_z_image import ZImagePipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.ming_flash_omni.ming_flash_omni_thinker import (
     MingFlashOmniThinkerForConditionalGeneration,
@@ -25,6 +30,7 @@ from vllm_omni.model_executor.models.ming_image import checkpoint
 from vllm_omni.model_executor.models.ming_image.model import (
     MingImageForConditionalGeneration,
     MingImageMultiModalProcessor,
+    _MingImageDataParser,
 )
 from vllm_omni.model_executor.models.ming_image.pipeline import MING_IMAGE_PIPELINE
 from vllm_omni.model_executor.stage_input_processors.ming_image import thinker2image
@@ -93,6 +99,103 @@ def test_layer_latent_frames_flatten_once_in_frame_major_order():
     assert torch.equal(flat[2], latents[0, :, 1])
 
 
+def test_layer_decode_preserves_composite_and_layer_order():
+    pipeline = MingImageDiffusionPipeline.__new__(MingImageDiffusionPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.is_layer_decomposition = True
+    pipeline._configure_output_frames(reference=object(), num_layers=6, is_dummy_run=False)
+    frames = pipeline._num_frames_per_prompt
+    latents = torch.arange(frames, dtype=torch.float32).reshape(1, 1, frames, 1, 1)
+
+    class FakeVae(torch.nn.Module):
+        dtype = torch.float32
+        config = SimpleNamespace(scaling_factor=1.0, shift_factor=0.0)
+
+        def decode(self, z, return_dict=False):
+            assert z.shape == (frames, 1, 1, 1, 1)
+            return (z.repeat(1, 4, 1, 1, 1),)
+
+    pipeline.vae = FakeVae()
+    decoded = pipeline._decode_latent_frames(latents)
+    assert decoded.shape == (frames, 4, 1, 1)
+    assert decoded[:, 0, 0, 0].tolist() == list(range(frames))
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_layer_forward_returns_decode_duration_only_when_profiled(monkeypatch, profiled):
+    pipeline = MingImageDiffusionPipeline.__new__(MingImageDiffusionPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.od_config = SimpleNamespace(dtype=torch.float32)
+    pipeline.default_num_inference_steps = 12
+    pipeline.default_guidance_scale = 2.0
+    pipeline.conditioning = lambda query, direct: (query, direct)
+    pipeline.is_layer_decomposition = True
+    pipeline._encode_reference = lambda *args: None
+    if profiled:
+        pipeline._profiler_lock = Lock()
+        pipeline._stage_durations = {"diffuse": 1.0}
+    pipeline.vae = torch.nn.Identity()
+
+    def denoise(self, req):
+        assert req.sampling_params.output_type == "latent"
+        return DiffusionOutput(output=torch.zeros((1, 1, 2, 1, 1)), stage_durations={"diffuse": 1.0})
+
+    def decode(latents):
+        if profiled:
+            pipeline._stage_durations["MingImageDiffusionPipeline.vae.decode"] = 0.5
+        return torch.zeros((2, 4, 1, 1))
+
+    monkeypatch.setattr(ZImagePipeline, "forward", denoise)
+    pipeline._decode_latent_frames = decode
+    request = DiffusionRequestBatch(
+        requests=[
+            OmniDiffusionRequest(
+                prompt={
+                    "extra": {
+                        "query_hidden_states": torch.zeros(1, 1),
+                        "direct_hidden_states": torch.zeros(1, 1),
+                        "reference_image": object(),
+                    }
+                },
+                sampling_params=OmniDiffusionSamplingParams(extra_args={"num_layers": 1}),
+                request_id="layers",
+            )
+        ]
+    )
+    result = pipeline.forward(request)
+    if profiled:
+        assert result.stage_durations["MingImageDiffusionPipeline.vae.decode"] == 0.5
+    else:
+        assert result.stage_durations is None
+
+
+@pytest.mark.parametrize(
+    ("filename", "devices", "vae_parallel", "mode"),
+    [
+        ("ming_image_layer_tiled.yaml", "1", 1, "tile"),
+        ("ming_image_layer_tile_parallel.yaml", "1,2", 2, "tile"),
+        ("ming_image_layer_spatial_shard.yaml", "1,2", 2, "spatial_shard_height"),
+        ("ming_image_layer_spatial_shard_width.yaml", "1,2", 2, "spatial_shard_width"),
+    ],
+)
+def test_layer_vae_deploy_topology(filename, devices, vae_parallel, mode):
+    path = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy" / filename
+    load_deploy_config(path)
+    config = yaml.safe_load(path.read_text())
+    stage = next(stage for stage in config["stages"] if stage["stage_id"] == 1)
+    assert stage["enforce_eager"] is True
+    assert stage["devices"] == devices
+    assert stage["vae_use_tiling"] is (mode == "tile")
+    parallel = DiffusionParallelConfig(**stage.get("parallel_config", {}))
+    assert parallel.vae_patch_parallel_size == vae_parallel
+    assert parallel.vae_parallel_mode == mode
+    group_size = (
+        parallel.tensor_parallel_size * parallel.ulysses_degree * parallel.ring_degree * parallel.allgather_degree
+    )
+    assert len(stage["devices"].split(",")) == group_size == parallel.vae_patch_parallel_size
+
+
 def test_layer_pipeline_allows_missing_reference_only_for_dummy_run():
     pipeline = MingImageDiffusionPipeline.__new__(MingImageDiffusionPipeline)
     pipeline.is_layer_decomposition = True
@@ -156,23 +259,43 @@ def _source_output(prefix_len: int = 4):
     )
 
 
-def test_bridge_extracts_query_and_direct_conditions():
+@pytest.mark.parametrize(("extra_args", "num_layers"), (({}, 1), ({"num_layers": 1}, 1), ({"num_layers": 3}, 3)))
+def test_bridge_extracts_query_and_direct_conditions(extra_args, num_layers):
     result = thinker2image(
         [_source_output()],
         prompt={"multi_modal_data": {"img2img": "reference"}},
-        sampling_params=SimpleNamespace(extra_args={"num_layers": 3}),
+        sampling_params=SimpleNamespace(extra_args=extra_args),
     )
 
     extra = result[0]["extra"]
     assert extra["query_hidden_states"].shape == (256, 2048)
     assert extra["direct_hidden_states"].shape == (4, 6144)
     assert extra["reference_image"] == "reference"
-    assert extra["num_layers"] == 3
+    assert extra["num_layers"] == num_layers
     assert set(extra["direct_hidden_states"][:, :2048].unique().tolist()) == {5}
 
 
+@pytest.mark.parametrize("num_layers", ("abc", "2", None, 2.7, 2.0, True, False, 0, -1, [], {}))
+def test_bridge_rejects_invalid_num_layers_before_extracting_conditions(num_layers, monkeypatch):
+    def unexpected_extract(_source_output):
+        pytest.fail("Invalid num_layers must be rejected before extracting conditions")
+
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.stage_input_processors.ming_image._extract_conditions",
+        unexpected_extract,
+    )
+
+    with pytest.raises(OmniClientError, match="num_layers must be a positive integer") as exc_info:
+        thinker2image(
+            [SimpleNamespace()],
+            sampling_params=SimpleNamespace(extra_args={"num_layers": num_layers}),
+        )
+
+    assert exc_info.value.status_code == 400
+
+
 def test_bridge_rejects_text_negative_condition():
-    with pytest.raises(ValueError, match="does not accept negative_prompt"):
+    with pytest.raises(OmniClientError, match="does not accept negative_prompt"):
         thinker2image(
             [_source_output()],
             prompt={"negative_prompt": "bad"},
@@ -195,6 +318,32 @@ def test_image_generation_template_matches_upstream_layout():
         "edit this image",
         has_reference_image=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("mm_data", "expected_images"),
+    [
+        ({"img2img": "ref"}, ["ref"]),
+        ({"image": ["a"], "img2img": "ref"}, ["a", "ref"]),
+        ({"image": "a", "img2img": ["ref"]}, ["a", "ref"]),
+    ],
+)
+def test_data_parser_moves_img2img_into_image_in_callers_dict(
+    monkeypatch: pytest.MonkeyPatch, mm_data, expected_images
+):
+    """vLLM validates the request's multi_modal_data keys against the parsed items.
+
+    The parser must rename ``img2img`` in the caller's dict (as the Ming-flash-omni
+    thinker parser does); renaming a copy leaves ``img2img`` with no parsed items
+    and /v1/images/edits fails multi_modal_uuids validation.
+    """
+    from vllm.multimodal.parse import MultiModalDataParser
+
+    monkeypatch.setattr(MultiModalDataParser, "parse_mm_data", lambda self, mm_data: None)
+
+    _MingImageDataParser.parse_mm_data(object.__new__(_MingImageDataParser), mm_data)
+
+    assert mm_data == {"image": expected_images}
 
 
 def test_multimodal_processor_applies_generation_template(monkeypatch: pytest.MonkeyPatch):

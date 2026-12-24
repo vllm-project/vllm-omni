@@ -80,19 +80,66 @@ def test_an_explicit_client_overlap_action_requests_barge_in() -> None:
 
 
 def test_turn_mode_keeps_silent_vision_follow_during_overlap() -> None:
-    """Vision-follow is is_speech=False + a frame; must not drop while TTS plays."""
+    """A video-only observation must not drop while TTS plays."""
     session = _session()
     session.capabilities = type(session.capabilities)(
         required_input_modalities=frozenset({"video"}),
         optional_input_modalities=frozenset({"audio"}),
     )
-    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"], "is_speech": False}
+    payload = {"video_frames": ["frame"], "is_speech": False}
     decision = overlap_policy.decide(session, {"is_speech": False}, payload, auto_responds=False)
     assert decision["action"] == "listen"
     assert decision["reason"] == "vision_follow"
     assert decision["buffer_audio"] is True
     assert decision["defer_runtime_append"] is False
     assert decision["force_listen"] is False
+
+
+def test_turn_mode_keeps_explicit_silent_pcm_vision_follow_during_overlap() -> None:
+    """Legacy non-VAD: is_speech=false + silent PCM + JPEG is still vision-follow."""
+    session = _session()
+    session.capabilities = type(session.capabilities)(
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+    )
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
+    decision = overlap_policy.decide(session, {"is_speech": False}, payload, auto_responds=False)
+    assert decision["action"] == "listen"
+    assert decision["reason"] == "vision_follow"
+    assert decision["buffer_audio"] is True
+
+
+def test_turn_mode_drops_sticky_frame_mic_silence_during_overlap() -> None:
+    """AURA --vad stamps ``vad`` on each mic chunk; a sticky JPEG on that chunk is not vision-follow."""
+    session = _session()
+    session.capabilities = type(session.capabilities)(
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+        drops_vad_silence_with_video=True,
+    )
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
+    decision = overlap_policy.decide(
+        session, {"vad": {"is_speech": False, "backend": "silero"}}, payload, auto_responds=False
+    )
+    assert decision["action"] == "drop"
+    assert decision["reason"] == "silence_or_noise"
+    assert decision["buffer_audio"] is False
+
+
+def test_turn_mode_keeps_idle_camera_vad_silence_without_sticky_drop() -> None:
+    """JoyAI idle camera: detector silence + JPEG is the observation, not echo."""
+    session = _session()
+    session.capabilities = type(session.capabilities)(
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+    )
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
+    decision = overlap_policy.decide(
+        session, {"vad": {"is_speech": False, "backend": "silero"}}, payload, auto_responds=False
+    )
+    assert decision["action"] == "listen"
+    assert decision["reason"] == "vision_follow"
+    assert decision["buffer_audio"] is True
 
 
 def test_turn_mode_drops_silent_vision_without_capability() -> None:
@@ -173,6 +220,9 @@ def test_merging_two_appends_keeps_speech_if_either_half_was_speech(speech_first
     }
     first, second = (speech, silence) if speech_first else (silence, speech)
     merged = overlap_policy.merge_audio_payloads(first, second)
+    # Narrow the heterogeneous fixture dictionaries for mypy before decoding.
+    assert isinstance(first["audio"], str)
+    assert isinstance(second["audio"], str)
     assert base64.b64decode(merged["audio"]) == base64.b64decode(first["audio"]) + base64.b64decode(second["audio"])
     assert merged["sample_rate_hz"] == 16000
     assert merged["is_speech"] is True
@@ -213,6 +263,22 @@ def test_mergeable_payloads_are_concatenated_in_order() -> None:
     assert merged["sample_rate_hz"] == 16000
 
 
+@pytest.mark.parametrize("with_speech", [False, True])
+def test_committed_camera_frames_survive_coalescing(with_speech: bool) -> None:
+    first = {"video_frames": ["frame-a"], "is_speech": False, "realtime_item_id": "old"}
+    second = {"video_frames": ["frame-b"], "is_speech": False, "realtime_item_id": "new"}
+    first["force_listen"] = True
+    second["force_listen"] = False
+    if with_speech:
+        second.update(format="pcm_f32le", sample_rate_hz=16000, audio="AAAAAA==", is_speech=True)
+    merged = overlap_policy.merge_audio_payloads(first, second)
+    assert merged == {**second, "video_frames": ["frame-a", "frame-b"]}
+    # The newest commit decides whether the coalesced response may speak.
+    assert merged["force_listen"] is False
+    assert first["video_frames"] == ["frame-a"]
+    assert second["video_frames"] == ["frame-b"]
+
+
 # --------------------------------------------------------------------------- #
 # Server VAD + barge_in_on_speech                                             #
 # --------------------------------------------------------------------------- #
@@ -249,6 +315,45 @@ def test_server_vad_mid_utterance_keeps_listening_instead_of_barging_in() -> Non
     decision = overlap_policy.decide(session, event, payload, auto_responds=True)
 
     assert decision["action"] != "barge_in"
+
+
+def test_barge_in_on_speech_buffers_only_an_active_vad_utterance() -> None:
+    session = _session(overlap_policy="barge_in_on_speech")
+    payload = {"format": "pcm16", "audio": _pcm16(0.5)}
+    mid = overlap_policy.decide(
+        session,
+        {"is_speech": True, "vad": {"speech_started": False, "speech_active": True}},
+        payload,
+        auto_responds=False,
+    )
+    assert mid["action"] == "listen"
+    assert mid["reason"] == "server_vad_utterance_active"
+    assert mid["buffer_audio"] is True
+    flicker = overlap_policy.decide(
+        session,
+        {"is_speech": True, "vad": {"speech_started": False, "speech_active": False}},
+        payload,
+        auto_responds=False,
+    )
+    assert flicker["action"] == "drop"
+    assert flicker["buffer_audio"] is False
+
+
+def test_barge_in_on_speech_keeps_the_final_vad_segment() -> None:
+    session = _session(overlap_policy="barge_in_on_speech")
+    payload = {"format": "pcm16", "audio": _pcm16(0.5)}
+    decision = overlap_policy.decide(
+        session,
+        {
+            "is_speech": True,
+            "vad": {"speech_started": False, "speech_active": False, "speech_stopped": True},
+        },
+        payload,
+        auto_responds=False,
+    )
+    assert decision["action"] == "listen"
+    assert decision["buffer_audio"] is True
+    assert decision["preserve_realtime_input"] is True
 
 
 def test_barge_in_on_speech_without_vad_still_barges_in_on_speech() -> None:

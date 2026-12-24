@@ -13,13 +13,22 @@ from __future__ import annotations
 import json
 
 import pytest
+import torch
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionNamedToolChoiceParam,
     ChatCompletionResponseChoice,
     ChatMessage,
 )
-from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 
+from tests.helpers.serving_chat import (
+    build_serving_chat,
+    collect_stream,
+    make_request,
+    make_text_omni_output,
+    parse_sse_chunks,
+)
 from vllm_omni.entrypoints.openai.protocol.audio import AudioChunkMetadata
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionResponse,
@@ -28,6 +37,116 @@ from vllm_omni.entrypoints.openai.protocol.chat_completion import (
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+@pytest.mark.parametrize(
+    "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]
+)
+async def test_stream_preserves_text_termination_until_last_modality(mocker, finish_reason, modalities):
+    serving = build_serving_chat()
+    request = make_request(modalities=["text", "audio"], n=2)
+
+    async def results():
+        for modality in modalities:
+            for index in range(2):
+                reason = finish_reason if modality == "text" and index == 0 else "stop"
+                output = make_text_omni_output(text="Hello", finish_reason=reason, index=index)
+                output.final_output_type = modality
+                yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=mocker.Mock(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    assert not any("error" in chunk for chunk in chunks)
+    reasons = [
+        (choice["index"], choice["finish_reason"])
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    assert reasons == [(0, finish_reason), (1, "stop")]
+    assert lines[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [True, False])
+@pytest.mark.parametrize(
+    ("skipped", "text_index", "tool_call"),
+    [(True, 0, True), (False, 0, True), (False, 0, False), (True, None, False), (True, 1, False)],
+)
+async def test_full_response_skipped_audio(mocker, audio_first, skipped, text_index, tool_call):
+    serving = build_serving_chat()
+    del serving._create_audio_choice  # Exercise the real audio path instead of the shared test stub.
+    request = make_request(modalities=["audio"] if text_index is None else ["text", "audio"], stream=False)
+    audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+    audio.final_output_type = "audio"
+    if skipped:
+        audio.outputs[0].multimodal_output = {"skip_generation": True}
+    text = make_text_omni_output(text="hello", finish_reason="stop", index=text_index or 0)
+    if tool_call:
+        request.tool_choice = ChatCompletionNamedToolChoiceParam.model_validate(
+            {"type": "function", "function": {"name": "calculator"}}
+        )
+        text.outputs[0].text = '{"expression":"66*10"}'
+
+    async def results():
+        if audio_first:
+            yield audio
+        if text_index is not None:
+            yield text
+        if not audio_first:
+            yield audio
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock()
+    )
+    if not skipped or text_index != 0:
+        assert isinstance(response, ErrorResponse)
+        assert "no audio was produced" in response.error.message
+        return
+    assert isinstance(response, OmniChatCompletionResponse)
+    [choice] = response.choices
+    assert choice.index == 0 and choice.message.audio is None
+    [call] = choice.message.tool_calls
+    assert call.function.name == "calculator"
+    assert json.loads(call.function.arguments) == {"expression": "66*10"}
+
+
+@pytest.mark.asyncio
+async def test_full_response_skips_only_matching_audio_index(mocker):
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    request = make_request(modalities=["text", "audio"], n=2, stream=False)
+    audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+    audio.final_output_type = "audio"
+    audio.outputs[0].multimodal_output = {"skip_generation": True}
+    spoken = make_text_omni_output(text="", token_ids=[], finish_reason="stop", index=1).outputs[0]
+    spoken.multimodal_output = {"audio": torch.ones(240)}
+    audio.outputs.append(spoken)
+
+    async def results():
+        yield audio
+        for index in (0, 1):
+            yield make_text_omni_output(text="hello", finish_reason="stop", index=index)
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock()
+    )
+    assert isinstance(response, OmniChatCompletionResponse)
+    silent, audible = response.choices
+    assert silent.index == 0 and silent.message.audio is None
+    assert audible.index == 1 and audible.message.audio.data
 
 
 def _text_choice(index: int, content: str) -> ChatCompletionResponseChoice:

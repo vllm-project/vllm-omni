@@ -52,6 +52,7 @@ class _StubRequest:
 def _make_scheduler(policy: SchedulingPolicy, *, waiting=(), kv_holding_waiting=(), running=()):
     """Bare scheduler with just the surface the sweep reads."""
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
+    scheduler._model_input_streams = {}
     scheduler.waiting = create_request_queue(policy)
     for req in waiting:
         scheduler.waiting.add_request(req)
@@ -71,7 +72,6 @@ def test_schedule_sweeps_kv_holding_waiting_before_upstream_selection(
     """The public schedule path must remove aborted skipped requests first."""
     aborted = _StubRequest("req-aborted", RequestStatus.FINISHED_ABORTED)
     scheduler = _make_scheduler(policy, kv_holding_waiting=[aborted])
-    scheduler.chunk_transfer_adapter = None
     scheduler.max_num_active_reqs = 8
     scheduler.max_num_running_reqs = 8
     scheduler.input_coordinator = None
@@ -80,7 +80,7 @@ def test_schedule_sweeps_kv_holding_waiting_before_upstream_selection(
     scheduler._resync_streaming_input_counter = lambda: None
     scheduler._should_defer_waiting_admission = lambda: False
     scheduler._restore_omni_wait_queues = lambda: None
-    scheduler._postprocess_omni_schedule_output = lambda *args, **kwargs: None
+    scheduler._rewrap_scheduled_new_reqs = lambda *args, **kwargs: None
     scheduler.get_finished_requests_needing_kv_transfer = lambda: {}
     scheduler._wrap_omni_scheduler_output = lambda output, **kwargs: output
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import argparse
+import asyncio
+import io
 import json
 import os
 import subprocess
@@ -9,8 +11,16 @@ import textwrap
 import time
 from pathlib import Path
 
+import av
+import pybase64
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
+from vllm.benchmarks import serve as vllm_benchmark_serve
 
+import vllm_omni.benchmarks.patch.patch  # noqa: F401
 from vllm_omni.entrypoints.cli.benchmark.cli_args import (
     add_omni_args,
     extend_omni_choices,
@@ -20,6 +30,52 @@ from vllm_omni.entrypoints.cli.benchmark.cli_args import (
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
+
+
+@pytest.mark.parametrize("fps", [None, 7.5], ids=["legacy-default", "explicit-fps"])
+def test_random_mm_video_sampling_honors_encode_fps(fps):
+    from vllm_omni.benchmarks.patch import patch
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    parser = argparse.ArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    cli_args = [
+        "--model",
+        "test-model",
+        "--dataset-name",
+        "random-mm",
+        "--num-prompts",
+        "1",
+        "--random-input-len",
+        "4",
+        "--random-output-len",
+        "4",
+        "--random-mm-limit-mm-per-prompt",
+        '{"video": 1}',
+        "--random-mm-bucket-config",
+        '{"(16, 32, 3)": 1.0}',
+    ]
+    if fps is not None:
+        cli_args.extend(["--random-mm-video-encode-fps", str(fps)])
+    args = parser.parse_args(cli_args)
+    if fps is None:
+        vars(args).pop("random_mm_video_encode_fps", None)
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "word": 1}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+
+    (request,) = patch.get_samples(args, tokenizer)
+    (video,) = request.multi_modal_data
+    assert video["type"] == "video_url"
+    header, encoded = video["video_url"]["url"].split(",", 1)
+    assert header == "data:video/mp4;base64"
+    with av.open(io.BytesIO(pybase64.b64decode(encoded))) as container:
+        stream = container.streams.video[0]
+        assert stream.average_rate == (30 if fps is None else fps)
+        assert stream.codec_context.name == "h264"
+        assert (stream.width, stream.height) == (32, 16)
+        assert len(list(container.decode(stream))) == 3
 
 
 @pytest.mark.parametrize("save_detailed", [False, True])
@@ -71,7 +127,6 @@ def test_it2i_dataset_uses_upstream_warmups(monkeypatch, tmp_path, save_detailed
     )
     requests = []
     snapshot = {"0": {"num_tokens_out": 1, "finish_reason": "stop", "vllm_itls_ms": [5.0]}}
-    monkeypatch.setattr(patch, "_SAVE_DETAILED", not save_detailed)
     monkeypatch.setattr(patch, "_REQUEST_TIMEOUT_OVERRIDE_S", None)
     monkeypatch.delenv("VIDEOMME_SAVE_EVAL_ITEMS", raising=False)
 
@@ -90,8 +145,12 @@ def test_it2i_dataset_uses_upstream_warmups(monkeypatch, tmp_path, save_detailed
         )
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "/v1/images/edits", request_func)
-    result = serve.main(args)
-    assert patch._SAVE_DETAILED is save_detailed
+    outer_token = patch.SAVE_DETAILED_STAGE_METRICS.set(not save_detailed)
+    try:
+        result = serve.main(args)
+        assert patch.SAVE_DETAILED_STAGE_METRICS.get() is (not save_detailed)
+    finally:
+        patch.SAVE_DETAILED_STAGE_METRICS.reset(outer_token)
     assert patch._omni_request_timeout_s() == 42
     assert os.environ["VIDEOMME_SAVE_EVAL_ITEMS"] == "1"
     assert len(requests) == 10
@@ -108,6 +167,43 @@ def test_it2i_dataset_uses_upstream_warmups(monkeypatch, tmp_path, save_detailed
         assert saved["stage_metrics"] == [snapshot] * 8
     else:
         assert "stage_metrics" not in saved
+
+
+@pytest.mark.asyncio
+async def test_concurrent_main_async_isolates_save_detailed_stage_metrics(monkeypatch):
+    """Overlapping main_async runs keep independent detailed stage-metric context."""
+    from vllm_omni.benchmarks import serve
+    from vllm_omni.benchmarks.patch import patch
+
+    detailed_entered = asyncio.Event()
+    compact_entered = asyncio.Event()
+    outputs = [patch.MixRequestFuncOutput(stage_metrics={"0": {"num_tokens_out": 2, "vllm_itls_ms": [3.0]}})]
+
+    async def fake_vllm_main_async(args):
+        if args.save_detailed:
+            detailed_entered.set()
+            await compact_entered.wait()
+        else:
+            compact_entered.set()
+            await detailed_entered.wait()
+        result: dict[str, object] = {"extra_body": args.extra_body}
+        patch._add_detailed_stage_metrics(result, outputs)
+        return result
+
+    monkeypatch.setattr(serve, "vllm_main_async", fake_vllm_main_async)
+    detailed_args = argparse.Namespace(backend="openai-chat-omni", save_detailed=True, extra_body={})
+    compact_args = argparse.Namespace(backend="openai-chat-omni", save_detailed=False, extra_body={})
+
+    detailed_result, compact_result = await asyncio.gather(
+        serve.main_async(detailed_args),
+        serve.main_async(compact_args),
+    )
+
+    assert detailed_result["extra_body"] == {"return_stage_metrics": True}
+    assert detailed_result["stage_metrics"] == [{"0": {"num_tokens_out": 2, "vllm_itls_ms": [3.0]}}]
+    assert compact_result["extra_body"] == {}
+    assert "stage_metrics" not in compact_result
+    assert patch.SAVE_DETAILED_STAGE_METRICS.get() is False
 
 
 @pytest.mark.parametrize(
@@ -147,9 +243,11 @@ def test_extend_omni_choices_updates_tracking_parser_shadow(dataset_name: str) -
     ("argv", "dest", "expected"),
     [
         (["--print-stage"], "print_stage", True),
+        (["--omni-fail-fast-on-timeout"], "omni_fail_fast_on_timeout", True),
         (["--daily-omni-input-mode", "audio"], "daily_omni_input_mode", "audio"),
         (["--omniinteract-subsets", "1qna"], "omniinteract_subsets", ["1qna"]),
         (["--seed-tts-locale", "zh"], "seed_tts_locale", "zh"),
+        (["--seed-tts-reference-as-input"], "seed_tts_reference_as_input", True),
     ],
 )
 def test_add_omni_args_registers_arguments_on_tracking_parser(
@@ -173,6 +271,7 @@ def test_add_omni_args_preserves_implicit_defaults() -> None:
 
     args = parser.parse_args([])
     assert args.print_stage is False
+    assert args.omni_fail_fast_on_timeout is False
     assert args.daily_omni_input_mode == "all"
     assert args.omniinteract_subsets == ["1q1a", "1q1a_math", "1qna"]
     assert args.seed_tts_locale == "en"
@@ -183,6 +282,7 @@ def test_update_omni_help_updates_upstream_actions() -> None:
     parser = TrackingArgumentParser()
     parser.add_argument("--num-prompts", default=1000, help="Number of prompts.")
     parser.add_argument("--percentile-metrics", help="Upstream percentile help.")
+    parser.add_argument("--goodput", help="Upstream goodput help.")
     parser.add_argument("--random-mm-limit-mm-per-prompt", help="Upstream limit help.")
     parser.add_argument("--random-mm-bucket-config", help="Upstream bucket help.")
 
@@ -191,8 +291,25 @@ def test_update_omni_help_updates_upstream_actions() -> None:
     actions = {action.dest: action for action in parser._actions}
     assert "OmniInteract uses 3" in actions["num_prompts"].help
     assert all(metric in actions["percentile_metrics"].help for metric in ("ttfc", "tpop", "audio_rtf"))
+    assert "audio_ttfp" in actions["goodput"].help
     assert "probabilities are renormalized" in actions["random_mm_limit_mm_per_prompt"].help
     assert "Currently allows for 3 modalities" in actions["random_mm_bucket_config"].help
+
+
+def test_goodput_accepts_audio_ttfp_and_combines_slos() -> None:
+    args = argparse.Namespace(goodput=["ttft:500", "audio_ttfp:1000"])
+
+    assert vllm_benchmark_serve.check_goodput_args(args) == {
+        "ttft": 500.0,
+        "audio_ttfp": 1000.0,
+    }
+
+
+def test_goodput_rejects_unsupported_metric() -> None:
+    args = argparse.Namespace(goodput=["audio_ttft:500"])
+
+    with pytest.raises(ValueError, match="Invalid metric name"):
+        vllm_benchmark_serve.check_goodput_args(args)
 
 
 @pytest.mark.parametrize(
@@ -215,6 +332,20 @@ def test_preprocess_serve_args_merges_bot_task_without_overriding_extra_body(
     preprocess_serve_args(args)
 
     assert args.extra_body == expected
+
+
+def test_preprocess_serve_args_routes_sovbench_o() -> None:
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(["--model", "test-model", "--dataset-name", "sovbench-o", "--backend", "openai-chat-omni"])
+
+    preprocess_serve_args(args)
+
+    assert args.backend == "sovbench-o"
+    assert args.num_prompts == 3
+    assert args.max_concurrency == 1
 
 
 @pytest.mark.parametrize(
@@ -550,3 +681,72 @@ def test_omni_request_timeout_s_flag_defaults_and_parses() -> None:
 
     args = parser.parse_args(["--omni-request-timeout-s", "3600"])
     assert args.omni_request_timeout_s == 3600.0
+
+    args = parser.parse_args(["--omni-fail-fast-on-timeout"])
+    assert args.omni_fail_fast_on_timeout is True
+
+
+@pytest.mark.parametrize(
+    ("backend", "request_rate", "self_timed"),
+    [
+        ("openai-image-edits-omni", float("inf"), False),
+        ("openai-chat-omni", 1.0, False),
+        ("openai-chat-omni", float("inf"), True),
+    ],
+)
+def test_fail_fast_on_timeout_rejects_unsupported_dispatch_modes(
+    backend: str,
+    request_rate: float,
+    self_timed: bool,
+) -> None:
+    from vllm_omni.benchmarks.serve import _validate_fail_fast_on_timeout
+
+    args = argparse.Namespace(
+        omni_fail_fast_on_timeout=True,
+        backend=backend,
+        request_rate=request_rate,
+        self_timed=self_timed,
+    )
+
+    with pytest.raises(ValueError, match="requires --backend openai-chat-omni"):
+        _validate_fail_fast_on_timeout(args)
+
+
+def test_fail_fast_on_timeout_accepts_immediate_chat_omni_dispatch() -> None:
+    from vllm_omni.benchmarks.serve import _validate_fail_fast_on_timeout
+
+    args = argparse.Namespace(
+        omni_fail_fast_on_timeout=True,
+        backend="openai-chat-omni",
+        request_rate=float("inf"),
+        self_timed=False,
+    )
+
+    _validate_fail_fast_on_timeout(args)
+
+
+def test_fail_fast_on_timeout_rejects_finite_rate_before_dispatch(mocker) -> None:
+    from vllm_omni.benchmarks import serve
+
+    run_benchmark = mocker.patch.object(serve, "vllm_main_async")
+    enable_fail_fast = mocker.patch.object(serve, "set_fail_fast_on_timeout")
+    args = argparse.Namespace(
+        omni_fail_fast_on_timeout=True,
+        backend="openai-chat-omni",
+        endpoint="/v1/chat/completions",
+        request_rate=1.0,
+        self_timed=False,
+    )
+
+    with pytest.raises(ValueError, match="requires --backend openai-chat-omni"):
+        serve.main(args)
+
+    run_benchmark.assert_not_called()
+    enable_fail_fast.assert_not_called()
+
+
+def test_realtime_chat_choice_is_available_without_importing_runtime() -> None:
+    parser = TrackingArgumentParser()
+    parser.add_argument("--backend", choices=["openai-chat-omni"])
+    extend_omni_choices(parser)
+    assert parser.parse_args(["--backend", "openai-realtime-chat"]).backend == "openai-realtime-chat"
