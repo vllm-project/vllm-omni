@@ -31,10 +31,14 @@ def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
         generated = "<think>" + generated
     generated = generated.partition("<|im_end|>")[0].partition("<|endoftext|>")[0].rstrip("\ufffd")
     visible = generated.rpartition("</think>")[-1].lstrip()
-    # Forced choices can return JSON. Reject incomplete XML tags too, but
-    # allow natural comparisons such as "2 < 3".
-    if tools and (visible.startswith(("{", "[")) or re.search(r"</?[a-zA-Z]|<$", visible)):
-        return ""
+    if tools:
+        if re.search(r"</?(?:tool_call|tool_response|function|parameter)\b", visible):
+            return ""
+        last_tag = visible.rfind("<")
+        if last_tag >= 0 and "<tool_call>".startswith(visible[last_tag:]):
+            return ""
+        if re.match(r'\s*\[?\s*\{\s*"(?:name|function|arguments|parameters|tool_calls)"\s*:', visible):
+            return ""
     return generated
 
 
@@ -76,18 +80,12 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
     if not delta and not final:
         return None
     meta = MetaStruct(finished=torch.tensor(final, dtype=torch.bool))
-    if first and final and not answer and _has_tools(prompt):
-        # No speech was scheduled while waiting for the tool decision.
+    if first and final and not delta:
         meta.skip_generation = True
         return OmniPayloadStruct(meta=meta)
     speaker = extract_speaker_from_request(request) or "dave"
     if not first:
         return OmniPayloadStruct(embed=EmbeddingsStruct(decode=embedding[delta]), meta=meta, speaker=speaker)
-    if not delta:
-        # A prewarmed AR stage needs a scheduled row to sample its stop token.
-        meta.next_stage_prompt_len = 2
-        meta.no_speech = True
-        return OmniPayloadStruct(meta=meta)
     # Use the caller text only. Never project prior messages or reasoning into the voice prompt.
     question = prompt.rsplit("<|im_start|>user\n", 1)[-1].partition("<|im_end|>")[0]
     if "<|" in question or "<|im_start|>user\n" not in prompt:

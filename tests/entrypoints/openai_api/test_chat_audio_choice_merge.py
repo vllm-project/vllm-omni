@@ -99,6 +99,34 @@ async def test_sherry_full_call_has_no_audio_but_preserves_missing_audio_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_sherry_reasoning_only_length_stop(mocker, include_reasoning):
+    serving = build_serving_chat()
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    del serving._create_audio_choice
+    request = make_request(modalities=["text", "audio"], stream=False)
+    request.include_reasoning = include_reasoning
+    parser = mocker.Mock()
+    parser.extract_reasoning.return_value = ("unfinished", None)
+
+    async def results():
+        audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+        audio.final_output_type = "audio"
+        audio.outputs[0].multimodal_output = {"skip_generation": True}
+        yield audio
+        yield make_text_omni_output(text="unfinished", finish_reason="length")
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock(), reasoning_parser=parser
+    )
+    assert isinstance(response, OmniChatCompletionResponse)
+    (choice,) = response.choices
+    assert choice.finish_reason == "length"
+    assert not choice.message.audio and not choice.message.content
+    assert choice.message.reasoning == ("unfinished" if include_reasoning else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 @pytest.mark.parametrize(
     "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]

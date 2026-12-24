@@ -280,6 +280,9 @@ def test_spoken_tool_round_trip():
     assert answer_text(prompt, "private</think>Hola", final=True) == "<think>private</think>Hola"
     assert answer_text(prompt, "private</think>2 < 3<|im_end|>") == "<think>private</think>2 < 3"
     assert not answer_text(prompt, "private</think>Un momento. <too")
+    for reply in ("[Madrid] Hay 17 grados", "Usa <strong> para resaltar", '{"city":"Madrid"}'):
+        assert answer_text(prompt, "private</think>" + reply) == "<think>private</think>" + reply
+    assert not answer_text(prompt, 'private</think>[{"name":"get_weather","arguments":{}}]')
 
     def reject(message):
         raise ValueError(message)
@@ -585,7 +588,8 @@ def test_snapshot_processor_and_speech():
     request.output_token_ids = tokenizer.encode("private")
     stop = thinker2talker_async_chunk(manager, None, request, is_finished=True)
     assert stop.meta.finished and not manager.request_payload
-    assert stop.meta.no_speech and stop.meta.next_stage_prompt_len > 0
+    assert stop.meta.skip_generation
+    assert thinker2talker_full_payload(manager, None, request)["meta"]["skip_generation"]
 
     from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
 
@@ -608,35 +612,7 @@ def test_snapshot_processor_and_speech():
     assert terminal.meta.finished and terminal.meta.skip_generation
     assert thinker2talker_full_payload(manager, None, request)["meta"]["skip_generation"]
     assert not manager.request_payload
-
-
-def test_silent_talker_is_request_local():
-    from vllm_omni.model_executor.models.sherry_omni.talker import SherryTalker
-
-    model = SherryTalker.__new__(SherryTalker)
-    torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(talker_config=SimpleNamespace(codec_eos_token_id=3))
-    model.model = SimpleNamespace(compute_logits=lambda x: x.clone())
-    # Async scheduling may start a decode row before the host observes EOS.
-    # A silent request has no text queue or projected TTS controls in either phase.
-    model.talker = torch.nn.Linear(4, 4)
-    model.talker.num_code_groups = 8
-    for prefill, count in [(True, 2), (False, 1)]:
-        batch = torch.ones(count + 1, 4)
-        _, embeds, updates = model.talker_preprocess(
-            torch.zeros(count, dtype=torch.long),
-            batch[:count],
-            meta={"no_speech": True},
-            _omni_is_prefill=prefill,
-        )
-        assert updates["meta"]["no_speech"] and "mtp_inputs" not in updates
-        torch.testing.assert_close(embeds, torch.zeros(count, 4))
-        torch.testing.assert_close(batch[count], torch.ones(4))
-    logits = torch.tensor([[2.0, 1.0, 4.0, 0.0], [1.0, 2.0, 3.0, 0.0]])
-    with model.mrv2_sampling_context(
-        req_ids=["a", "b"],
-        num_output_tokens=torch.zeros(2),
-        runtime_additional_information=[{"meta": {"no_speech": True}}, {}],
-    ):
-        assert model.compute_logits(logits).argmax(-1).tolist() == [3, 2]
-    torch.testing.assert_close(model.compute_logits(logits), logits)
+    for reply in ("[Madrid] Hay 17 grados", "Usa <strong> para resaltar"):
+        request.output_token_ids = tokenizer.encode("private</think>" + reply)
+        spoken = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+        assert not spoken.meta.skip_generation and spoken.embed.prefill.size(0) > 0

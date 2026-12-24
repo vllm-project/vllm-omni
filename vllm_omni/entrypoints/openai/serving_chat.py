@@ -2922,7 +2922,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             choices.extend(choices_data)
 
         if skipped_audio_indexes and skipped_audio_indexes.difference(
-            choice.index for choice in choices if choice.message.content or choice.message.tool_calls
+            choice.index
+            for choice in choices
+            if choice.message.content
+            or choice.message.tool_calls
+            or (
+                self._chat_model_type() == "sherry_omni"
+                and reasoning_parser is not None
+                and (choice.message.reasoning or choice.finish_reason == "length")
+            )
         ):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
