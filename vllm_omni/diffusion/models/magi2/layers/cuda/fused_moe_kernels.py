@@ -502,7 +502,7 @@ def _deterministic_scatter(
     experts_per_head = num_flat_experts // reference.shape[1]
     expert_lengths = torch.diff(expert_offsets)
     head_values = torch.arange(num_flat_experts, device=gather_ids.device) // experts_per_head
-    head_ids = torch.repeat_interleave(head_values, expert_lengths)
+    head_ids = torch.repeat_interleave(head_values, expert_lengths, output_size=gather_ids.numel())
     scatter_ids = gather_ids.long() * reference.shape[1] + head_ids.long()
     output = torch.zeros_like(reference).view(-1, reference.shape[-1])
     output.scatter_add_(0, scatter_ids[:, None].expand_as(sorted_output), sorted_output.to(output.dtype))

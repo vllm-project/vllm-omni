@@ -1041,8 +1041,10 @@ def test_whole_block_full_cudagraph_keeps_adapters_uncaptured_and_preserves_stat
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
-def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+@pytest.mark.parametrize(("mode", "deterministic"), [("FULL", "0"), ("PIECEWISE", "0"), ("FULL", "1")])
+def test_cuda_recaptures_after_conditioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, deterministic: str
+) -> None:
     if (
         not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
         or not current_omni_platform.is_available()
@@ -1051,7 +1053,7 @@ def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.
     _require_magi_compiler()
     from magi_compiler.magi_backend.cuda_graph_mgr import cuda_graph_mgr
 
-    monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", deterministic)
     device = torch.device("cuda", 0)
     pipe = object.__new__(Magi2Pipeline)
     nn.Module.__init__(pipe)
