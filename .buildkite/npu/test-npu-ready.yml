@@ -242,7 +242,7 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_omni.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
         timeout_in_minutes: 60
 
-      - label: ":sound: TTS · MOSS-TTS Local Model State Test - A3"
+      - label: ":sound: TTS · MOSS-TTS Local E2E Test (A3)"
         cancel_on_build_failing: true
         key: ready-tts-moss-local-npu
         source_file_dependencies: tts_moss_tts_local_npu_function
@@ -270,7 +270,7 @@ steps:
         commands:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_tts_customvoice.py -m 'core_model and npu' --run-level 'core_model'
 
-      - label: ":sound: TTS · VoxCPM2 Online Test - A3"
+      - label: ":sound: TTS · VoxCPM2 E2E Test - A3"
         key: ready-tts-voxcpm2-npu
         source_file_dependencies: [tts_voxcpm2_function, ci_npu]
         depends_on: image-build-a3
