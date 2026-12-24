@@ -1396,11 +1396,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         """Merge updated additional_information into intermediate_buffer.
 
-        In async_chunk mode, chunk_transfer_adapter attaches updated
-        additional_information (e.g. thinker_decode_embeddings) to
-        OmniCachedRequestData for cached requests every schedule step.
-        Upstream GPUModelRunner.update_requests does not handle this
-        field, so we merge it into the intermediate buffer here.
+        Apply cached request updates from the scheduler to the runner's
+        intermediate buffer. Connector payloads arrive via the data plane.
         """
         super().update_requests(scheduler_output)
 
