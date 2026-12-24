@@ -87,6 +87,19 @@ def is_accelerator_device(device: torch.device) -> bool:
     return device.type == "npu" or is_gpu_device(device)
 
 
+def is_nvidia_cuda_device(device: torch.device) -> bool:
+    """Return True when *device* is an NVIDIA CUDA GPU (excluding ROCm)."""
+    return device.type == "cuda" and current_omni_platform is not None and current_omni_platform.is_cuda()
+
+
+def cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    """Return the NVIDIA CUDA ``(major, minor)`` capability, or ``None`` on other devices."""
+    if not is_nvidia_cuda_device(device):
+        return None
+    capability = current_omni_platform.get_device_capability(device.index or 0)
+    return (capability[0], capability[1]) if capability is not None else None
+
+
 def same_device(left: torch.device, right: torch.device) -> bool:
     """Return True when *left* and *right* refer to the same runtime device."""
     if left.type != right.type:
@@ -117,6 +130,11 @@ def is_gpu_collective_backend(backend: str) -> bool:
     else:
         allowed.add("mccl")
     return str(backend).lower() in {b.lower() for b in allowed}
+
+
+def is_compatible_collective_backend(backend: str, device: torch.device) -> bool:
+    """Return True when *backend* is a supported collective backend for *device*."""
+    return str(backend).lower() == "hccl" if device.type == "npu" else is_gpu_collective_backend(backend)
 
 
 # ===========================================================================
