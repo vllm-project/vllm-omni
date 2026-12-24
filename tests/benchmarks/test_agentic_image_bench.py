@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 import sys
 from pathlib import Path
 
@@ -13,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.agentic import dataset  # noqa: E402
 from benchmarks.agentic.bench import breakdowns, image_digest, prompt_sensitivity, summarize  # noqa: E402
 from benchmarks.agentic.instances import PAGE_FORMATS, coloring_page_instances  # noqa: E402
 from benchmarks.agentic.scorers import coloring  # noqa: E402
@@ -222,6 +224,100 @@ def test_summarize_goodput_and_cost():
     assert "format" not in sub["pass_rate_by"]
     assert s["goodput_images_per_hour"] == 2.0
     assert s["cost_per_acceptable_image_usd"] == 1.0
+
+
+def write_jsonl(tmp_path, records):
+    p = tmp_path / "requests.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in records))
+    return p
+
+
+def test_load_takes_a_builtin_name_or_a_path(tmp_path):
+    built_in = dataset.load("coloring_page", n=5, seed=0)
+    assert len(built_in.instances) == 5
+    assert "built-in" in built_in.source
+
+    p = write_jsonl(tmp_path, [{"id": "a", "category": "coloring_page", "prompt": "a fox"}])
+    mine = dataset.load(str(p))
+    assert [i.id for i in mine.instances] == ["a"]
+    assert mine.source == str(p)
+
+    with pytest.raises(ValueError, match="no built-in dataset"):
+        dataset.load("not_a_dataset_or_path")
+
+
+def test_imported_records_keep_the_teams_own_fields_as_dimensions(tmp_path):
+    # Anything the team adds travels in meta, so their dimensions appear in the
+    # report without this repository knowing their names.
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "a", "category": "coloring_page", "prompt": "x", "campaign": "spring", "lang": "en"},
+            {"id": "b", "category": "coloring_page", "prompt": "y", "campaign": "spring", "lang": "de"},
+            {"id": "c", "category": "coloring_page", "prompt": "z", "campaign": "autumn", "lang": "en"},
+        ],
+    )
+    insts = dataset.load(str(p)).instances
+    assert insts[0].meta == {"campaign": "spring", "lang": "en"}
+    rows = [{"passed": i % 2 == 0, "meta": x.meta} for i, x in enumerate(insts)]
+    assert "campaign" in breakdowns(rows)  # a dimension this repo never named
+
+
+def test_shape_comes_from_the_request_not_our_rounding(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "ratio", "category": "coloring_page", "prompt": "x", "aspect_ratio": "3:4"},
+            {"id": "size", "category": "coloring_page", "prompt": "x", "size": "1024x512"},
+            {"id": "odd", "category": "coloring_page", "prompt": "x", "aspect_ratio": "8.5:11"},
+            {"id": "none", "category": "coloring_page", "prompt": "x"},
+        ],
+    )
+    by_id = {i.id: i for i in dataset.load(str(p)).instances}
+    # 3:4 is served exactly, not at a "near enough" size that fails its own check.
+    assert by_id["ratio"].width / by_id["ratio"].height == pytest.approx(0.75)
+    # An explicit size is honoured as given, odd ratio and all.
+    assert (by_id["size"].width, by_id["size"].height) == (1024, 512)
+    assert by_id["size"].target_aspect == 2.0
+    # An unusual ratio is still scored against what was asked for.
+    assert by_id["odd"].target_aspect == pytest.approx(8.5 / 11)
+    assert by_id["odd"].width % 64 == 0 and by_id["odd"].height % 64 == 0
+    assert (by_id["none"].width, by_id["none"].height) == (1024, 1024)
+
+
+def test_every_ratio_gets_a_size_its_own_aspect_check_accepts():
+    # The regression this guards: a hand-written table mapped 3:4 to 896x1152,
+    # which is 0.778 and failed the scorer's 3% check, so an imported request
+    # was rejected for a shape the loader itself chose.
+    for ratio in ("1:1", "3:4", "4:3", "2:3", "3:2", "4:5", "5:4", "9:16", "16:9", "8.5:11", "21:9"):
+        a, b = (float(v) for v in ratio.split(":"))
+        target = a / b
+        w, h = dataset.size_for_ratio(target)
+        assert w % 64 == 0 and h % 64 == 0, ratio
+        assert abs(w / h - target) / target <= 0.03, f"{ratio} -> {w}x{h}"
+        assert 0.4e6 <= w * h <= 2.2e6, f"{ratio} -> {w}x{h}"  # near a megapixel, not 4
+
+
+def test_unusable_records_are_counted_and_named(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "ok", "category": "coloring_page", "prompt": "a fox"},
+            {"id": "dup", "category": "coloring_page", "prompt": "x"},
+            {"id": "dup", "category": "coloring_page", "prompt": "y"},
+            {"id": "nocat", "category": "poster_ad", "prompt": "x"},
+            {"id": "noprompt", "category": "coloring_page", "prompt": "   "},
+        ],
+    )
+    p.write_text(p.read_text() + "\n{ not json\n")
+    ds = dataset.load(str(p))
+    assert [i.id for i in ds.instances] == ["ok", "dup"]
+    assert ds.skipped["duplicate id"] == 1
+    assert ds.skipped["no prompt"] == 1
+    assert ds.skipped["unparseable lines"] == 1
+    # An unscorable category is named in the report, never guessed at.
+    assert ds.skipped["no scorer for category 'poster_ad'"] == 1
+    assert "skipped" in ds.describe()
 
 
 def test_breakdowns_follow_the_instances_not_a_hardcoded_list():

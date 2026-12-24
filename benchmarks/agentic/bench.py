@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,6 +28,7 @@ import numpy as np
 from PIL import Image
 
 from benchmarks.accuracy.common import VllmOmniImageClient, ensure_dir, save_image, write_json
+from benchmarks.agentic import dataset
 from benchmarks.agentic.instances import SUBTYPES, Instance
 from benchmarks.agentic.scorers import coloring
 
@@ -41,7 +43,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-url", required=True, help="vllm-omni serve URL, e.g. http://localhost:8000")
     p.add_argument("--model", required=True, help="Model name as served.")
     p.add_argument("--api-key", default="EMPTY")
-    p.add_argument("--subtypes", nargs="+", default=list(SUBTYPES), choices=list(SUBTYPES))
+    p.add_argument(
+        "--dataset",
+        nargs="+",
+        default=sorted(SUBTYPES),
+        metavar="NAME|FILE.jsonl",
+        help="Built-in sample by name (%(default)s), or a path to your own exported requests as "
+        "JSONL. The file is read where it is and never copied anywhere.",
+    )
     p.add_argument("--num-instances", type=int, default=100, help="Per sub-type (default 100).")
     p.add_argument("--smoke", action="store_true", help="10 instances per sub-type, for CI.")
     p.add_argument("--seed", type=int, default=0, help="Instance set seed; keep 0 for comparable results.")
@@ -208,7 +217,14 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     n = 10 if args.smoke else args.num_instances
-    instances = [inst for sub in args.subtypes for inst in SUBTYPES[sub](n=n, seed=args.seed)]
+    instances = []
+    for spec in args.dataset:
+        ds = dataset.load(spec, n=n, seed=args.seed)
+        print(f"[agentic] {ds.describe()}", file=sys.stderr)
+        instances.extend(ds.instances)
+    if not instances:
+        print("[agentic] nothing scorable in the dataset", file=sys.stderr)
+        return 2
     out = ensure_dir(
         Path(args.output_dir) / f"{args.model.replace('/', '_')}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     )

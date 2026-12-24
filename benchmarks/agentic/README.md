@@ -21,13 +21,47 @@ vllm-omni serve <model> --port 8000   # any supported text-to-image model
 python benchmarks/agentic/run_agentic_bench.py \
   --base-url http://localhost:8000 --model <model> \
   --num-instances 100 --concurrency 4 --gpu-hour-price 2.0
+# --dataset ./my_requests.jsonl  scores your own requests instead
 # --smoke: 10 instances, for CI
 ```
 
 Writes `instances.json`, `results.json` (per image: latency, every check, pass/fail),
 `summary.json` and the images under `outputs/agentic_bench/<model>_<timestamp>/`.
 
-## Instances
+## Datasets: bring your own
+
+This benchmark owns a format and a loader, not a corpus. The built-in sets are
+reference samples; the requests that decide anything are the ones you already
+serve.
+
+```bash
+--dataset coloring_page          # built-in sample (default)
+--dataset ./my_requests.jsonl    # your own, read where it sits
+```
+
+One JSON object per line. `id`, `category` and `prompt` are required; give the
+shape as `aspect_ratio` ("3:4"), as `size` ("896x1152"), or leave it out for
+square:
+
+```json
+{"id": "req-001", "category": "coloring_page", "prompt": "Black and white coloring page of ...",
+ "aspect_ratio": "3:4", "campaign": "spring", "tier": "free"}
+```
+
+**Any extra field travels with the request** into `meta`, where a scorer can
+read it and the report groups by it. The example above makes `campaign` and
+`tier` dimensions in the output, with nothing in this repository knowing those
+names.
+
+`category` picks the scorer, so it is required and never guessed: a record
+whose category has no scorer is counted and named in the load report rather
+than scored against the wrong contract. Unparseable lines, duplicate ids and
+empty prompts are reported the same way.
+
+The file is read where it is and never copied into this repository, a report,
+or anywhere but the endpoint you named.
+
+## Built-in samples
 
 `instances.py` expands templates with a fixed seed (`--seed 0` is the reference set), so the
 same version always produces the same instances. Prompts are written the way agents write them
