@@ -1702,7 +1702,7 @@ steps:
           set -euo pipefail
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1725,7 +1725,7 @@ steps:
         - |
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           status=0
           timeout --signal=TERM --kill-after=1m 35m \

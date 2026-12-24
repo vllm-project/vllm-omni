@@ -18,7 +18,7 @@ Retry/rebuild of an earlier Buildkite build is not supported from comments.
 Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
 or in NPU ready or nightly. If a label is shared across tiers, prefix it with
-the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni Test (Ready)`. Steps with their own `if` or `skip` condition and steps that require
+the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni Core Test`. Steps with their own `if` or `skip` condition and steps that require
 other test jobs are rejected. Group schedule conditions do not prevent selecting
 an independent job from that group.
 

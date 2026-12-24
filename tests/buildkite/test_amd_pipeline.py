@@ -6058,7 +6058,7 @@ _MINICPMO_READY_JOBS = (
         (
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
-            "tests/e2e/online_serving/test_duplex_client_live.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
         ),
         "exactly two executed MiniCPM-o duplex tests",
@@ -6119,7 +6119,7 @@ _MINICPMO_MERGE_JOBS = (
         (
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
-            "tests/e2e/online_serving/test_duplex_client_live.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
         ),
     ),
@@ -6184,7 +6184,7 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
             "def test_mix_to_text_audio_001(",
         ),
         "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py": ("def test_duplex_websocket_protocol_smoke(",),
-        "tests/e2e/online_serving/test_duplex_client_live.py": ("def test_duplex_client_live_session(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py": ("def test_duplex_client_live_session(",),
     }
     for path, functions in cases.items():
         source = Path(path).read_text(encoding="utf-8")

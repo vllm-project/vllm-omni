@@ -52,7 +52,6 @@ SKIP_FILES = {
 AMD_STRIP_KEYS = frozenset({"mirror_hardwares", "agent_pool", "grade", "source_file_dependencies"})
 
 _CUDA_READY_MERGE = {".buildkite/cuda/test-ready.yml", ".buildkite/cuda/test-merge.yml"}
-_MINICPMO_DUPLEX_CLIENT_TEST = "tests/e2e/online_serving/test_duplex_client_live.py"
 _E2E_MODELS = re.compile(
     r"^(?:qwen3_omni|qwen3_tts_(?:base|custom(?:voice)?)|hunyuan_image(?:3)?|"
     r"minimax_h3(?:_image)?|qwen_image_(?:2_1|21)|wan_?2_?2|lingbot_world|"
@@ -217,8 +216,6 @@ def _e2e_model_findings(path: str, doc: dict[str, Any]) -> Iterator[tuple[int, s
             label = step.get("key") or step.get("identifier") or step.get("id") or step.get("label") or "<unnamed>"
             for target in _e2e_targets(step):
                 filename = target.partition("::")[0]
-                if filename == _MINICPMO_DUPLEX_CLIENT_TEST:
-                    continue
                 parts = Path(filename).parts
                 if (
                     not re.search(r"[*?\[\]$]", filename)

@@ -508,13 +508,6 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
         ),
         ("test-ready.yml", "E2E Test", "timeout 25m bash -c 'pytest tests/e2e/test_qwen3_omni.py'", []),
         ("test-merge.yml", "E2E Test", "bash -c 'echo pytest tests/e2e/test_chat.py'", []),
-        ("test-ready.yml", "E2E Test", "pytest tests/e2e/online_serving/test_duplex_client_live.py", []),
-        (
-            "test-ready.yml",
-            "E2E Test",
-            "pytest tests/e2e/test_duplex_client_live.py",
-            ["tests/e2e/test_duplex_client_live.py"],
-        ),
         ("test-ready.yml", "E2E Test", "pytest tests/", ["tests/"]),
         (
             "test-ready.yml",
