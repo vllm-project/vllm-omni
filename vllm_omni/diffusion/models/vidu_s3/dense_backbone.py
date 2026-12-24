@@ -89,6 +89,7 @@ class ViduS3DenseBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        allow_9382_int8: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -207,7 +208,7 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
-        prepare_quantized_weights(self, self.device)
+        prepare_quantized_weights(self, self.device, allow_9382_int8=allow_9382_int8)
         precompute_device = precompute_adaln(
             self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), self.timesteps, dtype=self.dtype
         )

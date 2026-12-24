@@ -465,13 +465,14 @@ def prepare_quantized_weights(
     path: Path | None = None,
     tp_rank: int = 0,
     tp_size: int = 1,
+    allow_9382_int8: bool = False,
 ) -> None:
     """Prepare loaded quantized weights for device-native GEMM kernels when applicable."""
     if device.type != "npu":
         return
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    vidu_s3.prepare_native_int8_weights(model, device)
+    vidu_s3.prepare_native_int8_weights(model, device, allow_9382_int8=allow_9382_int8)
     if path is not None:
         vidu_s3.load_native_w4_cache(model, path, tp_rank=tp_rank, tp_size=tp_size, device=device)
 
