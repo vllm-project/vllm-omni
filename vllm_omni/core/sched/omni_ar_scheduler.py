@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-import inspect
+import math
 import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Any, TypedDict, cast
+from typing import Any, cast
 
 import numpy as np
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -21,7 +22,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -35,6 +36,8 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
     _request_finishes_on_next_stop,
 )
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
+from vllm_omni.core.sched.pd_rotation import LocalPDRotator
+from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
@@ -54,14 +57,7 @@ from vllm_omni.worker_v2.ngram_adapter import is_thinker_ngram, use_scheduler_ng
 logger = init_logger(__name__)
 
 _TEXT_INPUT_WAIT_TIMEOUT_SECONDS = 10.0
-
-
-class _ChunkSaveKwargs(TypedDict, total=False):
-    new_token_ids: list[int]
-    confirmed_num_computed_tokens: int | None
-    duplex_perf_chunk: tuple[int, int]
-    segment_generation: int | None
-    force_request_finished: bool
+_ENCODER_DEFER_SECONDS = 0.040
 
 
 def _segment_generation_of(request: Request) -> int | None:
@@ -70,42 +66,6 @@ def _segment_generation_of(request: Request) -> int | None:
     if isinstance(raw, bool) or not isinstance(raw, int):
         return None
     return raw
-
-
-def _enqueue_last_sentence_chunk(
-    scheduler: OmniSchedulerMixin,
-    request: Request,
-    inter_stage_output: dict[str, Any] | None,
-    scheduler_output: SchedulerOutput,
-    req_id: str,
-    *,
-    is_segment_finished: bool,
-    new_token_ids: list[int],
-    confirmed_num_computed_tokens: int | None,
-) -> None:
-    """Enqueue the last-sentence vocoder chunk before ``_free_request``.
-
-    Saving after free drops that chunk; Code2Wav then parks on the last
-    segment until the client times out. Immediate ``save_async``, not
-    ``batch_saves``: the batch flush runs after the caller loop.
-    """
-    adapter = scheduler.chunk_transfer_adapter
-    if adapter is None:
-        return
-    save_kwargs: _ChunkSaveKwargs = {
-        "new_token_ids": new_token_ids,
-        "confirmed_num_computed_tokens": confirmed_num_computed_tokens,
-        "force_request_finished": True,
-    }
-    perf_chunk = OmniSchedulerMixin._duplex_step_chunk(scheduler, scheduler_output, req_id)
-    if isinstance(perf_chunk, tuple):
-        save_kwargs["duplex_perf_chunk"] = perf_chunk
-    adapter.save_async(
-        inter_stage_output,
-        request,
-        is_segment_finished,
-        **save_kwargs,
-    )
 
 
 def _should_emit_engine_output(
@@ -117,8 +77,7 @@ def _should_emit_engine_output(
     if stopped or has_control:
         return True
     return not (
-        bool(getattr(model_config, "use_v2_model_runner", False))
-        and bool(getattr(model_config, "async_chunk", False))
+        bool(getattr(model_config, "async_chunk", False))
         and not bool(getattr(model_config, "final_output", False))
         # Only suppress per-step IPC on stages that stream async outputs over a
         # connector (e.g. Talker). Orchestrator-fed stages (e.g. Stage-0 ASR)
@@ -231,8 +190,38 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_active_reqs: int
     max_num_running_reqs: int
     max_num_scheduled_tokens: int
+    prefill_capacity_bound: bool
 
     _dtps: DTPSScheduler | None = None
+    _pd_rotator: LocalPDRotator | None = None
+    input_ready: Callable[[str, dict[str, Any]], bool] | None = None
+    flush_encoder_inputs: Callable[[], None] | None = None
+
+    def _encoder_input_ready_for_admission(self, request: Request) -> bool:
+        """Return False while a local encoder is still preparing *request* within its deferral bound."""
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        generation = getattr(request, "_omni_segment_generation", 0)
+        wait = getattr(request, "_omni_encoder_wait", None)
+        if wait is not None and wait[0] == generation and time.monotonic() >= wait[1]:
+            return True
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer):
+            return True
+        if wait is None or wait[0] != generation:
+            request._omni_encoder_wait = (generation, time.monotonic() + _ENCODER_DEFER_SECONDS)
+        logger.info_once("PD deferred a pending encoder input while scheduling other requests")
+        return False
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """Let other rows run while a local encoder prepares an accepted streaming update."""
+        if not super()._handle_blocked_waiting_request(request):
+            return False
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
+            return True
+        return self._encoder_input_ready_for_admission(request)
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -266,9 +255,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 "completion or abort them before resetting the prefix cache."
             )
             return False
+        if reset_running_requests and self._preemption_reserve is not None:
+            self._preemption_reserve.on_reset(self.running)
         return super().reset_prefix_cache(reset_running_requests, reset_connector)
 
     _window_policy: SchedulerWindowPolicy | None = None
+    _preemption_reserve: PreemptionReserve | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -288,9 +280,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 np.zeros(2, dtype=np.int32), self._ngram_min, self._ngram_max, self.max_model_len, self.num_spec_tokens
             )
             logger.info("MiniCPM-o Thinker MRv2 uses scheduler-side Ngram.")
-        install_decode_allocate_fast_path(self.kv_cache_manager)
         self._dtps: DTPSScheduler | None = None
         self._init_dtps_scheduler()
+        from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
+
+        max_ckpt_slots = int(getattr(self.vllm_config.scheduler_config, "max_num_seqs", 64)) * 2
+        self._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=max_ckpt_slots)
         # Track requests that need KV cache transfer when finished
         # Value is {"seq_len": int, "block_ids": list[int]}
         self.requests_needing_kv_transfer: dict[str, dict[str, Any]] = {}
@@ -329,9 +324,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # _emit_kv_wait_output for the engine-core → orchestrator carry.
         self._kv_wait_start_ts: dict[str, float] = {}
         self._init_omni_io_scheduling_state()
+        if self.recompute_preemption_fails:
+            self._preemption_reserve = install_preemption_reserve(self)
+        install_decode_allocate_fast_path(self.kv_cache_manager)
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
-        self._finished_req_output_token_ids: dict[str, list[int]] = {}
         # Streaming sessions finished because their next prompt extension
         # would exceed max_model_len: request_id -> (client_index, reason).
         # Drained into an explicit FinishReason.ERROR output on the next
@@ -340,11 +337,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # Keep rejecting in-flight appends after the error output is drained,
         # until the engine consumes the owner's abort from its ordered input queue.
         self._overflowed_streaming_requests: set[str] = set()
+        # Replies to updates upstream dropped, frozen at rejection as
+        # (session, client_index, output) and drained together with
+        # ``dropped_streaming_updates``.
+        self._dropped_streaming_update_replies: list[tuple[Request, int, OmniEngineCoreOutput]] = []
         self._hold_payloadless_outputs = _holds_payloadless_outputs(self.vllm_config.model_config)
         self._model_input_streams = {}
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
 
@@ -360,7 +362,96 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if required is not None:
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None and request.request_id in self.requests:
+            existing = self.requests[request.request_id]
+            req_buf = getattr(request, "model_intermediate_buffer", None)
+            from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
+
+            is_incoming_interruption = isinstance(req_buf, dict) and req_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True
+            if is_incoming_interruption:
+                existing._queued_interruption_barriers = (
+                    int(getattr(existing, "_queued_interruption_barriers", 0) or 0) + 1
+                )
+                if existing.status == RequestStatus.RUNNING and not getattr(
+                    existing, "_is_interruption_barrier", False
+                ):
+                    # Stop an active mid-generation response promptly on the next
+                    # decode token so the queued interruption barrier runs immediately.
+                    cur_out = int(getattr(existing, "num_output_tokens", 0) or 0)
+                    if existing.max_tokens is None or existing.max_tokens > cur_out + 1:
+                        existing.max_tokens = cur_out + 1
+            has_pending_interruption = bool(
+                getattr(existing, "_is_interruption_barrier", False)
+                or int(getattr(existing, "_queued_interruption_barriers", 0) or 0) > 0
+            )
+            if existing.status == RequestStatus.RUNNING and not has_pending_interruption:
+                from vllm_omni.core.sched.hybrid_checkpoint import (
+                    DeferredCheckpointRestore,
+                    extract_checkpoint_directive,
+                )
+
+                for info in (
+                    req_buf,
+                    getattr(request, "additional_information", None),
+                ):
+                    save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
+                    if pause_park:
+                        perf_chunk = perf_chunk_from_buffer(getattr(request, "model_intermediate_buffer", None))
+                        update_mm_features = getattr(request, "mm_features", None)
+                        quiescent_now = ckpt_coord.request_pause_and_park(existing, discard_uncommitted=True)
+                        if quiescent_now:
+                            if existing in self.running:
+                                self.running.remove(existing)
+                            self.num_waiting_for_streaming_input += 1
+                            if restore_tag is not None:
+                                self._apply_hybrid_checkpoint_restore(
+                                    existing,
+                                    restore_tag=restore_tag,
+                                    expected_gen=expected_gen,
+                                    save_tag=save_tag,
+                                    enc_cursor=enc_cursor,
+                                    new_prompt_token_ids=list(request.prompt_token_ids),
+                                    new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                    arrival_time=request.arrival_time,
+                                    sampling_params=request.sampling_params,
+                                    perf_chunk=perf_chunk,
+                                    enqueue=True,
+                                )
+                            elif existing not in self.kv_holding_waiting:
+                                self.kv_holding_waiting.add_request(existing)
+                            return
+                        if restore_tag is not None:
+                            ckpt_coord.defer_restore(
+                                existing.request_id,
+                                DeferredCheckpointRestore(
+                                    tag=restore_tag,
+                                    expected_generation=expected_gen,
+                                    save_tag_after=save_tag,
+                                    encoder_cursor=enc_cursor,
+                                    new_prompt_token_ids=list(request.prompt_token_ids),
+                                    new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                    arrival_time=request.arrival_time,
+                                    sampling_params=request.sampling_params,
+                                    perf_chunk=perf_chunk,
+                                ),
+                            )
+                        return
+        is_initial = request.request_id not in self.requests
         super().add_request(request)
+        # A streaming update may still be queued behind the current prefill.
+        # Only _update_request_as_session may arm the save for that update.
+        if ckpt_coord is not None and is_initial and self.requests.get(request.request_id) is request:
+            from vllm_omni.core.sched.hybrid_checkpoint import extract_checkpoint_directive
+
+            for info in (
+                getattr(request, "model_intermediate_buffer", None),
+                getattr(request, "additional_information", None),
+            ):
+                save_tag, _, _, enc_cursor, _ = extract_checkpoint_directive(info)
+                if save_tag is not None:
+                    ckpt_coord.arm_save(request.request_id, tag=save_tag, encoder_cursor=enc_cursor)
+                    break
 
     def register_input_stream(self, request_id: str, stream: object) -> None:
         """Register a stream that was validated before scheduler admission."""
@@ -404,6 +495,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _free_request_blocks(self, request: Request) -> None:
         """Keep native Mooncake pages coalescible without changing vLLM APIs."""
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            ckpt_coord.on_request_preempted_or_finished(request)
 
         if not self._uses_native_mooncake_connector() or self.kv_cache_manager.enable_caching:
             super()._free_request_blocks(request)
@@ -565,19 +659,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         is_final, force_kv = self._omni_final_stage_flags(request)
         return is_final and not force_kv
 
-    def _request_omits_chunk_transfer_to_next_stage(self, request: Request) -> bool:
-        """True when this request has no downstream chunk consumer.
-
-        CFG companions still force KV transfer but are stage-0-final for
-        ordinary inter-stage chunks, so they omit ``save_async`` here.
-        """
-        is_final, _ = self._omni_final_stage_flags(request)
-        return is_final
-
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
-        """Initialize optional prefill admission and Talker refill policies."""
-        self._talker_refill_coalesce = extra.get("minicpmo_talker_refill_coalesce", False) is True
-        self._last_talker_refill_deferred = False
+        """Initialize optional prefill admission."""
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
         self._prefill_admission_min_running = int(extra.get("ar_prefill_admission_min_running", 0) or 0)
@@ -585,6 +668,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             raise ValueError("ar_prefill_admission_min_batch > 1 needs ar_prefill_admission_max_wait_ms > 0")
         if self._prefill_admission_min_running < 0:
             raise ValueError("ar_prefill_admission_min_running must be >= 0")
+        self._prefill_admission_high_load: tuple[int, int, float] | None = None
+        high = extra.get("ar_prefill_admission_high_load")
+        if high is not None:
+            if not isinstance(high, Mapping) or self._prefill_admission_min_batch <= 1:
+                raise ValueError("ar_prefill_admission_high_load requires a mapping and enabled prefill admission")
+            running = int(high.get("min_running", 0))
+            batch = int(high.get("min_batch", 0))
+            wait_s = float(high.get("max_wait_ms", 0)) / 1000
+            if running <= self._prefill_admission_min_running or batch <= 1 or not 0 < wait_s < math.inf:
+                raise ValueError("Invalid ar_prefill_admission_high_load min_running, min_batch or max_wait_ms")
+            self._prefill_admission_high_load = running, batch, wait_s
         if self._prefill_admission_min_batch > 1:
             logger.info(
                 "Prefill admission batching: %d requests or %.0f ms while >= %d run",
@@ -593,22 +687,36 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._prefill_admission_min_running,
             )
 
+    def _generation_coalescing_incompatibility(self, extra: Mapping[str, Any]) -> str | None:
+        if self._prefill_admission_min_batch > 1:
+            return "generation coalescing and ar_prefill_admission_* cannot be enabled together"
+        if self._talker_refill_coalesce:
+            return (
+                "generation coalescing and coalesce_kstep_refill cannot be enabled together; "
+                "disable one of these policies"
+            )
+        parallel = self.vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            return "AR generation batch waiting requires TP1/PP1"
+        if extra.get("generation_coalescing_policy", "fixed") != "fixed":
+            return "AR generation batch waiting supports only the fixed coalescing policy"
+        return None
+
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize AR execution batching after admission policy setup."""
+        self._last_talker_refill_deferred = False
+        refill = extra.get("coalesce_kstep_refill", extra.get("minicpmo_talker_refill_coalesce"))
+        self._talker_refill_coalesce = refill is True
+        if "generation_min_batch_size" not in extra and "ar_default_generation_min_batch_size" in extra:
+            target = int(extra["ar_default_generation_min_batch_size"])
+            if target > self.max_num_running_reqs or self._generation_coalescing_incompatibility(extra):
+                target = 1
+            extra = {**extra, "generation_min_batch_size": target}
         super()._init_generation_coalescing(extra)
         if self._generation_min_batch_size > 1 and self._generation_max_wait_s:
-            if self._prefill_admission_min_batch > 1:
-                raise ValueError("generation coalescing and ar_prefill_admission_* cannot be enabled together")
-            if self._talker_refill_coalesce:
-                raise ValueError(
-                    "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
-                    "disable one of these policies"
-                )
-            parallel = self.vllm_config.parallel_config
-            if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
-                raise ValueError("AR generation batch waiting requires TP1/PP1")
-            if extra.get("generation_coalescing_policy", "fixed") != "fixed":
-                raise ValueError("AR generation batch waiting supports only the fixed coalescing policy")
+            reason = self._generation_coalescing_incompatibility(extra)
+            if reason:
+                raise ValueError(reason)
             if self._get_coalescing_ready_request_ids() is None:
                 logger.warning("AR generation batch waiting ignored: requires input readiness support")
                 self._generation_max_wait_s = 0.0
@@ -660,11 +768,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             or not self.running
             or not self.waiting
             or len(self.running) < self._prefill_admission_min_running
-            or len(self.waiting) >= min_batch
         ):
             return False
+        max_wait_s = self._prefill_admission_max_wait_s
+        high = getattr(self, "_prefill_admission_high_load", None)
+        if high is not None and len(self.running) >= high[0]:
+            _, min_batch, max_wait_s = high
+        if len(self.waiting) >= min_batch:
+            return False
         oldest = min(request.arrival_time for request in self.waiting)
-        return time.time() - oldest < self._prefill_admission_max_wait_s
+        return time.time() - oldest < max_wait_s
 
     def _should_coalesce_talker_refill(self) -> bool:
         """Give a near-full K-step batch one decode step to free more slots."""
@@ -803,8 +916,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         speculative = getattr(config, "speculative_config", None)
         model = getattr(config, "model_config", None)
         if (
-            getattr(self, "use_v2_model_runner", False)
-            and getattr(model, "model_stage", None) == "llm"
+            getattr(model, "model_stage", None) == "llm"
             and any("MiniCPMO45" in arch for arch in (getattr(model, "architectures", None) or ()))
             and getattr(model, "session_mode", None) == "duplex"
             and speculative is not None
@@ -905,7 +1017,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
         return num_running < int(max_running)
 
-    def _drop_talker_drafts_if_prefill_pending(self) -> None:
+    def _drop_talker_drafts_if_prefill_pending(self, *, prefill_admission_deferred: bool = False) -> None:
         """Clear batch drafts when the next step would have uneven query spans.
 
         Prefill, streaming input and requests near the context limit may
@@ -919,7 +1031,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             max_len = int(max_len) if max_len is not None else None
         except (TypeError, ValueError):
             max_len = None
-        prefill_pending = self._talker_waiting_prefill_may_run()
+        prefill_pending = not prefill_admission_deferred and self._talker_waiting_prefill_may_run()
         widths: set[int] = set()
         starved_req_ids: list[str] = []
         for req in self.running:
@@ -1002,13 +1114,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if not scheduler_ngram:
                 return
         for req_id, drafts in list(spec_tokens.items()):
-            num_dropped = len(drafts) - draft_limit
+            keep = min(len(drafts), draft_limit)
+            if scheduler_ngram and -1 in drafts:
+                # A full prefix hit can book placeholder drafts on admission.
+                # Scheduler-owned Ngram has no tokens to fill those slots.
+                keep = min(keep, drafts.index(-1))
+            num_dropped = len(drafts) - keep
             if num_dropped <= 0:
                 continue
             num_scheduled_tokens[req_id] -= num_dropped
             scheduler_output.total_num_scheduled_tokens -= num_dropped
-            if draft_limit:
-                spec_tokens[req_id] = drafts[:draft_limit]
+            if keep:
+                spec_tokens[req_id] = drafts[:keep]
             else:
                 del spec_tokens[req_id]
 
@@ -1125,32 +1242,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Running requests parked in the chunk-transfer layer for this step.
 
         ``_process_pending_omni_inputs`` runs before the isolation scan and can
-        move a running request into the adapter's (or native coordinator's)
+        move a running request into the coordinator's
         chunk-waiting deques until the step ends. Those rows are still running
         for admission purposes: the engine has no free capacity, and a request
         admitted now would be co-batched once the step restores them (review
         P2 on #9937).
         """
-        parked: tuple[Any, ...] = ()
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is not None:
-            parked += (
-                *getattr(adapter, "waiting_for_chunk_running_requests", ()),
-                *getattr(adapter, "_held_non_active", ()),
-            )
         coordinator = getattr(self, "input_coordinator", None)
-        if coordinator is not None:
-            # Native-coordinator path: same park/restore contract as the adapter.
-            parked += tuple(getattr(coordinator, "_waiting_for_chunk_running", ()))
-        return parked
+        return getattr(coordinator, "parked_running_requests", ())
 
     def _seeded_isolation_plan(self) -> tuple[bool, bool]:
         """Whether to defer admission and/or admit only a waiting seeded request."""
         parked_running = self._parked_running_requests()
         return isolation_plan(
-            # Adapter/coordinator-parked runners still occupy the engine this
-            # step; counting only ``self.running`` would solo-admit a seeded
-            # request and then co-batch it on restore (review P2 on #9937).
             has_running=bool(self.running) or bool(parked_running),
             seeded_running=any(
                 request_is_seeded(getattr(r, "sampling_params", None)) for r in (*self.running, *parked_running)
@@ -1242,7 +1346,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
-    def _begin_seeded_isolation(self, *, coalesce_talker_refill: bool = False) -> _SeededIsolationStep:
+    def _begin_seeded_isolation(
+        self,
+        *,
+        coalesce_talker_refill: bool = False,
+        prefill_admission_deferred: bool | None = None,
+    ) -> _SeededIsolationStep:
         """Apply this step's seeded-isolation queue surgery.
 
         Kept out of ``schedule()`` so the policy keeps a small, self-contained
@@ -1315,7 +1424,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # alongside. A drain step keeps ``kv_holding_waiting`` and hides only
         # the fresh ``waiting`` queue.
         original_wait_queues = None
-        deferred = seeded_defer or coalesce_talker_refill or self._should_defer_waiting_admission()
+        if prefill_admission_deferred is None:
+            prefill_admission_deferred = self._should_defer_waiting_admission()
+        deferred = seeded_defer or coalesce_talker_refill or prefill_admission_deferred
         if deferred or solo_queue is not None or drain_kv:
             original_wait_queues = self.waiting, self.kv_holding_waiting
             if deferred:
@@ -1355,17 +1466,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # that, an unrelated parked session would consume the slot and the
         # seeded request would never be admitted (review P2 on #9937).
         parked_streaming_sessions = int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+        parked_headroom = self._duplex_stage0_parked_headroom()
+        active_cap = original_max_num_active_reqs + parked_headroom
         limit = (
-            min(original_max_num_active_reqs, solo_group + parked_streaming_sessions)
+            min(active_cap, solo_group + parked_streaming_sessions)
             if seeded_solo and not drain_kv and not seeded_defer
-            else original_max_num_active_reqs
+            else active_cap
         )
         async_chunk_transport = self._async_chunk_transport_enabled()
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if async_chunk_transport and self.use_v2_model_runner else 0
-        )
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
-            limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots))
+            limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots) + parked_headroom)
         return _SeededIsolationStep(
             limit=limit,
             deferred=deferred,
@@ -1425,14 +1536,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # steady-state K-step request) must not carry the K-step drafts --
         # the multi-frame loop requires uniform decode spans and the runner
         # refuses the rest.
+        prefill_admission_deferred = self._should_defer_waiting_admission()
         coalesce_talker_refill = self._should_coalesce_talker_refill()
         if coalesce_talker_refill:
             logger.info_once("MiniCPM-o Talker coalesced a refill for one K-step")
         self._last_talker_refill_deferred = coalesce_talker_refill
         if not coalesce_talker_refill and not coalescing_enabled:
-            self._drop_talker_drafts_if_prefill_pending()
+            self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
 
-        step = self._begin_seeded_isolation(coalesce_talker_refill=coalesce_talker_refill)
+        step = self._begin_seeded_isolation(
+            coalesce_talker_refill=coalesce_talker_refill,
+            prefill_admission_deferred=prefill_admission_deferred,
+        )
         original_max_num_active_reqs = self.max_num_active_reqs
         self.max_num_active_reqs = step.limit
         text_input_waits = None
@@ -1444,6 +1559,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # No-op when self._dtps is None (non-AR+DiT or disabled).
         if self._dtps is not None:
             self._dtps.maybe_reorder_waiting(self.waiting, self.running)
+        # Hold requests draining a pending hybrid checkpoint pause_and_park out of
+        # new token scheduling until their <=1 in-flight step settles.
+        ckpt_coord_pre = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        paused_ckpt_reqs: list[Request] = []
+        if ckpt_coord_pre is not None and ckpt_coord_pre.pending_pause_request_ids():
+            paused_ids = set(ckpt_coord_pre.pending_pause_request_ids())
+            paused_ckpt_reqs = [r for r in self.running if r.request_id in paused_ids]
+            if paused_ckpt_reqs:
+                self.running = [r for r in self.running if r.request_id not in paused_ids]
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.begin_step()
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
@@ -1457,13 +1583,25 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if defer_generation:
                     self.max_num_scheduled_tokens = 0
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
-                self._drop_talker_drafts_if_prefill_pending()
-            scheduler_output = super().schedule(throttle_prefills)
+                self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
+            phase_guard = (
+                self._pd_rotator.step(self, throttle_prefills)
+                if self._pd_rotator is not None
+                and not defer_generation
+                and not (step.solo or step.drain or step.deferred)
+                else nullcontext()
+            )
+            with phase_guard:
+                scheduler_output = super().schedule(throttle_prefills)
+            if self.flush_encoder_inputs is not None:
+                self.flush_encoder_inputs()
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
             scheduled_any = bool(scheduled_tokens)
         finally:
+            if paused_ckpt_reqs:
+                self.running.extend(paused_ckpt_reqs)
             if original_token_budget is not None:
                 self.max_num_scheduled_tokens = original_token_budget
             self._restore_text_input_waits(text_input_waits)
@@ -1480,12 +1618,28 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # booking paths the rewrite already ran ahead of the booking and this
         # call finds uniform spans and returns.
         self._enforce_kstep_span_uniformity(scheduler_output)
-        self._postprocess_omni_schedule_output(
-            scheduler_output,
-            include_cached_payloads=True,
-        )
+        self._rewrap_scheduled_new_reqs(scheduler_output)
         self._attach_text_input_updates(scheduler_output)
         finished_reqs = self.get_finished_requests_needing_kv_transfer()
+
+        # Emit armed hybrid checkpoint save ops for any request finishing segment prefill this step.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointError
+
+            for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
+                req = self.requests.get(req_id)
+                if req is not None and num_sched > 0:
+                    try:
+                        ckpt_coord.emit_save_op_if_segment_prefill_complete(
+                            req,
+                            post_step_computed_tokens=req.num_computed_tokens,
+                        )
+                    except HybridCheckpointError as exc:
+                        logger.error("[Omni] %s: %s; skipping hybrid checkpoint save", req_id, exc)
+            checkpoint_ops = ckpt_coord.drain_ops()
+        else:
+            checkpoint_ops = []
 
         # Wrap in omni scheduler output to carry transfer metadata.
         omni_output = self._wrap_omni_scheduler_output(
@@ -1494,6 +1648,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
+        if checkpoint_ops:
+            omni_output.omni_checkpoint_ops = checkpoint_ops
         return omni_output
 
     def update_from_output(
@@ -1508,13 +1664,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         pooler_outputs = model_runner_output.pooler_output
         mm_outputs = getattr(model_runner_output, "multimodal_outputs", None)
+        capture_outputs = getattr(model_runner_output, "action_capture_payloads", None)
+        capture_expected_flags = getattr(model_runner_output, "action_capture_expected", None)
         inter_stage_outputs = getattr(model_runner_output, "inter_stage_outputs", None)
-        # Token-only processors need sampled IDs even without a tensor payload.
-        processor = getattr(getattr(self, "chunk_transfer_adapter", None), "custom_process_next_stage_input_func", None)
-        requires_token_updates = (
-            getattr(processor, "requires_token_updates", False) is True
-            or getattr(processor, "_requires_full_token_history", False) is True
-        )
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = getattr(model_runner_output, "ec_connector_output", None)
@@ -1544,6 +1696,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        # Updates dropped on arrival precede outputs of any later update.
+        dropped_reply_ids = OmniARScheduler._emit_dropped_streaming_update_outputs(self, outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -1605,7 +1759,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             failed_kv_load_req_ids
             or spec_decode_tokens
             or getattr(self, "kv_transfer_criteria", None)
-            or self.chunk_transfer_adapter is not None
             or getattr(self, "_native_resumable", False)
             or getattr(self, "is_mm_encoder_only", False)
             or num_nans_in_logits is not None
@@ -1619,17 +1772,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         terminal_rows = getattr(self, "_minicpmo45_terminal_rows", None)
         if not isinstance(terminal_rows, dict):
             terminal_rows = None
-        # One processor call per step when the next-stage processor has an
-        # opted-in batch form (``per_step_batch``; it needs per-request finish
-        # flags, not step tokens).
-        batch_saves: list[dict[str, Any]] | None = (
-            []
-            if inspect.isfunction(
-                getattr(self.chunk_transfer_adapter, "custom_process_next_stage_input_batch_func", None)
-            )
-            and not requires_token_updates
-            else None
-        )
         # The worker's output order follows its batch, not num_scheduled_tokens.
         # ModelRunnerOutput.req_id_to_index was dropped upstream; derive the
         # row index from req_ids like the pin's scheduler does.
@@ -1700,6 +1842,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     )
                 if request.num_in_flight_tokens <= 0:
                     request.num_output_placeholders = 0
+                    request.num_output_placeholder_steps = 0
 
             stale_async_tokens = int(getattr(request, "async_tokens_to_discard", 0) or 0)
             async_output_is_stale = bool(generated_token_ids and stale_async_tokens > 0)
@@ -1726,6 +1869,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # recompute, so its row is published here instead.
                 if async_output_is_stale or terminal_row is None or not self._minicpmo45_output_cache_trims():
                     continue
+
+            scheduled_spec_token_ids = spec_decode_tokens.get(req_id) if spec_decode_tokens else None
+            if (
+                not output_is_stale
+                and (generated_token_ids or scheduled_spec_token_ids)
+                and getattr(request, "num_output_placeholder_steps", 0) > 0
+            ):
+                request.num_output_placeholder_steps -= 1
 
             status_before_stop = request.status
             sampling_validation_failed = False
@@ -1761,13 +1912,20 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         emit_every_step = _should_emit_engine_output(
                             self.vllm_config.model_config, stopped=False, has_control=False
                         )
-                    if emit_every_step:
+                    capture_output = capture_outputs[req_index] if capture_outputs else None
+                    capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
+                    # A step that sampled a capture unit is emitted even when the
+                    # model otherwise withholds per-step outputs: the ledger ingests
+                    # per delivery and a dropped step is a lost unit.
+                    if emit_every_step or capture_output is not None or capture_expected:
                         OmniSchedulerMixin._append_request_output(
                             self,
                             outputs,
                             request,
                             new_token_ids=new_token_ids,
                             multimodal_output=mm_outputs[req_index] if mm_outputs else None,
+                            action_capture_payload=capture_output,
+                            action_capture_expected=capture_expected,
                             stop_reason=request.stop_reason,
                             prefill_stats=prefill_stats,
                             num_nans_in_logits=request.num_nans_in_logits,
@@ -1797,7 +1955,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     generated_token_ids = []
                     sampling_validation_failed = True
 
-            scheduled_spec_token_ids = spec_decode_tokens.get(req_id) if spec_decode_tokens else None
             # Accepted drafts of this step's own output: each was an input with its own row.
             accepted_inputs = 0
             if scheduled_spec_token_ids and generated_token_ids:
@@ -1820,9 +1977,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                    num_accepted_tokens=max(num_accepted, 0),
+                    # Upstream takes ``num_verified_tokens`` and no ``request_id``; like its
+                    # out-of-tree-runner fallback, verified == scheduled drafts.
+                    num_verified_tokens=num_draft_tokens,
                 )
             elif self._talker_kstep_armed() and scheduled_spec_token_ids and sampled_token_ids:
                 # This request had drafts scheduled but its row
@@ -1884,11 +2042,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             is_segment_finished = False
             output_segment_generation = _segment_generation_of(request)
             finished = False
-            finish_on_next_stop = False
-            enqueued_finish_on_next_stop = False
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             mm_output = mm_outputs[req_index] if mm_outputs else None
+            capture_output = capture_outputs[req_index] if capture_outputs else None
+            capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
             inter_stage_output = inter_stage_outputs[req_index] if inter_stage_outputs else None
             if sampling_validation_failed:
                 pooler_output = mm_output = inter_stage_output = None
@@ -1976,35 +2134,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if prefill_stats is not None:
                     prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
 
-            confirmed_num_computed_tokens = None
-            boundary_generation = None
-            # Only when this step might save. Read additional_information
-            # before _free_request rewrites it.
-            omits_chunk_transfer = False
-            if self.chunk_transfer_adapter is not None and (
-                inter_stage_output is not None or (new_token_ids and requires_token_updates) or stopped
-            ):
-                omits_chunk_transfer = self._request_omits_chunk_transfer_to_next_stage(request)
             # Capture before resumable stop handling can clear token history.
             num_generation_tokens = _num_generation_tokens(request)
-            processor_request = request
             if stopped:
                 # Last sentence: this 2150 is the Code2Wav request terminal.
                 # Mixin copies the stamp onto the parked session; also read the
                 # last sentence's additional_information in case that copy
                 # missed the wire shape. Only this stamp may force a request
                 # finish — a bare 2150 is still a segment park for other models.
-                finish_on_next_stop = _request_finishes_on_next_stop(request)
-                if finish_on_next_stop:
+                if _request_finishes_on_next_stop(request):
                     request.resumable = False
-                if (
-                    request.resumable
-                    and self.chunk_transfer_adapter is not None
-                    and getattr(self.chunk_transfer_adapter, "uses_dflash", False) is True
-                ):
-                    processor_request = self.chunk_transfer_adapter._snapshot_processor_request(request)
-                if self.chunk_transfer_adapter is not None:
-                    confirmed_num_computed_tokens = self.chunk_transfer_adapter._confirmed_num_computed_tokens(request)
                 if (
                     self.aux_output_connector is not None
                     and (aux_output := model_runner_output.aux_output_connector_output) is not None
@@ -2018,8 +2157,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # StreamingUpdate in the same step bumps generation, and this
                 # park's eco must keep the generation that just stopped.
                 output_segment_generation = _segment_generation_of(request)
-                if self.chunk_transfer_adapter is not None:
-                    boundary_generation = 0 if output_segment_generation is None else output_segment_generation
                 finished = self._handle_stopped_request(request)
                 is_segment_finished = not finished
                 if finished:
@@ -2027,13 +2164,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     if self._native_data_plane:
                         self._pending_data_plane_terminal_req_ids.add(req_id)
                 if not finished:
-                    # for streaming input request only
-                    if self.chunk_transfer_adapter:
-                        if self.vllm_config.model_config.stage_id != 0:
-                            # Only a connector-fed receiver in native duplex can
-                            # poll the next segment without an external update.
-                            # Sender-only and turn-mode stages remain parked.
-                            self._resume_downstream_chunk_receiver(request)
                     outstanding_async_tokens = request.num_output_placeholders
                     # Always record the discard signal (0 when nothing is in
                     # flight). Upstream a0c092ee72 removed the
@@ -2064,26 +2194,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         # roll back their optimistic computed-token accounting.
                         request.num_computed_tokens -= outstanding_async_tokens
                         request.num_output_placeholders = 0
+                        request.num_output_placeholder_steps = 0
                     request.spec_token_ids = []
                     request._output_token_ids.clear()
                 if finished:
-                    # Last-sentence terminal: enqueue the vocoder chunk *before*
-                    # ``_free_request``. Saving after free drops that chunk
-                    # (#6670); Code2Wav then parks on the last segment until the
-                    # client times out. Immediate ``save_async``, not
-                    # ``batch_saves``: the batch flush runs after this loop.
-                    if finish_on_next_stop and self.chunk_transfer_adapter is not None and not omits_chunk_transfer:
-                        _enqueue_last_sentence_chunk(
-                            self,
-                            request,
-                            inter_stage_output,
-                            scheduler_output,
-                            req_id,
-                            is_segment_finished=is_segment_finished,
-                            new_token_ids=new_token_ids,
-                            confirmed_num_computed_tokens=confirmed_num_computed_tokens,
-                        )
-                        enqueued_finish_on_next_stop = True
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -2105,6 +2219,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 bool(new_token_ids)
                 or mm_output is not None
                 or pooler_output is not None
+                or capture_output is not None
+                or capture_expected
                 or kv_transfer_params
                 or stopped
             )
@@ -2113,6 +2229,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and not stopped
                 and not mm_output
                 and pooler_output is None
+                and capture_output is None
+                and not capture_expected
                 and prefill_stats is None
                 and new_logprobs is None
                 and prompt_logprobs_tensors is None
@@ -2132,7 +2250,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 emit_every_step = _should_emit_engine_output(
                     self.vllm_config.model_config, stopped=False, has_control=False
                 )
-            if has_stage_output and (stopped or kv_transfer_params is not None or emit_every_step):
+            if has_stage_output and (
+                stopped
+                or kv_transfer_params is not None
+                or emit_every_step
+                or capture_output is not None
+                or capture_expected
+            ):
                 OmniSchedulerMixin._append_request_output(
                     self,
                     outputs,
@@ -2144,6 +2268,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     prompt_token_id_logprobs=prompt_token_id_logprobs,
                     pooling_output=pooling_output_payload,
                     multimodal_output=mm_output,
+                    action_capture_payload=capture_output,
+                    action_capture_expected=capture_expected,
                     stop_reason=request.stop_reason,
                     prefill_stats=prefill_stats,
                     kv_transfer_params=kv_transfer_params,
@@ -2173,71 +2299,52 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     )
                 )
 
-            if omits_chunk_transfer and inter_stage_output is not None:
-                logger.warning(
-                    "Skipping inter-stage chunk for request %s: "
-                    "omni_final_stage_id=0 but inter_stage_output is present",
-                    req_id,
-                )
-            if (
-                self.chunk_transfer_adapter is not None
-                and not omits_chunk_transfer
-                and not enqueued_finish_on_next_stop
-                and (
-                    inter_stage_output is not None
-                    or (new_token_ids and requires_token_updates)
-                    or is_segment_finished
-                    or finished
-                )
-            ):
-                save_kwargs: _ChunkSaveKwargs = {
-                    "new_token_ids": new_token_ids,
-                    "confirmed_num_computed_tokens": confirmed_num_computed_tokens,
-                }
-                # Fixed at schedule(): a resumable stop may already have applied the
-                # next chunk's update to the request (duplex session stats only).
-                perf_chunk = OmniSchedulerMixin._duplex_step_chunk(self, scheduler_output, req_id)
-                if isinstance(perf_chunk, tuple):
-                    save_kwargs["duplex_perf_chunk"] = perf_chunk
-                if is_segment_finished:
-                    save_kwargs["segment_generation"] = boundary_generation
-                if batch_saves is not None:
-                    batch_saves.append(
-                        {
-                            "multimodal_output": inter_stage_output,
-                            "request": request,
-                            "is_segment_finished": is_segment_finished,
-                            **save_kwargs,
-                        }
-                    )
-                else:
-                    if processor_request is not request and finished:
-                        save_kwargs["force_request_finished"] = True
-                    self.chunk_transfer_adapter.save_async(
-                        inter_stage_output,
-                        processor_request,
-                        is_segment_finished,
-                        **save_kwargs,
-                    )
-
-        if batch_saves and self.chunk_transfer_adapter is not None:
-            self.chunk_transfer_adapter.save_async_batch(batch_saves)
-
         self._remove_stopped_requests_from_queues(
             stopped_running_reqs,
             stopped_preempted_reqs,
         )
 
+        # Complete any 2-tick hybrid checkpoint pause_and_park drains once
+        # their in-flight step finishes, and immediately apply deferred restores.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None and ckpt_coord.pending_pause_request_ids():
+            for paused_req_id in ckpt_coord.pending_pause_request_ids():
+                paused_req = self.requests.get(paused_req_id)
+                if paused_req is None:
+                    continue
+                was_parked = paused_req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                if ckpt_coord.finalize_parked_if_quiescent(paused_req):
+                    if paused_req in self.running:
+                        self.running.remove(paused_req)
+                    if not was_parked:
+                        self.num_waiting_for_streaming_input += 1
+                    deferred = ckpt_coord.pop_deferred_restore(paused_req_id)
+                    if deferred is not None:
+                        self._apply_hybrid_checkpoint_restore(
+                            paused_req,
+                            restore_tag=deferred.tag,
+                            expected_gen=deferred.expected_generation,
+                            save_tag=deferred.save_tag_after,
+                            enc_cursor=deferred.encoder_cursor,
+                            new_prompt_token_ids=deferred.new_prompt_token_ids,
+                            new_mm_features=deferred.new_mm_features,
+                            arrival_time=deferred.arrival_time,
+                            sampling_params=deferred.sampling_params,
+                            perf_chunk=deferred.perf_chunk,
+                            enqueue=True,
+                        )
+                    elif paused_req not in self.kv_holding_waiting:
+                        self.kv_holding_waiting.add_request(paused_req)
+
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
-        failed_requests = self._handle_failed_kv_load_outputs(
+        self._handle_failed_kv_load_outputs(
             failed_kv_load_req_ids,
             outputs,
         )
         self._emit_streaming_context_overflow_outputs(outputs)
-        if self.chunk_transfer_adapter is not None:
-            for request in failed_requests:
-                self.chunk_transfer_adapter.cleanup_receiver(request.request_id)
+        # Updates dropped at turn end follow the turn's final output.
+        dropped_reply_ids.update(OmniARScheduler._emit_dropped_streaming_update_outputs(self, outputs))
 
         self._cleanup_kv_tracking(req.request_id for req in stopped_running_reqs | stopped_preempted_reqs)
 
@@ -2267,6 +2374,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self._hold_payloadless_outputs:
             for client_output in engine_core_outputs.values():
                 for output in client_output.outputs:
+                    if id(output) in dropped_reply_ids:
+                        continue
                     held = self._held_token_ids.pop(output.request_id, None)
                     if held:
                         output.new_token_ids = held + output.new_token_ids
@@ -2303,7 +2412,107 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
-    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+    def _fail_hybrid_checkpoint_session(
+        self,
+        session: Request,
+        exc: Exception,
+        *,
+        caller_owns_free: bool = False,
+        undo_park_count: bool = False,
+    ) -> None:
+        """Fail only this streaming session on a hybrid checkpoint error instead of crashing EngineCore."""
+        req_id = session.request_id
+        reason = str(exc)
+        logger.error("[Omni] %s: %s; failing streaming session", req_id, reason)
+        overflow = getattr(self, "_streaming_context_overflow", None)
+        if overflow is None:
+            overflow = self._streaming_context_overflow = {}
+        overflow[req_id] = (int(getattr(session, "client_index", 0) or 0), reason)
+        overflowed = getattr(self, "_overflowed_streaming_requests", None)
+        if overflowed is None:
+            overflowed = self._overflowed_streaming_requests = set()
+        overflowed.add(req_id)
+        pending_updates = getattr(session, "streaming_queue", None)
+        if pending_updates is not None:
+            pending_updates.clear()
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            ckpt_coord.on_request_preempted_or_finished(session)
+        if caller_owns_free:
+            if undo_park_count:
+                self.num_waiting_for_streaming_input -= 1
+            return
+        if not RequestStatus.is_finished(session.status):
+            self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
+
+    def _apply_hybrid_checkpoint_restore(
+        self,
+        session: Request,
+        *,
+        restore_tag: Any,
+        expected_gen: int | None,
+        save_tag: Any | None,
+        enc_cursor: int,
+        new_prompt_token_ids: list[int] | None,
+        new_mm_features: Any | None,
+        arrival_time: float | None,
+        sampling_params: Any | None,
+        perf_chunk: Any | None,
+        enqueue: bool | None = None,
+        caller_owns_free: bool = False,
+        undo_park_count: bool = False,
+    ) -> bool:
+        """Atomically restore a quiescent session to its saved checkpoint and re-admit it."""
+        from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointError
+
+        ckpt_coord = self._hybrid_checkpoint_coordinator
+        if sampling_params is not None:
+            session.sampling_params = sampling_params
+            if getattr(sampling_params, "max_tokens", None) is not None:
+                session.max_tokens = sampling_params.max_tokens
+        try:
+            ckpt_coord.prepare_restore(
+                session,
+                self.kv_cache_manager,
+                tag=restore_tag,
+                new_prompt_token_ids=new_prompt_token_ids,
+                new_mm_features=new_mm_features,
+                expected_generation=expected_gen,
+            )
+        except HybridCheckpointError as exc:
+            self._fail_hybrid_checkpoint_session(
+                session,
+                exc,
+                caller_owns_free=caller_owns_free,
+                undo_park_count=undo_park_count,
+            )
+            return False
+        if hasattr(session, "block_hashes") and isinstance(session.block_hashes, list):
+            hash_bs = int(getattr(self, "hash_block_size", 0) or 0)
+            if hash_bs > 0:
+                del session.block_hashes[session.num_computed_tokens // hash_bs :]
+        if hasattr(session, "update_block_hashes"):
+            session.update_block_hashes()
+        if save_tag is not None:
+            ckpt_coord.arm_save(session.request_id, tag=save_tag, encoder_cursor=enc_cursor)
+        if arrival_time is not None:
+            session.arrival_time = arrival_time
+        if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            self.num_waiting_for_streaming_input -= 1
+        session.status = RequestStatus.WAITING
+        self.deferred_waiting.discard(session)
+        in_kv_holding = session in self.kv_holding_waiting
+        if in_kv_holding:
+            self.kv_holding_waiting.remove_requests((session,))
+        should_enqueue = in_kv_holding if enqueue is None else enqueue
+        if should_enqueue and session not in self.running and session not in self.waiting:
+            self._enqueue_waiting_request(session)
+        if getattr(self, "queued_workload_tally", None) is not None and hasattr(self, "_refresh_queued_workload"):
+            self._refresh_queued_workload(session)
+        set_request_perf_chunk(session, perf_chunk)
+        return True
+
+    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """Apply the next streaming update to a persistent session.
 
         Stage 0 uses upstream prompt extension. A MiniCPM Talker preserves its
@@ -2313,9 +2522,23 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         Discards the last sampled output token from the prior input chunk at
         stage 0.
+
+        Returns whether the update was applied, per the pinned upstream
+        contract: ``_handle_stopped_request`` resumes a session only on a
+        truthy result and parks it (``WAITING_FOR_STREAMING_REQ``) otherwise.
+        Every replacement path here ends with the session re-entering
+        admission, so it reports True; an overflow reports False and is
+        finished by ``_handle_stopped_request``'s overflow guard. An update
+        upstream's own ``max_model_len`` guard drops also reports False, but
+        leaves the session alive (``dropped_streaming_updates``): its
+        provisional token state is rolled back and its empty reply is frozen
+        at the rejection.
         """
         req_id = session.request_id
-        set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
+        perf_chunk = perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None))
+        # Kept so an update upstream drops can hand the snapshot back to the
+        # turn it interrupted.
+        prior_prompt_len_snapshot = self._new_prompt_len_snapshot.get(req_id)
         self._new_prompt_len_snapshot[req_id] = len(update.prompt_token_ids)
         outstanding_async_tokens = getattr(session, "num_output_placeholders", 0)
         # Use the same confirmed span that upstream preserves when extending
@@ -2347,6 +2570,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             session.async_tokens_to_discard = 1
             session.num_computed_tokens -= session.num_output_placeholders
             session.num_output_placeholders = 0
+            session.num_output_placeholder_steps = 0
         # Clear stale drafts unconditionally, not only under
         # async scheduling. With async off -- which the K-step vehicle
         # requires -- a draft proposed before the segment boundary survived
@@ -2361,28 +2585,73 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             getattr(update, "model_intermediate_buffer", None),
             getattr(update, "additional_information", None),
         )
-        if self.chunk_transfer_adapter and self.chunk_transfer_adapter.receives_chunks:
-            self.chunk_transfer_adapter.requests_num_chunks_sent.pop(session.external_req_id, None)
-            if stage_id != 0:
-                session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
-                # Downstream async-chunk stages receive real payloads from the
-                # connector. This update only resumes polling for the next segment.
-                self.chunk_transfer_adapter.segment_finished_requests.discard(session.request_id)
-                # Do not replace prompt/additional_information here; the next
-                # upstream chunk will populate them in chunk transfer adapter.
-                session.arrival_time = update.arrival_time
-                session.sampling_params = update.sampling_params
-                if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                    self.num_waiting_for_streaming_input -= 1
-                session.status = RequestStatus.WAITING
-                self.deferred_waiting.discard(session)
-                if session in self.kv_holding_waiting:
-                    self.kv_holding_waiting.remove_requests((session,))
-                    self._enqueue_waiting_request(session)
+        upd_buf = update_infos[0]
+        from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
 
-                if self.log_stats:
-                    session.record_event(EngineCoreEventType.QUEUED)
-                return
+        is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True)
+        session._is_interruption_barrier = is_upd_interruption
+        if is_upd_interruption:
+            queued_barriers = int(getattr(session, "_queued_interruption_barriers", 0) or 0)
+            session._queued_interruption_barriers = max(0, queued_barriers - 1)
+        # Hybrid (KV + GDN/Mamba) state checkpoint directives on streaming updates.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        pending_save = None
+        if ckpt_coord is not None:
+            from vllm_omni.core.sched.hybrid_checkpoint import (
+                DeferredCheckpointRestore,
+                extract_checkpoint_directive,
+            )
+
+            for info in update_infos:
+                save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
+                if save_tag is None and restore_tag is None and not pause_park:
+                    continue
+                update_mm_features = getattr(update, "mm_features", None)
+                caller_owns_free = RequestStatus.is_finished(session.status)
+                parked_by_update = False
+                if pause_park:
+                    was_parked = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                    quiescent_now = ckpt_coord.request_pause_and_park(session, discard_uncommitted=True)
+                    if quiescent_now:
+                        if not was_parked:
+                            self.num_waiting_for_streaming_input += 1
+                            parked_by_update = True
+                    elif restore_tag is not None:
+                        # Tick 1 of 2-tick protocol: let the <=1 in-flight step drain
+                        # in update_from_output() before atomically restoring on Tick 2.
+                        ckpt_coord.defer_restore(
+                            req_id,
+                            DeferredCheckpointRestore(
+                                tag=restore_tag,
+                                expected_generation=expected_gen,
+                                save_tag_after=save_tag,
+                                encoder_cursor=enc_cursor,
+                                new_prompt_token_ids=list(update.prompt_token_ids),
+                                new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                arrival_time=update.arrival_time,
+                                sampling_params=update.sampling_params,
+                                perf_chunk=perf_chunk,
+                            ),
+                        )
+                        return False
+                if restore_tag is not None:
+                    return self._apply_hybrid_checkpoint_restore(
+                        session,
+                        restore_tag=restore_tag,
+                        expected_gen=expected_gen,
+                        save_tag=save_tag,
+                        enc_cursor=enc_cursor,
+                        new_prompt_token_ids=update.prompt_token_ids,
+                        new_mm_features=update_mm_features,
+                        arrival_time=update.arrival_time,
+                        sampling_params=update.sampling_params,
+                        perf_chunk=perf_chunk,
+                        caller_owns_free=caller_owns_free,
+                        undo_park_count=parked_by_update,
+                    )
+                if save_tag is not None:
+                    pending_save = (save_tag, enc_cursor)
+                break
         if self._window_policy is not None:
             replacement_len = self._window_policy.prepare_append(
                 self,
@@ -2392,11 +2661,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 completed_terminator=completed_terminator,
             )
             if replacement_len is not None:
+                # The rebuilt prompt is bounded by the client's window settings,
+                # not by the model, so it needs the same max_model_len check as
+                # a plain extension. The policy replaces the whole prompt, so the
+                # replacement length is the projection, not the session's current
+                # prompt plus an extension.
                 if self._streaming_update_overflows(session, update, projected_len=replacement_len):
-                    return
+                    return False
                 self._release_replaced_streaming_prompt_cache(session)
                 self._replace_streaming_session(session, update)
-                return
+                set_request_perf_chunk(session, perf_chunk)
+                return True
         streaming_prompt_payload = next(
             (
                 info
@@ -2407,35 +2682,27 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             ),
             None,
         )
-        chunk_transfer_adapter = self.chunk_transfer_adapter
-        update_streaming_prompt = getattr(
-            chunk_transfer_adapter,
-            "update_streaming_prompt_for_condition",
-            None,
-        )
-        native_prompt = bool(getattr(self, "_native_data_plane", False))
-        if (
-            stage_id != 0
-            and streaming_prompt_payload is not None
-            and (callable(update_streaming_prompt) or native_prompt)
-        ):
+        if stage_id != 0 and streaming_prompt_payload is not None and self._native_data_plane:
             mm_feature_base = session.num_computed_tokens
             try:
-                if callable(update_streaming_prompt):
-                    replaced = update_streaming_prompt(streaming_prompt_payload, session, update_prompt=True)
-                else:
-                    replaced = self._update_native_streaming_prompt(session, streaming_prompt_payload)
+                replaced = self._update_native_streaming_prompt(session, streaming_prompt_payload)
             except ValueError as exc:
                 # This streaming update has already been dequeued. Report the
                 # permanent contract failure so the next scheduling pass
                 # finishes only this request instead of crashing EngineCore.
-                if chunk_transfer_adapter is not None:
-                    chunk_transfer_adapter.record_receive_failure(req_id, str(exc))
-                else:
-                    self._streaming_context_overflow[req_id] = (session.client_index, str(exc))
-                    if not session.is_finished():
-                        self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
-                return
+                self._streaming_context_overflow[req_id] = (session.client_index, str(exc))
+                if not session.is_finished():
+                    self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
+                # The failure is terminal for the session. Upstream's drain
+                # tries the next queued entry after a False verdict, which
+                # would resume a request that is about to be failed, so
+                # discard the pending turns as a context overflow does.
+                # Queue only: the free stays with whichever path above (or
+                # the ``_handle_stopped_request`` caller) already owns it.
+                pending_updates = getattr(session, "streaming_queue", None)
+                if pending_updates is not None:
+                    pending_updates.clear()
+                return False
             if replaced is not None:
                 if replaced:
                     # The window recipe needs the old prompt and confirmed
@@ -2456,26 +2723,82 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                             )
                         session.mm_features.extend(update.mm_features)
                 self._finish_streaming_session_update(session, update)
-                return
+                set_request_perf_chunk(session, perf_chunk)
+                return True
         if _streaming_update_replaces_prompt(update_infos):
             self._release_replaced_streaming_prompt_cache(session)
             self._replace_streaming_session(session, update)
-            return
+            set_request_perf_chunk(session, perf_chunk)
+            return True
         if self._streaming_update_overflows(session, update):
-            return
+            return False
         session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
         # The pin truncates at ``num_tokens - 1`` and asserts that
         # ``num_computed_tokens`` does not pass that index. Omni still keeps
         # every computed token: when the computed span already includes the
         # final token, append a sentinel so the truncation drops the copy
         # and the ``hash_block_size`` slice stays in range.
+        # Both adjustments are provisional: upstream runs its own
+        # ``max_model_len`` guard before it truncates, so a dropped update
+        # never consumes them.
+        prior_num_computed_tokens = session.num_computed_tokens
+        sentinel_appended = False
         if session.num_computed_tokens >= session.num_tokens and session._all_token_ids:
             session._all_token_ids.append(session._all_token_ids[-1])
+            sentinel_appended = True
         if session.num_tokens > 0 and session.num_computed_tokens > session.num_tokens - 1:
             session.num_computed_tokens = session.num_tokens - 1
-        super()._update_request_as_session(session, update)
+        applied = super()._update_request_as_session(session, update)
+        if not applied:
+            # Dropped by upstream, session kept alive. Undo the provisional
+            # token/computed state so the sentinel does not survive as a
+            # phantom output token, and leave the active turn's
+            # ``model_intermediate_buffer`` and prompt-length snapshot alone.
+            if sentinel_appended:
+                session._all_token_ids.pop()
+            session.num_computed_tokens = prior_num_computed_tokens
+            if prior_prompt_len_snapshot is None:
+                self._new_prompt_len_snapshot.pop(req_id, None)
+            else:
+                self._new_prompt_len_snapshot[req_id] = prior_prompt_len_snapshot
+            self._snapshot_dropped_streaming_update_reply(session)
+            return False
+        if pending_save is not None and ckpt_coord is not None:
+            ckpt_coord.arm_save(req_id, tag=pending_save[0], encoder_cursor=pending_save[1])
         if hasattr(update, "model_intermediate_buffer"):
             session.model_intermediate_buffer = update.model_intermediate_buffer
+        # Stage 0 extends the prompt through upstream's body; propagate its
+        # applied/dropped verdict for the pinned _handle_stopped_request loop.
+        set_request_perf_chunk(session, perf_chunk)
+        return True
+
+    def _snapshot_dropped_streaming_update_reply(self, session: Request) -> None:
+        """Freeze the empty LENGTH reply of an update upstream just dropped.
+
+        The reply is emitted later, from ``update_from_output``. By then a
+        following queued update may have been applied to the same session,
+        moving its segment generation and recording that update's events.
+        Fix the routing metadata now and leave the session's event list to
+        the turns that own it (upstream's dropped reply carries no events
+        either).
+        """
+        replies = getattr(self, "_dropped_streaming_update_replies", None)
+        if replies is None:
+            replies = self._dropped_streaming_update_replies = []
+        replies.append(
+            (
+                session,
+                session.client_index,
+                OmniEngineCoreOutput(
+                    request_id=session.request_id,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.LENGTH,
+                    trace_headers=session.trace_headers,
+                    is_segment_finished=True,
+                    segment_generation=_segment_generation_of(session),
+                ),
+            )
+        )
 
     def _update_native_streaming_prompt(self, session: Request, payload: dict[str, Any]) -> bool | None:
         """Delegate streaming prompt policy to the stage's payload processor."""
@@ -2556,6 +2879,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflowed is None:
             overflowed = self._overflowed_streaming_requests = set()
         overflowed.add(session.request_id)
+        # The upstream drain tries subsequent entries after a rejected update.
+        # An Omni context overflow ends the session, discarding pending turns.
+        if session.streaming_queue is not None:
+            session.streaming_queue.clear()
 
     def _minicpmo45_terminal_rows_enabled(self) -> bool:
         """Ordinary-turn MiniCPM-o Thinker on MRv2 with a full-payload handoff."""
@@ -2566,7 +2893,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
                 and getattr(model, "model_stage", None) == "llm"
                 and getattr(model, "session_mode", "turn") == "turn"
-                and getattr(self, "use_v2_model_runner", False)
                 and not getattr(model, "async_chunk", False)
             )
         return cache
@@ -2733,28 +3059,50 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if ends_with_own_row(emitted, terminal.position, terminal.token_id):
             terminal.row_emitted = True
 
-    def _handle_stopped_request(self, request: Request) -> bool:
-        """Keep terminal sessions out of the admission queue after overflow.
+    def _is_duplex_stage0(self) -> bool:
+        """Whether this scheduler is stage 0 of a duplex deployment."""
+        config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        if getattr(config, "session_mode", "turn") != "duplex":
+            return False
+        return getattr(config, "stage_id", 0) == 0
 
-        Upstream can report a finished update as resumed."""
+    def _duplex_stage0_parked_headroom(self) -> int:
+        """Parked duplex stage-0 sessions to leave out of this step's admission count.
+
+        Upstream adds ``num_waiting_for_streaming_input`` to ``len(running)``
+        before comparing with ``max_num_active_reqs``, because a parked request
+        keeps its model-runner row. On duplex stage 0 a park lists the request in
+        ``reset_preempted_req_ids`` instead: the runner frees the row before its
+        next add while the scheduler keeps the KV blocks, and the session's next
+        input re-adds it through ``scheduled_new_reqs``. Applied once to the
+        base active-request cap inside ``_begin_seeded_isolation`` before the
+        seeded-solo ``min(...)`` so parked sessions are never counted twice.
+        """
+        if not self._is_duplex_stage0():
+            return 0
+        return int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+
+    def _handle_stopped_request(self, request: Request) -> bool:
+        """Keep terminal sessions out of admission after context overflow."""
+        overflow = getattr(self, "_streaming_context_overflow", None)
+        if overflow and request.request_id in overflow:
+            self._finish_overflowed_streaming_session(request)
+            return True
         if self._resume_native_chunk_receiver(request):
             return False
         finished = super()._handle_stopped_request(request)
-        if finished:
-            return True
         overflow = getattr(self, "_streaming_context_overflow", None)
         if overflow and request.request_id in overflow:
-            # Whether the overflow was recorded by this call's queued update or
-            # earlier makes no difference: a session in the overflow map is
-            # terminal. Baseline upstream enqueued before returning; this pin
-            # does not, but a prior admission must still be taken back out.
             self._finish_overflowed_streaming_session(request)
             return True
-        # Baseline ``Scheduler._handle_stopped_request`` enqueued here. The pin
-        # moved that enqueue into ``update_from_output``, which omni replaces.
-        # Direct callers still need the request in a waiting queue.
-        self._enqueue_waiting_request(request)
-        return False
+        if not finished:
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+                self.reset_preempted_req_ids.add(request.request_id)
+            if request not in self.waiting:
+                # This path admits resumed sessions because Omni overrides the
+                # upstream update_from_output path that normally does so.
+                self._enqueue_waiting_request(request)
+        return finished
 
     def _finish_overflowed_streaming_session(self, request: Request) -> None:
         """Take a terminal session back out of admission.
@@ -2793,6 +3141,34 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             )
         overflow.clear()
 
+    def _emit_dropped_streaming_update_outputs(self, outputs: dict[int, list[EngineCoreOutput]]) -> set[int]:
+        """Emit frozen empty replies and keep them out of token coalescing."""
+        reply_ids: set[int] = set()
+        replies = getattr(self, "_dropped_streaming_update_replies", None)
+        if replies:
+            for request, client_index, reply in replies:
+                if not request.is_finished():
+                    outputs.setdefault(client_index, []).append(reply)
+                    reply_ids.add(id(reply))
+            replies.clear()
+
+        # The upstream queue owns scheduler liveness until all replies drain.
+        dropped = getattr(self, "dropped_streaming_updates", None)
+        if dropped:
+            dropped.clear()
+        return reply_ids
+
+    def _scheduler_reserved_blocks(self, request: Request) -> int:
+        """Per-request term of vLLM's ``_inflight_prefill_reserved_blocks`` (the async-load ``reserved_blocks``).
+
+        Must match it: a parked async KV load's cached reservation, or the blocks an
+        in-flight prefill still needs, both including speculative-decode slots.
+        """
+        parked = self._parked_reservations.get(request)
+        if parked is not None:
+            return parked
+        return self._request_remaining_blocks(request) if request in self._inflight_prefills else 0
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -2808,6 +3184,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         streams = getattr(self, "_model_input_streams", None)
         if streams is not None:
             streams.pop(request.request_id, None)
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.on_free(request)
+        if getattr(self, "_parked_reservations", None):
+            self._unreserve_parked(request)
+        if getattr(self, "_kv_fetch_stages", None):
+            self._set_kv_fetch_stage(request, None)
 
         # [Upstream compat] Discard request from in-flight prefills set added
         # upstream for routed-experts in-flight reservation tracking.
@@ -2873,14 +3255,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             ):
                 self._dtps.register_finished_downstream(request_id)
 
-        if (
-            getattr(self, "num_spec_tokens", 0) > 0
-            and not self.use_v2_model_runner
-            and not self.vllm_config.model_config.async_chunk
-        ):
-            # Worker histories can contain post-stop verifier samples or async
-            # placeholders. Preserve the scheduler's final history before free.
-            self._finished_req_output_token_ids[request_id] = list(request.output_token_ids)
         self._new_prompt_len_snapshot.pop(request_id, None)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
@@ -2951,6 +3325,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     return kv_xfer_params, ec_xfer_params
 
             # 3. Standard Freeing
+            if connector_delay_free_blocks:
+                # Upstream _free_request: blocks held for a connector send keep
+                # workers polling for the finished transfer; _free_blocks
+                # discards the id once the blocks are released.
+                self._kv_transfer_req_ids.add(request_id)
             delay_free_blocks |= connector_delay_free_blocks
             if not delay_free_blocks:
                 self._free_blocks(request)
@@ -2961,10 +3340,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # flags through _omni_final_stage_flags(), which re-caches them.
             self._omits_kv_transfer_cache.pop(request_id, None)
             self._free_input_coordinator_request(request_id)
-            # Normal completion runs through here, not finish_requests()
-            # (the abort path) -- see vllm-project/vllm-omni#5349.
-            if self.chunk_transfer_adapter is not None:
-                self.chunk_transfer_adapter.cleanup_receiver(request_id)
 
     def _mark_request_for_kv_transfer(self, req_id: str, seq_len: int) -> None:
         """Mark a request as needing KV cache transfer when it finishes."""

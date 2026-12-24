@@ -105,11 +105,7 @@ def dockerfile_instruction_tokens(text: str) -> list[tuple[int, str]]:
             continue
         start = i + 1
         logical = raw
-        while (
-            logical.rstrip().endswith("\\")
-            and not _HEREDOC.search(logical)
-            and i + 1 < len(lines)
-        ):
+        while logical.rstrip().endswith("\\") and not _HEREDOC.search(logical) and i + 1 < len(lines):
             i += 1
             logical += "\n" + lines[i]
         token = stripped.split()[0]

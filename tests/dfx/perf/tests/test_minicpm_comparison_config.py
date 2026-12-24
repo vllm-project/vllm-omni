@@ -114,4 +114,3 @@ def test_stage_capacity_and_index_drift_require_review(recipe, change):
     path.write_text(yaml.safe_dump(deploy))
     with pytest.raises(ValueError, match="MiniCPM"):
         workload(recipe)
-

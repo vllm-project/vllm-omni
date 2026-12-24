@@ -179,6 +179,15 @@ class StageEngineCoreProc(EngineCoreProc):
         config = self.vllm_config.model_config
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
+        self._early_input_prefetch = None
+        if isinstance(self.model_executor, UniProcExecutor):
+            worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
+            model = getattr(getattr(worker, "model_runner", None), "model", None)
+            self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            input_ready = getattr(model, "input_ready", None)
+            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
+                self.scheduler.input_ready = input_ready
+                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -251,21 +260,11 @@ class StageEngineCoreProc(EngineCoreProc):
         Invoked over the UTILITY channel by the orchestrator once every stage
         has finished with the request. Idempotent and safe for unknown ids.
         """
-        adapter = getattr(getattr(self, "scheduler", None), "chunk_transfer_adapter", None)
-        if adapter is None:
-            # The MRv2 native data plane sends from the runner, not the scheduler.
-            if request_ids and getattr(self.scheduler, "_native_data_plane", False):
-                try:
-                    self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
-                except Exception as e:
-                    # A failed release leaks the requests' SHM segments.
-                    logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
-            return
-        for request_id in request_ids or ():
+        if request_ids and getattr(self.scheduler, "_native_data_plane", False):
             try:
-                adapter.release_shm_resources(request_id)
+                self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
             except Exception as e:
-                logger.debug("omni_release_request_resources(%s) failed: %s", request_id, e)
+                logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
 
     def preprocess_add_request(self, request: OmniEngineCoreRequest) -> tuple[Any, int]:
         """Preserve omni payloads when vLLM builds its scheduler request."""
@@ -281,6 +280,13 @@ class StageEngineCoreProc(EngineCoreProc):
             extra_args = getattr(getattr(request, "sampling_params", None), "extra_args", None)
             return_hidden_states = bool(isinstance(extra_args, dict) and extra_args.get("return_hidden_states"))
         scheduler_request.return_hidden_states = return_hidden_states
+        prefetch = getattr(self, "_early_input_prefetch", None)
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if callable(prefetch) and isinstance(buffer, dict):
+            try:
+                prefetch(buffer)
+            except Exception:  # noqa: BLE001
+                logger.debug("Native input prefetch failed for %s", request.request_id, exc_info=True)
         return scheduler_request, current_wave
 
     def omni_update_dit_load(self, dit_load: dict) -> None:
@@ -381,13 +387,16 @@ class StageEngineCoreProc(EngineCoreProc):
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
             connector = getattr(model_config, "stage_connector_config", None) or {}
+            connector_extra = connector.get("extra", {})
             if (
                 int(omni_replica_id) == 0
                 and getattr(model_config, "model_stage", None) == "code2wav"
-                and connector.get("extra", {}).get("minicpmo_code2wav_sync_primary", False)
+                and connector_extra.get(
+                    "code2wav_primary_sync_scheduling", connector_extra.get("minicpmo_code2wav_sync_primary", False)
+                )
             ):
                 vllm_config.scheduler_config.async_scheduling = False
-                logger.info("MiniCPM-o primary Code2Wav uses synchronous EngineCore scheduling")
+                logger.info("Primary Code2Wav uses synchronous EngineCore scheduling")
 
             # Patch the decoder type so process_input_sockets (started
             # during __init__) decodes OmniEngineCoreRequest (which

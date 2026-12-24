@@ -38,7 +38,7 @@ RUN command -v sglang && sglang serve --help >/dev/null \
 # client lives in its own venv and does not replace the official sglang binary.
 # Custom JSONL (MiniMax-H3 T2VA) goes through upstream CustomDataset, which
 # reads rows with pandas from the bench extra. Plain vllm omits that extra.
-ARG VLLM_VERSION=0.34.0
+ARG VLLM_VERSION=0.35.0
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
 WORKDIR /opt/vllm-omni

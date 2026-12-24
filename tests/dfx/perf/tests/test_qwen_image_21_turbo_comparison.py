@@ -14,8 +14,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json"
 ADAPTERS = {
-    "1024x1024_t2i": ROOT / "tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json",
-    "1024x1024_edit_1img": ROOT / "tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json",
+    "1024x1024_t2i_steps8": ROOT / "tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json",
+    "1024x1024_edit_1img_steps8": ROOT / "tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json",
 }
 
 
@@ -28,7 +28,7 @@ def test_official_source_keeps_h100_and_a3_rows():
     }
 
 
-@pytest.mark.parametrize("workload", ["1024x1024_t2i", "1024x1024_edit_1img"])
+@pytest.mark.parametrize("workload", ["1024x1024_t2i_steps8", "1024x1024_edit_1img_steps8"])
 def test_h100_adapter_keeps_official_workload(workload):
     case = resolve_comparison_config(ADAPTERS[workload], repo_root=ROOT)[0]
     params = case["benchmark_params"][0]
@@ -53,7 +53,7 @@ def test_h100_adapter_keeps_official_workload(workload):
     assert "baseline" not in params
     assert "SEED_TTS_SIM_EVAL" not in json.dumps(case)
     assert "wer" not in json.dumps(params).lower()
-    if workload == "1024x1024_t2i":
+    if workload == "1024x1024_t2i_steps8":
         assert params["dataset_name"] == "random"
         assert params["endpoint"] == "/v1/images/generations"
     else:

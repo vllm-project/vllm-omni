@@ -313,6 +313,18 @@ def _resolve_model_tokenizer_paths(model: str, engine_args: dict[str, Any]) -> s
         model = os.path.join(resolved_base, model_subdir)
         logger.info("[stage_init] Using model subdirectory: %s", model)
 
+    # Resolve relative speculative_config.model subdirectories (e.g. "drafter") against resolved_base.
+    spec_cfg = engine_args.get("speculative_config")
+    if isinstance(spec_cfg, dict) and isinstance(spec_cfg.get("model"), str):
+        spec_model = spec_cfg["model"]
+        if not os.path.isabs(spec_model) and not os.path.exists(spec_model):
+            candidate = os.path.join(resolved_base, spec_model)
+            if os.path.isdir(candidate):
+                spec_cfg = dict(spec_cfg)
+                spec_cfg["model"] = candidate
+                engine_args["speculative_config"] = spec_cfg
+                logger.info("[stage_init] Resolved speculative_config.model subdirectory: %s", candidate)
+
     if tokenizer_subdir is not None:
         tokenizer_path = os.path.join(tokenizer_base, tokenizer_subdir) if tokenizer_subdir else tokenizer_base
         engine_args["tokenizer"] = tokenizer_path
@@ -687,11 +699,7 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
 
     model_stage = engine_args.get("model_stage")
-    mrv2_unsupported_sampling_params = (
-        tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
-        if _get_attr_or_item(engine_args, "use_v2_model_runner", False)
-        else ()
-    )
+    mrv2_unsupported_sampling_params = tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
 
     if stage_type == "diffusion":
         return StageMetadata(
@@ -760,7 +768,22 @@ def extract_stage_metadata_from_omni_stage_config(
         )
     else:
         sampling_params_cls = SamplingParams if stage_type == "llm" else OmniDiffusionSamplingParams
-        sampling_params = sampling_params_cls(**(stage_config.model_config.default_sampling_params or {}))
+        default_params = stage_config.model_config.default_sampling_params or {}
+        # Pipeline stop spans are trusted server config and wide by design; raise
+        # upstream's request cap (VLLM_MAX_STOP_TOKEN_IDS) to fit the deploy defaults.
+        required_stop_ids = len(default_params.get("stop_token_ids") or [])
+        try:
+            stop_ids_cap = int(os.environ.get("VLLM_MAX_STOP_TOKEN_IDS", "128"))
+        except ValueError:
+            stop_ids_cap = 128
+        if required_stop_ids > stop_ids_cap:
+            os.environ["VLLM_MAX_STOP_TOKEN_IDS"] = str(required_stop_ids)
+            logger.debug(
+                "Auto-set VLLM_MAX_STOP_TOKEN_IDS=%d for stage %s (pipeline stop ids).",
+                required_stop_ids,
+                stage_config.stage_id,
+            )
+        sampling_params = sampling_params_cls(**default_params)
     custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func)
 
     if stage_type == "diffusion":
@@ -779,11 +802,7 @@ def extract_stage_metadata_from_omni_stage_config(
             runtime_cfg=stage_config.runtime_config,
             prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
             cfg_kv_collect_func=_resolve_omni_metadata_hook(stage_config.cfg_kv_collect_func),
-            mrv2_unsupported_sampling_params=(
-                tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
-                if stage_config.model_config.use_v2_model_runner
-                else ()
-            ),
+            mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
         )
 
     return StageMetadata(
@@ -802,11 +821,7 @@ def extract_stage_metadata_from_omni_stage_config(
         prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
         prompt_expand_func=_resolve_omni_metadata_hook(stage_config.prompt_expand_func),
         async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
-        mrv2_unsupported_sampling_params=(
-            tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
-            if stage_config.model_config.use_v2_model_runner
-            else ()
-        ),
+        mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
     )
 
 
@@ -1647,7 +1662,6 @@ def build_vllm_config(
     vllm_wm_config = to_vllm_watermark_config(
         watermark_config,
         stage_config.final_output_type,
-        omni_engine_args.use_v2_model_runner,
     )
     if vllm_wm_config is not None:
         omni_engine_args.watermark_config = vllm_wm_config
@@ -2078,8 +2092,26 @@ def get_stage_connector_spec(
     omni_transfer_config: Any,
     stage_id: int,
     async_chunk: bool,
+    *,
+    stage_config: Any = None,
+    local_stages: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Return the first connector spec for a stage data-plane edge."""
+    spec = _get_stage_edge_spec(omni_transfer_config, stage_id)
+    hook = _resolve_omni_metadata_hook(stage_pipeline_hook(stage_config, "first_frame_connector_spec_func"))
+    if hook is None:
+        return spec
+    return hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(omni_transfer_config, sid))
+
+
+def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
+    """Return a pipeline-declared hook path for a structured or legacy stage config."""
+    if isinstance(stage_config, BaseVllmOmniStageConfig):
+        return getattr(stage_config.stage_pipeline_config, name, None)
+    return _get_attr_or_item(stage_config, name) if stage_config is not None else None
+
+
+def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors import get_stage_connector_config
 
     stage_connectors_cfg = get_stage_connector_config(omni_transfer_config, stage_id)

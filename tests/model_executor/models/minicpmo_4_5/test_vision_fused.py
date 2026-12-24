@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Fused packed SigLIP layers match the eager packed encode; prefetched frames serve only their own append."""
 
+import contextlib
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -143,3 +145,38 @@ def test_packed_vision_adapter_protocol() -> None:
 )
 def test_vision_encode_paths(overrides, encoder_graphs, expected) -> None:
     assert _vision_encode_paths(SimpleNamespace(**overrides), encoder_graphs=encoder_graphs) == expected
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_vision_graph_capture_pauses_gc(monkeypatch, mocker, fail: bool) -> None:
+    gc_states: list[bool] = []
+
+    class _FakeManager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def capture(self, graph_pool=None):
+            gc_states.append(gc.isenabled())
+            if fail:
+                raise RuntimeError("capture boom")
+
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(vision_fused.current_platform, "get_global_graph_pool", lambda: "pool")
+    monkeypatch.setattr(vision_fused, "EncoderCudaGraphManager", _FakeManager)
+
+    encoder = vision_fused.VisionGraphEncoder(mocker.Mock(), mocker.Mock())
+    monkeypatch.setattr(encoder, "_run", lambda pixels, runs: torch.zeros(1, 4, 8))
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        manager = encoder._capture((2, 2, 1), torch.zeros(1, 3, 2, 8))
+        gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert gc_states == [False]
+    assert gc_after
+    assert (manager is None) is fail

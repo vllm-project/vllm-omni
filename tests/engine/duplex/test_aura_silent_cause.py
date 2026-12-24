@@ -22,6 +22,7 @@ from vllm_omni.engine.duplex.session.context import DuplexRunState, DuplexSessio
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestratorRequestState
 from vllm_omni.model_executor.models.aura_omni.duplex.data_plane import AuraDataPlaneSession
 from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
@@ -54,6 +55,9 @@ class _StagePort:
 class _Manager:
     stage_request_id = staticmethod(DuplexSessionManager.stage_request_id)
     runtime_config = DuplexSessionRuntimeConfig()
+
+    def __init__(self) -> None:
+        self.weight_sync_fence = DuplexWeightSyncFence()
 
     def ensure_stage_request(self, session, *, stage_id: int, fence, final_stage_id: int | None = None):
         request_id = self.stage_request_id(
@@ -269,9 +273,11 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
     channel._ctx.plugin.function_call_releases_turn = lambda model_result: False
     captured: dict[str, object] = {}
 
-    async def _expose(function_call, response_id=None):
+    async def _expose(function_call, *, response_id=None, model_turn_id=None, request_id=None):
+        captured["request_id"] = request_id
         captured["response_id"] = response_id
         captured["call_id"] = function_call["call_id"]
+        captured["model_turn_id"] = model_turn_id
 
     channel._expose_function_call = _expose
     await channel._send_one_model_output_event(
@@ -281,8 +287,10 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
             "aura_tool_call_ends_turn": False,
         },
     )
+    assert captured["request_id"] == request_id
     assert captured["response_id"] == response_id
     assert captured["call_id"] == "call_spoken"
+    assert captured["model_turn_id"] is None
 
 
 @pytest.mark.asyncio

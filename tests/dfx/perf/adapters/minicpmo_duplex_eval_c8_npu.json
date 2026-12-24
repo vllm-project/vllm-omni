@@ -58,26 +58,35 @@
   "benchmark_overrides": {
     "required_duplex_metrics": {
       "expected": [
+        "unit_lag_s",
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio"
       ],
-      "value": ["unit_lag_s", "duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"],
+      "value": [
+        "unit_lag_s",
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms"
+      ],
       "reason": "Require native unit receipts as on H100 and keep the existing A3 client RTF and latency checks."
     },
     "duplex_eval_evaluate": {
       "expected": true,
       "value": false,
       "reason": "The A3 comparison client uses CPU-only vLLM and cannot start an Ascend judge. Run the C8 workload for performance metrics only."
+    },
+    "extra_body": {
+      "expected": {
+        "unit_receipts": true
+      },
+      "value": {
+        "force_listen_count": 0
+      },
+      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
     }
   },
   "benchmark_additions": {
-    "extra_body": {
-      "value": {"force_listen_count": 0},
-      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
-    },
     "duplex_eval_protocol": {
       "value": "sglang-session",
       "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."

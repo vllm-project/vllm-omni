@@ -10,24 +10,24 @@ from pathlib import Path
 ADAPTER_LOGS = (
     (
         "            elif self.tail_cap_reached:\n",
-        '''                logger.warning(
+        """                logger.warning(
                     "MiniCPM response incomplete: cause=tail_budget response_id=%s input_unit=%s input_end=%s",
                     reply.response_id, input_unit_index, is_input_end,
                 )
-''',
+""",
     ),
     (
         "            elif is_speech_cut:\n",
-        '''                logger.warning(
+        """                logger.warning(
                     "MiniCPM response incomplete: cause=talker_cut response_id=%s input_unit=%s input_end=%s",
                     reply.response_id, input_unit_index, is_input_end,
                 )
-''',
+""",
     ),
     (
         "        try:\n            await super().process(\n"
         "                Unit(\n                    index=next_unit_index,",
-        '''        if self.output_converter.tail_cap_reached:
+        """        if self.output_converter.tail_cap_reached:
             logger.warning(
                 "MiniCPM tail exhausted: response_id=%s max_tail_units=%s "
                 "last_input_unit=%s completed_input_unit=%s",
@@ -36,12 +36,12 @@ ADAPTER_LOGS = (
                 last_input_unit_index,
                 reply.completed_input_unit_index if reply is not None else None,
             )
-''',
+""",
     ),
 )
 
 TALKER_TRIGGER = '        payload.data["is_speech_cut"] = is_turn_end and owes_speech\n'
-TALKER_LOG = '''        if payload.data["is_speech_cut"]:
+TALKER_LOG = """        if payload.data["is_speech_cut"]:
             import logging
 
             logging.getLogger(__name__).warning(
@@ -52,7 +52,7 @@ TALKER_LOG = '''        if payload.data["is_speech_cut"]:
                 request_data.max_new_tokens, state.drain_units_left,
                 bool(codec_tokens) and codec_tokens[-1] == self.model.codec_eos_id,
             )
-'''
+"""
 
 
 def install(directory: Path) -> dict[str, dict[str, str]]:

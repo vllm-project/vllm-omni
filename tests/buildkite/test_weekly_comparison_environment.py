@@ -174,9 +174,7 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
             metadata.write_text(json.dumps({"containerimage.digest": "sha256:" + "e" * 64}))
 
     monkeypatch.setattr(producer, "run", run)
-    monkeypatch.setattr(
-        producer.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
-    )
+    monkeypatch.setattr(producer.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
     environment = producer.build_environment(source)
     assert environment["installed_packages"]["sglang"] == packages
     assert environment["installed_packages"]["benchmark"] == packages
@@ -334,9 +332,7 @@ def test_weekly_pins_are_declared_at_first_use():
     apt = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "apt-get install" in body)
     ucx = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "openucx/ucx.git" in body)
     checkout = next(
-        i
-        for i, (op, body) in enumerate(deps)
-        if op == "RUN" and "sglang-omni.git" in body and "checkout" in body
+        i for i, (op, body) in enumerate(deps) if op == "RUN" and "sglang-omni.git" in body and "checkout" in body
     )
     audit = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "SGLANG_BASE_IMAGE" in body)
     install = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "qwen-tts==0.1.1" in body)
@@ -366,9 +362,7 @@ def test_weekly_pins_are_declared_at_first_use():
     diffusion_stage = _stages(diffusion)
     (diffusion_body,) = [body for body in diffusion_stage.values() if any(op == "RUN" for op, _ in body)]
     version_checks = [
-        i
-        for i, (op, body) in enumerate(diffusion_body)
-        if op == "RUN" and "sglang" in body and "vllm==" not in body
+        i for i, (op, body) in enumerate(diffusion_body) if op == "RUN" and "sglang" in body and "vllm==" not in body
     ]
     vllm_arg = next(
         i for i, (op, body) in enumerate(diffusion_body) if op == "ARG" and body.startswith("VLLM_VERSION=")

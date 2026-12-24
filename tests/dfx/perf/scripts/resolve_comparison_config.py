@@ -100,7 +100,9 @@ def _qwen_speech_projection(
         set(update) - {"enable_prefix_caching"} for update in updates.get("stages", {}).values()
     ):
         raise ValueError("Unsupported source stage update; review the adapter")
-    if "connectors" in cuda or "async_chunk" in cuda:
+    connector = cuda.get("connectors", {}).get("connector_of_shared_memory", {}).get("extra", {})
+    expected_ramp = [1, 2, 4, 8, 16, 25] if layout.endswith("-session") else None
+    if connector.get("codec_chunk_ramp", []) != expected_ramp or "async_chunk" in cuda:
         raise ValueError("Unsupported CUDA connector/async override; review the adapter")
     if sorted(stage["stage_id"] for stage in deploy["stages"]) != [0, 1, 2]:
         raise ValueError("Source stage topology changed; review the adapter")
@@ -120,9 +122,12 @@ def _qwen_speech_projection(
             **platform.get("default_sampling_params", {}),
         }
         stages.append(stage)
-    codec = deploy["connectors"]["connector_of_shared_memory"]["extra"]
+    codec = {**deploy["connectors"]["connector_of_shared_memory"]["extra"], **connector}
+    for stage in stages:
+        if isinstance(devices := stage.get("devices"), dict):
+            stage["devices"] = devices.get("cuda", devices.get("default"))
     actual = {
-        "model_runner": cuda.get("model_runner", updates.get("model_runner", deploy.get("model_runner"))),
+        "model_runner": cuda.get("model_runner", updates.get("model_runner", deploy.get("model_runner", "v2"))),
         "async_chunk": updates.get("async_chunk", deploy.get("async_chunk")),
         "stage_devices": [stage.get("devices") for stage in stages],
         "stage_replicas": [stage.get("num_replicas", 1) for stage in stages],
@@ -249,23 +254,19 @@ def _talker_sampling(stages: list[dict]) -> dict:
 
 def _qwen_duplex_projection(source: dict, chain: list[dict], target: dict, expected: dict, *, layout: str) -> dict:
     """Audit the duplex deploy chain, then the reused SGLang speech layout."""
-    if len(chain) != 3:
+    if len(chain) != 2:
         raise ValueError("Qwen duplex deploy chain changed; review the adapter")
-    duplex, codec, base = chain
-    if (
-        set(duplex) != {"base_config", "session_mode"}
-        or duplex.get("base_config") != "qwen3_omni_moe_codec.yaml"
-        or duplex.get("session_mode") != "duplex"
-    ):
+    duplex, base = chain
+    if duplex.get("base_config") != "qwen3_omni_moe.yaml" or duplex.get("session_mode") != "duplex":
         raise ValueError("Qwen duplex overlay changed; review the adapter")
-    codec_extra = codec.get("connectors", {}).get("connector_of_shared_memory", {}).get("extra", {})
-    if (
-        codec.get("base_config") != "qwen3_omni_moe.yaml"
-        or codec.get("stages") != [{"stage_id": 0, "enable_prefix_caching": False}]
-        or codec.get("platforms", {}).get("npu", {}).get("model_runner") != "v1"
-        or codec_extra.get("codec_chunk_ramp") != [1, 2, 4, 8, 16, 25]
-    ):
-        raise ValueError("Qwen duplex codec parent changed; review the adapter")
+    base = copy.deepcopy(base)
+    for stage in duplex["stages"]:
+        _stage(base, stage["stage_id"]).update(stage)
+    cuda = base["platforms"]["cuda"]
+    overlay = duplex["platforms"]["cuda"]
+    for stage in overlay["stages"]:
+        _stage(cuda, stage["stage_id"]).update(stage)
+    cuda["connectors"] = overlay["connectors"]
     updates = source["server_params"].get("update", {})
     if updates != expected["update"] or source["server_params"].get("delete"):
         raise ValueError("Qwen duplex source deployment settings changed")
@@ -312,7 +313,7 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
     cuda_stages = deploy.get("platforms", {}).get("cuda", {}).get("stages", [])
     if [stage.get("stage_id") for stage in cuda_stages] != [0, 1, 2]:
         raise ValueError("MiniCPM source stage topology changed")
-    if [stage.get("max_num_seqs") for stage in cuda_stages] != [None, None, 8]:
+    if [stage.get("max_num_seqs") for stage in cuda_stages] != [64, 64, 64]:
         raise ValueError("MiniCPM CUDA stage capacity changed")
     stages = _merged_minicpm_stages(deploy, updates)
     devices = [stage.get("devices") for stage in stages]

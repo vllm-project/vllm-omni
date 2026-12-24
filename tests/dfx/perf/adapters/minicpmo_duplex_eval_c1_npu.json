@@ -42,21 +42,20 @@
     "required_duplex_metrics": {
       "expected": [
         "unit_lag_s",
+        "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio"
       ],
       "value": [
         "unit_lag_s",
-        "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms"
+        "duplex_client_ttfp_ms"
       ],
       "reason": "Compare native unit completion lag on both backends. Busy RTF remains a vLLM-only diagnostic."
     },
     "extra_body": {
       "expected": {
-        "clock": "input"
+        "unit_receipts": true
       },
       "value": {
         "force_listen_count": 0

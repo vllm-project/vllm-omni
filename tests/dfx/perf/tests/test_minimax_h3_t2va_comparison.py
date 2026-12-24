@@ -22,10 +22,10 @@ ASSET = ROOT / "tests/assets/minimax_h3/perf_t2va.jsonl"
 PIPELINE = ROOT / ".buildkite/cuda/test-sglang-omni.yml"
 
 
-def test_partial_hsdp_cases_are_present_and_the_asset_is_one_prompt():
+def test_50step_cases_are_present_and_the_asset_is_one_prompt():
     names = {case["test_name"] for case in json.loads(SOURCE.read_text())}
-    assert "test_minimax_h3_t2v_partial_hsdp_4gpu" in names
-    assert "test_minimax_h3_t2v_partial_hsdp_50step_4gpu" in names
+    assert "test_minimax_h3_t2v_50step_4gpu" in names
+    assert "test_minimax_h3_t2v_resident_50step_4npu_a3" in names
     row = json.loads(ASSET.read_text())
     assert row["prompt"].startswith("At night, while their owner sleeps")
 
@@ -88,11 +88,10 @@ def test_npu_candidate_keeps_the_official_request_and_measured_sglang_serve():
     source_case = next(
         item
         for item in json.loads(SOURCE.read_text())
-        if item["test_name"] == "test_minimax_h3_t2v_partial_hsdp_50step_4gpu"
+        if item["test_name"] == "test_minimax_h3_t2v_resident_50step_4npu_a3"
     )
-    assert "diffusion-offload-config" not in source_case["server_params"]["serve_args"]
-    assert source_case["server_params"]["serve_args"]["use-hsdp"] is True
-    assert "test_minimax_h3_t2v_resident_50step_4npu_a3" not in SOURCE.read_text()
+    assert not source_case["server_params"]["serve_args"].get("use-hsdp")
+    assert source_case["mark"][0]["hardware_marks"]["res"] == {"npu": "A3"}
     assert case["server_type"] == "sglang-diffusion"
     assert case["server_params"]["model"] == "MiniMaxAI/MiniMax-H3"
     assert case["mark"][0]["hardware_marks"] == {"res": {"npu": "A3"}, "num_cards": 4}
@@ -216,6 +215,9 @@ def test_npu_case_is_scheduled_on_the_a3_diffusion_image():
     assert 'version = stack["sglang-version"]' in image_builder
     assert "quay.io/ascend/sglang:main-cann9.0.0-910b" not in image_builder
     dockerfile = (ROOT / "docker/Dockerfile.sglang-diffusion-npu").read_text()
-    assert "lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b" in dockerfile
+    assert (
+        "lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b"
+        in dockerfile
+    )
     assert "import sglang.multimodal_gen" in dockerfile
     assert "910" not in dockerfile

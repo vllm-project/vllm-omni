@@ -137,6 +137,7 @@ MEDIAN_PEAK_MEMORY_MB = f"median_{PEAK_MEMORY_MB}"
 STD_PEAK_MEMORY_MB = f"std_{PEAK_MEMORY_MB}"
 PERCENTILES_PEAK_MEMORY_MB = f"percentiles_{PEAK_MEMORY_MB}"
 
+STAGE_ICL_MS = "stage_icl_ms"
 STAGE_DURATIONS_MEAN = "stage_durations_mean"
 STAGE_DURATIONS_P50 = "stage_durations_p50"
 STAGE_DURATIONS_P99 = "stage_durations_p99"
@@ -226,6 +227,19 @@ REALTIME_VAD_ACTIVE_SESSIONS = METRIC_PREFIX + "realtime_vad_active_sessions"
 REALTIME_VAD_INFERENCE_LATENCY_S = METRIC_PREFIX + "realtime_vad_inference_latency_s"
 REALTIME_VAD_ENDPOINT_DELAY_S = METRIC_PREFIX + "realtime_vad_endpoint_delay_s"
 REALTIME_VAD_ERRORS = METRIC_PREFIX + "realtime_vad_errors"
+
+HY_SIMULMT_QUEUE_S = METRIC_PREFIX + "hy_simulmt_queue_s"
+HY_SIMULMT_INFERENCE_S = METRIC_PREFIX + "hy_simulmt_inference_s"
+HY_SIMULMT_DELIVERY_S = METRIC_PREFIX + "hy_simulmt_delivery_s"
+HY_SIMULMT_SESSION_PENDING_HIGH_WATER = METRIC_PREFIX + "hy_simulmt_session_pending_high_water"
+HY_SIMULMT_WORK = METRIC_PREFIX + "hy_simulmt_work"
+
+# OpenAI Live (/v1/live/sessions) serving metrics.
+LIVE_ACTIVE_SESSIONS = METRIC_PREFIX + "live_active_sessions"
+LIVE_REJECTED_SESSIONS = METRIC_PREFIX + "live_rejected_sessions"
+LIVE_AUDIO_SECONDS = METRIC_PREFIX + "live_audio_seconds"
+LIVE_CONTEXT_TRIMS = METRIC_PREFIX + "live_context_trims"
+LIVE_ERRORS = METRIC_PREFIX + "live_errors"
 
 
 # ============================================================================

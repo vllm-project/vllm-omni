@@ -49,7 +49,6 @@ def test_minicpmo_a3_c8_uses_eight_sessions_and_client_metrics():
         "unit_lag_s",
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
     ]
 
 
@@ -184,7 +183,7 @@ def test_sampling_comes_from_effective_cuda_stage1_not_stage2(recipe):
     deploy = yaml.safe_load(path.read_text())
     deploy["stages"][1]["default_sampling_params"].update(seed=17, temperature=0.7, top_p=0.93)
     deploy["stages"][2]["default_sampling_params"]["top_p"] = 0.2
-    deploy["platforms"]["cuda"]["stages"].append({"stage_id": 1, "default_sampling_params": {"temperature": 0.6}})
+    deploy["platforms"]["cuda"]["stages"][1]["default_sampling_params"] = {"temperature": 0.6}
     path.write_text(yaml.safe_dump(deploy))
     extra = resolve(recipe)["benchmark_params"][0]["extra_body"]
     assert (extra["seed"], extra["talker_temperature"], extra["talker_top_p"]) == (17, 0.6, 0.93)

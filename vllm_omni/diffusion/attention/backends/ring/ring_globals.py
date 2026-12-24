@@ -3,9 +3,15 @@
 # Copyright (c) 2024, Jiarui Fang.
 # Adapted from https://github.com/feifeibear/long-context-attention
 
+import inspect
 import logging
+from collections.abc import Callable
 
 import torch
+
+from vllm_omni.platforms import current_omni_platform
+
+logger = logging.getLogger(__name__)
 
 # test if flash_attn (FA2) is available
 try:
@@ -46,6 +52,63 @@ fa3_fwd_func = None  # Low-level forward function (_flash_attn_forward)
 fa3_attn_func = None  # High-level attention function (flash_attn_func)
 # ``None`` means that the extension does not publish an architecture contract.
 FA3_SUPPORTED_CUDA_MAJORS: frozenset[int] | None = None
+HAS_PPU_FA3 = False
+IS_PPU = current_omni_platform.is_ppu()
+
+
+def _sail_fa3_forward(forward: Callable) -> Callable:
+    """Validate the installed forward call and adapt tuple windows to Ring's split interface."""
+    signature = inspect.signature(forward)
+    if "window_size" not in signature.parameters:
+        signature.bind(
+            None, None, None, softmax_scale=None, causal=False, window_size_left=-1, window_size_right=-1, softcap=0.0
+        )
+        return forward
+
+    # Ring only uses dense non-paged attention. Some SDK wrappers require
+    # these unused arguments explicitly, while others omit them altogether.
+    optional_names = (
+        "k_new",
+        "v_new",
+        "qv",
+        "out_" if "out_" in signature.parameters else "out",
+        "cu_seqlens_q",
+        "cu_seqlens_k",
+        "cu_seqlens_k_new",
+        "seqused_q",
+        "seqused_k",
+        "max_seqlen_q",
+        "max_seqlen_k",
+        "page_table",
+        "kv_batch_idx",
+        "leftpad_k",
+        "rotary_cos",
+        "rotary_sin",
+        "seqlens_rotary",
+        "q_descale",
+        "k_descale",
+        "v_descale",
+    )
+    accepts_kwargs = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
+    optional_kwargs = dict.fromkeys(name for name in optional_names if accepts_kwargs or name in signature.parameters)
+    signature.bind(
+        q=None, k=None, v=None, softmax_scale=None, causal=False, window_size=(-1, -1), softcap=0.0, **optional_kwargs
+    )
+
+    def tuple_window_forward(q, k, v, *, softmax_scale, causal, window_size_left, window_size_right, softcap):
+        return forward(
+            q=q,
+            k=k,
+            v=v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=(window_size_left, window_size_right),
+            softcap=softcap,
+            **optional_kwargs,
+        )
+
+    return tuple_window_forward
+
 
 # FA4 detection. The CuTe API returns LSE directly, so it can participate in
 # Ring Attention's numerically stable block-wise output accumulation.
@@ -65,22 +128,32 @@ except Exception:
 try:
     from flash_attn_interface import _flash_attn_forward as _fa3_fwd_func
     from flash_attn_interface import flash_attn_func as _fa3_attn_func
-
-    fa3_fwd_func = _fa3_fwd_func
-    fa3_attn_func = _fa3_attn_func
-    HAS_FA3 = True
-    # The source-build FA3 interface is the Hopper implementation. Importing
-    # its Python module on Blackwell does not imply that an SM10x kernel exists.
-    FA3_SUPPORTED_CUDA_MAJORS = frozenset({9})
-except (ImportError, ModuleNotFoundError):
-    pass
+except (ImportError, OSError, RuntimeError) as exc:
+    if IS_PPU:
+        logger.warning("SAIL Ring FA3 is unavailable. Check the SDK's flash-attn-3 package: %s", exc)
+    elif not isinstance(exc, ImportError):
+        raise
+else:
+    if IS_PPU:
+        try:
+            fa3_fwd_func = _sail_fa3_forward(_fa3_fwd_func)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            logger.warning("SAIL Ring FA3 has an unsupported forward signature: %s", exc)
+        else:
+            HAS_PPU_FA3 = True
+            logger.info("SAIL Ring FA3 is available")
+    else:
+        fa3_fwd_func = _fa3_fwd_func
+        # The NVIDIA source build is for Hopper, even if it imports on Blackwell.
+        FA3_SUPPORTED_CUDA_MAJORS = frozenset({9})
+    if fa3_fwd_func is not None:
+        fa3_attn_func = _fa3_attn_func
+        HAS_FA3 = True
 
 # Legacy aliases for backward compatibility
 HAS_FLASH_ATTN_HOPPER = HAS_FA3
 flash_attn_forward_hopper = fa3_fwd_func
 flash3_attn_func = fa3_attn_func
-
-logger = logging.getLogger(__name__)
 
 try:
     from flashinfer.prefill import single_prefill_with_kv_cache  # noqa: F401

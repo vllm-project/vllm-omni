@@ -25,6 +25,7 @@ class SchedulingMetadataUpdate:
     duplex_perf_chunk: tuple[int, int] | None = None
     segment_finished: bool = False
     replace_prompt: bool = False
+    skip_generation: bool = False
 
 
 @dataclass
@@ -49,8 +50,6 @@ class OmniConnectorOutput:
             payloads remain owned by the Model Runner's local cache.
         kv_sent_req_ids: Request IDs whose KV cache was successfully sent.
         stage_recv_req_ids: Request IDs that received batch stage inputs.
-        has_pending_kv_work: True if the mixin has pending, active, or
-            completed KV transfers that the scheduler should account for.
         stage_payloads: Serialized stage payloads of run requests keyed by
             request ID, returned to the scheduler instead of sent on the connector.
         permanent_send_failures: Requests whose connector send exhausted
@@ -65,7 +64,6 @@ class OmniConnectorOutput:
     request_metadata: dict[str, SchedulingMetadataUpdate] = field(default_factory=dict)
     kv_sent_req_ids: list[str] = field(default_factory=list)
     stage_recv_req_ids: set[str] = field(default_factory=set)
-    has_pending_kv_work: bool = False
     stage_payloads: dict[str, bytes] = field(default_factory=dict)
     permanent_send_failures: dict[str, tuple[int, str]] = field(default_factory=dict)
     permanent_recv_failures: dict[str, tuple[int, str]] = field(default_factory=dict)
@@ -82,7 +80,7 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
         multimodal_outputs: Optional per-request list of client-facing multimodal
             output dicts, indexed by req_index.
         inter_stage_outputs: Optional per-request list of inter-stage payload dicts
-            for connector transport (``save_async`` / full_payload).  Not forwarded
+            for streaming or full-payload transport. They are not forwarded
             to the orchestrator output processor.
     """
 
@@ -111,6 +109,11 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # Keys replaced by the prefix-cache merge for each request. Only those
     # tensors may contain rows from before this step.
     full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None
+    # Per-request serialized capture payloads, indexed by req_index; ``None`` = off.
+    action_capture_payloads: list[bytes | None] | None = None
+    # Parallel to ``req_ids``: True when this step sampled a unit for that request.
+    # A False entry with no payload sampled nothing; True with no payload is a transit loss.
+    action_capture_expected: list[bool] | None = None
 
     @classmethod
     def with_kv_conn_output_only(cls, kv_connector_output: Any) -> "OmniModelRunnerOutput":

@@ -191,7 +191,7 @@ the same cache switch. Issue 192 leaves the A3 SGLang column empty, so no
 NPU comparison job is scheduled. The removed two-card profile is not a job.
 
 MiniMax-H3 T2VA uses the same diffusion image on `h100_4`. The job resolves
-`test_minimax_h3_t2v_partial_hsdp_50step_4gpu`: the custom
+`test_minimax_h3_t2v_50step_4gpu`: the custom
 `tests/assets/minimax_h3/perf_t2va.jsonl` prompt, 1344×768, 50 steps, duration
 5.0, task `t2va`, one warmup and three measured requests at concurrency 1.
 SGLang serves fl2va weights with TP 2, Ulysses 2, `--performance-mode speed`,

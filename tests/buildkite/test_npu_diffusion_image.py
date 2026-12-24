@@ -16,9 +16,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = "a" * 40
 DIGEST = "sha256:" + "b" * 64
-OFFICIAL = (
-    "lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b"
-)
+OFFICIAL = "lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b"
 MIRROR = (
     "quay.nju.edu.cn/ascend/sglang:v1.0.0-cann9.1.0-a3@sha256:"
     "549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b"
@@ -45,8 +43,7 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert "python -m pip install" not in text
     assert "--force-reinstall --no-deps" in text
     attentions = (
-        "python3 -m pip install --no-deps \\\n"
-        "        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl"
+        "python3 -m pip install --no-deps \\\n        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl"
     )
     assert attentions in text
     assert "importlib.metadata.version('attentions')" in text
@@ -60,7 +57,7 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert 'device=device if device.type in {"cuda", "npu"} else "cpu",' in text
     assert "source.count(old) != 1" in text
     assert 'start = source.index("    def _fuses_gate_norm2(")' in text
-    assert 'not current_platform.is_npu()\\n            and not self.preserve_input_for_cache_dit' in text
+    assert "not current_platform.is_npu()\\n            and not self.preserve_input_for_cache_dit" in text
     assert "ca-certificates ffmpeg libjemalloc2" in text
     client_extra = "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
     client_check = "import pandas; from vllm.benchmarks.datasets import CustomDataset"

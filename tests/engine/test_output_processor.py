@@ -78,7 +78,7 @@ _DEFAULT_STATE_KWARGS = dict(
     max_tokens_param=None,
     arrival_time=0.0,
     queue=None,
-    log_stats=False,
+    collect_stats=False,
     stream_interval=1,
 )
 
@@ -399,6 +399,41 @@ def test_finish_consolidates_hidden_states():
 
     hs = result.outputs[0].multimodal_output[LATENT]
     assert isinstance(hs, torch.Tensor) and hs.shape[0] == 8
+
+
+def test_delta_drains_nemotron_per_frame_function_fields():
+    """Each DELTA completion carries one frame's function token and no stale acknowledgement."""
+    s = _make_state(RequestOutputKind.DELTA)
+    s.add_multimodal_tensor(
+        {"nvc_function_token": torch.tensor([20]), "nvc_function_response_consumed_generation": torch.tensor([3])},
+        mm_type=LATENT,
+    )
+    first = s._new_completion_output([1], None, None).multimodal_output
+    assert first["nvc_function_token"].tolist() == [20]
+    assert first["nvc_function_response_consumed_generation"].tolist() == [3]
+
+    s.add_multimodal_tensor({"nvc_function_token": torch.tensor([7])}, mm_type=LATENT)
+    second = s._new_completion_output([2], None, None).multimodal_output
+    assert second["nvc_function_token"].tolist() == [7]
+    assert "nvc_function_response_consumed_generation" not in second
+
+
+def test_delta_drains_nemotron_fast_path_flag_after_call_ends():
+    """A fast-path flag from a frame inside a call is not repeated after the call ends."""
+    s = _make_state(RequestOutputKind.DELTA)
+    for token_id in (20, 7):  # Frames inside the call publish the flag.
+        s.add_multimodal_tensor(
+            {"nvc_function_token": torch.tensor([token_id]), "nvc_function_fast_path": torch.tensor([1])},
+            mm_type=LATENT,
+        )
+        inside = s._new_completion_output([1], None, None).multimodal_output
+        assert inside["nvc_function_fast_path"].tolist() == [1]
+
+    # The thinker omits the flag on the frame that leaves the call.
+    s.add_multimodal_tensor({"nvc_function_token": torch.tensor([21])}, mm_type=LATENT)
+    after = s._new_completion_output([2], None, None).multimodal_output
+    assert after["nvc_function_token"].tolist() == [21]
+    assert "nvc_function_fast_path" not in after
 
 
 def test_finish_consolidation_for_hs_delta():
@@ -966,6 +1001,21 @@ def test_admission_error_returns_external_pause_message():
     assert output.outputs == []
     assert state.mm_accumulated.is_empty
     assert "internal" not in processor.request_states
+
+
+def test_no_detokenizer_preserves_explicit_audio_skip():
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
+    state = _make_no_detok_state(RequestOutputKind.FINAL_ONLY)
+    processor.request_states[state.request_id] = state
+    processor.external_req_ids[state.external_req_id].append(state.request_id)
+    terminal = OmniEngineCoreOutput(
+        request_id=state.request_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+    )
+    [result] = processor.process_outputs([terminal]).request_outputs
+    assert result.finished
+    [completion] = result.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.multimodal_output == {"skip_generation": True}
 
 
 def test_no_detokenizer_generation_cache_miss_keeps_multimodal_completion():
@@ -1731,7 +1781,7 @@ def test_cumulative_audio_terminal_output_supplies_full_aligner_waveform():
 @pytest.mark.parametrize("watermarked,skipped", [(True, False), (False, True), (False, False)])
 def test_native_finished_stats_preserve_watermark_status(watermarked, skipped, streaming_update):
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=True, engine_core_output_type=AUDIO)
-    kwargs = {**_NO_DETOK_STATE_KWARGS, "log_stats": True}
+    kwargs = {**_NO_DETOK_STATE_KWARGS, "collect_stats": True}
     state = OmniRequestState(**kwargs, output_kind=RequestOutputKind.CUMULATIVE)
     assert state.stats is not None
     state.stats.is_watermarked = watermarked

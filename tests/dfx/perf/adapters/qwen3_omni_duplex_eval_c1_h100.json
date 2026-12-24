@@ -21,11 +21,10 @@
     }
   },
   "source_deploy": {
-    "file": "vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml",
+    "file": "vllm_omni/deploy/qwen3_omni_duplex.yaml",
     "profile": "qwen3-omni-duplex-h100",
     "expected": {
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -55,8 +54,7 @@
       "value": [
         "real_time_factor",
         "duplex_client_rtf",
-        "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms"
+        "duplex_client_ttfp_ms"
       ],
       "reason": "The Session API exposes client timing but does not publish the stage spans used for busy RTF and stall ratio."
     }

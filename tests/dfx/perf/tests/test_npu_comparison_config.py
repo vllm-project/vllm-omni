@@ -67,7 +67,7 @@ def test_adapter_keeps_source_workload(name):
             [15],
         )
         assert params["duplex_eval_protocol"] == "sglang-session"
-        assert params["required_duplex_metrics"] == ["unit_lag_s", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"]
+        assert params["required_duplex_metrics"] == ["unit_lag_s", "duplex_client_ttfp_ms"]
         assert params["extra_body"] == {"force_listen_count": 0}
         assert params["duplex_eval_evaluate"] is False
         assert mark["num_cards"] == 2
@@ -107,7 +107,6 @@ def test_adapter_keeps_source_workload(name):
             "real_time_factor",
             "duplex_client_rtf",
             "duplex_client_ttfp_ms",
-            "duplex_client_ttft_ms",
         ]
         assert params["duplex_eval_protocol"] == "sglang-session"
         assert "duplex_eval_evaluate" not in params
@@ -192,11 +191,17 @@ def test_h100_adapter_keeps_cuda_mark(name):
     if name == "qwen3-omni":
         by_name = {item["name"]: item for item in case["benchmark_params"]}
         assert list(by_name) == ["async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"]
-        assert (by_name["async-prefix-seed-tts-c1"]["num_prompts"], by_name["async-prefix-seed-tts-c1"]["max_concurrency"]) == (
+        assert (
+            by_name["async-prefix-seed-tts-c1"]["num_prompts"],
+            by_name["async-prefix-seed-tts-c1"]["max_concurrency"],
+        ) == (
             [32],
             [1],
         )
-        assert (by_name["async-prefix-seed-tts-c64"]["num_prompts"], by_name["async-prefix-seed-tts-c64"]["max_concurrency"]) == (
+        assert (
+            by_name["async-prefix-seed-tts-c64"]["num_prompts"],
+            by_name["async-prefix-seed-tts-c64"]["max_concurrency"],
+        ) == (
             [1088],
             [64],
         )
@@ -238,7 +243,6 @@ def test_h100_adapter_keeps_cuda_mark(name):
             "real_time_factor",
             "duplex_client_rtf",
             "duplex_client_ttfp_ms",
-            "duplex_client_ttft_ms",
         ]
         assert params["duplex_eval_protocol"] == "sglang-session"
         assert mark["num_cards"] == 3
@@ -295,7 +299,6 @@ def test_duplex_realtime_flag_is_bare():
     assert case["benchmark_params"][0]["required_duplex_metrics"] == [
         "unit_lag_s",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
     ]
     assert case["benchmark_params"][0]["duplex_eval_protocol"] == "sglang-session"
     rendered = _serve_args(case["server_params"]["serve_args"])

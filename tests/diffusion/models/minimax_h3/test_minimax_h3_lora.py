@@ -39,6 +39,8 @@ _V1_2_EIGHT_STEP = "minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors"
 
 @pytest.fixture(autouse=True)
 def _use_tiny_h3_dimensions(monkeypatch):
+    # CPU weight-layout tests do not need CUDA-backed pinned memory.
+    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
     monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
     monkeypatch.setattr(lora_module, "_TURBO_ADALN_TARGET_DIMS", _TINY_ADALN_TARGET_DIMS)
 
@@ -276,6 +278,39 @@ def test_h3_turbo_ref2v_artifact_loads_on_a_ref2va_server(tmp_path):
     assert spec.task_family == "ref2v"
     assert spec.supported_tasks == frozenset({"ref2va"})
     assert spec.sigma_points == 9
+
+
+def test_h3_turbo_v1_2_eight_step_serves_ref2va_on_a_ref2va_server(tmp_path):
+    path = tmp_path / _V1_2_EIGHT_STEP
+    _write_tiny_turbo(path, target_alpha=128.0, adaln_rank=16, adaln_alpha=16.0)
+
+    loaded = load_minimax_h3_turbo_lora(
+        partition="ref2va",
+        lora_request=_request(path),
+        lora_path=path,
+        dtype=torch.float32,
+    )
+
+    assert loaded is not None
+    spec = loaded[2]
+    assert spec.task_family == "fl2v"
+    assert spec.supported_tasks == frozenset({"ref2va"})
+
+
+@pytest.mark.parametrize("partition", ["fl2va", "combined"])
+def test_h3_turbo_v1_2_eight_step_serves_no_ref2va_off_the_ref2va_base(tmp_path, partition):
+    path = tmp_path / _V1_2_EIGHT_STEP
+    _write_tiny_turbo(path, target_alpha=128.0, adaln_rank=16, adaln_alpha=16.0)
+
+    loaded = load_minimax_h3_turbo_lora(
+        partition=partition,
+        lora_request=_request(path),
+        lora_path=path,
+        dtype=torch.float32,
+    )
+
+    assert loaded is not None
+    assert loaded[2].supported_tasks == frozenset({"t2va", "fl2va"})
 
 
 @pytest.mark.parametrize(
@@ -702,6 +737,16 @@ def test_h3_turbo_loads_the_eight_step_v1_2_layout(tmp_path):
     assert re.search(pattern, "transformer.blocks.7.adaln_proj.linear.base_layer") is None
     assert re.search(pattern, "transformer.blocks.7.attn.to_q.base_layer") is None
     assert re.search(pattern, "transformer.controlnet.blocks.0.adaln_proj.linear") is None
+
+
+def test_h3_turbo_v1_1_eight_step_and_v1_3_four_step_use_the_768p_default_flow_shift():
+    v11 = _spec("minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors")
+    v13 = _spec("minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")
+    assert (v11.denoise_steps, v11.video_shift, v11.audio_shift) == (8, 6.0, 3.0)
+    assert (v13.denoise_steps, v13.video_shift, v13.audio_shift) == (4, 6.0, 3.0)
+    assert _spec("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors").video_shift == 12.0
+    assert _spec("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors").video_shift == 6.0
+    assert _spec("minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors").video_shift == 6.0
 
 
 def test_h3_turbo_eight_step_v1_2_runs_at_the_base_flow_shift():

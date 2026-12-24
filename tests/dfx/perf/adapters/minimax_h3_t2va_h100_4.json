@@ -1,7 +1,7 @@
 {
   "source": {
     "file": "tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json",
-    "test_name": "test_minimax_h3_t2v_partial_hsdp_50step_4gpu",
+    "test_name": "test_minimax_h3_t2v_50step_4gpu",
     "benchmark_name": "1344x768_duration5_steps50",
     "model": "MiniMaxAI/MiniMax-H3",
     "hardware": {"resource": "H100", "num_cards": 4},
@@ -22,16 +22,18 @@
         "num-gpus": 4,
         "usp": 4,
         "ring": 1,
-        "use-hsdp": true,
-        "hsdp-shard-size": 4,
         "text-encoder-tp-size": 4,
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
+        "cache-config": {
+          "minimax_h3_adaln_cache": true,
+          "minimax_h3_adaln_offload": true,
+          "minimax_h3_adaln_cache_mb": 2048
+        },
         "stage-init-timeout": 1800,
         "init-timeout": 1800,
-        "enable-diffusion-pipeline-profiler": true,
-        "hsdp-shard-layers": 18
+        "enable-diffusion-pipeline-profiler": true
       }
     },
     "target_serve_args": {
@@ -52,7 +54,7 @@
     "resolution": "1344x768",
     "num_inference_steps": 50,
     "comparison_gaps": [
-      "Issue 192 H100 MiniMax-H3 video row: T2VA on fl2va weights, TP 2, Ulysses 2, performance-mode speed, torch.compile off, Cache-DiT off, custom prompt, concurrency 1, one warmup and three measured requests, mean end-to-end latency. Source case is test_minimax_h3_t2v_partial_hsdp_50step_4gpu.",
+      "Issue 192 H100 MiniMax-H3 video row: T2VA on fl2va weights, TP 2, Ulysses 2, performance-mode speed, torch.compile off, Cache-DiT off, custom prompt, concurrency 1, one warmup and three measured requests, mean end-to-end latency. Source case is test_minimax_h3_t2v_50step_4gpu.",
       "The source workload stays tests/assets/minimax_h3/perf_t2va.jsonl, 1344x768, num_inference_steps 50, seed 1101, flow_shift 12.0, and extra_params task t2va, duration 5.0, aspect_ratio 16:9, audio_flow_shift 3.0. No num_frames. It is not a first-frame fl2va request. Endpoint /v1/videos.",
       "SGLang Diffusion 1.0.0 rejects that body: request_validation._validate_target requires target to be an object, and extra_params.duration / aspect_ratio are not declared video fields so they are dropped. The adapter adds target {short_edge: 768, aspect_ratio: 16:9, duration_seconds: 5.0}, conditions [], and seconds 5. Those resolve to the official 1344x768, 124-frame, 5.167s canvas. task and audio_flow_shift stay inside the source extra_params string; SGLang flattens that JSON onto the request.",
       "SGLang v1.0.0 flags are model-variant fl2va, num-gpus 4, tp-size 2, sp-degree 2, ulysses-degree 2, ring-degree 1, performance-mode speed, and enable-torch-compile false. Cache-DiT stays off because --cache-dit-config is unset. The vLLM source serve is USP4 plus HSDP4 with hsdp-shard-layers 18; that topology is not copied onto SGLang.",

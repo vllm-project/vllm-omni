@@ -84,8 +84,8 @@ COPY tools/gradio_pillow13/ tools/gradio_pillow13/
 # Keep the common benchmark client aligned with docker/Dockerfile.ci.
 # These pins are stable across weekly upstream SHA changes. Declare them at
 # the client install, not in comparison-deps, so they cannot bust that cache.
-ARG VLLM_VERSION=0.34.0
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+ARG VLLM_VERSION=0.35.0
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
 
 RUN mkdir -p vllm_omni && \
     uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \

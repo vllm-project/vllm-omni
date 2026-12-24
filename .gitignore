@@ -242,7 +242,6 @@ data/
 datasets/
 *.csv
 *.json
-!tests/dfx/perf/adapters/*.json
 !recipes/attention/minimax-h3-fa4-subblock.json
 !vllm_omni/diffusion/models/hy_nomas/camera_trajectories.json
 !recipes/cosmos3/negative_prompt.json
@@ -250,7 +249,6 @@ datasets/
 !benchmarks/duplex_mpe/seeds.json
 !benchmarks/duplex_mpe/configs/*.json
 !tests/dfx/perf/tests/*.json
-!tests/buildkite/fixtures/hunyuanvideo15_diffusers_audit.json
 !tests/e2e/accuracy/lingbot_world/*.lock.json
 !tests/e2e/accuracy/lingbot_world/configs/*.json
 !apps/ComfyUI-vLLM-Omni/example_workflows/*.json
@@ -266,8 +264,8 @@ datasets/
 # Shared Hunyuan IT2I input for accuracy tests and vllm bench.
 !tests/assets/hunyuan_image3/it2i.jsonl
 !tests/assets/livekit/client_vad_replay.jsonl
-# MiniMax-H3 T2VA custom prompt used by the official perf case.
 !tests/assets/minimax_h3/perf_t2va.jsonl
+!tests/assets/wan22/perf_t2v.jsonl
 *.parquet
 
 # Output files

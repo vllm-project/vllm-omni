@@ -51,6 +51,7 @@
       "expected": {
         "SEED_TTS_WER_EVAL": "1",
         "SEED_TTS_SIM_EVAL": "1",
+        "ACC_BENCH_RESULT_DIR": "tests/e2e/accuracy/seed_tts/results",
         "SEED_TTS_UTMOS_EVAL": "0"
       },
       "value": {
@@ -102,7 +103,7 @@
       "stage_devices": [
         "0",
         "1",
-        "1"
+        "0"
       ],
       "stage_replicas": [
         1,

@@ -112,10 +112,8 @@ is `tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. The measured serve
 flags stay 4 cards, `--model-variant fl2va`, TP 1, SP 4, Ulysses 4, ring 1,
 `--attention-backend laser_attn`, a resident DiT, text-encoder layerwise
 offload, online AdaLN, and tiled parallel VAE decode, with Cache-DiT off.
-The client stays `test_minimax_h3_t2v_partial_hsdp_50step_4gpu` through
-`run_benchmark.py`. Reported hardware is A3. The source workload is not
-rewritten. No source case here matches the measured vLLM resident serve;
-`test_minimax_h3_t2v_resident_50step_4npu_a3` is not in this checkout.
+The client stays `test_minimax_h3_t2v_resident_50step_4npu_a3` through
+`run_benchmark.py`. Reported hardware is A3. The source workload uses the resident A3 profile.
 MiniMax-H3-Image and Qwen-Image NPU jobs are not added.
 
 CUDA steps in the same file are the issue 192 H100 rows that have a source

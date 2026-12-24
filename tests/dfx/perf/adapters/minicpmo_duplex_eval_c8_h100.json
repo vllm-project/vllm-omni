@@ -44,16 +44,15 @@
   "benchmark_overrides": {
     "required_duplex_metrics": {
       "expected": [
+        "unit_lag_s",
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio"
       ],
       "value": [
         "unit_lag_s",
-        "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms"
+        "duplex_client_ttfp_ms"
       ],
       "reason": "Match the H100 C1 metric gate for native unit completion lag and client response latency."
     },
@@ -61,13 +60,18 @@
       "expected": true,
       "value": false,
       "reason": "Run the C8 comparison for performance only, matching the C1 scoring policy."
+    },
+    "extra_body": {
+      "expected": {
+        "unit_receipts": true
+      },
+      "value": {
+        "force_listen_count": 0
+      },
+      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
     }
   },
   "benchmark_additions": {
-    "extra_body": {
-      "value": {"force_listen_count": 0},
-      "reason": "Allow replies from the first unit, matching MiniCPM-o C1 and the vLLM realtime client."
-    },
     "duplex_eval_protocol": {
       "value": "sglang-session",
       "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."

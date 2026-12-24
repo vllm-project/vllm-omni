@@ -38,7 +38,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
     uses_full_payload_input_coordinator,
     uses_native_mrv2_data_plane,
-    uses_native_qwen3_omni_resumable,
+    uses_native_resumable_speech,
 )
 from vllm_omni.core.sched.output import (
     OmniChunkCommit,
@@ -54,9 +54,6 @@ from vllm_omni.data_entry_keys import (
     request_flag_is_set,
     returns_stage_payload,
     unflatten_payload,
-)
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (
-    OmniChunkTransferAdapter,
 )
 from vllm_omni.distributed.omni_connectors.utils.config import stage_receives_chunks
 from vllm_omni.engine import AdditionalInformationPayload, OmniEngineCoreOutput
@@ -96,13 +93,6 @@ def _initialize_resumable_segment_generation(request: Request) -> None:
 # the producer drops a payload, send fails, or recv never arrives.  Override
 # per-deployment via VLLM_OMNI_INPUT_WAIT_TIMEOUT_S; set exactly 0 to disable
 # the safety net. Negative and non-finite values are rejected at startup.
-#
-# Scope: both transports.  The full-payload path measures time parked in
-# WAITING_FOR_INPUT (``OmniSchedulingCoordinator._waiting_since``); the
-# async-chunk path measures time stalled in WAITING_FOR_CHUNK
-# (``OmniChunkTransferAdapter._waiting_since``, reset on each chunk arrival).
-# One knob, because the question it answers -- "how long may a request wait for
-# stage input?" -- does not depend on which transport carries it.
 _INPUT_WAIT_TIMEOUT_DEFAULT = 600.0
 _INPUT_WAIT_TIMEOUT_RAW = os.environ.get("VLLM_OMNI_INPUT_WAIT_TIMEOUT_S", "600")
 try:
@@ -253,7 +243,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 spec = getattr(vllm_cfg, "speculative_config", None) if vllm_cfg is not None else None
             model_cfg = getattr(vllm_cfg, "model_config", None)
             cache = self._omni_talker_kstep_cache = (
-                talker_kstep_frames(getattr(model_cfg, "model_stage", None), spec) > 0
+                talker_kstep_frames(getattr(model_cfg, "model_stage", None), spec, model_config=model_cfg) > 0
             )
         return cache
 
@@ -385,34 +375,19 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
 
     def _init_omni_io_scheduling_state(self) -> None:
         """Initialize scheduler state shared by AR and generation stages."""
-        # The scheduler must agree with the stage's worker about which runner
-        # consumes its SchedulerOutput: vLLM's own default (v2 since 0.29) would
-        # take the v2 fast path, which omits resumed-request token ids, while a
-        # v1 omni runner still reads them (``KeyError: <req_id>`` in
-        # ``_update_states``). The stage's model config carries the choice
-        # (deploy ``model_runner``, optionally per stage).
+        # Use the same SchedulerOutput layout as the stage worker.
         model_config = self.vllm_config.model_config
-        self.use_v2_model_runner = bool(getattr(model_config, "use_v2_model_runner", False))
         # Native-AR stages whose decode step feeds more than the sampled token
         # into the model declare "fail": a recompute preemption replays the
         # prompt from the token stream, which cannot rebuild that state.
         self.recompute_preemption_fails = getattr(model_config, "recompute_preemption", "allow") == "fail"
-        self._native_data_plane = uses_native_mrv2_data_plane(
-            model_config,
-            use_v2_model_runner=self.use_v2_model_runner,
-        )
-        self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
+        self._native_data_plane = uses_native_mrv2_data_plane(model_config)
+        self._native_resumable = uses_native_resumable_speech(model_config)
         self._pending_chunk_commits: list[OmniChunkCommit] = []
         self._resume_chunk_receivers: set[str] = set()
-        self.chunk_transfer_adapter = (
-            OmniChunkTransferAdapter(self.vllm_config)
-            if getattr(model_config, "async_chunk", False) and not self._native_data_plane
-            else None
-        )
         self.input_coordinator: OmniSchedulingCoordinator | None = None
         if (
-            self._native_data_plane
-            and getattr(model_config, "async_chunk", False)
+            getattr(model_config, "async_chunk", False)
             # A downstream sender-only stage (e.g. MiniCPM-o's Talker, fed by
             # the orchestrator) has no connector input to wait for; parking
             # its requests for chunks would never release them.
@@ -422,6 +397,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 scheduler_max_num_seqs=self.vllm_config.scheduler_config.max_num_seqs,
                 stage_id=getattr(model_config, "stage_id", 0),
                 async_chunk=True,
+                active_stream_window=getattr(model_config, "active_stream_window", 0),
             )
         elif uses_full_payload_input_coordinator(model_config):
             self.input_coordinator = OmniSchedulingCoordinator(
@@ -430,6 +406,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._latest_omni_connector_output: OmniConnectorOutput | None = None
         self._init_omni_connector_output_inbox()
         self._pending_data_plane_terminal_req_ids: set[str] = set()
+        self._pending_input_timeout_outputs = {}
         # Aborted, errored, and ignored requests. Wrapped onto the next
         # scheduler output so the runner can drop their pending payloads.
         self._discarded_req_ids: set[str] = set()
@@ -472,12 +449,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     def _reset_streaming_session_replacement_state(self, session: Request) -> None:
         """Fence transport and async state that belongs to an old prompt."""
         session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is not None:
-            adapter.segment_finished_requests.discard(session.request_id)
-            watermark = getattr(adapter, "requests_num_chunks_sent", None)
-            if watermark is not None:
-                watermark.pop(session.external_req_id, None)
         # In-flight outputs from the previous segment were optimistically
         # scheduled (async lookahead). Mark them stale so update_from_output
         # drops them instead of underflowing num_output_placeholders
@@ -492,6 +463,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         session.drop_stale_output = True
         session.num_stale_output_tokens = int(getattr(session, "num_in_flight_tokens", 0) or 0)
         session.num_output_placeholders = 0
+        session.num_output_placeholder_steps = 0
         session.spec_token_ids = []
 
     def _finish_streaming_session_update(self, session: Request, update: StreamingUpdate) -> None:
@@ -514,7 +486,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if session in self.kv_holding_waiting:
             self.kv_holding_waiting.remove_requests((session,))
             self._enqueue_waiting_request(session)
-        if self.log_stats:
+        if self.collect_stats:
             session.record_event(EngineCoreEventType.QUEUED)
 
     def _replace_streaming_session(self, session: Request, update: StreamingUpdate) -> None:
@@ -548,7 +520,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
 
         Runner, topology and scheduling-policy checks belong to each scheduler.
         """
-        self._generation_min_batch_size = int(extra.get("generation_min_batch_size", 1))
+        target = extra.get("generation_min_batch_size", 1)
+        self._generation_min_batch_size = min(4, self.max_num_running_reqs) if target == "auto" else int(target)
         self._generation_max_wait_s = float(extra.get("generation_max_wait_ms", 0)) / 1000
         self._generation_always_wait_target_batch = extra.get("generation_always_wait_target_batch", False)
         self._generation_batch_deadline: float | None = None
@@ -583,13 +556,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         participate in coalescing. Callers retain responsibility for filtering
         stale, finished or in-flight requests and deciding execution eligibility.
         """
-        # Legacy transport tracks readiness in the chunk-transfer adapter.
-        adapter = self.chunk_transfer_adapter
-        if adapter is not None and adapter.receives_chunks:
-            return set(adapter.requests_with_ready_chunks)
-        # Check for native connector input before using the shared fallback.
         coordinator = self.input_coordinator
-        if not self._native_data_plane or coordinator is None or not coordinator.receives_chunks:
+        if coordinator is None or not coordinator.receives_chunks:
             # Stage zero receives prompts/appends from the orchestrator.
             # Parked streams stay excluded until an append resumes admission.
             model_config = getattr(getattr(self, "vllm_config", None), "model_config", None)
@@ -617,31 +585,14 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         return ready
 
     def _async_chunk_transport_enabled(self) -> bool:
-        return getattr(self, "chunk_transfer_adapter", None) is not None or bool(
-            getattr(self, "_native_data_plane", False)
-            and getattr(getattr(self, "input_coordinator", None), "_async_chunk", False)
-        )
+        coordinator = getattr(self, "input_coordinator", None)
+        return coordinator is not None and coordinator.receives_chunks
 
     def _get_async_chunk_reserved_running_slots(self) -> int:
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        live_requests = self.requests
-        reserved_ids: set[str] = set()
-        if adapter is not None:
-            parked = getattr(adapter, "waiting_for_chunk_running_requests", ())
-            held = getattr(adapter, "_held_non_active", ())
-        else:
-            coordinator = getattr(self, "input_coordinator", None)
-            parked = getattr(coordinator, "_waiting_for_chunk_running", ())
-            held = ()
-        for request in parked:
-            req_id = getattr(request, "request_id", None)
-            if req_id is not None and req_id in live_requests:
-                reserved_ids.add(req_id)
-        for request in held:
-            req_id = getattr(request, "request_id", None)
-            if req_id is not None and req_id in live_requests:
-                reserved_ids.add(req_id)
-        return len(reserved_ids)
+        coordinator = getattr(self, "input_coordinator", None)
+        if coordinator is None:
+            return 0
+        return len({r.request_id for r in coordinator.parked_running_requests if r.request_id in self.requests})
 
     # ------------------------------------------------------------------ #
     #  Shared scheduler/output helpers (lift the AR / generation duplicates)
@@ -655,35 +606,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._free_request_blocks(session)
         self.encoder_cache_manager.free(session)
         getattr(self, "_inflight_prefills", set()).discard(session)
-
-    def _reset_ready_async_chunk_replacements(self) -> None:
-        """Release stale cache state after an async-chunk prompt rollover."""
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is None:
-            return
-        replaced_ids = getattr(adapter, "replaced_streaming_prompt_ids", None)
-        ready_ids = getattr(adapter, "requests_with_ready_chunks", None)
-        if not replaced_ids or not ready_ids:
-            return
-
-        for request_id in tuple(replaced_ids & ready_ids):
-            request = self.requests.get(request_id)
-            if request is None:
-                replaced_ids.discard(request_id)
-                continue
-            # The streaming update may already have fenced this same in-flight
-            # frame. Seed idempotently so the replacement does not count it twice.
-            request.num_stale_output_tokens = int(getattr(request, "num_in_flight_tokens", 0) or 0)
-            request.drop_stale_output = True
-            request.num_output_placeholders = 0
-            request.spec_token_ids = []
-            self._release_replaced_streaming_prompt_cache(request)
-            watermark = getattr(adapter, "requests_num_chunks_sent", None)
-            if watermark is not None:
-                watermark.pop(request.external_req_id, None)
-            # Consume this marker after the one-time cache reset. The separate
-            # ready-chunk marker remains until scheduler admission succeeds.
-            replaced_ids.discard(request_id)
 
     def _drain_omni_connector_outputs(self) -> list[OmniConnectorOutput]:
         """Collect control messages in order, without changing request state."""
@@ -745,6 +667,20 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         chunk_ready_req_ids.intersection_update(live_request_ids)
         chunk_finished_req_ids.intersection_update(live_request_ids)
         stage_recv_req_ids.intersection_update(live_request_ids)
+        for req_id in [rid for rid, update in request_metadata.items() if update.skip_generation]:
+            request = self.requests[req_id]
+            request_metadata.pop(req_id)
+            chunk_ready_req_ids.discard(req_id)
+            chunk_finished_req_ids.discard(req_id)
+            stage_recv_req_ids.discard(req_id)
+            self._pending_data_plane_terminal_req_ids.add(req_id)
+            self._pending_input_timeout_outputs[req_id] = (
+                request.client_index,
+                OmniEngineCoreOutput(
+                    request_id=req_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+                ),
+            )
+            self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
             for req_id in chunk_ready_req_ids | stage_recv_req_ids:
@@ -808,7 +744,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 self.requests,
                 request_metadata,
             )
-        if input_coordinator._async_chunk:
+        if input_coordinator.streams_chunks:
             input_coordinator.process_pending_chunks(
                 _OmniWaitingQueue(self),
                 self.running,
@@ -826,44 +762,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._consume_pending_connector_output(model_mode)
         self._process_permanent_send_failures()
         self._process_pending_input_timeouts()
-        if self.chunk_transfer_adapter:
-            self.chunk_transfer_adapter.process_pending_chunks(
-                _OmniWaitingQueue(self),
-                self.running,
-                scheduler_requests=self.requests,
-            )
-            # Prompt-window contracts are finalized on this scheduler thread
-            # and may surface a permanent receive failure.
-            self._process_chunk_receive_failures()
-            self._reset_ready_async_chunk_replacements()
-            self._process_pending_chunk_timeouts()
-            self._log_failed_chunk_sends()
-
-    def _process_chunk_receive_failures(self) -> None:
-        """Fail requests whose consumed streaming input violated its contract."""
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        collector = getattr(adapter, "collect_failed_receive_request_ids", None)
-        if collector is None:
-            return
-        failures = collector()
-        present_ids = {request_id for request_id in failures if request_id in self.requests}
-        if not present_ids:
-            return
-        logger.error(
-            "Marking %d request(s) as FINISHED_ERROR after invalid streaming input: %s",
-            len(present_ids),
-            {request_id: failures[request_id] for request_id in sorted(present_ids)},
-        )
-        self.finish_requests(present_ids, RequestStatus.FINISHED_ERROR)
 
     def _restore_omni_wait_queues(self) -> None:
         """Restore requests temporarily parked by Omni input gates."""
-        if self.chunk_transfer_adapter:
-            self.chunk_transfer_adapter.restore_queues(
-                _OmniWaitingQueue(self),
-                self.running,
-                scheduler_requests=self.requests,
-            )
         if self.input_coordinator:
             self.input_coordinator.restore_queues(_OmniWaitingQueue(self), self.running)
 
@@ -921,24 +822,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             self.finish_requests(still_local, RequestStatus.FINISHED_ERROR)
 
     def _process_pending_input_timeouts(self) -> None:
-        """Force-fail requests waiting on the full-payload coordinator too long.
-
-        Called at the top of every ``schedule()`` cycle, right after
-        ``_consume_pending_connector_output``.  Without this hook, a request
-        whose producer dropped a payload would sit in the
-        full-payload-input wait state indefinitely (the runner mixin
-        protects ``_pending_load_reqs`` from prune sweeps).
-
-        Reads ``_waiting_since`` timestamps maintained by the input
-        coordinator and delegates to the base scheduler's
-        ``finish_requests`` to mark expired requests FINISHED_ERROR.
-        Disabled when ``DEFAULT_INPUT_WAIT_TIMEOUT_S`` is <= 0.
-
-        Scope: only covers ``input_coordinator`` (full-payload path).
-        Async-chunk requests park in ``chunk_transfer_adapter`` instead and
-        are handled by ``_process_pending_chunk_timeouts`` below, which shares
-        this timeout.
-        """
+        """Expire requests waiting for a chunk or a full payload, including on idle ticks."""
         if DEFAULT_INPUT_WAIT_TIMEOUT_S <= 0:
             return
         input_coordinator = getattr(self, "input_coordinator", None)
@@ -1044,84 +928,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         # is what upstream's requeue path would otherwise do later.
         self.finish_requests([request.request_id], RequestStatus.FINISHED_ERROR)
 
-    def _log_failed_chunk_sends(self) -> None:
-        """Surface chunks the sender gave up on (R1.2 of #4855).
-
-        ``save_loop`` pops a task with ``popleft()`` and never re-queues it, and
-        ``connector.put`` can report failure without raising, so a dropped chunk
-        is a give-up rather than a retry. Until this change the only trace was a
-        warning that printed ``None`` for the request id, because the task dict
-        has no ``request_id`` key.
-
-        This only reports. Failing the request from here does not work: the
-        producer is not the ``final_output`` stage, so an abort synthesized by
-        ``finish_requests`` is not turned into a client-visible termination by
-        ``Orchestrator._route_output`` (see the ``final_output`` guards there).
-        Making a producer-side drop client-visible needs an orchestrator-side
-        path like ``_fail_request_dead_stage``; the consumer's R1.1 deadline is
-        what actually ends the request today.
-        """
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is None:
-            return
-        failures = adapter.collect_failed_send_request_ids()
-        for request_id, reason in failures.items():
-            if request_id in self.requests:
-                logger.error(
-                    "[OmniScheduler] req=%s: chunk send gave up (%s); the consumer will "
-                    "fail on the stage-input deadline",
-                    request_id,
-                    reason,
-                )
-            else:
-                # Drained but no longer scheduled here: the request finished or
-                # was aborted between the failed send and this sweep. Still say
-                # so -- collect_* empties the map, so staying quiet would make
-                # this the one drop path in a change whose point is visibility.
-                logger.warning(
-                    "[OmniScheduler] req=%s: chunk send gave up (%s) after the request "
-                    "left this scheduler (finished or aborted)",
-                    request_id,
-                    reason,
-                )
-
-    def _process_pending_chunk_timeouts(self) -> None:
-        """Force-fail requests stalled in ``WAITING_FOR_CHUNK`` too long.
-
-        The async-chunk counterpart of ``_process_pending_input_timeouts``,
-        called right after ``chunk_transfer_adapter.process_pending_chunks``.
-        Until now the chunk path had no safety net at all: the scheduler-side
-        comment on the full-payload net said a similar guard "belongs in the
-        chunk adapter", while the worker mixin assumed the full-payload net
-        already covered it.  Only the first was true, so a dropped terminal
-        chunk or a producer that exhausted its send retries parked the request
-        forever (vllm-project/vllm-omni#3833).  Since ``async_chunk: true`` is
-        the default for the flagship TTS pipelines, that was the default
-        streaming path.
-
-        Shares ``VLLM_OMNI_INPUT_WAIT_TIMEOUT_S`` with the full-payload net:
-        one knob for "how long may a request wait for stage input", regardless
-        of which transport carries it.  Disabled when the value is <= 0.
-        """
-        if DEFAULT_INPUT_WAIT_TIMEOUT_S <= 0:
-            return
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is None or not getattr(adapter, "receives_chunks", False):
-            return
-        timed_out_ids = adapter.collect_timed_out_request_ids(timeout_s=DEFAULT_INPUT_WAIT_TIMEOUT_S)
-        if not timed_out_ids:
-            return
-        present_ids = {req_id for req_id in timed_out_ids if req_id in self.requests}
-        if not present_ids:
-            return
-        logger.warning(
-            "Marking %d request(s) as FINISHED_ERROR after stalling > %.0fs waiting for a chunk: %s",
-            len(present_ids),
-            DEFAULT_INPUT_WAIT_TIMEOUT_S,
-            sorted(present_ids),
-        )
-        self._finish_input_timeout_requests(present_ids)
-
     def _capture_omni_connector_output(self, model_runner_output: Any) -> None:
         """Stash the model runner's omni_connector_output for next schedule().
 
@@ -1174,10 +980,12 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if pending_input_registrations is None:
             if input_coordinator is None:
                 pending_input_registrations = []
-            elif input_coordinator._async_chunk:
-                pending_input_registrations = input_coordinator.pending_chunk_registrations
+            elif input_coordinator.streams_chunks:
+                pending_input_registrations = list(input_coordinator.pending_chunk_registrations)
+                input_coordinator.pending_chunk_registrations = []
             else:
-                pending_input_registrations = input_coordinator.pending_input_registrations
+                pending_input_registrations = list(input_coordinator.pending_input_registrations)
+                input_coordinator.pending_input_registrations = []
         if data_plane_terminal_req_ids is None:
             pending_terminal: set[str] = getattr(self, "_pending_data_plane_terminal_req_ids", set())
             data_plane_terminal_req_ids = set(pending_terminal)
@@ -1200,10 +1008,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             if request_id in self.requests
         ]
         pending_prewarms.clear()
-        pending_output_ids: dict[str, list[int]] = getattr(self, "_finished_req_output_token_ids", {})
-        finished_output_ids = {
-            req_id: pending_output_ids.pop(req_id) for req_id in base.finished_req_ids if req_id in pending_output_ids
-        }
         discarded_req_ids: set[str] | None = getattr(self, "_discarded_req_ids", None)
         if discarded_req_ids is None:
             finished_discarded_req_ids: set[str] = set()
@@ -1213,7 +1017,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         scheduler_output = OmniSchedulerOutput(
             **base_data,
             finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
-            finished_req_output_token_ids=finished_output_ids,
             pending_input_registrations=pending_input_registrations,
             data_plane_terminal_req_ids=data_plane_terminal_req_ids,
             input_terminal_req_ids=input_terminal_req_ids or set(),
@@ -1248,10 +1051,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         """Close this step's duplex work spans and attach them to its outputs (RFC #8325)."""
         OmniSchedulerMixin._duplex_stage_work_recorder(self).step_end(scheduler_output, engine_core_outputs)
 
-    def _duplex_step_chunk(self, scheduler_output: SchedulerOutput, req_id: str) -> tuple[int, int] | None:
-        """The duplex chunk ``req_id`` worked on in this step (RFC #8325), or None."""
-        return OmniSchedulerMixin._duplex_stage_work_recorder(self).step_chunk(scheduler_output, req_id)
-
     def _rewrap_scheduled_new_reqs(self, scheduler_output: SchedulerOutput) -> None:
         """Attach Omni payloads without reconstructing existing Omni entries."""
         scheduler_output.scheduled_new_reqs = [  # type: ignore[assignment]
@@ -1260,32 +1059,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             else OmniNewRequestData.from_base(data, self.requests.get(data.req_id))
             for data in scheduler_output.scheduled_new_reqs
         ]
-
-    def _postprocess_omni_schedule_output(
-        self,
-        scheduler_output: SchedulerOutput,
-        *,
-        include_cached_payloads: bool = False,
-        consume_chunks: bool = True,
-    ) -> None:
-        """Enrich new requests and apply async-chunk output bookkeeping."""
-        self._rewrap_scheduled_new_reqs(scheduler_output)
-        if not self.chunk_transfer_adapter:
-            return
-        if not consume_chunks:
-            self.chunk_transfer_adapter.postprocess_scheduler_output(
-                scheduler_output,
-                self.requests if include_cached_payloads else None,
-                consume_chunks=False,
-            )
-            return
-        if include_cached_payloads:
-            self.chunk_transfer_adapter.postprocess_scheduler_output(
-                scheduler_output,
-                self.requests,
-            )
-        else:
-            self.chunk_transfer_adapter.postprocess_scheduler_output(scheduler_output)
 
     def _make_omni_engine_output(
         self,
@@ -1308,6 +1081,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         segment_generation: int | None = None,
         new_prompt_len_snapshot: int | None = None,
         num_generation_tokens: int | None = None,
+        action_capture_payload: bytes | None = None,
+        action_capture_expected: bool = False,
         error: Any = None,
     ) -> OmniEngineCoreOutput:
         """Build the common request-output envelope used by LLM schedulers."""
@@ -1342,6 +1117,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             segment_generation=segment_generation,
             new_prompt_len_snapshot=new_prompt_len_snapshot,
             num_generation_tokens=num_generation_tokens,
+            action_capture_payload=action_capture_payload,
+            action_capture_expected=action_capture_expected,
             error=error,
         )
 
@@ -1569,26 +1346,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._enqueue_waiting_request(request)
         return True
 
-    def _resume_downstream_chunk_receiver(self, request: Request) -> None:
-        """Resume duplex connector polling without an external update."""
-        adapter = self.chunk_transfer_adapter
-        if adapter is None:
-            return
-        adapter.segment_finished_requests.discard(request.request_id)
-        if (
-            not adapter.receives_chunks
-            or getattr(self.vllm_config.model_config, "session_mode", "turn") != "duplex"
-            or request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
-        ):
-            return
-        # Connector-only resumes bypass the generation bump in _update_request_as_session.
-        request._omni_segment_generation = int(getattr(request, "_omni_segment_generation", 0) or 0) + 1
-        self.num_waiting_for_streaming_input -= 1
-        request.status = RequestStatus.WAITING
-        self.deferred_waiting.discard(request)
-        self.kv_holding_waiting.remove_requests((request,))
-        self._enqueue_waiting_request(request)
-
     def _aggregate_kv_connector_stats(
         self,
         kv_connector_output: Any,
@@ -1620,6 +1377,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         cudagraph_stats: CUDAGraphStat | None,
         perf_stats: PerfStats | None,
     ) -> None:
+        pending = getattr(self, "_pending_kv_connector_stats", None)
+        if pending is not None:
+            kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending
         stats = self.make_stats(
             spec_decoding_stats,
             kv_connector_stats,
@@ -1627,7 +1387,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             perf_stats,
         )
         if stats is None:
+            self._pending_kv_connector_stats = (
+                kv_connector_stats if kv_connector_stats is not None and self.collect_stats else None
+            )
             return
+        self._pending_kv_connector_stats = None
         if (output := next(iter(engine_core_outputs.values()), None)) is None:
             engine_core_outputs[0] = output = EngineCoreOutputs()
         output.scheduler_stats = stats
@@ -1693,12 +1457,10 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         else:
             if finishes_on_next_stop:
                 setattr(existing, _FINISH_ON_NEXT_STOP_ATTR, True)
-            if existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                adapter = None if getattr(request, "resumable", False) else self._adapter_owing_terminal(existing)
-                if adapter is not None:
-                    self._finish_parked_streaming_session(existing, adapter)
-                    return
-                if getattr(self, "_native_resumable", False) and not request.resumable:
+            if existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ and not getattr(request, "resumable", False):
+                if getattr(self, "_native_resumable", False) or (
+                    getattr(self, "_native_data_plane", False) and _request_finishes_on_next_stop(existing)
+                ):
                     self._pending_data_plane_terminal_req_ids.add(existing.request_id)
                     existing.resumable = False
                     self.finish_requests(existing.request_id, RequestStatus.FINISHED_STOPPED)
@@ -1783,54 +1545,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             return
         pending[request.request_id] = prewarm
 
-    def _adapter_owing_terminal(self, request: Request) -> OmniChunkTransferAdapter | None:
-        """The adapter that owes *request*'s downstream stage a terminal chunk.
-
-        Sender ownership starts when the first chunk is queued, before the
-        background thread initializes its chunk counter. A prewarmed receiver
-        needs a terminal even if that first chunk has not been sent yet.
-
-        A 2150 segment stop may already have dropped the sender token. The
-        producer stage still owes that terminal; ``has_active_sender`` alone
-        would abort a parked close with no ``finished`` chunk, and the
-        downstream vocoder waits until the client times out. That no-sender
-        fallback is only for a parked request already stamped
-        finish-on-next-stop. Unstamped MiniCPM-style sessions keep the old
-        ``has_active_sender``-only behavior. Receiver-only final stages never
-        queue sends, so they never match.
-        """
-        adapter = getattr(self, "chunk_transfer_adapter", None)
-        if adapter is None:
-            return None
-        external_req_id = getattr(request, "external_req_id", None) or request.request_id
-        if adapter.has_active_sender(external_req_id):
-            return adapter
-        if not _request_finishes_on_next_stop(request):
-            return None
-        sends = getattr(adapter, "custom_process_next_stage_input_func", None) is not None
-        if getattr(adapter, "receives_chunks", False) and not sends:
-            return None
-        return adapter
-
-    def _finish_parked_streaming_session(self, request: Request, adapter: OmniChunkTransferAdapter) -> None:
-        """End a parked async-chunk session with a downstream terminal chunk."""
-        request.resumable = False
-        # A segment stop already advanced the adapter's dedup watermark to
-        # ``generation + 1`` for the segment that never arrived. Claim that
-        # generation, exactly as ``_update_request_as_session`` would have,
-        # or ``save_async`` drops this chunk as a late duplicate.
-        request._omni_segment_generation = int(getattr(request, "_omni_segment_generation", 0) or 0) + 1
-        # ``force_request_finished``: the terminal must be enqueued *before*
-        # ``finish_requests``, which skips requests that already report
-        # ``is_finished()``.
-        adapter.save_async(
-            None,
-            request,
-            is_segment_finished=False,
-            force_request_finished=True,
-        )
-        self.finish_requests(request.request_id, RequestStatus.FINISHED_STOPPED)
-
     def finish_requests(
         self,
         request_ids: str | Iterable[str] | None,
@@ -1846,20 +1560,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 request_ids = tuple(request_ids)
             target_request_ids = set(request_ids)
 
-        deferred_waiting_ids = {r.request_id for r in self.deferred_waiting}
-        pre_adapter_streaming_wait_ids = {
-            rid
-            for rid in target_request_ids & deferred_waiting_ids
-            if (req := self.requests.get(rid)) is not None
-            and (
-                req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-                or (getattr(req, "resumable", False) and req.status == RequestStatus.FINISHED_STOPPED)
-            )
-        }
-
-        if chunk_transfer_adapter := getattr(self, "chunk_transfer_adapter", None):
-            chunk_transfer_adapter.finish_requests(request_ids, finished_status, self.requests)
-
         # A run request whose output is held already finished; dropping the output aborts it.
         if request_ids is None:
             self._outputs_awaiting_stage_payload.clear()
@@ -1868,19 +1568,25 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 if request_id in self._outputs_awaiting_stage_payload:
                     del self._outputs_awaiting_stage_payload[request_id]
 
-        self._realign_request_status_to_queues(
-            request_ids,
-            pre_adapter_streaming_wait_ids=pre_adapter_streaming_wait_ids,
-        )
+        self._realign_request_status_to_queues(target_request_ids)
         finished = super().finish_requests(request_ids, finished_status)
         self._purge_finished_from_running(target_request_ids)
         self._resync_streaming_input_counter()
 
         pending_prewarms = getattr(self, "_pending_request_prewarms", None)
-        for request in finished:
-            self._free_input_coordinator_request(request.request_id)
+        cleaned_ids = [request.request_id for request in finished]
+        seen_cleaned_ids = set(cleaned_ids)
+        for req_id in target_request_ids:
+            if req_id in seen_cleaned_ids:
+                continue
+            req = self.requests.get(req_id)
+            if req is None or req.is_finished():
+                cleaned_ids.append(req_id)
+                seen_cleaned_ids.add(req_id)
+        for req_id in cleaned_ids:
+            self._free_input_coordinator_request(req_id)
             if pending_prewarms:
-                pending_prewarms.pop(request.request_id, None)
+                pending_prewarms.pop(req_id, None)
         return finished
 
     def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
@@ -1890,74 +1596,17 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._last_stats_time = now
         return super().make_stats(*args, **kwargs)
 
-    def _realign_request_status_to_queues(
-        self,
-        request_ids: str | Iterable[str] | None,
-        *,
-        pre_adapter_streaming_wait_ids: set[str] | None = None,
-    ) -> None:
-        """Realign ``request.status`` to actual queue membership.
-
-        ``OmniChunkTransferAdapter._process_chunk_queue`` stamps
-        ``requests_origin_status[req.id] = WAITING`` (or ``RUNNING``) when
-        first parking a request in a chunk-transfer deque. On the next
-        tick, when the chunk arrives, ``_process_chunk_queue`` sets
-        ``request.status = target_status`` and continues, but
-        ``requests_origin_status`` is left at its first-park value -- no
-        hook updates it on the ``waiting → running`` admit transition
-        that ``super().schedule()`` later performs. The table stays
-        stale until the request makes another deque round-trip.
-
-        If an abort lands in the gap between admit and the next deque
-        round-trip, ``chunk_transfer_adapter.finish_requests`` reads the
-        stale ``WAITING`` from ``requests_origin_status``, stomps it
-        onto ``request.status``, and the upstream
-        ``Scheduler.finish_requests`` else branch silently fails to
-        remove from ``self.running`` -- the request stays alive in
-        ``self.running`` and the worker's ``input_batch`` slot leaks.
-        After ``max_num_seqs`` such aborts every new request hangs at
-        ``chunks=0`` until the client times out.
-
-        Realign here: if a request lives in ``self.running`` but its
-        status is not ``RUNNING``, set it to ``RUNNING``; symmetrically
-        flip ``RUNNING → WAITING`` when the request is actually in
-        ``self.waiting``. A resumable segment stop still held in
-        ``self.kv_holding_waiting`` is restored to
-        ``WAITING_FOR_STREAMING_REQ`` so upstream also balances its
-        paused-session counter. Because adapter cleanup may restore a
-        connector-owned request's prior status first, ``finish_requests``
-        snapshots these counter-bearing rows before invoking the adapter.
-        This is a localized safety net for
-        ``requests_origin_status`` staleness on the admit transition;
-        it does not touch the adapter's invariants and is complementary
-        to the chunk-transfer-adapter deque purge that already runs
-        inside ``process_pending_chunks`` / ``restore_queues``.
-
-        Note on scope: only the ``async_chunk`` path actually triggers
-        the ``requests_origin_status`` staleness this helper repairs.
-        When ``async_chunk`` is disabled, no chunk-transfer round-trip
-        occurs between admit and finish, so the realignment walk is a
-        cheap O(n) no-op over an already-aligned set. The call is kept
-        unconditional in ``finish_requests`` to (a) keep the abort path
-        uniform and (b) defend any future configuration that re-enables
-        chunk transfer from rediscovering the same regression.
-
-        See https://github.com/vllm-project/vllm-omni/pull/3774 and the
-        residual-hang reproduction discussed in that PR.
-        """
-        # Mirror the upstream Scheduler.finish_requests resolution of
-        # ``request_ids`` so realignment touches exactly the set that
-        # ``super().finish_requests`` will then walk.
-        if isinstance(request_ids, str):
-            ids_to_align: Iterable[str] = (request_ids,)
-        elif request_ids is None:
-            ids_to_align = list(self.requests.keys())
+    def _realign_request_status_to_queues(self, request_ids: str | Iterable[str] | None) -> None:
+        """Match live queue membership before upstream removes cancelled sessions."""
+        ids_to_align: Iterable[str]
+        if request_ids is None:
+            ids_to_align = self.requests.keys()
+        elif isinstance(request_ids, str):
+            ids_to_align = (request_ids,)
         else:
-            ids_to_align = list(request_ids)
-
+            ids_to_align = request_ids
         if not ids_to_align:
             return
-
         running_ids = {r.request_id for r in self.running}
         waiting_ids = {r.request_id for queue in (self.waiting, self.kv_holding_waiting) for r in queue}
         deferred_waiting_ids = {r.request_id for r in self.deferred_waiting}
@@ -1975,14 +1624,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             resumable_segment_stop = bool(
                 getattr(req, "resumable", False) and req.status == RequestStatus.FINISHED_STOPPED
             )
-            streaming_wait = (
-                rid in pre_adapter_streaming_wait_ids
-                if pre_adapter_streaming_wait_ids is not None
-                else resumable_segment_stop
-            )
-            if req.is_finished() and not (resumable_segment_stop or streaming_wait):
+            if req.is_finished() and not resumable_segment_stop:
                 continue
-            if rid in deferred_waiting_ids and streaming_wait:
+            if rid in deferred_waiting_ids and resumable_segment_stop:
                 req.status = RequestStatus.WAITING_FOR_STREAMING_REQ
             elif rid in running_ids and req.status != RequestStatus.RUNNING:
                 req.status = RequestStatus.RUNNING

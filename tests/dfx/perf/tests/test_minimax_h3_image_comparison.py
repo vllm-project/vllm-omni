@@ -25,6 +25,8 @@ def test_official_source_keeps_11765_profiles_without_two_card():
     assert names == {
         "test_minimax_h3_image_single_gpu_dlo",
         "test_minimax_h3_image_tp4",
+        "test_minimax_h3_image_tp4_mi325",
+        "test_minimax_h3_image_single_gpu_mi325",
         "test_minimax_h3_image_a3_1card_sp2_dlo",
         "test_minimax_h3_image_a3_4card_tp8",
     }

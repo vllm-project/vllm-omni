@@ -82,14 +82,12 @@ from ci_conditions import (
     CUDA_HF_TOKEN_EXPORT,
     E2E_GROUP_MARKER,
     MERGE_UPLOAD_IF,
-    NIGHTLY_LABEL_IF,
     NIGHTLY_MAIN_IF,
     READY_LABEL_IF,
     READY_UPLOAD_IF,
     ROOT,
     SOURCE_FILTER_FALLBACK_KEY,
     WEEKLY_E2E_IF,
-    WEEKLY_LABEL_IF,
     WEEKLY_MAIN_IF,
 )
 from skip_ci import resolve_ci_context_from_git
@@ -105,6 +103,7 @@ from tests.helpers.mark import (  # noqa: E402
 # --- Constants ---
 
 LOG = "upload_pipeline"
+CUDA_RUNTIME_SETUP = ". .buildkite/cuda/scripts/setup_cuda_compat.sh"
 CUDA_RUNTIME_CHECK = "python3 .buildkite/cuda/scripts/check_vllm_runtime.py"
 
 # --- Logging ---
@@ -139,11 +138,11 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
     if platform == "npu":
         ready_upload = READY_LABEL_IF
         merge_upload = BOOTSTRAP_DISABLED_IF
-        weekly_label_if = BOOTSTRAP_DISABLED_IF
+        weekly_main_if = BOOTSTRAP_DISABLED_IF
     else:
         ready_upload = READY_UPLOAD_IF
         merge_upload = MERGE_UPLOAD_IF
-        weekly_label_if = WEEKLY_LABEL_IF
+        weekly_main_if = WEEKLY_MAIN_IF
 
     if decision.skip_all:
         # Docs / skip-mark only: no PR-label escape hatch. Main scheduled
@@ -160,12 +159,12 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
 
         ready_expr = ready_upload if l2_enabled else BOOTSTRAP_DISABLED_IF
         merge_expr = merge_upload if l3_enabled else BOOTSTRAP_DISABLED_IF
-        nightly_expr = NIGHTLY_LABEL_IF
-        weekly_expr = weekly_label_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
+        nightly_expr = NIGHTLY_MAIN_IF
+        weekly_expr = weekly_main_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
 
-        image_parts = [f"({NIGHTLY_LABEL_IF})"]
+        image_parts = [f"({NIGHTLY_MAIN_IF})"]
         if platform == "cuda":
-            image_parts.append(f"({weekly_label_if})")
+            image_parts.append(f"({weekly_main_if})")
         if l2_enabled:
             image_parts.insert(0, f"({ready_upload})")
         if l3_enabled:
@@ -175,8 +174,8 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
         image_expr = BOOTSTRAP_ENABLED_IF
         ready_expr = ready_upload
         merge_expr = merge_upload if platform == "cuda" else BOOTSTRAP_DISABLED_IF
-        nightly_expr = NIGHTLY_LABEL_IF
-        weekly_expr = weekly_label_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
+        nightly_expr = NIGHTLY_MAIN_IF
+        weekly_expr = weekly_main_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
 
     return {
         "image": _format_bootstrap_if(image_expr),
@@ -601,12 +600,13 @@ def _expand_mirror_hardwares(step: dict[str, Any]) -> dict[str, Any] | None:
     # alias; restore the conventional name after Buildkite has merged env.
     if any(preset_name == chip or preset_name.startswith(f"{chip}_") for chip in _cuda_mirror_chips()):
         commands = merged.get("commands")
+        setup = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_SETUP, CUDA_RUNTIME_CHECK]
         if isinstance(commands, list):
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, *commands]
+            merged["commands"] = [*setup, *commands]
         elif commands is None:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK]
+            merged["commands"] = setup
         else:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, commands]
+            merged["commands"] = [*setup, commands]
     # A step-level retry fully replaces the preset retry. It is not merged, so a
     # step that sets only automatic drops manual.permit_on_passed.
     if "retry" in step:
@@ -683,6 +683,9 @@ def _shard_timings() -> dict[str, float] | None:
 
 
 def _plan_automatic_shard(step: dict[str, Any]) -> dict[str, Any]:
+    if "automatic_shard" not in step:
+        return step
+
     from runtime_shard import apply_automatic_shard
 
     return apply_automatic_shard(step, timings=_shard_timings(), root=ROOT, log=_log)
@@ -967,9 +970,22 @@ SGLANG_IMAGE_KEYS = frozenset(
 )
 
 
+def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
+    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+
+
+def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
+    prefix = "test-npu" if platform == "npu" else "test"
+    return bootstrap_path.with_name(f"{prefix}-{tier}.yml")
+
+
+def _comment_group_dependency(platform: str, tier: str) -> str | None:
+    return None if platform == "npu" else f"upload-{tier}-pipeline"
+
+
 def _comment_job_selector(platform: str) -> str:
     if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
-        raise ValueError("single-job builds require a GitHub PR conversation comment")
+        raise ValueError("comment builds require a GitHub PR conversation comment")
     webhook = subprocess.check_output(
         ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
     )
@@ -991,17 +1007,17 @@ def _comparison_step_platform(step: dict[str, Any]) -> str:
 
 
 def _tier_comment_matches(platform: str, selector: str, bootstrap_path: Path) -> list[tuple[dict, Path, dict]]:
-    test_prefix = "test-npu" if platform == "npu" else "test"
-    tiers = ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    tiers = _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
     if separator and prefix in tiers:
         tiers = (prefix,)
         selector = name
+
     matches = []
     for tier in tiers:
-        path = bootstrap_path.with_name(f"{test_prefix}-{tier}.yml")
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
+        group_dependency = _comment_group_dependency(platform, tier)
         for entry in doc["steps"]:
             if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
                 continue
@@ -1010,11 +1026,8 @@ def _tier_comment_matches(platform: str, selector: str, bootstrap_path: Path) ->
                 # The selected step will instead depend on the image build.
                 if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
                     step = dict(entry)
-                    step.pop("depends_on", None)
+                    step.pop("depends_on")
                     matches.append((doc, path, step))
-                continue
-            condition = entry.get("if")
-            if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
                 continue
             for step in entry.get("steps", []):
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
@@ -1067,14 +1080,14 @@ def _render_tier_comment_job(selector: str, bootstrap_path: Path, doc: dict, pat
         raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
     job = selected["steps"][0]
     bootstrap = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
-    image_steps = [item for item in bootstrap["steps"] if item.get("key") in BOOTSTRAP_IMAGE_BUILD_KEYS]
+    image_steps = [step for step in bootstrap["steps"] if step.get("key") in BOOTSTRAP_IMAGE_BUILD_KEYS]
     if platform == "npu":
         # Match the rendered preset's image to the image actually published by
         # each bootstrap step. This also covers A2/B3, whose tag has no suffix.
         image_steps = [
-            item
-            for item in image_steps
-            if "{IMAGE_REGISTRY}/{IMAGE_NAME}:{VLLM_IMAGE_TAG}".format_map(item["env"]) == job.get("image")
+            step
+            for step in image_steps
+            if "{IMAGE_REGISTRY}/{IMAGE_NAME}:{VLLM_IMAGE_TAG}".format_map(step["env"]) == job.get("image")
         ]
     if len(image_steps) != 1:
         raise ValueError(f"could not identify a unique CI image build for step {selector!r}")
@@ -1186,16 +1199,17 @@ def main() -> int:
         _log(f"missing pipeline file: {path}")
         return 1
 
-    if (
-        os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
-        and path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
-        and path.name == BOOTSTRAP_STEPS_FILENAME
-    ):
+    comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+    platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
             rendered = _render_comment_job(_comment_job_selector(_get_bootstrap_platform(path)), path)
         except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
+    elif comment_event and platform_dir:
+        _log("comment builds must select a single job through the bootstrap pipeline")
+        return 1
     else:
         rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:

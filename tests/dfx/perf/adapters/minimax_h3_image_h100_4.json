@@ -18,9 +18,17 @@
     "expected": {
       "serve_args": {
         "num-gpus": 4,
+        "init-timeout": 1200,
         "tensor-parallel-size": 4,
         "usp": 1,
-        "text-encoder-tp-size": 4
+        "text-encoder-tp-size": 4,
+        "cache-config": {
+          "minimax_h3_adaln_cache": false
+        },
+        "additional-config": {
+          "minimax_h3_vae_decode_tile_batch_size": 32,
+          "minimax_h3_reuse_refined_text": true
+        }
       }
     },
     "target_serve_args": {
