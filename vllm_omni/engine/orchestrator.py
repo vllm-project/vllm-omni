@@ -1204,6 +1204,8 @@ class OrchestratorBase:
         ``_finish_raw_terminal_requests`` once routing is done.
         """
         pool = self.stage_pools[stage_id]
+        # A detach can clear the waiting gauge while output processing yields.
+        source = pool.clients[replica_id] if self._prom_metrics is not None else None
         await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs)
         await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
         reported_session_errors: set[str] = set()
@@ -1363,6 +1365,8 @@ class OrchestratorBase:
         _sched_stats = raw_outputs.scheduler_stats
         if (
             self._prom_metrics is not None
+            and source is not None
+            and pool.clients[replica_id] is source
             and _sched_stats is not None
             and getattr(_sched_stats, "num_waiting_reqs", None) is not None
         ):
