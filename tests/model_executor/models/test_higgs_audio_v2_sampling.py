@@ -16,8 +16,8 @@ from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_v2_talker import
 )
 from vllm_omni.model_executor.models.higgs_audio_v2.model_state import HiggsAudioV2ModelState
 from vllm_omni.model_executor.models.higgs_audio_v2.pipeline import HIGGS_AUDIO_V2_PIPELINE
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

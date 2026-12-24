@@ -52,7 +52,7 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import CONTINUE_TOKEN_ID
-from vllm_omni.worker_v2.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
+from vllm_omni.worker.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
 
 logger = init_logger(__name__)
 
@@ -1066,8 +1066,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # 8/20 requests). Instead let it ride along -- dropping every draft
         # books a uniform single-frame step, the engine's own
         # FINISHED_LENGTH_CAPPED caps the request within num_spec+2 steps
-        # through the normal output path, and constant_drafts re-arms the
-        # K-step right after.
+        # through the normal output path, and the runner re-arms the K-step
+        # right after.
         if not prefill_pending and starved_req_ids:
             # Every one of these steps forfeits the batch's drafts, which
             # visibly eats into the K-step RTF gain when several requests
@@ -2913,7 +2913,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         The worker runs it only with enable_prefix_caching (the same CacheConfig
         field as enable_caching) and the model's caches_turn_outputs opt-in
-        (stage_prefix_cache_config, worker_v2/prefix_cache.py). Its delivery
+        (stage_prefix_cache_config, worker/prefix_cache.py). Its delivery
         watermark advances when a step is scheduled, so it also counts rows of
         an output the scheduler drops.
         """

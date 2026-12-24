@@ -12,7 +12,7 @@ three pieces, each verified in isolation against Moshi:
 * the depformer (:class:`PersonaPlexDepformer`) that, conditioned on the temporal
   hidden state and the sampled text token, predicts the per-frame audio codes.
 
-Per-frame protocol (OmniGPUModelRunner, gpu_model_runner.py):
+Per-frame protocol (OmniGPUModelRunner):
 
 1. ``compute_logits`` produces the text logits; the engine samples the text token.
 2. ``preprocess`` (per-request, with that request's ``additional_information``)

@@ -151,7 +151,7 @@ def test_streaming_memory_snapshot_is_retained(backend, monkeypatch):
 
 
 def test_icl_segment_boundary_resends_reference_and_reprimes(backend):
-    from tests.worker_v2.test_omni_data_plane import _make_plane, _new_request
+    from tests.worker.test_omni_data_plane import _make_plane, _new_request
     from vllm_omni.core.sched.output import OmniChunkCommit
 
     manager = _make_plane(replace_send=False)
