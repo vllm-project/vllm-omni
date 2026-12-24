@@ -49,7 +49,11 @@ class Processor:
 
 
 def runtime(name="incremental", *, max_model_len=4096, camera_timestamps=False, **limits):
-    limits.setdefault("max_visual_summary_tokens", limits.get("max_dialogue_summary_tokens", 512))
+    """Use small synthetic budgets. Deployment tests exercise the production defaults directly."""
+    limits.setdefault("max_dialogue_summary_tokens", 512)
+    limits.setdefault("max_visual_summary_tokens", limits["max_dialogue_summary_tokens"])
+    limits.setdefault("keep_recent_dialogue_tokens", None)
+    limits.setdefault("keep_recent_image_tokens", None)
     result = QwenHistoryRuntime(name, limits, camera_timestamps=camera_timestamps)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})
     result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=max_model_len, multimodal_config=media))

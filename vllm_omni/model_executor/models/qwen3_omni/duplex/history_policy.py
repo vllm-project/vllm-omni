@@ -12,8 +12,8 @@ import importlib
 import json
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from dataclasses import dataclass, field, fields, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from typing import Literal
 
 import regex as re
@@ -76,24 +76,26 @@ def visual_metadata_only(memory: str) -> bool:
 class HistoryLimits:
     """Positive per-request and per-session strategy limits; not a total RSS cap."""
 
-    # Trigger and retention. Token targets take precedence over message counts.
-    compression_trigger_tokens: int | None = None
-    recent_messages: int | None = None
-    keep_recent_dialogue_tokens: int | None = None
-    keep_recent_image_tokens: int | None = None
+    # Trigger and retention budgets for unsummarized input.
+    compression_trigger_tokens: int | None = 15360
+    keep_recent_dialogue_tokens: int | None = 8192
+    keep_recent_image_tokens: int | None = 2048
 
     # Dialogue includes original audio. A single turn can exceed the input target.
     dialogue_input_tokens_per_summary: int | None = None
-    chunk_messages: int | None = None
-    summary_target_tokens: int | None = None
-    max_dialogue_summary_tokens: int = 512
+    summary_target_tokens: int | None = 768
+    max_dialogue_summary_tokens: int = 4096
 
     # Frame summaries and consolidation of earlier visual notes.
     max_images_per_summary: int = 100
     max_visual_summary_tokens: int = 4096
     visual_summary_repetition_penalty: float = 1.05
-    visual_summaries_per_merge: int = 5
+    visual_summaries_per_merge: int = 3
     max_long_term_visual_summaries: int = 15
+
+    # Opt-in message window and batch size. Explicit token targets take precedence.
+    recent_messages: int | None = None
+    chunk_messages: int | None = None
 
     # Media retained for preparation, independent of Session admission.
     max_audio_items: int = 64
@@ -108,42 +110,30 @@ class HistoryLimits:
     max_session_image_bytes: int = 32 * 1024 * 1024
 
     @classmethod
-    def incremental(cls, *, max_model_len: int | None = None, **options: object) -> HistoryLimits:
-        """Apply independent incremental defaults, preserving explicit limits."""
-        cap = 4096
-        target = 768
-        # A batch size alone never selects a message window. Explicit token
-        # retention still requires a token trigger, even with a message count.
+    def from_options(cls, options: Mapping[str, object]) -> HistoryLimits:
+        """Resolve alternate window and batch controls before validating the limits."""
+        values = dict(options)
         if (
-            options.get("recent_messages") is None
-            or options.get("keep_recent_dialogue_tokens") is not None
-            or options.get("keep_recent_image_tokens") is not None
+            values.get("recent_messages") is not None
+            and values.get("keep_recent_dialogue_tokens") is None
+            and values.get("keep_recent_image_tokens") is None
         ):
-            options.setdefault("compression_trigger_tokens", 15360)
-        if max_model_len is None or max_model_len > cap:
-            options.setdefault("max_dialogue_summary_tokens", cap)
-        options.setdefault("visual_summaries_per_merge", 3)
+            values.setdefault("compression_trigger_tokens", None)
+        if values.get("compression_trigger_tokens", cls.compression_trigger_tokens) is None:
+            values.setdefault("keep_recent_dialogue_tokens", None)
+            values.setdefault("keep_recent_image_tokens", None)
+        if values.get("dialogue_input_tokens_per_summary") is not None or values.get("chunk_messages") is not None:
+            values.setdefault("keep_recent_dialogue_tokens", None)
 
-        # Validate explicit values before computing the remaining budget.
-        limits = cls(**options)
-        if "summary_target_tokens" not in options and limits.max_dialogue_summary_tokens > target:
-            limits = replace(limits, summary_target_tokens=target)
-        if limits.compression_trigger_tokens is None:
-            return limits
+        # Use the proportional prompt target when a smaller cap cannot fit the default.
+        cap = values.get("max_dialogue_summary_tokens")
+        if type(cap) is int and cls.summary_target_tokens is not None and cap <= cls.summary_target_tokens:
+            values.setdefault("summary_target_tokens", None)
+        return cls(**values)
 
-        dialogue = limits.keep_recent_dialogue_tokens
-        image = limits.keep_recent_image_tokens
-        if (
-            "keep_recent_dialogue_tokens" not in options
-            and limits.chunk_messages is None
-            and limits.dialogue_input_tokens_per_summary is None
-        ):
-            dialogue = 8192
-        if "keep_recent_image_tokens" not in options:
-            image = 2048
-        if (dialogue or 0) + (image or 0) >= limits.compression_trigger_tokens:
-            return limits
-        return replace(limits, keep_recent_dialogue_tokens=dialogue, keep_recent_image_tokens=image)
+    @property
+    def dialogue_target_tokens(self) -> int:
+        return self.summary_target_tokens or max(1, self.max_dialogue_summary_tokens * 3 // 4)
 
     @property
     def uses_token_targets(self) -> bool:
@@ -175,7 +165,15 @@ class HistoryLimits:
         for option in fields(self):
             name = option.name
             value = getattr(self, name)
-            if value is None and option.default is None:
+            if value is None and name in (
+                "compression_trigger_tokens",
+                "keep_recent_dialogue_tokens",
+                "keep_recent_image_tokens",
+                "recent_messages",
+                "chunk_messages",
+                "dialogue_input_tokens_per_summary",
+                "summary_target_tokens",
+            ):
                 continue
             if name == "visual_summary_repetition_penalty":
                 if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -186,7 +184,11 @@ class HistoryLimits:
         if self.keep_recent_image_tokens is not None and (
             self.compression_trigger_tokens is None or self.keep_recent_image_tokens >= self.compression_trigger_tokens
         ):
-            raise ValueError("keep_recent_image_tokens must be below compression_trigger_tokens")
+            raise ValueError(
+                f"keep_recent_image_tokens={self.keep_recent_image_tokens} must be below "
+                f"compression_trigger_tokens={self.compression_trigger_tokens}. "
+                "Set a smaller image target or use null to disable it."
+            )
         if self.keep_recent_dialogue_tokens is not None:
             if self.dialogue_input_tokens_per_summary is not None:
                 raise ValueError(
@@ -196,7 +198,12 @@ class HistoryLimits:
                 self.keep_recent_dialogue_tokens + (self.keep_recent_image_tokens or 0)
                 >= self.compression_trigger_tokens
             ):
-                raise ValueError("compression_trigger_tokens must exceed the combined retention targets")
+                raise ValueError(
+                    f"compression_trigger_tokens={self.compression_trigger_tokens} must exceed the combined "
+                    f"retention targets keep_recent_dialogue_tokens={self.keep_recent_dialogue_tokens} "
+                    f"and keep_recent_image_tokens={self.keep_recent_image_tokens}. "
+                    "Set smaller targets or use null to disable them."
+                )
         if self.summary_target_tokens is not None and self.summary_target_tokens >= self.max_dialogue_summary_tokens:
             raise ValueError("history policy summary_target_tokens must be below max_dialogue_summary_tokens")
 
@@ -514,7 +521,7 @@ _VISUAL_INSTRUCTIONS = (
 
 
 def _dialogue_instructions(limits: HistoryLimits, batch: Sequence[CompressionMessage]) -> str:
-    target_tokens = limits.summary_target_tokens or max(1, limits.max_dialogue_summary_tokens * 3 // 4)
+    target_tokens = limits.dialogue_target_tokens
     tool_facts = ""
     if any(message.tool_calls or message.tool_call_id for message in batch):
         tool_facts = (

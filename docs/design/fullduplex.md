@@ -255,6 +255,10 @@ duplex_session:
     history_policy: incremental
 ```
 
+A deployment overlay replaces the entire `duplex_session` section of its
+`base_config`. When overriding history limits, include `history_policy` and
+any other session settings you want to keep in the same section.
+
 With the built-in `incremental` policy, compression starts when unsummarized
 input exceeds 15360 tokens. Qwen aims to keep 8192 recent dialogue tokens
 and 2048 recent image tokens. Dialogue summaries target 768 tokens with a
@@ -505,26 +509,27 @@ and combines repeated observations across frames into one memory.
 
 ### Migrating Qwen history settings
 
-The built-in `incremental` policy applies overrides field by field. For
-example, setting `compression_trigger_tokens: 20000` changes only the
-trigger. On a 65536-token context, setting it to 15360 gives the same budgets
-as omitting it.
+`HistoryLimits` defines the token budgets for built-in and custom
+compressors. The server resolves overrides once. Setting
+`compression_trigger_tokens: 20000` changes only the trigger. Setting it to
+15360 gives the same budgets as omitting it. On successful model binding,
+the server logs the resolved window, summary targets and context length.
 
-- Both message counts are optional and default to `null`. For the old
-  eight-message window and batch size, set `recent_messages: 8` and
-  `chunk_messages: 8`. To also restore the previous summary budgets, set
+- Both message counts default to `null`. To restore the old eight-message
+  window and batch size, set `recent_messages: 8` and `chunk_messages: 8`.
+  To restore the previous summary budgets too, set
   `max_dialogue_summary_tokens: 512` and `visual_summaries_per_merge: 5`.
-  Custom policies that use the built-in message selection helpers must
-  also set the counts they rely on.
-- If the combined retention targets would reach or exceed the trigger,
-  Qwen keeps only the targets you supplied. For example, a 6000-token
-  trigger cannot fit the default 8192 dialogue and 2048 image tokens.
-  Explicitly conflicting limits still fail validation.
-- If stage 0's `max_model_len` is at most 15360, choose a lower token
-  trigger that leaves room for memory, the current input and the output.
-  The runtime warns when the trigger reaches the context limit and keeps
-  the token policy. For contexts of 4096 tokens or less, the implicit
-  dialogue output cap falls back to 512. Explicit output caps must fit the context.
+- The trigger must exceed the sum of both retention targets. The defaults
+  total 10240 tokens. A trigger of 10240 or less requires smaller targets
+  or explicit `null` values. For example, a 6000-token trigger works with
+  `keep_recent_dialogue_tokens: 3000` and the default 2048 image tokens.
+  Set both targets to `null` to use a trigger without separate retention
+  targets. Invalid combinations fail during configuration.
+- Choose a trigger that leaves room for memory, the current input and
+  generated output. A trigger at or above stage 0's `max_model_len`
+  produces a warning. Each active summary output cap must be below the
+  context limit. For a 4096-token context, explicitly lower both output
+  caps when using images. The runtime keeps configured budgets across binds.
 
 Update existing `duplex_session.model_custom_options` overlays before starting
 the server. Qwen rejects removed names during server configuration, even
@@ -577,7 +582,9 @@ stages:
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
-The keys under `history_limits` are the keyword arguments of `HistoryLimits`.
+The keys under `history_limits` are fields of `HistoryLimits`.
+Python callers can use `HistoryLimits.from_options(options)` for the same
+override rules as the deployment loader.
 Omitting the policy selects `full_history`. Set `history_policy` to
 `your_package.policy:YourPolicy` for
 a server-importable class with a no-argument constructor. Subclass
@@ -610,11 +617,9 @@ above enables timestamps for continuous video. The browser demo's
 deletes old frames.
 
 `keep_recent_image_tokens` only sets the desired size of the recent image
-window. When no image target fits or you set it to `null`, Qwen uses the
-trigger as the image retention target. Visual priority and removal of fully summarized
+window. When you set it to `null`, Qwen uses the trigger as the image
+retention target. Visual priority and removal of fully summarized
 observations also apply with a message window.
-A trigger at or above the Thinker's `max_model_len` produces a startup warning
-because a foreground request can lose older turns before compression starts.
 
 ### Dialogue and visual summary limits
 
@@ -678,7 +683,6 @@ and storage for both frame summaries and visual-note consolidation. Changing
 `max_dialogue_summary_tokens` or `summary_target_tokens` does not change those visual limits.
 When image input and visual compression are enabled, `max_visual_summary_tokens` must be
 below the Thinker's `max_model_len`. Initialization rejects an unusable reservation.
-For a context of 4096 tokens or less, lower the default visual output limit.
 Noncompressing policies do not reserve visual summary output.
 Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
 reduce repeated-token generation. The value must be finite and positive;

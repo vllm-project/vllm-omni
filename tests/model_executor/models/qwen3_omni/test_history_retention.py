@@ -34,8 +34,11 @@ def camera(index: int) -> dict:
 
 
 def test_visual_tail_is_optional_and_requires_a_larger_trigger():
-    assert HistoryLimits().keep_recent_image_tokens is None
-    assert HistoryLimits(compression_trigger_tokens=500, keep_recent_image_tokens=200).keep_recent_image_tokens == 200
+    assert HistoryLimits(keep_recent_image_tokens=None).keep_recent_image_tokens is None
+    limits = HistoryLimits(
+        compression_trigger_tokens=500, keep_recent_image_tokens=200, keep_recent_dialogue_tokens=None
+    )
+    assert limits.keep_recent_image_tokens == 200
     for trigger, target in [(None, 100), (100, 100), (100, 101), (100, 0), (100, -1), (100, True)]:
         with pytest.raises(ValueError, match="keep_recent_image_tokens"):
             HistoryLimits(compression_trigger_tokens=trigger, keep_recent_image_tokens=target)
@@ -44,8 +47,13 @@ def test_visual_tail_is_optional_and_requires_a_larger_trigger():
 @pytest.mark.parametrize(
     "options",
     [
-        dict(keep_recent_dialogue_tokens=10),
-        dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=10, dialogue_input_tokens_per_summary=30),
+        dict(compression_trigger_tokens=None, keep_recent_dialogue_tokens=10, keep_recent_image_tokens=None),
+        dict(
+            compression_trigger_tokens=50,
+            keep_recent_dialogue_tokens=10,
+            keep_recent_image_tokens=None,
+            dialogue_input_tokens_per_summary=30,
+        ),
         dict(compression_trigger_tokens=50, keep_recent_dialogue_tokens=40, keep_recent_image_tokens=10),
     ],
 )
@@ -215,10 +223,9 @@ async def test_camera_burst_compresses_before_recent_dialogue(clock, limits):
     request = await owner.prepare(state)
     assert ("seconds>" in request.prompt["prompt"]) is clock
     compressed = len(request.prompt["multi_modal_data"]["image"])
-    assert 0 < compressed < len(frames)
+    assert compressed == (8 if owner.limits.keep_recent_image_tokens is not None else 1)
     assert owner.apply(state, request, completion("Two players on court."))
-    if "keep_recent_image_tokens" in limits:
-        assert compressed == 8
+    if owner.limits.keep_recent_image_tokens is not None:
         frames.append(image_message("green"))
         sync_history(state, [*qa, *frames])
         assert await owner.prepare(state) is None
@@ -230,7 +237,7 @@ async def test_camera_burst_compresses_before_recent_dialogue(clock, limits):
     assert "white shirt" in text and "served the ball first" in text
     assert [m["role"] for m in json.loads(text)][-2:] == ["assistant", "user"]
     assert len(prompt["multi_modal_data"]["image"]) == len(frames) - compressed
-    if "keep_recent_image_tokens" in limits:
+    if owner.limits.keep_recent_image_tokens is not None:
         assert prompt["multi_modal_data"]["image"][-1].getpixel((0, 0)) == (0, 128, 0)
     assert all(len(frame["content"]) == 1 for frame in frames)
 

@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
 
 import pytest
 from vllm.config import ModelConfig
@@ -69,7 +70,7 @@ def test_visual_frames_and_visual_note_merges_share_the_same_compression_contrac
 
 
 def test_visual_defaults_are_independent_of_dialogue_summary_size():
-    limits = HistoryLimits(max_dialogue_summary_tokens=64)
+    limits = HistoryLimits.from_options({"max_dialogue_summary_tokens": 64})
     assert limits.max_images_per_summary == 100
     assert limits.max_visual_summary_tokens == 4096
     assert limits.visual_summary_repetition_penalty == 1.05
@@ -77,7 +78,7 @@ def test_visual_defaults_are_independent_of_dialogue_summary_size():
 
 @pytest.mark.parametrize("max_model_len", [2048, 4096])
 def test_visual_summary_capacity_rejects_unusable_model_length(mocker, max_model_len):
-    owner = QwenHistoryRuntime("incremental", {})
+    owner = QwenHistoryRuntime("incremental", {"max_dialogue_summary_tokens": 512})
     model = mocker.Mock(spec=ModelConfig, max_model_len=max_model_len, multimodal_config=None)
     with pytest.raises(DuplexRuntimeConfigError, match="max_visual_summary_tokens"):
         owner.bind(Processor(), model)
@@ -90,7 +91,7 @@ def test_only_active_visual_compression_reserves_context(policy, output_limit):
 
 
 def test_audio_only_deployment_does_not_reserve_visual_output(mocker):
-    owner = QwenHistoryRuntime("incremental", {})
+    owner = QwenHistoryRuntime("incremental", {"max_dialogue_summary_tokens": 512})
     media = mocker.Mock(get_limit_per_prompt=lambda kind: {"audio": 4, "image": 0}[kind])
     owner.bind(Processor(), mocker.Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
     assert owner.max_images == 0
@@ -247,8 +248,8 @@ async def test_external_compressor_config_to_prompt_to_stored_memory():
         )
     )
     owner = plugin._history_runtime
-    reference = runtime()
-    owner.processor, owner.max_model_len = reference.processor, reference.max_model_len
+    owner.bind(Processor(), SimpleNamespace(max_model_len=65536, multimodal_config=None))
+    assert owner.limits.max_dialogue_summary_tokens == 4096
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
