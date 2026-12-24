@@ -901,8 +901,8 @@ def test_whole_block_piecewise_compile_splits_boundaries_without_cpu_branch_mist
 
     moe_layer = offload_traced_model.block.layers[1]
     moe_mod = moe_layer.mlp.moe_mlp
-    moe_mod._bf16_packed_w13 = torch.zeros(1)
-    moe_mod._bf16_packed_w13_key = ("sentinel",)
+    moe_mod._owned_w13 = torch.zeros(1)
+    moe_mod._owns_fused_layout = True
     moe_id, moe_entry = next(
         (k, v) for k, v in magi_compile_boundaries._MOE_BOUNDARY_REGISTRY.items() if v.moe_ref() is moe_mod
     )
@@ -919,8 +919,8 @@ def test_whole_block_piecewise_compile_splits_boundaries_without_cpu_branch_mist
     with bind_block_exec_context(packed_step.model_args[3], [6]):
         _ = torch.ops.magi2_compile.moe_boundary(routed_in, cloned_tensors, moe_id)
     assert moe_mod.W_down is orig_w_down
-    assert moe_mod._bf16_packed_w13 is None
-    assert moe_mod._bf16_packed_w13_key is None
+    assert moe_mod._owned_w13 is None
+    assert moe_mod._owns_fused_layout is False
 
 
 @pytest.mark.cpu
@@ -1040,11 +1040,14 @@ def test_whole_block_full_cudagraph_keeps_adapters_uncaptured_and_preserves_stat
     torch.testing.assert_close(aud_s2, aud_e2, rtol=1e-4, atol=1e-4)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
 def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
-    if not current_omni_platform.is_cuda() or not current_omni_platform.is_available():
-        pytest.skip("requires CUDA")
+    if (
+        not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
+        or not current_omni_platform.is_available()
+    ):
+        pytest.skip("requires CUDA or ROCm")
     _require_magi_compiler()
     from magi_compiler.magi_backend.cuda_graph_mgr import cuda_graph_mgr
 

@@ -19,7 +19,7 @@ from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 _DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 

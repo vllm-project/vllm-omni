@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from tests.diffusion.models.magi2.test_bf16_moe_wiring import _gpu_device
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.magi2.layers.cuda import mh_moe
 from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
     Magi2MultiHeadMoE,
@@ -189,7 +189,6 @@ def test_host_weights_are_left_alone():
     # owned bank nor the copying pack belongs on them.
     assert module._owns_fused_layout is False
     assert module._get_owned_w13() is None
-    assert module._bf16_packed_w13 is None
 
 
 @pytest.mark.cpu
@@ -262,7 +261,7 @@ def test_owned_bank_forward_matches_the_unowned_module():
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )
@@ -295,3 +294,35 @@ def test_owned_bank_forward_matches_the_unowned_module_on_device(monkeypatch, de
         expected = reference._local_forward(x)
         actual = owned._local_forward(x)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_layerwise_offload_leaves_no_packed_bank_on_device(monkeypatch):
+    """Streamed blocks own no fused bank, and nothing derived from them may outlive their eviction."""
+
+    from vllm_omni.diffusion.models.magi2.layers import Magi2MultiHeadMoE as SelectedMoE
+    from vllm_omni.diffusion.offloader.layerwise_backend import _install_layerwise_hook_group
+    from vllm_omni.platforms import current_omni_platform
+
+    device = _gpu_device("cuda")
+    monkeypatch.delenv("MAGI2_DETERMINISTIC", raising=False)
+    config = Magi2MultiHeadMoEConfig(512, 2, 32, 2, 512, torch.bfloat16)
+    with torch.device("cpu"):
+        blocks = [SelectedMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0)) for _ in range(4)]
+    with torch.no_grad():
+        for parameter in (p for block in blocks for p in block.parameters()):
+            parameter.uniform_(-0.5, 0.5)
+    for block in blocks:
+        block.prepare_bf16_weights()
+    packed_bytes = 2 * blocks[0].W_gate.numel() * blocks[0].W_gate.element_size()
+    hooks = _install_layerwise_hook_group(blocks, device, current_omni_platform.Stream(), pin_memory=False)
+    hooks[0].prefetch_layer(non_blocking=False)
+    x = (torch.randn(4100, 512, generator=torch.Generator().manual_seed(5)) * 0.5).to(device, torch.bfloat16)
+    with torch.inference_mode():
+        blocks[0](x)
+        torch.accelerator.synchronize()
+        after_first = torch.accelerator.memory_allocated(device)
+        for block in blocks[1:] + blocks:
+            block(x)
+    torch.accelerator.synchronize()
+    assert torch.accelerator.memory_allocated(device) - after_first < packed_bytes

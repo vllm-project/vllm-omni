@@ -182,9 +182,6 @@ def _run_attend_boundary_impl(
 
 
 def _clear_derived_moe_caches(moe_mod: nn.Module) -> None:
-    if hasattr(moe_mod, "_bf16_packed_w13"):
-        moe_mod._bf16_packed_w13 = None  # type: ignore[attr-defined]
-        moe_mod._bf16_packed_w13_key = None  # type: ignore[attr-defined]
     if hasattr(moe_mod, "_owned_w13"):
         moe_mod._owned_w13 = None  # type: ignore[attr-defined]
         moe_mod._owns_fused_layout = False  # type: ignore[attr-defined]
