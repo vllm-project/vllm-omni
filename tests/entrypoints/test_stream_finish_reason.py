@@ -236,7 +236,7 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     expected_replica_id,
     pool_lookup,
 ):
-    import vllm_omni.entrypoints.openai.serving_chat as serving_chat_mod
+    import vllm_omni.entrypoints.openai.chat.streaming as streaming
     from vllm_omni.entrypoints.client_request_state import ClientRequestState
 
     serving_chat = build_serving_chat()
@@ -261,8 +261,8 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     def fake_observe_audio_streaming_finalize(*args, **kwargs):
         finalize_calls.append(kwargs)
 
-    monkeypatch.setattr(serving_chat_mod, "observe_audio_first_packet", fake_observe_audio_first_packet)
-    monkeypatch.setattr(serving_chat_mod, "observe_audio_streaming_finalize", fake_observe_audio_streaming_finalize)
+    monkeypatch.setattr(streaming, "observe_audio_first_packet", fake_observe_audio_first_packet)
+    monkeypatch.setattr(streaming, "observe_audio_streaming_finalize", fake_observe_audio_streaming_finalize)
 
     async def result_generator():
         yield _make_audio_omni_output(stage_id=2, replica_id=output_replica_id, audio_samples=2400)
@@ -479,7 +479,7 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
 
     state = ClientRequestState(request_id="internal", external_request_id="test-req")
     serving_chat.engine_client.request_states = {"internal": state}
-    observe = mocker.patch("vllm_omni.entrypoints.openai.serving_chat.observe_audio_first_packet")
+    observe = mocker.patch("vllm_omni.entrypoints.openai.chat.streaming.observe_audio_first_packet")
     empty_audio = _make_audio_omni_output()
     empty_audio.outputs[0].multimodal_output = {"audio": []}
 
