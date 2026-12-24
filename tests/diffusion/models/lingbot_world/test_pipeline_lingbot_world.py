@@ -1542,6 +1542,20 @@ def test_online_action_path_typed_root_wins_over_environment_without_warning(mon
     assert warnings == []
 
 
+def test_environment_root_fallback_does_not_warn_until_action_path_uses_it(monkeypatch, tmp_path: Path) -> None:
+    module = _load_pipeline_module()
+    monkeypatch.setenv("VLLM_OMNI_LINGBOT_ACTION_ROOT", str(tmp_path))
+    warnings: list[str] = []
+    monkeypatch.setattr(module.logger, "warning_once", lambda msg, *args: warnings.append(msg))
+    preprocess = module.get_lingbot_world_pre_process_func(_od_config(model_config={}))
+    sampling = _SamplingParams(include_action=False)
+    sampling.extra_args["camera_action_script"] = [[["w"], ["w"], ["w"]]]
+
+    preprocess(SimpleNamespace(prompt=_prompt(), sampling_params=sampling))
+
+    assert warnings == []
+
+
 def test_online_action_path_error_suppresses_path_bearing_filesystem_cause(tmp_path: Path) -> None:
     module = _load_pipeline_module()
     root = tmp_path / "trusted"
