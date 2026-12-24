@@ -570,8 +570,8 @@ def deserialize_payload(
 def returns_stage_payload(tags: Mapping[str, object] | AdditionalInformationPayload | None) -> bool:
     """Return whether a request's routing tags ask its stage to return its full payload.
 
-    NOTE: Currently we support reading the serialized or deserialized format for compatibility
-    with both model runner v1 & v2.
+    Accepts either a plain mapping or a serialized ``AdditionalInformationPayload``
+    so callers on both sides of the EngineCore wire boundary can inspect it.
     """
     if tags is None:
         return False

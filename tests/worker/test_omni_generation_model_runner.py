@@ -288,6 +288,36 @@ def test_generation_payloads_keep_per_request_audio_and_shared_sample_rate(sr):
         assert int(payload["sr"]) == 24000
 
 
+def test_generation_from_cpu_isolates_shared_tensors_and_distinct_sample_rates():
+    waveforms = [torch.full((4,), 1.0), torch.full((7,), 2.0)]
+    sample_rates = [torch.tensor(16000, dtype=torch.int32), torch.tensor(24000, dtype=torch.int32)]
+    shared_scale = torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32)
+    shared_sr = torch.tensor(24000, dtype=torch.int32)
+
+    distinct_payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
+        {"model_outputs": waveforms, "sr": sample_rates},
+        num_reqs=2,
+    )
+    assert len(distinct_payloads) == 2
+    for payload, waveform, expected_sr in zip(distinct_payloads, waveforms, (16000, 24000), strict=True):
+        assert payload is not None
+        torch.testing.assert_close(payload["model_outputs"], waveform)
+        assert int(payload["sr"]) == expected_sr
+
+    shared_payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
+        {"model_outputs": waveforms, "sr": shared_sr, "scale": shared_scale},
+        num_reqs=2,
+    )
+    assert len(shared_payloads) == 2
+    assert shared_payloads[0] is not None and shared_payloads[1] is not None
+    assert shared_payloads[0]["sr"].data_ptr() != shared_payloads[1]["sr"].data_ptr()
+    assert shared_payloads[0]["scale"].data_ptr() != shared_payloads[1]["scale"].data_ptr()
+    shared_payloads[0]["sr"].fill_(8000)
+    shared_payloads[0]["scale"].fill_(99.0)
+    assert int(shared_payloads[1]["sr"]) == 24000
+    torch.testing.assert_close(shared_payloads[1]["scale"], torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32))
+
+
 @pytest.mark.parametrize(
     ("key", "bad_list"),
     [

@@ -87,9 +87,12 @@ def _materialize_generation_value(
 ) -> Any:
     """Recursively select and own one request's generation payload."""
     if isinstance(value, torch.Tensor):
+        shared_across_reqs = num_reqs > 1
         if value.ndim > 0 and value.shape[0] == num_reqs:
             value = value[req_index]
-        return value.detach().to(device="cpu", copy=copy_cpu and value.device.type == "cpu").contiguous()
+            shared_across_reqs = False
+        need_copy = (copy_cpu or (shared_across_reqs and req_index > 0)) and value.device.type == "cpu"
+        return value.detach().to(device="cpu", copy=need_copy).contiguous()
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for key, item in value.items():

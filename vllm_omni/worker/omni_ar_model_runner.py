@@ -1159,20 +1159,6 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
 _AUDIO_PAYLOAD_KEYS = frozenset({"model_outputs", "audio"})
 
 
-def _is_audio_payload_key(key: str) -> bool:
-    return key in _AUDIO_PAYLOAD_KEYS or key.startswith("audio.")
-
-
-def _has_tensor_value(value: Any) -> bool:
-    if isinstance(value, torch.Tensor):
-        return True
-    if isinstance(value, dict):
-        return any(_has_tensor_value(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_tensor_value(item) for item in value)
-    return False
-
-
 def _clone_pooler_value(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.clone()
@@ -1180,6 +1166,8 @@ def _clone_pooler_value(value: Any) -> Any:
         return {k: _clone_pooler_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_clone_pooler_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_pooler_value(item) for item in value)
     return value
 
 
@@ -1251,7 +1239,7 @@ def _iter_pooler_payloads(
         yield from (None for _ in range(num_reqs))
         return
     suppress_hidden_audio_fallback = engine_output_type == "audio" and (
-        sparse_index is not None or any(_is_audio_payload_key(key) for key in mm_outputs)
+        sparse_index is not None or any(key in _AUDIO_PAYLOAD_KEYS for key in mm_outputs)
     )
     fields = _filter_aligned_pooler_lists(
         mm_outputs,
@@ -1285,10 +1273,11 @@ def _iter_pooler_payloads(
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
             )
-            if suppress_hidden_audio_fallback and _is_audio_payload_key(key):
-                if not _has_tensor_value(sliced):
+            if suppress_hidden_audio_fallback and key in _AUDIO_PAYLOAD_KEYS:
+                if isinstance(sliced, torch.Tensor):
+                    has_audio_payload = True
+                elif sliced is None:
                     continue
-                has_audio_payload = True
             payload[key] = sliced
         if suppress_hidden_audio_fallback and not has_audio_payload:
             # The wire conversion drops None/non-tensors and remaps a remaining
