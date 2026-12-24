@@ -45,6 +45,8 @@ def test_pi0_optional_handshake_fields(policy):
             r"image_resolution=\[224, 224\].*image_resolution=\[256, 256\]",
         ),
         ({}, {"image_resolution": 224}, r"policy_server_config\.image_resolution=224"),
+        ({}, {"image_resolution": "224x224"}, r"image_resolution='224x224' does not match"),
+        ({}, {"image_resolution": b"224x224"}, r"image_resolution=b'224x224' does not match"),
     ],
 )
 def test_pi0_rejects_mismatched_handshake_fields(overrides, policy, error):
@@ -68,10 +70,31 @@ def test_pi0_rejects_boolean_handshake_values(field, value):
         Pi0Config.from_model_config({**raw, "policy_server_config": {field: value}})
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("action_horizon", 50.0),
+        ("action_dim", 32.0),
+        ("max_cameras", 3.0),
+        ("image_resolution", [224.0, 224]),
+        ("image_resolution", [224, 224.0]),
+    ],
+)
+def test_pi0_rejects_float_handshake_values(field, value):
+    with pytest.raises(ValueError, match=rf"policy_server_config\.{field}.*integer"):
+        Pi0Config.from_model_config({"policy_server_config": {field: value}})
+
+
 @pytest.mark.parametrize("declared", [1, None])
 def test_pi0_single_camera_handshake(declared):
     raw = {"max_cameras": 1, "policy_server_config": {"max_cameras": declared}}
     assert Pi0Config.from_model_config(raw).max_cameras == 1
+
+
+def test_pi0_omegaconf_rejects_boolean_resolution():
+    raw = OmegaConf.create({"image_resolution": [1, 1], "policy_server_config": {"image_resolution": [True, 1]}})
+    with pytest.raises(ValueError, match=r"policy_server_config\.image_resolution.*boolean"):
+        Pi0Config.from_model_config(dict(raw))
 
 
 def test_pi0_omegaconf_handshake():

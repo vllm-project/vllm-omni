@@ -18,6 +18,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -140,11 +141,17 @@ class Pi0Config:
                 declared = policy.get(field_name)
                 if declared is None:
                     continue
-                if field_name == "image_resolution" and isinstance(declared, Sequence):
+                if field_name != "image_resolution":
+                    values = (declared,)
+                elif isinstance(declared, Sequence) and not isinstance(declared, (str, bytes, bytearray)):
                     declared = list(declared)
-                values = declared if isinstance(declared, list) else (declared,)
-                if any(isinstance(value, bool) for value in values):
-                    raise ValueError(f"policy_server_config.{field_name} does not accept booleans, got {declared!r}.")
+                    values = declared
+                else:
+                    values = ()
+                if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
+                    raise ValueError(
+                        f"policy_server_config.{field_name} expects integers (booleans excluded), got {declared!r}."
+                    )
                 if declared != expected:
                     raise ValueError(
                         f"policy_server_config.{field_name}={declared!r} does not match π0 {model_field}={expected!r}."
