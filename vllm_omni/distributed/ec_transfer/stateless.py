@@ -104,10 +104,11 @@ def prepare_dict_ipc(
         return None
     target_dtype = candidates[0][1].dtype if tensor_keys else max(candidates, key=lambda item: item[1].nbytes)[1].dtype
     selected = [(k, t) for k, t in candidates if t.dtype == target_dtype]
+    key_order = tuple(mapping)
     staged_keys = tuple(k for k, _ in selected)
     staged_set = set(staged_keys)
     rest = {k: v for k, v in mapping.items() if k not in staged_set}
-    return IpcInputs(f"{operation}{_DICT_IPC_SUFFIX}", [t for _, t in selected], (staged_keys, rest, *extra))
+    return IpcInputs(f"{operation}{_DICT_IPC_SUFFIX}", [t for _, t in selected], (key_order, staged_keys, rest, *extra))
 
 
 def unpack_dict_ipc(
@@ -117,10 +118,9 @@ def unpack_dict_ipc(
 ) -> tuple[str, dict[str, Any], tuple[Any, ...]]:
     """Reconstruct a mapping staged by ``prepare_dict_ipc()`` from the mapped IPC buffer."""
     base_op = operation.removesuffix(_DICT_IPC_SUFFIX)
-    dtype, shapes, staged_keys, rest, *extra = descriptor
-    restored = dict(rest)
-    for key, tensor in zip(staged_keys, mapped_tensors(dtype, shapes, buffer), strict=True):
-        restored[key] = tensor
+    dtype, shapes, key_order, staged_keys, rest, *extra = descriptor
+    staged = dict(zip(staged_keys, mapped_tensors(dtype, shapes, buffer), strict=True))
+    restored = {key: staged[key] if key in staged else rest[key] for key in key_order}
     return base_op, restored, tuple(extra)
 
 

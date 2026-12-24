@@ -240,3 +240,44 @@ def test_pack_single_tensor_fast_path_and_stage_tensors_rejects_ineligible_input
     for tensors in ([torch.ones(9)], [torch.ones(1), torch.ones(1, dtype=torch.bfloat16)], []):
         assert stage_tensors(tensors, slot) is None
         assert (slot == 17).all()
+
+
+def test_pack_and_consume_heterogeneous_embeddings_via_ipc_and_ec(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    vision = torch.arange(32, dtype=torch.bfloat16).view(2, 16)
+    audio = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
+    odd_bytes = torch.tensor([[1, 2, 3]], dtype=torch.uint8)
+    wide_f32 = torch.arange(10, dtype=torch.float32).view(2, 5)
+    empty = torch.empty((0, 16), dtype=torch.bfloat16)
+    output = (vision, None, odd_bytes, wide_f32, empty, audio)
+
+    packed, layout, meta = pack_embeddings(output)
+    assert packed is not None and packed.ndim == 2 and packed.dtype == torch.uint8
+
+    # IPC buffer round-trip.
+    slot_buf = torch.zeros(packed.nbytes + 64, dtype=torch.uint8)
+    slot_buf[: packed.nbytes].view_as(packed).copy_(packed)
+    ipc_desc = ({"dtype": "uint8", "shape": list(packed.shape)}, layout, meta)
+    ipc_restored = consume_embeddings(None, tmp_path, ipc_desc, slot_buf)
+    assert ipc_restored[1] is None
+    for idx in (0, 2, 3, 4, 5):
+        assert ipc_restored[idx].shape == output[idx].shape
+        assert ipc_restored[idx].dtype == output[idx].dtype
+        torch.testing.assert_close(ipc_restored[idx], output[idx], atol=0, rtol=0)
+
+    # Host EC + MsgPack round-trip.
+    producer = create_ec_connector(str(tmp_path), "ec_producer")
+    consumer = create_ec_connector(str(tmp_path), "ec_consumer")
+    key = uuid4().hex
+    producer.save_caches({key: packed}, key)
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        send_message(writer, (key, layout, meta))
+        ec_restored = consume_embeddings(consumer, tmp_path, receive_message(reader))
+    assert ec_restored[1] is None
+    for idx in (0, 2, 3, 4, 5):
+        assert ec_restored[idx].shape == output[idx].shape
+        assert ec_restored[idx].dtype == output[idx].dtype
+        torch.testing.assert_close(ec_restored[idx], output[idx], atol=0, rtol=0)

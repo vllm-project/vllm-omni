@@ -43,6 +43,7 @@ _dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("encoder_
 DEFAULT_RPC_TIMEOUT_S = 10.0
 RELEASE_TIMEOUT_S = 1
 IPC_BUFFER_BYTES = 16 * 1024 * 1024
+_PACK_ALIGN = 16
 
 
 @contextmanager
@@ -204,15 +205,44 @@ def mapped_tensors(dtype: str, shapes, buffer: torch.Tensor) -> list[torch.Tenso
     return [v.view(s) for v, s in zip(views, shapes, strict=True)]
 
 
+def _pack_heterogeneous(leaves: list[Any], tensors: list[torch.Tensor]) -> tuple[torch.Tensor, list[Any]]:
+    chunks: list[torch.Tensor] = []
+    meta: list[tuple[str, tuple[int, ...], int, int] | None] = []
+    offset = 0
+    device = tensors[0].device
+    for leaf in leaves:
+        if leaf is None:
+            meta.append(None)
+            continue
+        raw = leaf.contiguous().reshape(-1).view(torch.uint8)
+        nbytes = raw.numel()
+        if raw.device != device:
+            raw = raw.to(device)
+        meta.append((str(leaf.dtype).removeprefix("torch."), tuple(leaf.shape), offset, nbytes))
+        if nbytes:
+            chunks.append(raw)
+            pad = (-nbytes) % _PACK_ALIGN
+            if pad:
+                chunks.append(torch.empty(pad, dtype=torch.uint8, device=device))
+            offset += nbytes + pad
+    # Keep a 2D shape so vLLM's sanity_check_mm_encoder_outputs passes on the producer.
+    packed = torch.cat(chunks).unsqueeze(0) if chunks else torch.empty((1, 0), dtype=torch.uint8, device=device)
+    return packed, meta
+
+
 def pack_embeddings(output):
     leaves, spec = tree_flatten(output)
     layout = treespec_dumps(spec)
     tensors = [t for t in leaves if t is not None]
     if not tensors:
         return None, layout, [None] * len(leaves)
-    rows = [None if t is None else t.shape[0] for t in leaves]
-    packed = tensors[0].contiguous() if len(tensors) == 1 else torch.cat(tensors)
-    return packed, layout, rows
+    first = tensors[0]
+    if len(tensors) == 1:
+        return first.contiguous(), layout, [None if t is None else t.shape[0] for t in leaves]
+    if first.ndim > 0 and all(t.dtype == first.dtype and t.shape[1:] == first.shape[1:] for t in tensors[1:]):
+        return torch.cat(tensors), layout, [None if t is None else t.shape[0] for t in leaves]
+    packed, meta = _pack_heterogeneous(leaves, tensors)
+    return packed, layout, meta
 
 
 def consume_embeddings(connector, directory, descriptor, ipc_buffer=None, *, record_stream=None):
@@ -233,6 +263,15 @@ def consume_embeddings(connector, directory, descriptor, ipc_buffer=None, *, rec
             packed.record_stream(record_stream)
     else:
         packed = _load_ec_batch(connector, directory, location, rows)
+    if any(isinstance(entry, (list, tuple)) for entry in rows):
+        flat = packed.reshape(-1)
+        unpacked = [
+            None
+            if entry is None
+            else flat[entry[2] : entry[2] + entry[3]].view(getattr(torch, entry[0])).view(tuple(entry[1]))
+            for entry in rows
+        ]
+        return tree_unflatten(unpacked, layout)
     pieces = iter(packed.split([r for r in rows if r is not None]))
     return tree_unflatten([None if r is None else next(pieces) for r in rows], layout)
 
@@ -241,7 +280,12 @@ def _load_ec_batch(connector, directory, key, rows):
     if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
         raise EncoderRequestError("Invalid encoder EC key")
     metadata = ECExampleConnectorMetadata()
-    metadata.add_mm_data(MMMeta.make_meta(key, sum(r for r in rows if r is not None)))
+    num_tokens = sum(
+        (entry[1][0] if entry[1] else 1) if isinstance(entry, (list, tuple)) else entry
+        for entry in rows
+        if entry is not None
+    )
+    metadata.add_mm_data(MMMeta.make_meta(key, num_tokens))
     cache: dict[str, torch.Tensor] = {}
     connector.bind_connector_metadata(metadata)
     try:
