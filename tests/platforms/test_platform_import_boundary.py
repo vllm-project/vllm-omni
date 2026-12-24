@@ -93,6 +93,10 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu.platform",
     ): "Not covered by an RFC #6691 group (new in #11867): the HunyuanImage3 MoE gate calls platforms.npu.platform.get_modelslim_layer_quant_type to keep a W8A8_MXFP8 gate quantized; serve the ModelSlim per-layer lookup through a platform hook instead",
     (
+        "vllm_omni.diffusion.models.magi2.layers.npu.mhc",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #12777): the MAGI-2 NPU mHC path imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.diffusion.models.magi2.layers.npu.norm_rope",
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #12328): the MAGI-2 NPU fused QKV post-processing imports platforms.npu.is_a5 at module level to gate its Triton path; expose the A5 check as a semantic capability on the platform interface instead",
@@ -117,9 +121,9 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #10298): the MiniMax H3 VAE MXFP8 gate imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
     (
-        "vllm_omni.diffusion.models.vidu_s3.dense_refiner",
+        "vllm_omni.diffusion.models.vidu_s3.kernels.fused",
         "vllm_omni.platforms.npu.models.vidu_s3",
-    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    ): "NPU group 1 (consumer moved here by #12722, module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
     (
         "vllm_omni.diffusion.models.vidu_s3.kernels.gemm",
         "vllm_omni.platforms.npu.models.vidu_s3",
@@ -134,14 +138,6 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
     (
         "vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum",
-        "vllm_omni.platforms.npu.models.vidu_s3",
-    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
-    (
-        "vllm_omni.diffusion.models.vidu_s3.layers",
-        "vllm_omni.platforms.npu.models.vidu_s3",
-    ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
-    (
-        "vllm_omni.diffusion.models.vidu_s3.moe_backbone",
         "vllm_omni.platforms.npu.models.vidu_s3",
     ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
     (
@@ -305,9 +301,9 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu.layers.moe.online_moe",
     ): "Quant-provider follow-up (RFC step 9; new module from #11496): the Ascend online MoE quant method belongs with the quantization provider work, not platforms/npu/layers/moe",
     (
-        "vllm_omni.worker_v2.model_states",
+        "vllm_omni.worker.model_states",
         "vllm_omni.platforms.npu.models.omni_model_state",
-    ): "Not covered by an RFC #6691 group (new in #10062): the model-state factory picks NPUOmniModelState by device.type; select it through a platform hook instead",
+    ): "Not covered by an RFC #6691 group (new in #10062, moved from worker_v2 by #12877): the model-state factory picks NPUOmniModelState by device.type; select it through a platform hook instead",
 }
 
 # Rule B debt: (backend, importing module, eagerly imported implementation module) -> the
