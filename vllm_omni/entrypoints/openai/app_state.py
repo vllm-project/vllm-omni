@@ -48,7 +48,7 @@ def OmniAudioGenerate(request: Request) -> OmniOpenAIServingAudioGenerate | None
     return getattr(request.app.state, "openai_serving_audio_generate", None)
 
 
-def _get_engine_and_model(raw_request: Request):
+def _get_engine_and_model(raw_request: Request, model: str | None = None):
     # Get engine client (AsyncOmni) from app state
     engine_client: EngineClient | AsyncOmni | None = getattr(raw_request.app.state, "engine_client", None)
     if engine_client is None:
@@ -87,6 +87,11 @@ def _get_engine_and_model(raw_request: Request):
     else:
         model_name = "unknown"
 
+    if model not in (None, "auto", model_name):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
+        )
     return engine_client, model_name, normalized_stage_configs
 
 

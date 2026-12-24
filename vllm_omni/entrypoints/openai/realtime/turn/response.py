@@ -153,9 +153,7 @@ class ResponseMixin(TurnConversation):
         else:
             items = response.input
 
-        async def probe_prompt(
-            current_items: list[types.ConversationItem],
-        ) -> tuple[EngineInput | None, int]:
+        async def count_tokens(current_items: list[types.ConversationItem]) -> int:
             # Budget checks are speculative and may render repeatedly while
             # truncating, so keep them off the shared sender cache.
             try:
@@ -170,8 +168,8 @@ class ResponseMixin(TurnConversation):
             except VLLMValidationError as exc:
                 if not _is_prompt_limit_error(exc):
                     raise
-                return None, max_model_len + 1
-            return prompt, len(prompt["prompt_token_ids"])
+                return max_model_len + 1
+            return len(prompt["prompt_token_ids"])
 
         truncation = s.config.truncation or "auto"
         ratio = 1.0
@@ -197,7 +195,7 @@ class ResponseMixin(TurnConversation):
             trigger = limit
             target = limit
 
-        engine_input, total = await probe_prompt(items)
+        total = await count_tokens(items)
         if total <= trigger:
             return items
         if mode == "disabled":
@@ -218,7 +216,7 @@ class ResponseMixin(TurnConversation):
         while low < high:
             middle = (low + high) // 2
             items = all_items[middle:]
-            engine_input, total = await probe_prompt(items)
+            total = await count_tokens(items)
             if total <= target:
                 high = middle
                 feasible_index = middle
@@ -227,10 +225,26 @@ class ResponseMixin(TurnConversation):
 
         if feasible_index != low:
             items = all_items[low:]
-            engine_input, total = await probe_prompt(items)
+            total = await count_tokens(items)
 
         if total > limit:
             return None
+        return items
+
+    async def _preflight_response(
+        self, response: _ResolvedResponse, event_id: str | None
+    ) -> list[types.ConversationItem] | None:
+        try:
+            items = await self._truncate_prompt_items(response)
+        except VLLMValidationError as exc:
+            await self._send_error(str(exc), "invalid_request_error", event_id=event_id)
+            return None
+        if items is None:
+            await self._send_error(
+                "The response input exceeds the model's input token limit",
+                "invalid_request_error",
+                event_id=event_id,
+            )
         return items
 
     async def _handle_response_create(self, event: types.ResponseCreateEvent):
@@ -261,33 +275,15 @@ class ResponseMixin(TurnConversation):
             return
 
         had_active_response = s.active_response is not None
-        try:
-            preflight_items = await self._truncate_prompt_items(response)
-        except VLLMValidationError as exc:
-            await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-            return
+        preflight_items = await self._preflight_response(response, event.event_id)
         if preflight_items is None:
-            await self._send_error(
-                "The response input exceeds the model's input token limit",
-                "invalid_request_error",
-                event_id=event.event_id,
-            )
             return
 
         if had_active_response:
             if s.active_response is not None:
                 await self._cancel_active_response()
-            try:
-                preflight_items = await self._truncate_prompt_items(response)
-            except VLLMValidationError as exc:
-                await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-                return
+            preflight_items = await self._preflight_response(response, event.event_id)
             if preflight_items is None:
-                await self._send_error(
-                    "The response input exceeds the model's input token limit",
-                    "invalid_request_error",
-                    event_id=event.event_id,
-                )
                 return
 
         try:

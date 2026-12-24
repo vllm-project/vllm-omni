@@ -49,7 +49,7 @@ class FakeVideoDepthEngine:
         self,
         model_class_name: str = "VideoDepthAnythingPipeline",
         extra_payload: dict | None = None,
-        error: OmniClientError | None = None,
+        error: Exception | None = None,
     ):
         """Serve ``model_class_name``; add ``extra_payload`` to the payload, or fail every request with ``error``."""
         self.od_config = SimpleNamespace(model_class_name=model_class_name, supports_multimodal_inputs=False)
@@ -106,7 +106,7 @@ def test_video_depth_returns_a_normalized_depth_video_and_cleans_up_the_upload()
     response = _client(engine).post(
         "/v1/videos/depth",
         files={"video": ("clip.mp4", b"fake video bytes", "video/mp4")},
-        data={"input_size": "392", "max_res": "960"},
+        data={"model": "auto", "input_size": "392", "max_res": "960"},
     )
     assert response.status_code == HTTPStatus.OK, response.text
     body = response.json()
@@ -192,15 +192,26 @@ def test_video_depth_returns_cameras_confidence_and_the_sampled_frames():
         assert archive["conf"].dtype == np.float16
 
 
-def test_video_depth_surfaces_the_pipeline_rejecting_an_option_as_400():
-    """Options such as frame_stride are validated by the served pipeline, not by the endpoint."""
-    message = "Video Depth Anything estimates depth for every frame and does not support frame_stride"
-    engine = FakeVideoDepthEngine(error=OmniClientError(message))
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (
+            OmniClientError("Video Depth Anything estimates depth for every frame and does not support frame_stride"),
+            HTTPStatus.BAD_REQUEST,
+        ),
+        (OmniClientError("Invalid video", status_code=422), HTTPStatus.UNPROCESSABLE_ENTITY),
+        (ValueError("Invalid frame stride"), HTTPStatus.BAD_REQUEST),
+        (RuntimeError("Pipeline failed"), HTTPStatus.INTERNAL_SERVER_ERROR),
+    ],
+)
+def test_video_depth_reports_pipeline_errors_and_cleans_up_the_upload(error, status):
+    engine = FakeVideoDepthEngine(error=error)
     response = _client(engine).post(
         "/v1/videos/depth", files={"video": ("clip.mp4", b"x", "video/mp4")}, data={"frame_stride": "2"}
     )
-    assert response.status_code == HTTPStatus.BAD_REQUEST
-    assert message in response.text
+    assert response.status_code == status
+    prefix = "Video depth estimation failed: " if status == HTTPStatus.INTERNAL_SERVER_ERROR else ""
+    assert response.json()["detail"] == f"{prefix}{error}"
     assert engine.captured_prompt is not None
     assert not os.path.exists(engine.captured_prompt["multi_modal_data"]["video"])
 
@@ -208,6 +219,7 @@ def test_video_depth_surfaces_the_pipeline_rejecting_an_option_as_400():
 @pytest.mark.parametrize(
     ("files", "data", "message"),
     [
+        (None, {"model": "other"}, "Model mismatch"),
         (None, {}, "Upload the input 'video'"),
         ({"video": ("clip.mp4", b"x", "video/mp4")}, {"colormap": "jet"}, "colormap must be one of"),
     ],
