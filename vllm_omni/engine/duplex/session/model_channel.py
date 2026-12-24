@@ -44,6 +44,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStageSubmission,
+    DuplexStageSubmissionResult,
     ToolCallAbandonReason,
     duplex_data_plane_request_info,
     duplex_is_auxiliary_request,
@@ -350,6 +351,66 @@ class ModelChannel:
     # Submitting an append                                               #
     # ------------------------------------------------------------------ #
 
+    async def prepare_conditions(self, *, references_updated: bool) -> None:
+        """Queue model preparation in wire order without opening a media unit."""
+        ctx = self._ctx
+        fence = ctx.session.fence
+        prompt = ctx.plugin.plan_condition_update(
+            state=ctx.model_state,
+            fence=fence,
+            instructions=ctx.session.config.instructions,
+            conversation=list(ctx.session.history),
+            request_id=ctx.manager.stage_request_id(fence, stage_id=0),
+            references_updated=references_updated,
+        )
+        if prompt is not None:
+            await self._submit_control(prompt, fence=fence)
+
+    async def reset_kv(self) -> None:
+        """Queue a KV reset in wire order. It keeps the epoch, so nothing already rendered is invalidated."""
+        fence = self._ctx.session.fence
+        prompt = self._ctx.plugin.plan_kv_reset(state=self._ctx.model_state, fence=fence)
+        if prompt is not None:
+            await self._submit_control(prompt, fence=fence)
+
+    async def _submit_stage(
+        self, submission: DuplexStageSubmission, transcription: CommittedInputContinuation | None = None
+    ) -> DuplexStageSubmissionResult:
+        sync = self._ctx.manager.weight_sync_fence
+        session_id = self._ctx.session.session_id
+        sync.begin_submit(session_id)
+        submitted = False
+        try:
+            if transcription is not None:
+                self._input_transcriptions[submission.context.request_id] = transcription
+            result = await self._ctx.stage_port.submit(submission)
+            submitted = True
+            return result
+        finally:
+            sync.end_submit(session_id, submitted=submitted)
+
+    async def _submit_control(self, prompt: dict[str, object], *, fence: DuplexFence) -> None:
+        ctx = self._ctx
+        session = ctx.session
+        request_id = ctx.manager.stage_request_id(fence, stage_id=0)
+        try:
+            context = ctx.manager.ensure_stage_request(session, stage_id=0, fence=fence)
+            if context is None:
+                raise RuntimeError("No stage available for a control unit")
+            submission = DuplexStageSubmission(
+                context=context,
+                prompt=prompt,
+                already_submitted=session.stage_request_submitted(0, request_id),
+                condition_only=True,
+            )
+            await self._submit_stage(submission)
+            session.bind_stage_request(0, request_id, fence=fence)
+            ctx.plugin.commit_append_plan(request_id)
+            ctx.run.stream_request_id = request_id
+        except BaseException:
+            ctx.plugin.rollback_append_plan(request_id)
+            raise
+
     async def append_runtime_input(
         self,
         payload: object,
@@ -572,6 +633,7 @@ class ModelChannel:
                         stale_ids,
                         exc_info=True,
                     )
+        plan_pending = False
         try:
             session.begin_lease_operation(fence, lease_operation_id)
             operation_started = True
@@ -658,6 +720,7 @@ class ModelChannel:
                 final=final,
                 sampling_params=request_context.stage_sampling_params,
             )
+            plan_pending = True
             # Preparation may yield while cancellation or session teardown runs.
             # Never submit the worker's stale result to the model.
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
@@ -750,16 +813,7 @@ class ModelChannel:
                     resumable=resumable,
                     input_capacity=append_plan.input_capacity,
                 )
-                weight_sync = self._ctx.manager.weight_sync_fence
-                weight_sync.begin_submit(session.session_id)
-                submitted = False
-                try:
-                    if remaining_transcription_input is not None:
-                        self._input_transcriptions[request_id] = remaining_transcription_input
-                    submission_result = await self._ctx.stage_port.submit(submission)
-                    submitted = True
-                finally:
-                    weight_sync.end_submit(session.session_id, submitted=submitted)
+                submission_result = await self._submit_stage(submission, remaining_transcription_input)
             except BaseException:
                 self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:
@@ -799,6 +853,7 @@ class ModelChannel:
                         snapshot.source_ids[-1] if snapshot.source_ids else None,
                     )
                 self._ctx.plugin.commit_append_plan(request_id)
+                plan_pending = False
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
                     self._ctx.run.submitted_unit_ledger_generation += 1
@@ -867,6 +922,8 @@ class ModelChannel:
                 self._ctx.plugin.data_plane.close_stream(request_id)
             raise
         finally:
+            if plan_pending:
+                self._ctx.plugin.rollback_append_plan(request_id)
             if operation_started and lease_operation_id in session.lease.active_operations:
                 try:
                     session.end_lease_operation(lease_operation_id)
@@ -2203,6 +2260,9 @@ class ModelChannel:
             sample_rate_hz = model_result.get("sample_rate_hz") or model_result.get("audio_sample_rate_hz")
             if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
                 payload["sample_rate_hz"] = int(sample_rate_hz)
+            video = model_result.get("video")
+            if isinstance(video, Mapping):
+                payload["video"] = video
             self._attach_runtime_metadata(
                 payload,
                 model_result,

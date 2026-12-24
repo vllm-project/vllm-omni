@@ -616,6 +616,224 @@ clip overrides that default. `--preset personaplex` switches the session shape
 to the PersonaPlex preset. The flow is diagrammed in
 `examples/online_serving/barge_in_client_flow.md`.
 
+## Vidu S3 video sessions
+
+Vidu S3 renders video instead of speaking. Avatar animates a portrait from
+speech; Editing restyles a camera stream with one or two reference images. A
+session has no planned length: each client input unit renders one video chunk,
+for as long as the client streams.
+
+```bash
+vllm serve GensPI/Vidu-S3 --omni \
+    --deploy-config vllm_omni/deploy/vidu_s3_mini_duplex_avatar.yaml \
+    --port 8099
+```
+
+| Deploy configuration | Task | GPUs |
+| --- | --- | --- |
+| `vidu_s3_mini_duplex_avatar.yaml` | Avatar, Mini | 1 |
+| `vidu_s3_mini_duplex_editing.yaml` | Editing, Mini | 1 |
+| `vidu_s3_pro_duplex_avatar.yaml` | Avatar, Pro | 4 |
+| `vidu_s3_pro_duplex_editing.yaml` | Editing, Pro | 4 |
+
+### Vidu S3 inputs
+
+| | Avatar | Editing |
+| --- | --- | --- |
+| Input unit | 0.5 s of 48 kHz mono `pcm_f32le` (24,000 samples) | 1 camera frame for the first unit, then 4 at a time, as `video_frames` with no audio |
+| Output per unit | 13 frames for the first unit, then 12 | 1 frame for the first unit, then 4 |
+| Audio in the delta | The input speech, after one frame of silence | Silence |
+| Reference | One portrait | One or two images |
+| Changing it mid-session | Send a new `input_image` item; it takes over at a chunk boundary | Send a new `input_image` item; it is prepared first and takes over on a one-frame head |
+
+- Request `modalities: ["audio"]` for both tasks. Each audio delta carries
+  its synchronized frames in `video`.
+- The session must be input-clocked (`clock: "input"`, see
+  [Input-clocked sessions](#input-clocked-sessions)); otherwise it is refused
+  with `input_clock_required`. Each `input_audio_buffer.processed` acknowledges
+  an append in input order. A partial append can have an empty `units` list.
+- `instructions` is required (`instructions_required`). Send a new prompt
+  through `session.update`. Avatar keeps rendering with its current prompt
+  until the new embeddings are ready. Check `video.updates` for
+  `prompt.applied` or `prompt.failed`. An applied update includes the
+  revision and zero-based `chunk_seq`. If Avatar reports `prompt.failed`
+  with `reason: "prompt_encoding_failed"`, resend the same instructions
+  through `session.update` to retry. A session caches four prompts.
+- Output `speed` must stay at 1, because the audio is the clock the frames play
+  on. Any other value fails with `unsupported_parameter`.
+- For Avatar, `input_audio_buffer.clear` discards buffered speech and unsent
+  audio units while retaining model history. Already submitted units can still
+  render. Send `session.close` and continue reading until `session.closed`
+  to receive a final partial unit padded with silence.
+- Send the reference as a `conversation.item.create` with `input_image` content
+  before the first append. An append without one fails, and the session has to
+  be reopened. The latest usable item at the start of each rollout supplies the
+  entire reference set.
+- Images are decoded when they arrive. A reference that cannot be decoded is
+  refused with `invalid_image` and does not enter the history. An append with an
+  undecodable camera frame is refused with `bad_event`, and none of its frames
+  are used: send them again. The session goes on in both cases.
+- A session keeps at most 64 images or 64 MiB of encoded data in its history.
+  Delete old items with `conversation.item.delete` to free space.
+- Appends need not match units: the server cuts units in order and keeps the
+  remainder for the next append. One append carries at most two `video_frames`,
+  so a four-frame Editing unit takes two appends of two. Send a single frame
+  first: an Editing client that only sends pairs always leaves a frame waiting.
+
+```python
+import asyncio
+import json
+from pathlib import Path
+
+from vllm_omni.clients.duplex import AudioDelta, DuplexClient, image_data_url
+from vllm_omni.clients.vidu_s3 import create_duplex_session_config
+
+UNIT_BYTES = 24_000 * 4  # 0.5 s of 48 kHz mono float32
+
+
+async def main():
+    speech = Path("speech_48k_mono_f32le.pcm").read_bytes()
+    config = create_duplex_session_config(prompt="A person talks to the camera.")
+    async with DuplexClient("ws://127.0.0.1:8099/v1/realtime", model="GensPI/Vidu-S3", config=config) as client:
+        portrait = {"type": "input_image", "image_url": image_data_url(Path("portrait.jpg"))}
+        await client.send(
+            {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [portrait]}}
+        )
+        units = len(speech) // UNIT_BYTES
+        for index in range(units):
+            await client.append_audio(speech[index * UNIT_BYTES : (index + 1) * UNIT_BYTES])
+        async for event in client.events():
+            if isinstance(event, AudioDelta):
+                video = event.raw["video"]
+                print(json.dumps({key: value for key, value in video.items() if key != "frames"}))
+                units -= 1
+                if units == 0:
+                    break
+
+
+asyncio.run(main())
+```
+
+For Editing, send frames with `await client.append_audio(b"", video_frames=frames)`,
+where `frames` holds one or two base64 JPEG or PNG strings.
+
+### Change a running rollout
+
+Four operations change what a session renders. Each does one thing:
+
+| Operation | Send | Model history (KV) | Output timeline | Reported in `video.updates` |
+| --- | --- | --- | --- | --- |
+| Prompt update | `session.update` with `instructions` | Avatar keeps it. Editing restarts it when the new scene takes over | Continues | Avatar: `prompt.applied`, `prompt.failed`. Editing: `editing.switched`, `editing.failed` |
+| Reference update | `conversation.item.create` with `input_image` | Restarts from the new reference | Continues | Avatar: `reference.switched`, `reference.failed`. Editing: `editing.switched`, `editing.failed` |
+| KV reset | `session.kv.reset` | Restarts from the current prompt and reference | Continues | `kv.reset` |
+| Cancel | `response.cancel` | Ends with the rollout | Restarts from 0 in a new epoch | Nothing: the epoch changes |
+
+- The first three keep the epoch and are queued in the order they were sent,
+  behind the input units already submitted. Chunks rendered before them stay
+  valid. New text is encoded first, so a prompt update can show some chunks
+  later.
+- For Avatar, a prompt update never changes the portrait and a reference update
+  never changes the prompt. A KV reset does not drop a prompt that is still
+  being encoded.
+- The first Avatar chunk after a reference update or a KV reset opens a new
+  history, so it has 13 frames: the portrait over one frame of silence, then
+  the speech. Follow `frame_start` instead of assuming 12 frames per unit.
+- The frame size is fixed once the first chunk is rendered. A later portrait
+  with another aspect ratio is cropped around its center to fit.
+- A reference that was accepted but that the model cannot use is reported as
+  `reference.failed` (Avatar) or `editing.failed` (Editing), and the session goes
+  on with the old one. Later prompt updates and rollouts skip it until you send
+  it again.
+- An Editing KV reset opens on the next camera frame, so `kv.reset` is reported
+  with that one-frame chunk.
+- `session.kv.reset` before the rollout has opened fails with
+  `kv_reset_unavailable`. Models other than Vidu S3 answer
+  `kv_reset_unsupported`. The session goes on in both cases.
+
+`revision` in an update counts the prompt updates, reference updates and KV
+resets of the session, in the order they were accepted. The portrait that opens
+an Avatar session is revision 1. An update that changes nothing is not counted.
+`fallback_revision` in a failed update names the conditions still in use.
+`chunk_seq` is the zero-based chunk the change first shows in.
+
+To switch scenes in Editing, send new `instructions` through `session.update`
+or send a replacement reference set through `conversation.item.create`.
+The active scene keeps rendering four-frame groups during preparation.
+After preparation succeeds, the first available camera frame opens the new
+scene. A frame already buffered can serve as this head. Check `video.updates`
+for `editing.switched` or `editing.failed`. A successful switch keeps the
+output clock running. A failed prompt encode leaves the old scene active. With
+a sharded text encoder (Pro) this covers a prompt that cannot be tokenized; an
+error inside the sharded forward closes the session.
+
+### Run the Mini duplex checks
+
+Start one of the Mini deployments above. Use the official Vidu-S3 repository's
+`assets` directory and install the client dependencies, Pillow, NumPy,
+PyAV, soundfile and SciPy. Run this command from the vLLM-Omni checkout
+with `TASK=avatar`, then restart the server with the Editing configuration
+and repeat with `TASK=editing`.
+
+```bash
+TASK=avatar
+python -m tests.e2e.online_serving.run_vidu_s3_duplex "$TASK" \
+    --assets ../vidu-s3/assets --output /tmp/vidu-check --check-effect
+```
+
+The driver checks ordered acknowledgements, JPEG frames, PCM samples and
+continuous clocks with two units in flight. Use `--stream-chunks 60` for a
+longer run. Each task writes a JSON report and the last JPEG of each chunk.
+Elapsed times include queueing and any earlier chunks in the same burst.
+With the default fixed seed, `--check-effect` compares Avatar against a second
+session without the prompt change. Editing repeats the same camera head
+while varying first the prompt and then the reference. Pixel differences
+detect unchanged output. Review the JPEGs for semantic fidelity.
+
+### Video on the audio delta
+
+Each chunk is one `response.output_audio.delta` whose `video` object carries the
+frames that play over that audio:
+
+| Field | Meaning |
+| --- | --- |
+| `codec`, `width`, `height` | `"jpeg"` and the frame size in pixels |
+| `frames` | One base64 JPEG per frame, in display order |
+| `chunk_index` | Position of the chunk, from 0 |
+| `frame_start`, `frame_stop` | Frames `[frame_start, frame_stop)` of the stream |
+| `audio_start_sample`, `audio_stop_sample` | Samples `[start, stop)` those frames play over |
+| `video_time_base`, `audio_time_base` | Seconds per frame and per sample, as `[numerator, denominator]` |
+
+Schedule frames on the audio clock: frame `f` starts at
+`f * video_time_base` seconds. The indices restart from 0 when a cancel
+(`response.cancel`, `output_audio_buffer.clear`) starts a new epoch, which also
+restarts the rollout from the latest reference. An Editing rollout restarted
+this way opens as soon as one new camera frame arrives.
+
+### Vidu S3 limits
+
+- Pending speech and camera frames count toward
+  `max_pending_input_bytes_per_session` until rendered or discarded. On
+  `input_backpressure`, wait for output before resending the rejected input.
+  Avatar drains accepted speech on close even if a unit acknowledgement
+  timed out. A stalled stage remains subject to the no-progress timeout.
+- The Mini and Pro Editing presets allow 1,536 pending output events per session.
+  Cancelling can release one acknowledgement per outstanding append at once.
+  Keep unacknowledged appends well below this limit to leave room for other
+  events and avoid closing the session with `output_backpressure`.
+- With 64 controls awaiting stage acknowledgement, the session rejects
+  prompt changes, reference updates and KV resets with `input_backpressure`.
+  Retry after the stage resumes processing. The rejected change is not applied.
+- One replica serves one session. With `max_sessions` above 1 the server does
+  not start unless `replica_policy: least_sessions` and
+  `max_sessions_per_replica: 1` place each session on its own replica.
+- Avatar can prefill the portrait before speech arrives. Editing starts
+  prefill on the first camera frame. The preset raises
+  `input_clock_unit_timeout_s` to 60 for it.
+- Avatar lip sync can differ from an offline render of the same speech. A chunk
+  is rendered as soon as its 0.5 s arrives, so its audio conditioning has no
+  lookahead and only a short history, where the offline path reads the whole clip.
+- There is no barge-in, resume, truncation, text output or tool calling.
+
 ## Using DuplexClient
 
 `vllm_omni.clients.duplex` is a client-side package: it depends only on the
@@ -646,6 +864,7 @@ ships a preset:
 | --- | --- | --- |
 | `vllm_omni.clients.minicpmo_4_5.create_duplex_session_config(ref_audio=...)` | 16 kHz `pcm16` / 24 kHz `pcm16` | `force_listen_count=0`, `overlap_policy="listen_only"`, `playback_commit_policy="ack_only"`; optional `ref_audio` overrides the assistant voice, otherwise the server uses `assets/HT_ref_audio.wav` from the model |
 | `vllm_omni.clients.personaplex.create_duplex_session_config(voice="NATF2.pt", persona="")` | 24 kHz `pcm_f32le` / 24 kHz `pcm16` | bundled `.pt` voice prompt and the persona as `instructions` |
+| `vllm_omni.clients.vidu_s3.create_duplex_session_config(prompt=...)` | 48 kHz `pcm_f32le` / 48 kHz `pcm16` | the prompt as `instructions`, `clock="input"`, `input_clock_unit_timeout_s=60`; see [Vidu S3 video sessions](#vidu-s3-video-sessions) |
 | `SessionConfig(...)` | 16 kHz `pcm16` / 24 kHz `pcm16` | model-neutral defaults; pass `extra_body`, `turn_detection`, `overlap_policy`, `playback_commit_policy`, `instructions`, `voice`, `temperature`, `top_p`, `top_k` yourself |
 
 Keyword overrides on a preset replace the corresponding `SessionConfig`
@@ -1409,20 +1628,20 @@ discarded. A late ACK for it fails with `playback_item_not_found` (or
 
 The event vocabulary is uniform, but several surfaces are gated by the
 `capabilities` object the server returns in `session.created`; a client must
-branch on those flags rather than on the model name. MiniCPM-o 4.5 and
-PersonaPlex are on the plugin contract today; the Nemotron VoiceChat column
-records what its integration advertises once the follow-up PR ports it:
+branch on those flags rather than on the model name. Some of the models on the
+plugin contract:
 
-| Capability | MiniCPM-o 4.5 | PersonaPlex | Nemotron VoiceChat | Gated surface |
-| --- | --- | --- | --- | --- |
-| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
-| `chunk_period_ms` | 1000 | 80 | 80 | the model unit that `response.listen` decisions and camera frames align to |
-| `supports_session_resume` | yes | no | yes | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
-| `supports_barge_in` | yes | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
-| `supports_audio_truncate` | yes | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
-| video input (`video_frames` on append) | consumed by Stage 0 | ignored | ignored | omni camera track |
-| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
-| tool calls | no | no | yes | `response.function_call_arguments.*`, `function_call` items |
+| Capability | MiniCPM-o 4.5 | PersonaPlex | Nemotron VoiceChat | Vidu S3 | Gated surface |
+| --- | --- | --- | --- | --- | --- |
+| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
+| `chunk_period_ms` | 1000 | 80 | 80 | 500 (Avatar), 167 (Editing) | the model unit that `response.listen` decisions and camera frames align to |
+| `supports_session_resume` | yes | no | yes | no | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
+| `supports_barge_in` | yes | no | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
+| `supports_audio_truncate` | yes | no | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
+| `supports_output_speed` | yes | yes | yes | no | an output `speed` other than 1 |
+| video input (`video_frames` on append) | consumed by Stage 0 | ignored | ignored | refused (Avatar), required (Editing) | omni camera track |
+| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
+| tool calls | no | no | yes | no | `response.function_call_arguments.*`, `function_call` items |
 
 Everything else in the catalogue — session lifecycle, heartbeat and event
 acknowledgement, append/commit/clear, the response envelope, playback
@@ -1612,6 +1831,8 @@ Models that support input-clocked sessions, and how each maps onto units:
 | Model | Unit | Decision | A speaking unit is complete when | Input |
 | --- | --- | --- | --- | --- |
 | MiniCPM-o 4.5 | 1 s audio chunk (an append submits every whole chunk it completes) | Stage 0 `listen` ends the unit; any other Stage-0 segment end makes it a speaking unit | its Talker segment has ended and Code2Wav has emitted the chunk that flushes the unit's remaining codes (`tts_is_last_chunk`) | audio, with optional frames in the same append |
+| Vidu S3 Avatar | 0.5 s of 48 kHz speech | none: every unit renders | its video chunk has been emitted | audio only |
+| Vidu S3 Editing | 1 camera frame, then 4 at a time | none: every unit renders | its video chunk has been emitted | video only |
 
 For a speaking MiniCPM-o 4.5 unit, the acknowledgement guarantees that the
 unit's text (unless the unit has 5 or fewer codec frames in all, whose text
@@ -1871,7 +2092,7 @@ A stock client ignores the extra keys; the extensions are additive.
 | --- | --- |
 | `session.created` / `session.updated` | top-level `attachment_generation`, `resume_token`; inside `session`: `state`, `turn_state`, `epoch`, `turn_id`, `active_request_id`, `active_response_id`, `active_response_turn_id`, `overlap_policy`, `overlap_*_ms/rms`, `playback_commit_policy`, `playback`, `capabilities`, `ref_audio`, `extra_body`, `idle_timeout_s`, `response_format` |
 | `response.created` / `response.done` / `response.listen` | `response_id` at top level; the raw duplex event under `response.metadata` (`duplex_event`), whose `response.created` carries `response_request_metrics` (`ttft_ms` / `ttfp_ms` once known, `measurement_origin`); `status_details.reason` uses vLLM reasons (`barge_in`, `client_cancelled`, `new_response`, …) |
-| `response.output_audio.delta` | `format`, `sample_rate_hz`, `metadata{session_id, epoch, model_speak, end_of_turn, audio_duration_ms, audio_text_marks, playback, vllm_omni.response_request_metrics}` |
+| `response.output_audio.delta` | `format`, `sample_rate_hz`, `metadata{session_id, epoch, model_speak, end_of_turn, audio_duration_ms, audio_text_marks, playback, vllm_omni.response_request_metrics}`; `video` on models that render video (see [Video on the audio delta](#video-on-the-audio-delta)) |
 | `response.output_text.delta` | optional `metadata.vllm_omni.response_request_metrics` with server TTFT |
 | `response.speak` (inserted before the first delta) | not an OpenAI event, but rides the OpenAI response envelope (`response_id`, `item_id`, `output_index`, `content_index`) |
 | `input_audio_buffer.append` | `is_speech`, `video_frames` (+ `max_slice_nums`), `duration_ms`, `audio_end_ms`, per-event `format` / `sample_rate_hz` |
@@ -1996,6 +2217,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.heartbeat` | 3 | Keepalive; refreshes the engine session lease. |
 | `session.stats.get` | 3 | Ask for the session's server-side stage work and audio by turn (no fields; returns every retained turn, up to the last 256); answered with `session.stats`. Needs `capabilities.supports_session_stats` (deploy `duplex_session.collect_stats: true`, single-host deployments only), otherwise `error` `session_stats_disabled`. |
 | `session.event_ack` | 3 | Acknowledges received server events by `server_event_seq`; trims the resume replay journal. |
+| `session.kv.reset` | 3 | Clear the model history in place and keep the epoch, the conditions and the output timeline (no fields). Vidu S3 only, see [Change a running rollout](#change-a-running-rollout); otherwise `error` `kv_reset_unsupported`. |
 | `session.close` | 3 | Graceful close; answered with `session.closed`. |
 | `session.resume` | 3 | Re-attach a live session on a new socket (`session_id`, `resume_token`, `last_received_server_event_seq`). |
 | `input_audio_buffer.append` | 2 | Append one audio chunk. OpenAI name; extended with `is_speech`, `video_frames`, `duration_ms`, `audio_end_ms`, per-event `format`/`sample_rate_hz`. |
@@ -2046,7 +2268,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `response.output_item.added` | 1 | Assistant item (or `function_call` item) attached to the response. |
 | `response.content_part.added` | 1 | Audio/text content part opened on the assistant item. |
 | `response.speak` | 3 | Model chose to speak (native lane); at most once per response, before the first audio delta. |
-| `response.output_audio.delta` | 2 | One ordered audio chunk. OpenAI name; adds `format`, `sample_rate_hz`, `metadata{epoch, model_speak, end_of_turn, audio_text_marks, playback}`. |
+| `response.output_audio.delta` | 2 | One ordered audio chunk. OpenAI name; adds `format`, `sample_rate_hz`, `metadata{epoch, model_speak, end_of_turn, audio_text_marks, playback}`, and `video` on models that render video. |
 | `response.output_audio_transcript.delta` | 1 | Transcript text paired one-to-one with each audio delta. |
 | `response.output_text.delta` | 2 | Text delta for text-modality responses; optional server TTFT under `metadata.vllm_omni.response_request_metrics`. |
 | `response.output_text.done` | 1 | Final text of a text-modality response. |
@@ -2692,6 +2914,35 @@ to remove it. Delayed progress ACKs cannot change finalized history and report
 }
 ```
 
+`S→C response.output_audio.delta` with video (the second Vidu S3 Avatar chunk)
+
+```json
+{
+  "type": "response.output_audio.delta",
+  "response_id": "resp_01",
+  "item_id": "item_resp_01",
+  "output_index": 0,
+  "content_index": 0,
+  "delta": "…",
+  "format": "pcm16",
+  "sample_rate_hz": 48000,
+  "video": {
+    "codec": "jpeg",
+    "width": 768,
+    "height": 1376,
+    "frames": ["/9j/4AAQSkZJRg…", "/9j/4AAQSkZJRg…"],
+    "chunk_index": 1,
+    "frame_start": 13,
+    "frame_stop": 25,
+    "audio_start_sample": 26000,
+    "audio_stop_sample": 50000,
+    "video_time_base": [1, 24],
+    "audio_time_base": [1, 48000]
+  },
+  "metadata": {"session_id": "duplex-5f2a…", "epoch": 0, "audio_duration_ms": 500}
+}
+```
+
 `S→C response.output_audio_transcript.delta` (exactly one per audio delta)
 
 ```json
@@ -2979,8 +3230,8 @@ them out into typed events before they reach a client.
 - Several surfaces are capability-gated per model (see *Capability
   negotiation by model* above): PersonaPlex does not support session resume,
   barge-in, or audio truncation; Nemotron VoiceChat does not support barge-in
-  or audio truncation; camera frames are consumed only by MiniCPM-o 4.5; tool
-  calls are produced only by Nemotron VoiceChat.
+  or audio truncation; Vidu S3 supports none of the three; camera frames are
+  consumed only by MiniCPM-o 4.5 and Vidu S3 Editing; tool calls are produced only by Nemotron VoiceChat.
 - MiniCPM-o accepts incremental text through `input.text.append` as described
   above. `conversation.item.create` with an `input_text` part followed by
   `response.create` still requires `supports_text_only_turn`; MiniCPM-o rejects

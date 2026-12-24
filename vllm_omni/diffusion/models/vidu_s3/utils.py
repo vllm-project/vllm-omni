@@ -12,6 +12,7 @@ Contents
   refiner ``infer()`` methods.
 * **Timeline** — prompt-timeline JSON parsing (``[{"start", "end", "prompt"}]``
   or a plain string).
+* **Images** — decoding of client-supplied reference images and camera frames.
 * **Watermark** — the mandatory "AI-generated" stamp applied to output frames.
 """
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import gc
+import io
 import json
 import math
 from collections.abc import Sequence
@@ -28,9 +30,10 @@ from typing import Literal
 import numpy as np
 import torch
 import torch.distributed as dist
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from torch import Tensor
 
+from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
@@ -85,6 +88,37 @@ def is_gpu_device(device: torch.device) -> bool:
 def is_accelerator_device(device: torch.device) -> bool:
     """Return True for supported accelerator devices (CUDA/ROCm, MUSA, and Ascend NPU)."""
     return device.type == "npu" or is_gpu_device(device)
+
+
+def decode_image(data: bytes) -> Image.Image:
+    """Fully decode client image bytes to RGB; anything Pillow cannot read is the client's error."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise OmniClientError(f"Invalid Vidu S3 image: {exc}") from exc
+
+
+def run_on_rank_zero(group, callback, *, client_error: type[Exception] | None = None):
+    """Run ``callback`` on rank 0 only and broadcast its CPU result to every rank.
+
+    A failure on rank 0 reaches the other ranks instead of leaving them waiting
+    in the broadcast: rank 0 always re-raises the original, and the other ranks
+    raise ``client_error`` when the caller names one, else a ``RuntimeError``.
+    """
+    if group.world_size == 1:
+        return callback()
+    result = None
+    if group.rank_in_group == 0:
+        try:
+            result = callback()
+        except Exception as exc:
+            group.broadcast_object((None, f"{type(exc).__name__}: {exc}"), src=0)
+            raise
+    result, error = group.broadcast_object((result, None), src=0)
+    if error is not None:
+        raise (client_error or RuntimeError)(error)
+    return result
 
 
 def same_device(left: torch.device, right: torch.device) -> bool:

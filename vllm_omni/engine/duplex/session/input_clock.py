@@ -243,6 +243,7 @@ class InputClockUnit:
     # Pipeline view, kept after the unit was settled so its late output stays its own.
     upstream_segment_finished: bool = False
     final_segment_finished: bool = False
+    input_bytes: int = 0
 
     @property
     def index(self) -> int:
@@ -332,6 +333,7 @@ class InputClock:
         self._in_submission: deque[InputClockUnit] = deque()
         #: Accepted units waiting for their Stage-0 segment end, by (epoch, ordinal).
         self._undecided: dict[tuple[int, int], InputClockUnit] = {}
+        self.pending_stage0_bytes = 0
         #: Speaking units waiting for their final-stage output, in decision order.
         self._speaking: deque[InputClockUnit] = deque()
         #: Reserved slots settled before their deferred turn was submitted, by turn: a submission
@@ -346,7 +348,7 @@ class InputClock:
         self._hold_overflowed: set[int] = set()
         self._closed = False
         #: Last time the pipeline produced something (or became busy): the liveness valve's reference.
-        self.last_progress = clock()
+        self.last_progress = self._stage0_progress = clock()
         self._failed_hooks: set[str] = set()
         self._last_warning_at: float | None = None
         self._suppressed_warnings = 0
@@ -566,7 +568,32 @@ class InputClock:
         ordinal = self._accepted.get(unit.epoch, 0) + 1
         self._accepted[unit.epoch] = ordinal
         unit.ordinal = ordinal
+        if not self._undecided:
+            self._stage0_progress = unit.started_at
         self._undecided[(unit.epoch, ordinal)] = unit
+        self.pending_stage0_bytes += unit.input_bytes
+
+    def _pop_undecided(self, epoch: int, ordinal: int) -> InputClockUnit | None:
+        unit = self._undecided.pop((epoch, ordinal), None)
+        if unit is not None:
+            self.pending_stage0_bytes -= unit.input_bytes
+        return unit
+
+    def draining_stage0(self) -> bool:
+        """Acknowledgement timeouts do not cancel accepted work. Stop waiting if progress stalls."""
+        return bool(self._undecided) and self._clock() - self._stage0_progress < self.unit_timeout_s
+
+    def discard_unsent_tail(self, epoch: int, count: int) -> None:
+        """Reclaim output ordinals for media dropped before reaching the worker."""
+        last = self._accepted.get(epoch, 0)
+        if last - count < self._segment_ends.get(epoch, 0):
+            raise RuntimeError("Cannot discard units already rendered")
+        self._accepted[epoch] = last - count
+        for ordinal in range(last - count + 1, last + 1):
+            unit = self._pop_undecided(epoch, ordinal)
+            if unit is not None:
+                self._settle(unit, DECISION_DROPPED, "input_cleared")
+        self.flush()
 
     def append_finished(self, unit: InputClockUnit) -> None:
         """The append task that carried ``unit`` ended (not cancelled).
@@ -640,6 +667,7 @@ class InputClock:
             if not unit.placeholder and unit.epoch < before_epoch:
                 self._settle(unit, DECISION_CANCELLED, reason)
         self._undecided = {key: unit for key, unit in self._undecided.items() if key[0] >= before_epoch}
+        self.pending_stage0_bytes = sum(unit.input_bytes for unit in self._undecided.values())
         self._in_submission = deque(unit for unit in self._in_submission if unit.epoch >= before_epoch)
         self._speaking = deque(unit for unit in self._speaking if unit.epoch >= before_epoch)
         for counts in (self._accepted, self._segment_ends):
@@ -668,6 +696,7 @@ class InputClock:
         self._uncredited_final_ends.clear()
         self._in_submission.clear()
         self._undecided.clear()
+        self.pending_stage0_bytes = 0
         self._speaking.clear()
         if not self._acks:
             return
@@ -690,7 +719,7 @@ class InputClock:
         """
         if epoch is not None and epoch < self._live_epoch:
             return
-        self.last_progress = self._clock()
+        self.last_progress = self._stage0_progress = self._clock()
 
     def on_stage_progress(self, progress: StageProgress) -> None:
         """Account for one stage output whose events have just been emitted."""
@@ -816,7 +845,7 @@ class InputClock:
         epoch = progress.epoch
         ordinal = self._segment_ends.get(epoch, 0) + 1
         self._segment_ends[epoch] = ordinal
-        unit = self._undecided.pop((epoch, ordinal), None)
+        unit = self._pop_undecided(epoch, ordinal)
         if unit is None:
             unit = self._claim_unaccepted(epoch, ordinal)
         if unit is None:

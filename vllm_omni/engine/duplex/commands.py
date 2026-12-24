@@ -9,7 +9,7 @@
 The *wire* half of each command --- which client event it decodes from and what
 fields survive decoding --- now lives in ``vllm_omni.protocol.duplex.commands``,
 which carries the whole vocabulary: the eight Tier 1 classes re-exported from
-``vllm_omni.protocol.realtime.commands``, the two Tier 2 ones and the nine
+``vllm_omni.protocol.realtime.commands``, the two Tier 2 ones and the ten
 Tier 3 ones. The engine imports that module and never the Tier 1 one directly,
 so a command that later grows a duplex extension changes one file
 (RFC #6592 P0a).
@@ -229,6 +229,11 @@ class BargeIn(DuplexCommand, _duplex_wire.BargeIn):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ResetKV(DuplexCommand, _duplex_wire.ResetKV):
+    type: ClassVar[str] = "session.kv.reset"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SignalTurn(DuplexCommand, _duplex_wire.SignalTurn):
     type: ClassVar[str] = "turn.signal"
 
@@ -275,6 +280,7 @@ REALTIME_COMMAND_TYPES: frozenset[str] = frozenset(
         "playback.ack",
         "session.heartbeat",
         "session.stats.get",
+        "session.kv.reset",
         "session.close",
         "turn.signal",
         "input.text.append",
@@ -325,6 +331,7 @@ __all__ = [
     "Heartbeat",
     "REALTIME_COMMAND_TYPES",
     "RealtimeCommand",
+    "ResetKV",
     "SignalTurn",
     "TruncateItem",
     "UpdateSession",

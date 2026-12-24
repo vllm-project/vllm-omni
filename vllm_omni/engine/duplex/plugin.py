@@ -578,6 +578,15 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
+    uses_diffusion_stream = False
+    prepares_conditions = False
+    supports_live_instructions = False
+    drain_audio_on_close = False
+
+    def on_condition_result(self, state: DuplexModelSessionState, result: dict) -> bool:
+        """Apply a preparation acknowledgement and report whether to recheck buffered media."""
+        return False
+
     def history_calibrator(self, runtime_config: DuplexSessionRuntimeConfig) -> HistoryCalibrationPolicy | None:
         """Optional original-text offset policy, shared per plugin.
 
@@ -818,6 +827,43 @@ class DuplexModelPlugin(ABC):
         """
         return DEFAULT_IMAGE_HISTORY_MAX_ITEMS, DEFAULT_IMAGE_HISTORY_MAX_BYTES
 
+    def restart_input(self, state: DuplexModelSessionState) -> bool:
+        """Return whether an epoch change discarded the buffered input."""
+        return False
+
+    def plan_condition_update(
+        self,
+        *,
+        state: DuplexModelSessionState,
+        fence: DuplexFence,
+        instructions: str | None,
+        conversation: list,
+        request_id: str,
+        references_updated: bool,
+    ) -> dict[str, object] | None:
+        """Optional ordered stage input that consumes no media or input-clock credit.
+
+        ``references_updated`` tells a new reference image from a new prompt, so
+        that one never changes the other.
+        """
+        return None
+
+    def plan_kv_reset(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> dict[str, object] | None:
+        """Clear the model history of the running rollout without ending its epoch (``session.kv.reset``).
+
+        Return a control prompt for the stage, or ``None`` if the reset travels
+        with the next media unit. Raise ``DuplexRuntimeConfigError`` to refuse;
+        the session goes on.
+        """
+        raise DuplexRuntimeConfigError("This model does not support session.kv.reset", code="kv_reset_unsupported")
+
+    def validate_image_item(self, image_urls: Sequence[str]) -> None:
+        """Refuse an image message the model cannot use, before it enters the history.
+
+        Called with every image of one ``conversation.item.create``. Raise
+        ``DuplexRuntimeConfigError`` to answer with its code; the session goes on.
+        """
+
     def auxiliary_policy(
         self,
         *,
@@ -872,6 +918,9 @@ class DuplexModelPlugin(ABC):
 
     def commit_append_plan(self, request_id: str) -> None:
         """Commit model-owned context after the stage accepts a fenced append."""
+
+    def rollback_append_plan(self, request_id: str) -> None:
+        """Discard model-owned changes if a prepared append could not commit."""
 
     @abstractmethod
     def plan_append(

@@ -285,6 +285,16 @@ class SessionControl:
             return
         self._out.emit_events([session.signal_turn(turn_event, event)])
 
+    def _controls_full(self, event_id: object) -> bool:
+        ctx = self._ctx
+        if not ctx.plugin.prepares_conditions:
+            return False
+        request_id = ctx.manager.stage_request_id(ctx.session.fence, stage_id=0)
+        if not ctx.stage_port.controls_full(request_id):
+            return False
+        self._out.emit_error("input_backpressure", "Too many pending control updates", event_id=event_id)
+        return True
+
     async def on_session_update(self, payload: dict[str, object], *, realtime_event_id: str | None) -> None:
         session = self._ctx.session
         model_state = self._ctx.model_state
@@ -375,12 +385,19 @@ class SessionControl:
         except DuplexRuntimeConfigError as exc:
             self._out.emit_error(exc.code, str(exc), event_id=realtime_event_id)
             return
-        if candidate_config.instructions != session.config.instructions and model_state.context_locked:
+        if (
+            candidate_config.instructions != session.config.instructions
+            and model_state.context_locked
+            and not self._ctx.plugin.supports_live_instructions
+        ):
             self._out.emit_error(
                 "instructions_update_unsupported",
                 "session.update cannot change instructions after the native duplex context is initialized",
                 event_id=realtime_event_id,
             )
+            return
+        update_conditions = "instructions" in payload or candidate_config.instructions != session.config.instructions
+        if update_conditions and self._controls_full(realtime_event_id):
             return
         requests_audio = "audio" in candidate_config.resolved_modalities
         if (
@@ -514,6 +531,23 @@ class SessionControl:
                 public = {"id": session.session_id}
             self._out.emit({"type": "session.updated", "session": public})
 
+        if self._ctx.plugin.prepares_conditions and update_conditions:
+            await self._model.prepare_conditions(references_updated=False)
+
+    async def on_kv_reset(self, *, event_id: str | None) -> bool:
+        """Reset the model history in place; return whether the reset was accepted."""
+        if not await self._wait_for_append_tail():
+            self._out.emit_error("kv_reset_aborted", "The preceding append failed", event_id=event_id)
+            return False
+        if self._controls_full(event_id):
+            return False
+        try:
+            await self._model.reset_kv()
+        except DuplexRuntimeConfigError as exc:
+            self._out.emit_error(exc.code, str(exc), event_id=event_id)
+            return False
+        return True
+
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:
         session = self._ctx.session
         payload = event.get("payload")
@@ -527,6 +561,13 @@ class SessionControl:
         parts: list[object] = [part for part in raw_parts] if isinstance(raw_parts, list) else []
         images = [p for p in parts if isinstance(p, dict) and p.get("type") == "input_image"]
         if images:
+            if self._ctx.plugin.prepares_conditions and not await self._wait_for_append_tail():
+                self._out.emit_error(
+                    "image_update_aborted", "The preceding append failed", event_id=event.get("realtime_event_id")
+                )
+                return
+            if self._controls_full(event.get("realtime_event_id")):
+                return
             if item_payload is None or item_payload.get("role") != "user":
                 self._out.emit_error("invalid_image", "input_image is supported only in user messages")
                 return
@@ -567,6 +608,11 @@ class SessionControl:
                     f"Image context exceeds {max_images} images or {max_image_bytes} encoded bytes; delete old items",
                 )
                 return
+            try:
+                self._ctx.plugin.validate_image_item(urls)
+            except DuplexRuntimeConfigError as exc:
+                self._out.emit_error(exc.code, str(exc), event_id=event.get("realtime_event_id"))
+                return
         message = realtime_item_to_history_message(item)
         item_id = item.get("id") if isinstance(item, dict) else None
         if message is not None:
@@ -583,6 +629,9 @@ class SessionControl:
                 "created": message is not None,
             }
         )
+
+        if images and message is not None and self._ctx.plugin.prepares_conditions:
+            await self._model.prepare_conditions(references_updated=True)
 
     async def _on_function_call_output(self, item: Mapping[str, object], *, event_id: object) -> None:
         """Admit one client tool result, or answer why it cannot be admitted.

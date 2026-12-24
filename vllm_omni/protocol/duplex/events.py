@@ -106,12 +106,16 @@ class ResponseDone(realtime_events.ResponseDone):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AudioDelta(realtime_events.AudioDelta):
-    """Tier 2: OpenAI's ``AudioDelta`` plus the chunk's own format/rate and the duplex playback metadata."""
+    """Tier 2: OpenAI's ``AudioDelta`` plus the chunk's own format/rate and the duplex playback metadata.
 
-    optional_wire_fields = frozenset({"sample_rate_hz", "metadata"})
+    Optional ``video`` frames share the audio playback clock via frame and sample bounds.
+    """
+
+    optional_wire_fields = frozenset({"sample_rate_hz", "metadata", "video"})
     format: str = "pcm16"
     sample_rate_hz: int | None = None
     metadata: Mapping[str, object] | None = None
+    video: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

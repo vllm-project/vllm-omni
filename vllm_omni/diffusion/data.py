@@ -2317,6 +2317,9 @@ class OmniDiffusionConfig:
 DIFFUSION_REQUEST_LIFECYCLE_KEY = "_diffusion_request_lifecycle"
 DIFFUSION_REQUEST_STARTED = "started"
 
+STREAM_UNIT_PREPARED_KEY = "stream_unit_prepared"
+STREAM_UNIT_CONDITION_KEY = "stream_unit_condition"
+
 
 def is_diffusion_request_started_output(output: Any) -> bool:
     custom_output = getattr(output, "custom_output", None)

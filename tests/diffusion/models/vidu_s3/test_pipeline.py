@@ -1161,7 +1161,7 @@ def _on_two_ranks(run):
 
 
 def _rollout(output_rank: bool):
-    return pipeline_vidu_s3._ViduS3Rollout(
+    return pipeline_vidu_s3.ViduS3Rollout(
         seed=0,
         num_frames=12,
         duration=0.5,
@@ -2763,6 +2763,21 @@ def test_avatar_910b_dac_default(avatar_audio_pipeline, monkeypatch, streaming, 
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
     pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
     assert not pipeline.audio_vae.moves
+
+
+def test_avatar_stream_retries_staged_encode_oom_on_cpu(avatar_audio_pipeline):
+    pipeline, _ = avatar_audio_pipeline
+    pipeline.audio_vae = _AudioVAEDouble()
+    attempts = []
+
+    def encode():
+        attempts.append(pipeline.audio_vae.device)
+        if pipeline.audio_vae.device == pipeline.device:
+            raise torch.OutOfMemoryError("streaming DAC")
+        return "encoded"
+
+    assert pipeline.run_audio_stage(encode) == "encoded"
+    assert attempts == [pipeline.device, torch.device("cpu")]
 
 
 def test_avatar_staged_dac_does_not_retry_speech_oom(avatar_audio_pipeline):

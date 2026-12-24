@@ -1835,6 +1835,7 @@ async def test_third_round_review_regressions_all_ten():
         config_generation=0,
     )
     fake_orch.request_states = {"req-mm-resumable": req_state_mm}
+    fake_orch.plugin = SimpleNamespace(uses_diffusion_stream=False)  # type: ignore[assignment]
     fake_orch.stage_pools = [_FakePool()]  # type: ignore[assignment]
     fake_orch.session_manager = SimpleNamespace(register_request=lambda *_a: None)  # type: ignore[assignment]
     fake_orch.async_chunk = False
