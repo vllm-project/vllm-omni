@@ -745,3 +745,77 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
         engine_output_type="latent",
     )
     assert decode_inter is None and decode_client is None
+
+
+@pytest.mark.parametrize(
+    ("session", "live", "expected"),
+    [
+        ("duplex", False, True),
+        ("turn", True, True),
+        ("turn", False, False),
+    ],
+)
+def test_mrv2_thinker_declares_identity_decode_preprocess(mocker, session, live, expected):
+    model = _model(mocker, session=session, live=live)
+    assert getattr(model, "mrv2_decode_preprocess_is_identity", False) is expected
+
+
+@pytest.mark.parametrize("emit_latent", [False, True])
+def test_duplex_incremental_prefill_skips_pad_embedding_materialization(emit_latent):
+    """Steady-state incremental prefill must slice directly without allocating pad_len GPU rows."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45WindowUnit
+
+    suffix_embeds = torch.arange(13 * 4, dtype=torch.float32).reshape(13, 4)
+    suffix_ids = list(range(200, 213))
+    state = _MiniCPMO45Stage0SessionState(session_id="s-long", window_enabled=True)
+    state.pending_window_unit = _MiniCPMO45WindowUnit(seq=2)
+    helper = SimpleNamespace(
+        sessions={"s-long": state},
+        take_staged_prefill=lambda *_: {
+            "success": True,
+            "inputs_embeds": suffix_embeds,
+            "input_token_ids": suffix_ids,
+        },
+        stage_padding_token_id=lambda: 99,
+    )
+    embed_calls = 0
+
+    def _forbid_embed(ids):
+        nonlocal embed_calls
+        embed_calls += 1
+        return ids.float().reshape(-1, 1).expand(-1, 4)
+
+    model = SimpleNamespace(
+        model_stage="llm",
+        _emits_downstream_latent=emit_latent,
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": 2},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=_forbid_embed,
+    )
+    ids, embeds, updates = omni.MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(13, dtype=torch.long),
+        torch.zeros(13, 4, dtype=torch.float32),
+        _omni_prompt_len=6013,
+        _omni_num_computed_tokens=6000,
+        duplex={
+            "session_id": "s-long",
+            "data_plane": True,
+            "payload": {},
+            "open_input_start": 6000,
+            "runtime_config": {},
+        },
+    )
+    assert embed_calls == 0
+    assert ids.tolist() == suffix_ids
+    torch.testing.assert_close(embeds, suffix_embeds)
+    assert state.replay_inputs[2][2] == suffix_ids
+    assert state.replay_inputs[2][3].untyped_storage().nbytes() == suffix_embeds.untyped_storage().nbytes()
+    if emit_latent:
+        prompt_ids = updates["duplex"]["duplex_prompt_token_ids"]
+        assert len(prompt_ids) == 6013
+        assert prompt_ids[-13:] == suffix_ids
+    else:
+        assert "duplex_prompt_token_ids" not in updates["duplex"]
