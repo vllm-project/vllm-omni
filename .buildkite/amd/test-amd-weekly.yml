@@ -1447,6 +1447,7 @@ steps:
         commands:
           - export ROCM_QWEN_IMAGE_EDIT_ACCURACY_ARTIFACT_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-qwen-image-edit-layered-accuracy-weekly"
           - mkdir -p "$$ROCM_QWEN_IMAGE_EDIT_ACCURACY_ARTIFACT_DIR"
+          - export ACC_BENCH_RESULT_DIR="$$ROCM_QWEN_IMAGE_EDIT_ACCURACY_ARTIFACT_DIR/results"
           - |
             status=0
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \

@@ -429,10 +429,6 @@ def tts2code2wav_async_chunk(
         state["segment_text_recorded"] = True
     request_finished = getattr(request, "is_finished", None)
     finished = bool(is_finished or (callable(request_finished) and request_finished()))
-    # A native-duplex turn end closes one Code2Wav turn, not the resumable
-    # request. meta.finished is the whole-stream terminal on the MRv2 native
-    # transport (the V1 chunk adapter overwrites it with the scheduler's
-    # request finish), so it must follow the request, not last_chunk.
     request_terminal = finished
     # MRv2 materializes sampled ids before publishing this payload. A
     # resumable request is still alive at codec EOS; flush the segment using
@@ -1605,17 +1601,51 @@ def llm2tts(
     return tts_inputs
 
 
+def _resolve_talker_streaming_prompt_config(model_config: Any) -> tuple[int, int, bool]:
+    """Return the Talker context limit and streaming recompute policy."""
+    max_model_len = int(getattr(model_config, "max_model_len", 0) or 0)
+    if getattr(model_config, "hf_config_name", None) != "tts_config":
+        return max_model_len, 0, False
+    hf_config = getattr(model_config, "hf_config", None)
+    tts_config = getattr(hf_config, "tts_config", None)
+    if tts_config is None:
+        tts_config = hf_config
+    if isinstance(tts_config, Mapping):
+        tts_model_type = tts_config.get("model_type")
+    else:
+        tts_model_type = getattr(tts_config, "model_type", None)
+    if tts_model_type not in {"conditional_chattts", "minicpmtts"}:
+        return max_model_len, 0, False
+    tts_max_model_len = (
+        tts_config.get("max_position_embeddings", 0)
+        if isinstance(tts_config, Mapping)
+        else getattr(tts_config, "max_position_embeddings", 0)
+    )
+    tts_max_model_len = int(tts_max_model_len or 0)
+    if tts_max_model_len > 0:
+        max_model_len = min(max_model_len, tts_max_model_len) if max_model_len else tts_max_model_len
+    attention_type = (
+        tts_config.get("attention_type")
+        if isinstance(tts_config, Mapping)
+        else getattr(tts_config, "attention_type", None)
+    )
+    if tts_config is not None and attention_type is None:
+        attention_type = "full_attention"
+    if attention_type == "sliding_recompute":
+        return max_model_len, 1, False
+    if attention_type == "full_attention":
+        return max_model_len, 1, True
+    return max_model_len, 0, False
+
+
 def _update_native_talker_prompt(model_config: Any, session: Any, payload: dict[str, Any]) -> bool | None:
-    """Apply the existing Talker window recipe without a V1 transfer adapter.
+    """Apply the Talker window policy to a runner-owned stream.
 
     Sender-only MRv2 stages receive conditions through StreamingUpdate.
     The request already owns the previous condition metadata and confirmed
     codec ledger, so no parallel request registry is needed.
     """
     from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
-    from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (
-        _resolve_talker_streaming_prompt_config,
-    )
 
     limit, previous_chunks, on_capacity = _resolve_talker_streaming_prompt_config(model_config)
     if previous_chunks != 1 or payload.get("native_duplex") is not True:
