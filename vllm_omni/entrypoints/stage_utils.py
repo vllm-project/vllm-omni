@@ -45,6 +45,8 @@ def resolve_stage_physical_devices(
     env_var = current_omni_platform.device_control_env_var
     visible_devices = os.environ.get(env_var) if visible_baseline is _LIVE_DEVICE_ENV else visible_baseline
     if visible_devices is not None:
+        if not isinstance(visible_devices, (str, int)):
+            raise TypeError(f"Expected str or int for visible device IDs, got {type(visible_devices)}")
         visible_device_list = _parse_device_list(visible_devices)
         device_list = _map_device_list(stage_id, device_list, visible_device_list)
     return ",".join(device_list)
@@ -183,13 +185,6 @@ def _map_device_list(stage_id: int, device_list: list[str], visible_device_list:
     return mapped_devices
 
 
-def serialize_obj(obj: Any) -> bytes:
-    """Serialize a Python object to bytes using centralized serializer (defaults to cloudpickle)."""
-    from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
-
-    return OmniSerializer.serialize(obj)
-
-
 def shm_write_bytes(payload: bytes | bytearray | memoryview, name: str | None = None) -> dict[str, Any]:
     """Write bytes into SharedMemory and return meta dict {name,size}.
 
@@ -235,42 +230,6 @@ def shm_read_bytes(meta: dict[str, Any]) -> bytes:
     except Exception:
         pass
     return data
-
-
-def maybe_load_from_ipc_with_metrics(
-    container: dict[str, Any], obj_key: str, shm_key: str
-) -> tuple[Any, dict[str, float]]:
-    """Load object and return (object, metrics) with RX bytes and decode time.
-
-    Metrics keys:
-      - rx_transfer_bytes: int
-      - rx_decode_time_ms: float
-    """
-    import time as _time  # local import to avoid overhead at module import
-
-    from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
-
-    t0 = _time.time()
-    if shm_key in container:
-        meta = container[shm_key]  # type: ignore[index]
-        payload = shm_read_bytes(meta)
-        obj = OmniSerializer.deserialize(payload)
-        try:
-            rx_bytes = int(meta.get("size", len(payload)))  # type: ignore[call-arg]
-        except Exception:
-            rx_bytes = len(payload)
-    else:
-        obj = container[obj_key]
-        try:
-            rx_bytes = len(serialize_obj(obj))
-        except Exception:
-            rx_bytes = 0
-    t1 = _time.time()
-    rx_decode_ms = (t1 - t0) * 1000.0
-    return obj, {
-        "rx_transfer_bytes": int(rx_bytes),
-        "rx_decode_time_ms": float(rx_decode_ms),
-    }
 
 
 # Convert OmegaConf/objects to plain dicts
