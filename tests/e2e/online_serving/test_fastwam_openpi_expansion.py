@@ -9,7 +9,7 @@ import pytest
 
 from tests.diffusion.models.fastwam import reference_observation as ref
 from tests.helpers.mark import hardware_test
-from tests.helpers.runtime import OmniServerParams, OpenPIWebSocketResponse
+from tests.helpers.runtime import OmniServerParams, OpenPIWebSocketResponse, OpenPIWebSocketSession
 from tests.helpers.stage_config import get_deploy_config_path
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
@@ -19,7 +19,6 @@ MODEL = "amd/CAE-FastWAM"
 # the qualification target is MI355X. No CUDA SKU until someone runs it there.
 
 pytest.importorskip("websockets")
-pytest.importorskip("openpi_client.msgpack_numpy")
 
 test_params = [
     pytest.param(
@@ -86,4 +85,30 @@ def test_cae_fastwam_openpi_precision(omni_server, openai_client) -> None:
         rtol=0.0,
         err_msg="CAE-FastWAM action mismatch vs the reference implementation",
     )
+    np.testing.assert_array_equal(rows[:, 6], ref.REFERENCE_CHUNK_ROWS[:, 6])
+
+
+@pytest.mark.slow
+@pytest.mark.diffusion
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", test_params, indirect=True)
+def test_cae_fastwam_openpi_invalid_then_valid(omni_server, openai_client) -> None:
+    """Rejected observations return an error frame; the same connection then serves the reference chunk."""
+    valid = ref.build_libero_reference_observation(seed=ref.SEED)
+    nonfinite = dict(valid, **{"observation/state": np.where(np.arange(8) == 0, np.nan, valid["observation/state"])})
+    empty_image = dict(valid, **{"observation/image": np.zeros((0, 256, 3), dtype=np.uint8)})
+
+    session = OpenPIWebSocketSession(openai_client._build_ws_url("/v1/realtime/robot/openpi"))
+    try:
+        session.reset()
+        for invalid in (nonfinite, empty_image):
+            with pytest.raises(RuntimeError, match="OpenPI 'infer' failed"):
+                session._send_operation("infer", invalid)
+        actions = np.asarray(session._send_operation("infer", valid), dtype=np.float32)
+    finally:
+        session.close()
+
+    assert actions.shape == (32, 7) and np.isfinite(actions).all()
+    rows = actions[list(ref.REFERENCE_ROWS)]
+    np.testing.assert_allclose(rows[:, :6], ref.REFERENCE_CHUNK_ROWS[:, :6], atol=ref.GPU_ATOL, rtol=0.0)
     np.testing.assert_array_equal(rows[:, 6], ref.REFERENCE_CHUNK_ROWS[:, 6])
