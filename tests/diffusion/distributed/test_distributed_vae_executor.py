@@ -443,3 +443,64 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
     result = vae.execute_tiled_decode(inputs, lambda _: pytest.fail("native fallback"))
     assert calls == [2, 1]
     torch.testing.assert_close(result, inputs + 1)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_hunyuan_packs_only_the_final_frame_for_image_decode(monkeypatch, batched):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import DistributedAutoencoderKLHunyuan
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    class ImageVAE(DistributedAutoencoderKLHunyuan):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.init_distributed()
+            self.set_parallel_size(2)
+            self.use_spatial_tiling = True
+            self.use_temporal_tiling = True
+            self.use_slicing = False
+            self.tile_latent_min_size = self.tile_sample_min_size = 8
+            self.tile_latent_min_tsize = 4
+            self.tile_sample_min_tsize = 16
+            self.tile_overlap_factor = 0.25
+
+        @property
+        def dtype(self):
+            return torch.float32
+
+        def decoder(self, x):
+            return x.repeat_interleave(4, dim=2) + torch.arange(4).repeat(x.size(2)).view(1, 1, -1, 1, 1)
+
+    vae = ImageVAE()
+    executor = vae.distributed_executor
+    executor.world_size = 1
+    packed_frames = []
+
+    def gather(tensor):
+        if tensor.ndim == 6:
+            packed_frames.append(tensor.shape[3])
+        return [tensor]
+
+    monkeypatch.setattr(executor, "gather_tensors", gather)
+    z = torch.arange(196, dtype=torch.float32).reshape(1, 1, 1, 14, 14)
+    if batched:
+        runner = VaeTileRunner(
+            runner_id="hunyuan-image3",
+            backend=ControlledBackend(),
+            device=torch.device("cpu"),
+            execute_fn=vae.decoder,
+            contract=VaeTileContract("decode", True, False, "none", True, 0),
+            limits=VaeTileLimits(batch_size=2),
+        )
+        prepare_tiles(runner, vae.tile_split(z)[0])
+        vae.attach_vae_tile_runner(runner)
+
+    full = vae.spatial_tiled_decode(z)
+    image = vae.decode(z, return_dict=False)[0]
+    torch.testing.assert_close(full, vae.decoder(z), rtol=0, atol=0)
+    torch.testing.assert_close(image, full[:, :, -1:], rtol=0, atol=0)
+    assert packed_frames == [4, 1]
+
+    video = z.expand(-1, -1, 7, -1, -1)
+    torch.testing.assert_close(vae.decode(video, return_dict=False)[0], vae.decoder(video), rtol=0, atol=0)
+    assert packed_frames[2:] == [16, 16, 4]

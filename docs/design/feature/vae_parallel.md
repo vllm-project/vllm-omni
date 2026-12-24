@@ -81,6 +81,13 @@ HCCL retains explicit all-gather with guarded receive allocation: TorchNPU's
 gather adapter can otherwise allocate hidden receive buffers outside the
 executor's allocation-error agreement.
 
+For HunyuanImage 3.0, `decode` returns only the final frame when the input
+has one latent time step. Spatial blending operates independently on each
+frame, so distributed decode selects that frame from each decoded tile before
+computing the padded shape. This applies to both native and batched tiles.
+Direct calls to `spatial_tiled_decode` keep every frame, including when a
+temporal chunk ends with a single latent time step.
+
 Wan tile decoding copies each temporal chunk into a preallocated output and
 releases the chunk before decoding the next one. Raw values and patch layout are
 preserved: blending still precedes unpatchification and clamping. Causal feature
