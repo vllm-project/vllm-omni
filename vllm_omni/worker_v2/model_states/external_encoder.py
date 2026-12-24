@@ -1,30 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Request-local errors for ordinary multimodal prompts on a duplex Thinker."""
+"""Request-local failure isolation and async prefetch hooks for external encoders."""
+
+from __future__ import annotations
 
 from dataclasses import replace
 
-from vllm.multimodal.utils import get_mm_features_in_window
+import numpy as np
+import torch
+from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 
-class MiniCPMOEncoderModelState(OmniModelState):
-    """Keep a failed external encoder RPC out of the shared embedding cache."""
+class ExternalEncoderModelState(OmniModelState):
+    """Keep failed external encoder RPCs out of the shared embedding cache.
+
+    Works with any MRv2 model that delegates ``embed_multimodal`` or
+    ``encode_external_mm_inputs`` to an external ``EncoderClient`` and
+    optionally exposes ``external_encoder_prefetcher`` for background encoding.
+    """
 
     _missing_cache_keys: set[str] | None = None
     _encoder_errors: dict[int, str] | None = None
     _recovery_idle = False
     _encoder_cache_epoch = 0
+    _missing_input_reason = "Missing encoder input after an earlier failure"
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
         """Keep failed cache reservations until eviction, scanning only while referenced."""
+        prefetcher = getattr(self.model, "external_encoder_prefetcher", None)
         if scheduler_output.encoder_cache_epoch != self._encoder_cache_epoch:
             self._encoder_cache_epoch = scheduler_output.encoder_cache_epoch
             self._missing_cache_keys = None
+            if prefetcher is not None:
+                prefetcher.clear()
+        elif prefetcher is not None and scheduler_output.free_encoder_mm_hashes:
+            prefetcher.discard_hashes(scheduler_output.free_encoder_mm_hashes)
+
         missing = self._missing_cache_keys
         if not missing:
             return
@@ -115,6 +132,27 @@ class MiniCPMOEncoderModelState(OmniModelState):
             return False
         return True
 
+    def execute_mm_encoder(self, scheduled_encoder_inputs: dict[str, list[int]]) -> None:
+        """Send CPU multimodal batches directly to external encoders when supported."""
+        encode_external = getattr(self.model, "encode_external_mm_inputs", None)
+        if not callable(encode_external):
+            super().execute_mm_encoder(scheduled_encoder_inputs)
+            return
+        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
+        if not mm_kwargs:
+            return
+        order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+        encoder_outputs: list[torch.Tensor] = []
+        with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
+            for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+                [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
+            ):
+                batch_outputs = encode_external(modality, mm_kwargs_batch)
+                sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
+                encoder_outputs.extend(batch_outputs)
+        restored = [encoder_outputs[i] for i in np.argsort(order)]
+        self.encoder_cache.encoder_outputs.update(zip(mm_hashes, restored, strict=True))
+
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
         inputs = scheduled_encoder_inputs
@@ -124,8 +162,11 @@ class MiniCPMOEncoderModelState(OmniModelState):
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
 
+        prefetcher = getattr(self.model, "external_encoder_prefetcher", None)
+        if prefetcher is not None and inputs:
+            prefetcher.claim_scheduled(inputs, self.encoder_cache)
+
         retry_errors: dict[str, str] = {}
-        reason = "Missing MiniCPM-o encoder input after an earlier failure"
         if inputs:
             try:
                 self.execute_mm_encoder(inputs)
@@ -153,7 +194,7 @@ class MiniCPMOEncoderModelState(OmniModelState):
         if self._prune_missing_keys():
             self._encoder_errors = {}
             for row, _, feature in self._missing_features(input_batch):
-                self._encoder_errors.setdefault(row, reason)
+                self._encoder_errors.setdefault(row, self._missing_input_reason)
                 if feature.identifier in retry_errors:
                     self._encoder_errors[row] = retry_errors[feature.identifier]
         return super().prepare_inputs_embeds({}, self._without_failed_media(input_batch), req_states)

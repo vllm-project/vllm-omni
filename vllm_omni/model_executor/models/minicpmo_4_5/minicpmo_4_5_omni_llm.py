@@ -3391,14 +3391,11 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
 
             validate_encoder_config(self.encoder_config)
         if endpoints is not None:
-            if (
-                not isinstance(endpoints, list)
-                or not endpoints
-                or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
-                or len(set(endpoints)) != len(endpoints)
-            ):
-                raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
-        self.encoder_endpoints = tuple(endpoints or ())
+            from vllm_omni.distributed.ec_transfer.client import validate_encoder_endpoints
+
+            self.encoder_endpoints = validate_encoder_endpoints(endpoints)
+        else:
+            self.encoder_endpoints = ()
         self.uses_encoder_engine = self.encoder_config is not None or bool(self.encoder_endpoints)
         if self.uses_encoder_engine and (
             encoder_only

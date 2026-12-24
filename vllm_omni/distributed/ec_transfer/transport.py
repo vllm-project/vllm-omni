@@ -132,7 +132,7 @@ def receive_message(channel: socket.socket, deadline: float | None = None):
 
 
 @contextmanager
-def cuda_ipc_buffer(device, *, handle=None):
+def cuda_ipc_buffer(device, *, handle=None, size_bytes: int = IPC_BUFFER_BYTES):
     """Own or map one channel's dedicated allocation."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary, cudaIpcMemHandle_t
 
@@ -140,7 +140,7 @@ def cuda_ipc_buffer(device, *, handle=None):
     with ExitStack() as resources:
         try:
             if handle is None:
-                ptr = lib.cudaMalloc(IPC_BUFFER_BYTES)
+                ptr = lib.cudaMalloc(size_bytes)
                 resources.callback(lib.cudaFree, ptr)
                 handle = bytes(lib.cudaIpcGetMemHandle(ptr))
             else:
@@ -149,7 +149,7 @@ def cuda_ipc_buffer(device, *, handle=None):
             array = SimpleNamespace(
                 __cuda_array_interface__={
                     "version": 3,
-                    "shape": (IPC_BUFFER_BYTES,),
+                    "shape": (size_bytes,),
                     "typestr": "|u1",
                     "data": (ptr.value, False),
                 }
@@ -266,9 +266,14 @@ class IpcSlot:
     host_stage: torch.Tensor | None = None
 
     @classmethod
-    def open(cls, resources: ExitStack, device: torch.device, exchange):
+    def open(cls, resources: ExitStack, device: torch.device, exchange, *, buffer_bytes: int = IPC_BUFFER_BYTES):
         local = resources.enter_context(ExitStack())
-        buffer, handle = local.enter_context(cuda_ipc_buffer(device))
+        buf_cm = (
+            cuda_ipc_buffer(device)
+            if buffer_bytes == IPC_BUFFER_BYTES
+            else cuda_ipc_buffer(device, size_bytes=buffer_bytes)
+        )
+        buffer, handle = local.enter_context(buf_cm)
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:
@@ -277,14 +282,15 @@ class IpcSlot:
             except RuntimeError as exc:
                 logger.warning("CUDA IPC events unavailable, using EC: %s", exc)
             else:
-                peer = exchange(("open_ipc", (handle, token)))
+                open_payload = (handle, token) if buffer_bytes == IPC_BUFFER_BYTES else (handle, token, buffer_bytes)
+                peer = exchange(("open_ipc", open_payload))
                 if peer is not None:
                     received = events.from_ipc_handle(device, peer)
                     stream = torch.Stream(device=device)
                     host_stage = None
                     if device.type == "cuda":
                         try:
-                            host_stage = torch.empty(IPC_BUFFER_BYTES, dtype=torch.uint8, pin_memory=True)
+                            host_stage = torch.empty(buffer_bytes, dtype=torch.uint8, pin_memory=True)
                         except RuntimeError:
                             host_stage = None
                     local.callback(stream.synchronize)
@@ -294,9 +300,18 @@ class IpcSlot:
 
     @classmethod
     def accept(cls, resources: ExitStack, device, payload):
-        handle, token = payload
+        if len(payload) == 3:
+            handle, token, buffer_bytes = payload
+        else:
+            handle, token = payload
+            buffer_bytes = IPC_BUFFER_BYTES
         local = resources.enter_context(ExitStack())
-        buffer, _ = local.enter_context(cuda_ipc_buffer(device, handle=handle))
+        buf_cm = (
+            cuda_ipc_buffer(device, handle=handle)
+            if buffer_bytes == IPC_BUFFER_BYTES
+            else cuda_ipc_buffer(device, handle=handle, size_bytes=buffer_bytes)
+        )
+        buffer, _ = local.enter_context(buf_cm)
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:

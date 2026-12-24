@@ -19,8 +19,8 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_model_state import MiniCPMOEncoderModelState
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+from vllm_omni.worker_v2.model_states.external_encoder import ExternalEncoderModelState
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -52,7 +52,7 @@ def state(monkeypatch):
     model.thinker = Mock(uses_encoder_engine=True)
     model._minicpmo45_duplex_data_plane_helper = Mock()
     model.embed_input_ids = Mock(side_effect=lambda ids, **_: torch.zeros(len(ids), 2))
-    state = MiniCPMOEncoderModelState.__new__(MiniCPMOEncoderModelState)
+    state = ExternalEncoderModelState.__new__(ExternalEncoderModelState)
     state.model = model
     state.device = torch.device("cpu")
     state.encoder_cache = EncoderCache()
@@ -113,7 +113,7 @@ def test_failed_media_stops_scanning_after_last_owner_and_tracks_scheduler_evict
     state.get_request_lifecycle(step)
     cache.remove_request("failed")
     state.prepare_inputs_embeds({}, _batch("shared"), None)
-    assert state._encoder_errors == {0: "Missing MiniCPM-o encoder input after an earlier failure"}
+    assert state._encoder_errors == {0: "Missing encoder input after an earlier failure"}
 
     step = SchedulerOutput.make_empty()
     if action == "reset":
@@ -230,6 +230,42 @@ def test_earlier_failed_shared_media_keeps_its_reason_when_unrelated_batch_fails
     state.prepare_inputs_embeds({"new": [0]}, batch, None)
     state.run_preprocess(batch, {})
     assert state.get_request_errors()[1] == {
-        "old_shared": "Missing MiniCPM-o encoder input after an earlier failure",
+        "old_shared": "Missing encoder input after an earlier failure",
         "new": "unrelated failure",
     }
+
+
+def test_external_encoder_model_state_claims_prefetch_and_uses_cpu_encode_hook(state):
+    cache = state.encoder_cache
+    cache.add_request("r1", [_image("prefetched"), _image("sync")])
+    claimed_tensor = torch.full((1, 2), 3.0)
+    sync_tensor = torch.full((1, 2), 5.0)
+    prefetcher = Mock()
+
+    def fake_claim(inputs, enc_cache):
+        assert inputs == {"r1": [0, 1]}
+        enc_cache.encoder_outputs["prefetched"] = claimed_tensor
+
+    prefetcher.claim_scheduled.side_effect = fake_claim
+    state.model.external_encoder_prefetcher = prefetcher
+    encode_calls = []
+
+    def fake_encode_external(modality, kwargs):
+        encode_calls.append((modality, kwargs["pixel_values"].device.type))
+        return [sync_tensor]
+
+    state.model.encode_external_mm_inputs = fake_encode_external
+    state.prepare_inputs_embeds({"r1": [0, 1]}, _batch("r1"), None)
+    assert encode_calls == [("image", "cpu")]
+    torch.testing.assert_close(cache.encoder_outputs["prefetched"], claimed_tensor)
+    torch.testing.assert_close(cache.encoder_outputs["sync"], sync_tensor)
+
+    step = SchedulerOutput.make_empty()
+    step.free_encoder_mm_hashes = ["prefetched"]
+    state.get_request_lifecycle(step)
+    prefetcher.discard_hashes.assert_called_once_with(["prefetched"])
+
+    step2 = SchedulerOutput.make_empty()
+    step2.encoder_cache_epoch = state._encoder_cache_epoch + 1
+    state.get_request_lifecycle(step2)
+    prefetcher.clear.assert_called_once()

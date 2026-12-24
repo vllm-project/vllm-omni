@@ -26,7 +26,9 @@ from vllm.logger import init_logger
 from .errors import EncoderBatchRejectedError, EncoderRequestError
 from .transport import (
     DEFAULT_RPC_TIMEOUT_S,
+    IPC_BUFFER_BYTES,
     EncoderChannel,
+    IpcInputs,
     IpcSlot,
     check_socket_directory,
     receive_message,
@@ -59,6 +61,20 @@ def validate_encoder_config(config: Any, *, key: str = "duplex_encoder_config") 
             raise ValueError(f"{key}.gpu_memory_utilization must be in (0, 1]")
     if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
         raise ValueError(f"{key}.ec_transfer_config must be an object")
+
+
+def validate_encoder_endpoints(endpoints: Any, *, key: str = "duplex_encoder_endpoints") -> tuple[str, ...]:
+    """Validate explicit Unix socket endpoints for external encoder engines."""
+    if endpoints is None:
+        return ()
+    if (
+        not isinstance(endpoints, list)
+        or not endpoints
+        or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
+        or len(set(endpoints)) != len(endpoints)
+    ):
+        raise ValueError(f"{key} requires distinct absolute Unix socket paths")
+    return tuple(endpoints)
 
 
 def parse_encoder_rpc_timeout(
@@ -188,10 +204,23 @@ def connect_encoder(
 class EncoderEndpoint:
     """Reconnect only this socket, without replaying an ambiguous stateful request."""
 
-    def __init__(self, path, mc, timeout_s: float = DEFAULT_RPC_TIMEOUT_S):
+    _ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] = {}
+
+    def __init__(
+        self,
+        path,
+        mc,
+        timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+        *,
+        ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] | None = None,
+        ipc_buffer_bytes: int = IPC_BUFFER_BYTES,
+    ):
         self.timeout_s = timeout_s
         self.path = path
         self.mc = mc
+        if ipc_preparers is not None:
+            self._ipc_preparers = ipc_preparers
+        self._ipc_buffer_bytes = ipc_buffer_bytes
         self.lock = Lock()
         self.closed = False
         self.retry_after = 0.0
@@ -219,7 +248,11 @@ class EncoderEndpoint:
         """The exporter must outlive the encoder, including during teardown."""
         assert self.channel is not None
         try:
-            self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange)
+            buffer_bytes = getattr(self, "_ipc_buffer_bytes", IPC_BUFFER_BYTES)
+            if buffer_bytes != IPC_BUFFER_BYTES:
+                self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange, buffer_bytes=buffer_bytes)
+            else:
+                self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange)
         except (OSError, EOFError, RuntimeError) as exc:
             self._ipc_target = None
             self._disconnect()
@@ -269,6 +302,9 @@ class EncoderEndpoint:
 
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
         """Run model-specific preparation and the RPC under the same connection lock."""
+        prepare_ipc = self._ipc_preparers.get(operation) if channel.slot is not None else None
+        if prepare_ipc is not None:
+            return channel.call(operation, payload, prepare_ipc=prepare_ipc)
         return channel.call(operation, payload)
 
     def _notify(self, message: tuple) -> None:
@@ -292,6 +328,57 @@ class EncoderEndpoint:
             self._notify(("release", session_id))
 
 
+class StatefulEncoderEndpoint(EncoderEndpoint):
+    """Track connection-scoped session continuity for stateful streaming RPC batches.
+
+    Each item in a batch for ``stateful_operation`` is a ``(session_id, chunk_idx, features)``
+    tuple. A continuation (``chunk_idx != 0``) is valid only if ``chunk_idx == 0`` succeeded
+    on this live socket; stale continuations fail locally without polluting valid rows in the
+    same batch.
+    """
+
+    stateful_operation: str = "audio"
+    lost_history_message: str = "Encoder lost session history on this connection"
+    incomplete_batch_message: str = "Encoder returned an incomplete stateful batch"
+
+    def __init__(self, *args, **kwargs):
+        self._sessions: set[Any] = set()
+        super().__init__(*args, **kwargs)
+
+    def _open(self, *, restore_ipc: bool = False):
+        self._sessions = set()
+        return super()._open(restore_ipc=restore_ipc)
+
+    def _disconnect(self):
+        self._sessions.clear()
+        super()._disconnect()
+
+    def _on_release(self, session_id: Any) -> None:
+        self._sessions.discard(session_id)
+
+    def _invoke(self, channel: EncoderChannel, operation: str, payload):
+        if operation != self.stateful_operation:
+            return super()._invoke(channel, operation, payload)
+        stale = {i for i, (sid, idx, _) in enumerate(payload) if sid is not None and idx and sid not in self._sessions}
+        valid = [unit for i, unit in enumerate(payload) if i not in stale] if stale else payload
+        if not valid:
+            return [EncoderRequestError(self.lost_history_message) for _ in payload]
+        try:
+            result = channel.call(operation, valid)
+            if len(result) != len(valid):
+                raise EncoderRequestError(self.incomplete_batch_message)
+        except EncoderRequestError:
+            self._sessions.difference_update(sid for sid, _, _ in valid)
+            raise
+        self._sessions.update(sid for sid, index, _ in valid if sid is not None and index == 0)
+        if not stale:
+            return result
+        outputs = iter(result)
+        return [
+            EncoderRequestError(self.lost_history_message) if i in stale else next(outputs) for i in range(len(payload))
+        ]
+
+
 class EncoderClient:
     """Own connections, colocated process, TP broadcast, and multi-replica routing."""
 
@@ -307,6 +394,8 @@ class EncoderClient:
         background: bool = False,
         endpoint_type: type[EncoderEndpoint] = EncoderEndpoint,
         tp_group: Any = None,
+        ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] | None = None,
+        ipc_buffer_bytes: int = IPC_BUFFER_BYTES,
     ) -> None:
         self.tp_group = tp_group
         self.endpoint_count = len(paths) if paths else 1
@@ -318,6 +407,11 @@ class EncoderClient:
         self._resources = ExitStack()
         dev = torch.device(device)
         error: str | None = None
+        endpoint_kwargs: dict[str, Any] = {}
+        if ipc_preparers is not None:
+            endpoint_kwargs["ipc_preparers"] = ipc_preparers
+        if ipc_buffer_bytes != IPC_BUFFER_BYTES:
+            endpoint_kwargs["ipc_buffer_bytes"] = ipc_buffer_bytes
         with ExitStack() as resources:
             try:
                 if tp_group is None or tp_group.is_first_rank:
@@ -329,7 +423,7 @@ class EncoderClient:
                         resolved_paths = (resources.enter_context(launch_local_encoder(mc, options, module)),)
                     for path in resolved_paths:
                         for pool in (self.main, self.early) if background else (self.main,):
-                            endpoint = endpoint_type(path, mc, timeout_s)
+                            endpoint = endpoint_type(path, mc, timeout_s, **endpoint_kwargs)
                             resources.callback(endpoint.close)
                             if ipc is not None:
                                 reopened = endpoint.enable_ipc(ipc, dev)

@@ -14,6 +14,7 @@ import torch
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.prefetch import AsyncStreamBatcher
 from vllm_omni.distributed.ec_transfer.transport import (
     EncoderChannel,
     pack_embeddings,
@@ -134,33 +135,38 @@ def test_failed_session_input_reports_request_error(operation):
 @pytest.fixture
 def early_vision(monkeypatch):
     runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
-    runtime._vision_queue = []
-    runtime._vision_queue_lock = Lock()
-    runtime._vision_stream = MagicMock()
-    runtime._vision_executor = Mock()
     runtime._vision_prefetch_chunk_size = lambda: 3
     runtime._prepare_vision_payload = list
     runtime._encode_frames = Mock()
+    batcher: AsyncStreamBatcher = AsyncStreamBatcher.__new__(AsyncStreamBatcher)
+    batcher._encode_batch = lambda frames: runtime._encode_frames(frames, early=True)
+    batcher._incomplete_error = "MiniCPM-o encoder returned an incomplete vision batch"
+    batcher._queue = []
+    batcher._lock = Lock()
+    batcher._stream = MagicMock()
+    batcher._executor = Mock()
+    runtime._vision_batcher = batcher
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda device: "thinker")
     return runtime
 
 
 def test_early_vision_batches_live_frames_and_merges_scheduled_misses(early_vision):
     runtime = early_vision
+    batcher = runtime._vision_batcher
     released = Event()
     runtime._prepare_early_vision_payload(("stale",), released)
     early = runtime._prepare_early_vision_payload(("a", "b"), Event())
     overflow = runtime._prepare_early_vision_payload(("c",), Event())
     assert overflow == ["c"]
-    runtime._vision_executor.submit.assert_called_once_with(runtime._encode_queued_frames)
+    batcher._executor.submit.assert_called_once_with(batcher._drain)
     released.set()
     a, b = Mock(), Mock()
     runtime._encode_frames.side_effect = [[[a], [b]], [["C"]]]
-    runtime._encode_queued_frames()
+    batcher._drain()
     assert runtime._encode_processed_vision_batch([early[1], *overflow, early[0]]) == [[b], ["C"], [a]]
     assert [call.args[0] for call in runtime._encode_frames.call_args_list] == [["a", "b"], ["c"]]
-    runtime._vision_stream.synchronize.assert_not_called()
-    assert runtime._vision_stream.record_event.return_value.wait.call_count == 2
+    batcher._stream.synchronize.assert_not_called()
+    assert batcher._stream.record_event.return_value.wait.call_count == 2
     for block in (a, b):
         block.record_stream.assert_called_once_with("thinker")
 
@@ -195,7 +201,7 @@ def test_only_consumed_measured_frames_receive_fused_dispatch_time(early_vision,
         peer.settimeout(5)
         channel = EncoderChannel(local, str(tmp_path))
         send_message(peer, (True, (pack_embeddings([None]), [[10, 20]])))
-        runtime._encode_queued_frames()
+        runtime._vision_batcher._drain()
         assert list(receive_message(peer)) == ["vision", ["used", "unused", "off"], True]
         send_message(peer, (True, pack_embeddings([None])))
         channel.call("vision", [])
@@ -213,7 +219,7 @@ def test_scheduler_claims_queued_vision_without_duplicate_encoding(early_vision)
     queued = runtime._prepare_early_vision_payload(("frame",), Event())
     runtime._encode_frames.return_value = [["block"]]
     assert runtime._encode_processed_vision_batch(queued) == [["block"]]
-    runtime._encode_queued_frames()
+    runtime._vision_batcher._drain()
     runtime._encode_frames.assert_called_once_with(["frame"])
 
 
@@ -222,7 +228,7 @@ def test_failed_early_vision_can_retry_separately(early_vision, failure):
     runtime = early_vision
     queued = runtime._prepare_early_vision_payload(("first", "second"), Event())
     runtime._encode_frames.side_effect = [failure, [["recovered"]]]
-    runtime._encode_queued_frames()
+    runtime._vision_batcher._drain()
     assert runtime._encode_processed_vision_batch(queued[:1]) == [["recovered"]]
     runtime._encode_frames.assert_called_with(["first"])
 
@@ -231,7 +237,7 @@ def test_early_vision_transport_failure_reaches_every_waiter(early_vision):
     runtime = early_vision
     queued = runtime._prepare_early_vision_payload(("first", "second"), Event())
     runtime._encode_frames.side_effect = BrokenPipeError("lost encoder")
-    runtime._encode_queued_frames()
+    runtime._vision_batcher._drain()
     for item in queued:
         assert item.result.done()
         with pytest.raises(BrokenPipeError, match="lost encoder"):
@@ -253,11 +259,10 @@ def test_early_vision_reuses_running_cpu_work_only_for_matching_payload(early_vi
 
 def test_early_vision_keeps_cpu_frames_when_background_encoding_unavailable(early_vision):
     runtime = early_vision
-    runtime._vision_executor.submit.side_effect = RuntimeError("shutdown")
+    runtime._vision_batcher._executor.submit.side_effect = RuntimeError("shutdown")
     assert runtime._prepare_early_vision_payload(("a",), Event()) == ["a"]
-    runtime._vision_executor = None
+    runtime._vision_batcher = None
     assert runtime._prepare_early_vision_payload(("b",), Event()) == ["b"]
-    assert not runtime._vision_queue
 
 
 def test_early_vision_joins_in_flight_encoding_once(early_vision):
@@ -273,7 +278,7 @@ def test_early_vision_joins_in_flight_encoding_once(early_vision):
 
     runtime._encode_frames.side_effect = encode
     with ThreadPoolExecutor(max_workers=1) as pool:
-        runtime._vision_executor = pool
+        runtime._vision_batcher._executor = pool
         queued = runtime._prepare_early_vision_payload(("a",), Event())
         assert started.wait(5)
         assert queued[0].result.running()

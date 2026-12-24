@@ -260,7 +260,7 @@ def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():
         for i in (1, 0, 2):
             work = model.pending[i]
             assert work.key == requests[i].mm_features[0].identifier
-            model._encode(work)
+            model._encode_work(work)
             metadata: dict[str, dict] = {work.key: {}} if work is not missing else {}
             outputs.append(SimpleNamespace(finished=True, request_id=work.key, ec_transfer_params=metadata))
         return {0: SimpleNamespace(outputs=outputs)}, True
@@ -410,7 +410,7 @@ def test_native_ec_save_error_only_fails_its_audio_session(tmp_path, monkeypatch
     def step():
         with publisher.maybe_get_output(SimpleNamespace(ec_connector_metadata=Mock(), finished_req_ids=set())):
             for work in model.pending:
-                cache[work.key] = model._encode(work)
+                cache[work.key] = model._encode_work(work)
         return _finished_step(model)
 
     def enqueue(work):
@@ -557,8 +557,6 @@ def pipeline(monkeypatch):
 
 def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkeypatch):
     """Exercise the producer, Unix socket, host EC, consumed audio and session stats together."""
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
     runtime, state, buffer, waveform = pipeline
     ledger = SessionPerfLedger(stages=[(0, "thinker"), (1, "talker")], opened_at_ns=0)
     chunk = dict(epoch=1, seq=6, turn_id=0, turn_seq=0, submitted_ns=0)
@@ -566,7 +564,7 @@ def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkey
     retry = ledger.open_chunk(**chunk)
     buffer["duplex"]["perf_chunk"] = list(retry)
     ms = 1_000_000
-    monkeypatch.setattr(encoder_engine, "monotonic_ns", Mock(side_effect=[10 * ms, 40 * ms]))
+    monkeypatch.setattr(ec_server, "monotonic_ns", Mock(side_effect=[10 * ms, 40 * ms]))
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
@@ -588,7 +586,7 @@ def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkey
         assert not runtime.input_ready("request", buffer)
         runtime.flush_encoder_inputs()
         work = server.inbox.get(timeout=5)
-        packed = model._encode(work)
+        packed = model._encode_work(work)
         producer.save_caches({work.key: packed}, work.key)
         work.reply(True, work.descriptor)
         runtime._pending_audio["session"].result.result(timeout=5)
@@ -706,7 +704,7 @@ def test_failed_vision_after_pipelined_audio_ends_request(pipeline, failed_visio
     result = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=6, prepared_frames=[frame])
     assert result["request_error"] == "streaming vision embedding failed"
     assert not result["is_buffering"]
-    runtime._encode_frames.assert_called_once_with([frame.frame])
+    runtime._encode_frames.assert_called_once_with([frame.item])
     again = runtime._stage_prefill_embeddings_only(state, waveform, epoch=1, seq=7)
     assert again["request_error"] == result["request_error"]
     runtime._call.assert_called_once()
@@ -853,9 +851,7 @@ def test_audio_submit_failure_leaves_foreground_path_available(pipeline):
 
 @pytest.mark.parametrize("operation", ["audio", "vision"])
 def test_encoder_fuses_slots_and_restores_each_ec_payload(operation, monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
-    monkeypatch.setattr(encoder_engine, "monotonic_ns", Mock(side_effect=[123, 456]))
+    monkeypatch.setattr(ec_server, "monotonic_ns", Mock(side_effect=[123, 456]))
     items: list = [(sid, 0, {}) for sid in ("a", "b", "c")] if operation == "audio" else ["frame0", "frame1", "frame2"]
     first = _Work(operation, items[:2], spans=[])
     last = _Work(operation, items[2:], spans=[])

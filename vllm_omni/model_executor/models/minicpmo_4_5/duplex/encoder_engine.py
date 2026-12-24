@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-from time import monotonic_ns
 from types import SimpleNamespace
 
 import torch
@@ -18,8 +17,13 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.request import Request
 
-from vllm_omni.distributed.ec_transfer.server import EncoderWork, add_encoder_server_args, serve_encoder_engine
-from vllm_omni.distributed.ec_transfer.transport import pack_embeddings
+from vllm_omni.distributed.ec_transfer.server import (
+    EncoderProducerMixin,
+    EncoderWork,
+    add_encoder_server_args,
+    build_encoder_engine_args,
+    serve_encoder_engine,
+)
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 
 from ..config import patch_minicpmo_remote_config
@@ -65,7 +69,7 @@ class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
         raise ValueError(f"Unknown duplex encoder operation {operation!r}")
 
 
-class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
+class MiniCPMODuplexEncoder(EncoderProducerMixin, MiniCPMO45OmniLLMForConditionalGeneration):
     """One UniProcExecutor owns both the pending CPU batches and the encoder weights."""
 
     def __init__(self, *, vllm_config, prefix: str = ""):
@@ -75,8 +79,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             self.runtime = _ProducerRuntime(
                 self, model_path=vllm_config.model_config.model, device=str(vllm_config.device_config.device)
             )
-        self.pending: list[EncoderWork] = []
-        self.pending_by_key: dict[str, EncoderWork] = {}
+        self._init_encoder_producer()
 
     @property
     def encoder_device(self):
@@ -126,118 +129,40 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             if key.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer."))
         )
 
-    def embed_multimodal(self, *, duplex_slot=None, **kwargs):
-        if duplex_slot is None:
-            return super().embed_multimodal(**kwargs)
-        works = [self.pending[i] for i in duplex_slot.tolist()]
-        if len(works) == 1:
-            return [self._encode(works[0])]
-        results = []
-        group: list[EncoderWork] = []
-        sessions = set()
-        for work in works:
-            compatible = work.operation == "vision" and self.runtime.thinker.vision_packed_encode
-            owners = set()
-            if work.operation == "audio":
-                owners = {sid for sid, _, _ in work.payload}
-                compatible = (
-                    self.runtime.batches_audio_encoder()
-                    and None not in owners
-                    and len(owners) == len(work.payload)
-                    and all(idx == 0 or sid in self.runtime.sessions for sid, idx, _ in work.payload)
-                )
-            if group and (not compatible or work.operation != group[0].operation or sessions.intersection(owners)):
-                results.extend(self._encode_group(group))
-                group.clear()
-                sessions.clear()
-            if compatible:
-                group.append(work)
-                sessions.update(owners)
-            else:
-                results.append(self._encode(work))
-        if group:
-            results.extend(self._encode_group(group))
-        return results
+    def dispatch_encoder_work(self, operation: str, payload):
+        return self.runtime.dispatch(operation, payload)
 
-    def _dispatch(self, group: list[EncoderWork], payload):
-        """Time the host dispatch once per batch, outside the queue and EC transfer."""
-        operation = group[0].operation
-        if not any(work.spans is not None for work in group):
-            return self.runtime.dispatch(operation, payload)
-        start = monotonic_ns()
-        try:
-            return self.runtime.dispatch(operation, payload)
-        finally:
-            end = monotonic_ns()
-            for work in group:
-                if work.spans is not None:
-                    work.spans.append((start, end))
+    def can_merge_encoder_work(self, work: EncoderWork) -> tuple[bool, set]:
+        if work.operation == "vision":
+            return bool(self.runtime.thinker.vision_packed_encode), set()
+        if work.operation == "audio":
+            owners = {sid for sid, _, _ in work.payload}
+            compatible = (
+                self.runtime.batches_audio_encoder()
+                and None not in owners
+                and len(owners) == len(work.payload)
+                and all(idx == 0 or sid in self.runtime.sessions for sid, idx, _ in work.payload)
+            )
+            return compatible, owners
+        return False, set()
 
-    def _encode_group(self, group: list[EncoderWork]) -> list[torch.Tensor]:
-        """Run compatible slots once, keeping the EC descriptor private to each request."""
-        if len(group) == 1:
-            return [self._encode(group[0])]
-        operation = group[0].operation
-        payload = [item for work in group for item in work.payload]
-        try:
-            output = self._dispatch(group, payload)
-            if output is None or len(output) != len(payload):
-                raise ValueError("MiniCPM-o encoder returned an incomplete batch")
-        except Exception as exc:  # noqa: BLE001
-            if operation == "vision":
-                return [self._encode(work) for work in group]
-            return [self._failed_work(work, exc) for work in group]
-        results = []
-        start = 0
-        for work in group:
-            end = start + len(work.payload)
-            results.append(self._encode(work, output[start:end]))
-            start = end
-        return results
-
-    def _encode(self, work: EncoderWork, output=None) -> torch.Tensor:
-        try:
-            if output is None:
-                output = self._dispatch([work], work.payload)
-            packed, layout, rows = pack_embeddings(output)
-            work.descriptor = (work.key if packed is not None else None, layout, rows)
-            if packed is not None:
-                return packed
-        except Exception as exc:  # noqa: BLE001
-            return self._failed_work(work, exc)
-        return next(self.parameters()).new_empty((0, self.config.hidden_size))
-
-    def _failed_work(self, work, exc):
-        work.error = str(exc) or type(exc).__name__
-        return next(self.parameters()).new_empty((0, self.config.hidden_size))
+    def retry_encoder_group_individually(self, operation: str) -> bool:
+        return operation == "vision"
 
 
 def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
     ModelRegistry.register_model("MiniCPMODuplexEncoder", MiniCPMODuplexEncoder)
-    engine_args = OmniEngineArgs(
-        model=args.model,
-        revision=args.revision,
+    engine_args = build_encoder_engine_args(
+        args,
+        transfer,
         model_arch="MiniCPMODuplexEncoder",
         model_stage="llm",
+        engine_args_cls=OmniEngineArgs,
         session_mode="duplex",
         duplex_max_sessions=args.duplex_max_sessions or max(args.max_num_seqs, 16),
-        trust_remote_code=args.trust_remote_code,
-        dtype=args.dtype,
-        worker_cls="auto",
-        ec_transfer_config=transfer,
-        mm_encoder_only=True,
-        enforce_eager=args.control_fd is None or args.enforce_eager,
-        enable_prefix_caching=False,
-        max_num_seqs=args.max_num_seqs,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        max_model_len=args.max_num_batched_tokens,
-        async_scheduling=False,
-        distributed_executor_backend="uni",
-        gpu_memory_utilization=args.gpu_memory_utilization,
         limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
         hf_overrides={"vision_packed_encode": True, **args.hf_overrides},
         additional_config={"vision_resampler_max_frames": args.vision_resampler_max_frames},
-        mm_processor_cache_gb=0,
     )
     return EngineCore(engine_args.create_engine_config(), UniProcExecutor, collect_stats=False)
 
@@ -247,7 +172,6 @@ def _parse_args():
         argparse.ArgumentParser(description=__doc__),
         default_max_num_batched_tokens=_DEFAULT_ENCODER_TOKEN_BUDGET,
     )
-    parser.add_argument("--enforce-eager", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--duplex-max-sessions", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--vision-resampler-max-frames", type=int, help=argparse.SUPPRESS)
     return parser.parse_args()

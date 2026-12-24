@@ -1036,9 +1036,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         }
 
     def _create_encoder_model_state(self, vllm_config, encoder_cache, device):
-        from .duplex.encoder_model_state import MiniCPMOEncoderModelState
+        from vllm_omni.worker_v2.model_states.external_encoder import ExternalEncoderModelState
 
-        return MiniCPMOEncoderModelState(vllm_config, self, encoder_cache, device)
+        return ExternalEncoderModelState(vllm_config, self, encoder_cache, device)
 
     def close(self) -> None:
         """Release the encoder before the runner tears down its device."""

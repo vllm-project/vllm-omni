@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import threading
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -13,18 +12,18 @@ from threading import Lock
 
 import numpy as np
 import torch
-from transformers import BatchFeature
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.distributed.ec_transfer.client import (
     EncoderClient,
-    EncoderEndpoint,
+    StatefulEncoderEndpoint,
     create_replica_executor,
     parse_encoder_rpc_timeout,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.transport import EncoderChannel, capture_encoder_work
+from vllm_omni.distributed.ec_transfer.prefetch import AsyncStreamBatcher, PendingItem
+from vllm_omni.distributed.ec_transfer.transport import capture_encoder_work
 
 from ..config import resolve_vision_resampler_max_frames
 from .encoder_inputs import _DEFAULT_ENCODER_TOKEN_BUDGET, _audio_rows, vision_inputs
@@ -34,6 +33,7 @@ from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45Stage0SessionState
 logger = init_logger(__name__)
 
 _LOST_HISTORY = "MiniCPM-o encoder lost audio history on this connection"
+_PendingFrame = PendingItem
 
 
 def _encoder_options(vc, config: dict) -> dict:
@@ -82,56 +82,13 @@ def _encoder_options(vc, config: dict) -> dict:
     }
 
 
-class _Endpoint(EncoderEndpoint):
+class _Endpoint(StatefulEncoderEndpoint):
     """MiniCPM-o audio history is valid only on the connection that accepted chunk zero."""
 
-    def __init__(self, *args, **kwargs):
-        self._sessions: set[str | int] = set()
-        super().__init__(*args, **kwargs)
-
-    def _open(self, *, restore_ipc: bool = False):
-        self._sessions = set()
-        return super()._open(restore_ipc=restore_ipc)
-
-    def _disconnect(self):
-        self._sessions.clear()
-        super()._disconnect()
-
-    def _invoke(self, channel: EncoderChannel, operation: str, payload):
-        if operation == "vision" and channel.slot is not None:
-            return channel.call(operation, payload, prepare_ipc=vision_inputs)
-        if operation != "audio":
-            return channel.call(operation, payload)
-
-        stale = {i for i, (sid, idx, _) in enumerate(payload) if sid is not None and idx and sid not in self._sessions}
-        valid = [unit for i, unit in enumerate(payload) if i not in stale] if stale else payload
-        if not valid:
-            return [EncoderRequestError(_LOST_HISTORY) for _ in payload]
-        try:
-            result = channel.call(operation, valid)
-            if len(result) != len(valid):
-                raise EncoderRequestError("MiniCPM-o encoder returned an incomplete audio batch")
-        except EncoderRequestError:
-            self._sessions.difference_update(sid for sid, _, _ in valid)
-            raise
-        self._sessions.update(sid for sid, index, _ in valid if sid is not None and index == 0)
-        if not stale:
-            return result
-        outputs = iter(result)
-        return [EncoderRequestError(_LOST_HISTORY) if i in stale else next(outputs) for i in range(len(payload))]
-
-    def _on_release(self, session_id):
-        self._sessions.discard(session_id)
-
-
-@dataclass
-class _PendingFrame:
-    frame: BatchFeature | dict
-    discarded: threading.Event
-    ready: torch.Event | None = None
-    result: Future[list[torch.Tensor] | None] = field(default_factory=Future)
-    work: DuplexInputWork | None = None
-    spans: list[tuple[int, int]] | None = None
+    stateful_operation = "audio"
+    lost_history_message = _LOST_HISTORY
+    incomplete_batch_message = "MiniCPM-o encoder returned an incomplete audio batch"
+    _ipc_preparers = {"vision": vision_inputs}
 
 
 @dataclass
@@ -183,8 +140,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 tp_group=tp_group,
             )
             resources.callback(self._client.close)
-            self._batch_audio = all(self._client.capabilities)
             self._init_vision(vc.model_config.dtype, background=bool(self._client.early), resources=resources)
+            self._batch_audio = all(self._client.capabilities)
             if tp_group is None and len(self._client.main) > 1:
                 self._replica_executor = resources.enter_context(
                     create_replica_executor(self.device, len(self._client.main), thread_name_prefix="minicpmo-replica")
@@ -205,89 +162,47 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def close(self):
         self._finalize()
 
+    @property
+    def _vision_executor(self) -> ThreadPoolExecutor | None:
+        return None if self._vision_batcher is None else self._vision_batcher._executor
+
     def _init_vision(self, dtype: torch.dtype, *, background: bool, resources: ExitStack) -> None:
-        self._vision_queue: list[_PendingFrame] = []
-        self._vision_queue_lock = Lock()
-        self._vision_executor: ThreadPoolExecutor | None = None
+        self._vision_batcher: AsyncStreamBatcher | None = None
         if dtype == torch.bfloat16:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
         if background:
-            self._vision_stream = torch.Stream(device=self.device)
-            self._vision_executor = resources.enter_context(
-                ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
+            self._vision_batcher = AsyncStreamBatcher(
+                lambda frames: self._encode_frames(frames, early=True),
+                self.device,
+                thread_name_prefix="minicpmo-vision",
+                incomplete_error="MiniCPM-o encoder returned an incomplete vision batch",
             )
+            resources.callback(self._vision_batcher.close)
 
     def _prepare_early_vision_payload(self, frames, discarded, work=None):
         """Overlap stateless vision with the Thinker, keeping audio history on the scheduled path."""
         processed = super()._prepare_early_vision_payload(frames, discarded)
-        if not processed or discarded.is_set() or self._vision_executor is None:
+        if not processed or discarded.is_set() or self._vision_batcher is None:
             return processed
-        with self._vision_queue_lock:
-            if len(self._vision_queue) + len(processed) > self._vision_prefetch_chunk_size():
-                return processed
-            if not self._vision_queue:
-                try:
-                    self._vision_executor.submit(self._encode_queued_frames)
-                except (RuntimeError, OSError):
-                    return processed
-            pending = [_PendingFrame(frame, discarded, work=work) for frame in processed]
-            self._vision_queue.extend(pending)
-            return pending
-
-    @torch.inference_mode()
-    def _encode_queued_frames(self):
-        with self._vision_queue_lock:
-            queued, self._vision_queue = self._vision_queue, []
-        active = [item for item in queued if not item.discarded.is_set() and item.result.set_running_or_notify_cancel()]
-        if not active:
-            return
-        try:
-            with self._vision_stream, capture_encoder_work(any(item.work is not None for item in active)) as spans:
-                encoded = self._encode_frames([item.frame for item in active], early=True)
-                ready = self._vision_stream.record_event()
-            if encoded is not None and len(encoded) != len(active):
-                raise EncoderRequestError("MiniCPM-o encoder returned an incomplete vision batch")
-        except EncoderRequestError:
-            ready = encoded = None
-        except Exception as exc:
-            for item in active:
-                item.result.set_exception(exc)
-            return
-        for item, blocks in zip(active, encoded or [None] * len(active), strict=True):
-            item.ready = ready
-            item.spans = spans
-            item.result.set_result(blocks)
+        pending = self._vision_batcher.submit(
+            processed,
+            discarded=discarded,
+            max_queue_size=self._vision_prefetch_chunk_size(),
+            work=work,
+        )
+        return processed if pending is None else pending
 
     def _encode_processed_vision_batch(self, processed):
         """Claim queued misses for this step and merge completed frames in append order."""
-        slots = []
-        missing = []
-        for item in processed:
-            blocks = None
-            if isinstance(item, _PendingFrame):
-                if not item.result.cancel():
-                    blocks = item.result.result()
-                    if blocks and item.work is not None and item.spans:
-                        item.work.spans.update(item.spans)
-                    if blocks and item.ready is not None:
-                        item.ready.wait()
-                item = item.frame
-            if blocks is None:
-                missing.append(item)
-            else:
-                logger.info_once("MiniCPM-o reused early vision embeddings")
-                for block in blocks:
-                    block.record_stream(torch.accelerator.current_stream(block.device))
-            slots.append(blocks)
-        if not missing:
-            return slots
-        encoded = self._encode_frames(missing)
-        if encoded is None or len(encoded) != len(missing):
-            return None
-        results = iter(encoded)
-        return [next(results) if blocks is None else blocks for blocks in slots]
+
+        def on_hit(blocks: list[torch.Tensor]) -> None:
+            logger.info_once("MiniCPM-o reused early vision embeddings")
+            for block in blocks:
+                block.record_stream(torch.accelerator.current_stream(block.device))
+
+        return AsyncStreamBatcher.resolve_batch(processed, self._encode_frames, on_hit=on_hit)
 
     def build_audio_cuda_graph(self):
         return False
@@ -372,18 +287,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             return False, False
         if work.cancelled() or work.exception() is not None:
             return False, True
-        items = work.result()
-        if not items:
-            return False, True
-        ready = True
-        for item in items:
-            if not isinstance(item, _PendingFrame) or item.discarded.is_set():
-                return False, True
-            if not item.result.done():
-                ready = False
-            elif item.result.cancelled() or item.result.exception() is not None or not item.result.result():
-                return False, True
-        return True, ready
+        return AsyncStreamBatcher.batch_status(work.result())
 
     def input_ready(self, request_id, buffer):
         """Called on the scheduler thread only for applied updates with other PD work."""
@@ -448,7 +352,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         try:
             with self._audio_stream:
                 group: list[_PendingAudio] = []
-                units = []
+                units: list[tuple[str, int, dict[str, object]]] = []
                 rows = 0
                 for item in active:
                     state = item.state

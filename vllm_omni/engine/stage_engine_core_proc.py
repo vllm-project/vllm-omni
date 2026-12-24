@@ -180,13 +180,21 @@ class StageEngineCoreProc(EngineCoreProc):
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
         self._early_input_prefetch = None
+        self._early_request_prefetch = None
         if isinstance(self.model_executor, UniProcExecutor):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            self._early_request_prefetch = getattr(model, "early_request_prefetch", None)
             input_ready = getattr(model, "input_ready", None)
+            request_input_ready = getattr(model, "request_input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready
+            if callable(request_input_ready) and hasattr(self.scheduler, "request_input_ready"):
+                self.scheduler.request_input_ready = request_input_ready
+            if (callable(input_ready) or callable(request_input_ready)) and hasattr(
+                self.scheduler, "input_defer_seconds"
+            ):
                 self.scheduler.input_defer_seconds = getattr(model, "input_defer_seconds", 0.0)
                 self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
@@ -298,6 +306,12 @@ class StageEngineCoreProc(EngineCoreProc):
                 prefetch(buffer)
             except Exception:  # noqa: BLE001
                 logger.debug("Native input prefetch failed for %s", request.request_id, exc_info=True)
+        request_prefetch = getattr(self, "_early_request_prefetch", None)
+        if callable(request_prefetch):
+            try:
+                request_prefetch(scheduler_request)
+            except Exception:  # noqa: BLE001
+                logger.debug("External encoder request prefetch failed for %s", request.request_id, exc_info=True)
         return scheduler_request, current_wave
 
     def omni_update_dit_load(self, dit_load: dict) -> None:

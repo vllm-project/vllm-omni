@@ -18,6 +18,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic_ns
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
@@ -41,6 +42,7 @@ from .transport import (
     IpcSlot,
     check_socket_directory,
     ec_temp_dir,
+    pack_embeddings,
     receive_message,
     resolve_encoder_revision,
     send_message,
@@ -57,7 +59,7 @@ ScopePayloadHook = Callable[[str, str, Any], tuple[Any, Iterable[Any]]]
 @dataclass
 class EncoderWork:
     operation: str
-    payload: object
+    payload: Any
     key: str = field(default_factory=lambda: uuid4().hex)
     result: Future = field(default_factory=Future)
     descriptor: tuple | None = None
@@ -107,6 +109,146 @@ class EncoderProducer(Protocol):
     def prepare_request(self, work: EncoderWork, index: int, budget: int) -> Request: ...
 
     def discard_state(self, work: EncoderWork) -> None: ...
+
+
+class EncoderProducerMixin:
+    """Reusable V1 producer protocol for models served by ``EncoderServer``.
+
+    Subclasses call ``_init_encoder_producer()`` in ``__init__`` and implement
+    ``prepare_request()`` and ``dispatch_encoder_work()``. Optional hooks
+    ``can_merge_encoder_work()``, ``retry_encoder_group_individually()``, and
+    ``discard_state()`` control cross-request batch coalescing and cleanup.
+    """
+
+    pending: list[EncoderWork]
+    pending_by_key: dict[str, EncoderWork]
+
+    def _init_encoder_producer(self) -> None:
+        self.pending = []
+        self.pending_by_key = {}
+
+    def discard_state(self, work: EncoderWork) -> None:
+        """Clean up stateful session entries after release or failure (no-op for stateless models)."""
+
+    def dispatch_encoder_work(self, operation: str, payload: Any) -> Any:
+        raise NotImplementedError
+
+    def can_merge_encoder_work(self, work: EncoderWork) -> tuple[bool, set[Any]]:
+        """Return ``(compatible, conflict_keys)`` for coalescing adjacent scheduled works."""
+        return False, set()
+
+    def merge_encoder_payloads(self, operation: str, group: list[EncoderWork]) -> Any:
+        return [item for work in group for item in work.payload]
+
+    def split_merged_encoder_outputs(self, operation: str, group: list[EncoderWork], output: Any) -> list[Any]:
+        total = sum(len(work.payload) for work in group)
+        if output is None or len(output) != total:
+            raise ValueError("Encoder returned an incomplete batch")
+        parts = []
+        start = 0
+        for work in group:
+            end = start + len(work.payload)
+            parts.append(output[start:end])
+            start = end
+        return parts
+
+    def retry_encoder_group_individually(self, operation: str) -> bool:
+        return False
+
+    def _encoder_hidden_size(self) -> int:
+        config = getattr(self, "config", None)
+        hidden = getattr(config, "hidden_size", None)
+        if hidden is None:
+            hidden = getattr(getattr(config, "text_config", None), "hidden_size", None)
+        return int(hidden) if hidden is not None else 1
+
+    def _empty_encoder_output(self) -> torch.Tensor:
+        hidden = self._encoder_hidden_size()
+        param = next(self.parameters(), None) if hasattr(self, "parameters") else None  # type: ignore[misc]
+        if param is not None:
+            return param.new_empty((0, hidden))
+        return torch.empty((0, hidden))
+
+    def get_mrope_input_positions(
+        self,
+        input_tokens: list[int],
+        mm_features: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, int]:
+        """Return linear M-RoPE positions for synthetic ``duplex_slot`` encoder requests."""
+        if mm_features and all(f.data is not None and "duplex_slot" in f.data for f in mm_features):
+            seq_len = len(input_tokens)
+            return torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(3, seq_len).clone(), 0
+        return super().get_mrope_input_positions(input_tokens, mm_features, **kwargs)  # type: ignore[misc]
+
+    def embed_multimodal(self, *, duplex_slot=None, **kwargs):
+        if duplex_slot is None:
+            return super().embed_multimodal(**kwargs)  # type: ignore[misc]
+        works = [self.pending[i] for i in duplex_slot.tolist()]
+        if len(works) == 1:
+            return [self._encode_work(works[0])]
+        results: list[torch.Tensor] = []
+        group: list[EncoderWork] = []
+        owners: set[Any] = set()
+        for work in works:
+            compatible, work_owners = self.can_merge_encoder_work(work)
+            if group and (not compatible or work.operation != group[0].operation or owners.intersection(work_owners)):
+                results.extend(self._encode_work_group(group))
+                group.clear()
+                owners.clear()
+            if compatible:
+                group.append(work)
+                owners.update(work_owners)
+            else:
+                results.append(self._encode_work(work))
+        if group:
+            results.extend(self._encode_work_group(group))
+        return results
+
+    def _dispatch_work_group(self, group: list[EncoderWork], payload: Any) -> Any:
+        """Time the host dispatch once per batch, outside the queue and EC transfer."""
+        operation = group[0].operation
+        if not any(work.spans is not None for work in group):
+            return self.dispatch_encoder_work(operation, payload)
+        start = monotonic_ns()
+        try:
+            return self.dispatch_encoder_work(operation, payload)
+        finally:
+            end = monotonic_ns()
+            for work in group:
+                if work.spans is not None:
+                    work.spans.append((start, end))
+
+    def _encode_work_group(self, group: list[EncoderWork]) -> list[torch.Tensor]:
+        """Run compatible slots once, keeping the EC descriptor private to each request."""
+        if len(group) == 1:
+            return [self._encode_work(group[0])]
+        operation = group[0].operation
+        payload = self.merge_encoder_payloads(operation, group)
+        try:
+            output = self._dispatch_work_group(group, payload)
+            parts = self.split_merged_encoder_outputs(operation, group, output)
+        except Exception as exc:  # noqa: BLE001
+            if self.retry_encoder_group_individually(operation):
+                return [self._encode_work(work) for work in group]
+            return [self._failed_work(work, exc) for work in group]
+        return [self._encode_work(work, part) for work, part in zip(group, parts, strict=True)]
+
+    def _encode_work(self, work: EncoderWork, output: Any = None) -> torch.Tensor:
+        try:
+            if output is None:
+                output = self._dispatch_work_group([work], work.payload)
+            packed, layout, rows = pack_embeddings(output)
+            work.descriptor = (work.key if packed is not None else None, layout, rows)
+            if packed is not None:
+                return packed
+        except Exception as exc:  # noqa: BLE001
+            return self._failed_work(work, exc)
+        return self._empty_encoder_output()
+
+    def _failed_work(self, work: EncoderWork, exc: Exception) -> torch.Tensor:
+        work.error = str(exc) or type(exc).__name__
+        return self._empty_encoder_output()
 
 
 class EncoderIPCConnector(ECExampleConnector):
@@ -350,7 +492,47 @@ def add_encoder_server_args(
     parser.add_argument("--max-num-batched-tokens", type=int, default=default_max_num_batched_tokens)
     parser.add_argument("--ec-transfer-config", type=json.loads)
     parser.add_argument("--hf-overrides", type=json.loads, default={}, help=argparse.SUPPRESS)
+    parser.add_argument("--enforce-eager", action="store_true", help=argparse.SUPPRESS)
     return parser
+
+
+def build_encoder_engine_args(
+    args: Any,
+    transfer: ECTransferConfig,
+    *,
+    model_arch: str,
+    model_stage: str,
+    engine_args_cls: Any = None,
+    **overrides: Any,
+):
+    """Build standard V1 encoder-only ``OmniEngineArgs`` with model-specific overrides."""
+    if engine_args_cls is None:
+        from vllm_omni.engine.arg_utils import OmniEngineArgs
+
+        engine_args_cls = OmniEngineArgs
+    kwargs: dict[str, Any] = {
+        "model": args.model,
+        "revision": args.revision,
+        "model_arch": model_arch,
+        "model_stage": model_stage,
+        "trust_remote_code": args.trust_remote_code,
+        "dtype": args.dtype,
+        "worker_cls": "auto",
+        "ec_transfer_config": transfer,
+        "mm_encoder_only": True,
+        "enforce_eager": args.control_fd is None or bool(getattr(args, "enforce_eager", False)),
+        "enable_prefix_caching": False,
+        "max_num_seqs": args.max_num_seqs,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "max_model_len": args.max_num_batched_tokens,
+        "async_scheduling": False,
+        "distributed_executor_backend": "uni",
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "hf_overrides": dict(getattr(args, "hf_overrides", None) or {}),
+        "mm_processor_cache_gb": 0,
+    }
+    kwargs.update(overrides)
+    return engine_args_cls(**kwargs)
 
 
 def serve_encoder_engine(
