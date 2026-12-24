@@ -57,6 +57,22 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.1631,
+              0.2011
+            ],
+            "mean_e2el_ms": [
+              6586.3752,
+              62761.6576
+            ],
+            "mean_peak_memory_mb": [
+              8747.3059,
+              8014.8813
+            ]
+          }
         }
       },
       {
@@ -91,6 +107,22 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.1526,
+              0.1817
+            ],
+            "mean_e2el_ms": [
+              7011.5161,
+              70394.708
+            ],
+            "mean_peak_memory_mb": [
+              8844.3167,
+              8206.1016
+            ]
+          }
         }
       }
     ]
@@ -152,6 +184,22 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              1.0235,
+              1.2358
+            ],
+            "mean_e2el_ms": [
+              970.8775,
+              10096.3746
+            ],
+            "mean_peak_memory_mb": [
+              32295.9048,
+              32347.125
+            ]
+          }
         }
       },
       {
@@ -186,6 +234,22 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.6611,
+              0.7772
+            ],
+            "mean_e2el_ms": [
+              1514.494,
+              15965.9208
+            ],
+            "mean_peak_memory_mb": [
+              32560.2857,
+              32564.75
+            ]
+          }
         }
       }
     ]
@@ -339,6 +403,22 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.1411,
+              0.1469
+            ],
+            "mean_e2el_ms": [
+              7073.7769,
+              83492.1724
+            ],
+            "mean_peak_memory_mb": [
+              30963.6522,
+              30961.3333
+            ]
+          }
         }
       },
       {
@@ -373,6 +453,22 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.0982,
+              0.1019
+            ],
+            "mean_e2el_ms": [
+              10167.8905,
+              120334.8007
+            ],
+            "mean_peak_memory_mb": [
+              31039.6522,
+              31037.3333
+            ]
+          }
         }
       }
     ]
@@ -428,6 +524,22 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.3942,
+              0.4538
+            ],
+            "mean_e2el_ms": [
+              2534.1083,
+              27085.8314
+            ],
+            "mean_peak_memory_mb": [
+              14864.087,
+              14865.7333
+            ]
+          }
         }
       },
       {
@@ -462,6 +574,22 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.2699,
+              0.307
+            ],
+            "mean_e2el_ms": [
+              3752.8534,
+              39985.9288
+            ],
+            "mean_peak_memory_mb": [
+              14938.9565,
+              14940
+            ]
+          }
         }
       }
     ]
