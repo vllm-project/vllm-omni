@@ -27,6 +27,14 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
     _omni_enum = OmniPlatformEnum.CUDA
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type | None:
+        if torch.version.hip is not None:
+            return None
+        from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
+
+        return CudaVaeTileBackend
+
+    @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
         return "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
 
@@ -399,17 +407,6 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
     @classmethod
     def synchronize(cls) -> None:
         torch.accelerator.synchronize()
-
-    @classmethod
-    def record_device_event(cls) -> torch.Event | None:
-        """Record a device event on the default stream to mark tensor readiness."""
-        try:
-            event = torch.Event()
-            event.record()
-            return event
-        except Exception:
-            logger.warning("Failed to record device event for cross-stream sync")
-            return None
 
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:

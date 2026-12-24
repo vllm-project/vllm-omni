@@ -16,30 +16,28 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
-from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
-from vllm_omni.platforms import current_omni_platform
 
-from .kernels.gemm import dense_bucket_splits
-from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
+from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
+from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
-    GroupedBF16Linear,
+    FinalLayer,
     GroupedW4A8Linear,
     TimestepEmbedding,
     ViduProjections,
     ViduS3BackboneBlock,
     W4A8Linear,
-    move_adaln_to_device,
+    build_vidu_attention,
+    precompute_adaln,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -173,29 +171,19 @@ class ViduS3MoEBackbone(nn.Module):
                 )
                 for i in range(depth)
             )
-            self.final_layer = FinalLayer(hidden, config["video_channels"])
+            self.final_layer = FinalLayer(hidden, config["video_channels"], norm=RMSNorm(hidden, affine=False))
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-        if ascend_fast_mode(self.device):
-            from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
+        prepare_quantized_weights(self, self.device, path=self.path, tp_rank=tp_rank, tp_size=tp_size)
 
-            load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
-            self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}
-            embeddings = tuple(
-                self.timestep_embed(time.reshape(1).to(device=precompute_device, dtype=self.dtype)) for time in times
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+        times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu").tolist()
+        self.timestep_indices = {time: index for index, time in enumerate(times)}
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), times, dtype=self.dtype
+        )
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
-        if backend == "w4a8" and current_omni_platform.is_cuda():
+        self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
+        if backend == "w4a8" and supports_w4a8_int8_expansion(self.device):
             # The video-stream projections are the large dense products; a
             # cuBLAS INT8 product on the expanded weight gives the same bits.
             for block in self.vidu_blocks:
@@ -230,7 +218,7 @@ class ViduS3MoEBackbone(nn.Module):
         bounds the dense products and ``expert_tokens`` the tokens routed to
         the experts; larger shapes still tune on first use.
         """
-        if self.device.type != "cuda":
+        if not supports_w4a8_int8_expansion(self.device):
             return
         dense: dict[tuple[int, int], W4A8Linear] = {}
         grouped: dict[tuple[int, int, int], GroupedW4A8Linear] = {}
@@ -917,6 +905,17 @@ class MoE(nn.Module):
         return reduce_scatter_sequence(paired, paired_counts, self.tp_group)[:local]
 
 
+class GroupedBF16Linear(nn.Module):
+    """Released expert matrices are stored as [expert, input, output] on each TP rank."""
+
+    def __init__(self, experts: int, in_features: int, out_features: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(experts, in_features, out_features, dtype=torch.bfloat16))
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        return grouped_bf16_linear(x, self.weight, routing, gather=gather)
+
+
 class GroupedMLP(nn.Module):
     def __init__(
         self,
@@ -961,7 +960,9 @@ class MLP(nn.Module):
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
         if counts is not None:
             x = gather_sequence(x, counts, self.tp_group)
-        out = self.linear_fc2(F.gelu(self.linear_fc1(x)))
+        hidden = self.linear_fc1(x)
+        fc2 = self.linear_fc2
+        out = fc2.forward_gelu(hidden) if isinstance(fc2, W4A8Linear) else fc2(F.gelu(hidden))
         if self.tp_group is not None:
             if counts is not None:
                 return reduce_scatter_sequence(out, counts, self.tp_group)
@@ -988,19 +989,7 @@ class MoEAttention(nn.Module):
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
-        self._attention = (
-            None
-            if current_omni_platform.is_npu()
-            else Attention(
-                self.heads,
-                self.head_dim,
-                causal=False,
-                softmax_scale=self.head_dim**-0.5,
-                role="vidu_s3.backbone",
-                role_category="self",
-                skip_sequence_parallel=True,
-            )
-        )
+        self._attention = build_vidu_attention(self.heads, self.head_dim, role="vidu_s3.backbone")
         linear = W4A8Linear if quantized else nn.Linear
         self.x_qkv = projections.linear("x_qkv", linear, hidden, 3 * hidden // size, dtype=torch.bfloat16)
         self.x_proj = projections.linear("x_proj", linear, hidden, hidden, dtype=torch.bfloat16)
@@ -1038,13 +1027,6 @@ class MoEAttention(nn.Module):
                 self.a_qkv.tp_partition, self.a_proj.tp_partition = "column", "row"
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
-
-    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """Attention over ``[batch, tokens, heads, head_dim]``."""
-        if q.device.type == "npu" or self._attention is None:
-            out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-            return out.transpose(1, 2)
-        return self._attention(q, k, v)
 
     def avatar(
         self,
@@ -1138,19 +1120,21 @@ class MoEAttention(nn.Module):
                     + identity
                 )
                 # Keep each image's Q quantization boundary, as in RIST2V.
-                outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
+                outputs = [
+                    self._attention(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)
+                ]
                 ref_out = self.x_proj(heads_to_sequence(torch.cat(outputs), ref_counts, self.tp_group).flatten(1))
         video_keys.extend((k, ak, ck))
         video_values.extend((v, av, cv))
         audio_keys.extend((ak, ck))
         audio_values.extend((av, cv))
-        out = self.attend(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
+        out = self._attention(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
         video_out = self.x_proj(heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1))
-        out = self.attend(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
+        out = self._attention(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
         audio_out = reduce_scatter_sequence(self.a_proj(out[0].flatten(1)), audio_counts, self.tp_group)
         caption_out = None
         if self.c_proj is not None and caption_kv is None:
-            out = self.attend(cq[None], ck[None], cv[None])
+            out = self._attention(cq[None], ck[None], cv[None])
             caption_out = reduce_scatter_sequence(self.c_proj(out[0].flatten(1)), caption_counts, self.tp_group)
         return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
 
@@ -1186,10 +1170,10 @@ class MoEAttention(nn.Module):
                 torch.cat(ref_keys),
                 torch.cat(ref_values),
             )
-            out = self.attend(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])
+            out = self._attention(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])
             ref_out = self.x_proj(out[0].flatten(1))
         if self.c_proj is not None:
-            out = self.attend(cq[None], ck[None], cv[None])
+            out = self._attention(cq[None], ck[None], cv[None])
             caption_out = self.c_proj(out[0].flatten(1))
         rk = torch.cat(ref_keys) if ref_keys else ck[:0]
         rv = torch.cat(ref_values) if ref_values else cv[:0]
@@ -1251,12 +1235,12 @@ class MoEAttention(nn.Module):
             kv = torch.cat(keys), torch.cat(values)
             if workspace is not None:
                 workspace["kv"] = kv
-        out = self.attend(q[None], kv[0][None], kv[1][None])
+        out = self._attention(q[None], kv[0][None], kv[1][None])
         del kv
         video_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
         source_out = None
         if source is not None and self.c_proj is not None:
-            out = self.attend(sq[None], sk[None], sv[None])
+            out = self._attention(sq[None], sk[None], sv[None])
             source_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
         return video_out, source_out, (k if cache_sink else normalized_k, v)
 
@@ -1322,22 +1306,6 @@ class MoEBlock(ViduS3BackboneBlock):
             self.a_mlp = MLP(
                 hidden, condition_ffn, tp_group, quantized=quantized, projections=projections.child("a_mlp")
             )
-
-    def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
-        # Each GEMM keeps its single-timestep row shape; tables are runtime activations.
-        self.register_buffer(
-            "x_modulation",
-            torch.stack([torch.cat(self.x_adamod(time), dim=0) for time in times]),
-            persistent=False,
-        )
-        self.register_buffer("c_modulation", torch.cat(self.c_adamod(times[0]), dim=0), persistent=False)
-        if self.a_adamod is not None:
-            self.register_buffer(
-                "a_modulation",
-                torch.cat(self.a_adamod(times[0]), dim=0),
-                persistent=False,
-            )
-        self.x_adamod = self.c_adamod = self.a_adamod = None
 
     def avatar(
         self,
@@ -1448,22 +1416,3 @@ class MoEBlock(ViduS3BackboneBlock):
             video = video + self.norm(x_out) * xmg
             source = source + self.norm(s_out) * smg
         return video, source, current
-
-
-class FinalLayer(nn.Module):
-    def __init__(self, hidden: int, video_channels: int):
-        super().__init__()
-        self.norm = RMSNorm(hidden, affine=False)
-        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=torch.bfloat16))
-        self.linear = nn.Linear(hidden, video_channels, dtype=torch.bfloat16)
-
-    def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
-        self.register_buffer(
-            "scale",
-            torch.cat([1 + self.adaln_modulation(time) for time in times]),
-            persistent=False,
-        )
-        self.adaln_modulation = None
-
-    def forward(self, x: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(x) * self.scale[step])

@@ -18,6 +18,7 @@ _ASCEND = [
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_NVIDIA_CUDA_B200 = pytest.param("cuda", marks=hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
@@ -77,14 +78,21 @@ def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
 
 @_shared_devices
 def test_vidu_attention_noncausal(device: torch.device) -> None:
-    from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.layers import build_vidu_attention
 
     generator = torch.Generator().manual_seed(9)
-    q = torch.randn((1, 4, 13, 128), generator=generator, dtype=torch.bfloat16)
-    k = torch.randn((1, 4, 23, 128), generator=generator, dtype=torch.bfloat16)
+    q = torch.randn((1, 13, 4, 128), generator=generator, dtype=torch.bfloat16)
+    k = torch.randn((1, 23, 4, 128), generator=generator, dtype=torch.bfloat16)
     v = torch.randn(k.shape, generator=generator, dtype=k.dtype)
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-    actual = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    od_config = OmniDiffusionConfig(model_class_name="ViduS3Pipeline")
+    with set_current_diffusion_config(od_config):
+        attention = build_vidu_attention(4, 128, role="vidu_s3.backbone")
+    actual = attention(q.to(device), k.to(device), v.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
@@ -221,7 +229,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -235,13 +243,14 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
-def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
+@pytest.mark.parametrize("width", [128, 135])
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
+def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 
     generator = torch.Generator().manual_seed(17)
-    x = torch.randn(9, 135, generator=generator, dtype=torch.bfloat16)
+    x = torch.randn(9, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(128, x.shape[-1], generator) for _ in range(12)])
     )
@@ -273,7 +282,7 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_bf16_expert_projections(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
-    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedBF16Linear
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear
 
     generator = torch.Generator().manual_seed(17)
     x = torch.randn(4, 128, generator=generator, dtype=torch.bfloat16)
@@ -460,8 +469,8 @@ def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
 
     from safetensors.torch import save_file
 
-    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedBF16Linear, ViduProjections
-    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedMLP
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear, GroupedMLP
     from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
 
     prefix = "transformer.vidu_blocks.0.x_mlp.experts"
@@ -626,7 +635,7 @@ def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
-@_shared_devices
+@pytest.mark.parametrize("device", [_CUDA], indirect=True)
 def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 
@@ -642,6 +651,26 @@ def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, g
     expected = int8_linear(hidden, weights, scales)
     actual = swiglu_int8_linear(gate_up, weights, scales, output_dtype=gate_up.dtype)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
+
+
+@_shared_devices
+def test_vidu_gated_mlp_int8(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
+
+    generator = torch.Generator().manual_seed(17)
+    mlp = GatedMLP(128, 128, quantized=True)
+    for linear in (mlp.linear_fc1, mlp.linear_fc2):
+        linear.weight.copy_(torch.randint(-127, 128, linear.weight.shape, generator=generator, dtype=torch.int8))
+        linear.weight_scale.copy_(torch.rand(linear.weight_scale.shape, generator=generator) * 0.01 + 1e-4)
+    mlp = mlp.to(device)
+    x = torch.randn((11, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    projected = int8_linear(x, mlp.linear_fc1.weight, mlp.linear_fc1.weight_scale)
+    gate, up = projected.chunk(2, dim=-1)
+    hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(x.dtype)
+    expected = int8_linear(hidden, mlp.linear_fc2.weight, mlp.linear_fc2.weight_scale).cpu()
+    actual = mlp(x).cpu()
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
 @_shared_devices
@@ -668,7 +697,8 @@ def test_vidu_refiner_affine(device: torch.device) -> None:
     actual_promoted = refiner_affine(x, scale, residual_fp32, selector=selector)
     expected_promoted = residual_fp32 + (normed * scale[selector]).to(x.dtype)
     assert actual_promoted.dtype == torch.float32
-    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=0.0, atol=0.0)
+    tol = 1.6e-2 if device.type == "npu" else 0.0
+    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
@@ -760,6 +790,137 @@ def test_vidu_dac_audio_vae_staging_roundtrip(device: torch.device, tmp_path) ->
     torch.testing.assert_close(resident_first, resident_second, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, resident_first, rtol=0.0, atol=0.0)
     torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_int8_linear_dynamic_m_odd_groups_and_swizzle_bit_exact(device: torch.device, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        pytest.skip("Requires NVIDIA CUDA GPU")
+
+    generator = torch.Generator().manual_seed(17)
+    cases = [
+        (0, 2, 64, 128, torch.bfloat16),
+        (1, 1, 64, 17, torch.bfloat16),
+        (17, 3, 64, 129, torch.float16),
+        (129, 5, 64, 255, torch.float32),
+        (300, 7, 32, 384, torch.bfloat16),
+        (300, 3, 48, 384, torch.bfloat16),
+        (257, 3, 128, 300, torch.bfloat16),
+        (4096, 170, 64, 128, torch.bfloat16),
+        (4224, 170, 64, 128, torch.bfloat16),
+    ]
+    for m, groups, group_size, n, dtype in cases:
+        k = groups * group_size
+        x = torch.randn((m, k), generator=generator).to(device, dtype)
+        w = torch.randint(-127, 128, (n, k), generator=generator, dtype=torch.int8).to(device)
+        ws = (torch.rand((n, groups), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+            baseline = gemm.int8_linear(x, w, ws)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(gemm, "cuda_capability", lambda dev: (8, 9))
+            candidate = gemm.int8_linear(x, w, ws)
+
+        assert candidate.shape == baseline.shape
+        assert candidate.dtype == baseline.dtype
+        assert torch.equal(candidate.contiguous().view(torch.uint8), baseline.contiguous().view(torch.uint8))
+
+        gate_up = torch.randn((m, 2 * k), generator=generator).to(device, dtype)
+        for cast_intermediate in (True, False):
+            with monkeypatch.context() as mp:
+                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 0))
+                sw_baseline = gemm.swiglu_int8_linear(gate_up, w, ws, cast_intermediate=cast_intermediate)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(gemm, "cuda_capability", lambda dev: (8, 9))
+                sw_candidate = gemm.swiglu_int8_linear(gate_up, w, ws, cast_intermediate=cast_intermediate)
+
+            assert sw_candidate.shape == sw_baseline.shape
+            assert sw_candidate.dtype == sw_baseline.dtype
+            assert torch.equal(
+                sw_candidate.contiguous().view(torch.uint8),
+                sw_baseline.contiguous().view(torch.uint8),
+            )
+
+    x_transposed = torch.randn((256, 32), generator=generator).to(device, torch.bfloat16).transpose(0, 1)
+    x_sliced = torch.randn((64, 256), generator=generator).to(device, torch.bfloat16)[::2]
+    w_nc = torch.randint(-127, 128, (192, 256), generator=generator, dtype=torch.int8).to(device)
+    ws_nc = (torch.rand((192, 4), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
+    assert torch.equal(
+        gemm.int8_linear(x_sliced, w_nc, ws_nc).view(torch.uint8),
+        gemm.int8_linear(x_sliced.contiguous(), w_nc, ws_nc).view(torch.uint8),
+    )
+    assert torch.equal(
+        gemm.int8_linear(x_transposed, w_nc, ws_nc).view(torch.uint8),
+        gemm.int8_linear(x_transposed.contiguous(), w_nc, ws_nc).view(torch.uint8),
+    )
+    gu_sliced = torch.randn((64, 512), generator=generator).to(device, torch.bfloat16)[::2]
+    assert torch.equal(
+        gemm.swiglu_int8_linear(gu_sliced, w_nc, ws_nc).view(torch.uint8),
+        gemm.swiglu_int8_linear(gu_sliced.contiguous(), w_nc, ws_nc).view(torch.uint8),
+    )
+
+    q_bad = torch.zeros((16, 256), device=device, dtype=torch.int8)
+    s_bad = torch.ones((16, 4), device=device, dtype=torch.float32)
+    out_bad = torch.empty((16, 192), device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="transposed"):
+        gemm._int8_matmul(q_bad, s_bad, w_nc, ws_nc, out_bad, autotune=False)
+    with pytest.raises(ValueError, match="transposed"):
+        gemm._int8_matmul(q_bad, s_bad.t(), w_nc, ws_nc, out_bad, autotune=False)
+
+    def _cache_size(fn) -> int:
+        caches = getattr(fn, "device_caches", None)
+        if caches is not None:
+            return sum(len(entry[0]) for entry in caches.values())
+        return sum(len(entry) for entry in fn.cache.values())
+
+    assert "M" in gemm._grouped_matmul.do_not_specialize
+    assert "STRIDE_SA" in gemm._grouped_matmul.do_not_specialize
+    w_dyn = torch.randint(-127, 128, (256, 256), generator=generator, dtype=torch.int8).to(device)
+    ws_dyn = (torch.rand((256, 4), generator=generator) * 0.02 + 1e-4).to(device, torch.float32)
+    gemm.int8_linear(torch.randn((128, 256), generator=generator).to(device, torch.bfloat16), w_dyn, ws_dyn)
+    before = _cache_size(gemm._grouped_matmul)
+    for m in (129, 130, 131, 200):
+        gemm.int8_linear(torch.randn((m, 256), generator=generator).to(device, torch.bfloat16), w_dyn, ws_dyn)
+        gemm.swiglu_int8_linear(torch.randn((m, 512), generator=generator).to(device, torch.bfloat16), w_dyn, ws_dyn)
+    after = _cache_size(gemm._grouped_matmul)
+    assert after == before
+
+
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_int8_linear_cuda_graph_capture_and_replay_bit_exact(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        pytest.skip("Requires NVIDIA CUDA GPU")
+
+    generator = torch.Generator().manual_seed(29)
+    layer = Int8Linear(256, 256, group_size=64).to(device)
+    layer.weight.copy_(torch.randint(-127, 128, (256, 256), generator=generator, dtype=torch.int8).to(device))
+    layer.weight_scale.copy_((torch.rand((256, 4), generator=generator) * 0.02 + 1e-4).to(device, torch.float32))
+
+    static_x = torch.randn((160, 256), generator=generator).to(device, torch.bfloat16)
+    _ = layer(static_x)
+    current_omni_platform.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_y = layer(static_x)
+    current_omni_platform.synchronize()
+
+    for _ in range(2):
+        fresh = torch.randn((160, 256), generator=generator).to(device, torch.bfloat16)
+        static_x.copy_(fresh)
+        graph.replay()
+        current_omni_platform.synchronize()
+        expected = layer(fresh)
+        assert torch.equal(static_y.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 
 @pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)

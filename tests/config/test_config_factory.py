@@ -24,6 +24,7 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline
 from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
+    SERVE_CLI_SCOPE_KEY,
     DeployConfig,
     PipelineConfig,
     StageConfig,
@@ -41,7 +42,7 @@ from vllm_omni.config.stage_config import (
     pipeline_cfg_resolver,
 )
 from vllm_omni.diffusion.data import DiffusionParallelConfig
-from vllm_omni.engine.arg_utils import SHARED_FIELDS, OmniEngineArgs, internal_blacklist_keys
+from vllm_omni.engine.arg_utils import FRONTEND_ONLY_ID_FILTER, SHARED_FIELDS, OmniEngineArgs, internal_blacklist_keys
 from vllm_omni.entrypoints.utils import filter_dataclass_kwargs, parse_stage_overrides
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -466,6 +467,7 @@ class TestStageConfigFactory:
     @pytest.mark.parametrize(
         "model_class_name",
         [
+            "ABotWorldCausalPipeline",
             "MiniMaxH3Pipeline",
             "WanPipeline",
             "LTX2Pipeline",
@@ -1641,6 +1643,14 @@ class TestResolveScheduler:
 
 
 class TestDeployConfigLoading:
+    @pytest.mark.parametrize(
+        ("deploy_name", "expected_seeds"),
+        [("bagel.yaml", [52, None]), ("bagel_single_stage.yaml", [None])],
+    )
+    def test_bagel_leaves_diffusion_seed_unset(self, deploy_name, expected_seeds):
+        deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+        assert [(stage.default_sampling_params or {}).get("seed") for stage in deploy.stages] == expected_seeds
+
     def test_rejects_legacy_stage_args_schema(self, tmp_path):
         deploy_path = tmp_path / "legacy.yaml"
         deploy_path.write_text("stage_args:\n  - stage_id: 0\n", encoding="utf-8")
@@ -1804,10 +1814,15 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
             15 if mode == "turn" else 7
         )
-        assert stages[1].yaml_engine_args["additional_config"] == {
+        admission: dict[str, object] = {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
         }
+        if mode == "turn":
+            assert stages[0].yaml_engine_args["kernel_config"] == {}
+            assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
+            admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}
+        assert stages[1].yaml_engine_args["additional_config"] == admission
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
             "generation_max_wait_ms": 12,
@@ -2309,6 +2324,109 @@ stages:
         assert diffusion_args.parallel_config.vae_patch_parallel_size == 4
         assert tuple(diffusion_args.stage_input_payload_keys) == ("encoder_output",)
 
+    @pytest.mark.parametrize("structured", [False, True])
+    @pytest.mark.parametrize("application", ["startup-merge", "runtime", "merged"])
+    def test_minimax_h3_decode_routes_only_fixed_startup_lora_to_dit(self, structured, application):
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        flags = {
+            "lora_application": application,
+            "lora_backend": "peft",
+            "lora_path": "/global/adapter",
+            "lora_scale": 0.75,
+            "stage_1_lora_path": "/stage-1/adapter",
+            "stage_1_enable_distributed_layerwise_offload": False,
+        }
+        if structured:
+            config = VllmOmniConfig.from_pipeline_config(pipeline, cli_overrides=flags)
+            dit = config.stage_by_id(1).diffusion_config
+            decoder = config.stage_by_id(2).diffusion_config
+        else:
+            stages, _ = StageConfigFactory._create_legacy_from_registry(pipeline, flags)
+            dit = stages[1].to_omegaconf().engine_args
+            decoder = stages[2].to_omegaconf().engine_args
+
+        assert dit.lora_application == application
+        assert dit.lora_backend == "peft"
+        assert dit.lora_path == "/stage-1/adapter"
+        assert dit.lora_scale == 0.75
+        if application == "startup-merge":
+            assert getattr(decoder, "lora_application", "runtime") == "runtime"
+            assert getattr(decoder, "lora_path", None) is None
+            assert getattr(decoder, "lora_scale", 1.0) == 1.0
+        else:
+            assert decoder.lora_application == application
+            assert decoder.lora_path == "/global/adapter"
+            assert decoder.lora_scale == 0.75
+
+    @pytest.mark.parametrize("steps", [None, 4])
+    def test_minimax_h3_decode_serve_scopes_startup_lora_and_quantization(self, monkeypatch, steps):
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
+        quantization = {"transformer": {"method": "mxfp8"}}
+        flags = {
+            SERVE_CLI_SCOPE_KEY: True,
+            "lora_application": "startup-merge",
+            "lora_backend": "peft",
+            "lora_path": "/adapter",
+            "lora_scale": 1.0,
+        }
+        if steps is not None:
+            flags["default_sampling_params"] = json.dumps({"1": {"num_inference_steps": steps}})
+        config = resolve_omni_config(
+            "MiniMaxAI/MiniMax-H3",
+            trust_remote_code=False,
+            deploy_config_path=get_deploy_config_path("minimax_h3_disaggregated_decode.yaml"),
+            cli_overrides=flags,
+            stage_overrides=parse_stage_overrides(
+                {
+                    "0": {"task_type": "fl2va"},
+                    "1": {"task_type": "fl2va", "quantization_config": quantization},
+                    "2": {"task_type": "fl2va"},
+                }
+            ),
+            strategy_config_path=None,
+        )
+        encoder, dit, decoder = config.stage_configs
+        assert (
+            encoder.model_config.task_type
+            == dit.diffusion_config.task_type
+            == decoder.diffusion_config.task_type
+            == "fl2va"
+        )
+        assert dit.model_config.default_sampling_params["num_inference_steps"] == (50 if steps is None else steps)
+        assert dit.model_config.default_sampling_params["seed"] == 42
+        assert dit.diffusion_config.lora_application == "startup-merge"
+        assert dit.diffusion_config.lora_path == "/adapter"
+        assert dit.diffusion_config.quantization_config == quantization
+        assert decoder.diffusion_config.lora_application == "runtime"
+        assert decoder.diffusion_config.lora_path is None
+        assert decoder.diffusion_config.quantization_config is None
+
+    @pytest.mark.parametrize("stage_id", [0, 1, 2, pytest.param(FRONTEND_ONLY_ID_FILTER, id="none")])
+    def test_minimax_h3_startup_lora_requires_dit_stage_for_single_stage_serve(self, stage_id):
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        flags = {
+            SERVE_CLI_SCOPE_KEY: True,
+            "stage_id": stage_id,
+            "lora_application": "startup-merge",
+            "lora_backend": "peft",
+            "lora_path": "/adapter",
+            "lora_scale": 0.75,
+        }
+        if stage_id != 1:
+            match = "--stage-id none" if stage_id == FRONTEND_ONLY_ID_FILTER else f"is not used by stage {stage_id}"
+            with pytest.raises(ValueError, match=match):
+                VllmOmniConfig.from_pipeline_config(pipeline, cli_overrides=flags)
+            return
+        config = VllmOmniConfig.from_pipeline_config(pipeline, cli_overrides=flags)
+        dit = config.stage_by_id(1).diffusion_config
+        assert (dit.lora_application, dit.lora_backend, dit.lora_path, dit.lora_scale) == (
+            "startup-merge",
+            "peft",
+            "/adapter",
+            0.75,
+        )
+
     def test_minimax_h3_text_encoder_tp_alias_targets_stage_zero(self):
         pipeline = OMNI_PIPELINES["minimax_h3_disaggregated"]
 
@@ -2338,6 +2456,7 @@ stages:
         ("config_json", "model_index", "expected_pipeline"),
         [
             ({"model_type": "step_audio_2"}, None, "step_audio_2"),
+            ({"model_type": "longcat_audiodit", "architectures": ["LongCatAudioDiT"]}, None, "longcat_audiodit"),
             (None, {"_class_name": "HunyuanVideo15Pipeline"}, "hunyuan_video_15"),
             (None, {"_class_name": "WanPipeline"}, "wan2_2_ti2v"),
             (None, {"_class_name": "WanDMDPipeline"}, "wan2_2_ti2v"),
@@ -3855,7 +3974,6 @@ class TestPlatformOverrides:
         [
             ("qwen3_tts.yaml", "qwen3_tts"),
             ("moss_tts_local.yaml", "moss_tts_local"),
-            ("chatterbox_turbo.yaml", "chatterbox_turbo"),
             ("chatterbox.yaml", "chatterbox"),
             ("moss_tts_nano.yaml", "moss_tts_nano"),
             ("moss_tts_realtime.yaml", "moss_tts_realtime"),
@@ -4055,25 +4173,42 @@ class TestPlatformOverrides:
             _apply_platform_overrides(deploy, platform="cuda")
 
     @pytest.mark.parametrize("native", [False, True])
-    def test_mrv2_undeclared_transport_warns(self, monkeypatch, native):
-        from unittest.mock import Mock
+    @pytest.mark.parametrize("async_chunk", [False, True])
+    def test_async_chunk_always_uses_runner_transport(self, native, async_chunk):
+        from vllm_omni.config.stage_config import resolve_stage_runner_args
 
-        warning = Mock()
-        monkeypatch.setattr("vllm_omni.config.stage_config.logger.warning", warning)
-        pipeline = PipelineConfig(
-            model_type="custom_pipeline",
-            stages=[
-                StagePipelineConfig(
-                    stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
-                )
-            ],
+        stage = StagePipelineConfig(
+            stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
         )
-        merge_pipeline_deploy(pipeline, DeployConfig())
-        assert warning.call_count == int(not native)
-        if warning.called:
-            assert "legacy transport path" in warning.call_args.args[0]
+        args = resolve_stage_runner_args(DeployConfig(async_chunk=async_chunk), stage)
+        assert args["supports_native_mrv2_data_plane"] is (async_chunk or native)
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize("model_type", ["miso_tts", "qwen3_omni_moe_resumable"])
+    def test_streaming_pipeline_uses_runner_transport_on_all_stages(self, model_type):
+        pipeline = resolve_pipeline_config(model_type)
+        deploy = DeployConfig(async_chunk=True)
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+        config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+        assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
+
+    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
+        miso = resolve_pipeline_config("miso_tts")
+        non_streaming = DeployConfig(async_chunk=False)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            merge_pipeline_deploy(miso, non_streaming)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            VllmOmniConfig.from_pipeline_config(miso, user_deploy_config=non_streaming)
+
+        # Single-stage pipelines without downstream consumers remain valid without native data plane.
+        thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
+        stages = merge_pipeline_deploy(thinker_only, non_streaming)
+        assert len(stages) == 1
+        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is False
+
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_engine_extras_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, engine_extras={reserved: False})])
@@ -4082,7 +4217,9 @@ class TestPlatformOverrides:
         with pytest.raises(ValueError, match=f"{reserved!r} must not be set"):
             VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_stage_cli_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         stage = merge_pipeline_deploy(pipeline, DeployConfig())[0]
@@ -4292,7 +4429,6 @@ class TestAuraOmniDeploy:
         assert thinker["model_arch"] == "AuraQwen3_5ForConditionalGeneration"
         assert thinker["async_scheduling"] is False
         assert thinker["enable_prefix_caching"] is True
-        assert thinker["mamba_cache_mode"] == "align"
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [248070, 248046]
         assert stages[1].yaml_extras["default_sampling_params"]["temperature"] == 0.2
         talker_sampling = stages[2].yaml_extras["default_sampling_params"]

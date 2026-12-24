@@ -100,6 +100,10 @@ class InteractionCoordinator:
         """
         if not parts:
             raise ValueError("interaction event requires prompt and/or multi_modal_data")
+        modalities = [modality for modality, _ in parts]
+        repeated = sorted({modality for modality in modalities if modalities.count(modality) > 1})
+        if repeated:
+            raise ValueError(f"interaction event carries more than one part for modality {repeated[0]!r}")
 
         # Reconcile rank-local samples so USP/SP shards share one arrival time.
         received_at = synchronized_monotonic_time(received_at)
