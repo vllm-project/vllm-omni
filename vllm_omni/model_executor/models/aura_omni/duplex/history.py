@@ -10,11 +10,6 @@ from threading import Lock
 
 import regex as re
 
-# Native gateway trims after the new user message is in context and before
-# inference (AURA_demo-main/gateway/actor.py _trim_video_context). Crossing 45
-# video messages drops the oldest 30, so the prompt holds 16, not 46.
-# Empty user + <|silent|> after the strip is dropped as a pair.
-# Message-count trim runs only in that same step (Native default 999 rounds).
 _MAX_VIDEO_ROUNDS = 45
 _VIDEO_ROUNDS_TO_REMOVE = 30
 _MAX_CONVERSATION_ROUNDS = 999
@@ -60,6 +55,11 @@ class SessionHistory:
     messages: list[dict[str, object]] = field(default_factory=list)
     pending_user: str | None = None
     pending_video: object | None = None
+
+    def set_video_limit(self, limit: int) -> None:
+        """Keep the native retention policy within the Stage 1 processor budget."""
+        self.max_video_rounds = min(_MAX_VIDEO_ROUNDS, limit)
+        self.video_rounds_to_remove = _VIDEO_ROUNDS_TO_REMOVE if limit >= _MAX_VIDEO_ROUNDS else max(1, limit // 2)
 
     def render_prefix(self, *, think_prefix: bool = False) -> str:
         """ChatML prefix for the next Stage1 turn.
@@ -112,8 +112,6 @@ class SessionHistory:
     def begin_user_turn(self, transcript: str, video: object | None = None) -> None:
         self.pending_user = transcript.strip()
         self.pending_video = video
-        # The pending clip is the newest video. Trim before render_prefix so
-        # this turn's prompt never contains the 46th clip.
         self.prune()
 
     def append_tool_response(self, output: str) -> None:
@@ -147,8 +145,8 @@ class SessionHistory:
     def prune(self) -> None:
         """Drop oldest silent videos on overflow, and always cap message pairs.
 
-        Video pixels follow the gateway: once stored clips plus the pending clip
-        pass 45, the oldest 30 lose pixels and empty silent pairs are removed.
+        Count the pending clip before rendering the prompt so even the
+        overflow turn stays within the video budget.
         The 999-round message cap applies on every prune, including text-only
         sessions that never overflow the video budget.
         """

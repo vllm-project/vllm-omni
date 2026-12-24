@@ -32,6 +32,7 @@ def _reference(vae, latents: torch.Tensor) -> torch.Tensor:
     return torch.cat(outputs)
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -95,6 +96,7 @@ def test_step_decode_matches_streaming_reference(graphs):
         assert (got - want).abs().max().item() <= tolerance
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -146,6 +148,7 @@ def test_invalid_step_rows_keep_kv_length_and_resume(graphs):
         positions = expected
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -154,7 +157,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
     from tests.model_executor.models.ming3_tts.test_ming3_model_state import _batch
     from vllm_omni.model_executor.models.ming3_tts.model_state import Ming3ModelState
     from vllm_omni.model_executor.models.ming3_tts.step_vae_decoder import StepVAEDecoder
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_tensor
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_tensor
 
     vae = _vae(packed=True).cuda().bfloat16()
     serial, side = [StepVAEDecoder(vae.decoder, max_slots=4, kv_block_size=16, ring_blocks=2) for _ in range(2)]
@@ -237,6 +240,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
     torch.testing.assert_close(state._vae_positions.cpu(), torch.from_numpy(positions))
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_side_stream_exception_restores_caller_stream(monkeypatch):

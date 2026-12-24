@@ -11,8 +11,11 @@ latent block per request while retaining model state across requests. The
 generic runtime owns identity, event ordering, session lifecycle, routing, and
 KV allocation. A model adapter owns model-specific controls and conditioning.
 
-LingBot World v2 is the first single-KV-branch integration. DreamZero uses the
-same runner capability with two logical CFG branches.
+Hy-NoMaS and Cosmos3 Nano use this tick path for explicit cross-request
+sessions. DreamZero uses the same runner capability with two logical CFG
+branches. LingBot World v2 no longer uses ticks: it runs on the same runner
+through step execution, where one request covers the whole rollout (see the
+[LingBot World 2.0 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md)).
 
 See the [KV backend and compute-member contract](ar_diffusion_kv_backends.md)
 for the storage-independent interfaces beneath the existing Session layer.
@@ -75,10 +78,11 @@ therefore does not require a private entrypoint override.
    `bind_ar_diffusion_state()` exposes it to the pipeline only for the duration
    of `execute_model()`.
 6. The model pipeline validates the tick and generates exactly one latent
-   block. LingBot interprets camera controls in
-   `LingBotCameraControlReducer` and
-   `LingBotWorldCausalDMDPipeline.forward()`; the generic runtime does not parse
-   camera or action schemas.
+   block. Cosmos3 Nano, for example, interprets action controls in
+   `parse_cosmos3_nano_sim_bimanual_tick()` and
+   `Cosmos3NanoSimBimanualPipeline`, and Hy-NoMaS consumes typed ticks in
+   `HyNomasPipeline`; the generic runtime does not parse camera or action
+   schemas.
 7. The pipeline returns one `DiffusionOutput` with the generated payload and a
    mapping under `metadata["ar_diffusion"]`, serialized from
    `vllm_omni.diffusion.data.ARDiffusionChunkMetadata`.
@@ -238,13 +242,17 @@ The generic runtime transports controls as opaque
 and reduce those values. This keeps target/velocity, key state, pose,
 intrinsics, and other model-specific conventions out of the session protocol.
 
-For LingBot World v2:
+LingBot World v2 uses the runner through step execution rather than ticks:
 
-- `lingbot_world/actions.py` parses key-state and trajectory controls;
+- `lingbot_world/actions.py` parses request-scoped WASD `camera_action_script`s
+  and integrates them into camera trajectories;
 - `lingbot_world/camera.py` loads or constructs camera trajectories and Plücker embeddings;
 - `lingbot_world/transformer.py` implements checkpoint-compatible causal attention; and
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
-  produces one block plus the standard metadata envelope.
+  produces one block per step-execution chunk plus the standard metadata envelope.
+
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
 
 ## Ulysses sequence parallelism
 
@@ -264,12 +272,47 @@ uses each shard's global token offset, including shards that split a frame. Only
 `ulysses_mode="strict"` is supported; `advanced_uaa`, Ring, and AllGather-KV modes
 remain unsupported for this model.
 
+### LingBot SM90 serving profile
+
+`lingbot_world_v2_stepwise.yaml` selects eager BF16 with one visible GPU.
+The same file enables `lingbot_sp_fast_path` for two or four visible SM90 GPUs
+with SageAttention and Gluon. CI pins `lingbot_profile` in the stage overrides
+so the runtime, accuracy capture and benchmark metadata use the same settings.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to eager BF16 if the NVML capability lookup
+fails or FlashAttention resolves to FA2. An SM90 profile requires FA3 or FA4
+and effective 160-token KV pages at startup. It fails with an explicit error if
+either is incompatible, instead of reducing the page size or changing profile.
+
+The optimized implementation uses Ulysses. It exchanges quantized hidden tokens before
+projecting each rank's QKV heads. The cache manager still owns the original
+BF16 pages and selects the full visible window. The compiled attention operator
+receives the valid length separately from capacity. The two steady layouts
+(28,088 and 28,096 tokens) use temporary SageAttention operands. Window growth
+uses standard paged attention. Four probes precede the clean writeback.
+
+The session owns up to four camera projection entries. All ranks must agree
+on a bitwise match of the local camera tokens. Rotary tables remain specific
+to the current frame offset. The first VAE decode initializes the temporal
+history one latent at a time. Later calls decode all three latents together
+and retain the causal history. All ranks participate in the spatial collectives
+before rank zero sends the RGB chunk through the local result queue.
+See the [SM90 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-sm90-serving)
+for constraints and dependencies.
+
 ## NPU host lengths
 
 On NPU, LingBot passes the singleton forward's valid query and KV lengths
 from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
+
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
 
 ## Non-goals
 
@@ -319,8 +362,8 @@ CPU contract tests cover:
 - capacity expansion under a tuned fraction;
 - DreamZero model-owned state accounting;
 - runner session reuse, reset, close, LRU eviction, and forward cleanup; and
-- LingBot model registration, imports, camera/action reduction, and one-block
-  output metadata.
+- LingBot model registration, imports, camera action scripts, and stepwise
+  chunk metadata.
 
 GPU validation must additionally exercise real model loading, action input,
 prompt switching, rolling-window replacement, reset, close, finite output

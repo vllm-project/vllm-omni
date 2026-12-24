@@ -23,6 +23,8 @@ policy_server_config:
   needs_stereo_camera: false
   needs_session_id: true
   action_space: joint_position
+  action_horizon: 24
+  action_dim: 8
 ```
 
 Without this configuration, the WebSocket returns `Robot policy not available`
@@ -195,9 +197,9 @@ can declare the output layout and action semantics known for the loaded policy:
 Phase 1 contract, not required fields from the RFC. Missing shape capabilities
 do not cause serving to invent a horizon or dimension. Configured capabilities
 should agree with the loaded checkpoint; model loading remains responsible for
-that check, as GR00T already does. Serving checks actual outputs against the
-advertised constraints, but cannot establish that a configuration describes
-the checkpoint correctly before inference.
+that check, as GR00T, π0.5, Praxis-1 and DreamZero do. Serving checks actual
+outputs against the advertised constraints, but cannot establish that a
+configuration describes the checkpoint correctly before inference.
 
 Control interval/frequency may also be advertised as policy-specific
 capabilities. Phase 1 does not require them, infer them from H, or define an

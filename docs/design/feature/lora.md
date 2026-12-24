@@ -85,12 +85,40 @@ that implement it.
 ## Diffusion stages
 
 Diffusion LoRA options are fields of `OmniDiffusionConfig`: `lora_path`,
-`lora_scale`, `lora_backend` (`peft` or `distill`) and `max_cpu_loras`. The
-PEFT backend caches adapters and activates the request's selected adapters;
-the distill backend fuses weights once at initialization. See
-the [Diffusion LoRA guide](../../user_guide/diffusion/lora.md) for formats,
+`lora_scale`, `lora_backend` (`peft` or `distill`), `enable_moe_lora`, and
+`max_cpu_loras`. The PEFT backend caches adapters and activates the request's
+selected adapters; the distill backend fuses weights once at initialization.
+MoE expert LoRA is opt-in via startup `lora_path` or
+`enable_moe_lora` so base-model MoE kernel selection stays native by default.
+`--no-enable-moe-lora` overrides a stage YAML opt-in. On XPU the flag alone
+does not install expert LoRA; a startup adapter is required.
+See the [Diffusion LoRA guide](../../user_guide/diffusion/lora.md) for formats,
 supported pipelines and checkpoint name mapping
 ([#8001](https://github.com/vllm-project/vllm-omni/issues/8001)).
+
+Before loading either a file-backed or tensor-backed diffusion adapter, the
+manager calls an optional pipeline `_validate_diffusion_lora_load()` hook.
+A rejection happens before parsing, cache eviction or weight changes. H3 uses
+this to enforce offline merging for a transformer checkpoint override,
+serialized MXFP4, fake MXFP4 and native C7 on either DiT. Pipelines without
+the hook retain their existing behavior.
+
+### Fixed startup fusion
+
+MiniMax-H3 `startup-merge` normalizes one PEFT, LightX2V Turbo, Pika Flex Turbo, or FlashGen adapter
+against the original floating checkpoint, then fuses its delta in FP32 before
+the existing TP and online quantization loaders. The Ascend path keeps the
+fused matrix on the layer's load device and restores the matmul precision policy
+after a bounded update. All targets must be consumed.
+
+The fixed adapter preserves its sampling contract for every request. Split
+pipelines route startup options to the DiT stage. Request-mode DLO uses the
+ordinary loader to materialize fused weights, and original-checkpoint AdaLN
+sidecars are skipped. See the
+[LoRA guide](../../user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3)
+for supported inputs and deployment constraints.
+
+### Runtime adapter composition
 
 Runtime PEFT adapters may be composed into one rank-sum adapter. Before
 composition, the manager calls an optional pipeline
@@ -98,8 +126,8 @@ composition, the manager calls an optional pipeline
 immediately after loading or cache lookup. A pipeline may reject a source
 before another transient load prunes its metadata or any weights are composed.
 MiniMax-H3 uses this hook to reject FlashGen native stacks; those adapters also
-reject merged application during metadata loading because their sampling
-contract depends on runtime activation. See
+reject `merged` application during metadata loading because it cannot enforce
+their sampling contract. See
 [adapter-declared schedules](../../user_guide/diffusion/lora.md#minimax-h3-adapter-declared-schedules).
 
 ## Merged LoRA mode

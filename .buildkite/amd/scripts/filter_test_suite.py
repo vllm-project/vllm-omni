@@ -117,6 +117,45 @@ def _prune_to_labels(doc: dict[str, Any], labels: set[str]) -> dict[str, Any]:
     return {**doc, "steps": walk(steps)}
 
 
+def _step_keys(entries: list[Any]) -> set[str]:
+    """Collect step keys across nested groups."""
+    keys: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, dict):
+            if isinstance(entry.get("key"), str):
+                keys.add(entry["key"])
+            keys |= _step_keys(entry.get("steps") or [])
+    return keys
+
+
+def _drop_filtered_dependencies(filtered: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """Point a step back at the image build when filtering removed the step it waits for."""
+    dropped = _step_keys(source["steps"]) - _step_keys(filtered["steps"])
+
+    def is_dropped(item: Any) -> bool:
+        step = item.get("step") if isinstance(item, dict) else item
+        return isinstance(step, str) and step in dropped
+
+    def walk(entries: list[Any]) -> list[Any]:
+        kept: list[Any] = []
+        for entry in entries:
+            dependency = entry.get("depends_on") if isinstance(entry, dict) else None
+            items = dependency if isinstance(dependency, list) else [dependency]
+            if any(is_dropped(item) for item in items):
+                remaining = [item for item in items if not is_dropped(item)]
+                if isinstance(dependency, list) and remaining:
+                    entry = {**entry, "depends_on": remaining}
+                else:
+                    entry = {key: value for key, value in entry.items() if key != "allow_dependency_failure"}
+                    entry["depends_on"] = "amd-build"
+            if isinstance(entry, dict) and "steps" in entry:
+                entry = {**entry, "steps": walk(entry["steps"])}
+            kept.append(entry)
+        return kept
+
+    return {**filtered, "steps": walk(filtered["steps"])}
+
+
 def _filter_nightly_steps(
     doc: dict[str, Any],
     changed_files: list[str],
@@ -146,12 +185,10 @@ def _filter_nightly_steps(
         pipeline_path=pipeline_path,
         extra_fallback_prefixes=AMD_SOURCE_FILTER_FALLBACKS,
     )
-    if forced_labels is None:
-        return filtered
-
-    _, _, source_selected = _pipeline_inventory(filtered)
-    selected_labels = set(source_selected) | forced_labels
-    return _prune_to_labels(doc, selected_labels)
+    if forced_labels is not None:
+        _, _, source_selected = _pipeline_inventory(filtered)
+        filtered = _prune_to_labels(doc, set(source_selected) | forced_labels)
+    return _drop_filtered_dependencies(filtered, doc)
 
 
 def should_filter_pr_nightly(

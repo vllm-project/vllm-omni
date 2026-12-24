@@ -18,6 +18,7 @@ pytestmark = [
         not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10),
         reason="the fused fc1 SwiGLU kernel is enabled on SM90 (Hopper) and SM100-family GPUs",
     ),
+    pytest.mark.nvidia_only,
 ]
 
 

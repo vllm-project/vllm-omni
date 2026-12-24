@@ -124,6 +124,7 @@ class SessionActionLedger:
         # ``(last_seq, last_unit_index, response_index, epoch)`` of each sealed scope.
         self._sealed_cursors: dict[str, tuple[int | None, int | None, int | None, int]] = {}
         self._dropped_stragglers = 0
+        self._recorded_units: dict[int, int] = {}
         self._listening_seals = 0
 
     # ---- engine-side annotations (no payload involved) ----
@@ -167,6 +168,16 @@ class SessionActionLedger:
         if not queue:
             self._input_annotations.pop(epoch, None)
         return modality, origin, commit_ns
+
+    def capture_account(self, epoch: int) -> tuple[int, int]:
+        """The close drain's account: units recorded under ``epoch``, notes of that epoch not yet claimed.
+
+        Notes queued under an earlier epoch are not outstanding: their units'
+        outputs are dropped as stale before ingest. A straggler of a spilled
+        scope claims its own note when it is dropped, so it leaves nothing open
+        and is not recorded.
+        """
+        return self._recorded_units.get(epoch, 0), len(self._input_annotations.get(epoch, ()))
 
     # ---- scope lifecycle ----
 
@@ -319,6 +330,7 @@ class SessionActionLedger:
             last.terminators += tuple(dict(term) for term in record.get("terminators") or ())
             return len(scope.units) - 1
         modality, origin, commit_ns_from_input = self.claim_input_unit(epoch)
+        self._recorded_units[epoch] = self._recorded_units.get(epoch, 0) + 1
         scope.units.append(
             _UnitRow(
                 stage_id=int(stage_id),
@@ -463,6 +475,7 @@ class SessionActionLedger:
                 effective_seed=effective_seed,
             )
         modality, origin, commit_ns = self.claim_input_unit(epoch)
+        self._recorded_units[epoch] = self._recorded_units.get(epoch, 0) + 1
         return replace(
             sealed,
             token_ids=token_ids,

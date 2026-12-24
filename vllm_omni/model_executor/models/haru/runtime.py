@@ -54,6 +54,8 @@ except ImportError:
 
 
 if _HAS_TRITON:
+    # The backend-neutral module resolves to CUDA libdevice or ROCm ocml.
+    from triton.language.extra import libdevice
 
     @triton.jit
     def _batched_philox_randn_kernel(
@@ -134,7 +136,7 @@ if _HAS_TRITON:
         x = tl.where(x == x, x, 0.0)
         x = tl.minimum(tl.maximum(x, -1.0), 1.0) * 32767.0
         # Round half to nearest integer (matches torch.round on symmetric range).
-        rounded = tl.extra.cuda.libdevice.rint(x)
+        rounded = libdevice.rint(x)
         tl.store(dst_ptr + offs, rounded.to(tl.int16), mask=mask)
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()

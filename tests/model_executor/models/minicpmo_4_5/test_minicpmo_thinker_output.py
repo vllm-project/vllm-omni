@@ -11,14 +11,14 @@ import torch
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
     from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
-    from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+    from vllm_omni.worker.omni_ar_model_runner import _ensure_tensor_values
 
     first = omni._duplex_row_outputs(
         [
@@ -83,7 +83,9 @@ def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
     assert talker.yaml_runtime["cuda_mps"] is True
 
 
-def _model(mocker, *, session="turn", async_chunk=False, speculative_config=None, has_downstream_stages=True):
+def _model(
+    mocker, *, session="turn", async_chunk=False, speculative_config=None, has_downstream_stages=True, live=False
+):
     thinker = torch.nn.Module()
     thinker.make_empty_intermediate_tensors = lambda: None
     mocker.patch.object(omni, "init_vllm_registered_model", return_value=thinker)
@@ -96,6 +98,7 @@ def _model(mocker, *, session="turn", async_chunk=False, speculative_config=None
             session_mode=session,
             async_chunk=async_chunk,
             has_downstream_stages=has_downstream_stages,
+            supports_live_sessions=live,
         ),
         additional_config={},
         speculative_config=speculative_config,
@@ -172,17 +175,17 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
-    from tests.worker_v2.test_omni_ar_model_runner import _async_output
+    from tests.worker.test_omni_ar_model_runner import _async_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
     from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
     from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
     from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     # Exercise the real cache manager and MRv2 save/rewrite path on CPU.
     # Only device streams and distributed rank discovery are replaced.
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     mocker.patch("vllm.distributed.parallel_state.get_pp_group", return_value=SimpleNamespace(is_last_rank=True))
     mocker.patch("vllm.distributed.parallel_state.get_tp_group", return_value=SimpleNamespace(is_first_rank=True))
     model = _model(mocker, async_chunk=async_chunk)
@@ -376,11 +379,49 @@ def test_mrv2_turn_thinker_retains_native_multimodal_path(mocker):
     assert _model(mocker, session="turn").has_preprocess is False
 
 
+def test_mrv2_live_turn_thinker_runs_preprocess(mocker):
+    model = _model(mocker, session="turn", live=True)
+    assert model.has_preprocess is True
+    # Live deployments also serve media chat: the encoder embeddings must stay.
+    assert model.preprocess_keeps_mm_inputs is True
+
+
+def test_live_preprocess_reuses_the_encoder_state_across_appends(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.live.encoder import (
+        LIVE_AUDIO_KEY,
+        LIVE_ENCODER_KEY,
+        LiveEncoderState,
+    )
+
+    model = _model(mocker, session="turn", live=True)
+    seen = []
+
+    def apply_live_audio(thinker, input_ids, input_embeds, info):
+        seen.append(info[LIVE_ENCODER_KEY])
+        return None
+
+    mocker.patch.object(omni, "apply_live_audio", apply_live_audio)
+    input_ids = torch.tensor([1, 2])
+    input_embeds = torch.zeros(2, 4)
+    for _ in range(2):
+        # GPUModelRunner.add_requests rebuilds the request buffer from every
+        # streaming update, so each append arrives with a fresh kwargs dict.
+        kwargs = {"req_id": "live-r", LIVE_AUDIO_KEY: {"seq": 1, "placeholder_id": 9, "units": []}}
+        model.preprocess(input_ids, input_embeds, **kwargs)
+
+    assert len(seen) == 2
+    assert isinstance(seen[0], LiveEncoderState)
+    assert seen[0] is seen[1]
+
+    model.on_requests_finished({"live-r"})
+    assert model._live_encoder_states == {}
+
+
 def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
         MiniCPMO45DuplexSampler,
     )
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = _model(mocker, session="duplex")
     base_sampler = mocker.MagicMock()
@@ -535,7 +576,7 @@ def test_mrv2_native_drafter_output_survives_runner_load_and_capture(mocker, mon
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
-    from vllm_omni.worker_v2 import staged_writes
+    from vllm_omni.worker import staged_writes
 
     hidden = torch.randn(3, 4)
 
@@ -616,7 +657,7 @@ def test_talker_stage_hands_drafter_hooks_to_the_talker(mocker):
 
 def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     """Single-stage Thinker-only omits llm2tts-only latent/prompt payloads while keeping control meta."""
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
 
     model = _model(mocker, session="duplex", has_downstream_stages=False)
     assert model.omni_pooler_payload_include_hidden is False
@@ -665,7 +706,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     assert out.multimodal_outputs["meta"]["turn_eos_token_id"][1].item() == 151704
     assert out.multimodal_outputs["meta"]["listen_token_id"][0].device.type == "cpu"
 
-    snapshot = _async_copy_mm(out.multimodal_outputs, total_tokens=2)
+    snapshot = _async_copy_mm(out.multimodal_outputs)
     inter_stage, client_mm = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         snapshot,
         query_start_loc_np=np.array([0, 1, 2]),
@@ -691,7 +732,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     )
     assert decode_out.text_hidden_states is hidden
     assert decode_out.multimodal_outputs == {}
-    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs, total_tokens=2)
+    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs)
     assert decode_snapshot == {}
     decode_inter, decode_client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         decode_snapshot,

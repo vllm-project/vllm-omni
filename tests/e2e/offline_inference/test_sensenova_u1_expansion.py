@@ -52,7 +52,7 @@ _LORA_RANK = 4
 
 
 # ---------------------------------------------------------------------------
-# Helpers (reused from test_sensenova_u1_text2img.py patterns)
+# Helpers (patterns shared with test_sensenova_u1_text2img_expansion.py)
 # ---------------------------------------------------------------------------
 
 

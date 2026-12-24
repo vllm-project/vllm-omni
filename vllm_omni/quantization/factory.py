@@ -157,6 +157,12 @@ def _build_mxfp4(**kw: Any) -> QuantizationConfig:
     return DiffusionMXFP4Config(**kw)
 
 
+def _build_mxfp4_fake(**kw: Any) -> QuantizationConfig:
+    from .mxfp4_fake_config import DiffusionMXFP4FakeConfig
+
+    return DiffusionMXFP4FakeConfig(**kw)
+
+
 def _build_mxfp4_dualscale(**kw: Any) -> QuantizationConfig:
     """Lazy import for MXFP4 DualScale + BF16 mixed diffusion config (NPU only).
 
@@ -223,6 +229,7 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "bitsandbytes": _build_bitsandbytes,
     "mxfp8": _build_mxfp8,
     "mxfp4": _build_mxfp4,
+    "mxfp4_fake": _build_mxfp4_fake,
     "mxfp4_dualscale": _build_mxfp4_dualscale,
     "svdquant": _build_svdquant,
     "inc": _build_inc,
@@ -456,7 +463,7 @@ def build_quant_config(
 
     Args:
         spec: None/"none", method name str, dict with "method" key,
-              per-component dict, or QuantizationConfig passthrough.
+              vLLM online config dict, per-component dict, or QuantizationConfig passthrough.
         **kwargs: Extra params merged with dict spec.
     """
     if spec is None:
@@ -474,7 +481,26 @@ def build_quant_config(
     if isinstance(spec, Mapping):
         spec = dict(spec)
 
-        if _is_per_component_dict(spec):
+        per_component = _is_per_component_dict(spec)
+        if (
+            spec
+            and spec.keys() <= {"linear", "moe", "ignore", "targets"}
+            and (
+                not per_component
+                or any(
+                    isinstance(value, Mapping) and not ({"method", "quant_method"} & value.keys())
+                    for value in spec.values()
+                )
+            )
+        ):
+            from vllm.config.quantization import resolve_quantization_config
+            from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+            args = resolve_quantization_config(None, {**spec, **kwargs})
+            assert args is not None
+            return OnlineQuantizationConfig(args)
+
+        if per_component:
             return _build_component_config(spec)
 
         modelopt_method = _detect_modelopt_method(spec)
@@ -485,8 +511,8 @@ def build_quant_config(
         method = _pop_method_name(spec)
         if method is None:
             raise ValueError(
-                "Dict quantization config must have a 'method' or 'quant_method' key or "
-                "be a per-component config with component prefixes as keys."
+                "Dict quantization config must have a 'method' or 'quant_method' key, use vLLM online "
+                "quantization fields, or be a per-component config with component prefixes as keys."
             )
         merged = {**spec, **kwargs}
         logger.info("Building quantization config: %s", method)
@@ -594,6 +620,15 @@ def resolve_quant_config_from_disk(
     for policy in ("w4a8_fallback_steps", "w4a8_fallback_layers"):
         if hasattr(quant_config, policy):
             qc_kwargs[policy] = list(getattr(quant_config, policy))
+    if active_method == "mxfp4" and hasattr(quant_config, "mxfp4_recipe"):
+        recipe = quant_config.mxfp4_recipe
+        disk_recipe = qc_kwargs.get("mxfp4_recipe", recipe)
+        if disk_recipe != recipe:
+            raise ValueError(
+                f"Checkpoint mxfp4_recipe={disk_recipe!r} conflicts with the active mxfp4_recipe={recipe!r}. "
+                "Use a matching recipe or omit the runtime configuration for auto-detection."
+            )
+        qc_kwargs["mxfp4_recipe"] = recipe
     if hasattr(quant_config, "mxfp4_scale_alg"):
         # Runtime activation policy is independent of how offline W4 was made.
         qc_kwargs["mxfp4_scale_alg"] = quant_config.mxfp4_scale_alg
