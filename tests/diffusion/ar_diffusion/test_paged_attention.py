@@ -233,17 +233,47 @@ class _MockNPUQuery:
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("backend,expected_dtype", [("npu", torch.long), ("cuda", torch.int32), ("cpu", torch.int32)])
+def test_npu_table_prepares_gather_dtype_before_transfer(monkeypatch, backend, expected_dtype):
+    monkeypatch.setattr(paged_attention_module, "_to_device_async", lambda tensor, device: tensor)
+    context = paged_attention_module.ARDiffusionPagedForwardContext(
+        kv_cache=SimpleNamespace(
+            block_size=4,
+            spec=SimpleNamespace(chunk_size=4, sink_chunks=0),
+            superpage_size=0,
+            superpage_private_pages=0,
+            superpage_metadata=None,
+        ),
+        adapter=None,
+        kv_branch=POS,
+        history_block_ids=[],
+        seq_len=3,
+        commit_current=False,
+        max_video_tokens=12,
+    )
+    monkeypatch.setattr(context, "video_block_table", lambda device: ([2, 0], 5))
+    monkeypatch.setattr(context, "ensure_action_slots", lambda *args: None)
+    table, starts, lengths, _, capacity = context.build_block_table(
+        action_len=0, query_len=3, device=SimpleNamespace(type=backend)
+    )
+    assert table.dtype == expected_dtype
+    assert table.tolist() == [[2, 0, 0, 0]] and capacity == 16
+    assert starts.dtype == lengths.dtype == torch.int32
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("batched", [False, True])
-def test_npu_host_lengths_preserve_gather_without_device_readback(monkeypatch, batched):
+@pytest.mark.parametrize("kv_len", [5, 8])
+def test_npu_host_lengths_preserve_gather_without_device_readback(monkeypatch, batched, kv_len):
     torch.manual_seed(0)
     query = torch.randn(3, N_HEADS, HEAD_DIM)
     if batched:
         query = query.unsqueeze(0)
     keys = torch.randn(3, 4, N_HEADS, HEAD_DIM)
     values = torch.randn_like(keys)
-    table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
-    expected_k = keys[[2, 0, 1]].flatten(0, 1)[:5]
-    expected_v = values[[2, 0, 1]].flatten(0, 1)[:5]
+    table = torch.tensor([[2, 0, 99]], dtype=torch.int32)
+    expected_k = keys[[2, 0]].flatten(0, 1)[:kv_len]
+    expected_v = values[[2, 0]].flatten(0, 1)[:kv_len]
     seen = []
     provider = ModuleType("torch_npu")
 
@@ -258,12 +288,14 @@ def test_npu_host_lengths_preserve_gather_without_device_readback(monkeypatch, b
     kwargs = dict(
         block_table=table,
         query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
-        seq_lens=torch.tensor([5], dtype=torch.int32),
+        seq_lens=torch.tensor([kv_len], dtype=torch.int32),
         max_query_len=3,
         max_seq_len=12,
         softmax_scale=HEAD_DIM**-0.5,
     )
     reference = ar_diffusion_paged_attention(_MockNPUQuery(query), keys, values, **kwargs)
+
+    kwargs["block_table"] = table.long()
 
     def readback(*args, **kwargs):
         raise AssertionError("host-length fast path must not read metadata from the device")
@@ -271,25 +303,35 @@ def test_npu_host_lengths_preserve_gather_without_device_readback(monkeypatch, b
     with monkeypatch.context() as guard:
         for name in ("item", "cpu", "tolist"):
             guard.setattr(torch.Tensor, name, readback)
-        actual = ar_diffusion_paged_attention(_MockNPUQuery(query), keys, values, **kwargs, npu_lengths=(3, 5))
+        guard.setattr(torch.Tensor, "long", lambda *args: pytest.fail("unexpected per-layer index cast"))
+        actual = ar_diffusion_paged_attention(_MockNPUQuery(query), keys, values, **kwargs, npu_lengths=(3, kv_len))
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     assert seen[0] == seen[1]
     assert seen[1]["actual_seq_qlen"] == [3]
-    assert seen[1]["actual_seq_kvlen"] == [5]  # valid length, not padded capacity 12
+    assert seen[1]["actual_seq_kvlen"] == [kv_len]
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("lengths", [(2, 5), (3, 0), (3, 13)])
-def test_npu_host_lengths_reject_invalid_singleton_metadata(monkeypatch, lengths):
+@pytest.mark.parametrize(
+    "lengths,error",
+    [
+        ((2, 5), "matching singleton"),
+        ((3, 0), "matching singleton"),
+        ((3, 13), "matching singleton"),
+        ((3, 9), "too short"),
+        (None, "within the table capacity"),
+    ],
+)
+def test_npu_rejects_invalid_gather_metadata(monkeypatch, lengths, error):
     monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
-    with pytest.raises(ValueError, match="matching singleton"):
+    with pytest.raises(ValueError, match=error):
         ar_diffusion_paged_attention(
             _MockNPUQuery(torch.zeros(3, N_HEADS, HEAD_DIM)),
             torch.zeros(3, 4, N_HEADS, HEAD_DIM),
             torch.zeros(3, 4, N_HEADS, HEAD_DIM),
-            block_table=torch.tensor([[0, 1, 2]]),
+            block_table=torch.tensor([[0, 1]]),
             query_start_loc=torch.tensor([0, 3]),
-            seq_lens=torch.tensor([5]),
+            seq_lens=torch.tensor([13 if lengths is None else lengths[1]]),
             max_query_len=3,
             max_seq_len=12,
             softmax_scale=HEAD_DIM**-0.5,

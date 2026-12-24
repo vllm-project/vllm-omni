@@ -418,7 +418,10 @@ class ARDiffusionPagedForwardContext:
         query_len: int,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-        """Build FlashAttention block-table metadata for one self-attn call.
+        """Build the device page table, query offsets, KV lengths and bounds for one self-attention call.
+
+        Include action tokens after video tokens. Unsupported action layouts
+        raise ValueError. NPU gather uses int64 page IDs and int32 lengths.
 
         The block table is tail-padded to a fixed width and ``max_seq_len`` is a
         constant upper bound, so across window growth only tensor *values* change
@@ -472,7 +475,8 @@ class ARDiffusionPagedForwardContext:
         previous = self.kv_cache.superpage_metadata
         if previous is not None and previous[0] == signature:
             return (*previous[1:], self.query_len, max_seq_len)
-        block_table = _to_device_async(torch.tensor([padded], dtype=torch.int32), device)
+        table_dtype = torch.long if device.type == "npu" else torch.int32
+        block_table = _to_device_async(torch.tensor([padded], dtype=table_dtype), device)
         query_start_loc = _to_device_async(torch.tensor([0, self.query_len], dtype=torch.int32), device)
         seq_lens = _to_device_async(torch.tensor([self.kv_len], dtype=torch.int32), device)
         if self.kv_cache.superpage_size:
@@ -849,6 +853,13 @@ def ar_diffusion_paged_attention(
             ):
                 raise ValueError("NPU host lengths require a matching singleton query and valid KV length")
             actual_seq_q, actual_seq_kv = [q_len], [kv_len]
+        else:
+            q_lens_per_seq = query_start_loc[1:] - query_start_loc[:-1]
+            actual_seq_q = q_lens_per_seq.to(torch.int32).cpu().tolist()
+            actual_seq_kv = seq_lens.to(torch.int32).cpu().tolist()
+            kv_len = actual_seq_kv[0]
+            if not 0 < kv_len <= max_seq_len:
+                raise ValueError("NPU KV length must be positive and within the table capacity")
 
         # Gather whole blocks in one index_select instead of per-token
         # advanced indexing: the block-major flatten + truncate is byte-identical
@@ -856,17 +867,14 @@ def ar_diffusion_paged_attention(
         # (-4.1% full 40-chunk request at SP4, -7.3% steady chunk interval at
         # SP8 on 910C; 477-frame precodec output bit-identical).
         block_size = key_cache.shape[1]
-        num_blocks = (int(max_seq_len) + block_size - 1) // block_size
-        block_ids = block_table[0, :num_blocks].long()
-        gathered_k = key_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
-        gathered_v = value_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
-        if npu_lengths is None:
-            kv_len = int(seq_lens[0].item())
-            q_lens_per_seq = query_start_loc[1:] - query_start_loc[:-1]
-            actual_seq_q = q_lens_per_seq.to(torch.int32).cpu().tolist()
-            actual_seq_kv = seq_lens.to(torch.int32).cpu().tolist()
-        packed_k = gathered_k[:kv_len]
-        packed_v = gathered_v[:kv_len]
+        num_blocks = (kv_len + block_size - 1) // block_size
+        if num_blocks > block_table.size(1):
+            raise ValueError("NPU block table is too short for the valid KV length")
+        block_ids = block_table[0, :num_blocks]
+        if block_ids.dtype != torch.long:
+            block_ids = block_ids.long()
+        packed_k = key_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
+        packed_v = value_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
         out = torch_npu.npu_fusion_attention(
             query_flat.contiguous(),
             packed_k.contiguous(),

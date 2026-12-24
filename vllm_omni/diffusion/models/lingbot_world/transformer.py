@@ -582,7 +582,7 @@ class LingBotSelfAttention(nn.Module):
                 block_count = key_cache.shape[0]
                 block_table = torch.arange(
                     block_count,
-                    dtype=torch.int32,
+                    dtype=torch.long if query.device.type == "npu" else torch.int32,
                     device=query.device,
                 ).unsqueeze(0)
                 query_start_loc = torch.tensor(
