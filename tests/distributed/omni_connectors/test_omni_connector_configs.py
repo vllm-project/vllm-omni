@@ -69,27 +69,68 @@ def test_hunyuan_xpu_connector_uses_the_platform_overlay(monkeypatch, platform, 
     assert config.connectors[("0", "1")].name == connector_name
 
 
-def test_h3_agkv2_shm_edges_share_deployment_scope():
+def test_multihop_shm_first_writes_share_deployment_scope(tmp_path):
+    from unittest.mock import Mock
+
+    import torch
+    from vllm.config import VllmConfig
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+
     transfer = load_omni_transfer_config(
-        get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml"),
-        deployment_scope="h3-test-deployment",
+        config_dict={
+            "connectors": {"shm": {"name": "SharedMemoryConnector"}},
+            "stages": [
+                {"stage_id": 0, "output_connectors": {"to_stage_1": "shm"}},
+                {
+                    "stage_id": 1,
+                    "input_connectors": {"from_stage_0": "shm"},
+                    "output_connectors": {"to_stage_2": "shm"},
+                },
+                {"stage_id": 2, "input_connectors": {"from_stage_1": "shm"}},
+            ],
+        },
+        deployment_scope=str(tmp_path),
     )
     assert transfer is not None
     assert set(transfer.connectors) == {("0", "1"), ("1", "2")}
-    for stage_id, edge, role in (
-        (0, ("0", "1"), "sender"),
-        (1, ("1", "2"), "sender"),
-        (2, ("1", "2"), "receiver"),
-    ):
-        config, source, destination = resolve_omni_kv_config_for_stage(transfer, stage_id)
-        assert (source, destination) == edge
-        assert config is not None
-        assert config["type"] == "SharedMemoryConnector"
-        assert config["role"] == role
-        assert config["wakeup_scope"] == "h3-test-deployment"
+    with ExitStack() as stack:
+        managers = []
+        for stage_id, role in enumerate(("sender", "sender", "receiver")):
+            config, source, destination = resolve_omni_kv_config_for_stage(transfer, stage_id)
+            assert config is not None
+            assert config["type"] == "SharedMemoryConnector"
+            assert config["role"] == role
+            assert config["wakeup_scope"] == str(tmp_path)
+            kv_config = {
+                "stage_id": stage_id,
+                "connector_config": config,
+                "omni_from_stage": source,
+                "omni_to_stage": destination,
+                "engine_input_source": [stage_id - 1] if stage_id else [],
+            }
+            od_config = OmniDiffusionConfig(stage_id=stage_id, omni_kv_config=kv_config)
+            if stage_id == 0:
+                manager = OmniKVTransferManager.from_od_config(od_config)
+            else:
+                runner = DiffusionModelRunner(Mock(spec=VllmConfig), od_config, torch.device("cpu"))
+                manager = runner.kv_transfer_manager
+                assert manager is not None
+            stack.callback(manager.close)
+            managers.append(manager)
+
+        # The first write on each hop must precede lazy access to its receiver.
+        for src, dst in ((0, 1), (1, 2)):
+            edge = (str(src), str(dst))
+            assert managers[src].send_stages == managers[dst].recv_stages == edge
+            key = f"{tmp_path.name}-hop-{src}"
+            assert managers[src].connector.put(*edge, key, {"hop": src})[0]
+            assert managers[dst].connector.get(*edge, key)[0] == {"hop": src}
 
 
-def test_h3_agkv2_shm_stage_ids_and_first_writes(tmp_path, monkeypatch):
+def test_h3_agkv2_first_write_and_inline_decoder(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
     import torch
@@ -110,35 +151,43 @@ def test_h3_agkv2_shm_stage_ids_and_first_writes(tmp_path, monkeypatch):
     path = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
     stages = VllmOmniConfig.from_pipeline_config(MINIMAX_H3_DECODE_PIPELINE, deploy_config_path=str(path)).stage_configs
     transfer = load_omni_transfer_config(path, deployment_scope=str(tmp_path))
+    assert transfer is not None
+    assert set(transfer.connectors) == {("0", "1")}
     (tmp_path / "FL2VA").mkdir()
     monkeypatch.setenv(current_omni_platform.device_control_env_var, ",".join(map(str, range(16))))
     with ExitStack() as stack:
         managers = []
         for stage in stages:
             config, source, destination = resolve_omni_kv_config_for_stage(transfer, stage.stage_id)
-            assert config is not None
-            inject_omni_kv_config(stage, config, source, destination)
+            if config is not None:
+                assert source is not None and destination is not None
+                inject_omni_kv_config(stage, config, source, destination)
             inject_kv_stage_info(stage, stage.stage_id, stages)
             if stage.stage_id == 0:
                 manager = OmniKVTransferManager.from_model_config(stage.connector_config)
             else:
                 metadata = extract_stage_metadata_from_omni_stage_config(stage)
                 od_config = build_diffusion_config(str(tmp_path), stage, metadata)
+                if stage.stage_id == 1:
+                    assert od_config.stage_input_payload_keys == ("encoder_output",)
+                    assert not od_config.stage_output_payload_keys
+                else:
+                    assert not od_config.stage_input_payload_keys
                 runner = DiffusionModelRunner(Mock(spec=VllmConfig), od_config, torch.device("cpu"))
                 manager = runner.kv_transfer_manager
                 assert manager is not None
             stack.callback(manager.close)
-            assert manager.config.stage_id == stage.stage_id
             managers.append(manager)
 
-        for src, dst in ((0, 1), (1, 2)):
-            edge = (str(src), str(dst))
-            assert managers[src].send_stages == managers[dst].recv_stages == edge
-            key = f"{tmp_path.name}-hop-{src}"
-            assert managers[src].connector.stage_id == src
-            assert managers[src].connector.put(*edge, key, {"hop": src})[0]
-            assert managers[dst].connector.stage_id == dst
-            assert managers[dst].connector.get(*edge, key)[0] == {"hop": src}
+        encoder, dit, decoder = managers
+        assert encoder.send_stages == dit.recv_stages == ("0", "1")
+        assert encoder.connector.stage_id == 0
+        key = f"{tmp_path.name}-conditioning"
+        assert encoder.connector.put("0", "1", key, {"encoder_output": 1})[0]
+        assert dit.connector.stage_id == 1
+        assert dit.connector.get("0", "1", key)[0] == {"encoder_output": 1}
+        assert decoder.config.connector_config is None
+        assert decoder.connector is None
 
 
 def get_config_files():

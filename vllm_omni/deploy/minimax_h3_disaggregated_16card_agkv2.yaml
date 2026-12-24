@@ -33,6 +33,7 @@ async_chunk: false
 trust_remote_code: true
 distributed_executor_backend: mp
 
+# Only encoder_output uses SHM. diffusion2decoder passes the DiT latents in the decoder prompt.
 connectors:
   h3_shared_memory:
     name: SharedMemoryConnector
@@ -64,8 +65,6 @@ stages:
     devices: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
     input_connectors:
       from_stage_0: h3_shared_memory
-    output_connectors:
-      to_stage_2: h3_shared_memory
     max_num_seqs: 1
     enforce_eager: true
     enable_distributed_layerwise_offload: true
@@ -89,8 +88,6 @@ stages:
 
   - stage_id: 2 # independent VAE decoder on the 8 dies the encoder does not use
     devices: "8,9,10,11,12,13,14,15"
-    input_connectors:
-      from_stage_1: h3_shared_memory
     max_num_seqs: 1
     enforce_eager: true
     vae_parallel_mode: tile
