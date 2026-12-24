@@ -49,6 +49,7 @@ from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.transformers_utils.configs.sensenova_u1 import (
     SenseNovaU1Config,
@@ -222,6 +223,21 @@ def _apply_rotary_emb_1d(x, cos_cached, sin_cached, positions):
     return out
 
 
+def _adaptive_vision_rope_dtype(cfg_scale) -> torch.dtype | None:
+    """Per-request vision RoPE dtype; ``None`` keeps the upstream fp32 path.
+
+    On Ascend NPU, fp32 element-wise rounding in the vision RoPE differs from
+    CUDA and the delta is amplified by the diffusion loop. Running the RoPE in
+    bf16 under guidance (cfg_scale != 1) measurably improves output quality
+    there, while bf16 at cfg_scale == 1 is worse than fp32. The measurement
+    is NPU-specific, so on every other platform the dtype is left untouched
+    and behaviour is identical to before.
+    """
+    if cfg_scale != 1 and current_omni_platform.is_npu():
+        return torch.bfloat16
+    return None
+
+
 def _build_abs_positions_from_grid_hw(grid_hw, device=None):
     device = grid_hw.device
     B = grid_hw.shape[0]
@@ -293,9 +309,10 @@ class NEOVisionEmbeddings(nn.Module):
         dim_half = self.embed_dim // 2
         # Adaptive RoPE precision: rope_dtype arrives per call (bf16 under
         # guidance, fp32 otherwise; see _forward_it2i / _run_denoising_loop).
-        # None -> fp32, i.e. identical to the fixed-dtype path. The dtype is
-        # never stored on the module, so one request cannot inherit the dtype
-        # of a previous request on the same pipeline instance.
+        # see _adaptive_vision_rope_dtype). None -> fp32, i.e. identical to
+        # the upstream path. The dtype is never stored on the module, so one
+        # request cannot inherit the dtype of a previous request on the same
+        # pipeline instance.
         cast = rope_dtype if rope_dtype is not None else torch.float32
         p1 = _apply_rotary_emb_1d(
             patch_embeds[:, :dim_half].to(cast),
@@ -1426,11 +1443,12 @@ class SenseNovaU1Pipeline(
         needs_uncond = needs_cfg and p.img_cfg_scale != 1
 
         # Adaptive RoPE precision, per request (server-side; client unchanged):
-        # bf16 under guidance (measured +0.055 base / +0.098 LoRA at cfg=4),
-        # fp32 when cfg_scale == 1 (bf16 measured -0.042/-0.079 there). The
-        # dtype is threaded through the calls below and through
-        # _run_denoising_loop; nothing is stored on the shared vision modules.
-        rope_dtype = torch.bfloat16 if p.cfg_scale != 1 else torch.float32
+        # bf16 under guidance (measured +0.055 base / +0.098 LoRA at cfg=4 on
+        # Ascend NPU), fp32 when cfg_scale == 1 (bf16 measured -0.042/-0.079
+        # there) and on every non-NPU platform. The dtype is threaded through
+        # the calls below and through _run_denoising_loop; nothing is stored
+        # on the shared vision modules.
+        rope_dtype = _adaptive_vision_rope_dtype(p.cfg_scale)
 
         # --- Condition query: full prompt + images ---
         query_cond = self._build_it2i_query(p.prompt, images_info, p.think_mode)
@@ -1541,9 +1559,8 @@ class SenseNovaU1Pipeline(
         """Shared denoising loop for both T2I and IT2I."""
         merge_size = self.merge_size
         image_prediction = ns.image_prediction
-        # Adaptive RoPE precision, per request (same rule as _forward_it2i):
-        # bf16 under guidance, fp32 otherwise.
-        rope_dtype = torch.bfloat16 if p.cfg_scale != 1 else torch.float32
+        # Adaptive RoPE precision, per request (same rule as _forward_it2i).
+        rope_dtype = _adaptive_vision_rope_dtype(p.cfg_scale)
         grid = VisionGrid.from_tensor(ns.grid_hw)
         times = ns.timesteps[:-1]
         if is_it2i:

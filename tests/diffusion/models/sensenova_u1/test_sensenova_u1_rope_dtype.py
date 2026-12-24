@@ -89,3 +89,27 @@ def test_vision_model_forwards_rope_dtype(monkeypatch):
     _forward_once(model, rope_dtype=torch.float16)
 
     assert recorded == [torch.float16, torch.float16]
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "cfg_scale", "expected"),
+    [
+        (True, 4, torch.bfloat16),
+        (True, 1, None),
+        (False, 4, None),
+        (False, 1, None),
+    ],
+)
+def test_adaptive_rope_dtype_is_gated_to_npu(monkeypatch, is_npu, cfg_scale, expected):
+    """The adaptive selection only opts in on NPU.
+
+    ``None`` means the vision RoPE keeps the upstream fp32 path, so CUDA and
+    every other platform behave exactly as before this change.
+    """
+    monkeypatch.setattr(
+        pipeline_module,
+        "current_omni_platform",
+        types.SimpleNamespace(is_npu=lambda: is_npu),
+    )
+
+    assert pipeline_module._adaptive_vision_rope_dtype(cfg_scale) == expected
