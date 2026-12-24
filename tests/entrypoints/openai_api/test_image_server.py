@@ -184,32 +184,6 @@ class MockStageResult:
         self.peak_memory_mb = 0.0
 
 
-class FakeAsyncOmni:
-    """Fake AsyncOmni that yields a single diffusion output."""
-
-    def __init__(self, images=None):
-        self.stage_configs = [
-            SimpleNamespace(stage_type="llm", is_comprehension=True),
-            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-        ]
-        self.default_sampling_params_list = [SamplingParams(temperature=0.1), OmniDiffusionSamplingParams()]
-        self.captured_sampling_params_list = None
-        self.captured_prompt = None
-        self._images = images or [Image.new("RGB", (64, 64), color="green")]
-
-    async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
-        if sampling_params_list is not None:
-            self.captured_sampling_params_list = sampling_params_list
-        else:
-            self.captured_sampling_params_list = [sampling_params]
-        self.captured_prompt = prompt
-        images = [img.copy() for img in self._images]
-        yield MockGenerationResult(images)
-
-    def __class_getitem__(cls, item):
-        return cls
-
-
 @pytest.fixture
 def mock_async_diffusion(mocker: MockerFixture):
     """Mock diffusion engine that matches the current async-generator API."""
@@ -263,17 +237,6 @@ def test_client(mock_async_diffusion):
     )
 
     return TestClient(app)
-
-
-@pytest.fixture
-def lingbot_test_client(test_client):
-    test_client.app.state.stage_configs = [
-        SimpleNamespace(
-            stage_type="diffusion",
-            engine_args={"model_class_name": "LingBotVideoPipeline"},
-        )
-    ]
-    return test_client
 
 
 @pytest.fixture

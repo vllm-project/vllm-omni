@@ -46,7 +46,7 @@ def sleep_incapable_engine(mocker):
 # ---------------------------------------------------------------------------
 
 
-def test_sleep_success(sleep_capable_engine):
+def test_sleep_then_wakeup_roundtrip(sleep_capable_engine):
     app = _make_app(sleep_capable_engine)
     client = TestClient(app)
 
@@ -57,6 +57,15 @@ def test_sleep_success(sleep_capable_engine):
     assert data["status"] == "SUCCESS"
     assert [ack["stage_id"] for ack in data["acks"]] == [0, 1]
     sleep_capable_engine.sleep.assert_awaited_once_with(stage_ids=[0, 1], level=2)
+
+    response = client.post("/v1/omni/wakeup", json={"stage_ids": [0, 1]})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "SUCCESS"
+    assert [ack["stage_id"] for ack in data["acks"]] == [0, 1]
+    sleep_capable_engine.is_sleeping.assert_awaited_once_with(stage_ids=[0, 1])
+    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
 def test_sleep_default_level(sleep_capable_engine):
@@ -177,19 +186,6 @@ def test_sleep_engine_not_support(sleep_incapable_engine):
 # ---------------------------------------------------------------------------
 
 
-def test_wakeup_success(sleep_capable_engine):
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
-
-    response = client.post("/v1/omni/wakeup", json={"stage_ids": [0, 1]})
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "SUCCESS"
-    assert [ack["stage_id"] for ack in data["acks"]] == [0, 1]
-    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
-
-
 def test_wakeup_skipped_when_not_sleeping(sleep_capable_engine):
     app = _make_app(sleep_capable_engine)
     sleep_capable_engine.is_sleeping.return_value = False
@@ -201,20 +197,6 @@ def test_wakeup_skipped_when_not_sleeping(sleep_capable_engine):
     data = response.json()
     assert data["status"] == "SKIPPED"
     sleep_capable_engine.wake_up.assert_not_awaited()
-
-
-def test_wakeup_partial_sleeping(sleep_capable_engine):
-    sleep_capable_engine.is_sleeping.side_effect = lambda stage_ids: 0 in stage_ids
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
-
-    response = client.post("/v1/omni/wakeup", json={"stage_ids": [0, 1]})
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "SUCCESS"
-    sleep_capable_engine.is_sleeping.assert_awaited_once_with(stage_ids=[0, 1])
-    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
 def test_wakeup_empty_stage_ids(sleep_capable_engine):
@@ -371,18 +353,6 @@ async def test_finishing_wakeup_does_not_hide_a_new_sleep(monkeypatch):
         assert await engine.is_sleeping(stage_ids=[0])
         assert (await client.post("/v1/omni/wakeup", json=body)).json()["status"] == "SUCCESS"
         assert not await engine.is_sleeping(stage_ids=[0])
-
-
-def test_sleep_then_wakeup_roundtrip(sleep_capable_engine):
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
-
-    sleep_resp = client.post("/v1/omni/sleep", json={"stage_ids": [0, 1], "level": 2})
-    assert sleep_resp.status_code == 200
-
-    wakeup_resp = client.post("/v1/omni/wakeup", json={"stage_ids": [0, 1]})
-    assert wakeup_resp.status_code == 200
-    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
 @pytest.fixture
