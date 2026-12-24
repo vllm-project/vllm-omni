@@ -4,11 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-import binascii
-import io
 import json
 import warnings
-import wave
 from typing import TYPE_CHECKING, Any
 
 import pybase64 as base64
@@ -35,6 +32,13 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.logger import init_logger
 
+from vllm_omni.entrypoints.openai.realtime.audio import (
+    MAX_INPUT_AUDIO_BUFFER_BYTES,
+    SAMPLE_RATE_HZ,
+    decode_pcm16,
+    pcm16_wav,
+)
+from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.protocol.realtime import events
 from vllm_omni.protocol.realtime.errors import error_details
 
@@ -62,15 +66,9 @@ logger = init_logger(__name__)
 
 _MCP_UNSUPPORTED_MESSAGE = "Remote MCP tools are not supported"
 
-# The Realtime PCM contract is mono signed PCM16 at 24 kHz.
-SAMPLE_RATE_HZ = 24000
-BYTES_PER_SAMPLE_PCM16 = 2
 # OpenAI's Realtime contract allows playback speed in this range.
 MIN_OUTPUT_SPEED = 0.25
 MAX_OUTPUT_SPEED = 1.5
-# Application safety caps for one append and the complete pending input turn.
-MAX_AUDIO_APPEND_BYTES = 15 * 1024 * 1024
-MAX_INPUT_AUDIO_BUFFER_BYTES = 64 * 1024 * 1024
 
 
 class _RealtimeRequestError(ValueError):
@@ -131,6 +129,7 @@ class TurnConversation:
         semantic_vad_backend_provider: SmartTurnBackendProvider | None = None,
     ):
         self.ws = websocket
+        self._transport = WebSocketTransport(websocket)
         self.engine = engine
         self.model_name = model_name
         self.chat_handler = chat_handler
@@ -297,30 +296,6 @@ class TurnConversation:
             event_id=event_id,
         )
 
-    @staticmethod
-    def _decode_pcm16(audio: str, max_bytes: int = MAX_AUDIO_APPEND_BYTES) -> bytes:
-        if len(audio) > 4 * ((max_bytes + 2) // 3):
-            raise ValueError("Audio payload is too large")
-        try:
-            decoded = base64.b64decode(audio, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ValueError("Invalid base64 audio data") from exc
-        if len(decoded) > max_bytes:
-            raise ValueError("Audio payload is too large")
-        if len(decoded) % BYTES_PER_SAMPLE_PCM16:
-            raise ValueError("PCM audio data must contain complete 16-bit samples")
-        return decoded
-
-    @staticmethod
-    def _pcm16_wav_b64(audio: bytes) -> str:
-        with io.BytesIO() as buffer:
-            with wave.open(buffer, "wb") as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(BYTES_PER_SAMPLE_PCM16)
-                wav.setframerate(SAMPLE_RATE_HZ)
-                wav.writeframes(audio)
-            return base64.b64encode(buffer.getvalue()).decode("ascii")
-
     async def _handle_item_create(self, event: types.ConversationItemCreateEvent):
         item = event.item
 
@@ -345,7 +320,7 @@ class TurnConversation:
                 if part.type == "input_image" and not part.image_url:
                     raise ValueError("input_image requires an image_url")
                 if part.type == "input_audio" and part.audio:
-                    self._decode_pcm16(part.audio)
+                    decode_pcm16(part.audio)
         elif isinstance(item, types.RealtimeConversationItemAssistantMessage):
             for part in item.content:
                 if part.type == "output_audio" and part.audio:
@@ -618,12 +593,12 @@ class TurnConversation:
                 content: list[ChatCompletionContentPartParam] = []
                 for part in item.content:
                     if part.type == "input_audio" and part.audio:
-                        audio_bytes = self._decode_pcm16(part.audio, MAX_INPUT_AUDIO_BUFFER_BYTES)
+                        audio_bytes = decode_pcm16(part.audio, MAX_INPUT_AUDIO_BUFFER_BYTES)
                         content.append(
                             ChatCompletionContentPartInputAudioParam(
                                 type="input_audio",
                                 input_audio=InputAudio(
-                                    data=self._pcm16_wav_b64(audio_bytes),
+                                    data=base64.b64encode(pcm16_wav(audio_bytes)).decode("ascii"),
                                     format="wav",
                                 ),
                             )
@@ -714,7 +689,7 @@ class TurnConversation:
             return
         try:
             async with self._send_lock:
-                await self.ws.send_text(json.dumps(payload))
+                await self._transport.send_text(json.dumps(payload))
         except Exception:
             logger.warning("[realtime] send failed, marking connection dead: %s", event_type, exc_info=True)
             self._connected = False

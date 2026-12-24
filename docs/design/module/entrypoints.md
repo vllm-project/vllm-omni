@@ -36,6 +36,8 @@ primary_path_exceptions:
     owner: error_contracts.md
   - path: vllm_omni/entrypoints/duplex/**
     owner: ../fullduplex.md
+  - path: vllm_omni/entrypoints/openai/realtime/duplex/**
+    owner: ../fullduplex.md
   - path: vllm_omni/entrypoints/duplex_omni.py
     owner: ../fullduplex.md
   - path: vllm_omni/clients/**
@@ -88,8 +90,10 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
-Duplex models use the shared Realtime transport in `entrypoints/duplex` and
-the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+The `/v1/realtime` WebSocket is mounted by `entrypoints/openai/realtime/api_router.py`.
+Its dispatcher selects the session handler before accepting the socket.
+Native duplex sessions use `openai/realtime/duplex` for transport and
+`engine/duplex` for the session runtime. Model-specific decisions, prompts and
 output parsing belong to the model plugin, as in
 `model_executor/models/joyai_vl_interaction/duplex`. See the
 [full-duplex design](../fullduplex.md) for the plugin contract.
@@ -103,6 +107,21 @@ PR [#5453](https://github.com/vllm-project/vllm-omni/pull/5453). In-flight
 helper locations are not treated as current paths.
 
 ## Ownership boundary
+
+A duplex deployment serves native duplex by default. Explicit `duplex=1`
+requires that handler. An unavailable native handler returns `unsupported`
+and closes with code 1008. The multi-worker guard runs before native session
+admission. With `duplex=0`, or by default on a turn-based deployment, the
+dispatcher checks Hy-SimulMT, Ming3 and the ordinary turn handler in that
+order. A session-only deployment has no chat-backed turn service.
+See the [serving guide](../../serving/README.md) for client selection.
+
+The selected handler owns the handshake and cleanup. A turn connection
+cancels outstanding generation and transcription on disconnect. A resumable
+duplex session can detach and later replay events on a new connection.
+Their lifetimes stay independent. The turn and Ming3 handlers share 24 kHz
+PCM16 audio helpers. Duplex input keeps its own negotiated format and
+model-specific conversion through `protocol/duplex`.
 
 Hy-SimulMT Realtime serving uses a negotiated replacement-hypothesis extension
 on `/v1/realtime`, selected only for `HYV3SpeechForCausalLM`. The transport owns
@@ -190,14 +209,12 @@ this document's subject, and the same reasoning already places
 `vllm_omni/errors.py`, `inputs/` and `outputs/` under contract documents rather
 than under a consumer.
 
-It is deliberately **not** owned by `../fullduplex.md`, even though duplex is
-the codec's only consumer today. RFC #6592 asks for a named owner precisely so
-a second Realtime consumer does not need duplex review to change the codec
-(#6592 open question 8). Ownership here is review scope, not a dependency: the
-codec may not import the engine, the entrypoints or the model code, which
-`tests/protocol/realtime/test_protocol_import_boundary.py` enforces. When a
-second consumer lands (#6592 P0b) the package is expected to graduate to its
-own module document with owners drawn from both consumers.
+Turn-based Realtime uses the shared session, item and speech events and
+error fields directly. Its SDK models still validate client events and
+serialize generated response deltas. Duplex uses the extended vocabulary
+through `protocol/duplex`. The codec may not import engine, entrypoint or
+model code. `tests/protocol/realtime/test_protocol_import_boundary.py`
+enforces this rule.
 
 ## Candidate invariants
 
@@ -219,8 +236,8 @@ implementation that every consumer uses. A wire type MUST NOT carry a
 consumer's internal representation: the duplex mailbox rendering
 (`DuplexCommand.payload()`, whose channel differs from the client event for
 `session.update` and the `conversation.item.*` commands) stays engine-side.
-A duplex consumer (`engine/duplex/**`, `entrypoints/duplex/**`, the duplex
-clients) MUST import `vllm_omni.protocol.duplex` and MUST NOT import
+A duplex consumer (`engine/duplex/**`, `entrypoints/duplex/**`,
+`entrypoints/openai/realtime/duplex/**` or the duplex clients) MUST import `vllm_omni.protocol.duplex` and MUST NOT import
 `vllm_omni.protocol.realtime` directly, so the tier boundary has exactly one
 extension point.
 

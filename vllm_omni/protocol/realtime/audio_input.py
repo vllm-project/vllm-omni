@@ -198,6 +198,12 @@ def decode_audio_append(
             raise RealtimeProtocolError(frames_error, code="invalid_video_frames", event_id=event_id)
         if isinstance(raw_frames, list):
             video_frames = tuple(frame for frame in raw_frames if isinstance(frame, str) and frame)
+    hints: dict[str, object] = {}
+    if hints_source is not None:
+        copy_realtime_input_hints(hints_source, hints)
+    copy_realtime_input_hints(event, hints)
+    duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
+    audio_end_ms = hints.get("audio_end_ms")
     has_audio_field = isinstance(audio, str) and bool(audio)
     if not has_audio_field:
         if not video_frames:
@@ -206,12 +212,6 @@ def decode_audio_append(
                 code="bad_event",
                 event_id=event_id,
             )
-        hints: dict[str, object] = {}
-        if hints_source is not None:
-            copy_realtime_input_hints(hints_source, hints)
-        copy_realtime_input_hints(event, hints)
-        duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
-        audio_end_ms = hints.get("audio_end_ms")
         return RealtimeAudioAppend(
             event_id=event_id,
             audio=b"",
@@ -249,18 +249,12 @@ def decode_audio_append(
             audio_bytes = base64.b64decode(cast("str", audio), validate=True)
         except (binascii.Error, ValueError) as exc:
             raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
-    hints: dict[str, object] = {}
-    if hints_source is not None:
-        copy_realtime_input_hints(hints_source, hints)
-    copy_realtime_input_hints(event, hints)
     looks_like_speech = input_looks_like_speech(
         {**(hints_source or {}), **event},
         audio=audio_bytes,
         fmt=fmt,
         overlap_silence_rms=defaults.overlap_silence_rms,
     )
-    duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
-    audio_end_ms = hints.get("audio_end_ms")
     return RealtimeAudioAppend(
         event_id=event_id,
         audio=audio_bytes,

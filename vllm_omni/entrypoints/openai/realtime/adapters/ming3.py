@@ -26,6 +26,14 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
 
 from vllm_omni.entrypoints.openai.ming3_voices import resolve_stored_voice, voice_id
+from vllm_omni.entrypoints.openai.realtime.audio import (
+    SAMPLE_RATE_HZ,
+    default_audio_config,
+    encode_pcm16,
+    pcm16_wav,
+    pcm_format,
+)
+from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.model_executor.models.ming_flash_omni.omni_voice import (
     DEFAULT_IP_VOICE,
     ip_voice_name,
@@ -50,15 +58,13 @@ class Ming3RealtimeConnection(RealtimeConnection):
 
     def __init__(self, websocket: WebSocket, serving: "OmniOpenAIServingChat") -> None:
         super().__init__(websocket, serving)
+        self._transport = WebSocketTransport(websocket)
         self._session = {
             "id": self.connection_id,
             "type": "realtime",
             "model": websocket.query_params.get("model"),
             "output_modalities": ["audio"],
-            "audio": {
-                "input": {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": None},
-                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
-            },
+            "audio": default_audio_config(),
         }
         self._messages: list[dict[str, Any]] = []
         self._input_audio = bytearray()
@@ -74,15 +80,10 @@ class Ming3RealtimeConnection(RealtimeConnection):
 
     async def send_json(self, payload: dict[str, Any]) -> None:
         try:
-            await self.websocket.send_text(json.dumps(payload))
+            await self._transport.send_text(json.dumps(payload))
         except Exception:
             self._is_connected = False
             raise
-
-    @staticmethod
-    def _pcm16_b64(audio_f32: np.ndarray) -> str:
-        pcm16 = (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
-        return base64.b64encode(pcm16.tobytes()).decode("utf-8")
 
     async def send_error(self, message, code=None):
         await self.send_json(
@@ -200,9 +201,13 @@ class Ming3RealtimeConnection(RealtimeConnection):
 
     @staticmethod
     def _pcm_format(fmt):
-        if not isinstance(fmt, dict) or fmt.get("type", "audio/pcm") != "audio/pcm" or fmt.get("rate", 24000) != 24000:
+        if (
+            not isinstance(fmt, dict)
+            or fmt.get("type", "audio/pcm") != "audio/pcm"
+            or fmt.get("rate", SAMPLE_RATE_HZ) != SAMPLE_RATE_HZ
+        ):
             raise ValueError("Ming3 Realtime supports PCM16 mono at 24000 Hz")
-        return {"type": "audio/pcm", "rate": 24000}
+        return pcm_format()
 
     @staticmethod
     def _voice_key(session):
@@ -293,9 +298,7 @@ class Ming3RealtimeConnection(RealtimeConnection):
                 else:
                     if len(audio) % 2:
                         raise ValueError("Invalid PCM16 audio")
-                    buffer = io.BytesIO()
-                    sf.write(buffer, np.frombuffer(audio, dtype="<i2"), 24000, format="WAV", subtype="PCM_16")
-                    audio = buffer.getvalue()
+                    audio = pcm16_wav(audio)
                 # Native Chat media loading limits the encoded file, including
                 # the WAV header added to raw PCM or a committed input buffer.
                 if len(audio) > self._max_audio_filesize_mb * 1024**2:
@@ -394,7 +397,7 @@ class Ming3RealtimeConnection(RealtimeConnection):
                             if samples.ndim > 1:
                                 samples = samples.mean(axis=-1)
                             if resampler is None:
-                                resampler = StreamingAudioResampler(rate, 24000)
+                                resampler = StreamingAudioResampler(rate, SAMPLE_RATE_HZ)
                             elif resampler.source_rate != rate:
                                 raise ValueError("Audio sample rate changed within a response")
                             sent_audio |= await self._emit_audio(resampler.process(samples), common, session)
@@ -463,5 +466,5 @@ class Ming3RealtimeConnection(RealtimeConnection):
             # immutable. Reference audio may be large, so fingerprint it once.
             self._spoken_voice = self._voice_key(session)
             self._audio_started = True
-        await self.send_json({"type": "response.output_audio.delta", **common, "delta": self._pcm16_b64(samples)})
+        await self.send_json({"type": "response.output_audio.delta", **common, "delta": encode_pcm16(samples)})
         return True

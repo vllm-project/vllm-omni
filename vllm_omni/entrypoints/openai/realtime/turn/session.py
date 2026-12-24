@@ -12,6 +12,8 @@ from uuid import uuid4
 from openai.types import realtime as types
 from pydantic import BaseModel
 
+from vllm_omni.entrypoints.openai.realtime.audio import default_audio_config
+
 MAX_HISTORY_BYTES = 64 * 1024 * 1024
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
@@ -45,13 +47,7 @@ def _default_config() -> types.RealtimeSessionCreateRequest:
     return types.RealtimeSessionCreateRequest.model_validate(
         {
             "type": "realtime",
-            "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                    "turn_detection": None,
-                },
-                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
-            },
+            "audio": default_audio_config(),
             "output_modalities": ["audio"],
             "max_output_tokens": "inf",
             "truncation": "auto",

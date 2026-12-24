@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""WebSocket transport shared by the realtime video and native duplex endpoints."""
+"""Shared WebSocket transport for streaming endpoints."""
 
 from __future__ import annotations
 
@@ -70,6 +70,10 @@ class WebSocketTransport:
                 await websocket.send_text(encode_text(payload))
             else:
                 await websocket.send_json(payload)
+
+    async def send_text(self, payload: str) -> None:
+        with self._sending():
+            await self._websocket.send_text(payload)
 
     async def send_bytes(self, payload: bytes) -> None:
         with self._sending():

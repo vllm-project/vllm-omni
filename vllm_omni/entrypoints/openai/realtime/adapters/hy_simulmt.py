@@ -310,6 +310,12 @@ def is_hy_simulmt_model(model_config: "ModelConfig | None") -> bool:
 class HySimulMTRealtimeHandler:
     serving: "SpeechToTextBaseServing"
 
+    @classmethod
+    def for_serving(cls, serving: "SpeechToTextBaseServing | None") -> "HySimulMTRealtimeHandler | None":
+        if serving is None or not is_hy_simulmt_model(serving.model_config):
+            return None
+        return cls(serving)
+
     async def handle_websocket(self, websocket: WebSocket) -> None:
         from vllm_omni.entrypoints.openai.hy_simulmt_backend import HySimulMTBackend
 

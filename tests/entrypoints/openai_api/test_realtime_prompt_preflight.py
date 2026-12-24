@@ -2007,3 +2007,61 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_turn_socket_preserves_realtime_wire_fields_and_client_ids():
+    socket = _ScriptedWebSocket(
+        [
+            json.dumps({"type": "session.update", "session": {"type": "realtime", "watermarking": False}}),
+            json.dumps({"type": "input_audio_buffer.clear"}),
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "id": "user-1",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                }
+            ),
+            json.dumps({"type": "conversation.item.retrieve", "item_id": "user-1"}),
+            json.dumps({"type": "conversation.item.delete", "item_id": "user-1"}),
+            json.dumps({"type": "unknown", "event_id": "bad-client-event"}),
+        ]
+    )
+    connection, _ = _make_connection(websocket=socket)
+    await connection.handle_connection()
+    events = [json.loads(raw) for raw in socket.messages]
+    assert [event["type"] for event in events] == [
+        "session.created",
+        "session.updated",
+        "input_audio_buffer.cleared",
+        "conversation.item.added",
+        "conversation.item.done",
+        "conversation.item.retrieved",
+        "conversation.item.deleted",
+        "error",
+    ]
+    assert len({event["event_id"] for event in events}) == len(events)
+    assert events[0]["session"]["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 24000}
+    assert events[1]["session"]["watermarking"] is False
+    assert events[3]["previous_item_id"] is None
+    assert events[3]["item"] == events[4]["item"] == events[5]["item"]
+    assert events[6]["item_id"] == "user-1"
+    assert events[7]["error"]["event_id"] == "bad-client-event"
+    assert events[7]["error"]["code"] == "invalid_event"
+
+
+@pytest.mark.asyncio
+async def test_realtime_transport_rejects_late_text_after_disconnect():
+    from vllm_omni.entrypoints.websocket import WebSocketTransport
+
+    socket = _ScriptedWebSocket([])
+    transport = WebSocketTransport(socket)
+    with pytest.raises(WebSocketDisconnect):
+        await transport.receive_text()
+    with pytest.raises(WebSocketDisconnect):
+        await transport.send_text("late")
+    assert socket.messages == []

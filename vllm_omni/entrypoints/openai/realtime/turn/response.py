@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pybase64 as base64
 from openai.types import realtime as types
 from opentelemetry import context, trace
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -23,8 +22,8 @@ if TYPE_CHECKING:
     from vllm.inputs import EngineInput
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai.realtime.audio import SAMPLE_RATE_HZ, encode_pcm16
 from vllm_omni.entrypoints.openai.realtime.turn.conversation import (
-    SAMPLE_RATE_HZ,
     TurnConversation,
     _RealtimeRequestError,
     _UnsupportedAudioFormatError,
@@ -607,7 +606,7 @@ class ResponseMixin(TurnConversation):
                     item_id=item_id,
                     output_index=output_index,
                     content_index=content_index,
-                    delta=self._pcm16_b64(chunk),
+                    delta=encode_pcm16(chunk),
                 )
             )
 
@@ -703,10 +702,7 @@ class ResponseMixin(TurnConversation):
                     if audio_chunks:
                         sample_rate = audio_chunk_sample_rate(output)
                         if audio_resampler is None:
-                            audio_resampler = StreamingAudioResampler(
-                                sample_rate,
-                                SAMPLE_RATE_HZ,
-                            )
+                            audio_resampler = StreamingAudioResampler(sample_rate, SAMPLE_RATE_HZ)
                         for chunk in audio_chunks:
                             stretched = self._stretch_audio_delta(chunk, response.output_speed)
                             await emit_audio_delta(audio_resampler.process(stretched))
@@ -1123,12 +1119,6 @@ class ResponseMixin(TurnConversation):
             if arr is not None and arr.size > 0:
                 chunks.append(arr)
         return chunks
-
-    @staticmethod
-    def _pcm16_b64(audio_f32: np.ndarray) -> str:
-        clipped = np.clip(audio_f32, -1.0, 1.0)
-        pcm16 = (clipped * 32767.0).astype(np.int16)
-        return base64.b64encode(pcm16.tobytes()).decode()
 
     @staticmethod
     def _stretch_audio_delta(chunk: np.ndarray, speed: float) -> np.ndarray:

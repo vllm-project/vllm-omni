@@ -775,3 +775,23 @@ async def test_server_vad_clear_resets_detector_state() -> None:
     assert connection.session.input_audio_buffer == bytearray()
     assert connection._speech_item_id is None
     assert detector.reset_count == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"type": "server_vad", "threshold": None, "silence_duration_ms": None}, TurnDetectionConfig()),
+        (
+            {"type": "server_vad", "threshold": 0.0, "prefix_padding_ms": 0, "create_response": False},
+            TurnDetectionConfig(threshold=0.0, prefix_padding_ms=0, create_response=False),
+        ),
+        (
+            {"type": "semantic_vad", "eagerness": "low", "create_response": False},
+            TurnDetectionConfig(type="semantic_vad", eagerness="low", create_response=False),
+        ),
+    ],
+)
+def test_turn_vad_uses_shared_defaults_and_keeps_explicit_overrides(options, expected):
+    connection = _make_connection(_FakeWebSocket())
+    session = _session_update_event(options).session
+    assert connection._build_turn_detection_config(session) == expected

@@ -7,6 +7,7 @@ the owner document for `vllm_omni/engine/duplex/**`,
 `vllm_omni/engine/duplex_omni_engine.py`,
 `vllm_omni/engine/duplex_orchestrator.py`,
 `vllm_omni/entrypoints/duplex_omni.py`, `vllm_omni/entrypoints/duplex/**`,
+`vllm_omni/entrypoints/openai/realtime/duplex/**`,
 `vllm_omni/clients/**` and the per-model `duplex/` packages.
 
 `vllm_omni/protocol/realtime/**` (the OpenAI Realtime API) and
@@ -1147,14 +1148,19 @@ vllm_omni/
 │   ├── async_omni_base.py           AsyncOmniBase (output pump, _route_engine_message seam)
 │   ├── async_omni.py                AsyncOmni (turn-based requests)
 │   ├── duplex_omni.py               DuplexOmni, DuplexSessionHandle (thin pipe)
-│   ├── duplex/                      SERVING (thin)
-│   │   ├── serving.py               OmniDuplexSessionHandler
-│   │   ├── realtime_input.py        RealtimeEnvelope (query rules, first message), parse_resume_request
-│   │   ├── session_attachment.py    DuplexSessionAttachmentRegistry (resume tokens, replay journal)
-│   │   ├── audio_encoding.py        encode_audio, injected into DuplexOmniEngine for the plugin's data plane
-│   │   ├── openai.py                dispatch_realtime_websocket (turn-based /v1/realtime, when duplex mode is not selected)
-│   │   ├── warmup.py                startup warmup probe; holds native session admission after WebSocket acceptance
-│   │   └── websocket.py             websocket send/close/receive helpers
+│   ├── duplex/                      Python API helpers and compatibility imports
+│   │   ├── audio_encoding.py        encode_audio, injected into DuplexOmniEngine
+│   │   └── warmup.py                startup probe and admission gate
+│   ├── openai/realtime/
+│   │   ├── api_router.py            /v1/realtime
+│   │   ├── serving.py               select a handler before accepting the socket
+│   │   ├── turn/                    chat-backed turns and transcription
+│   │   ├── adapters/                Hy-SimulMT and Ming3
+│   │   └── duplex/
+│   │       ├── serving.py           OmniDuplexSessionHandler
+│   │       ├── realtime_input.py    RealtimeEnvelope, parse_resume_request
+│   │       ├── session_attachment.py  resume tokens and replay journal
+│   │       └── websocket.py         attachment callbacks and receive deadlines
 │   └── openai/api_server.py         builds DuplexOmni for duplex models; session-backed app state
 ├── protocol/                        SHARED WIRE CODEC (no engine / no model / no transport)
 │   ├── realtime/                    the OpenAI Realtime API itself
@@ -2780,9 +2786,10 @@ cancels its tasks and releases its recordings.
 
 ## Serving
 
-`OmniDuplexSessionHandler.handle_realtime_session(websocket)`:
+The Realtime dispatcher calls `OmniDuplexSessionHandler.handle_websocket(websocket)`
+when it selects native duplex. The handler performs the following steps.
 
-1. accept; build the `RealtimeEnvelope` (autostart / default session from
+1. Accept the socket, wait for warmup, then build the `RealtimeEnvelope` (autostart / default session from
    query params, `event_id` correlation, error rendering through the typed
    `ErrorEvent`);
 2. handshake: first message `session.update` -> `omni.open_session(session)`

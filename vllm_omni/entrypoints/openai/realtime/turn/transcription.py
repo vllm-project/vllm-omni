@@ -10,9 +10,8 @@ from openai.types import realtime as types
 from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+from vllm_omni.entrypoints.openai.realtime.audio import BYTES_PER_SAMPLE_PCM16, SAMPLE_RATE_HZ
 from vllm_omni.entrypoints.openai.realtime.turn.conversation import (
-    BYTES_PER_SAMPLE_PCM16,
-    SAMPLE_RATE_HZ,
     TurnConversation,
 )
 from vllm_omni.entrypoints.openai.realtime.turn.session import (

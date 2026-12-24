@@ -21,9 +21,8 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionConfig,
     TurnDetectionResult,
 )
+from vllm_omni.entrypoints.openai.realtime.audio import MAX_INPUT_AUDIO_BUFFER_BYTES, SAMPLE_RATE_HZ, decode_pcm16
 from vllm_omni.entrypoints.openai.realtime.turn.conversation import (
-    MAX_INPUT_AUDIO_BUFFER_BYTES,
-    SAMPLE_RATE_HZ,
     _RealtimeRequestError,
 )
 from vllm_omni.entrypoints.openai.realtime.turn.response import RESPONSE_CANCEL_NOT_ACTIVE as RESPONSE_CANCEL_NOT_ACTIVE
@@ -109,7 +108,7 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
 
             while self._connected:
                 try:
-                    text = await self.ws.receive_text()
+                    text = await self._transport.receive_text()
                 except WebSocketDisconnect:
                     break
                 try:
@@ -274,31 +273,14 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
         if isinstance(turn_detection, SemanticVad):
             if turn_detection.interrupt_response is False:
                 raise ValueError("semantic_vad requires interrupt_response=true")
-            return TurnDetectionConfig(
-                type="semantic_vad",
-                eagerness="auto" if turn_detection.eagerness is None else str(turn_detection.eagerness),
-                create_response=True if turn_detection.create_response is None else turn_detection.create_response,
-                interrupt_response=(
-                    True if turn_detection.interrupt_response is None else turn_detection.interrupt_response
-                ),
-            )
-        if not isinstance(turn_detection, ServerVad):
+            fields = {"eagerness"}
+        elif isinstance(turn_detection, ServerVad):
+            fields = {"threshold", "prefix_padding_ms", "silence_duration_ms"}
+        else:
             raise ValueError("Only server_vad turn detection is supported")
 
-        detector_config = TurnDetectionConfig(
-            threshold=0.5 if turn_detection.threshold is None else float(turn_detection.threshold),
-            prefix_padding_ms=(
-                300 if turn_detection.prefix_padding_ms is None else int(turn_detection.prefix_padding_ms)
-            ),
-            silence_duration_ms=(
-                500 if turn_detection.silence_duration_ms is None else int(turn_detection.silence_duration_ms)
-            ),
-            create_response=True if turn_detection.create_response is None else turn_detection.create_response,
-            interrupt_response=(
-                True if turn_detection.interrupt_response is None else turn_detection.interrupt_response
-            ),
-        )
-        return detector_config
+        fields.update({"type", "create_response", "interrupt_response"})
+        return TurnDetectionConfig.from_realtime(turn_detection.model_dump(include=fields, exclude_none=True))
 
     def _reset_turn_detection(self) -> None:
         if self._turn_detector is not None:
@@ -309,7 +291,7 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
         if not event.audio:
             return
         try:
-            audio_bytes = self._decode_pcm16(event.audio)
+            audio_bytes = decode_pcm16(event.audio)
             if len(self.session.input_audio_buffer) + len(audio_bytes) > MAX_INPUT_AUDIO_BUFFER_BYTES:
                 limit_mib = MAX_INPUT_AUDIO_BUFFER_BYTES // (1024 * 1024)
                 raise ValueError(f"Input audio buffer exceeds the {limit_mib} MiB limit")
