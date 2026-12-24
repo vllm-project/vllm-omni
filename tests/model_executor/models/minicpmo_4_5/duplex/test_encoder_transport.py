@@ -15,6 +15,7 @@ import torch
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_transport
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime, _Endpoint
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import _ProducerRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import (
@@ -140,6 +141,48 @@ def test_closed_channel_never_writes_ipc_slot(monkeypatch):
         with pytest.raises(OSError, match="closed"):
             channel.call("vision", [])
     stage.assert_not_called()
+
+
+@pytest.mark.parametrize(("online_s", "profile_s"), [(10, 60), (0.5, 60), (90, 90)])
+def test_multimodal_profile_rpc_timeout_is_scoped(online_s, profile_s, monkeypatch, mocker):
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+
+    clock = mocker.patch.object(encoder_transport, "time")
+    clock.monotonic.return_value = 0
+    peer, sock = socket.socketpair()
+    with peer, sock:
+        peer.settimeout(1)
+        channel = _Channel(sock, ".", timeout_s=online_s)
+
+        def delayed_reply(sock, deadline):
+            operation, _ = _receive(peer)
+            if operation == "multimodal":
+                clock.monotonic.return_value += 11
+            _send(peer, (True, _pack_embeddings([])))
+            return _receive(sock, deadline)
+
+        def profile_run(self, randomize_inputs=False):
+            assert randomize_inputs
+            assert channel.call("multimodal", []) == []
+            assert sock.gettimeout() == profile_s - 11
+            assert channel.call("audio", []) == []
+            assert sock.gettimeout() == online_s
+            raise RuntimeError("profile interrupted")
+
+        monkeypatch.setattr(encoder_transport, "_receive", delayed_reply)
+        monkeypatch.setattr(GPUModelRunner, "profile_run", profile_run)
+        runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
+        with pytest.raises(RuntimeError, match="profile interrupted"):
+            runner.profile_run(randomize_inputs=True)
+
+        if online_s < 11:
+            with pytest.raises(TimeoutError):
+                channel.call("multimodal", [])
+        else:
+            assert channel.call("multimodal", []) == []
+            assert sock.gettimeout() == online_s - 11
 
 
 @pytest.mark.parametrize(

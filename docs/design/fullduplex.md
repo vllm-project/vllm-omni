@@ -92,8 +92,14 @@ uses a proxy for independent prompts. Duplex appends instead carry state
 across requests. Stage 0 routes a session's audio chunks and release to one
 endpoint. Each connection has a private session namespace. Disconnecting
 releases its audio histories. Stateless batches use round robin.
-Online socket operations have a separate deadline from managed encoder
-startup. A timed-out or broken socket invalidates only its own connection.
+
+Managed encoder launch, Stage 0 cache profiling and online requests have
+separate deadlines. vLLM profiles the encoder before it sets up the dummy
+forward context, so the runner marks the scope of `profile_run`. Within
+that scope each multimodal RPC gets at least 60 seconds for cold,
+maximum-size batches. Online requests keep their configured deadline even
+if profiling fails or is skipped.
+A timed-out or broken socket invalidates only its own connection.
 Stateless work can try another replica. An interrupted audio batch fails without replay because
 the encoder may already have advanced its cache. New requests reconnect
 to the same configured endpoint. They cannot recover the lost history.

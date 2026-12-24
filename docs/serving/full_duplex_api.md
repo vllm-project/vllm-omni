@@ -285,8 +285,12 @@ encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
 `additional_config` to a positive number of seconds. Increase it for slow
 encoders or large media batches. A stalled replica can delay other rows
 until the timeout. Stateless work can then try another replica. Audio is
-never replayed after a timeout. The managed encoder has a separate
-600-second startup timeout.
+never replayed after a timeout.
+
+During Stage 0 startup, profiling can send maximum-size media batches to
+the encoder. Each multimodal profiling RPC uses the greater of 60 seconds
+and `duplex_encoder_rpc_timeout_s`. The managed encoder process has a
+separate 600-second launch timeout.
 
 This mode uses vLLM's `ECExampleConnector` on a single host. The default
 cache root is `/dev/shm`. To use another shared directory, pass E
