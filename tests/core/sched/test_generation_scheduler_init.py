@@ -94,7 +94,7 @@ def test_minicpmo_cuda_capacity_override(tmp_path, monkeypatch, construct_schedu
     if target is None:
         scheduler = construct_scheduler(config)
         assert scheduler._generation_min_batch_size == min(4, capacity)
-        assert scheduler._generation_max_wait_s == 0.025
+        assert scheduler._generation_max_wait_s == 0.012
     else:
         with pytest.raises(ValueError, match="generation_min_batch_size must be in"):
             construct_scheduler(config)

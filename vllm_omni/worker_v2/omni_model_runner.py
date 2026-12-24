@@ -882,6 +882,15 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def _dummy_sampler_run(self, hidden_states: Any) -> Any:
         """Warm the sampler without consuming request-local model state."""
         if self._kstep_frames > 1:
+            warmup = getattr(self.model, "warmup_kstep_sampling_kernels", None)
+            if self.device.type == "cuda" and torch.version.hip is None and callable(warmup):
+                warmup(
+                    self.device,
+                    dtype=self.dtype,
+                    frames=self._kstep_frames,
+                    max_rows=min(self.max_num_reqs, 16),
+                    vocab_size=self.vocab_size,
+                )
             return None
         prompt_logits_fn = getattr(self.model, "compute_prompt_logits", None)
         if not callable(prompt_logits_fn):

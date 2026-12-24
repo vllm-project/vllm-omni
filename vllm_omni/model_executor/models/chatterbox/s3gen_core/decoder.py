@@ -29,6 +29,25 @@ from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import Cau
 from vllm_omni.model_executor.models.step_audio2.step_audio2_thinker import mask_to_bias
 
 
+def build_attn_mask(mask: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
+    """The additive attention bias of a frame mask.
+
+    A row with no valid frame attends to every frame rather than to none.
+
+    Args:
+        mask: Frame mask, shape (B, 1, T), or None when every frame is valid.
+        dtype: The bias dtype.
+
+    Returns:
+        Shape (B, 1, T), 0 for valid frames and a large negative value for
+        padding, or None when ``mask`` is None.
+    """
+    if mask is None:
+        return None
+    mask_bool = mask.bool()
+    return mask_to_bias(mask_bool | ~mask_bool.any(dim=-1, keepdim=True), dtype)
+
+
 class Transpose(torch.nn.Module):
     """Swap two dimensions, so a LayerNorm can sit inside a channels-first ``Sequential``.
 
@@ -65,7 +84,9 @@ class CausalBlock1D(Block1D):
             nn.Mish(),
         )
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor):
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None):
+        if mask is None:
+            return self.block(x)
         output = self.block(x * mask)
         return output * mask
 
@@ -211,47 +232,60 @@ class ConditionalDecoder(nn.Module):
         """The estimator's parameter dtype, which the solvers cast their inputs to."""
         return self.final_proj.weight.dtype
 
-    def forward(self, x, mask, mu, t, spks=None, cond=None, r=None):
+    def attention_inputs(self, mask: torch.Tensor | None, dtype: torch.dtype) -> dict[str, torch.Tensor | None]:
+        """The attention arguments of ``forward`` for a frame mask, which the solvers build once per call.
+
+        Args:
+            mask: Frame mask, shape (B, 1, T), or None when every frame is valid.
+            dtype: The dtype of the estimator's inputs.
+
+        Returns:
+            ``attn_mask``, the additive bias of ``mask``.
+        """
+        return {"attn_mask": build_attn_mask(mask, dtype)}
+
+    def forward(self, x, mask, mu, t, spks=None, cond=None, r=None, attn_mask=None):
         """Predict the velocity of the noisy mel ``x`` at time ``t``.
 
         Args:
             x (torch.Tensor): Noisy mel sample, shape (B, 80, T).
-            mask (torch.Tensor): Frame mask, shape (B, 1, T).
+            mask (torch.Tensor | None): Frame mask, shape (B, 1, T), or None when
+                every frame in the batch is valid.
             mu (torch.Tensor): Encoder output the sample is conditioned on, shape (B, 80, T).
             t (torch.Tensor): Diffusion time, shape (B,).
             spks (torch.Tensor, optional): Speaker embedding, shape (B, spk_emb_dim). Defaults to None.
             cond (torch.Tensor, optional): Conditioning mel, shape (B, 80, T). Defaults to None.
             r (torch.Tensor, optional): End time for meanflow mode, shape (1,). Defaults to None.
+            attn_mask (torch.Tensor, optional): The additive attention bias of ``mask``,
+                built from it when None. Every stage of the single-level U-Net
+                shares one sequence length, so one bias serves them all.
 
         Returns:
             output (torch.Tensor): The predicted velocity, shape (B, 80, T), masked by `mask`.
         """
-        t = self.time_embeddings(t).to(t.dtype)
+        t = self.time_embeddings(t).to(self.dtype)
         t = self.time_mlp(t)
 
         if self.meanflow:
-            r = self.time_embeddings(r).to(t.dtype)
+            r = self.time_embeddings(r).to(self.dtype)
             r = self.time_mlp(r)
             concat_embed = torch.cat([t, r], dim=1)
             t = self.time_embed_mixer(concat_embed)
 
-        x = torch.cat([x, mu], dim=1)
-
+        parts = [x, mu]
         if spks is not None:
-            spks = spks.unsqueeze(-1).tile(1, 1, x.shape[-1])
-            x = torch.cat([x, spks], dim=1)
+            parts.append(spks.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
         if cond is not None:
-            x = torch.cat([x, cond], dim=1)
+            parts.append(cond)
+        x = torch.cat(parts, dim=1)
+
+        if attn_mask is None:
+            attn_mask = build_attn_mask(mask, x.dtype)
 
         hiddens = []
-        masks = [mask]
         for resnet, transformer_blocks, downsample in self.down_blocks:
-            mask_down = masks[-1]
-            x = resnet(x, mask_down, t)
+            x = resnet(x, mask, t)
             x = x.transpose(1, 2).contiguous()
-            # A row with no valid frame attends to every frame rather than to none.
-            attn_mask = mask_down.bool() | ~mask_down.bool().any(dim=-1, keepdim=True)
-            attn_mask = mask_to_bias(attn_mask, x.dtype)
             for transformer_block in transformer_blocks:
                 x = transformer_block(
                     hidden_states=x,
@@ -260,17 +294,11 @@ class ConditionalDecoder(nn.Module):
                 )
             x = x.transpose(1, 2).contiguous()
             hiddens.append(x)
-            x = downsample(x * mask_down)
-            masks.append(mask_down[:, :, ::2])
-        masks = masks[:-1]
-        mask_mid = masks[-1]
+            x = downsample(x if mask is None else x * mask)
 
         for resnet, transformer_blocks in self.mid_blocks:
-            x = resnet(x, mask_mid, t)
+            x = resnet(x, mask, t)
             x = x.transpose(1, 2).contiguous()
-            # A row with no valid frame attends to every frame rather than to none.
-            attn_mask = mask_mid.bool() | ~mask_mid.bool().any(dim=-1, keepdim=True)
-            attn_mask = mask_to_bias(attn_mask, x.dtype)
             for transformer_block in transformer_blocks:
                 x = transformer_block(
                     hidden_states=x,
@@ -280,14 +308,10 @@ class ConditionalDecoder(nn.Module):
             x = x.transpose(1, 2).contiguous()
 
         for resnet, transformer_blocks, upsample in self.up_blocks:
-            mask_up = masks.pop()
             skip = hiddens.pop()
             x = torch.cat([x[:, :, : skip.shape[-1]], skip], dim=1)
-            x = resnet(x, mask_up, t)
+            x = resnet(x, mask, t)
             x = x.transpose(1, 2).contiguous()
-            # A row with no valid frame attends to every frame rather than to none.
-            attn_mask = mask_up.bool() | ~mask_up.bool().any(dim=-1, keepdim=True)
-            attn_mask = mask_to_bias(attn_mask, x.dtype)
             for transformer_block in transformer_blocks:
                 x = transformer_block(
                     hidden_states=x,
@@ -295,7 +319,7 @@ class ConditionalDecoder(nn.Module):
                     timestep=t,
                 )
             x = x.transpose(1, 2).contiguous()
-            x = upsample(x * mask_up)
-        x = self.final_block(x, mask_up)
-        output = self.final_proj(x * mask_up)
-        return output * mask
+            x = upsample(x if mask is None else x * mask)
+        x = self.final_block(x, mask)
+        output = self.final_proj(x if mask is None else x * mask)
+        return output if mask is None else output * mask

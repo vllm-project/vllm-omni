@@ -38,7 +38,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
     uses_full_payload_input_coordinator,
     uses_native_mrv2_data_plane,
-    uses_native_qwen3_omni_resumable,
+    uses_native_resumable_speech,
 )
 from vllm_omni.core.sched.output import (
     OmniChunkCommit,
@@ -392,7 +392,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         # prompt from the token stream, which cannot rebuild that state.
         self.recompute_preemption_fails = getattr(model_config, "recompute_preemption", "allow") == "fail"
         self._native_data_plane = uses_native_mrv2_data_plane(model_config)
-        self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
+        self._native_resumable = uses_native_resumable_speech(model_config)
         self._pending_chunk_commits: list[OmniChunkCommit] = []
         self._resume_chunk_receivers: set[str] = set()
         self.chunk_transfer_adapter = (
@@ -421,6 +421,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._latest_omni_connector_output: OmniConnectorOutput | None = None
         self._init_omni_connector_output_inbox()
         self._pending_data_plane_terminal_req_ids: set[str] = set()
+        self._pending_input_timeout_outputs = {}
         # Aborted, errored, and ignored requests. Wrapped onto the next
         # scheduler output so the runner can drop their pending payloads.
         self._discarded_req_ids: set[str] = set()
@@ -739,6 +740,20 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         chunk_ready_req_ids.intersection_update(live_request_ids)
         chunk_finished_req_ids.intersection_update(live_request_ids)
         stage_recv_req_ids.intersection_update(live_request_ids)
+        for req_id in [rid for rid, update in request_metadata.items() if update.skip_generation]:
+            request = self.requests[req_id]
+            request_metadata.pop(req_id)
+            chunk_ready_req_ids.discard(req_id)
+            chunk_finished_req_ids.discard(req_id)
+            stage_recv_req_ids.discard(req_id)
+            self._pending_data_plane_terminal_req_ids.add(req_id)
+            self._pending_input_timeout_outputs[req_id] = (
+                request.client_index,
+                OmniEngineCoreOutput(
+                    request_id=req_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+                ),
+            )
+            self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
             for req_id in chunk_ready_req_ids | stage_recv_req_ids:
@@ -1613,6 +1628,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         cudagraph_stats: CUDAGraphStat | None,
         perf_stats: PerfStats | None,
     ) -> None:
+        pending = getattr(self, "_pending_kv_connector_stats", None)
+        if pending is not None:
+            kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending
         stats = self.make_stats(
             spec_decoding_stats,
             kv_connector_stats,
@@ -1620,7 +1638,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             perf_stats,
         )
         if stats is None:
+            self._pending_kv_connector_stats = (
+                kv_connector_stats if kv_connector_stats is not None and self.collect_stats else None
+            )
             return
+        self._pending_kv_connector_stats = None
         if (output := next(iter(engine_core_outputs.values()), None)) is None:
             engine_core_outputs[0] = output = EngineCoreOutputs()
         output.scheduler_stats = stats

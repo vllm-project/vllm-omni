@@ -137,7 +137,7 @@ def test_framewise_matches_full_graph_with_kv_eos_and_request_migration(frames, 
             assert all(g is None for g in model._cuda_kstep_generators)
 
             def snapshot():
-                return state.snapshot(), transaction.snapshot(), narrow.inputs_embeds.clone()
+                return state.snapshot(), transaction.snapshot(first_frame_only=bool(mode)), narrow.inputs_embeds.clone()
 
             def restore(saved):
                 state.restore(saved[0])

@@ -15,8 +15,6 @@ from ..native.mh_moe import (
 )
 from ..native.mh_moe import swiglu7_pair
 
-# Routing is per token and grouped MatMul is per row, so slicing the token axis bounds the
-# intermediates and leaves the values untouched.
 MOE_TOKEN_CHUNK = 16384
 
 
@@ -56,6 +54,12 @@ def npu_mh_moe_forward(
         )
     if w_gate.shape[0] != num_flat_experts:
         raise ValueError(f"expected {num_flat_experts} flattened experts, got {w_gate.shape[0]}")
+
+    if sequence == 0:
+        return torch.empty_like(x)
+
+    if packed_gate_up is None:
+        w_gate, w_up = w_gate.contiguous(), w_up.contiguous()
 
     if 0 < token_chunk < sequence:
         return torch.cat(
@@ -108,7 +112,7 @@ def npu_mh_moe_forward(
         hidden = swiglu7_pair(gate, up)
     else:
         gate_up = torch_npu.npu_grouped_matmul(x=[sorted_hidden], weight=[packed_gate_up], **grouped_kwargs)[0]
-        hidden = torch_npu.npu_clipped_swiglu(gate_up, interleaved=False)
+        hidden = torch_npu.npu_clipped_swiglu(gate_up, alpha=1.702, limit=7.0, bias=1.0, interleaved=False)
     sorted_output = torch_npu.npu_grouped_matmul(
         x=[hidden],
         weight=[w_down],
@@ -138,7 +142,6 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             return None
         experts, width, intermediate = gate.shape
         stride = (width * 2 * intermediate, 2 * intermediate, 1)
-        # Read off the live parameters, so an offload or mmap rebind repacks instead of reusing.
         if (
             gate.stride() == up.stride() == stride
             and up.storage_offset() == gate.storage_offset() + intermediate

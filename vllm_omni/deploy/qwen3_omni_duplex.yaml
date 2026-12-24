@@ -11,6 +11,11 @@ session_mode: duplex
 stages:
   - stage_id: 0
     enable_prefix_caching: false
+  - stage_id: 1
+    compilation_config: null
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
 
 platforms:
   cuda:
@@ -18,6 +23,8 @@ platforms:
     stages:
       - stage_id: 0
         block_size: null
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
     connectors:
       connector_of_shared_memory:
         extra:
@@ -26,6 +33,9 @@ platforms:
           code_predictor_fused_seeded_uniforms: false
           talker_text_projection_cache: false
           codec_state_slots: 0
+          atomic_chunk_shm: false
+          talker_compact_frames: false
+          inline_short_text: false
           code_predictor_kv_cache: false
           code_predictor_short_kv: false
           code_predictor_fused_sampling: false

@@ -162,7 +162,7 @@ def test_a_layer_count_equal_to_the_block_count_is_still_a_layout(monkeypatch) -
         (blocks, "RowParallelLinear"),
     ):
         monkeypatch.setattr(owner, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
     od_config = _small_od_config()

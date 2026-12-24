@@ -53,7 +53,6 @@ class Magi2SwiGLU7(SwiGLU7):
 
         import torch_npu
 
-        # Gate and up arrive in adjacent columns; bias=1.0 is the native formula's (up + 1).
         return torch_npu.npu_clipped_swiglu(x, alpha=alpha, limit=limit, bias=1.0, interleaved=True)
 
 

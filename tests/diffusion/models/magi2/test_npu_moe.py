@@ -156,8 +156,6 @@ def test_npu_mh_moe_chunking_at_the_shipped_default(npu_device, monkeypatch):
         monkeypatch.setattr(torch_npu, "npu_moe_init_routing_v2", record)
         chunked = npu_moe.npu_mh_moe_forward(*args)
 
-    # Rows per routing call prove the slice actually happened; equality alone would also
-    # hold if the loop collapsed back to one full-sequence call.
     full, tail = divmod(tokens, npu_moe.MOE_TOKEN_CHUNK)
     assert routed_rows == [npu_moe.MOE_TOKEN_CHUNK * heads] * full + [tail * heads]
     assert torch.equal(chunked, unchunked)
@@ -188,10 +186,22 @@ def test_npu_mh_moe_packed_bank_matches_staged_matmuls(npu_device, monkeypatch):
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_npu_prepare_bf16_weights_follows_the_switch(npu_device, monkeypatch):
+def test_npu_packed_moe_empty_rank_skips_routing(npu_device, mocker):
+    x, probabilities, indices, gate, up, down = (t.to(npu_device) for t in _fixed_route_inputs(0, 2, 2))
+    routing = mocker.spy(npu_moe.torch_npu, "npu_moe_init_routing_v2")
+    output = npu_moe.npu_mh_moe_forward(
+        x, probabilities, indices, 4, gate, up, down, packed_gate_up=torch.cat((gate, up), dim=-1)
+    )
+    routing.assert_not_called()
+    torch.testing.assert_close(output, x)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+def test_npu_prepare_bf16_weights_follows_the_switch(npu_device, monkeypatch, mocker):
     """The production packer must honour the switch, keep both weights, and reuse its bank."""
 
-    _, _, _, gate, up, down = _fixed_route_inputs(17, 3, 2)
+    x, probabilities, indices, gate, up, down = _fixed_route_inputs(17, 3, 2)
     layer = npu_moe.Magi2MultiHeadMoE(
         Magi2MultiHeadMoEConfig(192, 3, 4, 2, 96, torch.bfloat16),
         ep_group=Magi2ParallelGroup(None, 1, 0),
@@ -214,10 +224,19 @@ def test_npu_prepare_bf16_weights_follows_the_switch(npu_device, monkeypatch):
     torch.testing.assert_close(layer.W_gate, expected_gate, rtol=0, atol=0)
     torch.testing.assert_close(layer.W_up, expected_up, rtol=0, atol=0)
 
-    # A second call reuses the bank it rebound instead of concatenating again.
     pointer = layer.W_gate.untyped_storage().data_ptr()
     layer.prepare_bf16_weights()
     assert layer.W_gate.untyped_storage().data_ptr() == pointer
+
+    mocker.patch.object(layer, "_route", return_value=(probabilities.to(npu_device), indices.to(npu_device)))
+    grouped = mocker.spy(npu_moe.torch_npu, "npu_grouped_matmul")
+    with torch.enable_grad():
+        layer._local_forward(x.to(npu_device))
+    assert grouped.call_count == 3
+    for call, expected in zip(grouped.call_args_list[:2], (expected_gate, expected_up)):
+        weight = call.kwargs["weight"][0]
+        assert weight.is_contiguous()
+        torch.testing.assert_close(weight, expected, rtol=0, atol=0)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)

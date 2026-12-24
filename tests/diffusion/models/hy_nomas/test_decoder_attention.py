@@ -169,6 +169,7 @@ def test_decoder_routes_local_attention_through_packed_plan(monkeypatch):
         return plans[-1]
 
     monkeypatch.setattr(decoder_module, "packed_local_attention", packed)
+    model.decoder._plan_cache.clear()
     actual = model.decoder(latent, pixels)
     assert len(plans) == 1
     assert plans[0].metadata.extra["cu_seqlens_q"][-1] == 2 * 2 * 4 * 10

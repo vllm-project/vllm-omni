@@ -12,6 +12,7 @@ pytest.importorskip("torch_npu")
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 from vllm_omni.diffusion.models.magi2 import common_layers
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -23,10 +24,14 @@ def reference(x, alpha=1.702, limit=7.0, out_dtype=None):
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 def test_npu_fused_swiglu7_is_opt_in(monkeypatch):
     """The switch must reach MAGI-2's activation and must not reach the shared operator."""
 
     import torch_npu
+
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU device")
 
     x = torch.tensor([[9, -9, 1, 4, -2, 8, 0, 0]] * 32, device="npu", dtype=torch.bfloat16)
     calls = []
@@ -49,7 +54,6 @@ def test_npu_fused_swiglu7_is_opt_in(monkeypatch):
     torch.testing.assert_close(SwiGLU7()(x), reference(x), rtol=0, atol=0)
     assert calls == [True], "the shared operator must stay on the native formula"
 
-    # A wider output dtype and a non-contiguous input stay native with the switch on.
     torch.testing.assert_close(
         common_layers.swiglu7(x, out_dtype=torch.float32), reference(x, out_dtype=torch.float32), rtol=0, atol=0
     )
