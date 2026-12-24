@@ -98,10 +98,15 @@ quality and latency have not been measured.
 
 On Ascend A2/A3 with MindIE-SD 3.3.4 and `MINDIE_SD_FA_TYPE=ascend_laser_attention`,
 eager BF16 T2VA can prepare Q while K travels and K while V travels. This requires
-one request, fixed `FLASH_ATTN`, TP1 and four strict Ulysses ranks. Laser uses the
-packed Q length and valid K/V prefix, not the padded buffer sizes. Ranks check
-layout before exchange and return the standard result on first use. A veto or
-bitwise mismatch keeps standard attention for the rest of the request.
+one request, fixed `FLASH_ATTN`, TP1, four strict Ulysses ranks, `auto` transport
+and 56 heads of width 128. Quantization, packed QKV, head chunking, grouped heads,
+reference KV, graph capture, multiple documents, attention schedules and Cache-DiT
+wrappers retain the standard path.
+
+Laser uses the packed Q length and valid K/V prefix, not the padded sizes. Ranks
+agree on admission and return the standard result on first use. Verified steps
+reuse that decision until the block list changes. A veto or bitwise mismatch
+keeps standard attention for the rest of the request.
 
 ### Dense QKV on Ascend 950
 

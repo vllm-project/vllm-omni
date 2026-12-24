@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Overlap MiniMax-H3 Ulysses transfers with Laser preparation on Ascend."""
+
 from __future__ import annotations
 
 import inspect
@@ -14,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
@@ -24,11 +27,14 @@ if TYPE_CHECKING:
 
     from ..minimax_h3_blocks import MiniMaxH3Attention
 
+logger = init_logger(__name__)
+
 _LASER = "ascend_laser_attention"
 _WORLD, _HEADS, _DIM = 4, 14, 128
 
 
 def _resolve_laser(total: int, valid: int) -> Callable[..., torch.Tensor] | None:
+    """Resolve the pinned BNSD wrapper with logical, not padded, sequence lengths."""
     try:
         if version("mindiesd") != "3.3.4":
             return None
@@ -72,6 +78,7 @@ def _resolve_laser(total: int, valid: int) -> Callable[..., torch.Tensor] | None
 
 
 def _supports_layer(layer: MiniMaxH3Attention, group: dist.ProcessGroup) -> bool:
+    """Require standard dense attention and the same unchunked Ulysses group."""
     from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
     from vllm_omni.diffusion.attention.distributed_sparse_attention import supports_mindiesd_ulysses
     from vllm_omni.diffusion.attention.layer import Attention
@@ -109,6 +116,8 @@ def _exchange_qkv(
     valid: int,
     scale: float,
 ) -> None:
+    """Drain each transfer before consuming its result, including on preparation errors."""
+
     def pack(x: torch.Tensor) -> torch.Tensor:
         return x.unflatten(2, (_WORLD, _HEADS)).transpose(0, 2).contiguous()
 
@@ -135,14 +144,18 @@ def _exchange_qkv(
 
 @dataclass
 class LaserRequest:
+    """Keep collective admission and the first-layer verdict local to one denoise branch."""
+
     total: int
     valid: int
     verified: bool | None = None
     kernel: Callable[..., torch.Tensor] | None = None
     reverse: _UlyssesCtx | None = None
+    _blocks: torch.nn.ModuleList | None = None
 
     @staticmethod
     def supports(config: OmniDiffusionConfig, blocks: torch.nn.ModuleList) -> bool:
+        """Check the fixed pipeline configuration before building a request."""
         from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
         from vllm_omni.diffusion.attention.layer import Attention
 
@@ -174,20 +187,32 @@ class LaserRequest:
         valid: int,
         cu_seqlens: torch.Tensor,
     ) -> LaserExchange | None:
+        """Reuse admission for a fixed request; all ranks must replace block lists together.
+
+        Reject inconsistent layouts before the first exchange. A verified branch cannot
+        change its stream contract, group or shard geometry mid-request.
+        """
         if self.verified is False or torch.compiler.is_compiling() or hidden.device.type != "npu":
             return None
         capturing = getattr(torch.npu, "is_current_stream_capturing", None)
         if capturing is not None and capturing():
             return None
-        eligible = (
-            os.environ.get("MINDIE_SD_FA_TYPE") == _LASER
-            and capturing is not None
+        layout_ok = (
+            capturing is not None
             and torch.is_inference_mode_enabled()
             and hidden.dtype == torch.bfloat16
             and hidden.shape[0] * _WORLD == total == self.total
             and total - valid <= valid == self.valid <= total
             and cu_seqlens.shape == (3,)
             and (self.reverse is None or self.reverse.ulysses_pg is group)
+        )
+        if self.verified and self._blocks is blocks:
+            if not layout_ok:
+                raise RuntimeError("MiniMax-H3 Ulysses layout changed after verification")
+            return LaserExchange(self, group)
+        eligible = (
+            layout_ok
+            and os.environ.get("MINDIE_SD_FA_TYPE") == _LASER
             and dist.get_world_size(group) == _WORLD
             and dist.get_backend(group) == "hccl"
             and len(blocks) > 0
@@ -210,10 +235,14 @@ class LaserRequest:
         if not all(peer[0] for peer in peers):
             self.verified = False
             return None
+        self._blocks = blocks
+        self.verified = None
         return LaserExchange(self, group)
 
 
 class LaserExchange:
+    """Own scratch buffers on one stream for one forward, never across steps."""
+
     def __init__(self, request: LaserRequest, group: dist.ProcessGroup):
         self.request = request
         self.group = group
@@ -228,6 +257,7 @@ class LaserExchange:
         value: torch.Tensor,
         metadata: AttentionMetadata,
     ) -> torch.Tensor:
+        """Return the reference on first use; propagate layout, transfer and kernel errors."""
         request = self.request
         if request.verified is False:
             return attention(query, key, value, metadata)
@@ -269,6 +299,7 @@ class LaserExchange:
             dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=self.group)
             request.verified = bool(verdict.item())
             if not request.verified:
+                logger.info_once("MiniMax-H3 Laser first-use comparison failed; using standard attention")
                 self.buffers.clear()
             result = reference
         return strategy.post_attention(result, request.reverse)

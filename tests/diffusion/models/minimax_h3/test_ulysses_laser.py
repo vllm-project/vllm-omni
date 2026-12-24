@@ -161,6 +161,44 @@ def test_step_agrees_before_any_exchange(monkeypatch, npu, hidden, case):
 
 
 @torch.inference_mode()
+def test_verified_request_reuses_admission_only_for_the_same_blocks(monkeypatch, hidden):
+    group = object()
+    blocks = torch.nn.ModuleList([torch.nn.Module()])
+    blocks[0].attn = torch.nn.Identity()
+    request = laser.LaserRequest(37760, 37736)
+    checks, votes = [], []
+
+    def gather(out, vote, *, group):
+        votes.append(vote[0].item())
+        out.view(4, -1).copy_(vote)
+
+    def supports(layer, group):
+        checks.append(layer)
+        return True
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(laser, "_supports_layer", supports)
+    monkeypatch.setattr(laser, "_resolve_laser", lambda *args: torch.mul)
+    args = (hidden, 37760, 37736, torch.tensor([0, 37736, 37760]))
+    first = request.for_step(group, blocks, *args)
+    assert first is not None
+    request.reverse = SimpleNamespace(ulysses_pg=group)
+    request.verified = True
+    for _ in range(49):
+        step = request.for_step(group, blocks, *args)
+        assert step is not None and step is not first and step.buffers is not first.buffers
+    assert votes == [1] and checks == [blocks[0].attn]
+    with pytest.raises(RuntimeError, match="layout changed"):
+        request.for_step(object(), blocks, *args)
+    with pytest.raises(RuntimeError, match="layout changed"):
+        request.for_step(group, blocks, hidden, 37760, 37735, args[-1])
+    wrapped = torch.nn.ModuleList([torch.nn.Module()])
+    assert request.for_step(group, wrapped, *args) is None
+    assert request.for_step(group, blocks, *args) is None
+    assert votes == [1, 0]
+
+
+@torch.inference_mode()
 def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, hidden, tmp_path):
     from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
 
