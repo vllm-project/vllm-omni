@@ -4384,6 +4384,16 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
             "dependency": "tts_moss_v15_weekly",
             "files": ("tests/e2e/offline_inference/test_moss_tts_v1_5_expansion.py",),
         },
+        "Audex offline S2S · 1-GPU": {
+            "timeout": 120,
+            "test_timeout": 90,
+            "count": 1,
+            "artifact_name": "rocm-audex-s2s-weekly",
+            "dependency": "tts_audex_s2s_weekly",
+            "env": {"AUDEX_E2E_30B": "0"},
+            "run_level": "full_model",
+            "files": ("tests/e2e/offline_inference/test_audex_s2s.py",),
+        },
         "MiniMax Music3 · 1-GPU": {
             "timeout": 360,
             "test_timeout": 330,
@@ -4403,8 +4413,6 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     group = _find_group("TTS E2E Weekly", AMD_WEEKLY_PIPELINE)
     labels = [step["label"] for step in group["steps"]]
 
-    # The V1-only Audex and YuE2 owners left this group with ModelRunner V1.
-    # Their MRV2 online cases run in "Speech and Omni Parity · 1-GPU".
     assert "Audex TTS/TTA/S2S · 1-GPU" not in labels
     assert "YuE2 online · 1-GPU" not in labels
     parity = _find_step("Speech and Omni Parity · 1-GPU", AMD_WEEKLY_PIPELINE)
@@ -4414,9 +4422,10 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "tests/e2e/online_serving/test_yue2.py",
     ):
         assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, path) == [parity]
+    audex = _find_step("Audex offline S2S · 1-GPU", AMD_WEEKLY_PIPELINE)
+    assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, "tests/e2e/offline_inference/test_audex_s2s.py") == [audex]
     for path in (
         "tests/e2e/offline_inference/test_audex_tts.py",
-        "tests/e2e/offline_inference/test_audex_s2s.py",
         "tests/e2e/offline_inference/test_audex_s2t.py",
         "tests/e2e/offline_inference/test_audex_tta.py",
     ):
@@ -4500,6 +4509,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "tests/e2e/offline_inference/test_gepard_tts.py": 3,
         "tests/e2e/online_serving/test_gepard_tts.py": 11,
         "tests/e2e/offline_inference/test_moss_tts_v1_5_expansion.py": 1,
+        "tests/e2e/offline_inference/test_audex_s2s.py": 1,
         "tests/e2e/online_serving/test_minimax_music3.py": 2,
     }
     for path, expected_count in marker_counts.items():
@@ -7091,7 +7101,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 77
+    assert len(steps) == 78
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
