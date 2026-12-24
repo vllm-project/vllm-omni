@@ -2210,8 +2210,9 @@ def build_diffusion_config(
         include_engine_adapter_metadata=True,
     )
     od_config = OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
+    runtime_cfg = getattr(metadata, "runtime_cfg", None)
 
-    if is_cpu_runtime_devices(metadata.runtime_cfg):
+    if is_cpu_runtime_devices(runtime_cfg):
         stage_role = resolve_diffusion_stage_role(
             od_config.stage_role,
             getattr(od_config, "model_stage", None),
@@ -2253,7 +2254,7 @@ def build_diffusion_config(
             od_config.additional_config.setdefault(f"diffusion_kv_profile_{dimension}", value)
 
     if od_config.distributed_executor_backend == "ray":
-        runtime_env = _to_dict(_get_attr_or_item(metadata.runtime_cfg, "env", {}) or {})
+        runtime_env = _to_dict(_get_attr_or_item(runtime_cfg, "env", {}) or {})
         od_config.ray_worker_env = {str(key): str(value) for key, value in runtime_env.items()}
 
     num_devices_per_stage = od_config.parallel_config.world_size

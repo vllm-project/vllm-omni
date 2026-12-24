@@ -29,3 +29,8 @@ class CPUOmniPlatform(UnspecifiedOmniPlatform):
     @classmethod
     def synchronize(cls) -> None:
         """CPU ops are synchronous."""
+
+    @classmethod
+    def record_device_event(cls) -> None:
+        """CPU ops are synchronous and do not record accelerator events."""
+        return None

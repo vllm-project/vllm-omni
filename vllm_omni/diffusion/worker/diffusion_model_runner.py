@@ -644,7 +644,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        memory_profiler = DeviceMemoryProfiler() if self.device.type != "cpu" else nullcontext()
+        is_cpu_device = getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu"
+        memory_profiler = DeviceMemoryProfiler() if not is_cpu_device else nullcontext()
         with get_memory_context():
             with memory_profiler as profiler:
                 self.pipeline = model_loader.load_model(
@@ -1024,7 +1025,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if sampling_params.generator is None and sampling_params.seed is not None:
             if sampling_params.generator_device is not None:
                 gen_device = sampling_params.generator_device
-            elif self.device.type == "cpu":
+            elif getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu":
                 gen_device = "cpu"
             else:
                 gen_device = self.device
@@ -1138,7 +1139,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
-        record_output_peak_memory = record_output_peak_memory and self.device.type != "cpu"
+        is_cpu_device = getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu"
+        record_output_peak_memory = record_output_peak_memory and not is_cpu_device
 
         # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
         # better perf. HSDP2's fully_shard pre-forward hooks need tensor version

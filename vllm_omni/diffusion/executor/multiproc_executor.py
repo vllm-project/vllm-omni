@@ -411,7 +411,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 daemon=True,
             )
             scheduler_pipe_readers.append(reader)
-            with _worker_platform_env(od_config):
+            if getattr(od_config, "execution_device", None) == "cpu":
+                with _worker_platform_env(od_config):
+                    process.start()
+            else:
                 process.start()
             processes.append(process)
 
