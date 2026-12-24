@@ -163,9 +163,8 @@ such requests with HTTP 400. Use `auto` and validate the selected name.
   `audio: {"format": "pcm16", "voice": "dave"}` for speech.
 - **Responses** (`POST /v1/responses`): send the flat function definition.
   Append the returned `function_call` and a `function_call_output` item
-  with `call_id` and string `output` to the input history. The SherryOmni
-  extension accepts `{"type":"input_audio","input_audio":{"data":"…","format":"wav"}}`
-  in a user message. Use Chat Completions or Realtime for spoken output.
+  with `call_id` and string `output` to the input history. Use `input_text`
+  for text parts. Use Chat Completions or Realtime for speech.
 - **Realtime** (`/v1/realtime?duplex=0`): follow the
   [turn-based protocol](realtime_openai_duplex_api.md). Use WSS with TLS
   configured on the server or at the ingress. Supply flat tools in

@@ -162,7 +162,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateAudioGenerateRequest,
     OpenAICreateSpeechRequest,
 )
-from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest, SherryResponsesRequest
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
     _INT64_MAX,
     _INT64_MIN,
@@ -482,16 +482,6 @@ async def omni_run_server_worker(
         remove_route_from_app(app, "/v1/chat/completions/batch", {"POST"})
         remove_route_from_app(app, "/v1/models", {"GET"})  # Remove upstream /v1/models to use omni's handler
         remove_route_from_app(app, "/health", {"GET"})
-        hf_config = getattr(getattr(engine_client, "model_config", None), "hf_config", None)
-        if "generate" in supported_tasks and getattr(hf_config, "model_type", None) == "sherry_omni":
-            from vllm.entrypoints.openai.responses.api_router import create_responses
-
-            remove_route_from_app(app, "/v1/responses", {"POST"})
-
-            @app.post("/v1/responses", dependencies=[Depends(validate_json_request)])
-            async def sherry_responses(request: SherryResponsesRequest, raw_request: Request):
-                return await create_responses(request, raw_request)
-
         app.include_router(router)
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
         od_config = get_od_config() if callable(get_od_config) else None

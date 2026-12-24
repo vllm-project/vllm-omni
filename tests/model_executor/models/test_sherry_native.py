@@ -350,20 +350,6 @@ def test_spoken_tool_round_trip():
         template.render(**kwargs, raise_exception=reject)
 
 
-def test_responses_audio_history():
-    from vllm_omni.entrypoints.openai.protocol.chat_completion import SherryResponsesRequest
-
-    audio = {"type": "input_audio", "input_audio": {"data": "YQ==", "format": "wav"}}
-    user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hola"}, audio]}
-    call = {"type": "function_call", "call_id": "w1", "name": "get_weather", "arguments": '{"city":"Madrid"}'}
-    result = {"type": "function_call_output", "call_id": "w1", "output": "17 C"}
-    request = SherryResponsesRequest(input=[user, call, result])
-    assert list(request.input[0]["content"]) == user["content"]
-    assert len(request.input) == 3
-    with pytest.raises(ValueError):
-        SherryResponsesRequest(input=[dict(user, content=[{"type": "input_audio"}])])
-
-
 def test_snapshot_index_counts_tensor_bytes_once(tmp_path):
     import json
 
