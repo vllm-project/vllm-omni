@@ -206,12 +206,15 @@ def fix_timestamp(values: list[int]) -> list[int]:
     onto the longest non-decreasing subsequence (interpolating longer runs)
     so paired start/end markers stay ordered. Port of
     ``Qwen3ForceAlignProcessor.fix_timestamp`` (Apache-2.0).
+
+    Equal bins extend the subsequence. To match the original forward scan,
+    select the first endpoint of maximum length and the first valid
+    predecessor at each level. A minimum tail can select different bins.
     """
     n = len(values)
     if n == 0:
         return []
 
-    # Find subsequence lengths in O(n log n). Equal bins extend the sequence.
     tails: list[int] = []
     levels: list[list[int]] = []
     for i, value in enumerate(values):
@@ -223,8 +226,6 @@ def fix_timestamp(values: list[int]) -> list[int]:
             tails[length] = value
         levels[length].append(i)
 
-    # Keep the first endpoint and first valid predecessor, as in the original
-    # forward scan. A minimum-tail predecessor can select different bins.
     is_normal = [False] * n
     idx = levels[-1][0]
     is_normal[idx] = True
