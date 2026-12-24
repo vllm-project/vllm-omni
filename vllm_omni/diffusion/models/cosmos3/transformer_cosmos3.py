@@ -63,6 +63,7 @@ from vllm_omni.diffusion.models.utils import release_module_parameters_to_meta
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     OffloadStrategy,
+    host_weight_runtime_enabled,
     offload_streams_blocks,
     resolve_offload,
     resolve_offload_strategy,
@@ -1737,7 +1738,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 and get_tensor_model_parallel_world_size() == 1
                 and not _pp_parallel_active()
                 and not getattr(od_config, "lora_path", None)
-                and getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
+                and not host_weight_runtime_enabled(od_config)
                 and mixed_precision_config is None
             ):
                 try:
