@@ -5258,13 +5258,17 @@ def test_a_latent_source_expires_a_ttl_after_its_last_use(test_client, mocker: M
     latents = tmp_path / "latents"
     latents.mkdir()
     _serve_latent_directory(handler._engine_client, latents, latent_cache_ttl=60)
-    renew, threads = video_generation_helpers._renew_latent_source, []
+    threads = []
 
-    def recorded_renew(*args):
-        threads.append(threading.current_thread().name)
-        return renew(*args)
+    def recorded(function):
+        def call(*args):
+            threads.append(threading.current_thread().name)
+            return function(*args)
 
-    monkeypatch.setattr(video_generation_helpers, "_renew_latent_source", recorded_renew)
+        return call
+
+    for name in ("_latent_source_marker", "_renew_latent_sources"):
+        monkeypatch.setattr(video_generation_helpers, name, recorded(getattr(video_generation_helpers, name)))
     jobs = []
     for _ in range(2):
         job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
@@ -5292,7 +5296,69 @@ def test_a_latent_source_expires_a_ttl_after_its_last_use(test_client, mocker: M
     test_client.portal.call(video_generation_helpers._sweep_latent_sources, handler)
     assert not (latents / f"{used}.pt").exists() and not (latents / f"{used}.done").exists()
     assert test_client.delete(f"/v1/videos/{used}").status_code == 200
-    assert len(threads) == 3 and all(name.startswith("latent_files") for name in threads)
+    assert len(threads) == 5 and all(name.startswith("latent_files") for name in threads)
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_a_request_refused_for_one_latent_source_renews_neither(test_client, mocker: MockerFixture, tmp_path, endpoint):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents, latent_cache_ttl=60)
+    sources = []
+    for _ in range(2):
+        job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+        _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+        (latents / f"{job}.pt").write_bytes(b"latents")
+        _age(latents / f"{job}.done", 50)
+        sources.append(job)
+    source, other = sources
+    aged = {job: (latents / f"{job}.done").stat().st_mtime for job in sources}
+    for extra, refused in (
+        ({"continue_from": source, "continue_into": "video_gen_unknown"}, "continue_into"),
+        ({"continue_from": "video_gen_unknown", "continue_into": source}, "continue_from"),
+    ):
+        data = {"prompt": "Continue.", "extra_params": json.dumps(extra)}
+        response = test_client.post(endpoint, data=data)
+        assert response.status_code == 400
+        assert f"{refused} video 'video_gen_unknown' is unknown, expired or has not completed" in response.text
+        assert (latents / f"{source}.done").stat().st_mtime == aged[source]
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source, "continue_into": other})}
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 200
+    assert all(time.time() - (latents / f"{job}.done").stat().st_mtime < 5 for job in sources)
+
+
+def test_a_continue_into_source_is_held_from_acceptance_until_the_job_ends(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents, latent_cache_ttl=60)
+    source = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+    _wait_for_status(test_client, source, VideoGenerationStatus.COMPLETED.value)
+    (latents / f"{source}.pt").write_bytes(b"latents")
+    started = []
+
+    async def not_started(handler, request, video_id, *args, **kwargs):
+        started.append(video_id)
+        await asyncio.Future()
+
+    monkeypatch.setattr(api_server, "_run_video_generation_job", not_started)
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_into": source})}
+    queued = test_client.post("/v1/videos", data=data).json()["id"]
+    _wait_until(lambda: started == [queued])
+    _age(latents / f"{source}.done", 61)
+    test_client.portal.call(video_generation_helpers._sweep_latent_sources, handler)
+
+    assert (latents / f"{source}.pt").exists() and (latents / f"{source}.done").exists()
+    assert test_client.delete(f"/v1/videos/{queued}").status_code == 200
+    _wait_until(lambda: queued not in video_generation_helpers._CONTINUE_INTO_SOURCES)
+    test_client.portal.call(video_generation_helpers._sweep_latent_sources, handler)
+    assert not (latents / f"{source}.pt").exists() and not (latents / f"{source}.done").exists()
 
 
 @pytest.mark.parametrize("source_key", ["continue_from", "continue_into"])

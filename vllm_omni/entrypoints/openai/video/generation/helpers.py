@@ -444,9 +444,6 @@ async def _run_video_generation_job(
         return
 
     started_at = time.perf_counter()
-    continue_into = (request.extra_params or {}).get(CONTINUE_INTO)
-    if isinstance(continue_into, str):
-        _CONTINUE_INTO_SOURCES[video_id] = continue_into
     try:
 
         async def _mark_started() -> None:
@@ -534,7 +531,16 @@ async def _run_video_generation_job(
         raise
     finally:
         resources.cleanup()
-        _CONTINUE_INTO_SOURCES.pop(video_id, None)
+
+
+def _hold_continue_into_source(video_id: str, request: VideoGenerationRequest) -> None:
+    source = (request.extra_params or {}).get(CONTINUE_INTO)
+    if isinstance(source, str):
+        _CONTINUE_INTO_SOURCES[video_id] = source
+
+
+def _release_continue_into_source(video_id: str) -> None:
+    _CONTINUE_INTO_SOURCES.pop(video_id, None)
 
 
 async def _persist_uploaded_video_references(uploads: list[UploadFile], resources: VideoRequestResources) -> list[str]:
@@ -643,11 +649,15 @@ async def validate_latent_continuation_source(
     request: VideoGenerationRequest,
 ) -> str | None:
     """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server."""
-    sources = {key: (request.extra_params or {}).get(key) for key in (CONTINUE_FROM, CONTINUE_INTO)}
+    extra = request.extra_params or {}
+    sources = {key: extra[key] for key in (CONTINUE_FROM, CONTINUE_INTO) if extra.get(key) is not None}
     for key, source in sources.items():
-        if source is not None:
-            await _require_latent_source(handler, key, source)
-    return sources[CONTINUE_FROM]
+        await _require_latent_source(handler, key, source)
+    if sources and handler.latent_cache_dir is not None:
+        stale = await _on_latent_files(_renew_latent_sources, handler, list(sources.values()))
+        if stale is not None:
+            raise _unavailable_latent_source(next(key for key, source in sources.items() if source == stale), stale)
+    return sources.get(CONTINUE_FROM)
 
 
 async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
@@ -662,10 +672,14 @@ async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, sour
             detail=f"{key} must be a video id returned by POST /v1/videos.",
         )
     if not await _latent_source_completed(handler, source):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"{key} video {source!r} is unknown, expired or has not completed.",
-        )
+        raise _unavailable_latent_source(key, source)
+
+
+def _unavailable_latent_source(key: str, source: str) -> HTTPException:
+    return HTTPException(
+        status_code=HTTPStatus.BAD_REQUEST.value,
+        detail=f"{key} video {source!r} is unknown, expired or has not completed.",
+    )
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
@@ -674,23 +688,36 @@ async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str)
         return False
     if handler.latent_cache_dir is None:
         return job is not None
-    return await _on_latent_files(_renew_latent_source, handler, source)
+    return await _on_latent_files(_latent_source_marker, handler, source) is not None
 
 
-def _renew_latent_source(handler: OmniOpenAIServingVideo, source: str) -> bool:
+def _latent_source_marker(handler: OmniOpenAIServingVideo, source: str) -> Path | None:
     directory, ttl = handler.latent_cache_dir, handler.latent_cache_retention.ttl
     clip, done = (persisted_clip_path(directory, source, suffix) for suffix in (".pt", LATENT_SOURCE_DONE))
     if clip is None or done is None or not clip.is_file() or not done.is_file():
-        return False
-    if ttl is None:
-        return True
-    try:
-        if done.stat().st_mtime + ttl <= time.time():
-            return False
-        os.utime(done)
-    except FileNotFoundError:
-        return False
-    return True
+        return None
+    if ttl is not None:
+        try:
+            if done.stat().st_mtime + ttl <= time.time():
+                return None
+        except FileNotFoundError:
+            return None
+    return done
+
+
+def _renew_latent_sources(handler: OmniOpenAIServingVideo, sources: list[str]) -> str | None:
+    markers = []
+    for source in sources:
+        if (done := _latent_source_marker(handler, source)) is None:
+            return source
+        markers.append((source, done))
+    if handler.latent_cache_retention.ttl is not None:
+        for source, done in markers:
+            try:
+                os.utime(done)
+            except FileNotFoundError:
+                return source
+    return None
 
 
 def _on_latent_files(function: Callable[..., _T], *args: Any, **kwargs: Any) -> asyncio.Future[_T]:

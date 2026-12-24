@@ -630,7 +630,8 @@ curl -s http://localhost:8091/v1/videos \
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. An id is accepted as
   `continue_from` or `continue_into` only while both files exist, before and
-  after a restart. The API server and every DiT rank must see the same
+  after a restart. The `/v1/realtime/video` WebSocket endpoint rejects
+  both, since it does not run these checks. The API server and every DiT rank must see the same
   directory. When storage expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`)
   deletes a video, both files go with it. The server refuses to start with
   `latent_cache_dir` under rank-local data parallelism
@@ -641,7 +642,9 @@ curl -s http://localhost:8091/v1/videos \
     - `latent_cache_ttl` (default `86400`): a completed clip is removed this
       long after its last use, which is its completion or the last request that
       named it as `continue_from` or `continue_into` (accepting such a request
-      touches `<id>.done`). An expired id is refused as `continue_from` or
+      touches `<id>.done`; a request the API server refuses because one of
+      its ids is unknown, expired or not completed touches neither). An
+      expired id is refused as `continue_from` or
       `continue_into` with 400 (`... is unknown, expired or has not
       completed.`) from its deadline on; the video itself stays until `DELETE`
       or storage expiration. `0` or `null` keeps completed clips until they
