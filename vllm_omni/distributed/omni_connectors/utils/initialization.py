@@ -319,16 +319,20 @@ def load_omni_transfer_config(
     global_connectors = runtime_config.get("connectors", {})
     # Transfer config is also loaded directly from the resolved YAML, without
     # DeployConfig. Apply the same named-connector overlay on this path.
-    from vllm_omni.config.stage_config import _merge_connectors
+    from vllm_omni.config.stage_config import _merge_connectors, _merge_stage_lists
     from vllm_omni.platforms import current_omni_platform
 
     platform = (current_omni_platform.device_name or "").lower()
-    platform_connectors = (config_dict.get("platforms") or {}).get(platform, {}).get("connectors")
+    platform_section = (config_dict.get("platforms") or {}).get(platform) or {}
+    platform_connectors = platform_section.get("connectors")
     if platform_connectors:
         global_connectors = _merge_connectors(global_connectors, platform_connectors) or {}
 
     # Parse stage-level connectors
     stage_args = config_dict.get("stage_args", [])
+    platform_stages = platform_section.get("stages")
+    if platform_stages:
+        stage_args = _merge_stage_lists(stage_args, platform_stages)
     expected_edges: set[tuple[str, str]] = set()
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
@@ -526,7 +530,7 @@ def build_stage_connectors(
     # Convert dictionary-formatted config to ConnectorSpec objects.
     # Only instantiate INPUT connectors ("from_stage_X") — the stage worker
     # only receives via connectors.  Output connectors are handled at the
-    # orchestrator level (try_send_via_connector uses orchestrator connectors).
+    # orchestrator level.
     stage_connector_specs = {}
     for key, config in connectors_config.items():
         if not key.startswith("from_stage_"):
