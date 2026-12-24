@@ -804,3 +804,16 @@ def test_unverified_speaker_prefill_uses_one_position(local: bool) -> None:
     req.output_token_ids.append(7)
     payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[7])
     assert payload.meta.next_stage_prompt_len == 1
+
+
+def test_ack_end_only_changes_talker_boundary() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import thinker2talker_async_chunk
+
+    tm = _fake_transfer_manager()
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    for token, eos, expected in [(7, None, [7]), (_PAD, 2, [7, 2]), (_PAD, None, [7, 2, _PAD])]:
+        req.output_token_ids.append(token)
+        mm = {} if eos is None else {"nvc_ack_talker_eos": torch.tensor([eos])}
+        payload = thinker2talker_async_chunk(tm, mm, req, new_token_ids=[token])
+        assert payload.ids.all == [_PAD, *expected]
+    assert req.output_token_ids == [7, _PAD, _PAD]

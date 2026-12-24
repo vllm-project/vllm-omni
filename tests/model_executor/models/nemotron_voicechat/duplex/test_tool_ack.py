@@ -561,6 +561,7 @@ def test_result_after_last_ack_word_preserves_only_unplayed_finish_frames(played
         "nvc_function_response_batches": [{"generation": 1, "token_ids": [99]}],
     }
     model._sync_tool_ack(session, runtime)
+    assert bool(session.get("nvc_ack_tail_handoff")) == (played < 16)
     for _ in range(max(0, 16 - played)):
         model._sync_forced_function_response(session, runtime)
         assert "forced_function_token" not in session
@@ -592,6 +593,7 @@ def test_result_arriving_mid_ack_hands_the_text_channel_to_the_answer() -> None:
     NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, updated)
     assert "call_1" not in session["nvc_tool_ack_queues"]
 
+    assert "nvc_ack_tail_handoff" not in session
     for expected in (103, 104, 12, 999):
         NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, updated)
         assert _sample_text(model) == expected

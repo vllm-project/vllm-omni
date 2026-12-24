@@ -577,6 +577,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             ack_continuations = []
             ack_progress = []
+            ack_ends: list[int] = []
             for info, fast_flag in zip(info_dicts, fast_path):
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 queues = session.get("nvc_tool_ack_queues")
@@ -611,8 +612,23 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         if isinstance(call_id, str)
                     )
                 )
+                # End the ACK on the acoustic timeline only. The result
+                # still belongs to this response on the client timeline.
+                eos = session.get("nvc_text_eos_id")
+                # Give the spoken tail time to finish before resetting
+                # codec feedback during the paced result's PAD frames.
+                ends_ack = (
+                    session.get("nvc_ack_tail_handoff")
+                    and session.get("nvc_paced_result")
+                    and session.get("nvc_result_pacing_budget") == _ACK_FINISH_PAD_FRAMES
+                    and isinstance(eos, int)
+                    and not owns_frame
+                )
+                ack_ends.append(eos if ends_ack else -1)
                 progress = speaking and not waiting and not owns_frame and session.get("forced_function_token") is None
                 ack_progress.append(torch.tensor([int(progress)], dtype=torch.int64))
+            if any(end >= 0 for end in ack_ends):
+                multimodal_outputs["nvc_ack_talker_eos"] = [torch.tensor([end], dtype=torch.int64) for end in ack_ends]
             if any(bool(flag.item()) for flag in ack_continuations):
                 multimodal_outputs["nvc_ack_continuation"] = ack_continuations
                 multimodal_outputs["nvc_ack_progress"] = ack_progress
@@ -1215,6 +1231,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 if session.get("nvc_speaking_call") == call_id:
                     session.pop("nvc_speaking_call")
                     finish_pads = session.pop("nvc_ack_finish_pads", 0)
+                    session.pop("nvc_ack_tail_handoff", None)
                     if runtime_config.get("nvc_function_response_generation", 0) > session.get(
                         "function_response_generation", 0
                     ):
@@ -1227,6 +1244,11 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         # The talker can still be voicing the ACK after its
                         # last text token. Preserve the same tail on either
                         # side of that boundary, crediting PADs already sent.
+                        # Only a result interrupting the acoustic tail needs
+                        # a Talker boundary. Keep the original timeline if
+                        # words are still pending or the tail already elapsed.
+                        if not words and finish_pads:
+                            session["nvc_ack_tail_handoff"] = True
                         if words or finish_pads:
                             finishing = remainder[: words + finish_pads]
                             session["nvc_finishing_ack"] = finishing
@@ -1332,6 +1354,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         if not queue:
             session.pop("nvc_paced_result", None)
             session.pop("nvc_result_pacing_budget", None)
+            session.pop("nvc_ack_tail_handoff", None)
         if session.get("forced_function_token") is None and isinstance(queue, list) and queue:
             # The closing tag can span multiple tokenizer IDs. Use the
             # actual queue boundary to start paced feedback after an ACK.

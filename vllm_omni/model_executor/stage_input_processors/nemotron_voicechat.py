@@ -243,6 +243,15 @@ def thinker2talker_async_chunk(
     if reported_pad is not None:
         pad_id = int(reported_pad)
     timeline = [pad_id] * logical_prompt_len + generated
+    # Keep raw token IDs intact for cumulative request-prefix comparisons.
+    boundaries: tuple[tuple[int, int], ...] = ()
+    if is_duplex:
+        boundaries = state.get("nvc_ack_boundaries", ()) if isinstance(state, dict) else ()
+        eos = _info_get(multimodal_output, "nvc_ack_talker_eos")
+        if eos is not None and int(eos) >= 0 and len(generated) == len(previous) + 1 and generated[-1] == pad_id:
+            boundaries = (*boundaries, (len(generated), int(eos)))
+        for position, token in boundaries:
+            timeline[position] = token
 
     # The NATIVE talker (connector extra ``native_talker: true``, matching the
     # stage's hf_overrides.use_native_talker) maps engine positions 1:1 onto
@@ -272,6 +281,7 @@ def thinker2talker_async_chunk(
         return None
     transfer_manager.request_payload[request_id] = {
         "nvc_timeline_len": len(timeline),
+        "nvc_ack_boundaries": boundaries,
         "nvc_duplex_text_tokens": generated if is_duplex else (),
     }
 
