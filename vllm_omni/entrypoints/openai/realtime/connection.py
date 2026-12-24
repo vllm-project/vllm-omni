@@ -34,11 +34,7 @@ from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
 from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
-    ChatCompletionRequest,
-    ChatCompletionToolsParam,
-)
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -1459,14 +1455,16 @@ class OpenAIFullDuplexConnection:
         active.item_id = item_id
         output_index = 0
 
-        parser_tools = [ChatCompletionToolsParam(**tool) for tool in self._convert_tools(tools)] if tools else None
+        parser_tools = self._convert_tools(tools) if tools else None
         prompt_token_ids = engine_input.get("prompt_token_ids") or []
         parser_request = ChatCompletionRequest(
             messages=[],
-            tools=parser_tools,
+            # vLLM 0.35's before-validator expects the raw JSON shapes here:
+            # it rejects typed tool_choice values and indexes tools as dicts.
+            tools=parser_tools,  # type: ignore[arg-type]
             # Chat completions rejects tool_choice without tools, but a session
             # can still carry "auto" after the client clears its tool list.
-            tool_choice=self._convert_tool_choice(tool_choice) if parser_tools else None,
+            tool_choice=self._convert_tool_choice(tool_choice) if parser_tools else None,  # type: ignore[arg-type]
             reasoning_effort=response.reasoning_effort,
             include_reasoning=False,
             skip_special_tokens=True,
@@ -2297,7 +2295,7 @@ class OpenAIFullDuplexConnection:
     @staticmethod
     def _convert_tool_choice(
         tool_choice: Any,
-    ) -> str | ChatCompletionNamedToolChoiceParam | None:
+    ) -> str | dict[str, Any] | None:
         if tool_choice is None:
             return None
         if isinstance(tool_choice, str):
@@ -2305,10 +2303,7 @@ class OpenAIFullDuplexConnection:
         choice_type = getattr(tool_choice, "type", None)
         name = getattr(tool_choice, "name", None)
         if choice_type == "function" and name:
-            return ChatCompletionNamedToolChoiceParam(
-                type="function",
-                function={"name": name},
-            )
+            return {"type": "function", "function": {"name": name}}
         return "auto"
 
     def _assistant_item_text(self, item: types.RealtimeConversationItemAssistantMessage) -> str:
