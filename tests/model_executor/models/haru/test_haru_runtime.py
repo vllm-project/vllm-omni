@@ -21,8 +21,8 @@ from vllm_omni.model_executor.models.haru.haru import AudioProjector, HaruForCon
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
 from vllm_omni.model_executor.models.haru.prompt import prompt_length
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
-from vllm_omni.worker_v2.model_states import init_omni_model_state
-from vllm_omni.worker_v2.omni_sampler import sample_with_output
+from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.omni_sampler import sample_with_output
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -268,7 +268,8 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
         assert [audio.shape for audio in reordered["model_outputs"]] == [(TINY_SPEC.frame_samples,)] * 2
         assert [sr.item() for sr in reordered["sr"]] == [TINY_SPEC.sample_rate] * 2
         assert tiny_haru.runtime._conversations["a"].token.item() == 2
-        assert tiny_haru.runtime._conversations["b"].token.item() == 4
+        token_b = tiny_haru.runtime._conversations["b"].token
+        assert token_b is not None and token_b.item() == 4
 
         next_frame = run_step(["b"], [1], [1], [PROMPT_LEN + 2, PROMPT_LEN], [3])
         assert next_frame["meta"]["req_id"] == ["b"]
