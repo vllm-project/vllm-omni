@@ -380,9 +380,14 @@ def load_minimax_h3_turbo_lora(
         return None
     spec = parse_turbo_filename(lora_file.name)
     if spec is None:
-        # Not a Turbo artifact by name; leave it to the next loader.
-        return None
+        spec = parse_pika_turbo_filename(lora_file.name)
+        if spec is None:
+            return None
     with safe_open(lora_file, framework="pt", device="cpu") as checkpoint:
+        if spec.rank == 0:
+            if "transformer_blocks.0.attn.to_q.lora_A.default.weight" not in checkpoint.keys():
+                return None
+            spec = replace(spec, rank=_TURBO_RANK, alpha=float(_TURBO_RANK))
         # Three published artifacts declare no key_format, so absence is not an
         # error; a declaration naming a different format is.
         metadata = checkpoint.metadata() or {}

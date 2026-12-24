@@ -262,6 +262,17 @@ def test_h3_turbo_ref2v_artifact_needs_a_ref2va_only_server(tmp_path, partition)
         )
 
 
+def test_pika_diffusers_layout(tmp_path):
+    path = tmp_path / "pika_h3_flex_turbo_6step_ref2va.safetensors"
+    _write_tiny_turbo(path, alpha=None)
+    model, helper, spec = load_minimax_h3_turbo_lora(
+        partition="ref2va", lora_request=_request(path), lora_path=path, dtype=torch.float32
+    )
+    assert len(model.loras) == 312
+    assert helper.r == helper.lora_alpha == 128
+    assert (spec.denoise_steps, spec.video_shift, spec.audio_shift) == (6, 12, 3)
+
+
 def test_h3_turbo_ref2v_artifact_loads_on_a_ref2va_server(tmp_path):
     path = tmp_path / "minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors"
     _write_tiny_turbo(path)

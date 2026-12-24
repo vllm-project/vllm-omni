@@ -5189,7 +5189,7 @@ class MiniMaxH3Pipeline(
             if preview:
                 if (
                     canvas.high != (384, 672)
-                    or parse_pika_turbo_filename(turbo.filename) != turbo
+                    or parse_pika_turbo_filename(turbo.filename) is None
                     or turbo.denoise_steps != 6
                     or self.parallel_config.tensor_parallel_size != 1
                 ):
