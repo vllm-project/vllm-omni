@@ -365,8 +365,8 @@ def test_late_terminal_client_error_routes_to_originating_client_after_free():
     from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
     from vllm_omni.errors import OmniClientError
     from vllm_omni.outputs import OmniModelRunnerOutput
-    from vllm_omni.worker_v2.delivery import OmniDeliveryManager
-    from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+    from vllm_omni.worker.delivery import OmniDeliveryManager
+    from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
     def rejecting_terminal_processor(transfer_manager, multimodal_output, request, is_finished=False):
         del multimodal_output

@@ -12,8 +12,8 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_omni.model_executor.models.bagel.bagel import OmniBagelForConditionalGeneration
 from vllm_omni.model_executor.models.bagel.model_state import BagelModelState
-from vllm_omni.worker_v2.model_states import init_omni_model_state
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
