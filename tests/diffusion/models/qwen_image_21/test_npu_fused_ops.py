@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -100,24 +102,56 @@ def test_pair_view_alignment():
     assert not ops._can_view_as_pairs(qkv)
 
 
+@pytest.fixture
+def transformer(monkeypatch):
+    from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
+
+    monkeypatch.setattr(transformer, "QKVParallelLinear", lambda **kw: SimpleNamespace(num_heads=2, num_kv_heads=2))
+    monkeypatch.setattr(transformer, "RowParallelLinear", lambda *args, **kw: torch.nn.Identity())
+    return transformer
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize("case", ["a2", "other_soc", "laser", "quantized", "cpu"])
-def test_attention_layout(monkeypatch, case):
+def test_attention_layout(monkeypatch, transformer, case):
     from vllm_omni import platforms
-    from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
 
     monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
     if case == "laser":
         monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
     monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: case != "cpu"))
     monkeypatch.setattr(ops, "is_atlas_a2", lambda: case != "other_soc")
-    monkeypatch.setattr(transformer, "QKVParallelLinear", lambda **kw: SimpleNamespace(num_heads=2, num_kv_heads=2))
-    monkeypatch.setattr(transformer, "RowParallelLinear", lambda *args, **kw: torch.nn.Identity())
     monkeypatch.setattr(transformer, "Attention", lambda **kw: SimpleNamespace(use_ring=True, **kw))
     model = transformer.QwenImage21Attention(256, 2, 128, quant_config=object() if case == "quantized" else None)
     assert model.attn.qkv_layout == ("BSND" if case == "a2" else None)
     assert getattr(model.prefix_attn, "qkv_layout", None) is None
     assert model._npu_qk_fusion == (case not in ("quantized", "cpu"))
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("atlas_a2,expected", [(True, "BSND"), (False, "BNSD")])
+def test_attention_mindie_layout(monkeypatch, transformer, atlas_a2, expected):
+    from vllm_omni import platforms
+    from vllm_omni.diffusion.attention import layer
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+
+    monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
+    monkeypatch.setattr(platforms.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(ops, "is_atlas_a2", lambda: atlas_a2)
+    monkeypatch.setattr(layer, "get_current_diffusion_config_or_none", lambda: None)
+    monkeypatch.setattr(layer, "get_attn_backend_for_role", lambda **kw: (FlashAttentionBackend, None))
+    monkeypatch.setattr(layer, "build_parallel_attention_strategy", lambda **kw: NoParallelAttention())
+    forward = Mock()
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(attention_forward=forward))
+
+    model = transformer.QwenImage21Attention(256, 2, 128)
+    assert model.attn.qkv_layout == ("BSND" if atlas_a2 else None)
+    q = torch.empty(1, 8, 2, 128, dtype=torch.bfloat16)
+    model.attn.attention.forward_fa_npu(q, q, q)
+    forward.assert_called_once()
+    assert forward.call_args.kwargs["op_type"] == "fused_attn_score"
+    assert forward.call_args.kwargs["layout"] == expected
 
 
 @pytest.mark.cpu
