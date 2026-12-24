@@ -19,6 +19,7 @@ import inspect
 import json
 import os
 import statistics
+import sys
 from pathlib import Path
 
 import torch
@@ -38,7 +39,7 @@ def main() -> None:
     parser.add_argument("--sequence", type=positive_int, default=4095)
     parser.add_argument("--heads", type=positive_int, default=40)
     parser.add_argument("--head-dim", type=positive_int, default=128)
-    parser.add_argument("--backend", choices=["FA", "FA3"], default="FA3")
+    parser.add_argument("--backend", choices=["FA", "FA3", "VLLM_FA"], default="FA3")
     parser.add_argument("--warmup", type=positive_int, default=5)
     parser.add_argument("--rounds", type=positive_int, default=10)
     parser.add_argument("--calls-per-round", type=positive_int, default=5)
@@ -105,11 +106,19 @@ def main() -> None:
             dtype=torch.int64,
         )
         dist.all_reduce(memory, op=dist.ReduceOp.MAX)
+        # The env var only requests CE; a workspace is credited only once CeRingComm setup succeeded.
+        workspaces = sys.modules.get("vllm_omni.diffusion.distributed.a2a_permute")
+        ce_active = torch.tensor(
+            int(workspaces is not None and any(w.ring_credited for w in workspaces._SYMM_WORKSPACES.values())),
+            device=device,
+        )
+        dist.all_reduce(ce_active, op=dist.ReduceOp.MIN)
         if rank == 0:
             source_paths = [Path(inspect.getfile(module)) for module in (ring_flash_attn, ring_utils)]
-            fused_path = source_paths[1].with_name("fused_merge.py")
-            if fused_path.exists():
-                source_paths.append(fused_path)
+            for name in ("fused_merge.py", "ce_transport.py"):
+                extra_path = source_paths[1].with_name(name)
+                if extra_path.exists():
+                    source_paths.append(extra_path)
             allocated, reserved, retries = memory.tolist()
             result = {
                 "scope": "unprofiled complete Ring call; MAX rank time per round",
@@ -117,6 +126,8 @@ def main() -> None:
                     key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
                 },
                 "world_size": world_size,
+                "ring_ce_transport": os.environ.get("VLLM_OMNI_RING_CE_TRANSPORT", "0"),
+                "ring_ce_active": bool(ce_active.item()),
                 "shape_per_rank": shape,
                 "dtype": "bfloat16",
                 "gpu": torch.cuda.get_device_name(local_rank),

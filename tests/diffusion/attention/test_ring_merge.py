@@ -30,6 +30,7 @@ def _assert_close(actual, expected):
         torch.testing.assert_close(tensor, reference, rtol=2e-6, atol=2e-6)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @pytest.mark.parametrize(
@@ -81,6 +82,7 @@ def test_ring_merge_layouts_and_input_preservation(dtype, layout, shape):
     _assert_close(fused, expected)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -98,6 +100,7 @@ def test_ring_merge_eight_hops(dtype):
     _assert_close((out, lse), (expected_out.float(), expected_lse.float()))
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @torch.inference_mode()
@@ -118,6 +121,7 @@ def test_ring_merge_extreme_lse():
         torch.testing.assert_close(tensor[:, 4:], reference[:, 4:], rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @torch.inference_mode()
@@ -162,6 +166,7 @@ def test_ring_merge_shared_call_does_not_opt_in(monkeypatch):
     _assert_close(actual, _reference(out, lse, block_out, block_lse))
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 def test_ring_merge_autograd_falls_back():
@@ -178,6 +183,7 @@ def test_ring_merge_autograd_falls_back():
         torch.testing.assert_close(tensor.grad, reference.grad, rtol=0, atol=0)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @torch.inference_mode()
@@ -196,6 +202,7 @@ def test_ring_merge_cuda_graph_reads_current_inputs():
         _assert_close(actual, _reference(out, lse, block_out, block_lse))
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @torch.inference_mode()

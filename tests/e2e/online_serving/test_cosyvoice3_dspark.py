@@ -68,9 +68,9 @@ _SERVER_PARAMS = [
                 updates={
                     "stages": {
                         0: {
-                            "model_runner": "v2",
                             "max_num_seqs": 2,
                             "max_model_len": 4096,
+                            "hf_overrides": {"cosyvoice3_sampling_mode": "standard"},
                             "speculative_config": {
                                 "method": "dspark",
                                 "model": str(_DRAFT_DIR),
@@ -82,7 +82,7 @@ _SERVER_PARAMS = [
                     }
                 },
             ),
-            server_args=["--trust-remote-code", "--hf-overrides", '{"cosyvoice3_sampling_mode":"standard"}'],
+            server_args=["--trust-remote-code"],
             env_dict={
                 "COSYVOICE3_TRT": "0",
                 "VLLM_CONFIGURE_LOGGING": "1",
@@ -94,7 +94,7 @@ _SERVER_PARAMS = [
 ]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_text_to_audio_talker_dspark(cosyvoice3_dspark_draft, omni_server, online_client) -> None:
     offset = _LOG.stat().st_size if _LOG.exists() else 0

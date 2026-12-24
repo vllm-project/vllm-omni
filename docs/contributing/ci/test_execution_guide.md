@@ -29,9 +29,9 @@ uv pip check
 apt-get install -y espeak-ng jq
 ```
 
-The CUDA CI image verifies the vLLM 0.33 runtime and imports the rebuilt
-`lmcache.cuda_ops` before model tests. See the installation guide for the
-base-image dependency repairs; metadata checks alone do not verify native ABI.
+The CUDA CI image verifies the official vLLM 0.34.0 runtime and imports the
+rebuilt `lmcache.cuda_ops` before model tests. See the installation guide for
+runtime and dependency setup; metadata checks alone do not verify native ABI.
 
 ## Running Tests
 
@@ -167,10 +167,9 @@ Failed jobs: 1/2
     ```bash
     pytest -s -v -m "full_model and L4 and not cards_1"  --run-level=full_model
     ```
-    Note: ``run_benchmark.py`` and ``run_diffusion_benchmark.py`` accept an optional ``--test-config-file``. If omitted, each loads every ``*.json`` under ``tests/dfx/perf/tests/`` (omni/tts vs diffusion split by ``is_diffusion_perf_config``) and pytest ``-m`` filters by each case's JSON ``mark``:
+    Note: ``run_benchmark.py`` accepts an optional ``--test-config-file``. If omitted, it loads every ``*.json`` under ``tests/dfx/perf/tests/``. Pytest ``-m`` filters by each case's JSON ``mark``:
     ```bash
     pytest -sv tests/dfx/perf/scripts/run_benchmark.py -m "full_model and tts and H100"
-    pytest -sv tests/dfx/perf/scripts/run_diffusion_benchmark.py -m "full_model and diffusion and H100"
     pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_tts.json
     pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_cosmos3_vllm_omni.json
     ```

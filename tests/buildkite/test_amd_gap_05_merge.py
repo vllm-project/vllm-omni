@@ -31,10 +31,12 @@ def test_gap_05_selects_bounded_advanced_rocm_cases() -> None:
     collection = next(command for command in step["commands"] if "--collect-only" in command)
     executions = [command for command in step["commands"] if "--junitxml=" in command]
     before = next(command for command in commands if "processes-before.txt" in command)
-    cleanup = next(command for command in commands if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in commands if "check_process_cleanup.py check" in command)
     assert len(executions) == len(GROUPS)
     assert "diff -u" in collection
     assert "timeout --signal=TERM --kill-after=2m 80m" in executions[0]
+    assert "process-identities-before.json" in before
+    assert "process-identities-after.json" in cleanup
     assert "processes-after.txt" in cleanup
     assert "process-cleanup.txt" in cleanup
     assert commands.index(before) < commands.index(executions[0]) < commands.index(cleanup)

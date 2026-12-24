@@ -56,6 +56,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -413,6 +414,7 @@ class SequenceParallelSplitHook(ModelHook):
                     x,
                     sp_input.split_dim,
                     sp_input.shard_group,
+                    mask_free_padding=sp_input.mask_free_padding,
                 )
             else:
                 _maybe_validate_strict_divisibility(dim=sp_input.split_dim, seq_len=x.size(sp_input.split_dim))
@@ -448,6 +450,8 @@ class SequenceParallelSplitHook(ModelHook):
         x: torch.Tensor,
         dim: int,
         shard_group: str | None,
+        *,
+        mask_free_padding: bool = False,
     ) -> torch.Tensor:
         """Pad and shard a tensor while recording its global sequence length.
 
@@ -484,34 +488,39 @@ class SequenceParallelSplitHook(ModelHook):
             # Keyed groups record their length even when no padding is needed.
             return sp_shard(x, dim, validate=False)
 
-        # Check backend compatibility
-        attention_config = None
-        if is_forward_context_available():
-            od_config = get_forward_context().omni_diffusion_config
-            if od_config is not None:
-                attention_config = od_config.diffusion_attention_config
+        ring_attention = get_ring_parallel_world_size() > 1
+        # A platform ring kernel may take each rank's valid K/V length instead of an attention mask.
+        supports_padded_ring = ring_attention and current_omni_platform.supports_padded_ring_attention()
 
-        attn_backend = get_attn_backend_for_capability(
-            role="self",
-            attention_config=attention_config,
-        )
-        attention_spec = None
-        if attention_config is not None:
-            attention_spec, _ = attention_config.resolve_with_source(role="self")
-        if not attn_backend.supports_attention_mask(attention_spec):
-            raise ValueError(
-                f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
-                f"Cannot use {attn_backend.get_name()} which does not support attention_mask. "
-                f"Please switch to SDPA or Ascend attention backend."
-            )
-
-        # Ring attention does not support attention_mask
-        if get_ring_parallel_world_size() > 1:
+        # Without a padded-ring kernel, ring attention takes no attention_mask; checked first, as before.
+        if ring_attention and not supports_padded_ring:
             raise ValueError(
                 f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
                 f"Cannot use Ring attention which does not support attention_mask. "
                 f"Please switch to Ulysses SP only."
             )
+
+        if not mask_free_padding:
+            # Check backend compatibility
+            attention_config = None
+            if is_forward_context_available():
+                od_config = get_forward_context().omni_diffusion_config
+                if od_config is not None:
+                    attention_config = od_config.diffusion_attention_config
+
+            attn_backend = get_attn_backend_for_capability(
+                role="self",
+                attention_config=attention_config,
+            )
+            attention_spec = None
+            if attention_config is not None:
+                attention_spec, _ = attention_config.resolve_with_source(role="self")
+            if not supports_padded_ring and not attn_backend.supports_attention_mask(attention_spec):
+                raise ValueError(
+                    f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
+                    f"Cannot use {attn_backend.get_name()} which does not support attention_mask. "
+                    f"Please switch to SDPA or Ascend attention backend."
+                )
 
         # Calculate padding
         pad_size = world_size - remainder

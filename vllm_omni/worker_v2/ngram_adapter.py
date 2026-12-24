@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 
 def is_thinker_ngram(config: VllmConfig) -> bool:
@@ -24,17 +27,13 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
 
 
 def use_scheduler_ngram(config: VllmConfig) -> bool:
-    if (
-        not is_thinker_ngram(config)
-        or config.device_config.device_type != "npu"
-        or not getattr(config.model_config, "use_v2_model_runner", False)
-    ):
+    if not is_thinker_ngram(config) or config.device_config.device_type != "npu":
         return False
     spec = config.speculative_config
     assert spec is not None
     if spec.method == "ngram_gpu":
         raise ValueError(
-            "MiniCPM-o stage 0 speculative_config.method=ngram_gpu on Ascend requires model_runner: v1. "
+            "MiniCPM-o stage 0 speculative_config.method=ngram_gpu is unsupported on Ascend MRv2. "
             "Use method: ngram for MRv2."
         )
 
@@ -53,6 +52,32 @@ def use_scheduler_ngram(config: VllmConfig) -> bool:
     return True
 
 
+def add_ngram_single_token_graphs(manager: CudaGraphManager) -> bool:
+    """Extend the static K=7 capture plan before MRv2 records the graphs."""
+    from vllm.config import CUDAGraphMode
+
+    if manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        return False
+    # Dispatch keys are (uniform query length, active LoRAs, microbatches).
+    # The native plan has a singleton ordinary decode and full-width verification.
+    plain = manager._decode_descs.get((1, 0, 1))
+    verify = manager._decode_descs.get((8, 0, 1), ())
+    sizes = (2, 4, 8)
+    if plain is None or len(plain) != 2 or len(verify) <= 8 or any(verify[n].num_reqs != n for n in sizes):
+        return False
+
+    # Index zero is unused. Pad each live batch to the smallest covering graph.
+    # B8 x 1 and B1 x 8 share a token count but have distinct descriptors.
+    captures = manager._capture_descs[CUDAGraphMode.FULL]
+    for n in sizes:
+        desc = replace(plain[1], num_reqs=n, num_tokens=n)
+        captures.append(desc)
+        plain.extend([desc] * (n + 1 - len(plain)))
+    captures.sort(key=lambda d: d.num_tokens, reverse=True)
+    manager.decode_max_reqs[1] = sizes[-1]
+    return True
+
+
 class _SchedulerNgramSpeculator:
     """Satisfy MRv2 warmup and verification while the scheduler proposes tokens."""
 
@@ -60,6 +85,19 @@ class _SchedulerNgramSpeculator:
     draft_logits = None
     num_query_per_req = 1
     num_extra_query_per_req = 0
+
+    # The scheduler tracks request state and context limits for this proposer.
+    def add_request(self, req_index: int, new_req_data: NewRequestData | None = None) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+        pass
+
+    def update_max_model_len(self, max_model_len: int) -> None:
+        pass
 
     def init_cudagraph_manager(self, cudagraph_mode: object) -> None:
         pass
@@ -90,7 +128,9 @@ def allow_ascend_scheduler_ngram() -> None:
     except ImportError:
         return
 
-    original = mrv2_utils._v2_blacklist
+    original = getattr(mrv2_utils, "_v2_blacklist", None)
+    if original is None:
+        return
 
     @wraps(original)
     def blacklist(config: VllmConfig) -> list[str]:

@@ -66,6 +66,49 @@ def test_codec_rejects_missing_payload_or_request_identity():
         model(runtime_additional_information=[payload])
 
 
+def test_profile_placeholder_rows_decode_nothing():
+    model = make_model()
+    output = model(runtime_additional_information=[{}, {}])
+    assert [audio.numel() for audio in output.multimodal_outputs["model_outputs"]] == [0, 0]
+    assert len(output.multimodal_outputs["sr"]) == 2
+    model.codec.decode.assert_not_called()
+
+
+def test_placeholder_rows_keep_their_output_slot():
+    model = make_model()
+    output = model(runtime_additional_information=[{}, chunk("a"), {}])
+    assert [audio.numel() for audio in output.multimodal_outputs["model_outputs"]] == [0, 16, 0]
+    assert set(model._streams) == {"a"}
+    model.codec.decode.assert_called_once()
+
+
+def test_mrv2_req_id_identifies_the_stream():
+    model = make_model()
+    payload = chunk("a")
+    payload["req_id"] = payload.pop("request_id")
+    model(runtime_additional_information=[payload])
+    assert set(model._streams) == {"a"}
+    model.model_config.hf_config.text_config.hidden_size = 4
+    model.model_config.dtype = torch.float32
+    _, embeds, updates = model.preprocess(torch.tensor([1, 2]), None, req_id="a")
+    assert updates == {"request_id": "a"}
+    assert embeds.shape == (2, 4)
+
+
+def test_scheduler_req_id_wins_over_the_payload_request_id():
+    model = make_model()
+    payload = chunk("shared")
+    payload["req_id"] = "a"
+    model(runtime_additional_information=[payload])
+    assert set(model._streams) == {"a"}
+    model.on_requests_finished(["a"])
+    assert model._streams == {}
+    model.model_config.hf_config.text_config.hidden_size = 4
+    model.model_config.dtype = torch.float32
+    _, _, updates = model.preprocess(torch.tensor([1, 2]), None, req_id="a", request_id="shared")
+    assert updates == {"request_id": "a"}
+
+
 def test_transport_coalescing_preserves_reference_decode_chunks():
     model = make_model()
     model(runtime_additional_information=[chunk("a", finished=True, frames=10)])

@@ -1,0 +1,8 @@
+base_config: aura_omni_v2_2gpu.yaml
+stages:
+  - stage_id: 1
+    speculative_config:
+      method: dflash
+      model: z-lab/Qwen3.5-9B-DFlash
+      revision: 5fc3b3d474760f18c516db87d84c37edbfd3ede6
+      num_speculative_tokens: 3

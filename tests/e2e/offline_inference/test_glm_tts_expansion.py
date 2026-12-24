@@ -23,6 +23,8 @@ pytestmark = [pytest.mark.slow, pytest.mark.tts]
 
 MODEL = os.environ.get("GLM_TTS_MODEL_PATH", "zai-org/GLM-TTS")
 REF_TEXT = "他当时还跟线下其他的站姐吵架，然后，打架进局子了。"
+TRANSCRIPT_LANGUAGE = "zh"
+TRANSCRIPT_ESCALATION_MODEL = "large-v3"
 
 DEPLOY_CONFIG = get_deploy_config_path("glm_tts.yaml")
 REFERENCE_PROMPT_WAV_PATH = get_asset_path("glm_tts/jiayan_zh.wav")
@@ -124,9 +126,18 @@ def test_offline_voice_clone_zh(async_chunk: bool) -> None:
         audio = _concat_audio(audio_mm["audio"])
         assert audio.size > 0, "Generated audio is empty"
 
+        sample_rate = _extract_sample_rate(audio_mm)
+        duration = float(audio.size) / sample_rate
+        reference_audio, reference_sr = prompt_audio
+        reference_duration = float(reference_audio.size) / reference_sr
+        assert duration < reference_duration, (
+            f"voice-clone output is {duration:.2f}s, not shorter than the {reference_duration:.2f}s "
+            "reference clip; stage 1 likely vocoded the reference prefix instead of cropping it"
+        )
+
         with tempfile.NamedTemporaryFile(suffix=".wav") as out_file:
-            sf.write(out_file.name, audio, samplerate=_extract_sample_rate(audio_mm), format="WAV")
-            transcript = convert_audio_file_to_text(out_file.name)
+            sf.write(out_file.name, audio, samplerate=sample_rate, format="WAV")
+            transcript = convert_audio_file_to_text(out_file.name, language=TRANSCRIPT_LANGUAGE)
             audio_bytes = open(out_file.name, "rb").read()
 
         assert_audio_speech_response(
@@ -136,6 +147,11 @@ def test_offline_voice_clone_zh(async_chunk: bool) -> None:
                 audio_content=transcript,
                 audio_format="audio/wav",
             ),
-            {"input": synth_text, "response_format": "wav"},
+            {
+                "input": synth_text,
+                "response_format": "wav",
+                "transcript_language": TRANSCRIPT_LANGUAGE,
+                "transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL,
+            },
             run_level="full_model",
         )

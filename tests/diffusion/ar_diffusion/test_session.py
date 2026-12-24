@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -58,6 +59,12 @@ class FakeLifecycle:
         self.resets: list[str] = []
         self.closes: list[str] = []
         self.close_failures_remaining = 0
+        self.undo_calls: list[tuple[str, int]] = []
+        self.undo_result: int | None = None
+
+    async def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
+        self.undo_calls.append((session_id, expected_chunk_index))
+        return self.undo_result
 
     async def reset_session(self, session_id: str) -> None:
         self.resets.append(session_id)
@@ -246,6 +253,64 @@ async def test_failed_tick_closes_worker_and_requires_reset() -> None:
     assert metadata.chunk_index == 0
     assert metadata.applied_event_ids == (4,)
     assert [tick.applied_event_ids for tick in consumer.ticks] == [(3,), (4,)]
+
+
+@pytest.mark.asyncio
+async def test_undo_rewinds_prompt_and_camera_and_keeps_event_ids_consumed() -> None:
+    session, consumer, lifecycle = make_session()
+    left = ARDiffusionControlInput("camera", "example.camera.v1", {"direction": "left"})
+    right = ARDiffusionControlInput("camera", "example.camera.v1", {"direction": "right"})
+    await session.accept_event(ARDiffusionSessionEvent(10, prompt="forest", controls=(left,)))
+    await session.next_chunk()
+    bridge = ARDiffusionSessionEvent(20, prompt="bridge", controls=(right,))
+    await session.accept_event(bridge)
+    await session.next_chunk()
+
+    lifecycle.undo_result = 6
+    assert await session.undo_last_segment() == 6
+    assert lifecycle.undo_calls == [("world-1", 1)]
+    assert session.chunk_index == 1
+    assert session.pending_event_count == 0
+    assert (await session.accept_event(bridge)).status is ARDiffusionEventAcceptanceStatus.DUPLICATE
+    with pytest.raises(ARDiffusionStaleEventError):
+        await session.accept_event(ARDiffusionSessionEvent(19, prompt="late"))
+    assert await session.undo_last_segment() is None
+    assert (await session.next_chunk()).chunk_index == 1
+    replay = consumer.ticks[-1]
+    assert (replay.prompt, replay.controls, replay.applied_event_ids) == ("forest", (left,), ())
+    assert len(lifecycle.undo_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_undo_rejection_preserves_pending_events_and_committed_timeline() -> None:
+    session, consumer, lifecycle = make_session()
+    assert await session.undo_last_segment() is None
+    await session.accept_event(ARDiffusionSessionEvent(1, prompt="forest"))
+    await session.next_chunk()
+    await session.accept_event(ARDiffusionSessionEvent(2, prompt="bridge"))
+    assert await session.undo_last_segment() is None
+    assert lifecycle.undo_calls == []
+    assert session.chunk_index == 1 and session.pending_event_count == 1
+    assert (await session.next_chunk()).applied_event_ids == (2,)
+
+    assert await session.undo_last_segment() is None
+    assert session.status is ARDiffusionSessionStatus.ACTIVE and session.chunk_index == 2
+    assert lifecycle.undo_calls == [("world-1", 1)]
+    assert (await session.next_chunk()).chunk_index == 2
+    assert consumer.ticks[-1].prompt == "bridge" and consumer.ticks[-1].applied_event_ids == ()
+
+
+@pytest.mark.asyncio
+async def test_undo_first_segment_accepts_frame_zero() -> None:
+    session, consumer, lifecycle = make_session()
+    await session.accept_event(ARDiffusionSessionEvent(1, prompt="forest"))
+    await session.next_chunk()
+    lifecycle.undo_result = 0
+    assert await session.undo_last_segment() == 0
+    assert lifecycle.undo_calls == [("world-1", 0)]
+    assert session.chunk_index == 0
+    assert (await session.next_chunk()).chunk_index == 0
+    assert consumer.ticks[-1].prompt is None
 
 
 @pytest.mark.asyncio
@@ -468,6 +533,21 @@ class FakeRPCClient:
     async def collective_rpc(self, **kwargs: Any) -> list[Any]:
         self.calls.append(kwargs)
         return self.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_start", [0, 27, None])
+async def test_worker_undo_requires_matching_frame_boundaries(frame_start: int | None) -> None:
+    worker = {"frame_start": frame_start}
+    client = FakeRPCClient([{"result": [worker, worker]}])
+    lifecycle = ARDiffusionWorkerLifecycle(client, stage_ids=[0], timeout=3.0)
+    assert await lifecycle.undo_last_segment("world", 2) == frame_start
+    assert client.calls == [
+        {"method": "undo_last_ar_diffusion_segment", "timeout": 3.0, "args": ("world", 2), "stage_ids": [0]}
+    ]
+    client.result = [{"result": [worker, {"frame_start": 13}]}]
+    with pytest.raises(ARDiffusionSessionError, match="agree"):
+        await lifecycle.undo_last_segment("world", 2)
 
 
 @pytest.mark.asyncio

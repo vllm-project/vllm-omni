@@ -15,6 +15,7 @@ import torch
 from pytest_mock import MockerFixture
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -33,6 +34,7 @@ def patch_cumem_allocator(mocker: MockerFixture):
 def mock_od_config(mocker: MockerFixture):
     """Create a mock OmniDiffusionConfig."""
     config = mocker.Mock()
+    config.diffusion_attention_config = AttentionConfig()
     config.num_gpus = 1
     config.master_port = 12345
     config.enable_sleep_mode = False
@@ -58,7 +60,7 @@ def mock_gpu_worker(mocker: MockerFixture, mock_od_config):
     return worker
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerSleep:
     """Test DiffusionWorker.sleep method."""
 
@@ -201,7 +203,7 @@ class TestDiffusionWorkerSleep:
         assert bool(result) is True
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerWakeUp:
     """Test DiffusionWorker.wake_up method."""
 
@@ -333,7 +335,7 @@ class TestDiffusionWorkerShutdown:
         destroy.assert_called_once_with()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerInitLoraManager:
     """Test DiffusionWorker.init_lora_manager method."""
 

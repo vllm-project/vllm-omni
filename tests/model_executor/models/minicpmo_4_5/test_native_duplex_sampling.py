@@ -49,7 +49,14 @@ class _CharTokenizer:
         return [self.decode(ids) for ids in batch]
 
 
-def _setup(seed: int, *, all_greedy: bool = False, max_chars: int = 6, turns_open: bool = True):
+def _setup(
+    seed: int,
+    *,
+    all_greedy: bool = False,
+    max_chars: int = 6,
+    turns_open: bool = True,
+    payloads: dict[int, dict[str, object]] | None = None,
+):
     """Six rows: sampled, listen in an open turn, speak-length cap, boundary chunk_eos, greedy, penalized."""
     torch.manual_seed(seed)
     steps = [torch.randn(6, VOCAB) * 2 for _ in range(2)]
@@ -62,7 +69,8 @@ def _setup(seed: int, *, all_greedy: bool = False, max_chars: int = 6, turns_ope
     model.model_stage, model.max_new_speak_tokens_per_chunk, model.max_speak_chars_per_chunk = "llm", 5, max_chars
     model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
     model._minicpmo45_tokenizer_cache, model._minicpmo45_duplex_state_for_row = _CharTokenizer(), states.get
-    model._minicpmo45_duplex_payload_for_row = model._minicpmo45_duplex_row_request_max_tokens = lambda row: None
+    model._minicpmo45_duplex_payload_for_row = (lambda row: None) if payloads is None else payloads.get
+    model._minicpmo45_duplex_row_request_max_tokens = lambda row: None
     md = SimpleNamespace(all_greedy=all_greedy, top_p=torch.tensor([0.9, 1.0, 0.8, 0.8, 0.8, 0.85]))
     md.generators = {row: torch.Generator().manual_seed(100 + row) for row in range(6)}
     md.output_token_ids = [[11, 12], [2], [1, 2, 3, 4], [2, 3], [7, 2], [20, 21, 22]]
@@ -70,8 +78,15 @@ def _setup(seed: int, *, all_greedy: bool = False, max_chars: int = 6, turns_ope
     return model, states, md, steps
 
 
-def _reference(logits, md, states, row_params) -> list[int]:
-    """Row by row: speak-length cap, boundary draw, then the stage-2 draw (no cut, no listen rewrite)."""
+def _reference(logits, md, states, row_params, payloads=None) -> list[int]:
+    """Row by row: speak-length cap, boundary draw, then the stage-2 draw (no cut, no listen rewrite).
+
+    Rows with a ``listen_prob_scale`` / ``listen_top_k`` payload get the released
+    ``StreamDecoder.decode`` listen treatment: the listen logit scales after the
+    repetition penalty, and a listen ranking within ``listen_top_k`` is returned
+    outright. The batched sampler draws every stage-2 row and overrides the
+    early return, so this oracle consumes the same uniform either way.
+    """
     out = []
     for row, (temperature, top_k, top_p) in enumerate(row_params):
         generator, recent = md.generators[row], md.output_token_ids[row]
@@ -82,8 +97,19 @@ def _reference(logits, md, states, row_params) -> list[int]:
         row_logits[0, [TTS_PAD, CHUNK_EOS]] = float("-inf")
         for token in set((states[row].generated_tokens or recent)[-MiniCPMO45DuplexPolicy.REPETITION_HISTORY_SIZE :]):
             row_logits[0, token] /= 1.05
+        payload = payloads.get(row) if payloads is not None else None
+        listen_scale = float(payload.get("listen_prob_scale", 1.0)) if isinstance(payload, dict) else 1.0
+        listen_top_k = payload.get("listen_top_k") if isinstance(payload, dict) else None
+        if listen_scale != 1.0:
+            row_logits[0, LISTEN] *= listen_scale
+        early = listen_top_k is not None and int((row_logits[0] > row_logits[0, LISTEN]).sum()) < listen_top_k
         if temperature <= 0:
-            out.append(int(row_logits.argmax()))
+            out.append(LISTEN if early else int(row_logits.argmax()))
+            continue
+        if early:
+            # The released decoder returns before the final draw, so an early
+            # listen consumes no stage-2 random number.
+            out.append(LISTEN)
             continue
         scaled = row_logits / temperature
         candidates = Model._duplex_top_k_top_p_candidates(scaled, top_k=top_k, top_p=top_p)
@@ -389,3 +415,437 @@ def test_discarded_async_text_cannot_suppress_next_unit_eos(monkeypatch, deferre
     eos = TOKEN_IDS["turn_eos_token_id"]
     assert sample(eos, 29) == eos
     assert state.current_turn_ended
+
+
+def _policy_model_with_state(state):
+    """A bare LLM-stage model whose session ``s0`` resolves to ``state``."""
+    model = Model.__new__(Model)
+    model.model_stage = "llm"
+    model._minicpmo45_native_duplex_token_ids_cache = dict(TOKEN_IDS)
+    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={"s0": state})
+    return model
+
+
+def _policy_row(payload):
+    return SimpleNamespace(
+        row_idx=0,
+        request_id="r0",
+        seq=0,
+        session_id="s0",
+        payload=payload,
+        temperature=None,
+        top_k=None,
+        top_p=None,
+        max_tokens=None,
+    )
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_text_followup_after_interrupt_opens_with_tts_bos_once(interrupted):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    if interrupted:
+        state.interrupt()
+    state.observe_text_prefill(force_listen=False, backend_result=False)
+    model = _policy_model_with_state(state)
+    row = _policy_row({"type": "text", "force_listen": False})
+    logits = torch.zeros(1, VOCAB)
+    logits[0, TOKEN_IDS["turn_eos_token_id"]] = 100
+    model.prepare_duplex_sampling(logits, None, rows=(row,))
+    expected = TOKEN_IDS["tts_bos_token_id" if interrupted else "turn_eos_token_id"]
+    assert int(logits.argmax()) == expected
+    model._record_minicpmo45_duplex_terminator(0, TOKEN_IDS["tts_bos_token_id"], TOKEN_IDS)
+    continuation = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(continuation, None, rows=(row,))
+    assert torch.isfinite(continuation).all()
+
+
+def test_interrupted_audio_keeps_native_sampling_and_consumes_text_restart_on_speech():
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    state.interrupt()
+    state.pending_speech_context = True
+    model = _policy_model_with_state(state)
+    audio = _policy_row({"type": "audio", "is_speech": True})
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(audio,))
+    assert torch.isfinite(logits).all()
+    model._record_minicpmo45_duplex_terminator(0, TOKEN_IDS["tts_bos_token_id"], TOKEN_IDS)
+    state.observe_text_prefill(force_listen=False, backend_result=False)
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row({"type": "text"}),))
+    assert torch.isfinite(logits).all()
+
+
+def test_forced_listen_after_interrupt_preserves_the_next_text_restart():
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    state.interrupt()
+    model = _policy_model_with_state(state)
+    row = _policy_row({"type": "text", "force_listen": True})
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(row,))
+    assert int(logits.argmax()) == LISTEN
+    model._record_minicpmo45_duplex_terminator(0, LISTEN, TOKEN_IDS)
+    state.observe_text_prefill(force_listen=False, backend_result=False)
+    row = _policy_row({"type": "text", "force_listen": False})
+    row.seq = 1
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(row,))
+    assert int(logits.argmax()) == TOKEN_IDS["tts_bos_token_id"]
+
+
+@pytest.mark.parametrize("post_idle", [True, False], ids=["post-idle", "explicit-commit"])
+def test_reopening_a_closed_turn_preserves_the_raw_sample_for_replay(post_idle):
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", pending_speech_context=True, idle_reply_due=post_idle, prepared_append_identity=(0, 1)
+    )
+    state.replay_samples[1] = ([], [])
+    model = _policy_model_with_state(state)
+    payload = {} if post_idle else {"_native_explicit_reply": True}
+    model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(_policy_row(payload),))
+
+    model._record_minicpmo45_duplex_generation_token(0, LISTEN)
+    token = model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS)
+    model._record_minicpmo45_duplex_terminator(0, token, TOKEN_IDS)
+
+    assert token == TOKEN_IDS["tts_bos_token_id"]
+    assert state.accepted_sampling_history(1, [token]) == [LISTEN]
+    assert state.pending_speech_response_open and not state.current_turn_ended
+    assert not state.idle_reply_due
+
+
+@pytest.mark.parametrize("empty_opening_chunk", [False, True])
+def test_response_create_unit_releases_turn_ended_latch(empty_opening_chunk):
+    """A response.create unit opens the assistant turn despite the latch.
+
+    A truncated turn leaves ``current_turn_ended`` set; without the
+    ``open_assistant_turn`` marker the forced response's silent rows are
+    masked to listen-only and the listen -> tts_bos swap stays blocked, so
+    the forced response can only listen.
+    """
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    state.current_turn_ended = True
+    state.pending_speech_context = False
+    model = _policy_model_with_state(state)
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row({"open_assistant_turn": True}),))
+    # Releasing the latch allows the model to decide whether to speak.
+    assert state.current_turn_ended is False
+    assert state.pending_speech_response_open is True
+    assert bool(torch.isfinite(logits[0]).all())
+    if empty_opening_chunk:
+        model._record_minicpmo45_duplex_terminator(0, CHUNK_EOS, TOKEN_IDS)
+        row = _policy_row({})
+        row.seq = 1
+        model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(row,))
+        assert state.pending_speech_response_open is True
+        assert state.current_turn_ended is False
+    # Opening a response permits generation; it must also permit the model to listen.
+    assert model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS) == LISTEN
+    model._record_minicpmo45_duplex_terminator(0, LISTEN, TOKEN_IDS)
+    assert state.current_turn_ended is True
+    assert state.pending_speech_response_open is False
+    assert state.explicit_response_awaiting_content is False
+
+
+def test_latched_silent_row_still_masked_without_marker():
+    """Without the marker a latched silent row keeps the listen-only mask."""
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    state.current_turn_ended = True
+    state.pending_speech_context = False
+    model = _policy_model_with_state(state)
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row({}),))
+    assert state.current_turn_ended is True
+    masked = torch.isneginf(logits[0])
+    assert int(masked.sum()) == VOCAB - 1
+    assert logits[0][LISTEN] == 0.0
+
+
+@pytest.mark.parametrize("seeded_prefix", [False, True])
+def test_marker_does_not_touch_already_open_turn(seeded_prefix):
+    """An unlatched turn keeps its state: the marker only releases the latch."""
+    state = _MiniCPMO45Stage0SessionState(session_id="s0")
+    state.current_turn_ended = False
+    state.pending_speech_context = seeded_prefix
+    state.pending_speech_response_open = seeded_prefix
+    model = _policy_model_with_state(state)
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row({"open_assistant_turn": True}),))
+    assert state.current_turn_ended is False
+    assert state.pending_speech_response_open is seeded_prefix
+    assert model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS) == TOKEN_IDS["tts_bos_token_id"]
+
+
+@pytest.mark.parametrize("initially_ended", [True, False])
+def test_response_create_marker_is_consumed_once_per_unit(initially_ended):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=initially_ended)
+    model = _policy_model_with_state(state)
+    row = _policy_row({"open_assistant_turn": True})
+    model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(row,))
+    model._record_minicpmo45_duplex_terminator(0, TOKEN_IDS["turn_eos_token_id"], TOKEN_IDS)
+    logits = torch.zeros(1, VOCAB)
+    model.prepare_duplex_sampling(logits, None, rows=(row,))
+    assert state.current_turn_ended is True
+    assert torch.isneginf(logits[0, :LISTEN]).all()
+    assert model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS) == LISTEN
+    row.seq = 1
+    model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(row,))
+    assert state.current_turn_ended is False
+
+
+# ---- allow_speech_interruption: speech-gated listen yielding ----
+
+
+def _sample_listen(state, payload: dict[str, object]) -> int:
+    """One decode step that draws ``<|listen|>`` on ``payload``: the accepted token after the rewrite."""
+    model = _policy_model_with_state(state)
+    model.prepare_duplex_sampling(torch.zeros(1, VOCAB), None, rows=(_policy_row(payload),))
+    model._record_minicpmo45_duplex_generation_token(0, LISTEN)
+    token = model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS)
+    model._record_minicpmo45_duplex_terminator(0, token, TOKEN_IDS)
+    return token
+
+
+@pytest.mark.parametrize(
+    ("state_kwargs", "payload", "kept"),
+    [
+        ({}, {"type": "audio", "is_speech": True}, False),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": True}, True),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": False}, False),
+        # The engine's silence continuation carries no ``is_speech`` key.
+        ({"keep_listen_on_speech": True}, {"type": "audio", "audio": "", "format": "pcm_f32le"}, False),
+    ],
+    ids=["off-speech", "on-speech", "on-silent", "on-engine-silence"],
+)
+def test_only_an_opted_in_session_keeps_a_listen_on_a_speech_unit(state_kwargs, payload, kept):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, **state_kwargs)
+    assert _sample_listen(state, payload) == (LISTEN if kept else TOKEN_IDS["tts_bos_token_id"])
+    assert state.current_turn_ended is kept
+    assert state.pending_speech_response_open is False
+
+
+@pytest.mark.parametrize("post_idle", [True, False], ids=["post-idle", "explicit-reply"])
+def test_opt_in_keeps_the_pending_speech_rewrite_on_a_non_speech_unit(post_idle):
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", keep_listen_on_speech=True, pending_speech_context=True, idle_reply_due=post_idle
+    )
+    assert _sample_listen(state, {} if post_idle else {"_native_explicit_reply": True}) == TOKEN_IDS["tts_bos_token_id"]
+    assert not state.current_turn_ended and state.pending_speech_response_open
+
+
+def test_opt_in_keeps_the_listen_when_an_explicit_reply_unit_carries_user_speech():
+    """A final speech-carrying append under a precreated response: the speech gate wins over the explicit-reply rewrite."""
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", keep_listen_on_speech=True, pending_speech_context=True, idle_reply_due=False
+    )
+    assert _sample_listen(state, {"_native_explicit_reply": True, "is_speech": True}) == TOKEN_IDS["listen_token_id"]
+    assert state.current_turn_ended
+
+
+def _listen_step(monkeypatch, state, payload: dict[str, object], *, deferred: bool, winner: int = LISTEN):
+    """One greedy Stage-0 step that draws ``winner`` on ``payload`` through the chosen sampler path."""
+    model = _policy_model_with_state(state)
+    if not deferred:
+        monkeypatch.setattr(model, "_sample_minicpmo45_native_duplex_rows_deferred", lambda *a, **k: None)
+    logits = torch.full((1, VOCAB), -100.0)
+    logits[0, winner] = 100.0
+    model.prepare_duplex_sampling(logits, None, rows=(_policy_row(payload),))
+    md = SimpleNamespace(
+        all_greedy=True,
+        generators={0: torch.Generator().manual_seed(0)},
+        output_token_ids=[[]],
+        temperature=torch.tensor([0.0]),
+        top_k=torch.tensor([0]),
+        top_p=torch.tensor([1.0]),
+    )
+    output = model._sample_minicpmo45_native_duplex_stage0(logits, md, duplex_rows=[0])
+    return model, output.sampled_token_ids.item()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+@pytest.mark.parametrize(
+    ("state_kwargs", "payload", "kept"),
+    [
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": True}, True),
+        ({}, {"type": "audio", "is_speech": True}, False),
+        ({"keep_listen_on_speech": True}, {"type": "audio", "is_speech": False}, False),
+    ],
+    ids=["kept-speech", "opted-out", "silent-unit"],
+)
+def test_the_step_flag_marks_a_unit_whose_listen_is_kept(monkeypatch, deferred, state_kwargs, payload, kept):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, **state_kwargs)
+    model, token = _listen_step(monkeypatch, state, payload, deferred=deferred)
+    assert token == (LISTEN if kept else TOKEN_IDS["tts_bos_token_id"])
+    assert state.keep_listen_this_step is kept
+    state.keep_listen_this_step = False
+    model._commit_minicpmo45_duplex_pending_samples()
+    assert state.keep_listen_this_step is False
+    assert state.current_turn_ended is kept
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_an_idle_speech_listen_is_kept_but_not_a_yield(monkeypatch, deferred):
+    # Nothing continues an ended turn, so the listen is no yield.
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=True, keep_listen_on_speech=True)
+    model, token = _listen_step(monkeypatch, state, {"type": "audio", "is_speech": True}, deferred=deferred)
+    assert token == LISTEN
+    assert state.keep_listen_this_step is False
+    assert state.current_turn_ended is True
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_a_forced_listen_is_not_a_speech_yield(monkeypatch, deferred):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, keep_listen_on_speech=True)
+    payload = {"type": "audio", "is_speech": True, "force_listen": True}
+    model, token = _listen_step(monkeypatch, state, payload, deferred=deferred)
+    assert token == LISTEN
+    assert state.keep_listen_this_step is False
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["sync", "deferred"])
+def test_the_step_flag_is_true_whatever_the_step_draws_and_the_data_plane_needs_the_listen(monkeypatch, deferred):
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=False, keep_listen_on_speech=True)
+    model, token = _listen_step(monkeypatch, state, {"type": "audio", "is_speech": True}, deferred=deferred, winner=39)
+    assert token == 39
+    assert state.keep_listen_this_step is True
+    assert state.current_turn_ended is False
+
+
+# ---- listen_prob_scale / listen_top_k (the released StreamDecoder knobs) ----
+
+
+@pytest.mark.parametrize("scale", [0.25, 0.5, 2.0, 4.0])
+@pytest.mark.parametrize("seed", range(4))
+def test_listen_prob_scale_matches_the_row_by_row_reference(seed, scale):
+    # Rows 0/2/5 carry the knob; rows 1/3/4 sample untouched beside them.
+    payloads = {row: {"listen_prob_scale": scale} for row in (0, 2, 5)}
+    model, _, md, steps = _setup(seed, max_chars=10**6, turns_open=False, payloads=payloads)
+    _, ref_states, ref_md, _ = _setup(seed)
+    params = model._minicpmo45_duplex_row_params(md, 6)
+    kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
+    rows = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
+    assert rows == _reference(steps[0], ref_md, ref_states, params, payloads=payloads)
+    assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 3, 6])
+@pytest.mark.parametrize("seed", range(4))
+def test_listen_top_k_early_return_matches_the_row_by_row_reference(seed, top_k):
+    payloads = {row: {"listen_top_k": top_k} for row in range(6)}
+    model, _, md, steps = _setup(seed, max_chars=10**6, turns_open=False, payloads=payloads)
+    _, ref_states, ref_md, _ = _setup(seed)
+    params = model._minicpmo45_duplex_row_params(md, 6)
+    kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
+    rows = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
+    assert rows == _reference(steps[0], ref_md, ref_states, params, payloads=payloads)
+    assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_neutral_listen_knobs_leave_the_draw_bit_identical(seed):
+    base_model, _, base_md, steps = _setup(seed, max_chars=10**6, turns_open=False)
+    params = base_model._minicpmo45_duplex_row_params(base_md, 6)
+    kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
+    expected = base_model._sample_minicpmo45_native_duplex_rows(steps[0], base_md, **kwargs)
+    neutral_payloads: list[dict[int, dict[str, object]]] = [
+        {row: {} for row in range(6)},
+        {row: {"listen_prob_scale": 1.0} for row in range(6)},
+    ]
+    for neutral in neutral_payloads:
+        model, _, md, _ = _setup(seed, max_chars=10**6, turns_open=False, payloads=neutral)
+        fresh_params = model._minicpmo45_duplex_row_params(md, 6)
+        assert model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs) == expected
+        assert (
+            all(torch.equal(md.generators[r].get_state(), base_md.generators[r].get_state()) for r in range(6))
+            and fresh_params == params
+        )
+
+
+def test_listen_top_k_early_return_stays_out_of_the_repetition_history():
+    payloads: dict[int, dict[str, object]] = {0: {"listen_top_k": 2}, 1: {"listen_top_k": 2}}
+    model, states, md, _ = _setup(3, all_greedy=True, max_chars=10**6, turns_open=False, payloads=payloads)
+    logits = torch.full((6, VOCAB), -10.0)
+    logits[0, LISTEN], logits[0, 17] = 5.0, 4.0  # listen leads: rank 0, within 2 -> early
+    logits[1, 18], logits[1, 19], logits[1, LISTEN] = 9.0, 8.0, -5.0  # rank 2, outside 2
+    logits[4, 21] = 7.0  # no knob on this row
+    params = model._minicpmo45_duplex_row_params(md, 6)
+    rows = model._sample_minicpmo45_native_duplex_rows(
+        logits, md, row_idxs=[0, 1, 4], token_ids=TOKEN_IDS, row_params=params
+    )
+    assert rows[0] == LISTEN
+    # The released decoder's early return never reaches its generated_tokens.
+    assert LISTEN not in states[0].generated_tokens
+    assert rows[1] == 18 and 18 in states[1].generated_tokens
+    assert rows[2] == 21 and 21 in states[4].generated_tokens
+
+
+@pytest.mark.parametrize("all_greedy", [False, True])
+@pytest.mark.parametrize("seed", range(3))
+def test_deferred_listen_knobs_match_the_synchronous_rows(seed, all_greedy, monkeypatch):
+    payloads: dict[int, dict[str, object]] = {
+        0: {"listen_prob_scale": 0.5},
+        1: {"listen_top_k": 2},
+        3: {"listen_prob_scale": 3.0, "listen_top_k": 4},
+    }
+    sync_model, sync_states, sync_md, steps = _setup(seed, all_greedy=all_greedy, payloads=payloads)
+    monkeypatch.setattr(sync_model, "_sample_minicpmo45_native_duplex_rows_deferred", lambda *a, **k: None)
+    expected, _ = _run(sync_model, sync_md, steps)
+    model, states, md, _ = _setup(seed, all_greedy=all_greedy, payloads=payloads)
+    assert _run(model, md, steps) == (expected, [True, True])
+    assert {row: vars(s) for row, s in states.items()} == {row: vars(s) for row, s in sync_states.items()}
+    assert all(torch.equal(md.generators[r].get_state(), sync_md.generators[r].get_state()) for r in range(6))
+
+
+def test_listen_top_k_beyond_the_sampler_range_is_clamped_not_raised():
+    """A session may pass any positive integer; ranks never exceed the vocabulary.
+
+    The stage-2 sampler stores the bound in a torch.long tensor, so an
+    int64-overflowing value must be clamped there rather than raise during
+    decoding. Every bound above vocab + 1 is behavior-identical to vocab + 1,
+    because a rank counts strictly greater logits over the whole vocabulary.
+    """
+    huge = 2**70
+    payloads: dict[int, dict[str, object]] = {0: {"listen_top_k": huge}, 1: {"listen_top_k": VOCAB + 1}}
+    model, _, md, steps = _setup(7, all_greedy=True, max_chars=10**6, turns_open=False, payloads=payloads)
+    params = model._minicpmo45_duplex_row_params(md, 6)
+    kwargs = dict(row_idxs=[0, 1], token_ids=TOKEN_IDS, row_params=params)
+    rows = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
+    # Both bounds cover every possible rank, so both rows early-return listen.
+    assert rows[0] == LISTEN
+    assert rows[1] == LISTEN
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_early_listen_leaves_the_reference_rng_for_the_next_stochastic_step(seed):
+    """An early listen must not advance the row's generator past the reference.
+
+    The released StreamDecoder returns when the listen rank passes, before the
+    stage-2 draw, so the next stochastic step samples from the generator state
+    the reference leaves. Step 0 early-listens on the boosted row; step 1 draws
+    stochastically from wherever that state is. The deferred path is covered by
+    ``test_deferred_listen_knobs_match_the_synchronous_rows``, which checks
+    deferred-vs-sync generator-state equality with the same ``listen_top_k``
+    payloads on a two-step run.
+    """
+    payloads: dict[int, dict[str, object]] = {row: {"listen_top_k": 3} for row in range(6)}
+    model, model_states, md, steps = _setup(seed, max_chars=10**6, turns_open=False, payloads=payloads)
+    _, ref_states, ref_md, _ = _setup(seed)
+    params = model._minicpmo45_duplex_row_params(md, 6)
+    kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
+
+    # Step 0: outputs and generator states match the reference.
+    rows0 = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
+    assert rows0 == _reference(steps[0], ref_md, ref_states, params, payloads=payloads)
+    assert rows0[1] == LISTEN  # the boosted row early-listens
+    assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
+
+    # Step 1: both sides run the same fresh logits. Sync the repetition
+    # history so the early classification agrees on both sides.
+    second = torch.randn(6, VOCAB) * 2
+    for row, token in enumerate(rows0):
+        md.output_token_ids[row].append(token)
+        ref_md.output_token_ids[row].append(token)
+    for row in range(6):
+        ref_states[row].generated_tokens = list(model_states[row].generated_tokens)
+    model._sample_minicpmo45_native_duplex_rows(second, md, **kwargs)
+    _reference(second, ref_md, ref_states, params, payloads=payloads)
+    # The generator states still match after the stochastic step.
+    assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))

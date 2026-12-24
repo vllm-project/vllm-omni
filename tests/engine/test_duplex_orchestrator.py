@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 import threading
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,7 +27,9 @@ from tests.engine.test_orchestrator import (
     FakeStageClient,
     _build_stage_pools,
 )
+from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.distributed.omni_coordinator import ReplicaStatus, RoundRobinBalancer
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import DuplexSessionConfig, DuplexSessionState
@@ -39,22 +43,49 @@ from vllm_omni.engine.duplex.contracts import (
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
+    CollectActionRecordsMessage,
     DuplexControlResultMessage,
     DuplexSessionCommandMessage,
+    DuplexSessionEventMessage,
     OpenDuplexSessionMessage,
 )
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
-from vllm_omni.engine.messages import AbortRequestMessage, AddCompanionRequestMessage, ShutdownRequestMessage
+from vllm_omni.engine.membership_controller import MembershipController
+from vllm_omni.engine.messages import (
+    AbortRequestMessage,
+    AddCompanionRequestMessage,
+    ErrorMessage,
+    ShutdownRequestMessage,
+)
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState, build_engine_core_request_from_tokens
-from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
+from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
+    MiniCPMO45CarriedWindows,
+    MiniCPMO45SchedulerWindowPolicy,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 SESSION_ID = "duplex-orch"
+
+
+@dataclass
+class _StageView:
+    request_id: str
+    text: str
+    finished: bool = False
+
+
+@dataclass
+class _SamplingStub:
+    pass
 
 
 def _encode_audio(audio: object, sample_rate_hz: int, response_format: str, speed: float | None) -> str | None:
@@ -93,6 +124,7 @@ def _build(
         output_async_queue=output_q,
         rpc_async_queue=rpc_q,
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         running_counter=running_counter,
         plugin=plugin or MiniCPMO45DuplexPlugin(_encode_audio),
         duplex_session_config=runtime_config or DuplexSessionRuntimeConfig(reaper_interval_s=0.01),
@@ -108,6 +140,7 @@ def _open_message(
     *,
     output_buffer: DuplexOutputBuffer | None = None,
     session_id: str = SESSION_ID,
+    modalities: tuple[str, ...] = ("text",),
 ) -> OpenDuplexSessionMessage:
     return OpenDuplexSessionMessage(
         control_id=f"open-{session_id}",
@@ -115,7 +148,7 @@ def _open_message(
         output_buffer=output_buffer or DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512),
         session_config=DuplexSessionConfig(
             model="openbmb/MiniCPM-o-4_5",
-            modalities=["text"],
+            modalities=list(modalities),
             instructions="public instructions",
             extra_body={"auto_response": True, **(extra_body or {})},
         ),
@@ -151,18 +184,20 @@ def _append_audio(samples: int = 16000) -> commands.AppendAudio:
     )
 
 
-async def _submit(orchestrator: DuplexOrchestrator, command: commands.DuplexCommand) -> None:
-    assert await orchestrator._dispatch_message(DuplexSessionCommandMessage(session_id=SESSION_ID, command=command))
-    await _settle(orchestrator)
+async def _submit(
+    orchestrator: DuplexOrchestrator, command: commands.DuplexCommand, *, session_id: str = SESSION_ID
+) -> None:
+    assert await orchestrator._dispatch_message(DuplexSessionCommandMessage(session_id=session_id, command=command))
+    await _settle(orchestrator, session_id=session_id)
 
 
-async def _settle(orchestrator: DuplexOrchestrator, *, timeout_s: float = 3.0) -> None:
+async def _settle(orchestrator: DuplexOrchestrator, *, timeout_s: float = 3.0, session_id: str = SESSION_ID) -> None:
     """Let the session runner drain its mailbox and append tasks."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     quiet = 0
     while loop.time() < deadline:
-        runner = orchestrator.session_manager.runners.get(SESSION_ID)
+        runner = orchestrator.session_manager.runners.get(session_id)
         busy = runner is not None and (
             not runner._mailbox.empty()
             or any(not task.done() for task in runner.tasks.append_tasks)
@@ -276,6 +311,7 @@ def test_turn_based_orchestrator_has_no_session_manager() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     assert not hasattr(orchestrator, "session_manager")
 
@@ -288,6 +324,32 @@ async def test_duplex_messages_are_dispatched_and_generic_ones_are_not() -> None
     assert await orchestrator._dispatch_message(_open_message()) is True
     assert (await asyncio.wait_for(rpc_q.get(), timeout=2.0)).ok is True
     await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_collect_action_records_on_the_request_queue_is_answered() -> None:
+    """The request handler routes ``collect_action_records`` like every other control RPC.
+
+    A control message the manager handles but does not accept falls through to
+    the base handler's "Unknown message type" branch, so the caller's
+    ``engine.collect_action_records`` times out every time.
+    """
+    orchestrator, _, rpc_q, _ = _build()
+    handler = asyncio.create_task(orchestrator._request_handler())
+    try:
+        orchestrator.request_async_queue.put_nowait(
+            CollectActionRecordsMessage(control_id="collect-1", session_id=SESSION_ID)
+        )
+        result = await asyncio.wait_for(rpc_q.get(), timeout=2.0)
+        assert isinstance(result, DuplexControlResultMessage)
+        assert (result.control_id, result.operation) == ("collect-1", "collect_action_records")
+        # No session was ever opened, so the terminal cache has nothing to return.
+        assert result.ok is False
+        assert result.error_code == "action_capture_not_retained"
+    finally:
+        handler.cancel()
+        await asyncio.gather(handler, return_exceptions=True)
+        await orchestrator.session_manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -414,6 +476,52 @@ async def test_append_submits_the_resumable_stage0_request_and_counts_it_running
     assert counter.value == 0
 
 
+@pytest.mark.asyncio
+async def test_resumable_append_refreshes_stage_submit_ts(monkeypatch) -> None:
+    """A later append on the same request id must not keep the first segment's clock."""
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.time", lambda: clock["now"])
+    orchestrator, _, rpc_q, _ = _build()
+    await _open(orchestrator, rpc_q)
+    request_id = _stage0_request_id()
+
+    await _submit(orchestrator, _append_audio())
+    request_state = orchestrator.request_states[request_id]
+    assert request_state.stage_submit_ts[0] == pytest.approx(1_000.0)
+
+    clock["now"] = 5_000.0
+    await _submit(orchestrator, _append_audio())
+    assert request_state.stage_submit_ts[0] == pytest.approx(5_000.0)
+
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_duplex_submit_excludes_llm_send_wait(monkeypatch) -> None:
+    """Duplex LLM submit() starts the stage clock after a delayed send, not before."""
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.time", lambda: clock["now"])
+    seen_at_submit: list[float] = []
+    orchestrator, _, rpc_q, _ = _build()
+    await _open(orchestrator, rpc_q)
+    request_id = _stage0_request_id()
+    pool = orchestrator.stage_pools[0]
+    original = pool.submit_initial
+
+    async def delayed_submit_initial(req_id, req_state, request, **kwargs):
+        seen_at_submit.append(req_state.stage_submit_ts.get(0, -1.0))
+        clock["now"] = 1_500.0
+        return await original(req_id, req_state, request, **kwargs)
+
+    pool.submit_initial = delayed_submit_initial
+    await _submit(orchestrator, _append_audio())
+    request_state = orchestrator.request_states[request_id]
+    assert seen_at_submit == [-1.0]
+    assert request_state.stage_submit_ts[0] == pytest.approx(1_500.0)
+
+    await orchestrator.session_manager.shutdown()
+
+
 @pytest.fixture
 def ephemeral_submissions(mocker):
     orchestrator, clients, _, _ = _build(stages=2)
@@ -515,6 +623,24 @@ async def test_ephemeral_prewarm_does_not_hold_stage_input_lock(ephemeral_submis
 
 
 @pytest.mark.asyncio
+async def test_async_chunk_prewarm_follows_plugin_choice(ephemeral_submissions, mocker):
+    orchestrator, clients, submissions, _ = ephemeral_submissions
+    orchestrator.async_chunk = True
+    # "first" stands for a turn that can never reach the downstream stages.
+    mocker.patch.object(
+        orchestrator.plugin, "prewarms_downstream_stages", side_effect=lambda request_id: request_id != "first"
+    )
+    prewarm = mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", return_value=True)
+
+    assert (await orchestrator.submit(submissions[0])).request_id == "first"
+    assert (await orchestrator.submit(submissions[1])).request_id == "second"
+
+    # Stage0 still gets both requests; only the downstream prewarm is skipped.
+    assert [args[0].request_id for args in clients[0].add_request_calls] == ["first", "second"]
+    assert [call.args[0] for call in prewarm.call_args_list] == ["second"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_send", [False, True])
 async def test_ephemeral_submission_preserves_send_order_and_failure_cleanup(ephemeral_submissions, mocker, fail_send):
     orchestrator, clients, submissions, builder = ephemeral_submissions
@@ -592,7 +718,7 @@ async def test_session_update_refreshes_the_next_append_sampling_params() -> Non
 
 
 @pytest.mark.asyncio
-async def test_forwarded_stage_requests_are_bound_and_barge_in_aborts_them() -> None:
+async def test_forwarded_stage_requests_are_bound_and_input_cancel_aborts_them() -> None:
     orchestrator, clients, rpc_q, _ = _build(stages=2)
     await _open(orchestrator, rpc_q)
     request_id = _stage0_request_id()
@@ -608,7 +734,7 @@ async def test_forwarded_stage_requests_are_bound_and_barge_in_aborts_them() -> 
     assert request_state.stage_fences[1] == DuplexFence(SESSION_ID)
     assert session.stage_request_submitted(1, request_id)
 
-    await _submit(orchestrator, commands.BargeIn())
+    await _submit(orchestrator, commands.CancelInput())
     assert session.epoch == 1
     assert clients[0].abort_calls == [[request_id]]
     assert clients[1].abort_calls == [[request_id]]
@@ -649,6 +775,32 @@ async def test_session_owned_outputs_reach_the_runner_and_never_the_client_queue
     )
     assert await orchestrator._intercept_stage_output(1, 0, _tts_output(orphan.request_id), orphan, None, None)
     await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_text_continuation_uses_model_turn_snapshot_before_handoff() -> None:
+    orchestrator, _, rpc_q, output_q = _build(stages=2)
+    await _open(orchestrator, rpc_q)
+    try:
+        await _submit(orchestrator, _append_audio())
+        request_id = _stage0_request_id()
+        request_state = orchestrator.request_states[request_id]
+        bridge = request_state.streaming.bridge_states["duplex"]
+        bridge["model_turn_id"] = 1
+        output = _tts_output(request_id)
+        output.finished = False
+        output.multimodal_output = {"duplex_text_input": True}
+        assert not await orchestrator._intercept_stage_output(0, 0, output, request_state, None, None)
+        # The bridge can advance immediately, before the runner mailbox drains.
+        bridge["model_turn_id"] = 2
+        await _settle(orchestrator)
+        runner = orchestrator.session_manager.runner_for_request_id(request_id)
+        assert runner is not None
+        assert runner.run.partial_input_continuation_turn == (0, 1)
+        assert runner.session.active_response_id is None
+        assert output_q.empty()
+    finally:
+        await orchestrator.session_manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -713,6 +865,156 @@ async def test_streaming_segment_stop_keeps_response_open_until_real_terminal(mo
         assert session.active_response_id is None
         assert 1 in request_state.finished_stage_ids
         assert 1 in request_state.finished_final_output_stage_ids
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+class _CapturePlugin(MiniCPMO45DuplexPlugin):
+    """The duplex plugin with the capture capability declared for the test."""
+
+    def capabilities(self, *, max_sessions: int):
+        return replace(super().capabilities(max_sessions=max_sessions), supports_action_capture=True)
+
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        return frozenset({0})
+
+
+async def _open_capture(orchestrator: DuplexOrchestrator, rpc_q: asyncio.Queue) -> DuplexControlResultMessage:
+    message = _open_message()
+    message.session_config = replace(message.session_config, action_capture=True)
+    await orchestrator._dispatch_message(message)
+    result = await asyncio.wait_for(rpc_q.get(), timeout=2.0)
+    assert isinstance(result, DuplexControlResultMessage)
+    return result
+
+
+def _capture_poll(
+    request_id: str, *, payload: bytes | None, expected: bool, finished: bool = False
+) -> OmniEngineCoreOutput:
+    return OmniEngineCoreOutput(
+        request_id=request_id,
+        new_token_ids=[11] if not finished else [],
+        is_segment_finished=False,
+        finish_reason=FinishReason.STOP if finished else None,
+        action_capture_payload=payload,
+        action_capture_expected=expected,
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_steps_reach_the_session_ahead_of_withheld_outputs(mocker) -> None:
+    """Each capture-bearing poll is its own delivery to the session, whatever the output kind.
+
+    A FINAL_ONLY stage withholds every nonfinal output
+    (``OmniRequestState.make_request_output`` returns None), so a payload that
+    only rode ordinary outputs would be overwritten by the next poll before
+    the ledger saw it. The orchestrator queues a capture step per poll ahead
+    of any processed output, and the ordinary delivery carries no payload.
+    """
+    orchestrator, _, rpc_q, _ = _build(stages=2, plugin=_CapturePlugin(_encode_audio))
+    opened = await _open_capture(orchestrator, rpc_q)
+    assert opened.ok, opened
+    request_id = _stage0_request_id()
+    await _submit(orchestrator, _append_audio())
+    request_state = orchestrator.request_states[request_id]
+    runner = orchestrator.session_manager.runner_for_request_id(request_id)
+    assert runner is not None and request_state.streaming.enabled
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+
+    def final_only_process(replica_id, raw_outputs, iteration_stats=None):
+        # The FINAL_ONLY rule of the real output processor: no output until finished.
+        return [
+            _audio_request_output(eco.request_id, samples=0, finished=True)
+            for eco in raw_outputs.outputs
+            if eco.finish_reason is not None
+        ]
+
+    mocker.patch.object(
+        orchestrator.stage_pools[0],
+        "process_llm_raw_outputs",
+        new_callable=mocker.AsyncMock,
+        side_effect=final_only_process,
+    )
+    payloads = [b'{"schema_version":1,"seq":1}', b'{"schema_version":1,"seq":2}', b'{"schema_version":1,"seq":3}']
+    polls = [
+        _capture_poll(request_id, payload=payloads[0], expected=True),
+        _capture_poll(request_id, payload=payloads[1], expected=True),
+        # A park samples nothing: no payload, not unit-bearing, nothing to deliver.
+        _capture_poll(request_id, payload=None, expected=False),
+        _capture_poll(request_id, payload=payloads[2], expected=True, finished=True),
+    ]
+    submit_capture_step = mocker.patch.object(runner, "submit_capture_step")
+    on_stage_output = mocker.patch.object(runner, "on_stage_output", return_value=False)
+    try:
+        for poll in polls:
+            processed = await orchestrator._process_llm_stage_outputs(
+                0, 0, OmniEngineCoreOutputs(outputs=[poll]), set()
+            )
+            await orchestrator._handle_processed_outputs(0, 0, processed)
+        routed = [call.args[2] for call in submit_capture_step.call_args_list]
+        assert [context.segment_capture_payload for context in routed] == payloads
+        assert [context.segment_unit_bearing for context in routed] == [True, True, True]
+        assert [context.segment_finished for context in routed] == [False, False, False]
+        # FINAL_ONLY produced one ordinary output, the terminal one; it carries no payload.
+        assert on_stage_output.call_count == 1
+        assert on_stage_output.call_args.kwargs["context"].segment_capture_payload is None
+        assert not hasattr(request_state.streaming.segment(0), "capture_payload")
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_capture_steps_ingest_through_the_session_mailbox(mocker) -> None:
+    """The queued steps reach the ledger in poll order, three units for three capture-bearing polls."""
+    orchestrator, _, rpc_q, _ = _build(stages=2, plugin=_CapturePlugin(_encode_audio))
+    opened = await _open_capture(orchestrator, rpc_q)
+    assert opened.ok, opened
+    request_id = _stage0_request_id()
+    await _submit(orchestrator, _append_audio())
+    runner = orchestrator.session_manager.runner_for_request_id(request_id)
+    assert runner is not None and runner.session.actions is not None
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+    mocker.patch.object(
+        orchestrator.stage_pools[0], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[]
+    )
+    mocker.patch.object(runner, "on_stage_output", return_value=False)
+
+    def unit(seq: int) -> bytes:
+        return json.dumps(
+            {
+                "schema_version": 1,
+                "session_id": SESSION_ID,
+                "stage_id": 0,
+                "unit_index": seq,
+                "seq": seq,
+                "epoch": 0,
+                "token_ids": [11],
+                "logprobs": [-0.5],
+                "action_kinds": ["sampled"],
+                "streams": [],
+                "terminators": [],
+            }
+        ).encode()
+
+    try:
+        for seq in (1, 2, 3):
+            await orchestrator._process_llm_stage_outputs(
+                0,
+                0,
+                OmniEngineCoreOutputs(outputs=[_capture_poll(request_id, payload=unit(seq), expected=True)]),
+                set(),
+            )
+        for _ in range(200):
+            if runner._mailbox.empty():
+                break
+            await asyncio.sleep(0.01)
+        assert runner._mailbox.empty()
+        ledger = runner.session.actions
+        assert ledger is not None
+        runner.session.close()
+        [record_set] = ledger.take_terminal_sets()
+        assert record_set.token_ids == (11, 11, 11)
+        assert record_set.unit_offsets == (0, 1, 2, 3)
     finally:
         await orchestrator.session_manager.shutdown()
 
@@ -785,6 +1087,8 @@ async def test_terminal_stage_error_closes_session_before_another_append(mocker,
         events = [await output_buffer.get() for _ in range(output_buffer.pending_events)]
         events.extend(output_q.get_nowait().event for _ in range(output_q.qsize()))
         types = [event.type for event in events]
+        (error,) = [event for event in events if event.type == "error"]
+        assert error.code == "context_length_exceeded" and error.message == reason
         assert types.index("error") < types.index("session.expired")
         assert types[-1] == "session.expired"
         # A request-local failure must release admission without evicting the replica.
@@ -1000,7 +1304,15 @@ async def test_reaper_runs_as_a_background_task_and_survives_one_failure(monkeyp
     tasks = orchestrator._background_tasks()
     assert len(tasks) == 1
     task = asyncio.create_task(tasks[0])
-    await asyncio.sleep(0.05)
+    # Wait for the second reap instead of sampling a fixed window: the first
+    # failure's log.exception writes a multi-line traceback synchronously, and
+    # under CI stdout backpressure that alone can stall the event loop past
+    # any fixed sleep (observed: 93 ms in build 20129, killing the old 50 ms
+    # window). Only a dead reaper misses the 500 ms deadline.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.5
+    while calls["count"] < 2 and loop.time() < deadline:
+        await asyncio.sleep(0.01)
     orchestrator._shutdown_event.set()
     await task
     assert calls["count"] >= 2
@@ -1150,13 +1462,13 @@ async def test_sentence_partial_does_not_legacy_forward_the_full_stage_output() 
     orchestrator.async_chunk = True
     orchestrator._stage_receives_async_chunks = lambda stage_id: False  # type: ignore[method-assign]
 
-    full = SimpleNamespace(request_id="r", finished=True, text="FULL")
-    chunk = SimpleNamespace(request_id="r", finished=True, text="CHUNK")
+    full = _StageView(request_id="r", finished=True, text="FULL")
+    chunk = _StageView(request_id="r", finished=True, text="CHUNK")
     req_state = DuplexOrchestratorRequestState(
         request_id="r",
         final_stage_id=3,
         session_owned=True,
-        sampling_params_list=[SimpleNamespace() for _ in range(4)],
+        sampling_params_list=[_SamplingStub() for _ in range(4)],
     )
     orchestrator.plugin.plan_partial_stage_output = lambda *args, **kwargs: PartialStageForward(  # type: ignore[method-assign]
         output=chunk, is_final_update=True
@@ -1173,6 +1485,55 @@ async def test_sentence_partial_does_not_legacy_forward_the_full_stage_output() 
     await orchestrator._route_output(1, 0, full, req_state, None)
 
     assert forwarded == [full]
+
+
+@pytest.mark.asyncio
+async def test_cross_stage_partial_keeps_legacy_and_forwards_from_source() -> None:
+    from vllm_omni.engine.duplex.plugin import PartialStageForward
+
+    orchestrator, *_ = _build(stages=4, replicas=2)
+    forwarded: list[tuple[int, object, int | None]] = []
+
+    async def record_forward(req_id, stage_id, output, req_state, *, src_replica_id=None, **kwargs):
+        del req_id, req_state, kwargs
+        forwarded.append((stage_id, output, src_replica_id))
+
+    async def no_intercept(*args, **kwargs):
+        del args, kwargs
+        return False
+
+    orchestrator._forward_to_next_stage = record_forward  # type: ignore[method-assign]
+    orchestrator._intercept_stage_output = no_intercept  # type: ignore[method-assign]
+    orchestrator.async_chunk = True
+    orchestrator._stage_receives_async_chunks = lambda stage_id: False  # type: ignore[method-assign]
+
+    full = _StageView(request_id="r", finished=True, text="CODEC")
+    chunk = _StageView(request_id="r", finished=False, text="关火。")
+    close = _StageView(request_id="r", finished=True, text="")
+    req_state = DuplexOrchestratorRequestState(
+        request_id="r",
+        final_stage_id=3,
+        session_owned=True,
+        sampling_params_list=[_SamplingStub() for _ in range(4)],
+    )
+    orchestrator.stage_pools[0].bind_request_to_replica("r", 0)
+    orchestrator.stage_pools[1].bind_request_to_replica("r", 1)
+    orchestrator.plugin.plan_partial_stage_output = lambda *args, **kwargs: PartialStageForward(  # type: ignore[method-assign]
+        output=chunk,
+        is_final_update=False,
+        source_stage_id=0,
+    )
+    orchestrator.plugin.partial_stage_followup = lambda *args, **kwargs: PartialStageForward(  # type: ignore[method-assign]
+        output=close,
+        is_final_update=True,
+        close_only=True,
+        source_stage_id=0,
+    )
+
+    await orchestrator._route_output(1, 1, full, req_state, None)
+
+    assert forwarded == [(1, full, 1), (0, chunk, 0), (0, close, 0)]
+    assert req_state.skip_legacy_stage_forward is False
 
 
 @pytest.mark.asyncio
@@ -1235,6 +1596,66 @@ def _placement_config(**kwargs) -> DuplexSessionRuntimeConfig:
     )
 
 
+@pytest.mark.parametrize("groups", [None, [{0: 0}, {0: 1}]], ids=["implicit", "explicit"])
+@pytest.mark.asyncio
+async def test_least_sessions_skips_replica_that_exited_before_ready(groups) -> None:
+    # StageRuntime leaves a hole for replica 0 when it exits before READY.
+    survivor = FakeStageClient(final_output=True)
+    pool = StagePool(
+        0,
+        [None, survivor],
+        output_processor=FakeOutputProcessor(),
+        stage_vllm_config=_stage_configs(1)[0],
+    )
+    orchestrator = DuplexOrchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
+        plugin=MiniCPMO45DuplexPlugin(_encode_audio),
+        duplex_session_config=_placement_config(replica_groups=groups),
+    )
+    try:
+        assert (await _open(orchestrator, orchestrator.rpc_async_queue)).ok
+        await _submit(orchestrator, _append_audio())
+        assert survivor.add_request_calls
+        request = survivor.add_request_calls[0][0]
+        assert request.request_id == _stage0_request_id()
+        assert pool.get_bound_replica_id(request.request_id) == 1
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("groups", [None, [{0: 0, 1: 0}, {0: 1, 1: 1}]], ids=["implicit", "explicit"])
+async def test_crossed_startup_failures_respect_session_groups(groups) -> None:
+    pools = [StagePool(0, [None, FakeStageClient()]), StagePool(1, [FakeStageClient(final_output=True), None])]
+    rpc: asyncio.Queue[DuplexControlResultMessage] = asyncio.Queue()
+    orchestrator = DuplexOrchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=rpc,
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+        plugin=MiniCPMO45DuplexPlugin(_encode_audio),
+        duplex_session_config=_placement_config(replica_groups=groups),
+    )
+    try:
+        result = await _open(orchestrator, rpc)
+        if groups is None:
+            assert result.ok
+            assert [orchestrator.replica_placement.route(SESSION_ID, stage) for stage in (0, 1)] == [1, 0]
+        else:
+            assert not result.ok and result.error_code == "replica_unavailable"
+            assert not result.error_retryable
+            snapshot = orchestrator.replica_placement.snapshot()
+            assert snapshot["groups"] == groups
+            assert not snapshot["sessions"]
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_payload_sender_info_binds_from_explicit_session_state(monkeypatch) -> None:
     orchestrator, _, rpc_q, _ = _build(replicas=2, runtime_config=_placement_config(replica_groups=[{0: 1}, {0: 0}]))
@@ -1290,7 +1711,7 @@ async def test_session_group_pins_initial_update_forward_prewarm_and_new_epoch(m
         for stage, replica in {0: 1, 1: 0, 2: 1}.items():
             assert pools[stage].get_bound_replica_id(request_id) == replica
             assert not pools[stage].clients[1 - replica].add_request_calls
-        await _submit(orchestrator, commands.BargeIn())
+        await _submit(orchestrator, commands.CancelInput())
         assert request_id not in orchestrator.request_states
         assert placement.snapshot()["reserved"] == before
         await _submit(orchestrator, _append_audio())
@@ -1453,10 +1874,172 @@ async def test_failed_initial_submit_evicts_session_replica_after_binding_rollba
         await asyncio.wait_for(asyncio.gather(*tuple(manager._dispatched_control_tasks)), timeout=1)
         await asyncio.wait_for(manager.reap_expired(), timeout=1)
         assert not manager._closing
-        assert orchestrator.replica_placement.snapshot()["sessions"] == {"healthy": 1}
+        assert orchestrator.replica_placement.snapshot()["sessions"] == {"healthy": 3}
         assert set(orchestrator.session_manager.runners) == {"healthy"}
         assert not orchestrator.stage_pools[failing_stage].is_replica_available(0)
         assert (failing_stage, 0) in orchestrator.replica_placement.snapshot()["unavailable"]
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+def _enable_managed_windows(orchestrator, mocker):
+    pool = orchestrator.stage_pools[0]
+    pool.stage_vllm_config.model_config.scheduler_window_policy = (
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
+    )
+    for client in pool.clients:
+        client.resources = SimpleNamespace(engine_manager=object())
+        client.call_utility_async = mocker.AsyncMock()
+    return pool
+
+
+@pytest.mark.asyncio
+async def test_sage_uses_its_stage0_route_without_a_window_replay_lease(mocker):
+    from vllm_omni.model_executor.models.sage_interaction.duplex.plugin import SageInteractionDuplexPlugin
+
+    orchestrator, _, rpc_q, _ = _build(stages=3, replicas=2, plugin=SageInteractionDuplexPlugin(_encode_audio))
+    pool = _enable_managed_windows(orchestrator, mocker)
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        await _submit(orchestrator, _append_audio())
+        (submitted,) = [args[0] for client in pool.clients for args in client.add_request_calls]
+        duplex = submitted.model_intermediate_buffer["duplex"]
+        assert duplex["session_window_replay"] is False
+        assert "session_window_owned" not in duplex
+        assert SESSION_ID not in orchestrator._window_replicas
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_managed_window_follows_cancelled_epoch_and_releases_both_copies(mocker):
+    orchestrator, _, rpc_q, _ = _build(stages=2, replicas=2)
+    pool = _enable_managed_windows(orchestrator, mocker)
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        await _submit(orchestrator, _append_audio())
+        index, owner = orchestrator._window_replicas[SESSION_ID]
+        first = _stage0_request_id()
+        await orchestrator._intercept_stage_output(
+            1, 0, _tts_output(first), orchestrator.request_states[first], None, None
+        )
+        await _settle(orchestrator)
+        session = orchestrator.session_manager.get(SESSION_ID)
+        assert session.active_response_id
+        await _submit(orchestrator, commands.CancelInput())
+        await _submit(orchestrator, _append_audio())
+        second = _stage0_request_id(1)
+        assert [args[0].request_id for args in owner.add_request_calls] == [first, second]
+        assert all(
+            args[0].model_intermediate_buffer["duplex"]["session_window_owned"] for args in owner.add_request_calls
+        )
+        assert not pool.clients[1 - index].add_request_calls
+
+        policy = MiniCPMO45SchedulerWindowPolicy()
+        policy.carry = MiniCPMO45CarriedWindows()
+        policy.carry.windows.update({SESSION_ID: {}, "sibling": {}})
+        helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+        sibling_req = duplex_resource_request_id(DuplexFence("sibling"), "stage0")
+        helper._replay_sources = {SESSION_ID: first, "sibling": sibling_req}
+        helper._replay_windows = {first: object(), second: object(), sibling_req: object()}
+        helper._handed_window_units = {}
+        helper._carried_window_units = {}
+        model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
+        model._minicpmo45_duplex_data_plane_helper = helper
+        worker = SimpleNamespace(model_runner=SimpleNamespace(get_model=lambda: model))
+        core = StageEngineCoreProc.__new__(StageEngineCoreProc)
+        core.scheduler = SimpleNamespace(_window_policy=policy)
+        core.model_executor = SimpleNamespace(collective_rpc=lambda fn, args: [fn(worker, *args)])
+
+        # Replace transport only: dispatch the actual utility method on the core.
+        def utility(method, *args):
+            return getattr(core, method)(*args)
+
+        owner.call_utility_async.side_effect = utility
+        assert (await _close(orchestrator, rpc_q)).ok
+        owner.call_utility_async.assert_any_await("omni_release_session_window", SESSION_ID)
+        assert set(policy.carry.windows) == set(helper._replay_sources) == {"sibling"}
+        assert set(helper._replay_windows) == {sibling_req}
+        assert SESSION_ID not in orchestrator._window_replicas
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_dies", [False, True])
+async def test_managed_window_release_timeout_and_owner_retirement(mocker, monkeypatch, owner_dies):
+    orchestrator, _, rpc_q, _ = _build(replicas=2, runtime_config=_placement_config(replica_groups=[{0: 0}, {0: 1}]))
+    pool = _enable_managed_windows(orchestrator, mocker)
+    ack = asyncio.Event()
+
+    async def delayed_release(method, *args):
+        if method == "omni_release_session_window":
+            await ack.wait()
+
+    try:
+        manager = orchestrator.session_manager
+        assert (await _open(orchestrator, rpc_q)).ok
+        assert (await _open(orchestrator, rpc_q, session_id="healthy")).ok
+        await _submit(orchestrator, _append_audio())
+        await _submit(orchestrator, _append_audio(), session_id="healthy")
+        index, owner = orchestrator._window_replicas[SESSION_ID]
+        owner.call_utility_async.side_effect = delayed_release
+        monkeypatch.setattr(pool, "RELEASE_RPC_TIMEOUT_S", 0.02)
+        assert (await _close(orchestrator, rpc_q)).ok
+        assert SESSION_ID in manager._closing
+        assert SESSION_ID in orchestrator.replica_placement.snapshot()["sessions"]
+        pending = orchestrator._window_releases[SESSION_ID]
+        if owner_dies:
+            await orchestrator._handle_dead_replica(0, index, EngineDeadError("owner died during close"))
+        else:
+            ack.set()
+        await manager.reap_expired()
+        done, _ = await asyncio.wait((pending,), timeout=1)
+        assert pending in done and pending.cancelled() == owner_dies
+        assert SESSION_ID not in manager._closing
+        assert SESSION_ID not in orchestrator._window_releases
+        assert SESSION_ID not in orchestrator._window_replicas
+        assert set(orchestrator.replica_placement.snapshot()["sessions"]) == {"healthy"}
+        assert [call.args for call in owner.call_utility_async.await_args_list].count(
+            ("omni_release_session_window", SESSION_ID)
+        ) == 1
+        await _submit(orchestrator, _append_audio(), session_id="healthy")
+        assert "healthy" in manager.runners
+    finally:
+        ack.set()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_managed_window_owner_failure_expires_only_its_session(mocker):
+    # Legacy placement has no session reservation to identify the failed owner.
+    orchestrator, _, rpc_q, output_q = _build(replicas=2, runtime_config=DuplexSessionRuntimeConfig(max_sessions=2))
+    pool = _enable_managed_windows(orchestrator, mocker)
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    try:
+        assert (await _open(orchestrator, rpc_q, output_buffer=buffer)).ok
+        assert (await _open(orchestrator, rpc_q, session_id="healthy")).ok
+        await _submit(orchestrator, _append_audio())
+        await _submit(orchestrator, _append_audio(), session_id="healthy")
+        index, owner = orchestrator._window_replicas[SESSION_ID]
+        healthy_owner = orchestrator._window_replicas["healthy"]
+        assert healthy_owner[0] != index
+        await orchestrator._handle_dead_replica(0, index, EngineDeadError("window owner failed"))
+        await _settle(orchestrator)
+        await orchestrator.session_manager.reap_expired()
+        assert set(orchestrator.session_manager.runners) == {"healthy"}
+        assert orchestrator._window_replicas == {"healthy": healthy_owner}
+        assert not pool.is_replica_available(index)
+        events = [await buffer.get() for _ in range(buffer.pending_events)]
+        while not output_q.empty():
+            message = output_q.get_nowait()
+            if isinstance(message, DuplexSessionEventMessage):
+                events.append(message.event)
+        assert any(event.type == "error" and event.code == "replica_unavailable" for event in events)
+        assert sum(event.type == "session.expired" and event.session_id == SESSION_ID for event in events) == 1
+        assert ("omni_release_session_window", SESSION_ID) not in [
+            call.args for call in owner.call_utility_async.await_args_list
+        ]
     finally:
         await orchestrator.session_manager.shutdown()
 
@@ -1477,7 +2060,7 @@ async def test_replica_failure_closes_active_and_idle_owners_only() -> None:
         await asyncio.wait_for(asyncio.gather(*tuple(manager._dispatched_control_tasks)), timeout=1)
         await asyncio.wait_for(manager.reap_expired(), timeout=1)
         assert not manager._closing
-        assert orchestrator.replica_placement.snapshot()["sessions"] == {"healthy": 1}
+        assert orchestrator.replica_placement.snapshot()["sessions"] == {"healthy": 3}
         assert set(orchestrator.session_manager.runners) == {"healthy"}
         terminal_events = [output_q.get_nowait().event for _ in range(output_q.qsize())]
         for session_id in (SESSION_ID, "idle"):
@@ -1503,6 +2086,96 @@ async def test_replica_failure_closes_active_and_idle_owners_only() -> None:
 
 
 @pytest.mark.asyncio
+async def test_membership_detach_closes_active_and_idle_sessions_and_preserves_healthy_routing(monkeypatch) -> None:
+    orchestrator, _, rpc_q, output_q = _build(
+        replicas=2, runtime_config=_placement_config(replica_groups=[{0: 0}, {0: 1}])
+    )
+    pool = orchestrator.stage_pools[0]
+    addresses = ("tcp://replica-0", "tcp://replica-1")
+    replicas = [SimpleNamespace(input_addr=address, status=ReplicaStatus.UP) for address in addresses]
+    for replica_id, address in enumerate(addresses):
+        pool.add_client(address, pool.clients[replica_id], replica_id=replica_id)
+
+    hub = SimpleNamespace(
+        get_replicas_for_stage=lambda _stage_id: SimpleNamespace(replicas=replicas),
+        close=lambda: None,
+    )
+    monkeypatch.setattr("vllm_omni.engine.membership_controller.OmniCoordClientForHub", lambda _address: hub)
+    controller = MembershipController(
+        stage_pools=[pool],
+        coordinator_pub_address="tcp://127.0.0.1:12345",
+        load_balancer_factory=RoundRobinBalancer,
+        remote_replica_factory=lambda _stage_id, _replica_id: FakeStageClient(),
+    )
+
+    async def cleanup(request_ids: list[str]) -> None:
+        await orchestrator._cleanup_request_ids(request_ids, abort=True, trace_error="replica_removed")
+
+    controller.install_membership_handlers(
+        output_queue=output_q,
+        cleanup_callback=cleanup,
+        replica_removed_callback=orchestrator._handle_replica_removed,
+    )
+    buffers = {}
+    try:
+        for session_id in (SESSION_ID, "healthy", "idle"):
+            buffers[session_id] = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+            assert (await _open(orchestrator, rpc_q, session_id=session_id, output_buffer=buffers[session_id])).ok
+        placement = orchestrator.replica_placement
+        assert placement.snapshot()["sessions"] == {SESSION_ID: 0, "healthy": 1, "idle": 0}
+
+        await _submit(orchestrator, _append_audio())
+        request_id = _stage0_request_id()
+        assert pool.get_bound_replica_id(request_id) == 0
+        replicas[0].status = ReplicaStatus.DOWN
+        await controller.handle_unregister(0, addresses[0])
+        await _settle(orchestrator)
+
+        manager = orchestrator.session_manager
+        await asyncio.wait_for(asyncio.gather(*tuple(manager._dispatched_control_tasks)), timeout=1)
+        await asyncio.wait_for(manager.reap_expired(), timeout=1)
+        assert placement.snapshot()["sessions"] == {"healthy": 1}
+        assert placement.snapshot()["reserved"] == {(0, 0): 0, (0, 1): 1}
+        assert set(manager.runners) == {"healthy"}
+        assert pool.get_bound_replica_id(request_id) is None
+        assert request_id not in orchestrator.request_states
+        assert not pool.is_replica_available(0)
+
+        messages = [output_q.get_nowait() for _ in range(output_q.qsize())]
+        assert any(isinstance(message, ErrorMessage) and message.request_id == request_id for message in messages)
+        for session_id in (SESSION_ID, "idle"):
+            events = [await buffers[session_id].get() for _ in range(buffers[session_id].pending_events)]
+            events.extend(
+                message.event
+                for message in messages
+                if isinstance(message, DuplexSessionEventMessage) and message.event.session_id == session_id
+            )
+            assert any(event.type == "error" and event.code == "replica_unavailable" for event in events)
+            assert events[-1].type == "session.expired"
+
+        await _submit(orchestrator, _append_audio(), session_id="healthy")
+        healthy_request_id = duplex_resource_request_id(DuplexFence("healthy", epoch=0), "stage0")
+        assert pool.get_bound_replica_id(healthy_request_id) == 1
+        assert pool.clients[1].add_request_calls
+    finally:
+        controller.shutdown()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_replica_death_is_tolerated_without_a_placement_lookup() -> None:
+    """A replica attached after startup has no group; its death must not raise."""
+    orchestrator, _, rpc_q, _ = _build(stages=1, replicas=1, runtime_config=_placement_config())
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        await orchestrator._on_replica_removed(0, 7)
+        await _settle(orchestrator)
+        assert orchestrator.replica_placement.snapshot()["sessions"] == {SESSION_ID: 0}
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_legacy_session_open_keeps_request_round_robin_and_has_no_placement() -> None:
     orchestrator, _, rpc_q, _ = _build(replicas=2)
     try:
@@ -1518,26 +2191,62 @@ async def test_legacy_session_open_keeps_request_round_robin_and_has_no_placemen
         await orchestrator.session_manager.shutdown()
 
 
-@pytest.mark.parametrize("distributed_hook", ["hub", "lb", "membership"])
-def test_least_sessions_rejects_distributed_startup(distributed_hook) -> None:
-    pools = _build_stage_pools([[FakeStageClient()]], stage_vllm_configs=_stage_configs(1))
-    kwargs = {}
-    if distributed_hook == "hub":
+def _distributed_pools(*, replicas: int, hook: str):
+    pools = _build_stage_pools(
+        [[FakeStageClient() for _ in range(replicas)]],
+        stage_vllm_configs=_stage_configs(1),
+    )
+    kwargs: dict[str, object] = {}
+    if hook == "hub":
         pools[0].attach_hub(SimpleNamespace())
-    elif distributed_hook == "lb":
+    elif hook == "lb":
         pools[0].attach_load_balancer(SimpleNamespace())
     else:
         kwargs["membership_controller"] = SimpleNamespace()
-    with pytest.raises(ValueError, match="does not support distributed"):
-        DuplexOrchestrator(
-            request_async_queue=asyncio.Queue(),
-            output_async_queue=asyncio.Queue(),
-            rpc_async_queue=asyncio.Queue(),
-            stage_pools=pools,
-            plugin=MiniCPMO45DuplexPlugin(_encode_audio),
-            duplex_session_config=_placement_config(),
-            **kwargs,
-        )
+    return pools, kwargs
+
+
+def _make_distributed_orchestrator(pools, kwargs, runtime_config):
+    return DuplexOrchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+        plugin=MiniCPMO45DuplexPlugin(_encode_audio),
+        duplex_session_config=runtime_config,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("distributed_hook", ["hub", "lb", "membership"])
+def test_least_sessions_accepts_distributed_single_replica_without_groups(distributed_hook) -> None:
+    """One replica per stage: every id is 0, so the derived group map is stable."""
+    pools, kwargs = _distributed_pools(replicas=1, hook=distributed_hook)
+    orchestrator = _make_distributed_orchestrator(pools, kwargs, _placement_config())
+    assert orchestrator.replica_placement is not None
+    assert orchestrator.replica_placement.owned_group_count == 1
+
+
+@pytest.mark.parametrize("distributed_hook", ["hub", "lb", "membership"])
+def test_least_sessions_accepts_distributed_multi_replica_without_groups(distributed_hook) -> None:
+    """Equal-count stages can derive groups in distributed mode too."""
+    pools, kwargs = _distributed_pools(replicas=2, hook=distributed_hook)
+    orchestrator = _make_distributed_orchestrator(pools, kwargs, _placement_config())
+    assert orchestrator.replica_placement is not None
+    assert orchestrator.replica_placement.owned_group_count == 2
+
+
+@pytest.mark.parametrize("distributed_hook", ["hub", "lb", "membership"])
+def test_least_sessions_accepts_distributed_multi_replica_with_groups(distributed_hook) -> None:
+    pools, kwargs = _distributed_pools(replicas=2, hook=distributed_hook)
+    orchestrator = _make_distributed_orchestrator(
+        pools,
+        kwargs,
+        _placement_config(replica_groups=[{0: 0}, {0: 1}]),
+    )
+    assert orchestrator.replica_placement is not None
+    assert orchestrator.replica_placement.owned_group_count == 2
 
 
 def test_orchestrator_validates_groups_against_actual_stage_pools() -> None:
@@ -1548,7 +2257,12 @@ def test_orchestrator_validates_groups_against_actual_stage_pools() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("frontend_index", range(4))
 async def test_frontend_reserves_only_owned_groups_with_local_admission_budget(frontend_index) -> None:
-    config = DuplexSessionRuntimeConfig(replica_policy="least_sessions", max_sessions=11, max_sessions_per_replica=2)
+    config = DuplexSessionRuntimeConfig(
+        replica_policy="least_sessions",
+        max_sessions=11,
+        max_sessions_per_replica=2,
+        replica_groups=[{0: replica, 1: replica} for replica in range(8)],
+    )
     orchestrator, _, rpc_q, _ = _build(
         stages=2, replicas=8, runtime_config=config, frontend_count=4, frontend_index=frontend_index
     )
@@ -1576,7 +2290,11 @@ async def test_frontend_reserves_only_owned_groups_with_local_admission_budget(f
 @pytest.mark.asyncio
 async def test_multi_frontend_initial_update_and_prewarm_use_owned_replica(monkeypatch) -> None:
     orchestrator, _, rpc_q, _ = _build(
-        stages=2, replicas=4, runtime_config=_placement_config(), frontend_count=2, frontend_index=1
+        stages=2,
+        replicas=4,
+        runtime_config=_placement_config(replica_groups=[{0: replica, 1: replica} for replica in range(4)]),
+        frontend_count=2,
+        frontend_index=1,
     )
     orchestrator.async_chunk = True
     monkeypatch.setattr(orchestrator, "_stage_receives_async_chunks", lambda stage: True)
@@ -1602,7 +2320,13 @@ async def test_frontends_emit_reserved_metrics_only_for_owned_replicas() -> None
         writes.append((stage, replica))
 
     frontends = [
-        _build(stages=2, replicas=2, runtime_config=_placement_config(), frontend_count=2, frontend_index=index)
+        _build(
+            stages=2,
+            replicas=2,
+            runtime_config=_placement_config(replica_groups=[{0: 0, 1: 0}, {0: 1, 1: 1}]),
+            frontend_count=2,
+            frontend_index=index,
+        )
         for index in range(2)
     ]
     try:
@@ -1793,7 +2517,7 @@ async def test_repeated_replica_failure_reports_session_error_and_close_once(
         assert dead_client.shutdown_calls == 1
         assert orchestrator.stage_pools[failing_stage].clients[0] is None
         assert not manager._closing
-        assert placement.snapshot()["sessions"] == {"healthy": 1}
+        assert placement.snapshot()["sessions"] == {"healthy": 3}
         assert set(placement.snapshot()["reserved"].values()) == {0, 1}
         messages = [output_q.get_nowait() for _ in range(output_q.qsize())]
         terminal_events = [message.event for message in messages if hasattr(message, "event")]
@@ -1870,7 +2594,7 @@ async def test_capacity_validation_reuses_engine_expansion_and_recovers_after_re
         expanded["prompt_token_ids"] = [1] * 15
     await submit("fits")
     assert len(clients[0].add_request_calls) == 1
-    assert clients[0].add_request_calls[0][0].prompt_token_ids == [1] * 15
+    assert clients[0].add_request_calls[0][0].prompt_token_ids.tolist() == [1] * 15
     assert renderer.render_cmpl.call_count == 1 + int(rejected)
     assert processor.process_inputs.call_count == 1
 

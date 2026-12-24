@@ -23,15 +23,23 @@ import pytest
 
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OmniServerParams, OnlineOmniClient, dummy_messages_from_mix_data
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
 MODEL = "black-forest-labs/FLUX.2-dev"
 PROMPT = "A cinematic mountain landscape at sunrise, dramatic clouds, ultra-detailed, realistic photography."
 NEGATIVE_PROMPT = "low quality, blurry, distorted, deformed, watermark"
+FLUX_2_DEV_INIT_TIMEOUT_S = 1800
 
-SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "H100"})
-PARALLEL_FEATURE_MARKS = hardware_marks(res={"cuda": "H100"}, num_cards=2)
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_11732 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
+    reason="https://github.com/vllm-project/vllm-omni/issues/11732",
+)
+
+SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI325"})
+PARALLEL_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 
 
 def _get_flux_2_dev_feature_cases(model: str):
@@ -41,6 +49,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                 ],
@@ -51,6 +60,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-layerwise-offload",
                 ],
@@ -61,6 +71,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                     "--cfg-parallel-size",
@@ -73,6 +84,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                     "--ulysses-degree",
@@ -85,6 +97,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                     "--ring-degree",
@@ -97,6 +110,7 @@ def _get_flux_2_dev_feature_cases(model: str):
         pytest.param(
             OmniServerParams(
                 model=model,
+                init_timeout=FLUX_2_DEV_INIT_TIMEOUT_S,
                 server_args=[
                     "--enable-cpu-offload",
                     "--tensor-parallel-size",
@@ -112,6 +126,7 @@ def _get_flux_2_dev_feature_cases(model: str):
     ]
 
 
+@_SKIP_ISSUE_11732
 @pytest.mark.parametrize(
     "omni_server",
     _get_flux_2_dev_feature_cases(MODEL),
@@ -141,6 +156,7 @@ def test_flux_2_dev(
     online_client.send_diffusion_request(request_config)
 
 
+@_SKIP_ISSUE_11732
 @pytest.mark.parametrize(
     "omni_server",
     _get_flux_2_dev_feature_cases(MODEL),

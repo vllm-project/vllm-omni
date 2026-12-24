@@ -69,14 +69,22 @@ class PrefixCacheRewrite:
             for payloads in (output.inter_stage_outputs, output.pooler_output, output.multimodal_outputs)
             if payloads
         }
+        replaced_keys: dict[str, set[str]] = {}
         for row, req_id in self.rows:
             payloads = {id(p[row]): p[row] for p in payload_lists.values() if row < len(p) and p[row]}
             for payload in payloads.values():
                 if outs.hidden_states is not None and "hidden" in payload:
                     payload["hidden"] = outs.hidden_states[req_id]
+                    replaced_keys.setdefault(req_id, set()).add("hidden")
                 for key, per_req in outs.mm_outputs.items():
                     if key in payload:
                         payload[key] = per_req[req_id]
+                        replaced_keys.setdefault(req_id, set()).add(key)
+        if replaced_keys:
+            stamped = dict(getattr(output, "full_payload_prefix_cache_keys", None) or {})
+            for req_id, keys in replaced_keys.items():
+                stamped[req_id] = frozenset(keys) | frozenset(stamped.get(req_id, ()))
+            output.full_payload_prefix_cache_keys = stamped
 
 
 class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
@@ -140,6 +148,12 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         )
         if cfg is None:
             return
+        from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
+
+        mooncake = is_omni_mooncake_connector(getattr(self.vllm_config, "kv_transfer_config", None))
+        if mooncake:
+            self._omni_cache_policy = replace(self._omni_cache_policy, needs_full_hidden_states=False)
+            self._prefix_cache_coalesce_mm_only = True
         check_mrv2_prefix_cache_layout(
             block_sizes=list(self.block_tables.block_sizes),
             block_size=cfg.block_size,
@@ -155,6 +169,11 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         # Built now, not on the first step: the adapter's block ledger must
         # observe every request from its first scheduled step.
         self._ensure_omni_prefix_cache()
+
+        if mooncake and not self.cache_config.enable_extensible_kv_cache:
+            from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+
+            bind_mooncake_prefix_cache(self)
 
     def _prefix_cache_save_mrv2(
         self, input_batch: Any, hidden_states: torch.Tensor, multimodal_outputs: dict[str, Any] | None

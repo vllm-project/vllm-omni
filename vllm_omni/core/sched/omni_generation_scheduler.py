@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
-import math
 import queue
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -52,6 +52,8 @@ def _has_async_chunk_payload_to_run(request: Request) -> bool:
 
 class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
     waiting: RequestQueue
+    running: list[Request]
+    max_num_scheduled_tokens: int
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -60,43 +62,33 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._retains_state_across_chunks = bool(getattr(model_config, "retains_state_across_chunks", False))
         self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
         self._pending_finish_reqs: list[Request] = []
+        self._generation_pending_inputs: set[str] = set()
         self._pending_chunk_error_outputs: list[tuple[int, EngineCoreOutput]] = []
-        connector_config = getattr(model_config, "stage_connector_config", None)
-        extra = (
-            connector_config.get("extra", connector_config)
-            if isinstance(connector_config, dict)
-            else getattr(connector_config, "extra", None)
-        ) or {}
-        self._generation_min_batch_size = int(extra.get("generation_min_batch_size", 1))
-        self._generation_max_wait_s = float(extra.get("generation_max_wait_ms", 0)) / 1000
+        self._init_generation_coalescing(self._get_scheduler_extra_config())
+
+    def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
+        """Initialize generation-specific batch and express scheduling policy."""
+        super()._init_generation_coalescing(extra)
         self._generation_coalescing_policy = extra.get("generation_coalescing_policy", "fixed")
         self._generation_max_regular_batch = int(extra.get("generation_max_regular_batch", 0) or 0)
         if self._generation_max_regular_batch < 0:
             raise ValueError("generation_max_regular_batch must be nonnegative")
         if self._generation_coalescing_policy not in ("fixed", "idle_wait"):
             raise ValueError("generation_coalescing_policy must be fixed or idle_wait")
-        if not 1 <= self._generation_min_batch_size <= self.max_num_running_reqs:
-            raise ValueError("generation_min_batch_size must be in [1, max_num_seqs]")
-        if not math.isfinite(self._generation_max_wait_s) or self._generation_max_wait_s < 0:
-            raise ValueError("generation_max_wait_ms must be finite and nonnegative")
         if self._generation_max_wait_s and self._generation_min_batch_size > 1:
             parallel = self.vllm_config.parallel_config
-            if not self._native_data_plane:
-                # CUDA-oriented profiles can inherit a platform's V1 runner.
-                # Their connector extras survive that override, but batching
-                # must revert to the fallback runner's default scheduling.
+            if self._get_coalescing_ready_request_ids() is None:
                 logger.warning(
                     "Generation batch waiting and regular-batch limit ignored: "
-                    "requires native MRV2; using default generation scheduling."
+                    "requires a native MRV2 stage or input readiness support."
                 )
                 self._generation_min_batch_size = 1
                 self._generation_max_wait_s = 0.0
                 self._generation_max_regular_batch = 0
-            elif not (
-                self._retains_state_across_chunks
-                and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
-            ):
-                raise ValueError("Generation batch waiting requires a stateful native MRV2 TP1/PP1 stage")
+            elif parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+                raise ValueError("Generation batch waiting requires TP1/PP1")
+            elif self._coalesces_on_tick() and self._generation_coalescing_policy != "fixed":
+                raise ValueError("Tick-based generation batch waiting supports only the fixed coalescing policy")
             else:
                 logger.info(
                     "Generation input coalescing: target batch=%d, max wait=%.3f ms",
@@ -121,24 +113,24 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._express_min_slack_s,
             )
 
-    def _requires_atomic_chunk(self) -> bool:
-        adapter = self.chunk_transfer_adapter
-        if adapter is not None:
-            return adapter.receives_chunks
+    def _requires_atomic_input(self) -> bool:
+        """Whether the current stage input must execute in one scheduler step.
 
-        coordinator = self.input_coordinator
-        # Native receivers have no legacy adapter. A stage-0 coordinator is
-        # bookkeeping only, and full-payload coordinators do not receive chunks.
-        return self._native_data_plane and coordinator is not None and coordinator.receives_chunks
+        Streamed codec chunks are already atomic. Full-payload consumers need
+        the same guarantee: their flattened prompt is one structured model
+        input, not a token stream that can be split across prefill steps.
+        """
+        if self._async_chunk_transport_enabled():
+            return True
+        coordinator = getattr(self, "input_coordinator", None)
+        return coordinator is not None and coordinator.receives_full_payload
 
     def _reject_oversized_ready_chunks(self) -> None:
-        if not self._requires_atomic_chunk():
+        if not self._async_chunk_transport_enabled():
             return
 
-        adapter = self.chunk_transfer_adapter
-        owner = adapter if adapter is not None else self.input_coordinator
-        assert owner is not None  # An async-chunk receiver owns readiness.
-        ready_request_ids = owner.requests_with_ready_chunks
+        assert self.input_coordinator is not None
+        ready_request_ids = self.input_coordinator.requests_with_ready_chunks
         full_budget = self.max_num_scheduled_tokens
 
         # finish_requests() mutates the queues; iterate a de-duplicated
@@ -153,14 +145,11 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # requests whose chunk has not arrived (or stale placeholders)
                 # are not new chunks and must not be rejected.
                 continue
-            if self._native_data_plane and request.num_in_flight_tokens > 0:
+            if request.num_in_flight_tokens > 0:
                 # Let the previous execution emit its valid output before
                 # terminal cleanup. Readiness survives until the fence clears.
                 continue
 
-            # For 1-D codec inputs, both receive paths replace
-            # prompt_token_ids and reset num_computed_tokens to zero,
-            # so len(...) is the full chunk's scheduling length.
             full_chunk_tokens = len(request.prompt_token_ids)
             if full_chunk_tokens <= full_budget:
                 continue
@@ -189,41 +178,80 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             )
             self._pending_chunk_error_outputs.append((finished_request.client_index, error_output))
 
+    def _generation_runnable_ids(self, ready_ids: set[str]) -> set[str]:
+        """Count streams, excluding stale notifications and outstanding runs."""
+        return {
+            req_id
+            for req_id in ready_ids
+            if (request := self.requests.get(req_id)) is not None
+            and not request.is_finished()
+            and request.num_in_flight_tokens == 0
+        }
+
+    def _coalesces_on_tick(self) -> bool:
+        coordinator = self.input_coordinator
+        if coordinator is None or not coordinator.receives_chunks:
+            return True
+        return not self._retains_state_across_chunks
+
+    def _process_pending_omni_inputs(self, model_mode: str) -> None:
+        """Apply tick-based batch waiting after the coordinator updates readiness."""
+        super()._process_pending_omni_inputs(model_mode)
+        if self._coalesces_on_tick():
+            self._coalesce_on_tick()
+
+    def _coalesce_on_tick(self) -> None:
+        """Revisit the batch deadline without blocking completion processing."""
+        self._generation_defer_batch = False
+        max_wait = getattr(self, "_generation_max_wait_s", 0.0)
+        if not max_wait or self._generation_min_batch_size <= 1 or self._pause_state != PauseState.UNPAUSED:
+            self._generation_batch_deadline = None
+            return
+        ready = self._get_coalescing_ready_request_ids()
+        if ready is None:
+            self._generation_batch_deadline = None
+            return
+        runnable = self._generation_runnable_ids(ready)
+        if not runnable or self._generation_batch_ready(runnable) or runnable & self._generation_pending_inputs:
+            # A model yielding part of an input must keep executing that input;
+            # its retained ready marker is not a newly arrived chunk.
+            self._generation_batch_deadline = None
+            return
+        deadline = getattr(self, "_generation_batch_deadline", None)
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + max_wait
+        self._generation_defer_batch = now < deadline
+        self._generation_batch_deadline = deadline if self._generation_defer_batch else None
+
     def _drain_omni_connector_outputs(self):
         self._generation_defer_batch = False
         outputs = super()._drain_omni_connector_outputs()
         max_wait = getattr(self, "_generation_max_wait_s", 0)
         target = getattr(self, "_generation_min_batch_size", 1)
         coordinator = self.input_coordinator
-        if not max_wait or target <= 1 or coordinator is None or self._pause_state != PauseState.UNPAUSED:
+        if not max_wait or target <= 1 or self._coalesces_on_tick() or self._pause_state != PauseState.UNPAUSED:
             return outputs
 
         # Count distinct runnable streams, not notifications, padding rows, or
         # chunks whose previous execution still owns their state. Waiting here
         # precedes allocation and metadata replacement. Do not schedule a batch
         # and then discard it to try to accumulate more input.
-        ready = set(coordinator.requests_with_ready_chunks)
-        terminal = set(coordinator.finished_requests) | set(coordinator.input_terminal_req_ids)
+        ready = self._get_coalescing_ready_request_ids(outputs)
+        if ready is None:
+            return outputs
         deadline = getattr(self, "_generation_batch_deadline", None)
         if deadline is None:
             deadline = time.monotonic() + max_wait
         in_flight = any(
             not request.is_finished() and request.num_in_flight_tokens > 0 for request in self.requests.values()
         )
-        new_outputs = outputs
         waited_without_input = False
         while True:
-            for output in new_outputs:
-                ready.update(output.chunk_ready_req_ids)
-                terminal.update(output.chunk_finished_req_ids)
-                terminal.update(req_id for req_id, update in output.request_metadata.items() if update.input_terminal)
-            runnable = {
-                req_id
-                for req_id in ready | terminal
-                if (request := self.requests.get(req_id)) is not None
-                and not request.is_finished()
-                and request.num_in_flight_tokens == 0
-            }
+            runnable = self._generation_runnable_ids(ready)
+            if runnable & getattr(self, "_generation_pending_inputs", set()):
+                self._generation_batch_deadline = None
+                return outputs
             if runnable and waited_without_input:
                 # Idle waiting must not eat the ready batch's coalescing budget.
                 # Start that budget at its first arrival, once only. The two
@@ -246,12 +274,31 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                     and not getattr(coordinator, "pending_chunk_registrations", ())
                     and not getattr(coordinator, "pending_input_registrations", ())
                     and not getattr(self, "_pending_data_plane_terminal_req_ids", ())
-                    and all(request.status == RequestStatus.WAITING_FOR_CHUNK for request in self.requests.values())
+                    and not any(
+                        getattr(self, name, ())
+                        for name in (
+                            "finished_req_ids",
+                            "_pending_chunk_commits",
+                            "_resume_chunk_receivers",
+                            "_pending_request_prewarms",
+                            "_pending_input_timeout_outputs",
+                        )
+                    )
+                    and any(request.status == RequestStatus.WAITING_FOR_CHUNK for request in self.requests.values())
+                    and all(
+                        request.status == RequestStatus.WAITING_FOR_CHUNK
+                        or (
+                            coordinator is not None
+                            and request.status == RequestStatus.WAITING
+                            and coordinator.is_held_by_active_window(request.request_id)
+                        )
+                        for request in self.requests.values()
+                    )
                 )
                 if not can_wait_idle:
                     break
                 waited_without_input = True
-            elif len(runnable) >= target or len(self.requests) < target:
+            elif self._generation_batch_ready(runnable):
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -279,6 +326,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                     break
                 outputs.append(output)
                 new_outputs.append(output)
+            ready.update(self._get_coalescing_ready_request_ids(new_outputs) or ())
         self._generation_batch_deadline = None
         return outputs
 
@@ -289,7 +337,6 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
         scheduled_encoder_inputs: dict[str, list[int]],
-        num_common_prefix_blocks: list[int],
     ) -> SchedulerOutput:
         """Build the worker output and consume scheduler-only connector state."""
         # Dynamic speculative decoding: optimal K chosen by scheduler
@@ -324,7 +371,6 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
-            num_common_prefix_blocks=num_common_prefix_blocks,
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             # Preemptions accumulated since the previous step; cleared by
@@ -333,7 +379,6 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Upstream drains the manager-side list every step (unbounded growth
             # otherwise) and applies _skip_zero_block_ids before zeroing.
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
-            ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
@@ -360,23 +405,18 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         super()._update_after_schedule(scheduler_output)
 
     def _is_done_receiving_chunks(self, request_id: str) -> bool:
-        if self.chunk_transfer_adapter is not None:
-            return self.chunk_transfer_adapter.is_done_receiving_chunks(request_id)
         coordinator = self.input_coordinator
-        return bool(self._native_data_plane and coordinator is not None and request_id in coordinator.finished_requests)
+        return bool(
+            coordinator is not None
+            and (request_id in coordinator.finished_requests or request_id in coordinator.segment_finished_req_ids)
+        )
 
     def _input_execution_is_terminal(
         self,
         request_id: str,
         scheduler_output: SchedulerOutput,
     ) -> bool:
-        if self._native_data_plane:
-            return request_id in getattr(
-                scheduler_output,
-                "input_terminal_req_ids",
-                set(),
-            )
-        return self._is_done_receiving_chunks(request_id)
+        return request_id in getattr(scheduler_output, "input_terminal_req_ids", ())
 
     @staticmethod
     def _record_prefill_stats(request: Request) -> None:
@@ -397,17 +437,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
 
     def _handle_stopped_request(self, request: Request) -> bool:
-        if (
-            request.resumable
-            and not request.streaming_queue
-            and self.chunk_transfer_adapter is not None
-            and self.chunk_transfer_adapter.receives_chunks
-        ):
-            # Downstream async-chunk stages receive the next segment from the
-            # connector, not from an API StreamingUpdate. Enqueue them as
-            # schedulable before the base class can defer a streaming-input wait.
-            request.status = RequestStatus.WAITING
-            self._enqueue_waiting_request(request)
+        if self._resume_native_chunk_receiver(request):
             return False
         finished = super()._handle_stopped_request(request)
         if not finished:
@@ -426,15 +456,12 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         Stateful codecs retain lifetime admission until their decoder state is
         released, even when no chunk is currently executing.
         """
-        if (
-            not getattr(self, "_native_data_plane", False)
-            or not self._async_chunk_transport_enabled()
-            or self._retains_state_across_chunks
-        ):
+        if not self._async_chunk_transport_enabled() or self._retains_state_across_chunks:
             return
+        pending_inputs = getattr(self, "_generation_pending_inputs", None) or ()
         in_flight: list[Request] = []
         for request in self.running:
-            if request.num_in_flight_tokens > 0 or request.is_finished():
+            if request.num_in_flight_tokens > 0 or request.is_finished() or request.request_id in pending_inputs:
                 in_flight.append(request)
                 continue
             if request.status == RequestStatus.RUNNING:
@@ -484,15 +511,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._reject_oversized_ready_chunks()
         self._resync_streaming_input_counter()
         async_chunk_transport = self._async_chunk_transport_enabled()
-        native_chunks = bool(getattr(self, "_native_data_plane", False) and async_chunk_transport)
-        serialize_inputs = native_chunks or (
-            async_chunk_transport and getattr(self, "_supports_pending_generation", False)
-        )
-        # Parking releases an execution slot, but stateful codecs retain their
-        # request-owned state until completion or abort, in either runner.
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if self._retains_state_across_chunks else 0
-        )
+        supports_pending_generation = bool(getattr(self, "_supports_pending_generation", False))
+        retains_active_slot = self._retains_state_across_chunks or supports_pending_generation
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if retains_active_slot else 0
 
         # OMNI: Track requests that are already finished (e.g., marked by connector)
         # These should be removed from running and not scheduled
@@ -503,7 +524,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         first_chunk_express = getattr(self, "_first_chunk_express", False)
         express = (
             first_chunk_express
-            and native_chunks
+            and async_chunk_transport
             and not self._last_step_express
             and any(
                 r.request_id not in self._chunk_started
@@ -524,15 +545,13 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         ):
             request = self.running[req_index]
             # OMNI: Skip requests that are not in self.requests
-            if request.request_id not in self.requests or (
-                self.chunk_transfer_adapter is None and request.status == RequestStatus.FINISHED_STOPPED
-            ):
+            if request.request_id not in self.requests or request.status == RequestStatus.FINISHED_STOPPED:
                 already_finished_reqs.add(request)
                 req_index += 1
                 continue
 
             if request.num_in_flight_tokens > 0 and (
-                serialize_inputs or request.num_computed_tokens >= len(request.prompt_token_ids)
+                async_chunk_transport or request.num_computed_tokens >= len(request.prompt_token_ids)
             ):
                 # Overlap different streams, never two stateful chunks from
                 # the same stream. Readiness remains pending for the next step.
@@ -541,11 +560,11 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             num_computed_tokens = request.num_computed_tokens
             required_tokens = len(request.prompt_token_ids) - num_computed_tokens
-            must_take_whole = self._requires_atomic_chunk() or not self.scheduler_config.enable_chunked_prefill
+            must_take_whole = self._requires_atomic_input() or not self.scheduler_config.enable_chunked_prefill
             if must_take_whole and required_tokens > token_budget:
-                # Connector-delivered stateful async chunks must remain intact.
-                # When chunked prefill is disabled, preserve the existing
-                # all-or-nothing scheduling behavior.
+                # Structured stage inputs must remain intact. When chunked
+                # prefill is disabled, preserve the existing all-or-nothing
+                # scheduling behavior for every other running request too.
                 break
             # async_chunk: don't schedule placeholder tokens when no new chunk is available.
             if required_tokens <= 0:
@@ -571,7 +590,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # Put the current request back to the head of the waiting queue
                 # Note: the original queue order is preserved
                 break
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if num_computed_tokens == 0:
                 self._record_prefill_stats(request)
@@ -595,7 +614,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             and len(num_scheduled_tokens) < execution_batch_size
             and (
                 len(num_scheduled_tokens)
-                if native_chunks and not self._retains_state_across_chunks
+                if async_chunk_transport and not retains_active_slot
                 else len(self.running) + reserved_running_slots
             )
             < self.max_num_active_reqs
@@ -612,7 +631,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 skipped_requests.add_request(request)
                 continue
             if request.num_in_flight_tokens > 0 and (
-                serialize_inputs or request.num_computed_tokens >= len(request.prompt_token_ids)
+                async_chunk_transport or request.num_computed_tokens >= len(request.prompt_token_ids)
             ):
                 # A restored waiting entry can still own an outstanding batch.
                 # Do not let it block other ready streams or execute it twice.
@@ -621,9 +640,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 skipped_requests.add_request(request)
                 continue
             # OMNI: Skip requests that are not in self.requests
-            if request.request_id not in self.requests or (
-                self.chunk_transfer_adapter is None and request.status == RequestStatus.FINISHED_STOPPED
-            ):
+            if request.request_id not in self.requests or request.status == RequestStatus.FINISHED_STOPPED:
                 # Pop the finished request from waiting queue and don't schedule it
                 request_queue.pop_request()
                 self.deferred_waiting.discard(request)
@@ -646,7 +663,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Allocate all input tokens for the request in one shot
             # (allocate 1 placeholder if zero)
             required_tokens = max(len(request.prompt_token_ids), 1)
-            if native_chunks:
+            if async_chunk_transport:
                 required_tokens = len(request.prompt_token_ids) - request.num_computed_tokens
                 if required_tokens <= 0:
                     if (
@@ -664,9 +681,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                             self.deferred_waiting.add(request)
                             skipped_requests.add_request(request)
                         continue
-            if self._requires_atomic_chunk() and required_tokens > token_budget:
-                # Oversized chunks were rejected before entering this loop.
-                # Defer intact before allocating slots or popping the request.
+            if self._requires_atomic_input() and required_tokens > token_budget:
+                # Structured stage inputs cannot be sliced to fill the
+                # remaining batch budget. Defer intact before allocating
+                # slots or popping the request.
                 break
             num_new_tokens = min(required_tokens, token_budget)
             new_blocks = self.kv_cache_manager.allocate_slots(
@@ -685,7 +703,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             request = request_queue.pop_request()
             self.deferred_waiting.discard(request)
             self.running.append(request)
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if request.num_computed_tokens == 0:
                 self._record_prefill_stats(request)
@@ -706,42 +724,33 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         # If fast path scheduled none, fall back to the original scheduling
         if not num_scheduled_tokens:
-            if async_chunk_transport:
+            if self.input_coordinator is not None and self.input_coordinator.streams_chunks:
                 # Don't fall back: base scheduler doesn't handle async_chunk
                 # requests with empty prompt_token_ids.
                 self._restore_omni_wait_queues()
             else:
-                res = super().schedule(throttle_prefills)
-                self._restore_omni_wait_queues()
-                self._postprocess_omni_schedule_output(res)
+                original_token_budget = self.max_num_scheduled_tokens
+                try:
+                    # Custom input readiness can defer stages without a
+                    # connector. The upstream fallback must honor that gate.
+                    if getattr(self, "_generation_defer_batch", False):
+                        self.max_num_scheduled_tokens = 0
+                    res = super().schedule(throttle_prefills)
+                finally:
+                    self.max_num_scheduled_tokens = original_token_budget
+                    self._restore_omni_wait_queues()
+                self._rewrap_scheduled_new_reqs(res)
                 return self._wrap_omni_scheduler_output(res)
 
-        # Compute common prefix blocks (aligned with v1)
-        num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
-        if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = self.kv_cache_manager.get_num_common_prefix_blocks(any_request.request_id)
-
-        # Assemble the current SchedulerOutput contract.
-        if self.use_v2_model_runner:
-            # No resumed reqs in fast path; pass prefill_token_ids for new reqs.
-            new_reqs_data = [
-                OmniNewRequestData.from_request(
-                    req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
-                    getattr(req, "_all_token_ids", None),
-                )
-                for req in scheduled_new_reqs
-            ]
-        else:
-            new_reqs_data = [
-                OmniNewRequestData.from_request(req, req_to_new_blocks[req.request_id].get_block_ids())
-                for req in scheduled_new_reqs
-            ]
+        new_reqs_data = [
+            OmniNewRequestData.from_request(
+                req, req_to_new_blocks[req.request_id].get_block_ids(), req.prefill_token_ids
+            )
+            for req in scheduled_new_reqs
+        ]
         # No running/resumed reqs scheduled in our fast path
         cached_reqs_data = self._make_cached_request_data(
             running_reqs=scheduled_running_reqs,
-            resumed_reqs=[],
             num_scheduled_tokens=num_scheduled_tokens,
             spec_decode_tokens=scheduled_spec_decode_tokens,
             req_to_new_blocks=req_to_new_blocks,
@@ -749,9 +758,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         cached_reqs_data = OmniCachedRequestData(
             req_ids=cached_reqs_data.req_ids,
-            resumed_req_ids=cached_reqs_data.resumed_req_ids,
             new_token_ids=cached_reqs_data.new_token_ids,
-            all_token_ids=cached_reqs_data.all_token_ids,
             new_block_ids=cached_reqs_data.new_block_ids,
             num_computed_tokens=cached_reqs_data.num_computed_tokens,
             num_output_tokens=cached_reqs_data.num_output_tokens,
@@ -759,19 +766,12 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             additional_information=cached_additional_information,
         )
 
-        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-
-        # Record request ids scheduled in this step for the next update.
-        self.prev_step_scheduled_req_ids.clear()
-        self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
-
         scheduler_output = self._build_generation_scheduler_output(
             new_reqs_data,
             cached_reqs_data,
             num_scheduled_tokens,
             scheduled_spec_decode_tokens,
             scheduled_encoder_inputs,
-            num_common_prefix_blocks,
         )
 
         # Advance the fence only for non-empty steps (those that actually
@@ -781,7 +781,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         # half drains in update_from_output. The fallback path above gets
         # both halves from super().schedule(). getattr: __new__-constructed
         # test schedulers carry no defer_block_free attribute.
-        if getattr(self, "defer_block_free", False) and total_num_scheduled_tokens > 0:
+        if getattr(self, "defer_block_free", False) and num_scheduled_tokens:
             self.sched_step_seq += 1
 
         # Update internal state (advance num_computed_tokens, free encoder inputs,
@@ -789,14 +789,15 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._update_after_schedule(scheduler_output)
 
         try:
-            # Streaming generation may need several executions of this input.
-            self._postprocess_omni_schedule_output(
-                scheduler_output, consume_chunks=not getattr(self, "_supports_pending_generation", False)
-            )
+            self._rewrap_scheduled_new_reqs(scheduler_output)
         finally:
             self._restore_omni_wait_queues()
 
-        return self._wrap_omni_scheduler_output(scheduler_output)
+        output = self._wrap_omni_scheduler_output(scheduler_output)
+        if async_chunk_transport and getattr(self, "_supports_pending_generation", False):
+            assert self.input_coordinator is not None
+            self.input_coordinator.in_flight_pending_generation_req_ids.update(num_scheduled_tokens)
+        return output
 
     def _continuations_have_slack(self) -> bool:
         """Whether every started stream with a chunk ready to decode can wait one express step."""
@@ -841,6 +842,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        self._record_full_payload_discard(request)
+        pending_inputs = getattr(self, "_generation_pending_inputs", None)
+        if pending_inputs is not None:
+            pending_inputs.discard(request.request_id)
         if getattr(self, "_first_chunk_express", False):
             self._chunk_started.discard(request.request_id)
             getattr(self, "_stream_audio", {}).pop(request.request_id, None)
@@ -864,6 +869,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         pooler_outputs = model_runner_output.pooler_output
         mm_outputs = getattr(model_runner_output, "multimodal_outputs", None)
+        capture_outputs = getattr(model_runner_output, "action_capture_payloads", None)
+        capture_expected_flags = getattr(model_runner_output, "action_capture_expected", None)
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = getattr(model_runner_output, "ec_connector_output", None)
@@ -920,7 +927,13 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         # the below loop can be a performance bottleneck. We should do our best
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
+        # The worker's output order follows its batch, not num_scheduled_tokens.
+        # ModelRunnerOutput.req_id_to_index was dropped upstream; derive the
+        # row index from req_ids like the pin's scheduler does.
+        req_indices = {req_id: i for i, req_id in enumerate(model_runner_output.req_ids)}
         stopped_preempted_reqs: set[Request] = set()
+        async_chunk_transport = self._async_chunk_transport_enabled()
+        supports_pending_generation = async_chunk_transport and getattr(self, "_supports_pending_generation", False)
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -932,6 +945,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # max(0, computed - in_flight), so a leaked counter silently
                 # freezes sliding-window block freeing.
                 request.num_in_flight_tokens -= num_tokens_scheduled
+            if supports_pending_generation and (request is None or request.num_in_flight_tokens <= 0):
+                assert self.input_coordinator is not None
+                self.input_coordinator.in_flight_pending_generation_req_ids.discard(req_id)
             # vLLM 0.27 (a0c092ee72) removed the async_tokens_to_discard
             # handling from the upstream scheduler and replaced it with the
             # num_stale_output_tokens/is_stale mechanism. Omni's discard
@@ -950,18 +966,28 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             if request is None or request.is_finished():
                 # Request may already be finished (e.g., aborted during
                 # execution / pipeline parallelism / async scheduling).
+                pending_inputs = getattr(self, "_generation_pending_inputs", None)
+                if pending_inputs is not None:
+                    pending_inputs.discard(req_id)
                 continue
             if output_is_stale:
                 # Output of a step scheduled before the request's in-flight
                 # tokens were discarded (segment stop / session replacement).
                 # num_computed_tokens was rolled back at the discard site, so
                 # this output must not be appended or emitted.
+                pending_inputs = getattr(self, "_generation_pending_inputs", None)
+                if pending_inputs is not None:
+                    pending_inputs.discard(req_id)
                 continue
 
-            req_index = model_runner_output.req_id_to_index[req_id]
+            req_index = req_indices[req_id]
             generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
 
             scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            if (generated_token_ids or scheduled_spec_token_ids) and getattr(
+                request, "num_output_placeholder_steps", 0
+            ) > 0:
+                request.num_output_placeholder_steps -= 1
             if scheduled_spec_token_ids and generated_token_ids:
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1
@@ -980,9 +1006,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                    num_accepted_tokens=max(num_accepted, 0),
+                    # Upstream takes ``num_verified_tokens`` and no ``request_id``; like its
+                    # out-of-tree-runner fallback, verified == scheduled drafts.
+                    num_verified_tokens=num_draft_tokens,
                 )
 
             # Free encoder inputs only after the step has actually executed.
@@ -996,6 +1023,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             ec_transfer_params = None
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             mm_output = mm_outputs[req_index] if mm_outputs else None
+            capture_output = capture_outputs[req_index] if capture_outputs else None
+            capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
             if getattr(self, "_express_min_slack_s", 0) > 0 and self._first_chunk_express:
                 self._record_stream_audio(req_id, mm_output)
             status_before_stop = request.status
@@ -1017,27 +1046,38 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # One-shot generation request: finish after its current input unit
             # has been fully processed.
             generation_pending = req_id in getattr(model_runner_output, "pending_generation_req_ids", set())
+            pending_inputs = getattr(self, "_generation_pending_inputs", None)
+            if pending_inputs is not None:
+                if generation_pending:
+                    pending_inputs.add(req_id)
+                else:
+                    pending_inputs.discard(req_id)
             if generation_pending:
                 # The model owns its AR/KV state and yielded an output chunk.
                 # Re-schedule this input unit without inventing output tokens.
                 request.num_computed_tokens -= num_tokens_scheduled
-            elif self.chunk_transfer_adapter is not None and getattr(self, "_supports_pending_generation", False):
-                self.chunk_transfer_adapter.mark_chunk_consumed(req_id)
+            input_terminal = (
+                self._input_execution_is_terminal(request.request_id, scheduler_output)
+                if async_chunk_transport
+                else False
+            )
+            if supports_pending_generation and generation_pending:
+                assert self.input_coordinator is not None
+                self.input_coordinator.requests_with_ready_chunks.add(req_id)
+                if input_terminal:
+                    self.input_coordinator.input_terminal_req_ids.add(req_id)
             if (
                 request.status == RequestStatus.FINISHED_ERROR
                 or request.status == RequestStatus.FINISHED_STOPPED
                 or (
-                    not self._async_chunk_transport_enabled()
+                    not async_chunk_transport
                     and not generation_pending
                     and request.num_computed_tokens >= request.num_prompt_tokens
                 )
                 or (
-                    self._async_chunk_transport_enabled()
+                    async_chunk_transport
                     and not generation_pending
-                    and self._input_execution_is_terminal(
-                        request.request_id,
-                        scheduler_output,
-                    )
+                    and (input_terminal or req_id in getattr(scheduler_output, "input_segment_finished_req_ids", set()))
                     and request.num_computed_tokens >= len(request.prompt_token_ids)
                 )
             ):
@@ -1046,6 +1086,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # Optional: set a stop_reason for front-end clarity
                 # (does not affect protocol)
                 stopped = True
+                if input_terminal:
+                    request.resumable = False
 
             # Validate grammar before terminal cleanup and finish-reason capture.
             if OmniSchedulerMixin._reject_invalid_grammar_tokens(self, request, new_token_ids):
@@ -1073,17 +1115,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 is_segment_finished = not finished
                 if finished and self._native_data_plane:
                     self._pending_data_plane_terminal_req_ids.add(req_id)
-                if not finished:
-                    # for streaming input request only
-                    if self.chunk_transfer_adapter:
-                        self.chunk_transfer_adapter.segment_finished_requests.discard(req_id)
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
-                    if self.chunk_transfer_adapter is not None:
-                        self.chunk_transfer_adapter.cleanup(
-                            request.request_id,
-                            getattr(request, "external_req_id", None),
-                        )
                 if status_before_stop == RequestStatus.WAITING_FOR_CHUNK:
                     stopped_running_reqs.add(request)
                     stopped_preempted_reqs.add(request)
@@ -1111,6 +1144,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                     new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                     pooling_output=pooling_output_payload,
                     multimodal_output=mm_output,
+                    action_capture_payload=capture_output,
+                    action_capture_expected=capture_expected,
                     stop_reason=request.stop_reason,
                     prefill_stats=prefill_stats,
                     kv_transfer_params=kv_transfer_params,
@@ -1129,18 +1164,26 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             if request in stopped_running_reqs or request.is_finished():
                 continue
             request.status = RequestStatus.FINISHED_STOPPED
+            if (
+                getattr(self, "_native_data_plane", False)
+                and self.input_coordinator is not None
+                and (
+                    request.request_id in self.input_coordinator.finished_requests
+                    or request.request_id in self.input_coordinator.input_terminal_req_ids
+                )
+            ):
+                request.resumable = False
             finish_reason = request.get_finished_reason()
             finished = self._handle_stopped_request(request)
             is_segment_finished = not finished
             kv_transfer_params = None
             ec_transfer_params = None
+            if finished and getattr(self, "_native_data_plane", False):
+                pending_terminals = getattr(self, "_pending_data_plane_terminal_req_ids", None)
+                if pending_terminals is not None:
+                    pending_terminals.add(request.request_id)
             if finished:
                 kv_transfer_params, ec_transfer_params = self._free_request(request)
-                if self.chunk_transfer_adapter is not None:
-                    self.chunk_transfer_adapter.cleanup(
-                        request.request_id,
-                        getattr(request, "external_req_id", None),
-                    )
             OmniSchedulerMixin._append_request_output(
                 self,
                 outputs,
@@ -1162,16 +1205,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
-        failed_requests = self._handle_failed_kv_load_outputs(
+        self._handle_failed_kv_load_outputs(
             failed_kv_load_req_ids,
             outputs,
         )
-        if self.chunk_transfer_adapter is not None:
-            for request in failed_requests:
-                self.chunk_transfer_adapter.cleanup(
-                    request.request_id,
-                    getattr(request, "external_req_id", None),
-                )
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
@@ -1207,11 +1244,16 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
-    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """
         Override: Just replace the existing session with the next streaming update.
 
         Do not expend prompt id using update.
+
+        The replacement re-enters admission, so the update always reports
+        applied per the pinned upstream ``_update_request_as_session`` bool
+        contract (``_handle_stopped_request`` parks the session otherwise).
         """
         set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
         self._replace_streaming_session(session, update)
+        return True

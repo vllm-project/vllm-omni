@@ -29,7 +29,7 @@ SMOKE_DEFAULT_SAMPLING_PARAMS = '{"0":{"num_frames":81,"num_inference_steps":2,"
 CPU_OFFLOAD_GPU_MEM_LIMIT_GIB = 65.0
 LAYERWISE_OFFLOAD_GPU_MEM_LIMIT_GIB = 17.0
 
-SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
+SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 
 
 def _make_request_config(omni_server: OmniServer) -> dict:
@@ -88,7 +88,7 @@ def _cpu_offload_cases(model: str):
     ]
 
 
-@pytest.mark.full_model
+@pytest.mark.slow
 @pytest.mark.diffusion
 @pytest.mark.parametrize("omni_server", _layerwise_offload_cases(MODEL), indirect=True)
 def test_text_to_video_moe_layerwise_offload(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
@@ -96,7 +96,7 @@ def test_text_to_video_moe_layerwise_offload(omni_server: OmniServer, openai_cli
     _assert_gpu_used_below(LAYERWISE_OFFLOAD_GPU_MEM_LIMIT_GIB, "layerwise offload")
 
 
-@pytest.mark.full_model
+@pytest.mark.slow
 @pytest.mark.diffusion
 @pytest.mark.parametrize("omni_server", _cpu_offload_cases(MODEL), indirect=True)
 def test_text_to_video_moe_cpu_offload(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
