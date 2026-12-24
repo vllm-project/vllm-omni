@@ -1148,6 +1148,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
+    vae_tile_graph: bool = False
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
@@ -2442,7 +2444,14 @@ def _build_model_config(
         kwargs["recompute_preemption"] = topology.recompute_preemption
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
-    kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.update(
+        resolve_stage_runner_args(
+            deploy,
+            topology,
+            stage_deploy,
+            has_downstream_stages=bool(kwargs["has_downstream_stages"]),
+        )
+    )
     kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
     if deploy.session_mode == "duplex" and topology.duplex_verifier_method:
         kwargs["duplex_verifier_method"] = topology.duplex_verifier_method

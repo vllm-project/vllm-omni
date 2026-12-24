@@ -466,8 +466,8 @@ DFlash runs on the Thinker. Talker and Code2Wav use their ordinary execution
 paths. Native MRv2 resumable speech uses the standard Qwen3-Omni pipeline
 with `async_chunk: true`, `async_scheduling: false` on AR stages, Thinker
 prefix caching disabled, and `pipeline_parallel_size: 1`. The
-`qwen3_omni_moe_resumable` pipeline provides scheduler-managed chunk transfer
-with MRv2. Model Runner V1 has been removed.
+`qwen3_omni_moe_resumable` pipeline key selects the same MRv2 transport and
+segment handling.
 
 For DFlash speech, set stage 0 `enforce_eager: true` and
 `speculative_config.enforce_eager: true` for eager target and drafter execution.

@@ -23,8 +23,8 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_omni import (
     thinker2talker_async_chunk,
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -416,6 +416,8 @@ def test_inline_mixed_batch_keeps_prefill_and_discard_rows_and_batches_zero_draf
     )
     assert mm[STAGING_KEY]["indices"] == (1, 2, 3, 4)
     result = finalize_speculative_payload(mm)
+    assert len(result[STAGING_KEY]) == 6
+    assert result[STAGING_KEY][5] is None
     original = {"hidden_states.layer_0": torch.ones(3, 1), "hidden_states.layer_24": torch.ones(3, 1)}
     for idx in (0, 1, 5):
         preserved = apply_speculative_payload(dict(original), result, idx)

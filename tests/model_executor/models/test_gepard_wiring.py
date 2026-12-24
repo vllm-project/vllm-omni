@@ -220,15 +220,11 @@ class _MiniEngine:
                 self.committed_frames[req_id] = state.frame_count
 
         # --- runner: sparse-audio routing decides what reaches the caller ---
-        downstream, sparse_index, is_sparse = sparse_audio.resolve_sparse_mm_routing(
-            engine_output_type="audio",
-            req_ids_output_copy=list(live),
-            downstream_req_ids=list(live),
-            multimodal_outputs=mm,
-        )
-        assert is_sparse, "gepard always marks meta.sparse_audio"
-        for rid in downstream:
-            self.delivered[rid].append(mm["model_outputs"][sparse_index[rid]].reshape(-1))
+        sparse_index = sparse_audio.resolve_sparse_mm_routing(engine_output_type="audio", multimodal_outputs=mm)
+        assert sparse_index is not None, "gepard always marks meta.sparse_audio"
+        for rid in live:
+            if rid in sparse_index:
+                self.delivered[rid].append(mm["model_outputs"][sparse_index[rid]].reshape(-1))
 
         # --- runner/scheduler bookkeeping: advance and detect finishes ---
         stopped = {rid for rid, _head0, do_stop in results if do_stop}

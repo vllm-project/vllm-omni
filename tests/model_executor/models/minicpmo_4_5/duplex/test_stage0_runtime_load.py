@@ -78,7 +78,7 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
     monkeypatch.setattr(model_config, "supports_colocated_npu_duplex_preparation", lambda: supported)
     monkeypatch.setattr(model_config, "patch_minicpmo_remote_config", lambda config: None)
     monkeypatch.setattr(minicpmo_4_5_omni, "init_vllm_registered_model", lambda **kwargs: _StageModel())
-    helper = SimpleNamespace(prefetch_vision_cpu=object())
+    helper = SimpleNamespace(_vision_prefetch_workers=2, prefetch_vision_cpu=object())
     monkeypatch.setattr(MiniCPMO45OmniForConditionalGeneration, "_duplex_data_plane_helper", lambda self: helper)
     config = SimpleNamespace(
         additional_config=additional_config,

@@ -13,7 +13,10 @@ from tests.diffusion.models.minimax_h3.h3_vae_encoder_replica import checkpoint_
 from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import causal_reflect_pad, dispatch
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import encoder as encoder_ops
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.causal_reflect_pad import try_causal_reflect_pad_exact
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.causal_reflect_pad import (
+    try_causal_reflect_pad_exact,
+    try_causal_reflect_pad_exact_torch_silu,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -27,7 +30,7 @@ def _use_operator(monkeypatch, pad_op=checkpoint_pad_chain):
         calls.append(pads)
         return pad_op(source, **pads)
 
-    monkeypatch.setattr(encoder_ops, "resolve_h3_vae_operators", lambda _device: Mock(causal_reflect_pad=recording))
+    monkeypatch.setattr(encoder_ops, "resolve_h3_vae_encoder_pad", lambda _device: recording)
     return calls
 
 
@@ -211,7 +214,7 @@ def test_encoder_fusion_declines_only_on_probe_contract_errors(monkeypatch, prob
 
 @pytest.mark.parametrize("operators", [None, Mock(causal_reflect_pad=None)])
 def test_encoder_fusion_requires_an_encoder_operator(monkeypatch, operators):
-    monkeypatch.setattr(encoder_ops, "resolve_h3_vae_operators", lambda _device: operators)
+    monkeypatch.setattr(dispatch, "resolve_h3_vae_operators", lambda _device: operators)
     encoder = make_encoder()
     assert not _install(encoder) and not _patched(encoder)
 
@@ -226,6 +229,38 @@ def test_encoder_operator_is_registered_for_sm90_only(monkeypatch):
         platform.get_device_capability.return_value.to_int.return_value = capability
         selected[capability] = dispatch.resolve_h3_vae_operators(torch.device("cuda:0")).causal_reflect_pad
     assert selected == {89: None, 90: try_causal_reflect_pad_exact, 100: None, 103: None}
+    platform.get_device_capability.return_value.to_int.return_value = 90
+    assert dispatch.resolve_h3_vae_encoder_pad(torch.device("cuda:0")) is try_causal_reflect_pad_exact
+
+
+def test_encoder_operator_on_xpu_leaves_silu_to_eager_and_skips_decoder_operators(monkeypatch):
+    platform = Mock(**{"is_cuda.return_value": False, "is_xpu.return_value": True, "is_available.return_value": True})
+    monkeypatch.setattr(dispatch, "HAS_TRITON", True)
+    monkeypatch.setattr(dispatch, "current_omni_platform", platform)
+    assert dispatch.resolve_h3_vae_operators(torch.device("xpu:0")) is None
+    assert dispatch.resolve_h3_vae_encoder_pad(torch.device("xpu:0")) is try_causal_reflect_pad_exact_torch_silu
+    platform.is_xpu.return_value = False
+    assert dispatch.resolve_h3_vae_encoder_pad(torch.device("xpu:0")) is None
+
+
+@pytest.mark.parametrize("apply_silu", [True, False])
+def test_torch_silu_padding_runs_eager_silu_then_the_copy_kernel(monkeypatch, apply_silu):
+    kernel = Mock(side_effect=lambda source, **pads: ("padded", source, pads))
+    monkeypatch.setattr(causal_reflect_pad, "try_causal_reflect_pad_exact", kernel)
+    pads = {"front": 2, "top": 1, "bottom": 1, "left": 1, "right": 1}
+    source = torch.randn(1, 2, 3, 4, 5)
+    with torch.inference_mode():
+        _, passed, passed_pads = try_causal_reflect_pad_exact_torch_silu(source, **pads, apply_silu=apply_silu)
+    assert torch.equal(passed, F.silu(source) if apply_silu else source)
+    assert passed_pads == {**pads, "apply_silu": False}
+
+
+def test_torch_silu_padding_declines_before_silu_outside_inference():
+    source = torch.randn(1, 2, 3, 4, 5)
+    pads = {"front": 2, "top": 1, "bottom": 1, "left": 1, "right": 1, "apply_silu": True}
+    assert try_causal_reflect_pad_exact_torch_silu(source, **pads) is None
+    with torch.inference_mode():
+        assert try_causal_reflect_pad_exact_torch_silu(source.double(), **pads) is None
 
 
 def test_fused_padding_logs_declines_outside_torch_compile(monkeypatch):
