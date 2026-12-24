@@ -14,6 +14,7 @@ import pytest
 from PIL import Image
 from vllm.config import ModelConfig
 
+from tests.model_executor.models.qwen3_omni.test_history_compression import StructuredMemoryPolicy
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
     IdleHistoryPolicy,
@@ -127,11 +128,19 @@ def test_old_history_overlay_points_to_migration(tmp_path, options, key):
 
 
 @pytest.mark.asyncio
-async def test_incremental_deployment_defaults(tmp_path):
+@pytest.mark.parametrize(
+    "policy, expected_prompt",
+    [
+        ("incremental", "at most 768 tokens"),
+        (f"{StructuredMemoryPolicy.__module__}:StructuredMemoryPolicy", "Return a JSON object with a facts list"),
+    ],
+    ids=["builtin", "external"],
+)
+async def test_incremental_deployment_defaults(tmp_path, policy, expected_prompt):
     config_path = tmp_path / "incremental.yaml"
     base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
     config_path.write_text(
-        f"base_config: {base}\nduplex_session:\n  model_custom_options:\n    history_policy: incremental\n"
+        f"base_config: {base}\nduplex_session:\n  model_custom_options:\n    history_policy: {policy}\n"
     )
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     plugin.configure_server(load_deploy_config(config_path).duplex_session)
@@ -152,7 +161,7 @@ async def test_incremental_deployment_defaults(tmp_path):
     request = await owner.prepare(state)
     assert request is not None and request.model_source.end == 2
     assert request.sampling_params.max_tokens == 4096
-    assert "at most 768 tokens" in request.prompt["prompt"]
+    assert expected_prompt in request.prompt["prompt"]
 
 
 @pytest.mark.parametrize(

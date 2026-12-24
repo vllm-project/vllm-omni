@@ -509,8 +509,12 @@ and combines repeated observations across frames into one memory.
 
 ### Migrating Qwen history settings
 
-`HistoryLimits` defines the token budgets for built-in and custom
-compressors. The server resolves overrides once. Setting
+The recommended defaults for experimental Qwen incremental history now use
+token budgets. This also changes when external policies that inherit batching
+from `IncrementalHistoryPolicy` start compressing. Without `history_limits`,
+both use a 15360-token trigger and have no message window or batch count limit.
+
+`HistoryLimits` defines the shared budgets. The server resolves overrides once. Setting
 `compression_trigger_tokens: 20000` changes only the trigger. Setting it to
 15360 gives the same budgets as omitting it. On successful model binding,
 the server logs the resolved window, summary targets and context length.
