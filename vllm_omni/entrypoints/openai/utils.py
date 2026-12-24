@@ -20,6 +20,7 @@ LONGEVITY:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from vllm_omni.lora.request import LoRARequest
@@ -66,7 +67,7 @@ def is_image_generation_stage(stage_cfg: Any) -> bool:
     return bool(final_output) and final_output_type in {"image", "images"}
 
 
-def is_video_generation_pipeline(stage_configs: list[Any] | None) -> bool:
+def is_video_generation_pipeline(stage_configs: Sequence[Any] | None) -> bool:
     """Return whether a pipeline declares a final video output stage."""
     for stage in stage_configs or ():
         if isinstance(stage, dict):
@@ -106,17 +107,17 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
         or lora_body.get("lora_path")
         or lora_body.get("lora_local_path")
     )
+    if not lora_name or not lora_path:
+        raise ValueError("Invalid lora object: both name and path are required.")
+
     lora_scale = lora_body.get("scale")
     if lora_scale is None:
         lora_scale = lora_body.get("lora_scale")
     lora_int_id = lora_body.get("int_id")
     if lora_int_id is None:
         lora_int_id = lora_body.get("lora_int_id")
-    if lora_int_id is None and lora_path:
+    if lora_int_id is None:
         lora_int_id = stable_lora_int_id(str(lora_path))
-
-    if not lora_name or not lora_path:
-        raise ValueError("Invalid lora object: both name and path are required.")
 
     scale = float(lora_scale) if lora_scale is not None else None
     return LoRARequest(str(lora_name), int(lora_int_id), str(lora_path)), scale
