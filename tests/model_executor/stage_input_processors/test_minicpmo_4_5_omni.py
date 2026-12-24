@@ -1429,3 +1429,65 @@ def test_venus_first_speech_after_initial_delegation_starts_fresh(muted_units: i
     assert not following["meta"].get("replace_streaming_prompt", False)
     assert _native_duplex_chunk_budget(following["meta"]) == (26, 26)
     assert context.bridge_states["duplex"]["model_turn_id"] == 0
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+@pytest.mark.parametrize("model_type", ["conditional_chattts", "minicpmtts"])
+@pytest.mark.parametrize(
+    ("attention_type", "expected_policy"),
+    [
+        (None, (1, True)),
+        ("full_attention", (1, True)),
+        ("sliding_recompute", (1, False)),
+        ("linear", (0, False)),
+    ],
+)
+def test_resolve_talker_streaming_prompt_config_scopes_model_types_and_attention(
+    as_dict: bool,
+    model_type: str,
+    attention_type: str | None,
+    expected_policy: tuple[int, bool],
+) -> None:
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
+        _resolve_talker_streaming_prompt_config,
+    )
+
+    tts_cfg = {
+        "model_type": model_type,
+        "max_position_embeddings": 1024,
+        "attention_type": attention_type,
+    }
+    hf_cfg = SimpleNamespace(tts_config=tts_cfg if as_dict else SimpleNamespace(**tts_cfg))
+    model_config = SimpleNamespace(hf_config_name="tts_config", hf_config=hf_cfg, max_model_len=2048)
+
+    limit, previous_chunks, on_capacity = _resolve_talker_streaming_prompt_config(model_config)
+
+    assert limit == 1024
+    assert (previous_chunks, on_capacity) == expected_policy
+
+
+def test_resolve_talker_streaming_prompt_config_ignores_non_tts_stage_and_unknown_model_type() -> None:
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
+        _resolve_talker_streaming_prompt_config,
+    )
+
+    non_tts = SimpleNamespace(
+        hf_config_name="llm_config",
+        hf_config=SimpleNamespace(model_type="minicpmtts", max_position_embeddings=512),
+        max_model_len=4096,
+    )
+    assert _resolve_talker_streaming_prompt_config(non_tts) == (4096, 0, False)
+
+    unknown_type = SimpleNamespace(
+        hf_config_name="tts_config",
+        hf_config=SimpleNamespace(model_type="other_tts", max_position_embeddings=512),
+        max_model_len=4096,
+    )
+    assert _resolve_talker_streaming_prompt_config(unknown_type) == (4096, 0, False)
+
+    smaller_model_len = SimpleNamespace(
+        hf_config_name="tts_config",
+        hf_config=SimpleNamespace(model_type="conditional_chattts", max_position_embeddings=4096),
+        max_model_len=768,
+    )
+    assert _resolve_talker_streaming_prompt_config(smaller_model_len) == (768, 1, True)

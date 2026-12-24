@@ -336,32 +336,29 @@ def test_cleanup_lets_the_same_external_id_speak_again():
         _OmniConnectorPayloadTransportMixin,
     )
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import _OmniConnectorRuntimeMixin
-    from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+
+    def _make_runtime(payloads: dict, put_req_chunk: dict | None = None):
+        return SimpleNamespace(
+            _lock=threading.Lock(),
+            _pending_full_payload_send={},
+            _drop_full_payload_token_end=lambda _req_id: None,
+            _cleanup_recv_delivery_state=lambda _req_id: None,
+            _request_ids_mapping={},
+            _pending_save_counts={},
+            _deferred_send_cleanup=set(),
+            _put_req_chunk={} if put_req_chunk is None else put_req_chunk,
+            _send_side_request_payload=payloads,
+            _code_prompt_token_ids={},
+            _qwen3_tts_emitted_frames={},
+            _cached_ic={},
+            _ramp_chunk_count={},
+            _adaptive_states={},
+        )
 
     _rows, _chunks, manager = _run_turn([11, 12, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=True)
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
     retained = {"ext": {q3._TOOL_SPEECH_CUT: True}}
-    runtime = SimpleNamespace(
-        _lock=threading.Lock(),
-        _pending_full_payload_send={},
-        _drop_full_payload_token_end=lambda _req_id: None,
-        _request_ids_mapping={},
-        _pending_save_counts={},
-        _deferred_send_cleanup=set(),
-        _put_req_chunk={},
-        _send_side_request_payload=retained,
-        _code_prompt_token_ids={},
-        _qwen3_tts_emitted_frames={},
-        _cached_ic={},
-        _ramp_chunk_count={},
-        _adaptive_states={},
-        _kv_pending_transfers={},
-        _kv_active_transfers=set(),
-        _kv_completed_transfers=set(),
-        _kv_triggered_requests=set(),
-        _cleanup_recv_delivery_state=lambda _req_id: None,
-    )
-    _OmniConnectorRuntimeMixin.cleanup_finished_request(runtime, "ext")
+    _OmniConnectorRuntimeMixin.cleanup_finished_request(_make_runtime(retained), "ext")
     assert "ext" not in retained
     deferred = {"ext": {q3._TOOL_SPEECH_CUT: True}}
     transport = SimpleNamespace(
@@ -378,17 +375,9 @@ def test_cleanup_lets_the_same_external_id_speak_again():
     )
     _OmniConnectorPayloadTransportMixin._decrement_pending_save_count(transport, "ext")
     assert "ext" not in deferred
-    sender = SimpleNamespace(
-        put_req_chunk=manager.put_req_chunk,
-        request_payload=manager.request_payload,
-        code_prompt_token_ids={},
-        requests_num_chunks_sent={},
-        _segment_generation={},
-        ramp_chunk_count={},
-        _adaptive_states={},
-        _pending_streaming_prefills=manager._pending_streaming_prefills,
+    _OmniConnectorRuntimeMixin.cleanup_finished_request(
+        _make_runtime(manager.request_payload, manager.put_req_chunk), "r"
     )
-    OmniChunkTransferAdapter._clear_sender_state_locked(sender, "r")
     assert "r" not in manager.request_payload
     rows, _chunks, manager = _run_turn([11, 12, EOS], publish=True, manager=manager)
     assert rows == [11, 12]

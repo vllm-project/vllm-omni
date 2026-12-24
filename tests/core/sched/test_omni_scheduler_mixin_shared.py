@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +14,6 @@ from vllm.v1.engine import FinishReason
 from vllm.v1.request import Request
 
 from vllm_omni.config.model import OmniModelConfig
-from vllm_omni.core.sched import omni_scheduler_mixin
 from vllm_omni.core.sched.omni_ar_scheduler import _segment_generation_of
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.omni_scheduler_mixin import (
@@ -44,29 +43,24 @@ class _OutputRequest:
 
 @dataclass
 class _FreshRequest:
+    _omni_segment_generation: int = field(init=False)
     request_id: str = "req-fresh"
     resumable: bool = True
     additional_information: object | None = None
     model_intermediate_buffer: object | None = None
     trace_headers: object | None = None
+    status: Any = None
 
     def take_events(self) -> list[object]:
         return []
 
 
-def test_async_chunk_adapter_initializes_for_stage_zero_sender_and_stage_one_receiver(monkeypatch):
-    created_adapters = []
-
-    def adapter_factory(config):
-        adapter = SimpleNamespace(vllm_config=config)
-        created_adapters.append(adapter)
-        return adapter
-
-    monkeypatch.setattr(omni_scheduler_mixin, "OmniChunkTransferAdapter", adapter_factory)
-
+def test_async_chunk_uses_runner_transport_without_a_full_payload_opt_in():
     def init_scheduler(**model_config):
         scheduler = _Scheduler()
-        scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(**model_config))
+        scheduler.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(**model_config), scheduler_config=SimpleNamespace(max_num_seqs=4)
+        )
         scheduler._init_omni_io_scheduling_state()
         return scheduler
 
@@ -89,11 +83,9 @@ def test_async_chunk_adapter_initializes_for_stage_zero_sender_and_stage_one_rec
         custom_process_next_stage_input_func=None,
     )
 
-    assert producer.chunk_transfer_adapter is not None
-    assert receiver.chunk_transfer_adapter is not None
-    assert terminal_stage.chunk_transfer_adapter is not None
-    assert receiver.input_coordinator is None
-    assert len(created_adapters) == 3
+    assert producer._native_data_plane and not producer.input_coordinator.receives_chunks
+    assert receiver.input_coordinator.receives_chunks
+    assert terminal_stage.input_coordinator.receives_chunks
 
 
 @pytest.mark.parametrize(
@@ -105,24 +97,20 @@ def test_async_chunk_adapter_initializes_for_stage_zero_sender_and_stage_one_rec
         (1, False, True, True),
     ],
 )
-def test_full_payload_coordinator_matches_legacy_gate(monkeypatch, stage_id, async_chunk, required, enabled):
-    monkeypatch.setattr(
-        omni_scheduler_mixin,
-        "OmniChunkTransferAdapter",
-        lambda _config: SimpleNamespace(),
-    )
+def test_full_payload_coordinator_gate(stage_id, async_chunk, required, enabled):
     scheduler = _Scheduler()
     scheduler.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(
             stage_id=stage_id,
             async_chunk=async_chunk,
             requires_full_payload_input=required,
-        )
+        ),
     )
 
     scheduler._init_omni_io_scheduling_state()
 
-    assert (scheduler.input_coordinator is not None) is enabled
+    assert bool(scheduler.input_coordinator and scheduler.input_coordinator.receives_full_payload) is enabled
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
@@ -143,15 +131,11 @@ def test_native_data_plane_uses_the_selected_input_protocol(async_chunk, stage_i
 
     assert scheduler._native_data_plane
     if async_chunk or (stage_id > 0 and required):
-        assert scheduler.input_coordinator._async_chunk is async_chunk
+        assert scheduler.input_coordinator.streams_chunks is async_chunk
         assert scheduler.input_coordinator.receives_chunks is (async_chunk and stage_id > 0)
     else:
         assert scheduler.input_coordinator is None
-    assert scheduler._async_chunk_transport_enabled() is async_chunk
-    assert scheduler.chunk_transfer_adapter is None
-    # Stage zero can own an async coordinator for bookkeeping without
-    # receiving connector chunks. Full-payload inputs are not atomic chunks.
-    assert OmniGenerationScheduler._requires_atomic_chunk(scheduler) is (async_chunk and stage_id > 0)
+    assert scheduler._async_chunk_transport_enabled() is (async_chunk and stage_id > 0)
 
 
 def test_schedule_lifecycle_helpers_process_and_restore_both_input_paths():
@@ -167,25 +151,6 @@ def test_schedule_lifecycle_helpers_process_and_restore_both_input_paths():
     scheduler._consume_pending_connector_output = lambda mode: calls.append(("consume", mode))
     scheduler._process_pending_input_timeouts = lambda: calls.append(("timeouts",))
 
-    def _collect_timed_out(timeout_s):
-        calls.append(("chunk-timeouts", timeout_s))
-        return set()
-
-    def _collect_failed_sends():
-        calls.append(("failed-sends",))
-        return {}
-
-    scheduler.chunk_transfer_adapter = SimpleNamespace(
-        receives_chunks=True,
-        process_pending_chunks=lambda waiting, running, scheduler_requests: calls.append(
-            ("process", list(waiting), running, scheduler_requests)
-        ),
-        restore_queues=lambda waiting, running, scheduler_requests: calls.append(
-            ("restore-chunks", list(waiting), running, scheduler_requests)
-        ),
-        collect_timed_out_request_ids=_collect_timed_out,
-        collect_failed_send_request_ids=_collect_failed_sends,
-    )
     scheduler.input_coordinator = SimpleNamespace(
         restore_queues=lambda waiting, running: calls.append(("restore-full", list(waiting), running))
     )
@@ -196,12 +161,6 @@ def test_schedule_lifecycle_helpers_process_and_restore_both_input_paths():
     assert calls == [
         ("consume", "ar"),
         ("timeouts",),
-        ("process", [holding, waiting], scheduler.running, scheduler.requests),
-        # The chunk deadline runs after chunks are applied, so a chunk that
-        # arrived this cycle resets the clock before it is measured (R1.1).
-        ("chunk-timeouts", omni_scheduler_mixin.DEFAULT_INPUT_WAIT_TIMEOUT_S),
-        ("failed-sends",),
-        ("restore-chunks", [holding, waiting], scheduler.running, scheduler.requests),
         ("restore-full", [holding, waiting], scheduler.running),
     ]
 
@@ -287,14 +246,13 @@ def test_initialize_resumable_generation_seeds_missing_counter_only():
 def test_add_request_seeds_generation_zero_on_fresh_resumable(monkeypatch):
     added: list[object] = []
 
-    def fake_add_request(self, request: object) -> None:
+    def fake_add_request(self, request: _FreshRequest) -> None:
         added.append(request)
         self.requests[request.request_id] = request
 
     monkeypatch.setattr(Scheduler, "add_request", fake_add_request)
     scheduler = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
     scheduler.requests = {}
-    scheduler.chunk_transfer_adapter = None
     scheduler._pending_request_prewarms = {}
     scheduler._outputs_awaiting_stage_payload = {}
     scheduler._omni_talker_kstep_cache = False
@@ -354,8 +312,6 @@ def test_native_downstream_sender_stage_does_not_wait_for_chunks(role, coordinat
     if coordinated:
         assert scheduler.input_coordinator.receives_chunks
     assert scheduler._async_chunk_transport_enabled() is coordinated
-    assert scheduler.chunk_transfer_adapter is None
-    assert OmniGenerationScheduler._requires_atomic_chunk(scheduler) is coordinated
 
 
 def test_only_run_requests_wait_for_their_stage_payload():
@@ -393,3 +349,64 @@ def test_only_run_requests_wait_for_their_stage_payload():
 
     [output] = released_step[0].outputs
     assert (output.request_id, output.finish_reason, output.stage_payload) == ("run", FinishReason.STOP, b"payload")
+
+
+def test_init_omni_io_scheduling_state_wires_active_stream_window():
+    scheduler = _Scheduler()
+    model_config = object.__new__(OmniModelConfig)
+    model_config.stage_id = 1
+    model_config.async_chunk = True
+    model_config.requires_full_payload_input = False
+    model_config.supports_native_mrv2_data_plane = True
+    model_config.use_v2_model_runner = True
+    model_config.active_stream_window = 2
+    model_config.stage_connector_config = {"name": "SharedMemoryConnector", "extra": {"role": "receiver"}}
+    scheduler.vllm_config = object.__new__(VllmConfig)
+    scheduler.vllm_config.model_config = model_config
+    scheduler.vllm_config.scheduler_config = object.__new__(SchedulerConfig)
+    scheduler.vllm_config.scheduler_config.max_num_seqs = 8
+
+    scheduler._init_omni_io_scheduling_state()
+
+    assert scheduler.input_coordinator is not None
+    assert scheduler.input_coordinator._active_window == 2
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_add_request_closes_parked_joyai_finish_on_next_stop_session_with_terminal(monkeypatch, stamped):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+    from vllm_omni.core.sched.omni_scheduler_mixin import _FINISH_ON_NEXT_STOP_ATTR
+
+    upstream_added = []
+    monkeypatch.setattr(Scheduler, "add_request", lambda self, req: upstream_added.append(req))
+
+    scheduler = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
+    scheduler._native_data_plane = True
+    scheduler._native_resumable = False
+    scheduler._pending_data_plane_terminal_req_ids = set()
+    scheduler._pending_request_prewarms = {}
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler._omni_talker_kstep_cache = False
+    existing = _FreshRequest(request_id="req-parked", resumable=True)
+    existing.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    if stamped:
+        setattr(existing, _FINISH_ON_NEXT_STOP_ATTR, True)
+    scheduler.requests = {existing.request_id: existing}
+    finished_calls = []
+    scheduler.finish_requests = lambda rid, status: finished_calls.append((rid, status))
+
+    closing = _FreshRequest(request_id="req-parked", resumable=False)
+    scheduler.add_request(closing)
+
+    if stamped:
+        assert existing.resumable is False
+        assert scheduler._pending_data_plane_terminal_req_ids == {"req-parked"}
+        assert finished_calls == [("req-parked", RequestStatus.FINISHED_STOPPED)]
+        assert upstream_added == []
+    else:
+        assert scheduler._pending_data_plane_terminal_req_ids == set()
+        assert finished_calls == []
+        assert upstream_added == [closing]

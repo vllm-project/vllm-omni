@@ -28,12 +28,20 @@ if current_omni_platform.is_npu() and os.environ.get("MAGI2_NORM_ROPE") == "1":
 else:
     try_fused_qkv = None
 
+if current_omni_platform.is_npu() and os.environ.get("MAGI2_MHC_FUSION") == "1":
+    from .npu.mhc import PreviewMHC
+
+    mhc_ops = PreviewMHC()
+else:
+    mhc_ops = None
+
 __all__ = [
     "MHCHandler",
     "Magi2MultiHeadMoE",
     "Magi2MultiHeadMoEConfig",
     "MultiModalityRMSNorm",
     "apply_rotary_emb",
+    "mhc_ops",
     "try_fused_qkv",
     "varlen_attention_with_sink",
 ]

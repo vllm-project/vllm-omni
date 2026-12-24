@@ -634,7 +634,6 @@ def test_scheduler_pause_and_park_preempts_running_and_avoids_double_enqueue():
     sched._hybrid_checkpoint_coordinator = coord
     sched.kv_cache_manager = kv_mgr
     sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
-    sched.chunk_transfer_adapter = None
     sched._new_prompt_len_snapshot = {}
 
     enqueued: list[Any] = []
@@ -752,7 +751,6 @@ def test_scheduler_missing_checkpoint_restore_fails_only_its_own_session():
         sched._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=4)
         sched.kv_cache_manager = kv_mgr
         sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
-        sched.chunk_transfer_adapter = None
         sched._new_prompt_len_snapshot = {}
 
         finished_calls: list[tuple[tuple[str, ...], RequestStatus]] = []
