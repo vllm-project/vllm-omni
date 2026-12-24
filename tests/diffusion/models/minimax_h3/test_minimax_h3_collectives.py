@@ -3,10 +3,13 @@
 
 import ast
 import inspect
+import json
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -38,6 +41,7 @@ def _collective_worker(rank, rendezvous, backend):
         new_prompt_embed_cache_stats,
         track_prompt_embed_cache_stats,
     )
+    from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -52,8 +56,8 @@ def _collective_worker(rank, rendezvous, backend):
         backend, init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
     )
     try:
-        module._dit_rank_world = lambda: (dist.group.WORLD, rank, 2)
-        module._dit_cpu_rank_world = lambda: (dist.group.WORLD, rank, 2)
+        world = parallel_state.init_world_group([0, 1], rank, backend)
+        parallel_state._WORLD = world
 
         class VisualCodec:
             fail = False
@@ -178,11 +182,138 @@ def _collective_worker(rank, rendezvous, backend):
             model._prepare_local_conditioning({"prompt": ""}, sampling)
         model.video_vae.fail = False
         assert model._encode_local_media(media).visual_condition_shapes == ((1, 2, 2), (1, 2, 2))
+        _check_rank_local_dp(rank, world, Path(rendezvous).parent, device)
     finally:
         dist.destroy_process_group()
 
 
+def _check_rank_local_dp(rank, world, model_path, device):
+    """Exercise actual H3 conditioning, sampling and error recovery without a checkpoint."""
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
+
+    config = OmniDiffusionConfig(
+        model=str(model_path),
+        model_class_name="MiniMaxH3Pipeline",
+        task_type="ref2va",
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+
+    class DiT(torch.nn.Module):
+        calls = 0
+        fail = False
+
+        def forward(self, *, x, audio_x, img_pos_info, audio_pos_info, **kwargs):
+            # Every evaluation must reach the same weight collective on both ranks.
+            dist.all_reduce(torch.ones(1, device=device), group=world.device_group)
+            self.calls += 1
+            velocity = float("nan") if self.fail else 0
+            return torch.full_like(x[0][img_pos_info["position_ids"]], velocity), torch.zeros_like(
+                audio_x[0][audio_pos_info["position_ids"]]
+            )
+
+    class VideoCodec(torch.nn.Module):
+        def is_distributed_enabled(self):
+            return False
+
+        def predict_video_latent_shape(self, frames):
+            return (1, 2, 2)
+
+        def encode_video(self, frames):
+            return torch.full((1, 96), float(frames[0, 0, 0, 0])), self.predict_video_latent_shape(frames)
+
+    class TextEncoder(torch.nn.Module):
+        def encode_ids(self, ids, **kwargs):
+            return ids.reshape(-1, 1).to(torch.bfloat16).repeat(1, 5120)
+
+    def prepare_inputs(prompt, sampling, *, task, **kwargs):
+        if not prompt["prompt"]:
+            raise OmniClientError("missing prompt")
+        media = MiniMaxH3EncoderMediaInput(
+            task=task,
+            height=32,
+            width=32,
+            num_frames=22,
+            latent_t=7,
+            audio_t=37,
+            videos=(prompt["multi_modal_data"]["video"],),
+            video_audios=(None,),
+        )
+        return PreparedEncoderInputs(prompt["prompt"], media, [], [], [], [])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(h3, "get_local_device", lambda: device)
+        patch.setattr(h3, "MiniMaxH3DiTModel", lambda *args, **kwargs: DiT())
+        patch.setattr(h3, "MiniMaxH3VideoVAE", lambda *args, **kwargs: VideoCodec())
+        patch.setattr(h3, "MiniMaxH3AudioVAE", lambda *args, **kwargs: SimpleNamespace(decode_only=True))
+        patch.setattr(h3, "MiniMaxH3Qwen3VLEncoder", lambda *args, **kwargs: TextEncoder())
+        patch.setattr(h3, "_register_dlo_component_cache", lambda *args: None)
+        patch.setattr(h3.Qwen2TokenizerFast, "from_pretrained", lambda *args, **kwargs: None)
+        processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
+        patch.setattr(h3.Qwen3VLProcessor, "from_pretrained", lambda *args, **kwargs: processor)
+        patch.setattr(h3, "prepare_encoder_inputs", prepare_inputs)
+        patch.setattr(
+            h3,
+            "build_minimax_h3_presentation",
+            lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
+        )
+        model = h3.MiniMaxH3Pipeline(od_config=config)
+        model._component_on_device = nullcontext
+        model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
+        model.progress_bar = lambda **kwargs: nullcontext(SimpleNamespace(update=lambda: None))
+        video = torch.full((4, 32, 32, 3), 11 + rank, dtype=torch.uint8)
+        prompt = {"prompt": str(rank + 1), "multi_modal_data": {"video": video}}
+        sampling = OmniDiffusionSamplingParams(seed=0, num_inference_steps=4, extra_args={"task": "ref2va"})
+        conditioning, _ = model._prepare_local_conditioning(prompt, sampling)
+        got = (conditioning.hidden_states[0, 0].item(), conditioning.visual_condition[0, 0].item())
+        values = [None, None]
+        dist.all_gather_object(values, got, group=world.cpu_group)
+        assert values == [(1, 11), (2, 12)], values
+
+        patch.setattr(runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
+        runner = object.__new__(runner_module.DiffusionModelRunner)
+        runner.pipeline = model
+        runner.device = device
+        runner.od_config = config
+        runner.vllm_config = runner.kv_transfer_manager = runner.cache_backend = None
+
+        def run(name, text=prompt["prompt"], **extra):
+            params = OmniDiffusionSamplingParams(seed=0, num_inference_steps=4, extra_args={"task": "ref2va", **extra})
+            return runner.execute_model(OmniDiffusionRequest({**prompt, "prompt": text}, params, f"{name}-{rank}"))
+
+        invalid = run("invalid", text="" if rank else "1")
+        assert invalid.error_status_code == (400 if rank else None)
+        assert ("missing prompt" if rank else "Retry this request") in invalid.error
+        assert "incompatible plans" in run("mismatch", flow_shift=12 + rank).error
+        assert model.transformer.calls == 0
+
+        # Heun would issue a second model evaluation on the healthy peer.
+        model.transformer.fail = rank == 1
+        failed = run("nonfinite", sampler="heun")
+        assert ("v must be finite" if rank else "Retry this request") in failed.error
+        assert model.transformer.calls == 1
+
+        model.transformer.fail = False
+        recovered = run("valid")
+        assert recovered.error is None
+        assert recovered.output is not None
+        assert model.transformer.calls == 5
+
+
 def _run_collectives(tmp_path, backend):
+    partition = tmp_path / "Ref2VA"
+    partition.mkdir()
+    (partition / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "ref2va", "tasks": ["ref2va"]}}), encoding="utf-8"
+    )
     context = mp.spawn(_collective_worker, args=(str(tmp_path / "rendezvous"), backend), nprocs=2, join=False)
     deadline = time.monotonic() + 150
     try:
