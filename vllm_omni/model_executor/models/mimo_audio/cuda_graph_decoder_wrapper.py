@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2025 Xiaomi Corporation.
 """
 CUDA Graph wrapper for MiMo Audio Tokenizer decoder.
@@ -16,6 +19,8 @@ from __future__ import annotations
 import torch
 from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
+
+from vllm_omni.model_executor.models.common.istft import retain_istft_tensors
 
 from .modeling_audio_tokenizer import StreamingCache, StreamingConfig, TransformerVocos
 
@@ -70,12 +75,18 @@ class CUDAGraphMiMoDecoderWrapper:
         self.static_code_inputs: dict[tuple[int, int], torch.Tensor] = {}
         self.static_wav_outputs: dict[tuple[int, int], torch.Tensor] = {}
         self.static_vocoder_masks: dict[int, torch.Tensor] = {}
+        self.retained_istft_tensors: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
 
         self._warmed_up = False
         self._device: torch.device | None = None
+        self._captured_window_state: tuple[int, int, int | None] | None = None
 
         cfg = tokenizer.config
         self.frames_per_token = cfg.avg_pooler * cfg.stride_size * cfg.hop_length
+
+        register_reload = getattr(tokenizer, "register_istft_window_reload_callback", None)
+        if callable(register_reload):
+            register_reload(self.invalidate_graphs)
 
     @staticmethod
     def compute_capture_sizes(
@@ -107,6 +118,24 @@ class CUDAGraphMiMoDecoderWrapper:
     def _compute_vocoder_seq_len(self, code_len: int) -> int:
         return self.tokenizer._compute_vocoder_seq_len(code_len)
 
+    def _istft_window_state(self) -> tuple[int, int, int | None] | None:
+        query = getattr(self.tokenizer, "istft_window_state", None)
+        return query() if callable(query) else None
+
+    def invalidate_graphs(self) -> None:
+        """Drop captured graphs and retained tensors so warmup can rebuild them."""
+        self.graphs.clear()
+        self.static_code_inputs.clear()
+        self.static_wav_outputs.clear()
+        self.static_vocoder_masks.clear()
+        self.retained_istft_tensors.clear()
+        self._warmed_up = False
+        self._captured_window_state = None
+
+    def _invalidate_if_window_changed(self) -> None:
+        if self._captured_window_state is not None and self._istft_window_state() != self._captured_window_state:
+            self.invalidate_graphs()
+
     def warmup(
         self,
         device: torch.device,
@@ -114,6 +143,7 @@ class CUDAGraphMiMoDecoderWrapper:
         codec_left_context_frames: int = 0,
     ):
         """Eager warmup then CUDA Graph capture for all bucket sizes."""
+        self._invalidate_if_window_changed()
         if device.type != "cuda" or not self.enabled or self._warmed_up:
             return
 
@@ -170,6 +200,7 @@ class CUDAGraphMiMoDecoderWrapper:
                         exc_info=True,
                     )
 
+        self._captured_window_state = self._istft_window_state()
         self._warmed_up = True
         logger.info(
             "CUDAGraphMiMoDecoderWrapper warmup complete: %d/%d captured",
@@ -188,16 +219,18 @@ class CUDAGraphMiMoDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph):
-                static_output = self.tokenizer.decode_fixed(
-                    static_codes,
-                    size,
-                    vocoder_attn_mask=mask,
-                )
+            with retain_istft_tensors() as captured_tensors:
+                with torch.cuda.graph(graph):
+                    static_output = self.tokenizer.decode_fixed(
+                        static_codes,
+                        size,
+                        vocoder_attn_mask=mask,
+                    )
 
         self.graphs[key] = graph
         self.static_code_inputs[key] = static_codes
         self.static_wav_outputs[key] = static_output
+        self.retained_istft_tensors[key] = tuple(captured_tensors)
 
     def _update_vocoder_mask(self, padded_size: int, actual_code_shape: int):
         """Update the static vocoder mask in-place for the given actual code length."""
@@ -222,6 +255,7 @@ class CUDAGraphMiMoDecoderWrapper:
         Returns:
             Waveform tensor (same shape as MiMoAudioTokenizer.decode output).
         """
+        self._invalidate_if_window_changed()
         if not self.enabled or not self._warmed_up:
             return self.tokenizer.decode(codes)
 
@@ -393,4 +427,6 @@ class CUDAGraphMiMoDecoderWrapper:
 
     @property
     def is_ready(self) -> bool:
-        return self.enabled and self._warmed_up and len(self.graphs) > 0
+        if not self.enabled or not self._warmed_up or not self.graphs:
+            return False
+        return self._captured_window_state is None or self._istft_window_state() == self._captured_window_state
