@@ -131,26 +131,21 @@ def test_mixed_decoder_stacking_and_fp8_execution(
         assert actual.dtype == torch.bfloat16 and relative_l2 < 0.12
 
     if load_device == "cuda":
-        marlin_options = OmniDiffusionConfig(
-            model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True, linear_backend="marlin"
-        )
-        marlin_vllm_config = create_diffusion_vllm_config(device, marlin_options)
-        with (
-            set_current_vllm_config(marlin_vllm_config),
-            set_current_diffusion_config(marlin_options),
-            pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"),
-        ):
-            build_decoder(config, device, fp8_checkpoint=path)
-
-        per_quant_options = OmniDiffusionConfig(model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True)
-        per_quant_vllm_config = create_diffusion_vllm_config(device, per_quant_options)
-        per_quant_vllm_config.kernel_config.linear_backend_per_quant = {"fp8_block_w8a8": "marlin"}
-        with (
-            set_current_vllm_config(per_quant_vllm_config),
-            set_current_diffusion_config(per_quant_options),
-            pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"),
-        ):
-            build_decoder(config, device, fp8_checkpoint=path)
+        for backend_kwargs, per_quant in (({"linear_backend": "marlin"}, None), ({}, {"fp8_block_w8a8": "marlin"})):
+            override_options = OmniDiffusionConfig(
+                model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True, **backend_kwargs
+            )
+            override_vllm_config = create_diffusion_vllm_config(device, override_options)
+            if per_quant is not None:
+                override_vllm_config.kernel_config.linear_backend_per_quant = per_quant
+            with (
+                set_current_vllm_config(override_vllm_config),
+                set_current_diffusion_config(override_options),
+                pytest.raises(
+                    ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"
+                ),
+            ):
+                build_decoder(config, device, fp8_checkpoint=path)
 
         disabled_block_kernels = [
             "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
@@ -160,8 +155,7 @@ def test_mixed_decoder_stacking_and_fp8_execution(
             "TritonFp8BlockScaledMMKernel",
             "BlockWiseTorchFP8ScaledMMLinearKernel",
         ]
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setitem(vllm_envs.__dict__, "VLLM_DISABLED_KERNELS", disabled_block_kernels)
-            mp.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))
-            with pytest.raises(ValueError, match="no supported block-FP8 kernel is available"):
-                build_decoder(config, device, fp8_checkpoint=path)
+        monkeypatch.setitem(vllm_envs.__dict__, "VLLM_DISABLED_KERNELS", disabled_block_kernels)
+        monkeypatch.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))
+        with pytest.raises(ValueError, match="no supported block-FP8 kernel is available"):
+            build_decoder(config, device, fp8_checkpoint=path)

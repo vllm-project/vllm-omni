@@ -32,10 +32,6 @@ class DummyBlockKernel(Fp8BlockScaledMMLinearKernel):
         raise NotImplementedError
 
 
-class DummyKernel:
-    pass
-
-
 def _make_fp8_method(kernel, use_marlin=True):
     return SimpleNamespace(
         fp8_linear=kernel,
@@ -49,13 +45,14 @@ def _make_fp8_method(kernel, use_marlin=True):
 
 def test_ensure_block_fp8_kernel_keeps_block_kernel(monkeypatch):
     module = torch.nn.Linear(128, 128, bias=False)
-    method = _make_fp8_method(object.__new__(DummyBlockKernel))
+    existing = object.__new__(DummyBlockKernel)
+    method = _make_fp8_method(existing)
     monkeypatch.setattr(linear_kernels, "init_fp8_linear_kernel", lambda **_: pytest.fail("unexpected init"))
     monkeypatch.setattr(quant_activation, "expose_input_quant_key", lambda *_: pytest.fail("unexpected expose"))
 
     _ensure_block_fp8_kernel(module, method)
 
-    assert isinstance(method.fp8_linear, DummyBlockKernel)
+    assert method.fp8_linear is existing
 
 
 def test_ensure_block_fp8_kernel_initializes_block_kernel(monkeypatch):
@@ -70,12 +67,9 @@ def test_ensure_block_fp8_kernel_initializes_block_kernel(monkeypatch):
         calls.append(kwargs)
         return replacement
 
-    def fake_expose(module_arg, kernel_arg):
-        exposed.append((module_arg, kernel_arg))
-
     monkeypatch.delitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", raising=False)
     monkeypatch.setattr(linear_kernels, "init_fp8_linear_kernel", fake_init)
-    monkeypatch.setattr(quant_activation, "expose_input_quant_key", fake_expose)
+    monkeypatch.setattr(quant_activation, "expose_input_quant_key", lambda *args: exposed.append(args))
 
     _ensure_block_fp8_kernel(module, method)
 
@@ -104,14 +98,11 @@ def test_ensure_block_fp8_kernel_rejects_unavailable_kernel(monkeypatch, failure
         assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
         if failure == "raises":
             raise ValueError("backend marlin rejected")
-        return object.__new__(DummyKernel)
-
-    def fake_expose(*_):
-        pytest.fail("unexpected expose")
+        return object()
 
     monkeypatch.delitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", raising=False)
     monkeypatch.setattr(linear_kernels, "init_fp8_linear_kernel", fake_init)
-    monkeypatch.setattr(quant_activation, "expose_input_quant_key", fake_expose)
+    monkeypatch.setattr(quant_activation, "expose_input_quant_key", lambda *_: pytest.fail("unexpected expose"))
 
     with pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute"):
         _ensure_block_fp8_kernel(module, method)
