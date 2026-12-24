@@ -1297,9 +1297,7 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params is not default
 
 
-def test_diffusion_chat_lora_parsed_once_and_invalid_returns_400(mock_engine_client, mocker: MockerFixture) -> None:
-    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-
+def test_diffusion_chat_lora_parsed_once(mock_engine_client, mocker: MockerFixture) -> None:
     from vllm_omni.entrypoints.openai import utils
 
     defaults = [OmniDiffusionSamplingParams(), OmniDiffusionSamplingParams()]
@@ -1336,16 +1334,32 @@ def test_diffusion_chat_lora_parsed_once_and_invalid_returns_400(mock_engine_cli
     assert captured[0].lora_scale == captured[1].lora_scale == 0.4
     assert defaults[0].lora_request is None
 
+
+@pytest.mark.parametrize(
+    ("adapter", "message"),
+    [
+        ({"name": "missing-path"}, "both name and path"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": {}}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": []}, "int_id"),
+    ],
+)
+def test_diffusion_chat_invalid_lora_returns_400(mock_engine_client, mocker, adapter, message):
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = mocker.Mock(stage_configs=[{}, {}])
+    server._extract_diffusion_prompt_and_media = mocker.Mock(return_value=("cat", [], [], []))
     invalid_response = asyncio.run(
         server._create_diffusion_chat_completion(
             ChatCompletionRequest(model="test", messages=[]),
             normalized_extra_args={},
-            diffusion_request_args={"lora": {"name": "missing-path"}},
+            diffusion_request_args={"lora": adapter},
         )
     )
+    server._diffusion_engine.generate.assert_not_called()
     assert isinstance(invalid_response, ErrorResponse)
     assert invalid_response.error.code == 400
-    assert "both name and path" in invalid_response.error.message
+    assert message in invalid_response.error.message
 
-    with pytest.raises(ValueError, match="both name and path"):
-        server._prepare_diffusion_image_request(prompt="cat", extra_body={"lora": {"name": "missing-path"}})
+    with pytest.raises(ValueError, match=message):
+        server._prepare_diffusion_image_request(prompt="cat", extra_body={"lora": adapter})

@@ -2305,8 +2305,14 @@ def test_multistage_edit_forwards_overrides_once(async_omni_test_client, mocker)
 
 
 @pytest.mark.parametrize("edit", [False, True])
-def test_multistage_images_reject_invalid_lora(async_omni_test_client, edit):
-    invalid = {"name": "missing-path"}
+@pytest.mark.parametrize(
+    ("invalid", "message"),
+    [
+        ({"name": "missing-path"}, "both name and path"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": {}}, "scale"),
+    ],
+)
+def test_multistage_images_reject_invalid_lora(async_omni_test_client, edit, invalid, message):
     if edit:
         response = async_omni_test_client.post(
             "/v1/images/edits",
@@ -2316,7 +2322,7 @@ def test_multistage_images_reject_invalid_lora(async_omni_test_client, edit):
     else:
         response = async_omni_test_client.post("/v1/images/generations", json={"prompt": "draw", "lora": invalid})
     assert response.status_code == 400
-    assert "both name and path" in response.json()["detail"]
+    assert message in response.json()["detail"]
 
 
 def test_image_edit_parameter_default(async_omni_test_client):
