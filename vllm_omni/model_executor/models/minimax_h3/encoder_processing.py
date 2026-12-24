@@ -824,16 +824,11 @@ def prepare_encoder_inputs(
                         elif "frames" in item:
                             video = item["frames"].result()
                             full_frames = video.numpy()
+                        elif (resize := item.get("resize")) is not None:
+                            full_frames = load_video_frames(item["prepared_path"], resize=resize)
+                            video = None
                         else:
                             full_frames = load_video_frames(item["prepared_path"])
-                            video = None
-                        if "resize" in item:
-                            full_frames = np.stack(
-                                [
-                                    np.asarray(Image.fromarray(frame).resize(item["resize"], Image.Resampling.LANCZOS))
-                                    for frame in full_frames
-                                ]
-                            )
                             video = None
                         if not refine_source_video:
                             encoded_video_inputs.append(video if video is not None else _frames_to_tensor(full_frames))

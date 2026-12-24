@@ -124,8 +124,9 @@ class PikaSpec:
                 f"{self.name} generates one window per request (no long_video_mode=continuation or "
                 "continuation_prompts; send long_video_mode=full with long_video)"
             )
-        if extra.get("continue_from") is not None:
-            raise ValueError(f"{self.name} serves single requests; continue_from is not supported")
+        for key in ("continue_from", "continue_into"):
+            if extra.get(key) is not None:
+                raise ValueError(f"{self.name} serves single requests; {key} is not supported")
         if extra.get("audio_mode", "native") != "native":
             raise ValueError(f"{self.name} requires audio_mode=native")
         if extra.get("regenerate", False):
@@ -152,6 +153,18 @@ class PikaSpec:
 _PIKA_MODEL_FIELD = re.compile(rb'"model"\s*:\s*"pika-flex"')
 
 
+def _names_pika(manifest_path: Path) -> bool:
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError:
+        return False
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return _PIKA_MODEL_FIELD.search(raw) is not None
+    return isinstance(manifest, dict) and manifest.get("model") == "pika-flex"
+
+
 def _require(manifest: Mapping[str, object], key: str, expected: object) -> None:
     if manifest.get(key) != expected:
         raise ValueError(f"Unsupported Pika manifest {key}: expected {expected!r}, got {manifest.get(key)!r}")
@@ -162,7 +175,7 @@ def read_pika_spec(path: str | Path) -> PikaSpec | None:
     root = path if path.is_dir() else path.parent
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file():
-        if path.is_dir() and any((path / task / "manifest.json").is_file() for task in PIKA_NUMERICS_POLICY):
+        if path.is_dir() and any(_names_pika(path / task / "manifest.json") for task in PIKA_NUMERICS_POLICY):
             raise ValueError("Select the Pika ref2va/ (or fl2va/) adapter directory, not the repository root")
         return None
     weights = root / "adapter.safetensors"

@@ -228,6 +228,15 @@ def test_pika_does_not_claim_unrelated_adapter_or_allow_ambiguous_root(tmp_path)
     (root / "ref2va" / "manifest.json").write_text(json.dumps(_manifest()))
     with pytest.raises(ValueError, match="directory"):
         read_pika_spec(root)
+    native = tmp_path / "native"
+    (native / "ref2va").mkdir(parents=True)
+    save_file({"x": torch.ones(1)}, str(native / "adapter.safetensors"))
+    for manifest in (b'{"model": "other"}', b"{not json", b"\xff\xfe"):
+        (native / "ref2va" / "manifest.json").write_bytes(manifest)
+        assert read_pika_spec(native) is None
+    (native / "ref2va" / "manifest.json").write_bytes(b'{"model": "pika-flex", ')
+    with pytest.raises(ValueError, match="directory"):
+        read_pika_spec(native)
 
 
 def _sampling(**overrides):
@@ -443,6 +452,16 @@ def test_pika_refuses_an_invalid_request_before_encoding(monkeypatch):
     monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", lambda *args, **kwargs: encoded.append(args))
     sampling = _sampling(num_inference_steps=4, extra_args={"task": "ref2va"})
     with pytest.raises(OmniClientError, match="num_inference_steps=6"):
+        _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
+    assert not encoded
+
+
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
+def test_pika_refuses_latent_continuation_before_encoding(monkeypatch, key):
+    encoded = []
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", lambda *args, **kwargs: encoded.append(args))
+    sampling = _sampling(extra_args={"task": "ref2va", key: "video_gen_source"})
+    with pytest.raises(OmniClientError, match=f"{key} is not supported"):
         _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
     assert not encoded
 
@@ -1577,13 +1596,14 @@ def _run_pika(pipeline, conditioning, extra, control_media=None):
     return pipeline.forward(DiffusionRequestBatch([request])).output
 
 
-def test_pika_refuses_continue_from():
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
+def test_pika_refuses_latent_continuation(key):
     from .test_minimax_h3_latent_cache import _conditioning
 
     pipeline, calls = _pika_pipeline()
     _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h0"})
-    with pytest.raises(OmniClientError, match="continue_from is not supported"):
-        _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0"})
+    with pytest.raises(OmniClientError, match=f"{key} is not supported"):
+        _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", key: "h0"})
     assert len(calls) == 1 and calls[0]["sampler"] == RENOISE_SAMPLER
 
 

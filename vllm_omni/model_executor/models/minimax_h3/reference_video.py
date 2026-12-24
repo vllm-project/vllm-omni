@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 import regex as re
 import torch
+from PIL import Image
 from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
@@ -359,6 +360,7 @@ def _transcode_reference_video(
     duration_seconds: float | None = None,
     pad_last_frame: bool = False,
     cover: bool = False,
+    encoder_threads: int | None = None,
 ) -> str:
     output = str(Path(workdir) / "prepared.mp4")
     duration_args = ["-t", f"{float(duration_seconds):.6f}"] if duration_seconds is not None else []
@@ -409,6 +411,7 @@ def _transcode_reference_video(
         "veryfast",
         "-pix_fmt",
         "rgb24",
+        *(["-threads", str(encoder_threads)] if encoder_threads else []),
         output,
     ]
     subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
@@ -456,6 +459,7 @@ class ReferenceVideoFrames:
         duration_seconds: float,
         workers: int,
         stream_count: int,
+        resize: tuple[int, int] | None = None,
     ) -> None:
         self.source = source
         self.frame_count = frame_count
@@ -466,6 +470,7 @@ class ReferenceVideoFrames:
             "start_time_seconds": start_time_seconds,
             "duration_seconds": duration_seconds,
             "stream_count": stream_count,
+            "resize": resize,
         }
         self._repeat_late_start = stream_count != 1
         frame_limit = frame_count
@@ -474,7 +479,8 @@ class ReferenceVideoFrames:
             frame_limit = min(frame_count, -(-micros * int(MINIMAX_H3_FPS) // 1_000_000))
         self.workers = max(1, min(workers, frame_limit))
         self._frame_limit = frame_limit if self.workers > 1 else frame_count
-        self._frames: torch.Tensor | None = torch.empty((frame_count, height, width, 3), dtype=torch.uint8)
+        out_width, out_height = resize or (width, height)
+        self._frames: torch.Tensor | None = torch.empty((frame_count, out_height, out_width, 3), dtype=torch.uint8)
         self._counts = [0] * self.workers
         self._errors: list[BaseException | None] = [None] * self.workers
         self._error_logs: list[deque[bytes]] = [deque(maxlen=32) for _ in range(self.workers)]
@@ -530,12 +536,16 @@ class ReferenceVideoFrames:
 
     def _read(self, worker: int, pipe: io.RawIOBase, frames: np.ndarray) -> None:
         count = 0
+        resize = self._options["resize"]
         try:
             with pipe:
                 with contextlib.suppress(AttributeError, OSError):
                     fcntl.fcntl(pipe, fcntl.F_SETPIPE_SZ, 1 << 20)
+                source = None
+                if resize is not None:
+                    source = np.empty((self._options["height"], self._options["width"], 3), dtype=np.uint8)
                 for index in range(worker, self.frame_count, self.workers):
-                    view = memoryview(frames[index]).cast("B")
+                    view = memoryview(frames[index] if source is None else source).cast("B")
                     filled = 0
                     while filled < len(view) and (size := pipe.readinto(view[filled:])):
                         filled += size
@@ -543,6 +553,8 @@ class ReferenceVideoFrames:
                         break
                     if filled != len(view):
                         raise _FrameProtocolError(f"ffmpeg sent a partial frame for {self.source}")
+                    if source is not None:
+                        frames[index] = _resize_reference_frame(source, resize)
                     count += 1
                 if pipe.read(1):
                     raise _FrameProtocolError(f"ffmpeg sent extra frames for {self.source}")
@@ -734,8 +746,9 @@ def prepare_reference_videos(
     try:
         for index, (item, meta) in enumerate(zip(prepared, metas)):
             source, width, height = item["original_path"], item["width"], item["height"]
+            resize = None
             if tier is not None and (width, height) != (meta["width"], meta["height"]):
-                item["resize"] = (width, height)
+                resize = (width, height)
                 width, height = meta["width"], meta["height"]
             start, duration = item["start_time_seconds"], item["duration_seconds"]
             if decode_frames:
@@ -748,8 +761,11 @@ def prepare_reference_videos(
                     duration_seconds=duration,
                     workers=max(1, frame_workers // len(prepared)),
                     stream_count=meta["stream_count"],
+                    resize=resize,
                 )
             else:
+                if resize is not None:
+                    item["resize"] = resize
                 item_workdir = Path(workdir) / f"video_{index}"
                 item_workdir.mkdir(parents=True)
                 item["prepared_path"] = _transcode_reference_video(
@@ -760,6 +776,7 @@ def prepare_reference_videos(
                     workdir=str(item_workdir),
                     start_time_seconds=start,
                     duration_seconds=duration,
+                    encoder_threads=None if resize is None else _SOURCE_SIZE_ENCODER_THREADS,
                 )
     except BaseException:
         for item in prepared:
@@ -769,23 +786,88 @@ def prepare_reference_videos(
     return prepared
 
 
-def load_video_frames(path: str) -> np.ndarray:
+_RESIZE_DECODE_CHUNK = 4
+_SOURCE_SIZE_ENCODER_THREADS = 8
+
+
+def _resize_reference_frame(frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    return np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.LANCZOS))
+
+
+def load_video_frames(path: str, *, resize: tuple[int, int] | None = None) -> np.ndarray:
     try:
         import decord
     except ImportError:
         meta = _probe_video(path)
-        return _decode_video_frames_ffmpeg(
-            path,
-            frame_count=int(meta["frame_count"]),
-            width=int(meta["width"]),
-            height=int(meta["height"]),
+        frame_count, width, height = int(meta["frame_count"]), int(meta["width"]), int(meta["height"])
+        if resize is None:
+            return _decode_video_frames_ffmpeg(path, frame_count=frame_count, width=width, height=height)
+        return _decode_resized_video_frames_ffmpeg(
+            path, frame_count=frame_count, width=width, height=height, size=resize
         )
 
     reader = decord.VideoReader(path)
-    if len(reader) <= 0:
+    frame_count = len(reader)
+    if frame_count <= 0:
         raise OmniClientError(f"video has no frames: {path}")
-    frames = reader.get_batch(list(range(len(reader))))
-    return frames.asnumpy() if hasattr(frames, "asnumpy") else np.asarray(frames)
+    if resize is None:
+        return _decord_array(reader.get_batch(list(range(frame_count))))
+    resized = np.empty((frame_count, resize[1], resize[0], 3), dtype=np.uint8)
+    for start in range(0, frame_count, _RESIZE_DECODE_CHUNK):
+        chunk = _decord_array(reader.get_batch(list(range(start, min(start + _RESIZE_DECODE_CHUNK, frame_count)))))
+        for offset, frame in enumerate(chunk):
+            resized[start + offset] = _resize_reference_frame(frame, resize)
+    return resized
+
+
+def _decord_array(frames: object) -> np.ndarray:
+    asnumpy = getattr(frames, "asnumpy", None)
+    return asnumpy() if asnumpy is not None else np.asarray(frames)
+
+
+def _rgb_frames_command(path: str, frame_count: int, indices: list[int] | None = None) -> list[str]:
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "0", "-i", path, "-map", "0:v:0", "-an"]
+    if indices is not None:
+        select = "+".join(f"eq(n\\,{index})" for index in indices)
+        command.extend(["-vf", f"select={select}"])
+    return [*command, "-vsync", "0", "-frames:v", str(frame_count), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+
+
+def _decode_resized_video_frames_ffmpeg(
+    path: str, *, frame_count: int, width: int, height: int, size: tuple[int, int]
+) -> np.ndarray:
+    _check_decode_request(path, frame_count, width, height)
+    resized = np.empty((frame_count, size[1], size[0], 3), dtype=np.uint8)
+    source = np.empty((height, width, 3), dtype=np.uint8)
+    view = memoryview(source).cast("B")
+    command = _rgb_frames_command(path, frame_count)
+    decoded = 0
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as process:
+        try:
+            for index in range(frame_count):
+                filled = 0
+                while filled < len(view) and (read := process.stdout.readinto(view[filled:])):
+                    filled += read
+                decoded += filled
+                if filled != len(view):
+                    break
+                resized[index] = _resize_reference_frame(source, size)
+            decoded += len(process.stdout.read())
+        except BaseException:
+            process.kill()
+            raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    if decoded != frame_count * len(view):
+        raise OmniClientError(f"decoded {decoded} bytes from {path}, expected {frame_count * len(view)}")
+    return resized
+
+
+def _check_decode_request(path: str, frame_count: int, width: int, height: int) -> None:
+    if frame_count <= 0:
+        raise OmniClientError(f"video has no frames: {path}")
+    if width <= 0 or height <= 0:
+        raise OmniClientError(f"video has invalid dimensions {width}x{height}: {path}")
 
 
 def _decode_video_frames_ffmpeg(
@@ -799,43 +881,12 @@ def _decode_video_frames_ffmpeg(
     frame_count = int(frame_count)
     width = int(width)
     height = int(height)
-    if frame_count <= 0:
-        raise OmniClientError(f"video has no frames: {path}")
-    if width <= 0 or height <= 0:
-        raise OmniClientError(f"video has invalid dimensions {width}x{height}: {path}")
+    _check_decode_request(path, frame_count, width, height)
     if indices is not None and (not indices or any(index < 0 or index >= frame_count for index in indices)):
         raise OmniClientError(f"invalid frame indices for {path}: {indices}")
 
     output_frame_count = frame_count if indices is None else len(indices)
-    command = [
-        "ffmpeg",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-threads",
-        "0",
-        "-i",
-        path,
-        "-map",
-        "0:v:0",
-        "-an",
-    ]
-    if indices is not None:
-        select = "+".join(f"eq(n\\,{index})" for index in indices)
-        command.extend(["-vf", f"select={select}"])
-    command.extend(
-        [
-            "-vsync",
-            "0",
-            "-frames:v",
-            str(output_frame_count),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]
-    )
+    command = _rgb_frames_command(path, output_frame_count, indices)
     result = subprocess.run(
         command,
         check=True,

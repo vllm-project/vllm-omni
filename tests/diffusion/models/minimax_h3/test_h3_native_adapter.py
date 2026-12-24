@@ -210,8 +210,9 @@ def test_pipeline_loads_native_adapter_without_distilled_schedule(
     assert pipeline._native_lora_specs == {}
 
 
+@pytest.mark.parametrize("place", ["manifest.json", "ref2va/manifest.json", "fl2va/manifest.json"])
 @pytest.mark.parametrize("manifest", [b"{not json", b"\xff\xfe", b'{"model": "other"}'])
-def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path, transformer, manifest):
+def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path, transformer, manifest, place):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.models.minimax_h3.pika import read_startup_pika_spec
@@ -224,7 +225,8 @@ def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path,
         },
         tmp_path / "adapter.safetensors",
     )
-    (tmp_path / "manifest.json").write_bytes(manifest)
+    (tmp_path / place).parent.mkdir(exist_ok=True)
+    (tmp_path / place).write_bytes(manifest)
     assert read_startup_pika_spec(str(tmp_path)) is None
     config = OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline", lora_path=str(tmp_path), step_execution=True)
     assert get_diffusion_pre_process_func(config) is None

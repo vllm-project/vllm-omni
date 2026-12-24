@@ -357,14 +357,20 @@ def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos
         "prepared_path": None if decoded else "prepared.mp4",
         "original_path": "reference.mp4",
         "input_has_audio": False,
-        "resize": (64, 32),
     }
+    requested = []
     if decoded:
         future: Future[torch.Tensor] = Future()
-        future.set_result(torch.from_numpy(frames))
+        future.set_result(torch.from_numpy(expected.copy()))
         item["frames"] = future
     else:
-        monkeypatch.setattr(processing, "load_video_frames", lambda _path: frames)
+        item["resize"] = (64, 32)
+
+        def load(path, *, resize=None):
+            requested.append((path, resize))
+            return np.stack([np.asarray(Image.fromarray(f).resize(resize, Image.Resampling.LANCZOS)) for f in frames])
+
+        monkeypatch.setattr(processing, "load_video_frames", load)
     monkeypatch.setattr(processing, "prepare_reference_videos", lambda *_args, **_kwargs: [item])
 
     def sample(*_args, decoded_frames, **_kwargs):
@@ -379,6 +385,7 @@ def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos
 
     assert np.array_equal(prepared.media.videos[0].numpy(), expected)
     assert np.array_equal(sampled[0], expected)
+    assert requested == ([] if decoded else [("prepared.mp4", (64, 32))])
 
 
 def test_prepare_encoder_inputs_keeps_reference_audio_budgets_separate(monkeypatch) -> None:
