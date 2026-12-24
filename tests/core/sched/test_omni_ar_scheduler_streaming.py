@@ -2475,8 +2475,12 @@ def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_f
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-@pytest.mark.parametrize("prompt_len", [6, 14], ids=["single", "chunked"])
-def test_external_encoder_publishes_only_successful_prefixes(route_scheduler_factory, async_scheduling, prompt_len):
+@pytest.mark.parametrize(
+    ("prompt_len", "media_offset"), [(6, 0), (14, 0), (14, 8)], ids=["single", "first_chunk", "last_chunk"]
+)
+def test_external_encoder_publishes_only_successful_prefixes(
+    route_scheduler_factory, async_scheduling, prompt_len, media_offset
+):
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
     from vllm.utils.hashing import sha256
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
@@ -2491,7 +2495,10 @@ def test_external_encoder_publishes_only_successful_prefixes(route_scheduler_fac
 
     def request(req_id):
         media = MultiModalFeatureSpec(
-            data=MultiModalKwargsItem({}), modality="image", identifier="same", mm_position=PlaceholderRange(0, 4)
+            data=MultiModalKwargsItem({}),
+            modality="image",
+            identifier="same",
+            mm_position=PlaceholderRange(media_offset, 4),
         )
         return Request(
             req_id,
@@ -2508,8 +2515,13 @@ def test_external_encoder_publishes_only_successful_prefixes(route_scheduler_fac
     first = request("first")
     scheduler.add_request(first)
     scheduled = scheduler.schedule()
+    if media_offset:
+        assert not scheduled.scheduled_encoder_inputs
+        assert hit() == 0
+        _complete_route_step(scheduler, scheduled)
+        scheduled = scheduler.schedule()
     assert scheduled.scheduled_encoder_inputs == {"first": [0]}
-    assert hit() == 0
+    assert hit() == media_offset
     failed = OmniModelRunnerOutput(
         req_ids=["first"],
         sampled_token_ids=[[]],
@@ -2519,17 +2531,18 @@ def test_external_encoder_publishes_only_successful_prefixes(route_scheduler_fac
     )
     scheduler.update_from_output(scheduled, failed)
     assert first.status == RequestStatus.FINISHED_ERROR
-    assert hit() == 0
+    assert hit() == media_offset
 
     scheduler.add_request(request("retry"))
     retry = scheduler.schedule()
-    assert retry.num_scheduled_tokens == {"retry": min(8, prompt_len)}
+    remaining = prompt_len - media_offset
+    assert retry.num_scheduled_tokens == {"retry": min(8, remaining)}
     assert retry.scheduled_new_reqs[0].mm_features[0].data is not None
     retry_output = _route_model_output(scheduler, retry)
-    trailing = scheduler.schedule() if async_scheduling and prompt_len > 8 else None
-    assert hit() == 0
+    trailing = scheduler.schedule() if async_scheduling and remaining > 8 else None
+    assert hit() == media_offset
     scheduler.update_from_output(retry, retry_output)
-    if prompt_len > 8:
+    if remaining > 8:
         assert hit() == 8
         _complete_route_step(scheduler, trailing or scheduler.schedule())
     assert hit() == prompt_len - 2
