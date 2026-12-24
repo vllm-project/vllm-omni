@@ -159,6 +159,11 @@ def session_stats_turn_metrics(
     }
 
 
+def _snapshot_stage_ids(session_stats: Mapping[str, object]) -> list[int] | None:
+    stages = session_stats.get("stages")
+    return [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
+
+
 def apply_session_stats_to_request_metrics(
     request_metrics: Sequence[dict[str, object]],
     session_stats: Mapping[str, object] | None,
@@ -173,10 +178,7 @@ def apply_session_stats_to_request_metrics(
     turns = session_stats.get("turns")
     if not isinstance(turns, list):
         return
-    stages = session_stats.get("stages")
-    stage_ids = (
-        [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
-    )
+    stage_ids = _snapshot_stage_ids(session_stats)
     by_response: dict[str, Mapping[str, object]] = {}
     for turn in turns:
         if not isinstance(turn, Mapping):
@@ -215,12 +217,9 @@ def apply_session_stats_to_request_metrics(
         )
 
 
-#: Per-chunk latencies pooled over every session's final turns, exported as
-#: ``num_/mean_/median_/p99_<name>`` keys like the per-response ones.
-#: ``(row field, flatten name, console label)``.
 DUPLEX_CHUNK_LATENCY_FIELDS = (
-    ("in_engine_ms", "duplex_chunk_in_engine_ms", "chunk in-engine time"),
-    ("queue_ms", "duplex_chunk_queue_ms", "chunk queue time"),
+    ("in_engine_ms", "duplex_chunk_in_engine_ms", "chunk in-engine time", 3, "ms"),
+    ("queue_ms", "duplex_chunk_queue_ms", "chunk queue time", 3, "ms"),
 )
 
 
@@ -235,10 +234,7 @@ def session_stats_chunk_metrics(session_stats: Mapping[str, object] | None) -> l
     """
     if session_stats is None or not isinstance(turns := session_stats.get("turns"), list):
         return []
-    stages = session_stats.get("stages")
-    stage_ids = (
-        [stage["stage_id"] for stage in stages if isinstance(stage, Mapping)] if isinstance(stages, list) else None
-    )
+    stage_ids = _snapshot_stage_ids(session_stats)
     rows: list[tuple[int, dict[str, object]]] = []
     for turn in turns:
         if not isinstance(turn, Mapping) or not isinstance(chunks := turn.get("chunks"), list):
@@ -448,19 +444,36 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
     ]
 
 
-def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
-    """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
+def _flat_latency_keys(
+    rows: Sequence[Mapping[str, object]], fields: Sequence[tuple[str, str, str, int, str]]
+) -> dict[str, float | int]:
     from vllm_omni.clients.duplex import distribution_summary
 
-    result: dict[str, object] = {}
-    for field, name, _label, digits, _unit in DUPLEX_RESPONSE_LATENCY_FIELDS:
-        summary = distribution_summary(_finite_nonnegative(request_metrics, field), digits=digits)
+    result: dict[str, float | int] = {}
+    for field, name, _label, digits, _unit in fields:
+        summary = distribution_summary(_finite_nonnegative(rows, field), digits=digits)
         if summary is None:
             continue
         result[f"num_{name}_samples"] = summary["count"]
         result[f"mean_{name}"] = summary["mean"]
         result[f"median_{name}"] = summary["p50"]
         result[f"p99_{name}"] = summary["p99"]
+    return result
+
+
+def _print_latency_keys(metrics: Mapping[str, object], fields: Sequence[tuple[str, str, str, int, str]]) -> None:
+    for _field, name, label, digits, unit in fields:
+        if f"mean_{name}" not in metrics:
+            continue
+        for stat, title in (("mean", "Mean"), ("median", "Median"), ("p99", "P99")):
+            heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
+            printed_digits = 2 if unit == "ms" else digits
+            print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
+
+
+def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
+    result: dict[str, object] = dict(_flat_latency_keys(request_metrics, DUPLEX_RESPONSE_LATENCY_FIELDS))
     if any("real_time_factor" in row for row in request_metrics):
         import numpy as np
 
@@ -496,13 +509,7 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
     if not metrics:
         return
     print("{s:{c}^{n}}".format(s=" Duplex Per-Response Latency ", n=50, c="="))
-    for _field, name, label, digits, unit in DUPLEX_RESPONSE_LATENCY_FIELDS:
-        if f"mean_{name}" not in metrics:
-            continue
-        for stat, title in (("mean", "Mean"), ("median", "Median"), ("p99", "P99")):
-            heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
-            printed_digits = 2 if unit == "ms" else digits
-            print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
+    _print_latency_keys(metrics, DUPLEX_RESPONSE_LATENCY_FIELDS)
     factor = metrics.get("real_time_factor")
     if isinstance(factor, dict) and factor["p90"] is not None:
         print(f"Audio Delivery RTF P90: {factor['p90']:.4f} ({factor['count']} replies)")
@@ -510,27 +517,27 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
 
 
 def duplex_chunk_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, float | int]:
-    """Pool every session's ``chunk_metrics`` into flat chunk latency keys and the count of untimed chunks."""
-    from vllm_omni.clients.duplex import distribution_summary
+    """Pool every session's ``chunk_metrics`` into flat chunk latency keys.
 
-    rows = [
-        row
-        for metric in session_metrics
-        if isinstance(chunks := metric.get("chunk_metrics"), list)
-        for row in chunks
-        if isinstance(row, Mapping)
-    ]
-    result: dict[str, float | int] = {}
-    for field, name, _label in DUPLEX_CHUNK_LATENCY_FIELDS:
-        summary = distribution_summary(_finite_nonnegative(rows, field))
-        if summary is None:
+    A session with ``units_expected`` contributes its input units only. The
+    silence units its client appends after the final commit reach the server a
+    few ms behind the last input unit and always queue; they are counted, not timed.
+    """
+    rows: list[Mapping[str, object]] = []
+    after_input = 0
+    for metric in session_metrics:
+        if not isinstance(chunks := metric.get("chunk_metrics"), list):
             continue
-        result[f"num_{name}_samples"] = summary["count"]
-        result[f"mean_{name}"] = summary["mean"]
-        result[f"median_{name}"] = summary["p50"]
-        result[f"p99_{name}"] = summary["p99"]
+        expected = metric.get("units_expected")
+        for row in chunks:
+            if isinstance(expected, int) and row["seq"] > expected:
+                after_input += 1
+            else:
+                rows.append(row)
+    result = _flat_latency_keys(rows, DUPLEX_CHUNK_LATENCY_FIELDS)
     if rows:
-        result["num_duplex_chunk_untimed"] = sum(row.get("in_engine_ms") is None for row in rows)
+        result["num_duplex_chunk_untimed"] = sum(row["in_engine_ms"] is None for row in rows)
+        result["num_duplex_chunk_after_input"] = after_input
     return result
 
 
@@ -539,12 +546,9 @@ def print_duplex_chunk_metrics(metrics: Mapping[str, float | int]) -> None:
     if not metrics:
         return
     print("{s:{c}^{n}}".format(s=" Duplex Per-Chunk Latency ", n=50, c="="))
-    for _field, name, label in DUPLEX_CHUNK_LATENCY_FIELDS:
-        if f"mean_{name}" not in metrics:
-            continue
-        for stat, title in (("mean", "Mean"), ("median", "Median"), ("p99", "P99")):
-            print("{:<40} {:<10.2f}".format(f"{title} {label} (ms):", metrics[f"{stat}_{name}"]))
+    _print_latency_keys(metrics, DUPLEX_CHUNK_LATENCY_FIELDS)
     print("{:<40} {:<10}".format("Untimed chunks:", metrics["num_duplex_chunk_untimed"]))
+    print("{:<40} {:<10}".format("Chunks after the input:", metrics["num_duplex_chunk_after_input"]))
     print("=" * 50)
 
 

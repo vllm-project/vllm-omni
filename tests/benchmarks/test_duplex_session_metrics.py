@@ -372,7 +372,6 @@ def test_chunk_metrics_time_the_chunks_of_final_turns_in_submission_order() -> N
 
 def test_chunk_metrics_leave_spanless_chunks_and_turns_missing_a_stage_untimed() -> None:
     listen = _stats_turn(0, [_stats_chunk(1, 0, 40, {0: [(10, 30)]}), _stats_chunk(2, 1000, 1000, {})])
-    # Timed without the vocoder's spans, this turn's chunk would read short, as its busy RTF would.
     speaking = {**_stats_turn(1, [_stats_chunk(3, 3000, 3100, {0: [(3010, 90)]})]), "audio": [_audio(500.0)]}
 
     rows = session_stats_chunk_metrics({"stages": [{"stage_id": 0}, {"stage_id": 2}], "turns": [listen, speaking]})
@@ -386,13 +385,15 @@ def test_chunk_metrics_leave_spanless_chunks_and_turns_missing_a_stage_untimed()
 
 def test_chunk_metrics_pool_sessions_into_flat_keys(capsys) -> None:
     sessions = [
-        {"chunk_metrics": [{"in_engine_ms": 100.0, "queue_ms": 10.0}]},
+        {"chunk_metrics": [{"seq": 1, "in_engine_ms": 100.0, "queue_ms": 10.0}]},
         {
+            "units_expected": 3,
             "chunk_metrics": [
-                {"in_engine_ms": 300.0, "queue_ms": 30.0},
-                {"in_engine_ms": 200.0, "queue_ms": 20.0},
-                {"in_engine_ms": None, "queue_ms": None},
-            ]
+                {"seq": 1, "in_engine_ms": 300.0, "queue_ms": 30.0},
+                {"seq": 2, "in_engine_ms": 200.0, "queue_ms": 20.0},
+                {"seq": 3, "in_engine_ms": None, "queue_ms": None},
+                {"seq": 4, "in_engine_ms": 900.0, "queue_ms": 800.0},
+            ],
         },
         {},
     ]
@@ -409,6 +410,7 @@ def test_chunk_metrics_pool_sessions_into_flat_keys(capsys) -> None:
         "median_duplex_chunk_queue_ms": 20.0,
         "p99_duplex_chunk_queue_ms": 30.0,
         "num_duplex_chunk_untimed": 1,
+        "num_duplex_chunk_after_input": 1,
     }
     assert duplex_chunk_metrics([{}]) == {}
     report = build_duplex_metrics_report(request_metrics=[], session_metrics=sessions)
@@ -418,6 +420,7 @@ def test_chunk_metrics_pool_sessions_into_flat_keys(capsys) -> None:
     lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()]
     assert "Median chunk in-engine time (ms): 200.00" in lines
     assert "Untimed chunks: 1" in lines
+    assert "Chunks after the input: 1" in lines
     print_duplex_chunk_metrics({})
     assert capsys.readouterr().out == ""
 
