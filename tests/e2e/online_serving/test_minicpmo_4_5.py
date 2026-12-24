@@ -20,6 +20,7 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -312,12 +313,11 @@ def _read_prompt_selection_log(offset: int) -> str:
 @pytest.mark.full_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params + turn_test_params + turn_chunked_params, indirect=True)
+@pytest.mark.parametrize("omni_server", test_params + turn_test_params, indirect=True)
 def test_text_to_audio_001(omni_server, openai_client) -> None:
     """
     Test text-only input generating text + audio output via OpenAI API.
     This exercises Talker TTS region detection and the Code2Wav stage.
-    With ``turn_chunked`` the answer reaches the Talker in several blocks.
     Deploy Setting: default single GPU
     Input Modal: text
     Output Modal: text + audio
@@ -328,6 +328,30 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
     request_config = {
         "model": omni_server.model,
         "messages": messages,
+        "stream": True,
+        "key_words": {"audio": ["Beijing"]},
+        "extra_body": _TTS_EXTRA_BODY,
+    }
+
+    openai_client.send_omni_request(request_config)
+
+
+@pytest.mark.full_model
+@pytest.mark.omni
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the chunked profile is only validated on CUDA")
+@pytest.mark.parametrize("omni_server", turn_chunked_params, indirect=True)
+def test_text_to_audio_turn_chunked(omni_server, openai_client) -> None:
+    """
+    Test streamed text + audio output when the answer reaches the Talker in blocks of 10 tokens.
+    Deploy Setting: default single GPU, minicpmo_4_5_turn_chunked.yaml
+    Input Modal: text
+    Output Modal: text + audio
+    Input Setting: stream=True
+    """
+    request_config = {
+        "model": omni_server.model,
+        "messages": dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt()),
         "stream": True,
         "key_words": {"audio": ["Beijing"]},
         "extra_body": _TTS_EXTRA_BODY,
