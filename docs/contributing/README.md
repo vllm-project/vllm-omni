@@ -112,12 +112,12 @@ through `OmniConnectorFactory` in shared KV and chunk paths, and use
 
 The API hook also rejects new `torch.cuda.graph(...)`, `torch.xpu.graph(...)`
 and `capture_begin(...)` calls under `vllm_omni/` that leave automatic garbage
-collection running, outside the platform adapters. Capture through
-`current_omni_platform.guarded_graph_capture(graph, ...)`, which takes the same
-`pool`, `stream` and `capture_error_mode` options. Code that needs
-`capture_begin` directly can call it inside `with pause_gc_during_capture():`.
-Existing calls are counted per file against the Git baseline. The check matches
-these spellings only, so captures through an alias of the graph API are not seen.
+collection running, and any `with <alias>.graph(...)`. NPU captures are left
+out. Capture through `current_omni_platform.guarded_graph_capture(graph, ...)`,
+which takes the same `pool`, `stream` and `capture_error_mode` options. Platform
+adapters and code that needs `capture_begin` directly can capture inside
+`with pause_gc_during_capture():` or vLLM's `freeze_gc_for_cudagraph_capture()`.
+Existing calls are counted per file against the Git baseline.
 
 The API hook also flags direct writes to the caller's `hf_config` in the
 shared pipeline resolver and its config factory entry points. Make a local
