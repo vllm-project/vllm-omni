@@ -753,6 +753,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 device=self.device,
                 task=self.task,
                 cp_group=cp_group,
+                offline=not self.od_config.step_execution,
             )
         if self.fp8_linear == "all":
             enable_fp8_linear(backbone)
@@ -777,6 +778,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
+                offline=not self.od_config.step_execution,
             )
         if self.fp8_linear in ("refiner", "all"):
             enable_fp8_linear(refiner)

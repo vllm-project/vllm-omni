@@ -25,8 +25,9 @@ import platform
 import shutil
 import subprocess
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import torch
@@ -613,6 +614,9 @@ class DACEncoderWrapper(nn.Module):
         return self.proj_out(self.encoder(x))
 
 
+_CPU_DAC_BACKEND_LOCK = Lock()
+
+
 class DacAudioVAE(nn.Module):
     """48 kHz DAC audio VAE encoder for Vidu S3 Avatar conditioning."""
 
@@ -675,14 +679,17 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        native_convolutions = (
-            torch.backends.cudnn.flags(
-                enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
-            )
-            if current_omni_platform is not None and current_omni_platform.is_rocm()
-            else nullcontext()
-        )
-        with native_convolutions:
+        with ExitStack() as backend:
+            if self.device.type == "cpu":
+                backend.enter_context(_CPU_DAC_BACKEND_LOCK)
+                if torch.backends.mkldnn.enabled:
+                    backend.enter_context(torch.backends.mkldnn.flags(enabled=False))
+            if current_omni_platform is not None and current_omni_platform.is_rocm():
+                backend.enter_context(
+                    torch.backends.cudnn.flags(
+                        enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
+                    )
+                )
             latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
             latents = (latents - self.latents_mean.view(1, -1, 1)) / self.latents_std.view(1, -1, 1)
