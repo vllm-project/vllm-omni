@@ -566,6 +566,13 @@ def _normalize_video_array(video_array: np.ndarray) -> list[np.ndarray] | np.nda
     return _normalize_single_video_array(video_array)
 
 
+def _channel_last_frame(frame: np.ndarray) -> np.ndarray:
+    """Prefer trailing RGB(A) channels when both ends look like channels."""
+    if frame.ndim == 3 and frame.shape[-1] not in _VIDEO_CHANNEL_SIZES and frame.shape[0] in _VIDEO_CHANNEL_SIZES:
+        return np.moveaxis(frame, 0, -1)
+    return frame
+
+
 def _normalize_frames(frames: list[Any]) -> list[np.ndarray]:
     """Normalize a list of frames into numpy arrays, uint8 ones unchanged."""
     normalized: list[np.ndarray] = []
@@ -579,8 +586,7 @@ def _normalize_frames(frames: list[Any]) -> list[np.ndarray]:
         else:
             raise ValueError(f"Unsupported frame type: {type(frame)}")
 
-        if frame_array.ndim == 3 and frame_array.shape[0] in (3, 4) and frame_array.shape[-1] not in (3, 4):
-            frame_array = np.transpose(frame_array, (1, 2, 0))
+        frame_array = _channel_last_frame(frame_array)
 
         if np.issubdtype(frame_array.dtype, np.floating):
             if frame_array.size and (frame_array.min() < 0.0 or frame_array.max() > 1.0):
@@ -601,7 +607,7 @@ def _frames_from_normalized_array(video_array: np.ndarray) -> list[np.ndarray]:
     if video_array.ndim == 4:
         return list(video_array)
     if video_array.ndim == 3:
-        return [video_array]
+        return [_channel_last_frame(video_array)]
     raise ValueError(f"Unsupported video array shape: {video_array.shape}")
 
 

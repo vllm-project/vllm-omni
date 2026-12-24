@@ -485,6 +485,21 @@ def test_channel_first_video_tensor_is_converted_to_channel_last():
     np.testing.assert_array_equal(frames, video.permute(1, 2, 3, 0).numpy())
 
 
+@pytest.mark.parametrize("as_torch", [False, True], ids=["numpy", "torch"])
+@pytest.mark.parametrize("channels", [3, 4])
+@pytest.mark.parametrize("layout", ["chw", "hwc", "ambiguous"])
+def test_single_frame_encoder_input(as_torch, channels, layout):
+    height = 4 if layout == "ambiguous" else 12
+    hwc = np.arange(height * 16 * channels).astype(np.uint8).reshape(height, 16, channels)
+    frame = hwc.transpose(2, 0, 1).copy() if layout == "chw" else hwc
+    video = torch.from_numpy(frame) if as_torch else frame
+
+    frames = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    assert frames.shape == (1, height, 16, 3)
+    np.testing.assert_array_equal(frames[0], hwc[..., :3])
+
+
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
     video = np.arange(2 * 4 * 5 * 3, dtype=np.uint8).reshape(2, 4, 5, 3)
 
