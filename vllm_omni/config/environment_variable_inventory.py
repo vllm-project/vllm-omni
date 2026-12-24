@@ -219,6 +219,7 @@ _MODEL_PROMOTE = (
     "MAGI2_MAGI_OFFLOAD_POLICY",
     "MAGI2_MAGI_RESIDENT_RATIO",
     "MAGI2_MAGI_WHOLE_BLOCK",
+    "MAGI2_MHC_FUSION",
     "MAGI2_NORM_ROPE",
     "MIMO_AUDIO_TOKENIZER_CUDA_GRAPH",
     "MIMO_AUDIO_TOKENIZER_DEVICE",
@@ -282,6 +283,11 @@ _MODEL_PROMOTE = (
     "VLLM_OMNI_H3_VAE_ENCODER_FASTPATH",
     # Wan2.2 S2V: =1 quantizes the audio injector with the DiT's quant config (default off).
     "VLLM_OMNI_S2V_QUANT_AUDIO_INJECTOR",
+    # Intel XPU: SAGE_ATTN / SAGE_ATTN_3 on deepklox, DeepSymm / Sage V3 ring attention.
+    # SAGE_ATTN_PRECISION selects every kernel and precision (platforms/xpu/attention/precision.py).
+    "SAGE_ATTN_PRECISION",
+    "SAGE_ATTN_FORCE_SDPA_BLOCKS",
+    "VLLM_OMNI_RING_COMM_TRANSPORT",
 )
 
 _MODEL_REQUEST_SCOPE = (
