@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm.config import SchedulerConfig
 
 from vllm_omni.distributed.ec_transfer import stateless as ec_stateless
 from vllm_omni.distributed.ec_transfer.server import EncoderServer
@@ -193,11 +194,13 @@ def test_stateless_encoder_client_gc_finalizer_runs_cleanup_once(monkeypatch):
     monkeypatch.setattr(ec_stateless, "EncoderClient", FakeEncoderClient)
     vc = SimpleNamespace(
         model_config=SimpleNamespace(model="dummy", revision=None, dtype=torch.float32),
+        scheduler_config=SchedulerConfig(max_model_len=8192, is_encoder_decoder=False, encoder_cache_size=4096),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         additional_config={"duplex_encoder_prefetch": True, "duplex_encoder_endpoints": ["/run/e.sock"]},
     )
     owner = StatelessEncoderClient(vc, ExternalEncoderSpec(), device="cpu")
     assert owner.prefetcher is not None
+    assert owner.prefetcher._max_retained_tokens == 4096
     shutdown_spy = Mock(wraps=owner.prefetcher._executor.shutdown)
     owner.prefetcher._executor.shutdown = shutdown_spy  # type: ignore[method-assign]
     ref = weakref.ref(owner)
@@ -232,7 +235,7 @@ def test_qwen3_omni_external_encoder_spec_resolution_and_validation():
 
 @pytest.mark.parametrize("order", ["vision_first", "audio_first"])
 @pytest.mark.parametrize("use_ipc", [False, True])
-def test_stateless_mixed_modality_embed_multimodal_preserves_shapes_and_order(tmp_path, monkeypatch, order, use_ipc):
+def test_stateless_mixed_and_batched_outputs_preserve_shapes_and_order(tmp_path, monkeypatch, order, use_ipc):
     from vllm.config import ECTransferConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
     from vllm.v1.request import Request
@@ -259,6 +262,8 @@ def test_stateless_mixed_modality_embed_multimodal_preserves_shapes_and_order(tm
 
         def embed_multimodal(self, **inputs):
             seen_key_orders.append(list(inputs.keys()))
+            if "input_audio_features" not in inputs:
+                return inputs["pixel_values"].transpose(1, 2)
             outputs: list[torch.Tensor] = []
             seen_modalities: set[str] = set()
             for key in inputs:
@@ -365,6 +370,12 @@ def test_stateless_mixed_modality_embed_multimodal_preserves_shapes_and_order(tm
                     assert [tensor.shape for tensor in out] == [torch.Size([3, 4]), torch.Size([2, 16])]
                     torch.testing.assert_close(out[0], torch.full((3, 4), 7.0, dtype=torch.bfloat16))
                     torch.testing.assert_close(out[1], torch.full((2, 16), 3.0, dtype=torch.bfloat16))
+
+                for batch_size in (1, 2):
+                    pixels = torch.arange(batch_size * 12, dtype=torch.float32).reshape(batch_size, 3, 4)
+                    batched = client.embed_multimodal(pixel_values=pixels)
+                    sanity_check_mm_encoder_outputs(batched, expected_num_items=batch_size)
+                    torch.testing.assert_close(torch.stack(batched), pixels.transpose(1, 2))
             finally:
                 client.close()
         finally:

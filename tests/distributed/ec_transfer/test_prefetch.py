@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import weakref
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFeatureSpec,
@@ -14,12 +15,17 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.v1.request import Request
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.distributed.ec_transfer.prefetch import ExternalMMFeaturePrefetcher
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
+
+
+def _request(request_id: str, *features: MultiModalFeatureSpec) -> Request:
+    return Request(request_id, [0] * 16, SamplingParams(max_tokens=1), None, mm_features=list(features))
 
 
 def _mm_feature(key: str, modality: str = "image", length: int = 4, value: float = 1.0) -> MultiModalFeatureSpec:
@@ -46,12 +52,12 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         gate.wait(timeout=5)
         n = int(kwargs["pixel_values"].shape[0])
         calls.append((modality, n, batch_tokens))
-        return [torch.full((1, 2), float(i + 1)) for i in range(n)]
+        return [torch.full((4, 2), float(i + 1)) for i in range(n)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=10)
+    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=10, max_retained_tokens=12)
     try:
-        req1 = SimpleNamespace(mm_features=[_mm_feature("h1", "image", 4), _mm_feature("h2", "image", 4)])
-        req2 = SimpleNamespace(mm_features=[_mm_feature("h2", "image", 4), _mm_feature("h3", "image", 4)])
+        req1 = _request("r1", _mm_feature("h1"), _mm_feature("h2"))
+        req2 = _request("r2", _mm_feature("h2"), _mm_feature("h3"))
         prefetcher.prefetch_request(req1)
         assert started.wait(timeout=5)
         assert not prefetcher.is_request_ready(req1)
@@ -92,15 +98,15 @@ def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entri
         if 1.0 in vals:
             chunk_a_started.set()
             assert chunk_a_gate.wait(timeout=5)
-        return [torch.full((1, 2), v) for v in vals]
+        return [torch.full((4, 2), v) for v in vals]
 
     # Token budget 4 splits a queued request with three 4-token features into serial chunks: A, B, C.
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=4)
+    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=4, max_retained_tokens=12)
     try:
         feat_a = _mm_feature("a", "image", 4, value=1.0)
         feat_b = _mm_feature("b", "image", 4, value=2.0)
         feat_c = _mm_feature("c", "image", 4, value=3.0)
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat_a, feat_b, feat_c]))
+        prefetcher.prefetch_request(_request("r", feat_a, feat_b, feat_c))
         assert chunk_a_started.wait(timeout=5)
 
         # Claim B (uncached) and C (already cached): both cancel before starting without waiting for A.
@@ -136,24 +142,24 @@ def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_has
             first_started.set()
             assert first_gate.wait(timeout=5)
             raise EncoderRequestError("stale failure")
-        return [torch.full((1, 2), 7.0)]
+        return [torch.full((4, 2), 7.0)]
 
     prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=16)
     try:
         feat = _mm_feature("same", "image", 4)
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat]))
+        prefetcher.prefetch_request(_request("r1", feat))
         assert first_started.wait(timeout=5)
 
         # Discard while first RPC is in flight and re-enqueue the same hash.
         prefetcher.discard_hashes(["same"])
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat]))
+        prefetcher.prefetch_request(_request("r1", feat))
         first_gate.set()
         prefetcher._executor.submit(lambda: None).result(timeout=5)
 
         cache = EncoderCache()
         cache.add_request("r1", [feat])
         prefetcher.claim_scheduled({"r1": [0]}, cache)
-        torch.testing.assert_close(cache.encoder_outputs["same"], torch.full((1, 2), 7.0))
+        torch.testing.assert_close(cache.encoder_outputs["same"], torch.full((4, 2), 7.0))
     finally:
         first_gate.set()
         prefetcher.close()
@@ -172,15 +178,15 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
             assert gate.wait(timeout=5)
         n = int(kwargs["pixel_values"].shape[0])
         encoded_count += n
-        return [torch.ones(1, 2) for _ in range(n)]
+        return [torch.ones(2, 2) for _ in range(n)]
 
     prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=64, max_retained_entries=16)
     try:
         # Enqueue 17 distinct features while the worker is blocked on the first audio feature.
-        first_req = SimpleNamespace(mm_features=[_mm_feature("h0", "audio", 2)])
+        first_req = _request("r0", _mm_feature("h0", "audio", 2))
         prefetcher.prefetch_request(first_req)
         assert started.wait(timeout=5)
-        burst_reqs = [SimpleNamespace(mm_features=[_mm_feature(f"h{i}", "image", 2)]) for i in range(1, 17)]
+        burst_reqs = [_request(f"r{i}", _mm_feature(f"h{i}", "image", 2)) for i in range(1, 17)]
         for req in burst_reqs:
             prefetcher.prefetch_request(req)
 
@@ -205,16 +211,16 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
         # Out-of-order completion: an unfinished oldest entry does not block eviction of finished newer entries.
         prefetcher.clear()
         for i in range(15):
-            prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature(f"img-{i}", "image", 2)]))
+            prefetcher.prefetch_request(_request(f"r{i}", _mm_feature(f"img-{i}", "image", 2)))
         prefetcher._executor.submit(lambda: None).result(timeout=5)
         started.clear()
         gate.clear()
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature("blocked", "audio", 2)]))
+        prefetcher.prefetch_request(_request("blocked", _mm_feature("blocked", "audio", 2)))
         assert started.wait(timeout=5)
         with prefetcher._lock:
             prefetcher._entries.move_to_end("blocked", last=False)
         # Cache is at 16 with oldest entry unfinished and 15 newer entries done; enqueueing evicts a done entry.
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature("fresh", "image", 2)]))
+        prefetcher.prefetch_request(_request("fresh", _mm_feature("fresh", "image", 2)))
         assert len(prefetcher._entries) == 16
         assert (
             "blocked" in prefetcher._entries and "fresh" in prefetcher._entries and "img-0" not in prefetcher._entries
@@ -233,13 +239,13 @@ def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(
         return [torch.ones(tokens, 2)]
 
     cache = EncoderCache()
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8)
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=10)
     video = _mm_feature("v", "video")
     audio = _mm_feature("a", "audio")
     positions = torch.arange(12)
     video.mm_position = PlaceholderRange(0, 12, is_embed=positions % 2 == 0)
     audio.mm_position = PlaceholderRange(0, 12, is_embed=(positions % 2 == 1) & (positions < 8))
-    request = SimpleNamespace(mm_features=[video, audio])
+    request = _request("av", video, audio)
     cache.add_request("av", request.mm_features)
 
     def submit_and_drain():
@@ -259,4 +265,157 @@ def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(
         submit_and_drain()
         assert calls[3:] == [("video", 6), ("audio", 4)]
     finally:
+        prefetcher.close()
+
+
+@pytest.mark.parametrize(("modality", "length"), [("audio", 4), ("image", 8), ("image", 2)])
+def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, length):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+
+    def encode(modality, kwargs, tokens):
+        started.set()
+        assert release.wait(timeout=5)
+        return [torch.ones(tokens, 2)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=16)
+    try:
+        prefetcher.prefetch_request(_request("first", _mm_feature("uuid")))
+        assert started.wait(timeout=5)
+        second = _request("second", _mm_feature("uuid", modality, length))
+        prefetcher.prefetch_request(second)
+        assert prefetcher.is_request_ready(second)
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        cache = EncoderCache()
+        cache.add_request("second", second.mm_features)
+        prefetcher.claim_scheduled({"second": [0]}, cache)
+        assert "uuid" not in cache.encoder_outputs
+    finally:
+        release.set()
+        prefetcher.close()
+
+
+@pytest.mark.parametrize("shape", [(3, 2), (4, 1, 2)])
+def test_prefetch_rejects_malformed_embedding(monkeypatch, shape):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    prefetcher = ExternalMMFeaturePrefetcher(lambda *_: [torch.ones(shape)], "cpu", max_tokens_per_batch=8)
+    try:
+        request = _request("r", _mm_feature("x"))
+        prefetcher.prefetch_request(request)
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        cache = EncoderCache()
+        cache.add_request("r", request.mm_features)
+        prefetcher.claim_scheduled({"r": [0]}, cache)
+        assert not cache.encoder_outputs
+        assert not prefetcher._entries
+    finally:
+        prefetcher.close()
+
+
+def test_prefetch_isolates_rpcs_within_one_token_chunk(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    first, second, release_first, release_second = Event(), Event(), Event(), Event()
+    calls = []
+
+    def encode(modality, kwargs, tokens):
+        calls.append((list(kwargs), len(next(iter(kwargs.values()))), tokens))
+        if "pixel_values" in kwargs:
+            first.set()
+            assert release_first.wait(timeout=5)
+            return [torch.ones(tokens, 2)]
+        second.set()
+        assert release_second.wait(timeout=5)
+        raise EncoderRequestError("second RPC timed out")
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=16)
+    try:
+        a, b, c = (_mm_feature(k) for k in "abc")
+        for feature in (b, c):
+            feature.data = MultiModalKwargsItem({"image_embeds": feature.data["pixel_values"]})
+        prefetcher.prefetch_request(_request("r", a, b, c))
+        assert first.wait(timeout=5)
+        assert not prefetcher._entries["b"].future.running()
+        cache = EncoderCache()
+        cache.add_request("r", [a, b, c])
+        prefetcher.claim_scheduled({"r": [1]}, cache)
+        assert not cache.encoder_outputs
+        release_first.set()
+        assert second.wait(timeout=5)
+        assert prefetcher.is_request_ready(_request("other", a))
+        release_second.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        prefetcher.claim_scheduled({"r": [0, 2]}, cache)
+        assert calls == [(["pixel_values"], 1, 4), (["image_embeds"], 1, 4)]
+        assert set(cache.encoder_outputs) == {"a"}
+        torch.testing.assert_close(cache.encoder_outputs["a"], torch.ones(4, 2))
+    finally:
+        release_first.set()
+        release_second.set()
+        prefetcher.close()
+
+
+def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+    calls = []
+
+    def encode(modality, kwargs, tokens):
+        calls.append(tokens)
+        started.set()
+        assert release.wait(timeout=5)
+        return [torch.ones(tokens, 2)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4, max_retained_tokens=8)
+    try:
+        shared = _mm_feature("shared")
+        prefetcher.prefetch_request(_request("a", shared, _mm_feature("pending")))
+        assert started.wait(timeout=5)
+        prefetcher.prefetch_request(_request("b", shared, _mm_feature("overflow", length=1)))
+        assert set(prefetcher._entries) == {"shared", "pending"}
+        prefetcher.finish_requests({"a"})
+        assert set(prefetcher._entries) == {"shared"}
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert calls == [4]
+        prefetcher.prefetch_request(_request("c", _mm_feature("oversize", length=9)))
+        assert set(prefetcher._entries) == {"shared"}
+        prefetcher.finish_requests({"b"})
+        assert not prefetcher._entries
+        prefetcher.prefetch_request(_request("d", _mm_feature("new", length=8)))
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert calls == [4, 8]
+        prefetcher.prefetch_request(_request("e", _mm_feature("replacement")))
+        assert set(prefetcher._entries) == {"replacement"}
+    finally:
+        release.set()
+        prefetcher.close()
+
+
+def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    waiting, release = Event(), Event()
+    refs = []
+
+    def encode(modality, kwargs, tokens):
+        if modality == "audio":
+            waiting.set()
+            assert release.wait(timeout=5)
+        output = torch.ones(tokens, 2)
+        refs.append(weakref.ref(output))
+        return [output]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8)
+    try:
+        prefetcher.prefetch_request(_request("r", _mm_feature("image"), _mm_feature("audio", "audio")))
+        assert waiting.wait(timeout=5)
+        assert refs[0]() is not None
+        prefetcher.finish_requests({"r"})
+        assert refs[0]() is None
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert refs[1]() is None
+        assert not prefetcher._entries
+    finally:
+        release.set()
         prefetcher.close()

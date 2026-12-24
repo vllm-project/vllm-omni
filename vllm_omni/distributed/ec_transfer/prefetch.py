@@ -13,11 +13,22 @@ from typing import Any
 
 import torch
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import BatchedTensorInputs, MultiModalFeatureSpec
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
-from .errors import EncoderRequestError
+from .errors import EncoderBatchRejectedError, EncoderRequestError
 
 logger = init_logger(__name__)
+
+
+def validate_mm_embeddings(outputs: Sequence[torch.Tensor], rows: Sequence[int]) -> None:
+    """Validate a stateless RPC before publishing any of its results to the encoder cache."""
+    if len(outputs) != len(rows):
+        raise EncoderBatchRejectedError(f"Expected {len(rows)} embeddings, got {len(outputs)}")
+    for tensor, expected in zip(outputs, rows, strict=True):
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[0] != expected:
+            shape = getattr(tensor, "shape", None)
+            raise EncoderBatchRejectedError(f"Expected a 2D embedding with {expected} rows, got {shape}")
 
 
 @dataclass
@@ -26,7 +37,12 @@ class _PrefetchedFeature:
     modality: str
     data: Any
     num_tokens: int
-    future: Future[tuple[torch.Tensor, torch.Event | None]] = field(default_factory=Future)
+    owners: set[str]
+    future: Future[torch.Event | None] = field(default_factory=Future)
+    tensor: torch.Tensor | None = None
+
+    def matches(self, feature: MultiModalFeatureSpec) -> bool:
+        return self.modality == feature.modality and self.num_tokens == feature.mm_position.get_num_embeds()
 
 
 class ExternalMMFeaturePrefetcher:
@@ -45,20 +61,47 @@ class ExternalMMFeaturePrefetcher:
         *,
         max_tokens_per_batch: int,
         max_retained_entries: int = 512,
+        max_retained_tokens: int | None = None,
         thread_name_prefix: str = "ec-mm-prefetch",
     ) -> None:
         self._encode_fn = encode_fn
         self._device = torch.device(device)
         self._max_tokens_per_batch = max(1, int(max_tokens_per_batch))
         self._max_retained_entries = max(1, int(max_retained_entries))
+        self._max_retained_tokens = (
+            max_retained_tokens if max_retained_tokens is not None else self._max_tokens_per_batch
+        )
+        self._retained_tokens = 0
         self._lock = Lock()
         self._entries: OrderedDict[str, _PrefetchedFeature] = OrderedDict()
         self._cached_hashes: Container[str] = ()
-        self._queue: list[_PrefetchedFeature] = []
+        self._queue: dict[str, _PrefetchedFeature] = {}
         self._worker_scheduled = False
         self._closed = False
         self._stream = torch.Stream(device=self._device)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_name_prefix)
+
+    def _remove(self, entry: _PrefetchedFeature) -> None:
+        if self._entries.get(entry.mm_hash) is entry:
+            del self._entries[entry.mm_hash]
+            self._queue.pop(entry.mm_hash, None)
+            self._retained_tokens -= entry.num_tokens
+            entry.tensor = None
+            if entry.future.cancel():
+                entry.data = None
+
+    def _make_room(self, tokens: int) -> bool:
+        if tokens > self._max_retained_tokens:
+            return False
+        while (
+            len(self._entries) >= self._max_retained_entries
+            or self._retained_tokens + tokens > self._max_retained_tokens
+        ):
+            oldest = next((entry for entry in self._entries.values() if entry.future.done()), None)
+            if oldest is None:
+                return False
+            self._remove(oldest)
+        return True
 
     def prefetch_request(self, request: Any) -> None:
         """Submit uncached CPU multimodal features of *request* for background encoding."""
@@ -70,36 +113,30 @@ class ExternalMMFeaturePrefetcher:
                 return
             added = False
             for feature in mm_features:
-                if feature.data is None or feature.modality == "prompt_embeds":
-                    continue
                 mm_hash = feature.identifier
-                if mm_hash in self._cached_hashes:
+                if feature.modality == "prompt_embeds" or mm_hash in self._cached_hashes:
                     continue
-                if mm_hash in self._entries:
-                    self._entries.move_to_end(mm_hash)
+                existing = self._entries.get(mm_hash)
+                if existing is not None:
+                    if existing.matches(feature):
+                        existing.owners.add(request.request_id)
+                        self._entries.move_to_end(mm_hash)
                     continue
-                if len(self._entries) >= self._max_retained_entries:
-                    oldest = next((key for key, entry in self._entries.items() if entry.future.done()), None)
-                    if oldest is None:
-                        # All slots hold unfinished work; fall back to synchronous encoding.
-                        continue
-                    del self._entries[oldest]
                 num_tokens = feature.mm_position.get_num_embeds()
-                entry = _PrefetchedFeature(mm_hash, feature.modality, feature.data, num_tokens)
+                if feature.data is None or not self._make_room(num_tokens):
+                    continue
+                entry = _PrefetchedFeature(mm_hash, feature.modality, feature.data, num_tokens, {request.request_id})
                 self._entries[mm_hash] = entry
-                self._queue.append(entry)
+                self._retained_tokens += num_tokens
+                self._queue[mm_hash] = entry
                 added = True
             if added and not self._worker_scheduled:
                 try:
                     self._executor.submit(self._drain)
                     self._worker_scheduled = True
                 except (RuntimeError, OSError):
-                    for entry in self._queue:
-                        entry.future.cancel()
-                        entry.data = None
-                        if self._entries.get(entry.mm_hash) is entry:
-                            del self._entries[entry.mm_hash]
-                    self._queue.clear()
+                    for entry in list(self._queue.values()):
+                        self._remove(entry)
 
     def is_request_ready(self, request: Any) -> bool:
         """Return False while any prefetched feature of *request* is still running on E."""
@@ -111,7 +148,7 @@ class ExternalMMFeaturePrefetcher:
                 if feature.identifier in self._cached_hashes:
                     continue
                 entry = self._entries.get(feature.identifier)
-                if entry is not None and not entry.future.done():
+                if entry is not None and not entry.future.done() and entry.matches(feature):
                     return False
         return True
 
@@ -122,7 +159,7 @@ class ExternalMMFeaturePrefetcher:
                 if self._closed or not self._queue:
                     self._worker_scheduled = False
                     return
-                queued, self._queue = self._queue, []
+                queued, self._queue = self._queue.values(), {}
             by_modality: dict[str, list[_PrefetchedFeature]] = {}
             for entry in queued:
                 if not entry.future.cancelled():
@@ -147,41 +184,49 @@ class ExternalMMFeaturePrefetcher:
                         self._run_chunk(chunk)
 
     def _run_chunk(self, chunk: list[_PrefetchedFeature]) -> None:
-        active = [entry for entry in chunk if entry.future.set_running_or_notify_cancel()]
+        with self._lock:
+            pending = [entry for entry in chunk if not entry.future.cancelled()]
+            inputs = [(entry.modality, entry.data) for entry in pending]
+        offset = 0
+        try:
+            for _, size, kwargs in group_and_batch_mm_kwargs(inputs, device="cpu", pin_memory=False):
+                batch = pending[offset : offset + size]
+                offset += size
+                self._run_batch(batch, kwargs)
+        except Exception:  # noqa: BLE001
+            logger.warning("Failed to batch prefetched features, falling back to sync encoding", exc_info=True)
+            with self._lock:
+                for entry in pending[offset:]:
+                    self._remove(entry)
+
+    def _run_batch(self, batch: list[_PrefetchedFeature], kwargs: BatchedTensorInputs) -> None:
+        active = [entry for entry in batch if entry.future.set_running_or_notify_cancel()]
         if not active:
             return
         try:
-            batches = list(
-                group_and_batch_mm_kwargs(
-                    [(entry.modality, entry.data) for entry in active], device="cpu", pin_memory=False
-                )
-            )
-            outputs: list[torch.Tensor] = []
-            offset = 0
+            if len(active) != len(batch):
+                inputs = [(entry.modality, entry.data) for entry in active]
+                _, _, kwargs = next(group_and_batch_mm_kwargs(inputs, device="cpu", pin_memory=False))
+            rows = [entry.num_tokens for entry in active]
             with self._stream:
-                for batch_modality, num_items, mm_kwargs_batch in batches:
-                    batch_tokens = sum(entry.num_tokens for entry in active[offset : offset + num_items])
-                    offset += num_items
-                    batch_out = list(self._encode_fn(batch_modality, mm_kwargs_batch, batch_tokens))
-                    if len(batch_out) != num_items:
-                        raise EncoderRequestError(
-                            f"Encoder returned {len(batch_out)} embeddings for {num_items} {batch_modality} items"
-                        )
-                    outputs.extend(batch_out)
+                outputs = self._encode_fn(active[0].modality, kwargs, sum(rows))
+                validate_mm_embeddings(outputs, rows)
                 ready = self._stream.record_event()
         except Exception as exc:  # noqa: BLE001
+            if not isinstance(exc, EncoderRequestError):
+                logger.warning("External encoder prefetch failed, falling back to sync encoding", exc_info=True)
             with self._lock:
                 for entry in active:
                     entry.data = None
-                    if self._entries.get(entry.mm_hash) is entry:
-                        del self._entries[entry.mm_hash]
-            for entry in active:
-                if not entry.future.done():
-                    entry.future.set_exception(exc)
+                    self._remove(entry)
+                    entry.future.set_result(None)
             return
-        for entry, tensor in zip(active, outputs, strict=True):
-            entry.data = None
-            entry.future.set_result((tensor, ready))
+        with self._lock:
+            for entry, tensor in zip(active, outputs, strict=True):
+                entry.data = None
+                if self._entries.get(entry.mm_hash) is entry:
+                    entry.tensor = tensor
+                entry.future.set_result(ready)
 
     def claim_scheduled(self, scheduled_encoder_inputs: dict[str, list[int]], encoder_cache: Any) -> None:
         """Populate ``encoder_cache.encoder_outputs`` from prefetched futures before sync fallback."""
@@ -197,57 +242,51 @@ class ExternalMMFeaturePrefetcher:
                     entry = self._entries.get(mm_hash)
                     if entry is None:
                         continue
-                    if mm_hash in encoder_cache.encoder_outputs:
-                        del self._entries[mm_hash]
-                        if entry.future.cancel():
-                            entry.data = None
-                        continue
-                    if entry.future.cancelled() or entry.future.cancel():
-                        del self._entries[mm_hash]
-                        # Cancelled before starting; sync execute_mm_encoder will batch it directly.
-                        entry.data = None
+                    if (
+                        mm_hash in encoder_cache.encoder_outputs
+                        or not entry.matches(features[index])
+                        or entry.future.cancel()
+                    ):
+                        self._remove(entry)
                         continue
                     entries_to_claim[mm_hash] = entry
 
         for mm_hash, entry in entries_to_claim.items():
-            try:
-                tensor, ready = entry.future.result()
-            except EncoderRequestError:
-                # Let ExternalEncoderModelState retry/split and record request-local errors cleanly.
-                continue
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "External encoder prefetch failed for %s; falling back to sync encode",
-                    mm_hash,
-                    exc_info=True,
-                )
+            ready = entry.future.result()
+            tensor = entry.tensor
+            if tensor is None:
                 continue
             if ready is not None:
                 ready.wait()
             if tensor.device.type != "cpu":
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
             with self._lock:
-                encoder_cache.encoder_outputs[mm_hash] = tensor
-                self._entries.pop(mm_hash, None)
+                if self._entries.get(mm_hash) is entry:
+                    encoder_cache.encoder_outputs[mm_hash] = tensor
+                    self._remove(entry)
+
+    def finish_requests(self, request_ids: set[str]) -> None:
+        """Release unclaimed features when their last request finishes or aborts."""
+        with self._lock:
+            for entry in list(self._entries.values()):
+                entry.owners.difference_update(request_ids)
+                if not entry.owners:
+                    self._remove(entry)
 
     def discard_hashes(self, mm_hashes: Iterable[str]) -> None:
         with self._lock:
             for mm_hash in mm_hashes:
-                entry = self._entries.pop(mm_hash, None)
-                if entry is not None and entry.future.cancel():
-                    entry.data = None
+                entry = self._entries.get(mm_hash)
+                if entry is not None:
+                    self._remove(entry)
 
     def _clear_entries(self, *, close: bool = False) -> None:
         with self._lock:
             if close:
                 self._closed = True
                 self._cached_hashes = ()
-            entries = list(self._entries.values())
-            self._entries.clear()
-            self._queue.clear()
-        for entry in entries:
-            if entry.future.cancel():
-                entry.data = None
+            for entry in list(self._entries.values()):
+                self._remove(entry)
 
     def clear(self) -> None:
         self._clear_entries()

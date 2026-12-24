@@ -119,11 +119,19 @@ before joining its workers, stopping the managed E and freeing IPC memory.
 The [Qwen3-Omni stateless encoder](../serving/full_duplex_api.md#run-a-separate-qwen3-omni-encoder)
 groups inputs by modality and charges each item for its embedding rows. For
 interleaved audio and video, each modality counts only its own positions.
-The prefetcher checks membership in a live view of the worker's encoder
-cache keys. A claimed feature stays visible until its result enters the
-cache. Eviction and reset make the key eligible for prefetch again.
-Each successful synchronous RPC populates that cache immediately, so rows using
-its embeddings can complete even if a later modality times out.
+The generic producer splits a batched 3D tensor into one 2D view per item.
+The worker checks the item count, rank and expected embedding rows before
+publishing each RPC. A later timeout leaves earlier successful RPCs usable,
+even when different fields split a single modality into multiple RPCs.
+
+The prefetcher skips resident encoder cache keys. It shares a pending result
+only when the identifier, modality and embedding count match. Queued, running
+and completed unclaimed features share a token budget equal to the scheduler's
+`encoder_cache_size`, with a separate limit of 512 entries. When a feature
+cannot fit after evicting completed entries, the worker encodes it synchronously.
+Finishing or aborting the last request releases its unclaimed features.
+A claimed feature stays visible until its result enters the cache. Eviction
+and reset make the key eligible for prefetch again.
 
 Ordinary multimodal chat requests can share a duplex Thinker. Each chat
 multimodal batch reserves E's full token budget so it runs alone in an encoder

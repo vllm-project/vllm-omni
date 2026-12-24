@@ -10,9 +10,9 @@ from typing import Any
 from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.prefetch import validate_mm_embeddings
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
@@ -80,8 +80,11 @@ class ExternalEncoderModelState(OmniModelState):
             self._missing_cache_keys = None
             if prefetcher is not None:
                 prefetcher.clear()
-        elif prefetcher is not None and scheduler_output.free_encoder_mm_hashes:
-            prefetcher.discard_hashes(scheduler_output.free_encoder_mm_hashes)
+        elif prefetcher is not None:
+            if scheduler_output.finished_req_ids:
+                prefetcher.finish_requests(scheduler_output.finished_req_ids)
+            if scheduler_output.free_encoder_mm_hashes:
+                prefetcher.discard_hashes(scheduler_output.free_encoder_mm_hashes)
 
         missing = self._missing_cache_keys
         if not missing:
@@ -196,9 +199,9 @@ class ExternalEncoderModelState(OmniModelState):
                 [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
             ):
                 batch_hashes = ordered_hashes[offset : offset + num_items]
-                batch_tokens = sum(hash_to_tokens[key] for key in batch_hashes)
-                batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=batch_tokens)
-                sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
+                rows = [hash_to_tokens[key] for key in batch_hashes]
+                batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=sum(rows))
+                validate_mm_embeddings(batch_outputs, rows)
                 self.encoder_cache.encoder_outputs.update(zip(batch_hashes, batch_outputs, strict=True))
                 if client.prefetcher is not None:
                     client.prefetcher.discard_hashes(batch_hashes)

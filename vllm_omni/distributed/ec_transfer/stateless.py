@@ -199,11 +199,13 @@ class StatelessEncoderClient:
                 max_batch_tokens = parse_encoder_int(
                     extra, "duplex_encoder_prefetch_batch_tokens", spec.default_prefetch_batch_tokens
                 )
+                scheduler = getattr(vllm_config, "scheduler_config", None)
                 # Capture only the underlying client so the finalizer never retains ``self``.
                 self.prefetcher = ExternalMMFeaturePrefetcher(
                     partial(_encode_mm_inputs_via_client, client, early=True),
                     self.device,
                     max_tokens_per_batch=max_batch_tokens,
+                    max_retained_tokens=getattr(scheduler, "encoder_cache_size", None),
                 )
                 client.register_teardown(self.prefetcher.close)
         except Exception:
@@ -287,7 +289,10 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
                     inputs[key] = value
                 else:
                     inputs[key] = tree_map_only(torch.Tensor, _to_device, value)
-            return target_cls.embed_multimodal(self, **inputs)
+            outputs = target_cls.embed_multimodal(self, **inputs)
+            if isinstance(outputs, torch.Tensor) and outputs.ndim == 3:
+                return outputs.unbind(0)
+            return outputs
 
         def load_weights(self, weights):
             if weight_prefixes:

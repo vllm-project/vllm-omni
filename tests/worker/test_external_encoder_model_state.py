@@ -241,8 +241,8 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     sync_img = replace(_image("sync"), mm_position=PlaceholderRange(offset=6, length=10))
     cache.add_request("r1", [prefetched_img, sync_img])
 
-    claimed_tensor = torch.full((1, 2), 3.0)
-    sync_tensor = torch.full((1, 2), 5.0)
+    claimed_tensor = torch.full((6, 2), 3.0)
+    sync_tensor = torch.full((10, 2), 5.0)
     calls = []
     client = Mock()
     client.prefetcher = Mock()
@@ -270,9 +270,11 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     client.prefetcher.discard_hashes.assert_called_once_with(["sync"])
     client.prefetcher.discard_hashes.reset_mock()
     step = SchedulerOutput.make_empty()
+    step.finished_req_ids = {"cancelled"}
     step.free_encoder_mm_hashes = ["prefetched"]
     state.get_request_lifecycle(step)
     client.prefetcher.discard_hashes.assert_called_once_with(["prefetched"])
+    client.prefetcher.finish_requests.assert_called_once_with({"cancelled"})
 
     step2 = SchedulerOutput.make_empty()
     step2.encoder_cache_epoch = state._encoder_cache_epoch + 1
@@ -322,3 +324,19 @@ def test_stateless_sync_counts_interleaved_embeddings(state):
         ("video", 6),
     ]
     assert state.encoder_cache.encoder_outputs["video"].shape == (6, 2)
+
+
+@pytest.mark.parametrize("shape", [(2, 2), (1, 1, 2)])
+def test_stateless_invalid_embedding_is_request_local(state, shape):
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.return_value = [torch.ones(shape)]
+    state._external_encoder_client = client
+    state.encoder_cache.add_request("image", [_image("bad")])
+    state.encoder_cache.add_request("text", [])
+    batch = _batch("image", "text")
+    state.prepare_inputs_embeds({"image": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    mask, reasons = state.get_request_errors()
+    assert mask.tolist() == [True, False]
+    assert "embedding" in reasons["image"]
+    assert not state.encoder_cache.encoder_outputs
