@@ -9,12 +9,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.model_executor.models.cosyvoice3.code2wav_core import packed_dit
+
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _compiled_estimator(monkeypatch, flow_graph):
-    from vllm_omni.model_executor.models.cosyvoice3.code2wav_core import packed_dit
-
     monkeypatch.setattr(packed_dit, "cosyvoice3_packed_attention_backend", lambda: "fa2")
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: None)
     monkeypatch.setenv("COSYVOICE3_FLOW_GRAPH", "1" if flow_graph else "0")
@@ -63,7 +63,6 @@ def test_packed_flow_releases_without_cyclic_gc(monkeypatch, flow_graph):
 
 def test_packed_flow_passes_estimator_to_both_solves(monkeypatch):
     """Exercise the compiled call convention with a CPU vector field and real Euler steps."""
-    from vllm_omni.model_executor.models.cosyvoice3.code2wav_core import packed_dit
 
     def vector_field(self, x, mu, *args):
         assert self is estimator

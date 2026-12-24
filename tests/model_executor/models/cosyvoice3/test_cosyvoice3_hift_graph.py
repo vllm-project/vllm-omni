@@ -72,3 +72,17 @@ def test_hift_graph_preserves_current_and_previous_request(finalize):
     expected = hift._decode_eager(mel, source, finalize=finalize)
     assert torch.equal(actual, expected)
     assert len(hift._decode_graphs.graphs) == 1
+
+    hift_ref = weakref.ref(hift)
+    runner_ref = weakref.ref(hift._decode_graphs)
+    graph_ref = weakref.ref(next(iter(hift._decode_graphs.graphs.values())).graph)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del hift
+        assert hift_ref() is None
+        assert runner_ref() is None
+        assert graph_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()

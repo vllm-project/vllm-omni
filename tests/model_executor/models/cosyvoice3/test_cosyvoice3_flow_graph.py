@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -53,7 +56,7 @@ def test_flow_graph_replay_matches_eager_solve(monkeypatch, streaming, backend, 
         model.hift.upsample_rates = [1]
         model.hift.istft_params = {"hop_len": 1}
 
-    def run(items, graph):
+    def run(model, items, graph):
         estimator = getattr(model, "_packed_estimator", None)
         runner = None if estimator is None else estimator.graph_runner
         if estimator is not None and not graph:
@@ -77,19 +80,33 @@ def test_flow_graph_replay_matches_eager_solve(monkeypatch, streaming, backend, 
     # its existing tolerance (and FA3's) separate from the tighter FA2 check.
     # Neither tolerance is an end-to-end audio quality guarantee.
     rtol, atol = (1e-2, 2e-2) if backend == "fa2" else (5e-2, 5e-2)
-    run(batches[0], graph=False)  # compile
+    run(model, batches[0], graph=False)  # compile
     for items in batches:
-        actual = [output.clone() for output in run(items, graph=True)]
-        replayed = run(items, graph=True)
+        actual = [output.clone() for output in run(model, items, graph=True)]
+        replayed = run(model, items, graph=True)
         for output, replay in zip(actual, replayed):
             torch.testing.assert_close(output, replay, rtol=0, atol=0)
-        expected = run(items, graph=False)
+        expected = run(model, items, graph=False)
         for output, reference in zip(actual, expected):
             torch.testing.assert_close(output, reference, rtol=rtol, atol=atol)
             assert (output - reference).float().norm() <= 1e-2 * reference.float().norm()
     assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
     runner = model._packed_estimator.graph_runner
     assert len(runner.graphs) == 1
+
+    estimator_ref = weakref.ref(model._packed_estimator)
+    runner_ref = weakref.ref(runner)
+    graph_ref = weakref.ref(next(iter(runner.graphs.values())).graph)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del runner, model
+        assert estimator_ref() is None
+        assert runner_ref() is None
+        assert graph_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
