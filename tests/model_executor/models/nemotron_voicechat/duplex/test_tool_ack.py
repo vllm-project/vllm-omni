@@ -547,6 +547,28 @@ def test_next_ack_starts_after_a_completed_phrase_leaves_only_pads() -> None:
     assert "call_a" in session["nvc_outstanding_tool_calls"]
 
 
+@pytest.mark.parametrize("played", [0, 1, 15, 16, 17, 63, 64])
+def test_result_after_last_ack_word_preserves_only_unplayed_finish_frames(played: int) -> None:
+    session = _sampler_session({"call": [101, 102, *([12] * 64)]})
+    model = _sampler_model(session)
+    assert _sample_text(model) == 101
+    assert _sample_text(model) == 102
+    for _ in range(played):
+        assert _sample_text(model) == 12
+
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [99]}],
+    }
+    model._sync_tool_ack(session, runtime)
+    for _ in range(max(0, 16 - played)):
+        model._sync_forced_function_response(session, runtime)
+        assert "forced_function_token" not in session
+        assert _sample_text(model) == 12
+    model._sync_forced_function_response(session, runtime)
+    assert session["forced_function_token"] == 99
+
+
 def test_result_arriving_mid_ack_hands_the_text_channel_to_the_answer() -> None:
     plugin = _plugin()
     plugin._tokenizers = {"tok": (None, _Tokenizer())}

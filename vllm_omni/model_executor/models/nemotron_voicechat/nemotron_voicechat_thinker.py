@@ -740,6 +740,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         if isinstance(queue, list) and any(token != pad_id for token in queue):
                             session["nvc_speaking_call"] = call_id
                             session["nvc_speaking_pad"] = pad_id
+                            session["nvc_ack_finish_pads"] = _ACK_FINISH_PAD_FRAMES
                             sampled[row_idx] = queue.pop(0)
                             spoken_ack = True
                             break
@@ -747,6 +748,8 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         for call_id in order:
                             queue = queues.get(call_id)
                             if isinstance(queue, list) and queue:
+                                if call_id == session.get("nvc_speaking_call") and session.get("nvc_ack_finish_pads"):
+                                    session["nvc_ack_finish_pads"] -= 1
                                 sampled[row_idx] = queue.pop(0)
                                 spoken_ack = True
                                 break
@@ -1212,6 +1215,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 remainder = queues.pop(call_id, None)
                 if session.get("nvc_speaking_call") == call_id:
                     session.pop("nvc_speaking_call")
+                    finish_pads = session.pop("nvc_ack_finish_pads", 0)
                     if runtime_config.get("nvc_function_response_generation", 0) > session.get(
                         "function_response_generation", 0
                     ):
@@ -1221,8 +1225,11 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         words = len(remainder)
                         while words and remainder[words - 1] == session.get("nvc_speaking_pad"):
                             words -= 1
-                        if words:
-                            finishing = remainder[: words + _ACK_FINISH_PAD_FRAMES]
+                        # The talker can still be voicing the ACK after its
+                        # last text token. Preserve the same tail on either
+                        # side of that boundary, crediting PADs already sent.
+                        if words or finish_pads:
+                            finishing = remainder[: words + finish_pads]
                             session["nvc_finishing_ack"] = finishing
                             del remainder[: len(finishing)]
                         session["nvc_result_pacing_budget"] = min(len(remainder), _ACK_RESULT_PACING_FRAMES)
