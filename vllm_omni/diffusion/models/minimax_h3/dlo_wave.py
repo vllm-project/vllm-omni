@@ -28,8 +28,6 @@ class DLOWave:
         try:
             yield
         except Exception as exc:
-            # A rejected checkpoint already reached every rank. A second vote
-            # would wait for peers that have left the wave.
             if not self._in_checkpoint:
                 self.check("failed", error=exc)
             raise

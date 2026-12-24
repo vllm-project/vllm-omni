@@ -535,11 +535,13 @@ AllGather DP multi-concurrency requires:
 MiniMax-H3 can run independent requests when each DP rank owns its DiT
 replica, text encoding and media processing. In that layout, conditioning
 stays local. The scheduler groups requests by DiT partition and continuation
-windows. The workers compare the resolved sampling plans on the CPU group
-and agree before each model evaluation, including a Heun correction, and
-before returning. If a worker rejects an input, peers receive a retry error
-without the failing request's details. Shared conditioning or a multi-rank
-DiT replica limits a wave to one request.
+windows. A request runs alone when the scheduler would need to consume a
+connector payload to identify its partition or windows. The workers compare
+resolved sampling plans on the CPU group and agree before each model
+evaluation, including a Heun correction, and before returning. If a worker
+rejects an input, all ranks exit the wave together. Peers receive a retry
+error without the failing request's details. Shared conditioning or a
+multi-rank DiT replica limits a wave to one request.
 
 For DLO stage payloads with CFG and pipeline parallel sizes of one, the worker
 identifies the DP rank that owns each request and the ranks that repeat it.

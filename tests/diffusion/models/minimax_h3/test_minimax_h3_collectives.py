@@ -211,7 +211,6 @@ def _check_rank_local_dp(rank, world, model_path, device):
         fail = False
 
         def forward(self, *, x, audio_x, img_pos_info, audio_pos_info, **kwargs):
-            # Every evaluation must reach the same weight collective on both ranks.
             dist.all_reduce(torch.ones(1, device=device), group=world.device_group)
             self.calls += 1
             velocity = float("nan") if self.fail else 0

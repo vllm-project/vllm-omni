@@ -85,7 +85,6 @@ def get_minimax_h3_pre_process_func(
         if not combined and not (extra.get("long_video") or extra.get("long_video_mode") == "continuation"):
             return None
 
-        # Never read a single-consumer connector to build the scheduling key.
         task = extra.get("task")
         header = None
         if local_media:
