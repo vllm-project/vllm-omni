@@ -1673,7 +1673,14 @@ class DistStageRuntime(StageRuntime):
         self._validate_single_stage_mode_replica_constraints()
         if not getattr(self, "_deployment_id", None):
             self._deployment_id = _uuid.uuid4().hex
-        stage_plans = super()._prepare_stage_plans()
+        # Resolve the head-owned policy before common environment preparation
+        # fills in a default and before any local stages can be launched.
+        self._enable_head_owned_spawn()
+        try:
+            stage_plans = super()._prepare_stage_plans()
+        except Exception:
+            self._cleanup_distributed_infra()
+            raise
         if all(replica.launch_mode == "remote" for plan in stage_plans for replica in plan.replicas):
             logger.info("All stage replicas are remote; running only the frontend (API server + orchestrator)")
         return stage_plans
@@ -1833,12 +1840,6 @@ class DistStageRuntime(StageRuntime):
             raise ValueError(
                 "AsyncOmniEngine single_stage_mode requires both omni_master_address and omni_master_port to be set."
             )
-
-        # This head reserves TCP route sockets across local stage launches.
-        # Forked stage children inherit those sockets and can make the head's
-        # later bind fail with EADDRINUSE. Keep all head-owned launch paths,
-        # including the upstream CoreEngineProcManager path, on spawn.
-        self._enable_head_owned_spawn()
 
         from vllm_omni.distributed.omni_coordinator import OmniCoordinatorRuntime
 

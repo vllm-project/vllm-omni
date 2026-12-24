@@ -24,7 +24,6 @@ import zmq
 import zmq.asyncio
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_open_zmq_ipc_path, zmq_socket_ctx
-from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.utils import (
     CoreEngine,
@@ -46,9 +45,8 @@ from vllm_omni.distributed.omni_connectors.utils.serialization import (
 )
 from vllm_omni.distributed.omni_coordinator import OmniCoordClientForStage
 from vllm_omni.engine.stage_init_deadline import wait_for_engine_startup_with_deadline
-from vllm_omni.engine.stage_init_utils import set_death_signal
+from vllm_omni.engine.stage_init_utils import get_stage_mp_context, set_death_signal
 from vllm_omni.errors import client_error_metadata
-from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.utils import diffusion_exception_metrics
 from vllm_omni.outputs import OmniRequestOutput
@@ -884,8 +882,7 @@ class StageDiffusionProcManager:
             outputs=[get_open_zmq_ipc_path()],
         )
 
-        ctx = get_mp_context()
-        ensure_fork_resource_tracker(ctx)
+        ctx = get_stage_mp_context()
         from vllm_omni.distributed.weight_sharing.runtime import CONFIG_KEY
         from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
 
@@ -941,8 +938,7 @@ class StageDiffusionProcManager:
         """Launch a headless diffusion backend that connects to head-owned sockets."""
         self = cls.__new__(cls)
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
-        ctx = get_mp_context()
-        ensure_fork_resource_tracker(ctx)
+        ctx = get_stage_mp_context()
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,
             name="StageDiffusionProc",

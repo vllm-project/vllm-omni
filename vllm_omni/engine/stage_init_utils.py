@@ -23,6 +23,7 @@ import warnings
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
+from multiprocessing import resource_tracker
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -36,6 +37,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.usage.usage_lib import UsageContext
+from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.executor import Executor
 
@@ -811,6 +813,14 @@ def extract_stage_metadata_from_omni_stage_config(
         async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
         mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
     )
+
+
+def get_stage_mp_context() -> Any:
+    """Resolve the upstream policy and share one tracker across forked stages."""
+    context = get_mp_context()
+    if context.get_start_method() == "fork":
+        resource_tracker.ensure_running()
+    return context
 
 
 def prepare_engine_environment() -> None:

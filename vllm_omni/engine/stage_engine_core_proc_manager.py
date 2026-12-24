@@ -29,13 +29,12 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils import numa_utils
-from vllm.utils.system_utils import get_mp_context
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.utils import shutdown
 
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
-from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
+from vllm_omni.engine.stage_init_utils import get_stage_mp_context
 
 logger = init_logger(__name__)
 
@@ -91,8 +90,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         # subprocesses alive and hangs interpreter exit until the job timeout.
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
 
-        context = get_mp_context()
-        ensure_fork_resource_tracker(context)
+        context = get_stage_mp_context()
         common_kwargs: dict[str, object] = {
             "vllm_config": vllm_config,
             "local_client": local_client,

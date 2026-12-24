@@ -310,6 +310,25 @@ def test_real_fa4_custom_op_unequal_value_dimension_schema(noncontiguous):
 
 @pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
+def test_real_hopper_flash_attention_fullgraph_lazy_discovery():
+    """Backend discovery inside a compiled forward must not break fullgraph."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Requires Hopper")
+    if not fa.HAS_FLASH_ATTN:
+        pytest.skip("Requires FlashAttention")
+
+    impl = FlashAttentionImpl(num_heads=2, head_size=64, softmax_scale=64**-0.5)
+    query = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+    fa._initialize_flash_attention.cache_clear()
+    try:
+        compiled = torch.compile(impl.forward_cuda, fullgraph=True)
+        torch.testing.assert_close(compiled(query, query, query), impl.forward_cuda(query, query, query))
+    finally:
+        fa._initialize_flash_attention.cache_clear()
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("kv_heads", [1, 2, 4])
 @pytest.mark.parametrize("head_size", [64, 128])
 @torch.inference_mode()

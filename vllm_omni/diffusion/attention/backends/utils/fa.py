@@ -244,12 +244,15 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+@torch.compiler.assume_constant_result
 def dense_flash_attn_func_for(dtype: torch.dtype) -> FlashAttnFn | None:
     """Dense FlashAttention callable for ``dtype``, if one should be used.
 
     Prefers the optional Hopper ``fa3-fwd`` dense binding for non-FP16 inputs.
     FP16 falls through so the caller can use vLLM varlen (#9100); ``fa3-fwd``
-    0.0.3 ships with FP16 kernels disabled.
+    0.0.3 ships with FP16 kernels disabled. The cached backend selection is
+    process-local and fixed for each dtype; keep its optional imports out of
+    the compiled forward graph.
     """
     bindings = _initialize_flash_attention()
     optional_dense = bindings.optional_fa3_fwd_dense_func

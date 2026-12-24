@@ -8,7 +8,7 @@ import textwrap
 
 import pytest
 
-from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
+from vllm_omni.engine import stage_init_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -21,13 +21,18 @@ class _Context:
         return self.method
 
 
-def test_tracker_helper_only_initializes_effective_fork(monkeypatch):
+def test_stage_mp_context_only_initializes_tracker_for_effective_fork(monkeypatch):
     calls = []
-    monkeypatch.setattr("multiprocessing.resource_tracker.ensure_running", lambda: calls.append(True))
-    ensure_fork_resource_tracker(_Context("spawn"))
+    monkeypatch.setattr(stage_init_utils.resource_tracker, "ensure_running", lambda: calls.append(True))
+    spawn_context = _Context("spawn")
+    monkeypatch.setattr(stage_init_utils, "get_mp_context", lambda: spawn_context)
+    assert stage_init_utils.get_stage_mp_context() is spawn_context
     assert calls == []
-    ensure_fork_resource_tracker(_Context("fork"))
-    assert calls == [True]
+    fork_context = _Context("fork")
+    monkeypatch.setattr(stage_init_utils, "get_mp_context", lambda: fork_context)
+    assert stage_init_utils.get_stage_mp_context() is fork_context
+    assert stage_init_utils.get_stage_mp_context() is fork_context
+    assert calls == [True, True]
 
 
 def _run_sibling_probe(initialise_tracker: bool) -> subprocess.CompletedProcess[str]:
@@ -41,18 +46,28 @@ def _run_sibling_probe(initialise_tracker: bool) -> subprocess.CompletedProcess[
             rt.ensure_running()
         name = 'omni_test_' + str(os.getpid()) + '_' + str(time.monotonic_ns())
         ready_r, ready_w = os.pipe()
+        done_r, done_w = os.pipe()
         producer = os.fork()
         if producer == 0:
             os.close(ready_r)
+            os.close(done_w)
             shm = shared_memory.SharedMemory(name=name, create=True, size=8)
             shm.close()
-            os.write(ready_w, b'1'); os.close(ready_w); os._exit(0)
+            os.write(ready_w, b'1'); os.close(ready_w)
+            assert os.read(done_r, 1) == b'1'
+            os.close(done_r); os._exit(0)
+        os.close(done_r)
         os.close(ready_w); os.read(ready_r, 1); os.close(ready_r)
         consumer = os.fork()
         if consumer == 0:
+            os.close(done_w)
             shm = shared_memory.SharedMemory(name=name)
             shm.close(); shm.unlink(); os._exit(0)
-        os.waitpid(producer, 0); os.waitpid(consumer, 0)
+        _, consumer_status = os.waitpid(consumer, 0)
+        os.write(done_w, b'1'); os.close(done_w)
+        _, producer_status = os.waitpid(producer, 0)
+        assert os.waitstatus_to_exitcode(consumer_status) == 0
+        assert os.waitstatus_to_exitcode(producer_status) == 0
         """
     )
     return subprocess.run(

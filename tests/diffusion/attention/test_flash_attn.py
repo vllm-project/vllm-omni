@@ -11,7 +11,8 @@ This script tests two main scenarios:
 
 import os
 import sys
-from types import SimpleNamespace
+from dataclasses import replace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -31,6 +32,36 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 is_gpu = current_omni_platform.is_cuda_alike() or current_omni_platform.is_xpu()
 HAS_FLASH_ATTN = fa.HAS_FLASH_ATTN
 flash_attn_func = fa.flash_attn_func  # noqa: N813
+
+
+_TEST_BINDINGS: fa._FlashAttentionBindings | None = None
+
+
+def _get_test_bindings():
+    assert _TEST_BINDINGS is not None
+    return _TEST_BINDINGS
+
+
+def _patch_binding(monkeypatch, name, value):
+    bindings = replace(fa._initialize_flash_attention(), **{name: value})
+    monkeypatch.setattr(sys.modules[__name__], "_TEST_BINDINGS", bindings)
+    monkeypatch.setattr(fa, "_initialize_flash_attention", _get_test_bindings)
+
+
+_FA4_TEST_CALLS = []
+_AITER_TEST_CALLS = []
+
+
+def _fa4_test_kernel(query, key, value, **kwargs):
+    _FA4_TEST_CALLS.append(kwargs)
+    return query + value.mean()
+
+
+def _aiter_test_kernel(query, key, value, **kwargs):
+    os.stat(__file__)
+    _AITER_TEST_CALLS.append(kwargs)
+    padded = torch.cat([query + value.mean(), query.new_zeros((*query.shape[:-1], 8))], dim=-1)
+    return padded[..., : value.shape[-1]]
 
 
 @pytest.mark.cpu
@@ -61,14 +92,10 @@ def test_sparse_fa4_value_error_preserves_cause_and_configuration(monkeypatch, m
 
 
 def test_fa4_dense_dispatch_is_opaque_to_compile(monkeypatch):
-    calls = []
-
-    def kernel(query, key, value, **kwargs):
-        calls.append(kwargs)
-        return query + value.mean()
-
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", True)
-    monkeypatch.setattr(fa, "flash_attn_func", kernel)
+    _FA4_TEST_CALLS.clear()
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", True)
+    _patch_binding(monkeypatch, "flash_attn_func", _fa4_test_kernel)
+    monkeypatch.setattr(fa, "dense_flash_attn_func_for", lambda _dtype: True)
     impl = FlashAttentionImpl(2, 16, softmax_scale=0.25, causal=True)
     impl.fa_deterministic = True
     query = torch.randn(1, 5, 2, 16)
@@ -76,7 +103,31 @@ def test_fa4_dense_dispatch_is_opaque_to_compile(monkeypatch):
     expected = impl.forward_cuda(query, key, value)
     compiled = torch.compile(impl.forward_cuda, backend="eager", fullgraph=True, dynamic=True)
     torch.testing.assert_close(compiled(query, key, value), expected, rtol=0, atol=0)
-    assert calls == [dict(softmax_scale=0.25, causal=True, deterministic=True)] * 2
+    assert _FA4_TEST_CALLS == [dict(softmax_scale=0.25, causal=True, deterministic=True)] * 2
+
+
+@pytest.mark.cpu
+def test_missing_optional_fa3_does_not_break_fullgraph(monkeypatch):
+    monkeypatch.setattr(fa.current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(fa.current_omni_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(fa.current_omni_platform, "is_musa", lambda: False)
+    monkeypatch.setattr(fa, "_is_blackwell", lambda: False)
+    monkeypatch.setattr(fa, "_is_hopper", lambda: True)
+    monkeypatch.setitem(sys.modules, "fa3_fwd_interface", None)
+    fake_dispatcher = ModuleType("vllm.vllm_flash_attn")
+    setattr(fake_dispatcher, "flash_attn_varlen_func", lambda **_kwargs: None)
+    monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", fake_dispatcher)
+    fa._initialize_flash_attention.cache_clear()
+
+    def run(query):
+        assert fa.dense_flash_attn_func_for(query.dtype) is None
+        return query + 1
+
+    try:
+        compiled = torch.compile(run, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(torch.zeros(2, 2)), torch.ones(2, 2))
+    finally:
+        fa._initialize_flash_attention.cache_clear()
 
 
 @pytest.mark.cpu
@@ -94,21 +145,13 @@ def test_fa4_dense_fake_preserves_value_head_dimension():
 
 @pytest.mark.cpu
 def test_aiter_dense_dispatch_is_opaque_to_compile(monkeypatch):
-    calls = []
-
-    def kernel(query, key, value, **kwargs):
-        # AITER dispatch stats files (a Dynamo graph break) and returns a
-        # padded-head slice.
-        os.stat(__file__)
-        calls.append(kwargs)
-        padded = torch.cat([query + value.mean(), query.new_zeros((*query.shape[:-1], 8))], dim=-1)
-        return padded[..., : value.shape[-1]]
-
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "IS_AITER", True)
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", kernel)
+    _AITER_TEST_CALLS.clear()
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "IS_AITER", True)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", _aiter_test_kernel)
+    monkeypatch.setattr(fa, "dense_flash_attn_func_for", lambda _dtype: True)
     impl = FlashAttentionImpl(2, 16, softmax_scale=0.25, causal=False)
     query = torch.randn(1, 5, 2, 16)
     key, value = torch.randn(1, 7, 2, 16), torch.randn(1, 7, 2, 16)
@@ -116,7 +159,7 @@ def test_aiter_dense_dispatch_is_opaque_to_compile(monkeypatch):
     assert expected.is_contiguous()
     compiled = torch.compile(impl.forward_cuda, backend="eager", fullgraph=True, dynamic=True)
     torch.testing.assert_close(compiled(query, key, value), expected, rtol=0, atol=0)
-    assert calls == [dict(softmax_scale=0.25, causal=False)] * 2
+    assert _AITER_TEST_CALLS == [dict(softmax_scale=0.25, causal=False)] * 2
 
 
 @pytest.mark.cpu
@@ -144,12 +187,12 @@ def test_vllm_varlen_dense_fallback_is_opaque_to_compile(monkeypatch):
         torch._dynamo.graph_break()
         return 3
 
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "IS_AITER", False)
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", None)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", kernel)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "IS_AITER", False)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", None)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", kernel)
     monkeypatch.setattr(fa, "_is_vllm_flash_attn_varlen", lambda func: func is kernel)
     monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", untraceable_version)
     impl = FlashAttentionImpl(2, 16, softmax_scale=0.25, causal=True)
@@ -336,8 +379,8 @@ def test_bind_optional_fa3_fwd_dense_absent_on_hopper(monkeypatch):
 def test_dense_flash_attn_func_for_prefers_optional_except_fp16(monkeypatch):
     optional = object()
     generic = object()
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", optional)
-    monkeypatch.setattr(fa, "flash_attn_func", generic)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", optional)
+    _patch_binding(monkeypatch, "flash_attn_func", generic)
 
     assert fa.dense_flash_attn_func_for(torch.bfloat16) is optional
     assert fa.dense_flash_attn_func_for(torch.float16) is generic
@@ -354,11 +397,11 @@ def test_dense_unmasked_fp16_skips_optional_fa3_fwd(monkeypatch):
         captured.update(kwargs)
         return kwargs["q"].clone()
 
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", fail_if_called)
-    monkeypatch.setattr(fa, "flash_attn_func", None)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen)
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", fail_if_called)
+    _patch_binding(monkeypatch, "flash_attn_func", None)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
     monkeypatch.setattr(fa, "_is_vllm_flash_attn_varlen", lambda func: func is fake_varlen)
     monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", lambda requested=None: 3)
 
@@ -380,10 +423,10 @@ def test_dense_cuda_varlen_fallback_passes_resolved_fa_version(monkeypatch):
         captured.update(kwargs)
         return kwargs["q"].clone()
 
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", None)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen)
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", None)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
     monkeypatch.setattr(fa, "_is_vllm_flash_attn_varlen", lambda func: func is fake_varlen)
     monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", lambda requested=None: 3)
 
@@ -405,10 +448,10 @@ def test_dense_cuda_varlen_fallback_omits_fa_version_for_other_backends(monkeypa
         captured.update(kwargs)
         return kwargs["q"].clone()
 
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", None)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen)
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", None)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
     monkeypatch.setattr(fa, "_is_vllm_flash_attn_varlen", lambda _func: False)
 
     impl = FlashAttentionImpl(num_heads=2, head_size=8, softmax_scale=0.5, causal=False)
@@ -843,8 +886,8 @@ def test_varlen_masked_routing_by_role(monkeypatch):
         calls.append((q.shape[0], kwargs["cu_seqlens_q"], kwargs["cu_seqlens_k"]))
         return q
 
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen_func)
 
     batch_size, seq_len, num_heads, head_dim = 2, 4, 2, 8
     query = torch.randn(batch_size, seq_len, num_heads, head_dim)
@@ -880,12 +923,12 @@ def test_published_noop_mask_uses_dense_path(monkeypatch):
     def fail_varlen(*_args, **_kwargs):
         raise AssertionError("published no-op mask must not use varlen attention")
 
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "IS_AITER", False)
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", fake_dense_func)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fail_varlen)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "IS_AITER", False)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", fake_dense_func)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fail_varlen)
 
     impl = FlashAttentionImpl(num_heads=2, head_size=8, softmax_scale=0.5, causal=False)
     query = torch.randn(1, 4, 2, 8)
@@ -911,9 +954,9 @@ def test_piecewise_flash_attn_uses_varlen_fallback(monkeypatch):
         calls.append(kwargs)
         return q
 
-    monkeypatch.setattr(fa, "flash_attn_func", None)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "flash_attn_func", None)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen_func)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
 
     impl = FlashAttentionImpl(num_heads=4, num_kv_heads=2, head_size=4, softmax_scale=0.5, causal=False)
     query = torch.randn(1, 3, 4, 4)
@@ -940,8 +983,8 @@ def test_xpu_piecewise_spans_ignore_4d_mask(monkeypatch):
         calls.append((kwargs["max_seqlen_q"], kwargs["max_seqlen_k"], kwargs["causal"]))
         return q
 
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen_func)
 
     impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
     query = torch.randn(1, 6, 2, 4)
@@ -964,8 +1007,8 @@ def test_packed_varlen_metadata_bypasses_mask_unpadding(monkeypatch):
         calls.append((q.shape, k.shape, v.shape, kwargs))
         return q
 
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", fake_varlen_func)
 
     impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
     query = torch.randn(1, 8, 2, 4)
@@ -991,7 +1034,7 @@ def test_packed_varlen_metadata_bypasses_mask_unpadding(monkeypatch):
 
 @pytest.mark.cpu
 def test_packed_varlen_metadata_must_be_complete(monkeypatch):
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
     impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
     query = torch.randn(1, 8, 2, 4)
     metadata = AttentionMetadata(extra={"cu_seqlens_q": torch.tensor([0, 8], dtype=torch.int32)})
@@ -1244,12 +1287,12 @@ def rocm_contract(monkeypatch, mocker):
     query = torch.zeros(1, 8, 2, 4)
     dense = mocker.Mock(return_value=torch.zeros_like(query))
     packed = mocker.Mock(side_effect=lambda *args, **kwargs: torch.zeros_like(args[0] if args else kwargs["q"]))
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
-    monkeypatch.setattr(fa, "IS_AITER", True)
-    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
-    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
-    monkeypatch.setattr(fa, "flash_attn_func", dense)
-    monkeypatch.setattr(fa, "flash_attn_varlen_func", packed)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "IS_AITER", True)
+    _patch_binding(monkeypatch, "HAS_FLASH_ATTN", True)
+    _patch_binding(monkeypatch, "optional_fa3_fwd_dense_func", None)
+    _patch_binding(monkeypatch, "flash_attn_func", dense)
+    _patch_binding(monkeypatch, "flash_attn_varlen_func", packed)
     monkeypatch.setattr(fa, "validate_fa4_head_dims", lambda *_args: pytest.fail("ROCm must not validate FA4"))
     return _npu_impl(), query, dense, packed
 
@@ -1312,8 +1355,8 @@ def test_rocm_contract_unknown_mask_stays_runtime_dependent(rocm_contract, monke
 
 @pytest.mark.cpu
 def test_rocm_contract_requires_initialized_aiter(monkeypatch):
-    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
-    monkeypatch.setattr(fa, "IS_AITER", False)
+    _patch_binding(monkeypatch, "IS_FLASH_ATTN_4", False)
+    _patch_binding(monkeypatch, "IS_AITER", False)
     impl = _npu_impl()
     query = torch.zeros(1, 8, 2, 4)
     result = impl.resolve_execution_path(
