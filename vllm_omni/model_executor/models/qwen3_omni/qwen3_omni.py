@@ -238,6 +238,16 @@ class Qwen3OmniMoeForConditionalGeneration(
     # identical seeded Talker requests diverge with batch order or scheduling.
     get_mtp_seed = staticmethod(get_qwen3_omni_mtp_seed)
 
+    @classmethod
+    def get_external_encoder_spec(cls, model_stage: str | None = None):
+        if model_stage in (None, "thinker"):
+            return Qwen3OmniMoeThinkerForConditionalGeneration.external_encoder_spec
+        return None
+
+    @property
+    def uses_external_encoder(self) -> bool:
+        return self.model_stage == "thinker" and getattr(self.thinker, "uses_encoder_engine", False)
+
     def create_omni_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> OmniModelState:
@@ -247,31 +257,11 @@ class Qwen3OmniMoeForConditionalGeneration(
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
 
             return NPUQwen3OmniModelState(vllm_config, self, encoder_cache, device)
-        if self.model_stage == "thinker" and getattr(self.thinker, "uses_encoder_engine", False):
+        if self.uses_external_encoder:
             from vllm_omni.worker_v2.model_states.external_encoder import ExternalEncoderModelState
 
             return ExternalEncoderModelState(vllm_config, self, encoder_cache, device)
         return OmniModelState(vllm_config, self, encoder_cache, device)
-
-    def validate_weight_reload(self) -> None:
-        if self.model_stage == "thinker" and getattr(self.thinker, "uses_encoder_engine", False):
-            raise RuntimeError("Qwen3-Omni with a separate encoder requires a restart to reload weights")
-
-    def close(self) -> None:
-        if getattr(self, "thinker", None) is not None and hasattr(self.thinker, "close_encoder_adapter"):
-            self.thinker.close_encoder_adapter()
-
-    @property
-    def external_encoder_prefetcher(self):
-        if self.model_stage != "thinker" or not getattr(self.thinker, "uses_encoder_engine", False):
-            return None
-        adapter = self.thinker.get_encoder_adapter()
-        return None if adapter is None else adapter.prefetcher
-
-    def _encode_external_mm_inputs(self, modality: str, mm_kwargs: dict[str, Any]):
-        adapter = self.thinker.get_encoder_adapter()
-        assert adapter is not None
-        return adapter.encode_mm_inputs(modality, mm_kwargs)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -399,13 +389,6 @@ class Qwen3OmniMoeForConditionalGeneration(
                 # for talker/code2wav under runtime structural protocol checks.
                 for name in _THINKER_ENCODER_CUDAGRAPH_MEMBERS:
                     setattr(self, name, getattr(self.thinker, name))
-            if getattr(self.thinker, "uses_encoder_engine", False):
-                from .encoder_client import _parse_defer_seconds
-
-                self.input_defer_seconds = _parse_defer_seconds(getattr(vllm_config, "additional_config", None))
-                self.encode_external_mm_inputs = self._encode_external_mm_inputs
-                self.early_request_prefetch = self._early_request_prefetch
-                self.request_input_ready = self._request_input_ready
             self.tts_tokens = torch.tensor(
                 [[self.config.tts_bos_token_id, self.config.tts_eos_token_id, self.config.tts_pad_token_id]],
                 device=self._module_device(self.thinker),
@@ -803,15 +786,6 @@ class Qwen3OmniMoeForConditionalGeneration(
 
     def finalize_pooler_payload(self, payload: dict, *, multimodal_outputs: dict | None, idx: int) -> dict:
         return apply_speculative_payload(payload, multimodal_outputs, idx)
-
-    def _early_request_prefetch(self, request: Any) -> None:
-        prefetcher = self.external_encoder_prefetcher
-        if prefetcher is not None:
-            prefetcher.prefetch_request(request)
-
-    def _request_input_ready(self, request: Any) -> bool:
-        prefetcher = self.external_encoder_prefetcher
-        return True if prefetcher is None else prefetcher.is_request_ready(request)
 
     def embed_multimodal(self, **kwargs):
         """Delegate to active model for multimodal processing."""

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 import torch
@@ -20,9 +21,12 @@ from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 class ExternalEncoderModelState(OmniModelState):
     """Keep failed external encoder RPCs out of the shared embedding cache.
 
-    Works with any MRv2 model that delegates ``embed_multimodal`` or
-    ``encode_external_mm_inputs`` to an external ``EncoderClient`` and
-    optionally exposes ``external_encoder_prefetcher`` for background encoding.
+    For standard stateless ``SupportsMultiModal`` models that set
+    ``uses_external_encoder = True`` without a custom streaming runtime, this
+    state also owns the generic ``StatelessEncoderClient`` lifecycle (launching
+    or connecting to the encoder engine, background prefetch, exact token-count
+    forwarding, and teardown). Stateful models (such as MiniCPM-o) continue to
+    manage their own runtime while reusing the request-local error isolation.
     """
 
     _missing_cache_keys: set[str] | None = None
@@ -30,10 +34,46 @@ class ExternalEncoderModelState(OmniModelState):
     _recovery_idle = False
     _encoder_cache_epoch = 0
     _missing_input_reason = "Missing encoder input after an earlier failure"
+    _external_encoder_client: Any = None
+
+    def __init__(self, vllm_config, model, encoder_cache, device) -> None:
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self._external_encoder_client = None
+        if getattr(model, "uses_external_encoder", False) and not callable(
+            getattr(model, "early_input_prefetch", None)
+        ):
+            from vllm_omni.distributed.ec_transfer.stateless import (
+                StatelessEncoderClient,
+                resolve_external_encoder_spec,
+            )
+
+            spec = resolve_external_encoder_spec(model, getattr(model, "model_stage", None))
+            client = StatelessEncoderClient(vllm_config, spec, device=device)
+            self._external_encoder_client = client
+            model.external_encoder_client = client
+            inner = getattr(model, "model", None)
+            if inner is not None and inner is not model and getattr(inner, "uses_encoder_engine", False):
+                inner.external_encoder_client = client
+
+    @property
+    def external_encoder_client(self) -> Any:
+        return self._external_encoder_client
+
+    def _get_prefetcher(self) -> Any:
+        client = self._external_encoder_client
+        if client is not None:
+            return client.prefetcher
+        return getattr(self.model, "external_encoder_prefetcher", None)
+
+    def close(self) -> None:
+        client = self._external_encoder_client
+        self._external_encoder_client = None
+        if client is not None:
+            client.close()
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
         """Keep failed cache reservations until eviction, scanning only while referenced."""
-        prefetcher = getattr(self.model, "external_encoder_prefetcher", None)
+        prefetcher = self._get_prefetcher()
         if scheduler_output.encoder_cache_epoch != self._encoder_cache_epoch:
             self._encoder_cache_epoch = scheduler_output.encoder_cache_epoch
             self._missing_cache_keys = None
@@ -134,20 +174,37 @@ class ExternalEncoderModelState(OmniModelState):
 
     def execute_mm_encoder(self, scheduled_encoder_inputs: dict[str, list[int]]) -> None:
         """Send CPU multimodal batches directly to external encoders when supported."""
-        encode_external = getattr(self.model, "encode_external_mm_inputs", None)
-        if not callable(encode_external):
+        client = self._external_encoder_client
+        encode_external = None if client is not None else getattr(self.model, "encode_external_mm_inputs", None)
+        if client is None and not callable(encode_external):
             super().execute_mm_encoder(scheduled_encoder_inputs)
             return
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
         if not mm_kwargs:
             return
+        token_counts: list[int] = []
+        if client is not None:
+            for req_id, indices in scheduled_encoder_inputs.items():
+                features = self.encoder_cache.mm_features.get(req_id) or ()
+                for index in indices:
+                    if index < len(features) and features[index].data is not None:
+                        pos = getattr(features[index], "mm_position", None)
+                        token_counts.append(max(1, int(getattr(pos, "length", 1))))
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+        ordered_tokens = [token_counts[i] for i in order] if len(token_counts) == len(mm_kwargs) else None
         encoder_outputs: list[torch.Tensor] = []
+        offset = 0
         with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
             for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
                 [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
             ):
-                batch_outputs = encode_external(modality, mm_kwargs_batch)
+                if client is not None:
+                    batch_tokens = sum(ordered_tokens[offset : offset + num_items]) if ordered_tokens else None
+                    batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=batch_tokens)
+                else:
+                    assert callable(encode_external)
+                    batch_outputs = encode_external(modality, mm_kwargs_batch)
+                offset += num_items
                 sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
                 encoder_outputs.extend(batch_outputs)
         restored = [encoder_outputs[i] for i in np.argsort(order)]
@@ -162,7 +219,7 @@ class ExternalEncoderModelState(OmniModelState):
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
 
-        prefetcher = getattr(self.model, "external_encoder_prefetcher", None)
+        prefetcher = self._get_prefetcher()
         if prefetcher is not None and inputs:
             prefetcher.claim_scheduled(inputs, self.encoder_cache)
 

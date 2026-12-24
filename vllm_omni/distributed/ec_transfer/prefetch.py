@@ -184,14 +184,16 @@ class ExternalMMFeaturePrefetcher:
 
     def __init__(
         self,
-        encode_fn: Callable[[str, dict[str, Any]], Sequence[torch.Tensor]],
+        encode_fn: Callable[..., Sequence[torch.Tensor]],
         device: torch.device | str,
         *,
         max_tokens_per_batch: int = 3584,
         max_retained_entries: int = 512,
         thread_name_prefix: str = "ec-mm-prefetch",
+        pass_num_tokens: bool = False,
     ) -> None:
         self._encode_fn = encode_fn
+        self._pass_num_tokens = pass_num_tokens
         self._device = torch.device(device)
         self._max_tokens_per_batch = max(1, int(max_tokens_per_batch))
         self._max_retained_entries = max(16, int(max_retained_entries))
@@ -287,9 +289,15 @@ class ExternalMMFeaturePrefetcher:
                 )
             )
             outputs: list[torch.Tensor] = []
+            offset = 0
             with self._stream:
                 for batch_modality, num_items, mm_kwargs_batch in batches:
-                    batch_out = list(self._encode_fn(batch_modality, mm_kwargs_batch))
+                    batch_tokens = sum(entry.num_tokens for entry in chunk[offset : offset + num_items])
+                    offset += num_items
+                    if self._pass_num_tokens:
+                        batch_out = list(self._encode_fn(batch_modality, mm_kwargs_batch, batch_tokens))
+                    else:
+                        batch_out = list(self._encode_fn(batch_modality, mm_kwargs_batch))
                     if len(batch_out) != num_items:
                         raise EncoderRequestError(
                             f"Encoder returned {len(batch_out)} embeddings for {num_items} {batch_modality} items"

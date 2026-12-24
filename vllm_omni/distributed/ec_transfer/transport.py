@@ -10,7 +10,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -43,6 +43,8 @@ _dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("encoder_
 DEFAULT_RPC_TIMEOUT_S = 10.0
 RELEASE_TIMEOUT_S = 1
 IPC_BUFFER_BYTES = 16 * 1024 * 1024
+DICT_IPC_SUFFIX = "__dict_ipc"
+DEFAULT_DICT_IPC_MIN_BYTES = 64 * 1024
 
 
 @contextmanager
@@ -202,6 +204,58 @@ def mapped_tensors(dtype: str, shapes, buffer: torch.Tensor) -> list[torch.Tenso
     sizes = [prod(shape) for shape in shapes]
     views = buffer.view(getattr(torch, dtype))[: sum(sizes)].split(sizes)
     return [v.view(s) for v, s in zip(views, shapes, strict=True)]
+
+
+def prepare_dict_ipc(
+    operation: str,
+    payload: Any,
+    *,
+    tensor_keys: Sequence[str] | None = None,
+    min_bytes: int = DEFAULT_DICT_IPC_MIN_BYTES,
+) -> IpcInputs:
+    """Stage CPU tensors from a mapping (or ``(mapping, *extra)``) into a CUDA IPC slot."""
+    extra: tuple[Any, ...] = ()
+    mapping = payload
+    if isinstance(payload, (tuple, list)) and payload and isinstance(payload[0], dict):
+        mapping, extra = payload[0], tuple(payload[1:])
+    if not isinstance(mapping, dict):
+        return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", [], ((), mapping, *extra))
+    candidates: list[tuple[str, torch.Tensor]] = []
+    if tensor_keys is not None:
+        for key in tensor_keys:
+            val = mapping.get(key)
+            if isinstance(val, torch.Tensor) and val.device.type == "cpu":
+                candidates.append((key, val))
+    else:
+        for key, val in mapping.items():
+            if isinstance(val, torch.Tensor) and val.device.type == "cpu" and val.nbytes >= min_bytes:
+                candidates.append((key, val))
+    if not candidates:
+        return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", [], ((), mapping, *extra))
+    target_dtype = (
+        candidates[0][1].dtype if tensor_keys is not None else max(candidates, key=lambda item: item[1].nbytes)[1].dtype
+    )
+    selected = [(k, t) for k, t in candidates if t.dtype == target_dtype]
+    staged_keys = tuple(k for k, _ in selected)
+    tensors = [t for _, t in selected]
+    staged_set = set(staged_keys)
+    rest = {k: v for k, v in mapping.items() if k not in staged_set}
+    return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", tensors, (staged_keys, rest, *extra))
+
+
+def unpack_dict_ipc(
+    operation: str,
+    descriptor: tuple[Any, ...],
+    buffer: torch.Tensor,
+) -> tuple[str, dict[str, Any], tuple[Any, ...]]:
+    """Reconstruct a mapping staged by ``prepare_dict_ipc()`` from the mapped IPC buffer."""
+    base_op = operation.removesuffix(DICT_IPC_SUFFIX)
+    dtype, shapes, staged_keys, rest, *extra = descriptor
+    tensors = mapped_tensors(dtype, shapes, buffer)
+    restored = dict(rest)
+    for key, tensor in zip(staged_keys, tensors, strict=True):
+        restored[key] = tensor
+    return base_op, restored, tuple(extra)
 
 
 def pack_embeddings(output):

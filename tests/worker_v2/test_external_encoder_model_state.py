@@ -269,3 +269,31 @@ def test_external_encoder_model_state_claims_prefetch_and_uses_cpu_encode_hook(s
     step2.encoder_cache_epoch = state._encoder_cache_epoch + 1
     state.get_request_lifecycle(step2)
     prefetcher.clear.assert_called_once()
+
+
+def test_external_encoder_model_state_forwards_num_tokens_and_closes_owned_client(state):
+    cache = state.encoder_cache
+    img_a = replace(_image("a"), mm_position=PlaceholderRange(offset=0, length=6))
+    img_b = replace(_image("b"), mm_position=PlaceholderRange(offset=6, length=10))
+    cache.add_request("r1", [img_a, img_b])
+
+    calls = []
+    client = Mock()
+    client.prefetcher = Mock()
+    client.prefetcher.claim_scheduled.side_effect = lambda inputs, enc_cache: None
+
+    def fake_encode(modality, kwargs, *, num_tokens=None):
+        calls.append((modality, kwargs["pixel_values"].device.type, num_tokens))
+        return [torch.full((1, 2), 4.0), torch.full((1, 2), 6.0)]
+
+    client.encode_mm_inputs.side_effect = fake_encode
+    state._external_encoder_client = client
+
+    state.prepare_inputs_embeds({"r1": [0, 1]}, _batch("r1"), None)
+    assert calls == [("image", "cpu", 16)]
+    torch.testing.assert_close(cache.encoder_outputs["a"], torch.full((1, 2), 4.0))
+    torch.testing.assert_close(cache.encoder_outputs["b"], torch.full((1, 2), 6.0))
+
+    state.close()
+    client.close.assert_called_once()
+    assert state.external_encoder_client is None

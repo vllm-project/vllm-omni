@@ -1241,6 +1241,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
+    external_encoder_spec = None  # Populated below after class definition.
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -1254,7 +1256,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
-        from vllm_omni.platforms import current_omni_platform
+        from vllm_omni.distributed.ec_transfer.stateless import uses_external_encoder
 
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
@@ -1265,30 +1267,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.config = thinker_config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
-
-        options = getattr(vllm_config, "additional_config", None) or {}
-        endpoints = options.get("duplex_encoder_endpoints")
-        self.encoder_config = options.get("duplex_encoder_config")
-        if self.encoder_config is not None:
-            if endpoints is not None or vllm_config.parallel_config.tensor_parallel_size != 1:
-                raise ValueError(
-                    "duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints"
-                )
-            from vllm_omni.distributed.ec_transfer.client import validate_encoder_config
-
-            validate_encoder_config(self.encoder_config)
-        if endpoints is not None:
-            from vllm_omni.distributed.ec_transfer.client import validate_encoder_endpoints
-
-            self.encoder_endpoints = validate_encoder_endpoints(endpoints)
-        else:
-            self.encoder_endpoints = ()
-        self.uses_encoder_engine = (not encoder_only) and (
-            self.encoder_config is not None or bool(self.encoder_endpoints)
-        )
-        if self.uses_encoder_engine and not current_omni_platform.is_cuda():
-            raise ValueError("An independent Qwen3-Omni encoder engine requires a CUDA Thinker")
-        self._encoder_adapter = None
+        self.uses_encoder_engine = uses_external_encoder(vllm_config, encoder_only=encoder_only)
+        self.external_encoder_client = None
 
         # Pre-quantized checkpoints (modelopt NVFP4/FP8/MXFP8) only quantize
         # the Thinker LM (language model). Vision and audio encoder weights
@@ -1403,24 +1383,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
             self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
 
-    def get_encoder_adapter(self):
-        if not self.uses_encoder_engine:
-            return None
-        if self._encoder_adapter is None:
-            from .encoder_client import Qwen3OmniEncoderClient
-
-            self._encoder_adapter = Qwen3OmniEncoderClient(
-                self.vllm_config,
-                encoder_config=self.encoder_config,
-                encoder_endpoints=self.encoder_endpoints,
-                device=self.vllm_config.device_config.device,
-            )
-        return self._encoder_adapter
-
-    def close_encoder_adapter(self) -> None:
-        if self._encoder_adapter is not None:
-            self._encoder_adapter.close()
-            self._encoder_adapter = None
+    @property
+    def uses_external_encoder(self) -> bool:
+        return self.uses_encoder_engine
 
     def _get_deepstack_input_embeds(
         self,
@@ -1501,8 +1466,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
-        if self.uses_encoder_engine:
-            return self.get_encoder_adapter().embed_multimodal(**kwargs)
+        if self.external_encoder_client is not None:
+            return self.external_encoder_client.embed_multimodal(**kwargs)
         mm_input_by_modality = self._parse_and_validate_multimodal_inputs(**kwargs)
         if not mm_input_by_modality:
             return []
@@ -1711,12 +1676,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model.compute_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if self.uses_encoder_engine:
-            weights = (
-                (name, weight)
-                for name, weight in weights
-                if not name.startswith(("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."))
-            )
+        if self.uses_encoder_engine and self.external_encoder_spec is not None:
+            prefixes = self.external_encoder_spec.weight_prefixes
+            weights = ((name, weight) for name, weight in weights if not name.startswith(prefixes))
         loader = AutoWeightsLoader(self)
         loaded_weights = loader.load_weights(
             weights,
@@ -2040,3 +2002,27 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             connector="visual.merger",
             tower_model=["visual.", "audio_tower."],
         )
+
+
+def _qwen3_external_encoder_spec():
+    from vllm_omni.distributed.ec_transfer.stateless import ExternalEncoderSpec
+
+    return ExternalEncoderSpec(
+        model_arch="Qwen3OmniMoeThinkerForConditionalGeneration",
+        model_stage="thinker",
+        weight_prefixes=("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."),
+        cpu_metadata_keys=("image_grid_thw", "video_grid_thw", "audio_feature_lengths"),
+        ipc_tensor_keys={"image": ("pixel_values",), "video": ("pixel_values_videos",)},
+        modality_kwargs={
+            "image": ("pixel_values", "image_embeds", "image_grid_thw"),
+            "video": ("pixel_values_videos", "video_embeds", "video_grid_thw", "second_per_grid_ts"),
+            "audio": ("input_audio_features", "audio_feature_lengths", "feature_attention_mask"),
+        },
+        # DeepStack vision embeddings are 4x wider than text hidden_size (8192 * bf16 = 16 KiB/token).
+        ipc_buffer_bytes=64 * 1024 * 1024,
+        default_prefetch_batch_tokens=3584,
+        limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
+    )
+
+
+Qwen3OmniMoeThinkerForConditionalGeneration.external_encoder_spec = _qwen3_external_encoder_spec()

@@ -493,6 +493,8 @@ def add_encoder_server_args(
     parser.add_argument("--ec-transfer-config", type=json.loads)
     parser.add_argument("--hf-overrides", type=json.loads, default={}, help=argparse.SUPPRESS)
     parser.add_argument("--enforce-eager", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--target-arch", default=None, help="Model architecture to host in the encoder-only engine.")
+    parser.add_argument("--model-stage", default=None, help="Stage name (e.g. 'thinker') for multi-stage models.")
     return parser
 
 
@@ -589,3 +591,64 @@ def serve_encoder_engine(
                     path.unlink(missing_ok=True)
         finally:
             engine.shutdown()
+
+
+def _load_registered_model_cls(registry: Any, architectures: Iterable[str]) -> type[Any]:
+    for arch in architectures:
+        model_cls = registry._try_load_model_cls(arch)
+        if model_cls is not None:
+            return model_cls
+    raise ValueError(f"Could not resolve model architecture from {list(architectures)!r}")
+
+
+def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
+    from vllm.model_executor.models.registry import ModelRegistry
+    from vllm.transformers_utils.config import get_config
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    from vllm_omni.engine.arg_utils import OmniEngineArgs, register_omni_models_to_vllm
+
+    from .stateless import make_generic_encoder_producer, resolve_external_encoder_spec
+
+    register_omni_models_to_vllm()
+    if args.target_arch:
+        target_cls = _load_registered_model_cls(ModelRegistry, [args.target_arch])
+        spec = resolve_external_encoder_spec(target_cls, args.model_stage)
+    else:
+        hf_config = get_config(args.model, trust_remote_code=args.trust_remote_code, revision=args.revision)
+        architectures = getattr(hf_config, "architectures", None) or []
+        outer_cls = _load_registered_model_cls(ModelRegistry, architectures)
+        spec = resolve_external_encoder_spec(outer_cls, args.model_stage)
+        if spec.model_arch:
+            target_cls = _load_registered_model_cls(ModelRegistry, [spec.model_arch])
+        else:
+            target_cls = outer_cls
+    producer_cls = make_generic_encoder_producer(target_cls, spec)
+    ModelRegistry.register_model(producer_cls.__name__, producer_cls)
+    overrides: dict[str, Any] = {}
+    if spec.enforce_eager:
+        overrides["enforce_eager"] = True
+    if spec.limit_mm_per_prompt is not None:
+        overrides["limit_mm_per_prompt"] = dict(spec.limit_mm_per_prompt)
+    engine_args = build_encoder_engine_args(
+        args,
+        transfer,
+        model_arch=producer_cls.__name__,
+        model_stage=args.model_stage or spec.model_stage or "thinker",
+        engine_args_cls=OmniEngineArgs,
+        **overrides,
+    )
+    return EngineCore(engine_args.create_engine_config(), UniProcExecutor, collect_stats=False)
+
+
+def main() -> None:
+    """Universal CLI entrypoint for stateless ``SupportsMultiModal`` encoder engines."""
+    parser = add_encoder_server_args(
+        argparse.ArgumentParser(description=__doc__),
+        default_max_num_batched_tokens=32768,
+    )
+    serve_encoder_engine(parser.parse_args(), _create_generic_engine)
+
+
+if __name__ == "__main__":
+    main()
