@@ -254,6 +254,18 @@ steps:
       - pytest -sv tests/entrypoints/ -m 'core_model and cuda' --run-level 'core_model' --deselect tests/entrypoints/test_async_omni.py::test_diffusion_generate_request_id
     mirror_hardwares: l4_1
 
+  - group: ":card_index_dividers: B200 E2E smoke (PR 12982)"
+    if: build.pull_request.id == "12982"
+    depends_on: upload-ready-pipeline
+    steps:
+      - label: "B200 MiniCPM-o 4.5 image-to-text"
+        key: b200-smoke-12982
+        timeout_in_minutes: 30
+        commands:
+          - nvidia-smi --query-gpu=name,memory.total --format=csv
+          - pytest -sv tests/e2e/offline_inference/test_minicpmo_4_5.py::test_image_to_text -m 'full_model and cuda and B200 and cards_1' --run-level full_model
+        mirror_hardwares: b200_1
+
   - group: ":card_index_dividers: E2E Test"
     depends_on: upload-ready-pipeline
     steps:
