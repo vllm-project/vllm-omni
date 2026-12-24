@@ -84,9 +84,10 @@ class TransformerForwardBinding:
             raise RuntimeError("Transformer was replaced")
         if inspect.getattr_static(type(self._module), "forward") is not self._original:
             raise RuntimeError("Class forward changed")
-        if self._original.__code__ is not self._original_code or inspect.signature(
-            self._original, follow_wrapped=False
-        ) != self._signature:
+        if (
+            self._original.__code__ is not self._original_code
+            or inspect.signature(self._original, follow_wrapped=False) != self._signature
+        ):
             raise RuntimeError("Class forward code or signature changed")
         slot = vars(self._module)
         if ("forward" in slot) != (self._active is not None) or slot.get("forward") is not self._active:
