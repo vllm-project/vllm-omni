@@ -78,7 +78,7 @@ _DEFAULT_STATE_KWARGS = dict(
     max_tokens_param=None,
     arrival_time=0.0,
     queue=None,
-    log_stats=False,
+    collect_stats=False,
     stream_interval=1,
 )
 
@@ -1003,6 +1003,21 @@ def test_admission_error_returns_external_pause_message():
     assert "internal" not in processor.request_states
 
 
+def test_no_detokenizer_preserves_explicit_audio_skip():
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
+    state = _make_no_detok_state(RequestOutputKind.FINAL_ONLY)
+    processor.request_states[state.request_id] = state
+    processor.external_req_ids[state.external_req_id].append(state.request_id)
+    terminal = OmniEngineCoreOutput(
+        request_id=state.request_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+    )
+    [result] = processor.process_outputs([terminal]).request_outputs
+    assert result.finished
+    [completion] = result.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.multimodal_output == {"skip_generation": True}
+
+
 def test_no_detokenizer_generation_cache_miss_keeps_multimodal_completion():
     """A generation-stage error must retain its completion type and payload."""
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
@@ -1766,7 +1781,7 @@ def test_cumulative_audio_terminal_output_supplies_full_aligner_waveform():
 @pytest.mark.parametrize("watermarked,skipped", [(True, False), (False, True), (False, False)])
 def test_native_finished_stats_preserve_watermark_status(watermarked, skipped, streaming_update):
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=True, engine_core_output_type=AUDIO)
-    kwargs = {**_NO_DETOK_STATE_KWARGS, "log_stats": True}
+    kwargs = {**_NO_DETOK_STATE_KWARGS, "collect_stats": True}
     state = OmniRequestState(**kwargs, output_kind=RequestOutputKind.CUMULATIVE)
     assert state.stats is not None
     state.stats.is_watermarked = watermarked

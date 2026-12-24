@@ -40,18 +40,20 @@ def test_async_scheduler_allows_unarmed_stage():
 
 
 @pytest.mark.parametrize(
-    ("scheduler_ngram", "native_duplex", "sampling_params", "expected"),
+    ("scheduler_ngram", "native_duplex", "sampling_params", "drafts", "expected"),
     [
-        (True, False, SamplingParams(temperature=0.0), [1, 2]),
-        (True, True, SamplingParams(temperature=0.0), []),
-        (True, False, SamplingParams(temperature=0.7), []),
-        (False, False, SamplingParams(temperature=0.0), [1, 2, 3]),
-        (False, True, SamplingParams(temperature=0.0), []),
-        (False, False, SamplingParams(temperature=0.7), [1, 2, 3]),
+        (True, False, SamplingParams(temperature=0.0), [1, 2, 3], [1, 2]),
+        (True, False, SamplingParams(temperature=0.0), [-1, -1, -1], []),
+        (True, False, SamplingParams(temperature=0.0), [1, -1, -1], [1]),
+        (True, True, SamplingParams(temperature=0.0), [1, 2, 3], []),
+        (True, False, SamplingParams(temperature=0.7), [1, 2, 3], []),
+        (False, False, SamplingParams(temperature=0.0), [1, 2, 3], [1, 2, 3]),
+        (False, True, SamplingParams(temperature=0.0), [1, 2, 3], []),
+        (False, False, SamplingParams(temperature=0.7), [1, 2, 3], [1, 2, 3]),
     ],
 )
 def test_thinker_ngram_limits_drafts_before_accounting(
-    monkeypatch, scheduler_ngram, native_duplex, sampling_params, expected
+    monkeypatch, scheduler_ngram, native_duplex, sampling_params, drafts, expected
 ):
     scheduler = object.__new__(OmniARScheduler)
     scheduler._thinker_ngram = True
@@ -65,9 +67,9 @@ def test_thinker_ngram_limits_drafts_before_accounting(
         ),
     }
     output = SimpleNamespace(
-        num_scheduled_tokens={"chat": 4, "duplex": 1},
-        total_num_scheduled_tokens=5,
-        scheduled_spec_decode_tokens={"chat": [1, 2, 3]},
+        num_scheduled_tokens={"chat": 1 + len(drafts), "duplex": 1},
+        total_num_scheduled_tokens=2 + len(drafts),
+        scheduled_spec_decode_tokens={"chat": drafts},
         num_spec_tokens_to_schedule=2,
     )
 

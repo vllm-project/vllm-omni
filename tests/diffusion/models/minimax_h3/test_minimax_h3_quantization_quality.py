@@ -174,7 +174,7 @@ def _generate_joint_output(omni, config: QualityTestConfig):
         pytest.param(
             _QUALITY_CONFIG,
             id=_QUALITY_CONFIG.id,
-            marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2),
+            marks=hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2),
         )
     ],
 )

@@ -36,6 +36,7 @@ class _StubRequest:
 
     def __init__(self, request_id: str, status: RequestStatus) -> None:
         self.request_id = request_id
+        self.resumable = False
         self.status = status
 
     def is_finished(self) -> bool:
@@ -51,7 +52,6 @@ _SCHEDULER_PARAMS = [
 def _make_scheduler(scheduler_cls, *, requests, running, waiting):
     """Bare scheduler with just the surface ``finish_requests`` reads."""
     scheduler = scheduler_cls.__new__(scheduler_cls)
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = None
     scheduler.requests = requests
     scheduler.running = running

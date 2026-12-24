@@ -36,7 +36,7 @@ def build_bench_command(num_iters_cold, num_iters_warmup, num_iters_warm, output
 @pytest.mark.benchmark
 @pytest.mark.core_model
 @pytest.mark.diffusion
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 def test_bench_startup_omni(tmp_path):
     """Ensure `vllm bench startup --omni` predownloads, runs end to end, and reports startup time."""
     output = tmp_path / "startup.json"

@@ -87,7 +87,7 @@ processed. This prevents the next Talker prompt or Code2Wav chunk from
 overwriting unconsumed data. Resumable DFlash speech requires async chunks,
 synchronous AR scheduling, disabled Thinker prefix caching, PP=1, and eager
 Thinker and drafter execution. The optional
-`qwen3_omni_moe_resumable` pipeline uses scheduler-owned chunk transfer.
+`qwen3_omni_moe_resumable` pipeline uses the same runner transport and segment commits.
 
 The CUDA TP1/TP2 hardware results used vLLM 0.33.0 and require revalidation on
 the current vLLM 0.34 runtime. See the
@@ -100,7 +100,7 @@ and [validation report](../qwen3_omni_dflash_validation.md).
 - `vllm_omni/worker_v2/omni_generation_model_runner.py`: Generation output and idle steps.
 - `vllm_omni/worker_v2/native_output_worker.py`: Native output worker lifecycle.
 - `vllm_omni/worker_v2/omni_data_plane.py`: Payload publication and delivery ownership.
-- `vllm_omni/platforms/npu/worker/npu_generation_model_runner_v2.py`: NPU generation outputs.
+- `vllm_omni/platforms/npu/worker/npu_generation_model_runner.py`: NPU generation outputs.
 - `tests/worker_v2/test_omni_ar_model_runner.py`: AR output ownership tests.
 - `tests/worker_v2/test_omni_generation_model_runner.py`: Generation and idle-step tests.
 - [Async Chunk](async_chunk.md): Inter-stage chunking and scheduling design.

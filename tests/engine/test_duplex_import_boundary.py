@@ -283,8 +283,8 @@ def test_engine_duplex_uses_canonical_contract_module_names() -> None:
     assert not (engine_dir / "duplex_session.py").exists()
     assert not (engine_dir / "duplex_lease.py").exists()
     assert not (engine_dir / "duplex_types.py").exists()
-    # the experimental package retains only the joyvl framework; stale
-    # __pycache__ leftovers may exist, so assert on source files, not the dir
+    for name in ("joyvl", "mage_vl"):
+        assert not list((REPO_ROOT / "vllm_omni" / "entrypoints" / name).rglob("*.py"))
     old_engine_dir = REPO_ROOT / "vllm_omni" / "experimental" / "fullduplex" / "engine"
     assert not list(old_engine_dir.glob("*.py"))
     old_personaplex_dir = REPO_ROOT / "vllm_omni" / "experimental" / "fullduplex" / "personaplex"

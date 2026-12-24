@@ -98,7 +98,7 @@ class AsyncOmniEngine(OmniEngineBase):
         bad = get_unsupported_mrv2_sampling_params(params, unsupported)
         if bad:
             raise ValueError(
-                "model_runner: v2 supports temperature/top-k/top-p/seed sampling only; "
+                "the sampler supports temperature/top-k/top-p/seed sampling only; "
                 f"request {request_id} set unsupported sampling parameter(s): {', '.join(bad)}. "
                 "Remove the unsupported parameters"
             )

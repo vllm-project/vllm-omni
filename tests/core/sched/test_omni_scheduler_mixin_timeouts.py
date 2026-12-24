@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit coverage for the two stage-input timeout hooks.
+"""Unit coverage for stage-input timeout handling.
 
-``_process_pending_input_timeouts`` covers the full-payload transport;
-``_process_pending_chunk_timeouts`` covers async-chunk. Both share
-``VLLM_OMNI_INPUT_WAIT_TIMEOUT_S``.
+``_process_pending_input_timeouts`` covers both full-payload and async-chunk
+input waits via ``VLLM_OMNI_INPUT_WAIT_TIMEOUT_S``.
 
 Verifies scheduler cleanup and explicit client-facing ERROR outputs. Upstream
 ``finish_requests`` frees requests but does not emit their terminal output.
@@ -111,54 +110,8 @@ def test_process_pending_input_timeouts_disabled_when_timeout_zero(monkeypatch):
     assert scheduler.finish_calls == []
 
 
-class _FakeChunkAdapter:
-    """Stands in for OmniChunkTransferAdapter's timeout-collection surface."""
-
-    def __init__(self, timed_out_ids, *, receives_chunks=True):
-        self._timed_out_ids = set(timed_out_ids)
-        self.receives_chunks = receives_chunks
-        self.calls = []
-
-    def collect_timed_out_request_ids(self, timeout_s):
-        self.calls.append(timeout_s)
-        return set(self._timed_out_ids)
-
-
-class _FakeChunkScheduler(OmniSchedulerMixin):
-    def __init__(self, requests, adapter):
-        self.requests = requests
-        self.chunk_transfer_adapter = adapter
-        self.finish_calls = []
-        self._outputs_awaiting_stage_payload = {}
-
-    def finish_requests(self, req_ids, status):
-        self.finish_calls.append((set(req_ids), status))
-
-
-def test_process_pending_chunk_timeouts_delegates_to_finish_requests():
-    """A request stalled in WAITING_FOR_CHUNK is failed, not left parked.
-
-    This is the async-chunk half of the safety net (RFC #4855 R1.1); before it
-    existed, the chunk path had no deadline at all and issue #3833 could park a
-    request forever.
-    """
-    req_id = "stalled-stream"
-    adapter = _FakeChunkAdapter(timed_out_ids={req_id})
-    scheduler = _FakeChunkScheduler({req_id: SimpleNamespace(request_id=req_id, client_index=0)}, adapter)
-
-    scheduler._process_pending_chunk_timeouts()
-
-    assert len(adapter.calls) == 1
-    assert adapter.calls[0] > 0
-    assert len(scheduler.finish_calls) == 1
-    finished_ids, status = scheduler.finish_calls[0]
-    assert finished_ids == {req_id}
-    assert getattr(status, "name", str(status)).endswith("FINISHED_ERROR")
-
-
-@pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("synthesize_abort_outputs", [False, True])
-def test_timeout_emits_error_once_even_without_model_outputs(chunked, synthesize_abort_outputs):
+def test_timeout_emits_error_once_even_without_model_outputs(synthesize_abort_outputs):
     from vllm.v1.engine import FinishReason
 
     request = Request(
@@ -168,12 +121,8 @@ def test_timeout_emits_error_once_even_without_model_outputs(chunked, synthesize
         pooling_params=None,
         client_index=3,
     )
-    if chunked:
-        scheduler = _FakeChunkScheduler({"stuck": request}, _FakeChunkAdapter({"stuck"}))
-        scheduler._process_pending_chunk_timeouts()
-    else:
-        scheduler = _FakeScheduler({"stuck": request}, _FakeCoordinator({"stuck"}))
-        scheduler._process_pending_input_timeouts()
+    scheduler = _FakeScheduler({"stuck": request}, _FakeCoordinator({"stuck"}))
+    scheduler._process_pending_input_timeouts()
     # Model upstream's finish_requests cleanup. Generation must still emit
     # ERROR, and AR's synthetic ABORT must not replace or duplicate it.
     scheduler.requests.clear()
@@ -189,137 +138,6 @@ def test_timeout_emits_error_once_even_without_model_outputs(chunked, synthesize
     outputs = {}
     scheduler._attach_finished_request_sets(outputs, synthesize_abort_outputs=synthesize_abort_outputs)
     assert outputs == {}
-
-
-def test_process_pending_chunk_timeouts_skips_already_freed_request():
-    adapter = _FakeChunkAdapter(timed_out_ids={"already-freed"})
-    scheduler = _FakeChunkScheduler(requests={}, adapter=adapter)
-
-    scheduler._process_pending_chunk_timeouts()
-
-    assert scheduler.finish_calls == []
-
-
-def test_process_pending_chunk_timeouts_noop_on_a_producer_stage():
-    """Stage 0 does not receive chunks, so it has nothing to expire."""
-    adapter = _FakeChunkAdapter(timed_out_ids={"r1"}, receives_chunks=False)
-    scheduler = _FakeChunkScheduler({"r1": SimpleNamespace(request_id="r1")}, adapter)
-
-    scheduler._process_pending_chunk_timeouts()
-
-    assert adapter.calls == []
-    assert scheduler.finish_calls == []
-
-
-def test_process_pending_chunk_timeouts_noop_without_adapter():
-    class _NoAdapter(OmniSchedulerMixin):
-        def __init__(self):
-            self.requests = {}
-            self.chunk_transfer_adapter = None
-            self.finish_calls = []
-
-        def finish_requests(self, req_ids, status):
-            self.finish_calls.append((set(req_ids), status))
-
-    scheduler = _NoAdapter()
-    scheduler._process_pending_chunk_timeouts()
-    assert scheduler.finish_calls == []
-
-
-def test_process_pending_chunk_timeouts_disabled_when_timeout_zero(monkeypatch):
-    """The shared knob disables both transports' nets together."""
-    from vllm_omni.core.sched import omni_scheduler_mixin
-
-    monkeypatch.setattr(omni_scheduler_mixin, "DEFAULT_INPUT_WAIT_TIMEOUT_S", 0.0)
-
-    adapter = _FakeChunkAdapter(timed_out_ids={"r1"})
-    scheduler = _FakeChunkScheduler({"r1": SimpleNamespace(request_id="r1")}, adapter)
-    scheduler._process_pending_chunk_timeouts()
-
-    assert adapter.calls == []
-    assert scheduler.finish_calls == []
-
-
-class _FakeSendFailureAdapter:
-    """Stands in for the adapter's drained send-failure map (R1.2)."""
-
-    def __init__(self, failures):
-        self._failures = dict(failures)
-        self.collect_calls = 0
-
-    def collect_failed_send_request_ids(self):
-        self.collect_calls += 1
-        failures, self._failures = self._failures, {}
-        return failures
-
-
-class _FakeSendFailureScheduler(OmniSchedulerMixin):
-    def __init__(self, requests, adapter):
-        self.requests = requests
-        self.chunk_transfer_adapter = adapter
-
-
-def test_log_failed_chunk_sends_reports_a_live_request(caplog):
-    adapter = _FakeSendFailureAdapter({"req-live": "OSError: No space left on device"})
-    scheduler = _FakeSendFailureScheduler({"req-live": SimpleNamespace(request_id="req-live")}, adapter)
-
-    with caplog.at_level(logging.ERROR):
-        scheduler._log_failed_chunk_sends()
-
-    assert "req-live" in caplog.text
-    assert "No space left on device" in caplog.text
-
-
-def test_log_failed_chunk_sends_still_reports_a_departed_request(caplog):
-    """``collect_*`` drains the map, so a failure for a request that already left
-    this scheduler is the one place a drop could still go unrecorded."""
-    adapter = _FakeSendFailureAdapter({"req-gone": "OSError: No space left on device"})
-    scheduler = _FakeSendFailureScheduler({}, adapter)
-
-    with caplog.at_level(logging.WARNING):
-        scheduler._log_failed_chunk_sends()
-
-    assert adapter.collect_calls == 1
-    assert "req-gone" in caplog.text
-    assert "No space left on device" in caplog.text
-    assert "finished or aborted" in caplog.text
-
-
-def test_log_failed_chunk_sends_noop_without_adapter():
-    scheduler = _FakeSendFailureScheduler({}, None)
-    scheduler._log_failed_chunk_sends()
-
-
-class _FakeReceiveFailureAdapter:
-    def __init__(self, failures):
-        self._failures = dict(failures)
-
-    def collect_failed_receive_request_ids(self):
-        failures, self._failures = self._failures, {}
-        return failures
-
-
-class _FakeReceiveFailureScheduler(OmniSchedulerMixin):
-    def __init__(self, requests, adapter):
-        self.requests = requests
-        self.chunk_transfer_adapter = adapter
-        self.finish_calls = []
-
-    def finish_requests(self, req_ids, status):
-        self.finish_calls.append((set(req_ids), status))
-
-
-def test_process_chunk_receive_failures_delegates_to_finish_requests():
-    request_id = "invalid-chunk"
-    adapter = _FakeReceiveFailureAdapter({request_id: "prompt exceeds limit"})
-    scheduler = _FakeReceiveFailureScheduler({request_id: SimpleNamespace(request_id=request_id)}, adapter)
-
-    scheduler._process_chunk_receive_failures()
-
-    assert len(scheduler.finish_calls) == 1
-    finished_ids, status = scheduler.finish_calls[0]
-    assert finished_ids == {request_id}
-    assert getattr(status, "name", str(status)).endswith("FINISHED_ERROR")
 
 
 # --- R1.4: VLLM_OMNI_INPUT_WAIT_TIMEOUT_S is parsed at import time, so each of
@@ -426,7 +244,6 @@ class _PermanentSendScheduler(OmniSchedulerMixin):
     def __init__(self, requests):
         self.requests = requests
         self.input_coordinator = None
-        self.chunk_transfer_adapter = None
         self._outputs_awaiting_stage_payload = {}
         self._latest_omni_connector_output = None
         self.finished_req_ids_dict = {}
@@ -531,6 +348,196 @@ def test_give_up_enqueued_from_the_runner_keeps_idle_producer_runnable():
     scheduler._attach_finished_request_sets(outputs, synthesize_abort_outputs=False)
     assert scheduler.has_requests() is False
     assert outputs[4].outputs[0].stop_reason == reason
+
+
+def test_late_terminal_client_error_routes_to_originating_client_after_free():
+    """A late terminal OmniClientError reaches client 1 after scheduler free."""
+    import threading
+    from collections import defaultdict
+    from unittest.mock import Mock
+
+    import torch
+    from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker_v2.delivery import OmniDeliveryManager
+    from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+
+    def rejecting_terminal_processor(transfer_manager, multimodal_output, request, is_finished=False):
+        del multimodal_output
+        transfer_manager.request_payload[request.external_req_id] = {"seen": True}
+        if is_finished or request.is_finished():
+            raise OmniClientError(f"no valid stream tokens for request {request.external_req_id}")
+        return None
+
+    rejecting_terminal_processor._requires_full_token_history = True  # type: ignore[attr-defined]
+
+    config = VllmConfig()
+    config.model_config = SimpleNamespace(
+        multimodal_config=None,
+        uses_mrope=False,
+        is_encoder_decoder=False,
+        max_model_len=64,
+        runner_type="generate",
+        is_diffusion=False,
+        supports_multimodal_inputs=False,
+        return_sampling_mask=False,
+        stage_id=0,
+        async_chunk=True,
+        use_v2_model_runner=True,
+        final_output=False,
+        stage_connector_config={"extra": {"role": "sender"}},
+    )
+    config.scheduler_config = SchedulerConfig(
+        max_model_len=64,
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        is_encoder_decoder=False,
+    )
+    config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
+    config.cache_config.num_gpu_blocks = 4
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
+    kv_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
+    )
+    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), 16)
+
+    plane = object.__new__(OmniRunnerDataPlane)
+    plane.init_omni_connectors(
+        model_config=SimpleNamespace(
+            stage_id=0,
+            async_chunk=True,
+            worker_type="ar",
+            stage_connector_config=None,
+            custom_process_next_stage_input_func=None,
+        )
+    )
+    plane.__dict__.update(
+        _native_requests={},
+        _native_output_lock=threading.RLock(),
+        _native_send_lock=threading.Lock(),
+        _native_output_error=None,
+        _native_output_error_lock=threading.Lock(),
+        _native_output_closed=False,
+        _native_outputs_in_flight=defaultdict(int),
+        _native_terminal_pending=set(),
+        _native_resumable=False,
+        _uncommitted_payloads={},
+        _paused_chunk_receivers=set(),
+        _chunk_receiver_handles={},
+        _pending_streaming_prefills={},
+        _deferred_shm_releases=set(),
+        _can_send=True,
+        _custom_process_func=rejecting_terminal_processor,
+        _custom_process_batch_func=None,
+        _omni_connector=SimpleNamespace(config={}),
+        _omni_connector_output_sink=scheduler.enqueue_omni_connector_output,
+        _delivery_manager=OmniDeliveryManager(delivery_timeout_s=1.0, shutdown_timeout_s=1.0),
+    )
+
+    request = Request(
+        request_id="req-late-c1",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=1, stop_token_ids=[99]),
+        pooling_params=None,
+        arrival_time=1.0,
+        client_index=1,
+    )
+    request.external_req_id = "ext-late-c1"
+    scheduler.add_request(request)
+
+    # Step 1: schedule and finish on a stop token; scheduler frees request.
+    sched_out_1 = scheduler.schedule()
+    assert len(sched_out_1.scheduled_new_reqs) == 1
+    assert sched_out_1.scheduled_new_reqs[0].client_index == 1
+    plane.register_request(sched_out_1.scheduled_new_reqs[0])
+    plane.complete_outputs(
+        req_ids=["req-late-c1"],
+        inter_stage_outputs=None,
+        sampled_token_ids=[[99]],
+    )
+    scheduler.update_from_output(
+        sched_out_1,
+        OmniModelRunnerOutput(
+            req_ids=["req-late-c1"],
+            sampled_token_ids=[[99]],
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert "req-late-c1" not in scheduler.requests
+
+    # Step 2: scheduler hands terminal to the data plane; builder raises OmniClientError.
+    sched_out_2 = scheduler.schedule()
+    assert sched_out_2.data_plane_terminal_req_ids == {"req-late-c1"}
+    plane.request_terminal(sched_out_2.data_plane_terminal_req_ids)
+    assert "ext-late-c1" not in plane.request_payload
+    assert "req-late-c1" not in plane._request_ids_mapping
+    outputs_2 = scheduler.update_from_output(
+        sched_out_2,
+        OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={}, pooler_output=[]),
+    )
+
+    # Step 3: drain the late connector failure and verify routing strictly to client 1.
+    all_outputs = {cid: list(batch.outputs) for cid, batch in outputs_2.items()}
+    if scheduler.has_requests():
+        sched_out_3 = scheduler.schedule()
+        outputs_3 = scheduler.update_from_output(
+            sched_out_3,
+            OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={}, pooler_output=[]),
+        )
+        for cid, batch in outputs_3.items():
+            all_outputs.setdefault(cid, []).extend(batch.outputs)
+
+    assert scheduler.has_requests() is False
+    assert 0 not in all_outputs
+    errors = [eco for eco in all_outputs.get(1, []) if eco.finish_reason == FinishReason.ERROR]
+    assert len(errors) == 1
+    assert errors[0].request_id == "req-late-c1"
+    assert "no valid stream tokens" in (errors[0].stop_reason or "")
+
+
+def test_scheduling_coordinator_preserves_client_index_on_recv_handles():
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    req = Request(
+        request_id="req-recv-c2",
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        arrival_time=1.0,
+        client_index=2,
+    )
+    req.external_req_id = "ext-recv-c2"
+
+    class _Queue(list):
+        def remove_requests(self, items):
+            for item in items:
+                self.remove(item)
+
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    waiting = _Queue([req])
+    coord.process_pending_chunks(waiting, [], set(), set())
+    assert req.status == RequestStatus.WAITING_FOR_CHUNK
+    [handle] = coord.pending_chunk_registrations
+    assert handle.client_index == 2
 
 
 if __name__ == "__main__":
