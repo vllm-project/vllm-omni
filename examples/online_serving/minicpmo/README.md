@@ -44,9 +44,9 @@ shares GPU 1 between Talker and Code2Wav. Its CUDA scheduling limits are
 | `minicpmo_4_5_8x4090.yaml` | 8 | Full 8x4090 layout. |
 
 The profiles above serve native Duplex and ordinary HTTP chat. For Turn-only
-HTTP serving, use `minicpmo_4_5_turn.yaml` on CUDA or
-`minicpmo_4_5_2device_turn.yaml` on two Ascend devices. Both enable Thinker
-Ngram and KV prefix caching on their respective platforms.
+HTTP serving on CUDA or a single Ascend device, use `minicpmo_4_5_turn.yaml`.
+On two Ascend devices, use `minicpmo_4_5_2device_turn.yaml`. Both profiles
+enable Thinker Ngram and KV prefix caching.
 
 The split pipeline preserves native-duplex epoch/turn identity, segment text,
 turn completion, reference voice, and terminal-audio metadata through
