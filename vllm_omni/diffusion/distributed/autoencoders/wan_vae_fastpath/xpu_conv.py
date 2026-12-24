@@ -6,8 +6,11 @@
 no temporal padding, spatial padding 0 or 1 and a 3x3 spatial kernel (temporal size 3 or 1) that the op supports
 goes to ``deepklox.conv3d_cl`` for channels-last inputs, or to ``deepklox.conv3d_cf`` for channels-first inputs
 (oneDNN's channels-first summation order). oneDNN picks another order for some small problems (16x32 / 32x32
-tiles, Cout 3), so the first channels-first call of each shape also runs the oneDNN conv, and the shape stays on
-deepklox only if the two are bitwise equal: the lossless level keeps its bytes, tiled decode included.
+tiles, Cout 3), and a non-channels-last input to ``conv3d_cl`` (a strided view, or batch > 1) runs oneDNN's
+channels-first conv without deepklox. So the first call of each shape and layout on either kernel also runs the
+oneDNN conv, and the shape stays on deepklox only if the two are bitwise equal: the lossless level keeps its
+bytes, tiled decode included. Only the fused residual epilogue of ``causal_conv3d`` is not checked; the
+``channels_last`` level alone uses it, and that level is tolerance-based.
 ``causal_conv3d`` runs a cached causal conv without assembling ``[zeros | cache | x]``. Every other call runs
 ``F.conv3d`` / ``F.conv2d`` unchanged. Packed weights are cached on the weight tensor and rebuilt when it changes.
 """
@@ -40,8 +43,8 @@ if _ENABLED:
 _PACKED_ATTR = "_deepklox_conv3d_cl_packed"
 _PACKED_CF_ATTR = "_deepklox_conv3d_cf_packed"
 _SEEN: dict = {}
-# Channels-first shape key -> whether conv3d_cf matched the oneDNN conv bitwise on its first call.
-_CF_EXACT: dict = {}
+# Route, shape and layout key -> whether deepklox matched the oneDNN conv bitwise on its first call.
+_EXACT: dict = {}
 
 
 def enabled() -> bool:
@@ -63,9 +66,9 @@ def _packed(weight: torch.Tensor, cf: bool = False) -> torch.Tensor:
         w = weight.detach()
         hit = (
             key,
-            _dkci.conv3d_cf_prepare_weight(w if w.dim() == 5 else w.unsqueeze(2))
-            if cf
-            else _dk.conv3d_cl_prepare_weight(w),
+            (_dkci.conv3d_cf_prepare_weight if cf else _dk.conv3d_cl_prepare_weight)(
+                w if w.dim() == 5 else w.unsqueeze(2)
+            ),
         )
         setattr(weight, attr, hit)
     return hit[1]
@@ -76,21 +79,21 @@ def _cf_input(x: torch.Tensor) -> bool:
     return x.is_contiguous() and (x.dim() == 4 or (x.dim() == 5 and x.shape[0] == 1))
 
 
-def _cf_checked(key, run, reference) -> torch.Tensor | None:
-    """``run()`` if conv3d_cf is known (or now verified) bitwise equal to ``reference()`` for ``key``.
+def _checked(key, run, reference) -> torch.Tensor | None:
+    """``run()`` if deepklox is known (or now verified) bitwise equal to ``reference()`` for ``key``.
 
     Returns None for a shape that mismatched (the caller falls back). The first call of a shape returns the
     reference output when they differ, so no call ever returns non-oneDNN bytes.
     """
-    exact = _CF_EXACT.get(key)
+    exact = _EXACT.get(key)
     if exact is False:
         return None
     out = run()
     if exact is None:
         ref = reference()
-        exact = _CF_EXACT[key] = torch.equal(out, ref)
+        exact = _EXACT[key] = torch.equal(out, ref)
         if not exact:
-            logger.info("deepklox conv3d_cf differs from oneDNN for %s; that shape stays on oneDNN", key)
+            logger.info("deepklox differs from oneDNN for %s; that shape stays on oneDNN", key)
             return ref
     return out
 
@@ -162,11 +165,14 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         p = _eligible(x, weight, bias, stride, padding, dilation, groups, 3)
         _note(x, weight, p is not None, bias, stride, padding)
         if p is not None:
-            if not _cf_input(x):
-                return _dk.conv3d_cl(x, _packed(weight), bias, kd=weight.shape[2], padding=p, cout=weight.shape[0])
-            out = _cf_checked(
-                ("conv3d", tuple(x.shape), tuple(weight.shape), p, bias is not None),
-                lambda: _dkci.conv3d_cf(x, _packed(weight, cf=True), bias, kd=weight.shape[2], padding=p),
+            cf = _cf_input(x)
+            out = _checked(
+                ("conv3d", cf, tuple(x.shape), x.stride(), tuple(weight.shape), p, bias is not None),
+                (lambda: _dkci.conv3d_cf(x, _packed(weight, cf=True), bias, kd=weight.shape[2], padding=p))
+                if cf
+                else lambda: _dk.conv3d_cl(
+                    x, _packed(weight), bias, kd=weight.shape[2], padding=p, cout=weight.shape[0]
+                ),
                 lambda: F.conv3d(x, weight, bias, stride, padding, dilation, groups),
             )
             if out is not None:
@@ -179,11 +185,12 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         p = _eligible(x, weight, bias, stride, padding, dilation, groups, 2)
         _note(x, weight, p is not None, bias, stride, padding)
         if p is not None:
-            if not _cf_input(x):
-                return _dk.conv3d_cl(x, _packed(weight), bias, kd=1, padding=p, cout=weight.shape[0])
-            out = _cf_checked(
-                ("conv2d", tuple(x.shape), tuple(weight.shape), p, bias is not None),
-                lambda: _dkci.conv3d_cf(x, _packed(weight, cf=True), bias, kd=1, padding=p),
+            cf = _cf_input(x)
+            out = _checked(
+                ("conv2d", cf, tuple(x.shape), x.stride(), tuple(weight.shape), p, bias is not None),
+                (lambda: _dkci.conv3d_cf(x, _packed(weight, cf=True), bias, kd=1, padding=p))
+                if cf
+                else lambda: _dk.conv3d_cl(x, _packed(weight), bias, kd=1, padding=p, cout=weight.shape[0]),
                 lambda: F.conv2d(x, weight, bias, stride, padding, dilation, groups),
             )
             if out is not None:
@@ -254,21 +261,8 @@ def causal_conv3d(
     _note(x, w, ok, bias, conv.stride, ("causal", pad, tc, residual is not None))
     if not ok:
         return None
-    if cf:
-        zf = pad[4] - tc
-
-        def reference() -> torch.Tensor:  # the Wan CausalConv3d formulation: pad [cache | x], then an unpadded conv
-            full = x if cache is None else torch.cat([cache, x], dim=2)
-            return F.conv3d(F.pad(full, (pad[0], pad[1], pad[2], pad[3], zf, 0)), w, bias)
-
-        out = _cf_checked(
-            ("causal", tuple(x.shape), tuple(w.shape), pad[0], tc, zf, bias is not None),
-            lambda: _dkci.conv3d_cf(x, _packed(w, cf=True), bias, kd=kd, padding=pad[0], x_prev=cache, zero_frames=zf),
-            reference,
-        )
-        if out is None:
-            return None
-    else:
+    zf = pad[4] - tc
+    if residual is not None or residual_bias is not None:  # channels_last level only: tolerance-based, unchecked
         out = _dk.conv3d_cl(
             x,
             _packed(w),
@@ -277,9 +271,26 @@ def causal_conv3d(
             padding=pad[0],
             cout=w.shape[0],
             x_prev=cache,
-            zero_frames=pad[4] - tc,
+            zero_frames=zf,
             residual=residual,
         )
+    else:
+
+        def reference() -> torch.Tensor:  # the Wan CausalConv3d formulation: pad [cache | x], then an unpadded conv
+            full = x if cache is None else torch.cat([cache, x], dim=2)
+            return F.conv3d(F.pad(full, (pad[0], pad[1], pad[2], pad[3], zf, 0)), w, bias)
+
+        out = _checked(
+            ("causal", cf, tuple(x.shape), x.stride(), tuple(w.shape), pad[0], tc, zf, bias is not None),
+            (lambda: _dkci.conv3d_cf(x, _packed(w, cf=True), bias, kd=kd, padding=pad[0], x_prev=cache, zero_frames=zf))
+            if cf
+            else lambda: _dk.conv3d_cl(
+                x, _packed(w), bias, kd=kd, padding=pad[0], cout=w.shape[0], x_prev=cache, zero_frames=zf
+            ),
+            reference,
+        )
+        if out is None:
+            return None
     fmt = torch.contiguous_format if cf else torch.channels_last_3d
     keep = min(keep_frames, tc + x.shape[2])
     if keep <= x.shape[2]:
