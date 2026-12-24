@@ -1765,8 +1765,8 @@ class SenseNovaU1Pipeline(
         ``loaded_weight`` is the tensor read for checkpoint entry ``name`` and ``param``
         is the parameter it would be copied into. Pre-quantized SenseNova files keep
         8-bit weights next to a ``weight_scale`` this loader does not read, so a cast
-        would load garbage without an error. Wider tensors, and 8-bit tensors of the
-        parameter's own dtype as in serialized FP8, pass unchanged.
+        would load garbage without an error. Wider tensors, and 8-bit tensors whose
+        parameter already has their dtype, are left to the existing loader.
         """
         if loaded_weight.dtype.itemsize > 1 or loaded_weight.dtype == param.dtype:
             return

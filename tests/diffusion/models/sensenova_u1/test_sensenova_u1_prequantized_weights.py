@@ -4,8 +4,11 @@
 import pytest
 import torch
 import torch.nn as nn
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
+from vllm.config import LoadConfig
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.sensenova_u1.pipeline_sensenova_u1 import SenseNovaU1Pipeline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -48,19 +51,55 @@ def test_rejects_8bit_weight_for_param_of_other_dtype(path, checkpoint_dtype, pa
         _Stub(dtype=param_dtype).load_weights([(name, torch.ones(shape).to(checkpoint_dtype))])
 
 
-def test_bf16_and_matching_8bit_weights_still_load():
+def test_guard_passes_bf16_and_same_dtype_8bit_tensors():
     assert len(_Stub().load_weights([(n, torch.ones(s).bfloat16()) for n, s in LOAD_PATH_TENSORS.values()])) == 3
-    fp8, serialized_fp8 = torch.ones(4, 4).to(torch.float8_e4m3fn), _Stub(dtype=torch.float8_e4m3fn)
-    serialized_fp8.load_weights([(LOAD_PATH_TENSORS["plain"][0], fp8)])
-    assert torch.equal(serialized_fp8.language_model.model.layers[0].mlp.down_proj.weight.float(), fp8.float())
+    fp8, fp8_params = torch.ones(4, 4).to(torch.float8_e4m3fn), _Stub(dtype=torch.float8_e4m3fn)
+    fp8_params.load_weights([(LOAD_PATH_TENSORS["plain"][0], fp8)])
+    assert torch.equal(fp8_params.language_model.model.layers[0].mlp.down_proj.weight.float(), fp8.float())
 
 
-def test_native_folder_with_bf16_and_int8_copies(tmp_path):
-    name, w = LOAD_PATH_TENSORS["plain"][0], torch.randn(4, 4) * 0.02
-    scale = w.abs().amax(dim=1, keepdim=True) / 127
-    save_file({name: w.bfloat16()}, str(tmp_path / "SenseNova-U1.6-BF16.safetensors"))
-    int8 = {name: torch.round(w / scale).to(torch.int8), name + "_scale": scale}
-    save_file(int8, str(tmp_path / "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors"))
-    weights = [item for path in sorted(tmp_path.glob("*.safetensors")) for item in load_file(path).items()]
+def _write_checkpoint(path, kind):
+    torch.manual_seed(0)
+    tensors = {}
+    for name, shape in LOAD_PATH_TENSORS.values():
+        w = torch.randn(shape) * 0.02
+        if kind == "bf16":
+            tensors[name] = w.bfloat16()
+            continue
+        scale = w.abs().amax(dim=1, keepdim=True) / (127 if kind == "int8" else 448)
+        q = torch.round(w / scale).to(torch.int8) if kind == "int8" else (w / scale).to(torch.float8_e4m3fn)
+        tensors |= {name: q, name + "_scale": scale}
+    save_file(tensors, str(path))
+    return tensors
+
+
+def _load_folder(folder):
+    model = _Stub()
+    model.weights_sources = [DiffusersPipelineLoader.ComponentSource(str(folder), None, None, fall_back_to_pt=False)]
+    config = OmniDiffusionConfig(model=str(folder), dtype=torch.bfloat16)
+    DiffusersPipelineLoader(LoadConfig(load_format="auto"), config).load_weights(model)
+    return model
+
+
+def test_loader_loads_bf16_only_folder(tmp_path):
+    expected = _write_checkpoint(tmp_path / "SenseNova-U1.6-BF16.safetensors", "bf16")
+    model = _load_folder(tmp_path)
+    plain = LOAD_PATH_TENSORS["plain"][0]
+    assert torch.equal(model.language_model.model.layers[0].mlp.down_proj.weight, expected[plain])
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"SenseNova-U1.6-BF16": "bf16", "SenseNova-U1.6-INT8-ConvRot-W8A8": "int8"},
+        {"SenseNova-U1.6-BF16": "bf16", "SenseNova-U1.6-FP8-E4M3FN-W8A8": "fp8"},
+        {"SenseNova-U1.6-FP8-E4M3FN-W8A8": "fp8"},
+        {"a-int8": "int8", "b-bf16": "bf16"},
+    ],
+    ids=["native-bf16-int8", "native-bf16-fp8", "native-fp8-only", "int8-read-before-bf16"],
+)
+def test_loader_rejects_folder_with_8bit_checkpoint(tmp_path, files):
+    for stem, kind in files.items():
+        _write_checkpoint(tmp_path / f"{stem}.safetensors", kind)
     with pytest.raises(ValueError, match="SenseNova-U1.6-8B-MoT-Native"):
-        _Stub().load_weights(weights)
+        _load_folder(tmp_path)
