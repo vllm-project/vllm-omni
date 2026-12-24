@@ -955,7 +955,7 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
         from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
             MiniCPMO45OmniForConditionalGeneration,
         )
-        from vllm_omni.worker_v2.omni_model_runner import GPUModelRunner, OmniGPUModelRunner
+        from vllm_omni.worker.omni_model_runner import GPUModelRunner, OmniGPUModelRunner
 
         model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
         torch.nn.Module.__init__(model)

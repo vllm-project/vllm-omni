@@ -94,7 +94,7 @@ def _signal_exit_code(signum: int) -> int:
 
 def _bind_first_audio_sink(model_executor: Any, output_queue: Any, scheduler: Any) -> bool:
     """Bind in-process first audio to the generic engine output sink."""
-    from vllm_omni.worker_v2.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
+    from vllm_omni.worker.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
 
     if not supports_in_process_first_audio(model_executor.vllm_config, type(model_executor)):
         return False
@@ -275,21 +275,11 @@ class StageEngineCoreProc(EngineCoreProc):
         Invoked over the UTILITY channel by the orchestrator once every stage
         has finished with the request. Idempotent and safe for unknown ids.
         """
-        adapter = getattr(getattr(self, "scheduler", None), "chunk_transfer_adapter", None)
-        if adapter is None:
-            # The MRv2 native data plane sends from the runner, not the scheduler.
-            if request_ids and getattr(self.scheduler, "_native_data_plane", False):
-                try:
-                    self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
-                except Exception as e:
-                    # A failed release leaks the requests' SHM segments.
-                    logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
-            return
-        for request_id in request_ids or ():
+        if request_ids and getattr(self.scheduler, "_native_data_plane", False):
             try:
-                adapter.release_shm_resources(request_id)
+                self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
             except Exception as e:
-                logger.debug("omni_release_request_resources(%s) failed: %s", request_id, e)
+                logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
 
     def preprocess_add_request(self, request: OmniEngineCoreRequest) -> tuple[Any, int]:
         """Preserve omni payloads when vLLM builds its scheduler request."""
