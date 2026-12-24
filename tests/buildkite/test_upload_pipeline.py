@@ -425,7 +425,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setattr(upload_pipeline, "_github_webhook_payload", lambda: payload)
     selected_head = old_head if mode == "old-head" else head
     author = {"id": 101 if platform == "cuda" else 202}
-    comments = [
+    comments: list[dict[str, object]] = [
         {"user": author, "body": f"ci-{platform} {selected_head} earlier-selection"},
         {
             "user": author,
