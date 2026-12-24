@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import os
-from functools import cache
+from collections.abc import Callable
 
 import torch
 from vllm.logger import init_logger
@@ -17,27 +17,24 @@ from ..native.attention_ops import correct_out_lse_with_sink, torch_varlen_atten
 
 logger = init_logger(__name__)
 
-# Architectures where the AITER kernel was checked against the Torch reference with sinks and graph capture.
-_VALIDATED_ARCHS = frozenset({"gfx942"})
+
+def _on_validated_arch() -> bool:
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
 
 
-@cache
-def _device_arch(index: int) -> str:
-    return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
-
-
-def _aiter_unsupported(device: torch.device) -> str | None:
+def _aiter_unsupported() -> str | None:
     from vllm._aiter_ops import is_aiter_found_and_supported
 
     if not is_aiter_found_and_supported():
         return "AITER is not installed or does not support this GPU"
-    arch = _device_arch(device.index if device.index is not None else torch.accelerator.current_device_index())
-    if arch not in _VALIDATED_ARCHS:
-        return f"AITER varlen attention is not validated on {arch}"
+    if not _on_validated_arch():
+        return "AITER varlen attention is validated on gfx942 only"
     return None
 
 
-def _flash_attn_varlen():
+def _flash_attn_varlen() -> Callable[..., tuple[torch.Tensor, ...]]:
     from aiter import flash_attn_varlen_func
 
     return flash_attn_varlen_func
@@ -64,7 +61,7 @@ def varlen_attention_with_sink(
         and q.shape[0] > 0
         and k.shape[0] > 0
     ):
-        unsupported = _aiter_unsupported(q.device)
+        unsupported = _aiter_unsupported()
         if unsupported is None:
             if max_seqlen_q is None:
                 max_seqlen_q = int(torch.diff(cu_seqlens_q).max().item()) if cu_seqlens_q.numel() > 1 else 0
@@ -83,7 +80,6 @@ def varlen_attention_with_sink(
                 deterministic=os.environ.get("MAGI2_DETERMINISTIC", "0") == "1",
                 return_lse=True,
             )[:2]
-            # Correct the learned sinks in FP32; AITER itself runs in the activation dtype.
             if sink is not None:
                 out = out.float()
             return correct_out_lse_with_sink(out, lse, sink)[0].to(q.dtype)
