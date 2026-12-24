@@ -386,6 +386,11 @@ def test_decode_base64_image_accepts_raw_base64():
     assert image.size == (2, 1)
 
 
+def test_decode_base64_image_rejects_empty_reference():
+    with pytest.raises(InvalidInputReferenceError, match="image data is empty"):
+        video_api_utils._decode_base64_image("", source="image_reference.image_url")
+
+
 def test_decode_base64_video_rejects_oversized_data_url_before_decode(monkeypatch):
     monkeypatch.setattr(video_api_utils, "MAX_VIDEO_INPUT_BYTES", 4)
     encoded = base64.b64encode(b"12345").decode()
