@@ -31,6 +31,7 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.logger import init_logger
 
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder
+from vllm_omni.worker_v2.warmup import in_profile_run
 
 from .stage0 import EncoderRequestError
 
@@ -41,6 +42,7 @@ _dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("minicpmo
 
 _DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 _RPC_TIMEOUT_S = 10.0
+_PROFILE_RPC_TIMEOUT_S = 60.0
 _RELEASE_TIMEOUT_S = 1
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
 
@@ -324,8 +326,13 @@ class _Channel:
         self.directory = directory
         self.slot: _IpcSlot | None = None
 
-    def exchange(self, message: object, *, one_way: bool = False):
-        deadline = time.monotonic() + (min(_RELEASE_TIMEOUT_S, self.timeout_s) if one_way else self.timeout_s)
+    def exchange(self, message: tuple[object, ...], *, one_way: bool = False):
+        timeout_s = self.timeout_s
+        if one_way:
+            timeout_s = min(_RELEASE_TIMEOUT_S, timeout_s)
+        elif message[0] == "multimodal" and in_profile_run.get():
+            timeout_s = max(_PROFILE_RPC_TIMEOUT_S, timeout_s)
+        deadline = time.monotonic() + timeout_s
         _send(self.sock, message, deadline)
         if one_way:
             return None
