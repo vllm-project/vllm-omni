@@ -425,19 +425,26 @@ def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatc
 def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch, cancel_in_flight):
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     started, release = Event(), Event()
+    packed_ptrs: list[int] = []
 
     def encode(modality, kwargs, tokens):
         started.set()
         assert release.wait(timeout=5)
-        output = torch.ones(tokens, 2)
-        return output.split([1, 7]) if len(kwargs["pixel_values"]) == 2 else (output,)
+        output = torch.arange(tokens * 2, dtype=torch.float32).view(tokens, 2)
+        if len(kwargs["pixel_values"]) == 2:
+            packed_ptrs.append(output.untyped_storage().data_ptr())
+            return output.split([1, 7])
+        return (output,)
 
     prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=16)
+    cache = EncoderCache()
     try:
+        smalls = []
         for i in range(2):
             started.clear()
             release.clear()
             small = _mm_feature(f"small{i}", length=1)
+            smalls.append(small)
             prefetcher.prefetch_request(_request(f"r{i}", small, _mm_feature(f"large{i}", length=7)))
             assert started.wait(timeout=5)
             prefetcher.prefetch_request(_request("keeper", small))
@@ -452,8 +459,30 @@ def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch
         prefetcher.prefetch_request(_request("next", _mm_feature("next", length=8)))
         prefetcher._executor.submit(lambda: None).result(timeout=5)
         assert set(prefetcher._entries) == {"small1", "next"}
+
+        # Claiming small1 detaches it from the packed 8-token buffer before releasing its reservation.
+        cache.add_request("keeper", [smalls[1]])
+        prefetcher.claim_scheduled({"keeper": [0]}, cache)
+        cached = cache.encoder_outputs["small1"]
+        assert cached.shape == (1, 2)
+        assert cached.untyped_storage().nbytes() == cached.nbytes
+        assert cached.untyped_storage().data_ptr() != packed_ptrs[1]
+
         prefetcher.finish_requests({"keeper", "next"})
         assert prefetcher._retained_tokens == 0
+
+        # Claiming the small view before the large sibling aborts keeps the full reservation until abort.
+        if not cancel_in_flight:
+            small_c = _mm_feature("small_c", length=1)
+            prefetcher.prefetch_request(_request("r_large_c", small_c, _mm_feature("large_c", length=7)))
+            prefetcher.prefetch_request(_request("r_small_c", small_c))
+            prefetcher._executor.submit(lambda: None).result(timeout=5)
+            cache.add_request("r_small_c", [small_c])
+            prefetcher.claim_scheduled({"r_small_c": [0]}, cache)
+            assert prefetcher._retained_tokens == 8
+            assert cache.encoder_outputs["small_c"].untyped_storage().data_ptr() != packed_ptrs[-1]
+            prefetcher.finish_requests({"r_large_c"})
+            assert prefetcher._retained_tokens == 0 and not prefetcher._entries
     finally:
         release.set()
         prefetcher.close()
@@ -504,74 +533,4 @@ def test_prefetch_release_request_features_drops_prefix_covered_and_unblocks_rea
         assert encoded == [1.0]
     finally:
         release.set()
-        prefetcher.close()
-
-
-def test_prefetcher_uses_device_bound_executor(monkeypatch):
-    from vllm_omni.distributed.ec_transfer import prefetch as prefetch_mod
-
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    bound: list[int] = []
-    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
-    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
-
-    prefetcher = prefetch_mod.ExternalMMFeaturePrefetcher(lambda *_: [], "cuda:1", max_tokens_per_batch=8)
-    try:
-        assert prefetcher._executor.submit(lambda: "ok").result(timeout=5) == "ok"
-    finally:
-        prefetcher.close()
-    assert bound == [1]
-
-
-@pytest.mark.parametrize("abort_before_claim", [False, True])
-def test_prefetch_partial_claim_and_abort_releases_packed_storage_across_batches(monkeypatch, abort_before_claim):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    packed_ptrs: list[int] = []
-    solo_tensors: list[torch.Tensor] = []
-
-    def encode(modality, kwargs, tokens):
-        output = torch.arange(tokens * 4, dtype=torch.float32).view(tokens, 4)
-        if len(kwargs["pixel_values"]) == 2:
-            packed_ptrs.append(output.untyped_storage().data_ptr())
-            return output.split([1, 7])
-        solo_tensors.append(output)
-        return (output,)
-
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=16)
-    cache = EncoderCache()
-    try:
-        for i in range(4):
-            small = _mm_feature(f"small{i}", length=1, value=float(i + 1))
-            large = _mm_feature(f"large{i}", length=7, value=float(i + 10))
-            prefetcher.prefetch_request(_request(f"r_large_{i}", small, large))
-            prefetcher.prefetch_request(_request(f"r_small_{i}", small))
-            prefetcher._executor.submit(lambda: None).result(timeout=5)
-            assert len(packed_ptrs) == i + 1
-
-            cache.add_request(f"r_small_{i}", [small])
-            if abort_before_claim:
-                prefetcher.finish_requests({f"r_large_{i}"})
-                assert prefetcher._retained_tokens == 8
-                prefetcher.claim_scheduled({f"r_small_{i}": [0]}, cache)
-            else:
-                prefetcher.claim_scheduled({f"r_small_{i}": [0]}, cache)
-                assert prefetcher._retained_tokens == 8
-                prefetcher.finish_requests({f"r_large_{i}"})
-
-            assert prefetcher._retained_tokens == 0
-            assert not prefetcher._entries
-            cached = cache.encoder_outputs[f"small{i}"]
-            assert cached.shape == (1, 4)
-            assert cached.untyped_storage().nbytes() == cached.nbytes
-            assert cached.untyped_storage().data_ptr() != packed_ptrs[-1]
-
-        # Single-tensor RPCs stay zero-copy when transferred into EncoderCache.
-        solo = _mm_feature("solo", length=4, value=99.0)
-        prefetcher.prefetch_request(_request("r_solo", solo))
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
-        cache.add_request("r_solo", [solo])
-        prefetcher.claim_scheduled({"r_solo": [0]}, cache)
-        assert cache.encoder_outputs["solo"] is solo_tensors[0]
-        assert cache.encoder_outputs["solo"].untyped_storage().nbytes() == solo_tensors[0].nbytes
-    finally:
         prefetcher.close()

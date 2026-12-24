@@ -165,7 +165,7 @@ def create_device_executor(
 
 def _cuda_device_context(device: torch.device):
     if device.type == "cuda" and device.index is not None and torch.cuda.is_available():
-        return torch.cuda.device(device)
+        return torch.accelerator.device_index(device.index)
     return nullcontext()
 
 

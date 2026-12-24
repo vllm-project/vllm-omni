@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from torch.utils._pytree import tree_map_only
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
@@ -442,12 +443,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         return _encode_vision_frames(self._client, processed, early=early)
 
     def multimodal_embeddings(self, inputs):
-        outputs = self._call("multimodal", inputs)
-        if isinstance(outputs, torch.Tensor):
-            return detach_shared_storage(outputs)
-        if isinstance(outputs, (list, tuple)):
-            return type(outputs)(detach_shared_storage(t) if isinstance(t, torch.Tensor) else t for t in outputs)
-        return outputs
+        return tree_map_only(torch.Tensor, detach_shared_storage, self._call("multimodal", inputs))
 
     def _call_audio(self, payload):
         # Only the foreground can start a session. A reused ID must follow

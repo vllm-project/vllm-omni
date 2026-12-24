@@ -156,12 +156,8 @@ class ExternalEncoderModelState(OmniModelState):
                 scheduled.add(feature.identifier)
         return inputs
 
-    def _record_missing_keys(self, inputs) -> None:
-        self._recovery_idle = False
+    def _uncached_keys(self, inputs: dict[str, list[int]]):
         cache = self.encoder_cache
-        missing = self._missing_cache_keys
-        if missing is None:
-            missing = self._missing_cache_keys = set()
         for req_id, indices in inputs.items():
             features = cache.mm_features.get(req_id)
             if not features:
@@ -169,7 +165,14 @@ class ExternalEncoderModelState(OmniModelState):
             for index in indices:
                 key = features[index].identifier
                 if key not in cache.encoder_outputs:
-                    missing.add(key)
+                    yield key
+
+    def _record_missing_keys(self, inputs) -> None:
+        self._recovery_idle = False
+        missing = self._missing_cache_keys
+        if missing is None:
+            missing = self._missing_cache_keys = set()
+        missing.update(self._uncached_keys(inputs))
 
     def _prune_missing_keys(self) -> bool:
         missing = self._missing_cache_keys
@@ -232,25 +235,16 @@ class ExternalEncoderModelState(OmniModelState):
                 self.execute_mm_encoder(inputs)
             except EncoderRequestError as exc:
                 batch_error = str(exc)
-                for req_id, indices in inputs.items():
-                    features = self.encoder_cache.mm_features.get(req_id)
-                    if not features:
-                        continue
-                    for index in indices:
-                        key = features[index].identifier
-                        if key not in self.encoder_cache.encoder_outputs:
-                            retry_errors[key] = batch_error
+                for key in self._uncached_keys(inputs):
+                    retry_errors[key] = batch_error
                 if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
                     for req_id, indices in inputs.items():
                         try:
                             self.execute_mm_encoder({req_id: indices})
                         except EncoderRequestError as retry:
-                            features = self.encoder_cache.mm_features.get(req_id)
-                            if features:
-                                for index in indices:
-                                    key = features[index].identifier
-                                    if key not in self.encoder_cache.encoder_outputs:
-                                        retry_errors[key] = str(retry)
+                            retry_msg = str(retry)
+                            for key in self._uncached_keys({req_id: indices}):
+                                retry_errors[key] = retry_msg
                             if not isinstance(retry, EncoderBatchRejectedError):
                                 break
                 self._record_missing_keys(inputs)

@@ -132,11 +132,14 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
     engine = Mock()
     engine.vllm_config.scheduler_config.max_num_seqs = 1
     engine.vllm_config.model_config = SimpleNamespace(model="generic", revision=None, dtype=torch.float32)
+    engine.model_executor.driver_worker.worker.get_model.return_value = SimpleNamespace(
+        encoder_capabilities=lambda: True
+    )
     seen_batches: list[list[str]] = []
     monkeypatch.setattr(
         ec_server, "run_encoder_step", lambda _engine, _model, batch: seen_batches.append([w.operation for w in batch])
     )
-    with EncoderServer(tmp_path / "e", tmp_path, engine, capabilities=True) as server:
+    with EncoderServer(tmp_path / "e", tmp_path, engine) as server:
         server.inbox.put(EncoderWork("release", "s1"))
         server.inbox.put(EncoderWork("release", "s2"))
         server.inbox.put(EncoderWork("dense", []))
@@ -144,7 +147,7 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
         server.run()
     assert seen_batches == [["release", "release", "dense"]]
 
-    with EncoderServer(tmp_path / "e2", tmp_path, engine, capabilities=True) as server:
+    with EncoderServer(tmp_path / "e2", tmp_path, engine) as server:
         owner, child = socket.socketpair()
         with child:
             owner.close()
@@ -154,7 +157,7 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
 
     # Shutdown sentinel arriving mid-drain fails already-dequeued works instead of hanging callers.
     engine.vllm_config.scheduler_config.max_num_seqs = 4
-    with EncoderServer(tmp_path / "e3", tmp_path, engine, capabilities=True) as server:
+    with EncoderServer(tmp_path / "e3", tmp_path, engine) as server:
         pending_work = EncoderWork("dense", [])
         server.inbox.put(pending_work)
         server.inbox.put(None)
@@ -163,7 +166,7 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
 
     # Works queued right behind the shutdown sentinel are drained and failed on exit.
     seen_batches.clear()
-    with EncoderServer(tmp_path / "e4", tmp_path, engine, capabilities=True) as server:
+    with EncoderServer(tmp_path / "e4", tmp_path, engine) as server:
         trailing_a = EncoderWork("dense", [])
         trailing_b = EncoderWork("dense", [])
         server.inbox.put(None)

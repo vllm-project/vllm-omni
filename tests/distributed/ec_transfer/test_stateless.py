@@ -3,16 +3,19 @@
 
 import gc
 import weakref
+from contextlib import contextmanager
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
-from vllm.config import SchedulerConfig
+from vllm.config import ECTransferConfig, SchedulerConfig
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 from vllm_omni.distributed.ec_transfer import stateless as ec_stateless
-from vllm_omni.distributed.ec_transfer.server import EncoderServer
+from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector, EncoderServer
 from vllm_omni.distributed.ec_transfer.stateless import (
     _DICT_IPC_SUFFIX,
     ExternalEncoderSpec,
@@ -22,18 +25,69 @@ from vllm_omni.distributed.ec_transfer.stateless import (
     resolve_external_encoder_spec,
     unpack_dict_ipc,
 )
-from vllm_omni.distributed.ec_transfer.transport import create_ec_connector, stage_tensors
+from vllm_omni.distributed.ec_transfer.transport import IpcSlot, stage_tensors
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
-def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
+@contextmanager
+def _start_generic_server(tmp_path, monkeypatch, encoder, mc, *, use_ipc: bool = False, seen_rows=None):
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     tmp_path.chmod(0o700)
+    transfer = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    connector = EncoderIPCConnector(
+        SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
+    )
+    connector.pending_by_key = encoder.pending_by_key
+    engine = Mock()
+    engine.vllm_config.model_config = mc
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 4096
+    engine.vllm_config.scheduler_config.max_num_seqs = 8
+    engine.model_executor.driver_worker.worker.get_model.return_value = encoder
 
+    requests = []
+
+    def add_request(req):
+        if seen_rows is not None:
+            seen_rows.append(len(req.prompt_token_ids))
+        requests.append(req)
+
+    def step():
+        batch = list(requests)
+        requests.clear()
+        slots = torch.tensor([int(r.mm_features[0].data["duplex_slot"].data.item()) for r in batch])
+        packed_list = encoder.embed_multimodal(duplex_slot=slots)
+        sanity_check_mm_encoder_outputs(packed_list, expected_num_items=len(batch))
+        items = []
+        for req, packed in zip(batch, packed_list, strict=True):
+            connector.save_caches({req.request_id: packed}, req.request_id)
+            items.append(
+                SimpleNamespace(request_id=req.request_id, finished=True, ec_transfer_params={req.request_id: {}})
+            )
+        return {0: SimpleNamespace(outputs=items)}, True
+
+    engine.add_request.side_effect = add_request
+    engine.step.side_effect = step
+    engine.post_step.side_effect = lambda _: None
+    sock_path = tmp_path / "generic.sock"
+    with EncoderServer(sock_path, tmp_path, engine, ipc=use_ipc) as server:
+        thread = Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            yield sock_path
+        finally:
+            server.inbox.put(None)
+            thread.join(timeout=5)
+
+
+def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
     loaded_weight_names: list[str] = []
     seen_rows: list[int] = []
 
@@ -76,64 +130,27 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
     encoder.load_weights([("visual.w", torch.ones(1)), ("language_model.w", torch.ones(1))])
     assert loaded_weight_names == ["visual.w"]
 
-    producer_ec = create_ec_connector(str(tmp_path), "ec_producer")
-    engine = Mock()
-    engine.vllm_config.model_config = mc
-    engine.vllm_config.scheduler_config.max_num_batched_tokens = 4096
-    engine.vllm_config.scheduler_config.max_num_seqs = 8
-    engine.model_executor.driver_worker.worker.get_model.return_value = encoder
-
-    requests = []
-
-    def add_request(req):
-        seen_rows.append(len(req.prompt_token_ids))
-        requests.append(req)
-
-    def step():
-        batch = list(requests)
-        requests.clear()
-        slots = torch.tensor([int(r.mm_features[0].data["duplex_slot"].data.item()) for r in batch])
-        packed_list = encoder.embed_multimodal(duplex_slot=slots)
-        items = []
-        for req, packed in zip(batch, packed_list, strict=True):
-            producer_ec.save_caches({req.request_id: packed}, req.request_id)
-            items.append(
-                SimpleNamespace(request_id=req.request_id, finished=True, ec_transfer_params={req.request_id: {}})
-            )
-        return {0: SimpleNamespace(outputs=items)}, True
-
-    engine.add_request.side_effect = add_request
-    engine.step.side_effect = step
-    engine.post_step.side_effect = lambda _: None
-
-    sock_path = tmp_path / "generic.sock"
-    vc.additional_config["duplex_encoder_endpoints"] = [str(sock_path)]
-    with EncoderServer(sock_path, tmp_path, engine) as server:
-        t = Thread(target=server.run, daemon=True)
-        t.start()
+    with _start_generic_server(tmp_path, monkeypatch, encoder, mc, seen_rows=seen_rows) as sock_path:
+        vc.additional_config["duplex_encoder_endpoints"] = [str(sock_path)]
+        client = StatelessEncoderClient(vc, spec, device="cpu")
         try:
-            client = StatelessEncoderClient(vc, spec, device="cpu")
-            try:
-                img_out = client.encode_mm_inputs(
-                    "image",
-                    {"pixel_values": torch.zeros(8, 4), "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]])},
-                    num_tokens=4,
-                )
-                assert len(img_out) == 2 and img_out[0].shape == (2, 16)
-                torch.testing.assert_close(img_out[1], torch.full((2, 16), 2.0))
+            img_out = client.encode_mm_inputs(
+                "image",
+                {"pixel_values": torch.zeros(8, 4), "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]])},
+                num_tokens=4,
+            )
+            assert len(img_out) == 2 and img_out[0].shape == (2, 16)
+            torch.testing.assert_close(img_out[1], torch.full((2, 16), 2.0))
 
-                aud_out = client.embed_multimodal(
-                    input_audio_features=torch.zeros(128, 100),
-                    audio_feature_lengths=torch.tensor([100]),
-                )
-                assert len(aud_out) == 1 and aud_out[0].shape == (3, 4)
-                torch.testing.assert_close(aud_out[0], torch.full((3, 4), 10.0))
-                assert seen_rows == [4, 1]
-            finally:
-                client.close()
+            aud_out = client.embed_multimodal(
+                input_audio_features=torch.zeros(128, 100),
+                audio_feature_lengths=torch.tensor([100]),
+            )
+            assert len(aud_out) == 1 and aud_out[0].shape == (3, 4)
+            torch.testing.assert_close(aud_out[0], torch.full((3, 4), 10.0))
+            assert seen_rows == [4, 1]
         finally:
-            server.inbox.put(None)
-            t.join(timeout=5)
+            client.close()
 
 
 def test_prepare_and_unpack_dict_ipc_explicit_and_auto():
@@ -236,21 +253,8 @@ def test_qwen3_omni_external_encoder_spec_resolution_and_validation():
 @pytest.mark.parametrize("order", ["vision_first", "audio_first"])
 @pytest.mark.parametrize("use_ipc", [False, True])
 def test_stateless_mixed_and_batched_outputs_preserve_shapes_and_order(tmp_path, monkeypatch, order, use_ipc):
-    from vllm.config import ECTransferConfig
-    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-    from vllm.v1.request import Request
-    from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
-
-    from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector
-    from vllm_omni.distributed.ec_transfer.transport import IpcSlot
-
-    monkeypatch.setattr(
-        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
-    )
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda _device: MagicMock())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
-    tmp_path.chmod(0o700)
 
     seen_key_orders: list[list[str]] = []
 
@@ -283,49 +287,13 @@ def test_stateless_mixed_and_batched_outputs_preserve_shapes_and_order(tmp_path,
     )
     producer_cls = make_generic_encoder_producer(MixedWidthMMModel, spec)
     mc = SimpleNamespace(model="mixed-mm", revision=None, dtype=torch.bfloat16, trust_remote_code=False)
-    sock_path = tmp_path / "mixed.sock"
     vc = SimpleNamespace(
         model_config=mc,
         device_config=SimpleNamespace(device=torch.device("cpu")),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        additional_config={"duplex_encoder_prefetch": False, "duplex_encoder_endpoints": [str(sock_path)]},
+        additional_config={"duplex_encoder_prefetch": False},
     )
     encoder = producer_cls(vllm_config=vc)
-    transfer = ECTransferConfig(
-        ec_connector="ECExampleConnector",
-        ec_role="ec_producer",
-        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
-    )
-    connector = EncoderIPCConnector(
-        SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
-    )
-    connector.pending_by_key = encoder.pending_by_key
-
-    engine = Mock()
-    engine.vllm_config.model_config = mc
-    engine.vllm_config.scheduler_config.max_num_batched_tokens = 4096
-    engine.vllm_config.scheduler_config.max_num_seqs = 8
-    engine.model_executor.driver_worker.worker.get_model.return_value = encoder
-
-    requests: list[Request] = []
-
-    def step():
-        batch = list(requests)
-        requests.clear()
-        slots = torch.tensor([int(r.mm_features[0].data["duplex_slot"].data.item()) for r in batch])
-        packed_list = encoder.embed_multimodal(duplex_slot=slots)
-        sanity_check_mm_encoder_outputs(packed_list, expected_num_items=len(batch))
-        items = []
-        for req, packed in zip(batch, packed_list, strict=True):
-            connector.save_caches({req.request_id: packed}, req.request_id)
-            items.append(
-                SimpleNamespace(request_id=req.request_id, finished=True, ec_transfer_params={req.request_id: {}})
-            )
-        return {0: SimpleNamespace(outputs=items)}, True
-
-    engine.add_request.side_effect = requests.append
-    engine.step.side_effect = step
-    engine.post_step.side_effect = lambda _: None
 
     shared_ipc_buf = torch.zeros(4096, dtype=torch.uint8)
     if use_ipc:
@@ -335,49 +303,41 @@ def test_stateless_mixed_and_batched_outputs_preserve_shapes_and_order(tmp_path,
             classmethod(lambda cls, resources, device, payload: (cls(shared_ipc_buf, Mock(), Mock()), b"srv")),
         )
 
-    with EncoderServer(sock_path, tmp_path, engine, ipc=use_ipc) as server:
-        t = Thread(target=server.run, daemon=True)
-        t.start()
+    with _start_generic_server(tmp_path, monkeypatch, encoder, mc, use_ipc=use_ipc) as sock_path:
+        vc.additional_config["duplex_encoder_endpoints"] = [str(sock_path)]
+        client = StatelessEncoderClient(vc, spec, device="cpu")
         try:
-            client = StatelessEncoderClient(vc, spec, device="cpu")
-            try:
-                if use_ipc:
-                    channel = client._client.main[0].channel
-                    assert channel is not None
-                    assert channel.exchange(("open_ipc", (b"mem", b"cli", 4096))) == b"srv"
-                    channel.slot = IpcSlot(shared_ipc_buf, Mock(), Mock(), MagicMock())
-                vision_kwargs = {
-                    "pixel_values": torch.arange(32, dtype=torch.float32).reshape(8, 4),
-                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
-                }
-                audio_kwargs = {
-                    "input_audio_features": torch.zeros(128, 10),
-                    "audio_feature_lengths": torch.tensor([10]),
-                }
-                kwargs = (
-                    {**vision_kwargs, **audio_kwargs} if order == "vision_first" else {**audio_kwargs, **vision_kwargs}
-                )
-                out = client.embed_multimodal(**kwargs)
-                assert seen_key_orders == [list(kwargs.keys())]
-                if use_ipc:
-                    assert (shared_ipc_buf != 0).any()
-                    assert not any(p.is_dir() for p in tmp_path.iterdir())
-                if order == "vision_first":
-                    assert [tensor.shape for tensor in out] == [torch.Size([2, 16]), torch.Size([3, 4])]
-                    torch.testing.assert_close(out[0], torch.full((2, 16), 3.0, dtype=torch.bfloat16))
-                    torch.testing.assert_close(out[1], torch.full((3, 4), 7.0, dtype=torch.bfloat16))
-                else:
-                    assert [tensor.shape for tensor in out] == [torch.Size([3, 4]), torch.Size([2, 16])]
-                    torch.testing.assert_close(out[0], torch.full((3, 4), 7.0, dtype=torch.bfloat16))
-                    torch.testing.assert_close(out[1], torch.full((2, 16), 3.0, dtype=torch.bfloat16))
+            if use_ipc:
+                channel = client._client.main[0].channel
+                assert channel is not None
+                assert channel.exchange(("open_ipc", (b"mem", b"cli", 4096))) == b"srv"
+                channel.slot = IpcSlot(shared_ipc_buf, Mock(), Mock(), MagicMock())
+            vision_kwargs = {
+                "pixel_values": torch.arange(32, dtype=torch.float32).reshape(8, 4),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            }
+            audio_kwargs = {
+                "input_audio_features": torch.zeros(128, 10),
+                "audio_feature_lengths": torch.tensor([10]),
+            }
+            kwargs = {**vision_kwargs, **audio_kwargs} if order == "vision_first" else {**audio_kwargs, **vision_kwargs}
+            out = client.embed_multimodal(**kwargs)
+            assert seen_key_orders == [list(kwargs.keys())]
+            if use_ipc:
+                assert (shared_ipc_buf != 0).any()
+                assert not any(p.is_dir() for p in tmp_path.iterdir())
+            expected = [torch.full((2, 16), 3.0, dtype=torch.bfloat16), torch.full((3, 4), 7.0, dtype=torch.bfloat16)]
+            if order == "audio_first":
+                expected.reverse()
+            assert [tensor.shape for tensor in out] == [tensor.shape for tensor in expected]
+            for actual, ref in zip(out, expected, strict=True):
+                torch.testing.assert_close(actual, ref)
 
+            if order == "vision_first":
                 for batch_size in (1, 2):
                     pixels = torch.arange(batch_size * 12, dtype=torch.float32).reshape(batch_size, 3, 4)
                     batched = client.embed_multimodal(pixel_values=pixels)
                     sanity_check_mm_encoder_outputs(batched, expected_num_items=batch_size)
                     torch.testing.assert_close(torch.stack(batched), pixels.transpose(1, 2))
-            finally:
-                client.close()
         finally:
-            server.inbox.put(None)
-            t.join(timeout=5)
+            client.close()

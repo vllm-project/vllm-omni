@@ -932,8 +932,11 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
         resources.callback(events.append, "free")
         return None
 
+    bound: list[int] = []
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    runtime = _managed_runtime(monkeypatch, device="cuda:0", connect=connect, open_slot=open_slot, events=events)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
+    runtime = _managed_runtime(monkeypatch, device="cuda:1", connect=connect, open_slot=open_slot, events=events)
     try:
         assert runtime._audio_executor is not None and runtime._vision_batcher is not None
         audio_started, vision_started = Event(), Event()
@@ -971,6 +974,7 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
         vision_fut.result(timeout=5)
         assert set(events[:2]) == {"audio_exit", "vision_exit"}
         assert events[2:] == ["stop", "free", "free"]
+        assert bound == [1, 1]
     finally:
         for peer in peers:
             peer.close()
@@ -1255,7 +1259,7 @@ def test_duplex_encoder_load_weights_captures_audio_cuda_graph_on_cuda(monkeypat
     model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)
     torch.nn.Module.__init__(model)
     model.runtime = Mock(device=device)
-    loaded_keys = []
+    loaded_keys: list[str] = []
 
     def fake_load(self, weights):
         loaded_keys.extend(k for k, _ in weights)
@@ -1282,22 +1286,6 @@ def test_endpoint_audio_batch_allows_chunk_zero_and_continuation_in_same_payload
     torch.testing.assert_close(outputs[1], torch.full((1, 2), 1.0))
     assert isinstance(outputs[2], EncoderRequestError)
     assert endpoint._sessions == {"s1"}
-
-
-def test_external_encoder_runtime_binds_cuda_device_on_background_executors(monkeypatch):
-    bound: list[int] = []
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
-    monkeypatch.setattr(torch.accelerator, "set_device_index", bound.append)
-
-    runtime = _managed_runtime(monkeypatch, device="cuda:1", connect=lambda *a: (Mock(slot=None), True))
-    try:
-        assert runtime._vision_batcher is not None and runtime._audio_executor is not None
-        assert runtime._vision_batcher._executor.submit(lambda: 1).result(timeout=5) == 1
-        assert runtime._audio_executor.submit(lambda: 2).result(timeout=5) == 2
-    finally:
-        runtime.close()
-    assert bound == [1, 1]
 
 
 def test_runtime_multimodal_embeddings_detaches_split_views_and_preserves_single_tensor():

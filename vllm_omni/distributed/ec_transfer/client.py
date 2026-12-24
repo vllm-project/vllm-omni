@@ -44,21 +44,21 @@ _ALLOWED_ENCODER_CONFIG_KEYS = frozenset(
 )
 
 
-def validate_encoder_config(config: Any, *, key: str = "duplex_encoder_config") -> None:
+def validate_encoder_config(config: Any) -> None:
     """Validate generic options for launching a managed V1 encoder process."""
     if not isinstance(config, dict):
-        raise ValueError(f"{key} must be an object")
+        raise ValueError("duplex_encoder_config must be an object")
     if unknown := config.keys() - _ALLOWED_ENCODER_CONFIG_KEYS:
-        raise ValueError(f"Unsupported {key} options: {sorted(unknown)}")
+        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
     for option in ("max_num_seqs", "max_num_batched_tokens"):
         if option in config and (type(config[option]) is not int or config[option] <= 0):
-            raise ValueError(f"{key}.{option} must be a positive integer")
+            raise ValueError(f"duplex_encoder_config.{option} must be a positive integer")
     if "gpu_memory_utilization" in config:
         fraction = config["gpu_memory_utilization"]
         if type(fraction) not in (int, float) or not 0 < fraction <= 1:
-            raise ValueError(f"{key}.gpu_memory_utilization must be in (0, 1]")
+            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
     if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
-        raise ValueError(f"{key}.ec_transfer_config must be an object")
+        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
 
 
 def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | None, tuple[str, ...]]:

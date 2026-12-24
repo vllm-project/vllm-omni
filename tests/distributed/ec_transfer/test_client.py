@@ -64,8 +64,6 @@ def _make_client(endpoints, *, tp_group=None):
 def test_validate_encoder_config_rejects_invalid_options(config):
     with pytest.raises(ValueError, match="duplex_encoder_config"):
         validate_encoder_config(config)
-    with pytest.raises(ValueError, match="custom_encoder_config"):
-        validate_encoder_config(config, key="custom_encoder_config")
 
 
 def test_parse_encoder_settings_and_numeric_options(monkeypatch):

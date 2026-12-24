@@ -58,17 +58,6 @@ def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
-    lib = Mock()
-    lib.cudaIpcGetMemHandle.side_effect = RuntimeError("IPC unsupported")
-    monkeypatch.setattr("vllm.distributed.device_communicators.cuda_wrapper.CudaRTLibrary", lambda: lib)
-    with cuda_ipc_buffer("cuda:0") as (buffer, handle):
-        assert buffer is None and handle is None
-        lib.cudaGetLastError.assert_called_once_with()
-        lib.cudaFree.assert_called_once_with(lib.cudaMalloc.return_value)
-    lib.cudaFree.assert_called_once()
-
-
 def test_ipc_event_unavailable_releases_allocation(monkeypatch):
     from vllm_omni.distributed.ec_transfer import transport as enc
 
@@ -280,16 +269,28 @@ def test_pack_and_consume_heterogeneous_embeddings_via_ipc_and_ec(tmp_path, monk
         ec_restored = consume_embeddings(consumer, tmp_path, receive_message(reader))
     torch.testing.assert_close(ec_restored, output, atol=0, rtol=0)
 
+    # Single 0-D scalar bypasses the 1-tensor fast path and stays 2D uint8 packed.
+    scalar = torch.tensor(3.5, dtype=torch.float32)
+    s_packed, s_layout, s_meta = pack_embeddings([scalar])
+    assert s_packed is not None and s_packed.ndim == 2 and s_packed.dtype == torch.uint8
+    s_buf = torch.zeros(s_packed.nbytes + 16, dtype=torch.uint8)
+    s_buf[: s_packed.nbytes].view_as(s_packed).copy_(s_packed)
+    s_restored = consume_embeddings(
+        None, tmp_path, ({"dtype": "uint8", "shape": list(s_packed.shape)}, s_layout, s_meta), s_buf
+    )
+    assert len(s_restored) == 1 and s_restored[0].shape == ()
+    torch.testing.assert_close(s_restored[0], scalar, atol=0, rtol=0)
+
 
 def test_cuda_ipc_buffer_switches_active_device_for_alloc_open_and_release(monkeypatch):
     from vllm.distributed.device_communicators.cuda_wrapper import cudaIpcMemHandle_t
 
-    active: list[torch.device] = []
-    seen: list[tuple[str, torch.device | None]] = []
+    active: list[int] = []
+    seen: list[tuple[str, int | None]] = []
 
     @contextmanager
-    def fake_device(dev):
-        active.append(torch.device(dev))
+    def fake_device_index(idx):
+        active.append(idx)
         try:
             yield
         finally:
@@ -313,30 +314,30 @@ def test_cuda_ipc_buffer_switches_active_device_for_alloc_open_and_release(monke
         cudaGetLastError=record("cudaGetLastError"),
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    monkeypatch.setattr(torch.accelerator, "device_index", fake_device_index)
     monkeypatch.setattr(torch, "as_tensor", record("as_tensor", torch.empty(16, dtype=torch.uint8)))
     monkeypatch.setattr("vllm.distributed.device_communicators.cuda_wrapper.CudaRTLibrary", lambda: lib)
 
-    target = torch.device("cuda:1")
     with cuda_ipc_buffer("cuda:1", size_bytes=16) as (buf, handle):
         assert buf is not None and handle == raw_handle
     with cuda_ipc_buffer("cuda:1", handle=raw_handle, size_bytes=16) as (buf, handle):
         assert buf is not None and handle == raw_handle
     assert seen == [
-        ("cudaMalloc", target),
-        ("cudaIpcGetMemHandle", target),
-        ("as_tensor", target),
-        ("cudaFree", target),
-        ("cudaIpcOpenMemHandle", target),
-        ("as_tensor", target),
-        ("cudaIpcCloseMemHandle", target),
+        ("cudaMalloc", 1),
+        ("cudaIpcGetMemHandle", 1),
+        ("as_tensor", 1),
+        ("cudaFree", 1),
+        ("cudaIpcOpenMemHandle", 1),
+        ("as_tensor", 1),
+        ("cudaIpcCloseMemHandle", 1),
     ]
 
     seen.clear()
     lib.cudaIpcGetMemHandle = Mock(side_effect=RuntimeError("boom"))
     with cuda_ipc_buffer("cuda:1", size_bytes=16) as (buf, handle):
         assert buf is None and handle is None
-    assert seen == [("cudaMalloc", target), ("cudaGetLastError", target), ("cudaFree", target)]
+        assert seen == [("cudaMalloc", 1), ("cudaGetLastError", 1), ("cudaFree", 1)]
+    assert seen == [("cudaMalloc", 1), ("cudaGetLastError", 1), ("cudaFree", 1)]
 
 
 def test_create_device_executor_binds_cuda_device_index(monkeypatch):
@@ -352,19 +353,6 @@ def test_create_device_executor_binds_cuda_device_index(monkeypatch):
     with create_device_executor("cpu", max_workers=1, thread_name_prefix="test-cpu") as pool:
         assert pool.submit(lambda: 9).result(timeout=5) == 9
     assert bound == [1, 2]
-
-
-def test_pack_and_consume_single_scalar_tensor(tmp_path):
-    scalar = torch.tensor(3.5, dtype=torch.float32)
-    packed, layout, meta = pack_embeddings([scalar])
-    assert packed is not None and packed.ndim == 2 and packed.dtype == torch.uint8
-    slot_buf = torch.zeros(packed.nbytes + 16, dtype=torch.uint8)
-    slot_buf[: packed.nbytes].view_as(packed).copy_(packed)
-    restored = consume_embeddings(
-        None, tmp_path, ({"dtype": "uint8", "shape": list(packed.shape)}, layout, meta), slot_buf
-    )
-    assert len(restored) == 1 and restored[0].shape == ()
-    torch.testing.assert_close(restored[0], scalar, atol=0, rtol=0)
 
 
 def test_detach_shared_storage_clones_only_larger_backing_views():

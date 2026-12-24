@@ -298,26 +298,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and request.num_computed_tokens - request.num_in_flight_tokens < request.num_prompt_tokens
             ):
                 delay_cache_blocks = True
-            if args:
-                return allocate(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens,
-                    num_external_computed_tokens,
-                    delay_cache_blocks,
-                    *args,
-                    **kwargs,
-                )
             return allocate(
                 request,
                 num_new_tokens,
-                num_new_computed_tokens=num_new_computed_tokens,
-                new_computed_blocks=new_computed_blocks,
-                num_lookahead_tokens=num_lookahead_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                delay_cache_blocks=delay_cache_blocks,
+                num_new_computed_tokens,
+                new_computed_blocks,
+                num_lookahead_tokens,
+                num_external_computed_tokens,
+                delay_cache_blocks,
+                *args,
                 **kwargs,
             )
 

@@ -190,8 +190,8 @@ class StageEngineCoreProc(EngineCoreProc):
             model = getattr(model_runner, "model", None)
             ext_client = getattr(getattr(model_runner, "model_state", None), "external_encoder_client", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
-            self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or (
-                None if ext_client is None else ext_client.early_request_prefetch
+            self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or getattr(
+                ext_client, "early_request_prefetch", None
             )
             self._finish_request_prefetch = getattr(model, "finish_request_prefetch", None) or getattr(
                 ext_client, "finish_requests", None
@@ -203,8 +203,7 @@ class StageEngineCoreProc(EngineCoreProc):
                 self.scheduler.release_encoder_prefix_features = release_prefix
             ready_hook = adapt_request_input_ready(
                 getattr(model, "input_ready", None),
-                getattr(model, "request_input_ready", None)
-                or (None if ext_client is None else ext_client.request_input_ready),
+                getattr(model, "request_input_ready", None) or getattr(ext_client, "request_input_ready", None),
             )
             if ready_hook is not None and hasattr(self.scheduler, "request_input_ready"):
                 self.scheduler.request_input_ready = ready_hook

@@ -335,7 +335,6 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         engine: EngineCore,
         *,
         ipc: bool = False,
-        capabilities: object = None,
     ):
         self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
         self.directory = Path(directory)
@@ -343,8 +342,7 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         self.model = engine.model_executor.driver_worker.worker.get_model()
         mc = engine.vllm_config.model_config
         self.ipc = ipc
-        if capabilities is None and hasattr(self.model, "encoder_capabilities"):
-            capabilities = self.model.encoder_capabilities()
+        capabilities = self.model.encoder_capabilities() if hasattr(self.model, "encoder_capabilities") else None
         device = getattr(self.model, "encoder_device", None)
         if device is None:
             device = getattr(getattr(engine.vllm_config, "device_config", None), "device", None)

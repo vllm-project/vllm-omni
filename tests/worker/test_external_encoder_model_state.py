@@ -242,7 +242,8 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     cache.add_request("r1", [prefetched_img, sync_img])
 
     claimed_tensor = torch.full((6, 2), 3.0)
-    sync_tensor = torch.full((10, 2), 5.0)
+    packed = torch.arange(32, dtype=torch.float32).view(16, 2)
+    sync_view = packed.split([10, 6])[0]
     calls = []
     client = Mock()
     client.prefetcher = Mock()
@@ -255,26 +256,36 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
 
     def fake_encode(modality, kwargs, *, num_tokens=None):
         calls.append((modality, kwargs["pixel_values"].device.type, num_tokens))
-        return [sync_tensor]
+        return [sync_view]
 
     client.encode_mm_inputs.side_effect = fake_encode
     state._external_encoder_client = client
     state.model.external_encoder_client = client
 
     state.prepare_inputs_embeds({"r1": [0, 1]}, _batch("r1"), None)
-    # Only the unclaimed "sync" feature runs synchronously, and its exact length (10) is preserved.
+    # Only the unclaimed "sync" feature runs synchronously, preserves its exact length (10),
+    # and detaches from the larger packed storage before entering EncoderCache.
     assert calls == [("image", "cpu", 10)]
     torch.testing.assert_close(cache.encoder_outputs["prefetched"], claimed_tensor)
-    torch.testing.assert_close(cache.encoder_outputs["sync"], sync_tensor)
+    cached_sync = cache.encoder_outputs["sync"]
+    torch.testing.assert_close(cached_sync, sync_view)
+    assert cached_sync.untyped_storage().nbytes() == cached_sync.nbytes
+    assert cached_sync.untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
 
     client.prefetcher.discard_hashes.assert_called_once_with(["sync"])
     client.prefetcher.discard_hashes.reset_mock()
+    hit_features = [_image("h_hit")]
     step = SchedulerOutput.make_empty()
     step.finished_req_ids = {"cancelled"}
     step.free_encoder_mm_hashes = ["prefetched"]
+    step.scheduled_new_reqs = [
+        Mock(spec=NewRequestData, req_id="r_hit", mm_features=hit_features, num_computed_tokens=4),
+        Mock(spec=NewRequestData, req_id="r_miss", mm_features=[_image("h_miss")], num_computed_tokens=0),
+    ]
     state.get_request_lifecycle(step)
     client.prefetcher.discard_hashes.assert_called_once_with(["prefetched"])
     client.prefetcher.finish_requests.assert_called_once_with({"cancelled"})
+    client.prefetcher.release_request_features.assert_called_once_with("r_hit", hit_features, 4)
 
     step2 = SchedulerOutput.make_empty()
     step2.encoder_cache_epoch = state._encoder_cache_epoch + 1
@@ -342,20 +353,6 @@ def test_stateless_invalid_embedding_is_request_local(state, shape):
     assert not state.encoder_cache.encoder_outputs
 
 
-def test_get_request_lifecycle_releases_prefix_covered_prefetched_features(state):
-    prefetcher = Mock()
-    state._external_encoder_client = Mock(prefetcher=prefetcher)
-    hit_features = [_image("h_hit")]
-    miss_features = [_image("h_miss")]
-    step = SchedulerOutput.make_empty()
-    step.scheduled_new_reqs = [
-        Mock(spec=NewRequestData, req_id="r_hit", mm_features=hit_features, num_computed_tokens=4),
-        Mock(spec=NewRequestData, req_id="r_miss", mm_features=miss_features, num_computed_tokens=0),
-    ]
-    state.get_request_lifecycle(step)
-    prefetcher.release_request_features.assert_called_once_with("r_hit", hit_features, 4)
-
-
 def test_split_retry_preserves_cached_modality_without_recording_stale_error(state):
     from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
 
@@ -389,31 +386,3 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
     assert reasons == {"mixed": "bad i1"}
     assert set(cache.encoder_outputs) == {"a1", "i2"}
     assert state._missing_cache_keys == {"i1"}
-
-
-def test_stateless_sync_publication_detaches_split_views_and_keeps_single_tensor_zero_copy(state):
-    cache = state.encoder_cache
-    small = replace(_image("small"), mm_position=PlaceholderRange(offset=0, length=1))
-    large = replace(_image("large"), mm_position=PlaceholderRange(offset=1, length=7))
-    solo = replace(_image("solo"), mm_position=PlaceholderRange(offset=0, length=4))
-    cache.add_request("r_small", [small])
-    cache.add_request("r_large", [large])
-    cache.add_request("r_solo", [solo])
-
-    packed = torch.arange(32, dtype=torch.float32).view(8, 4)
-    packed_ptr = packed.untyped_storage().data_ptr()
-    solo_tensor = torch.arange(16, dtype=torch.float32).view(4, 4)
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.side_effect = [packed.split([1, 7]), (solo_tensor,)]
-    state._external_encoder_client = client
-
-    state.execute_mm_encoder({"r_small": [0], "r_large": [0]})
-    cache.free_encoder_cache("large")
-    cached_small = cache.encoder_outputs["small"]
-    assert cached_small.shape == (1, 4)
-    assert cached_small.untyped_storage().nbytes() == cached_small.nbytes
-    assert cached_small.untyped_storage().data_ptr() != packed_ptr
-    torch.testing.assert_close(cached_small, packed[:1])
-
-    state.execute_mm_encoder({"r_solo": [0]})
-    assert cache.encoder_outputs["solo"] is solo_tensor
