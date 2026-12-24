@@ -305,7 +305,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             connector = payload_transfer_manager.connector
             if connector is None or connector.health()["status"] != "healthy":
                 payload_transfer_manager.close()
-                stage_id = connector_config.get("stage_id", od_config.stage_id)
+                stage_id = connector_config.get("stage_id", payload_transfer_manager.config.stage_id)
                 raise RuntimeError(f"Failed to initialize SharedMemoryConnector for diffusion stage {stage_id}")
         self._kv_connector = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled

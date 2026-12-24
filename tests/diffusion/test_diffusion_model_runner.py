@@ -101,6 +101,38 @@ def test_synchronous_diffusion_shm_startup_by_rank(
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("nested_id, expected_id", [(None, 1), (0, 0), (2, 2)])
+def test_synchronous_diffusion_shm_runner_stage_fallback(tmp_path, nested_id, expected_id):
+    from vllm.config import VllmConfig
+
+    scope = str(tmp_path)
+    config = OmniDiffusionConfig(
+        stage_id=1,
+        omni_kv_config={"connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope}},
+    )
+    if nested_id is not None:
+        config.omni_kv_config["stage_id"] = nested_id
+
+    runner = DiffusionModelRunner(Mock(spec=VllmConfig), config, torch.device("cpu"))
+    manager = runner.kv_transfer_manager
+    assert manager is not None
+    src, dst = ("0" if expected_id else "1"), str(expected_id)
+    sender = SharedMemoryConnector({"stage_id": int(src), "wakeup_scope": scope})
+    key = f"{tmp_path.name}-first"
+    try:
+        assert sender.put(src, dst, key, {"conditioning": 1})[0]
+        assert manager.connector.get(src, dst, key)[0] == {"conditioning": 1}
+        assert manager.config.stage_id == expected_id
+        if nested_id is None:
+            assert manager.recv_stages == ("0", "1")
+        assert config.omni_kv_config.get("stage_id") == nested_id
+    finally:
+        manager.close()
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 @pytest.mark.parametrize("failure", ["factory", "visibility"])
 def test_synchronous_diffusion_shm_startup_failure(tmp_path, monkeypatch, failure):
     from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory

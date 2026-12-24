@@ -90,7 +90,13 @@ def test_h3_agkv2_shm_edges_share_deployment_scope():
 
 
 def test_h3_agkv2_shm_stage_ids_and_first_writes(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import torch
+    from vllm.config import VllmConfig
+
     from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
     from vllm_omni.engine.stage_init_utils import (
         build_diffusion_config,
@@ -118,18 +124,20 @@ def test_h3_agkv2_shm_stage_ids_and_first_writes(tmp_path, monkeypatch):
             else:
                 metadata = extract_stage_metadata_from_omni_stage_config(stage)
                 od_config = build_diffusion_config(str(tmp_path), stage, metadata)
-                manager = OmniKVTransferManager.from_od_config(od_config)
+                runner = DiffusionModelRunner(Mock(spec=VllmConfig), od_config, torch.device("cpu"))
+                manager = runner.kv_transfer_manager
+                assert manager is not None
             stack.callback(manager.close)
             assert manager.config.stage_id == stage.stage_id
-            assert manager.connector is not None
-            assert manager.connector.stage_id == stage.stage_id
             managers.append(manager)
 
         for src, dst in ((0, 1), (1, 2)):
             edge = (str(src), str(dst))
             assert managers[src].send_stages == managers[dst].recv_stages == edge
             key = f"{tmp_path.name}-hop-{src}"
+            assert managers[src].connector.stage_id == src
             assert managers[src].connector.put(*edge, key, {"hop": src})[0]
+            assert managers[dst].connector.stage_id == dst
             assert managers[dst].connector.get(*edge, key)[0] == {"hop": src}
 
 

@@ -40,6 +40,7 @@ directories alone.
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.
+- An explicit SHM connector `stage_id` takes precedence. The transfer manager uses `omni_kv_config.stage_id` when present and falls back to the outer model or diffusion config's `stage_id` before computing the receive route.
 - For synchronous diffusion payloads, only the rank selected by `is_data_transfer_rank()` initializes the configured SHM connector at runner startup. This publishes the receiving stage ID before the first `put()`. Other ranks keep lazy access to the connector.
 - If connector creation or publication of the stage marker fails, the synchronous diffusion runner stops at startup with a stage-specific error. Check the preceding connector logs and the permissions on `/dev/shm`. Normal shutdown removes the receiver's marker.
 
