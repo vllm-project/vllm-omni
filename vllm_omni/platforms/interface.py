@@ -431,9 +431,11 @@ class OmniPlatform(Platform):
         """Whether pipelines that consult this capability may place scheduler
         timesteps and sigmas on the accelerator device. Currently consulted by
         QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline,
-        QwenImageLayeredPipeline, and QwenImage21Pipeline. True keeps the
-        default device-resident schedule; False keeps their timesteps and sigmas
-        on the host (CPU); other pipelines are unaffected."""
+        QwenImageLayeredPipeline, and QwenImage21Pipeline (plus subclasses that
+        inherit their timestep preparation, such as QwenImageDMD2Pipeline).
+        True keeps the default device-resident schedule; False keeps their
+        timesteps and sigmas on the host (CPU); other pipelines are
+        unaffected."""
         return True
 
     @classmethod

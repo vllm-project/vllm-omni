@@ -18,15 +18,21 @@ from vllm_omni.diffusion.models.qwen_image import (
     pipeline_qwen_image_edit_plus,
     pipeline_qwen_image_layered,
 )
-from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline, calculate_shift
+from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import (
+    QwenImageDMD2Pipeline,
+    QwenImagePipeline,
+    calculate_shift,
+)
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import QwenImageEditPipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit_plus import QwenImageEditPlusPipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_layered import QwenImageLayeredPipeline
 from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
+from vllm_omni.diffusion.models.schedulers import DMD2EulerScheduler
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.interface import OmniPlatform, UnspecifiedOmniPlatform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -41,16 +47,6 @@ _QWEN_SCHEDULER_CONFIG = {
     "max_image_seq_len": 8192,
     "shift_terminal": 0.02,
 }
-
-
-class _DefaultPlatform(OmniPlatform):
-    pass
-
-
-class _HostTimestepsPlatform(OmniPlatform):
-    @classmethod
-    def supports_device_scheduler_timesteps(cls) -> bool:
-        return False
 
 
 class _StubTextEncoder:
@@ -118,8 +114,12 @@ def test_prepare_timesteps_device_follows_platform_capability(
     pipeline_cls: type[nn.Module],
     supports_device: bool,
 ) -> None:
-    platform = _DefaultPlatform if supports_device else _HostTimestepsPlatform
-    monkeypatch.setattr(module, "current_omni_platform", platform)
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "supports_device_scheduler_timesteps",
+        classmethod(lambda cls: supports_device),
+        raising=False,
+    )
     recorded_devices = _install_recording_retrieve_timesteps(monkeypatch, module)
 
     target_device = torch.device("meta")
@@ -161,8 +161,12 @@ def test_layered_pipeline_timesteps_device_follows_platform_capability(
     monkeypatch: pytest.MonkeyPatch,
     supports_device: bool,
 ) -> None:
-    platform = _DefaultPlatform if supports_device else _HostTimestepsPlatform
-    monkeypatch.setattr(pipeline_qwen_image_layered, "current_omni_platform", platform)
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "supports_device_scheduler_timesteps",
+        classmethod(lambda cls: supports_device),
+        raising=False,
+    )
     monkeypatch.setattr(cfg_parallel, "get_classifier_free_guidance_world_size", lambda: 1)
     recorded_devices = _install_recording_retrieve_timesteps(monkeypatch, pipeline_qwen_image_layered)
 
@@ -293,3 +297,48 @@ def test_layered_pipeline_timesteps_device_follows_platform_capability(
         reference.set_timesteps(sigmas=np.linspace(1.0, 0, 5)[:-1], device=None, mu=mu)
         assert torch.equal(timesteps, reference.timesteps)
         assert torch.equal(pipeline.scheduler.sigmas, reference.sigmas)
+
+
+@pytest.mark.parametrize("supports_device", [True, False])
+def test_dmd2_pipeline_preserves_fixed_schedule_and_follows_platform_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    supports_device: bool,
+) -> None:
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "supports_device_scheduler_timesteps",
+        classmethod(lambda cls: supports_device),
+        raising=False,
+    )
+    recorded_devices = _install_recording_retrieve_timesteps(monkeypatch, pipeline_qwen_image)
+
+    dmd2_timesteps = [999, 749, 499, 249]
+    target_device = torch.device("meta")
+    pipeline = object.__new__(QwenImageDMD2Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = target_device
+    pipeline.scheduler = DMD2EulerScheduler(
+        num_train_timesteps=1000,
+        shift=1.0,
+        dmd2_timesteps=dmd2_timesteps,
+    )
+
+    timesteps, steps = pipeline.prepare_timesteps(len(dmd2_timesteps), sigmas=None, image_seq_len=1024)
+
+    assert steps == len(dmd2_timesteps), f"expected {len(dmd2_timesteps)} steps, got {steps}"
+    if supports_device:
+        assert recorded_devices == [target_device], f"expected {[target_device]}, got {recorded_devices}"
+        assert timesteps.device == target_device, f"expected timesteps on {target_device}, got {timesteps.device}"
+        assert pipeline.scheduler.sigmas.device == target_device, (
+            f"expected sigmas on {target_device}, got {pipeline.scheduler.sigmas.device}"
+        )
+    else:
+        assert recorded_devices == [None], f"expected [None], got {recorded_devices}"
+        assert timesteps.device.type == "cpu", f"expected CPU timesteps, got {timesteps.device}"
+        assert pipeline.scheduler.sigmas.device.type == "cpu", (
+            f"expected CPU sigmas, got {pipeline.scheduler.sigmas.device}"
+        )
+        reference = DMD2EulerScheduler(num_train_timesteps=1000, shift=1.0, dmd2_timesteps=dmd2_timesteps)
+        reference.set_timesteps(device=None)
+        assert torch.equal(timesteps, reference.timesteps), "DMD2 fixed timestep schedule was altered"
+        assert torch.equal(pipeline.scheduler.sigmas, reference.sigmas), "DMD2 fixed sigmas were altered"
