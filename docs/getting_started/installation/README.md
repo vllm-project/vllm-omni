@@ -15,6 +15,34 @@ vLLM-Omni supports the following hardware platforms:
     - [Intel XPU](gpu.md)
     - [MThreads MUSA](gpu.md)
 - [NPU](npu.md)
+- [SAIL PPU](#sail-ppu)
+
+## SAIL PPU
+
+Use a PPU image with compatible builds of vLLM 0.35, `vllm-sail`, and SAIL
+PyTorch. The tested stack is vLLM 0.35.0, `vllm-sail` 0.35.0rc2, SAIL SDK 2.2.1
+and FlashAttention 3 `3.0.0+v1.0.0.ppu2.2.1`. Install Omni from this checkout
+in the image's Python environment:
+
+```bash
+VLLM_OMNI_TARGET_DEVICE=sail python -m pip install --no-build-isolation .
+```
+
+Without `VLLM_OMNI_TARGET_DEVICE`, the build selects the `sail` target when
+`ppu-smi` is on `PATH`, before checking for CUDA.
+
+Omni detects SAIL PPU when `ppu-smi` runs successfully on `PATH` and the
+SAIL platform class can be imported. In that case Omni selects SAIL immediately,
+skipping CUDA and all other platform plugins, including external plugins.
+The SAIL runtime uses the CUDA-compatible
+`torch.cuda` API and `CUDA_VISIBLE_DEVICES`.
+Diffusion defaults to the SDK's FlashAttention 3 when available and Torch SDPA
+otherwise. If you set a `VLLM_PLUGINS` allowlist, include `ppu` and
+`vllm_omni_register_models`. To verify platform selection:
+
+```bash
+python -c 'from vllm_omni.platforms import current_omni_platform; assert current_omni_platform.is_ppu(); print(type(current_omni_platform).__name__)'
+```
 
 ## Upgrade to v0.34.0
 

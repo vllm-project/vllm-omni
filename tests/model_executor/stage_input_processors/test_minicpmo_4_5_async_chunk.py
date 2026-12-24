@@ -143,7 +143,7 @@ def test_venus_zero_frame_speech_flush_reaches_generation_receiver():
     try:
         connector.put("1", "2", "delegate_1_0", to_dict(payload))
         assert host._poll_single_request("delegate")
-        received = host.get_local_stage_payload("delegate")
+        received = host._local_stage_payload_cache.get("delegate")
         assert received["codes"]["audio"].tolist() == [0]
         assert received["meta"]["code_flat_numel"] == 0
         assert received["meta"]["codec_chunk_frames"] == 0

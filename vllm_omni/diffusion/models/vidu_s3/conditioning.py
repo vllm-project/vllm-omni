@@ -21,6 +21,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import platform
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -34,10 +35,13 @@ from PIL import Image, ImageOps
 from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
 
-from .utils import resolve_gpu_device
+from .utils import empty_device_cache, out_of_memory, resolve_gpu_device
+
+logger = init_logger(__name__)
 
 # ===========================================================================
 # Media I/O
@@ -68,7 +72,7 @@ def read_video(path: Path, filters: str, limit: int | None, output_args: list[st
     ]
     if limit is not None:
         args.extend(["-frames:v", str(limit)])
-    return subprocess.check_output([*args, *output_args, "pipe:1"])
+    return subprocess.check_output([*args, *output_args, "pipe:1"], stdin=subprocess.DEVNULL)
 
 
 def check_frames(count: int, limit: int | None) -> None:
@@ -291,7 +295,7 @@ def load_video(
     ]
     frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
     count = 0
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
         while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
             if len(data) % frame_bytes:
                 raise ValueError("Editing source did not produce complete frames at 24 fps")
@@ -383,10 +387,32 @@ def build_avatar_audio(
     n_chunks = body.shape[-1] // CHUNK_SAMPLES
     boundaries = range(0, n_chunks * CHUNK_TOKENS + 1, CHUNK_TOKENS)
 
-    latents = torch.cat(
-        [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
-        dim=2,
-    )  # [1, 64, 8 + 25*N]
+    def encode_dac() -> torch.Tensor:
+        return torch.cat(
+            [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
+            dim=2,
+        )
+
+    try:
+        latents = encode_dac()
+    except RuntimeError as exc:
+        if audio_vae.device.type == "cpu" or not out_of_memory(exc):
+            raise
+        target_device = audio_vae.device
+        latents = None
+    if latents is None:
+        cpu = torch.device("cpu")
+        audio_vae.to(cpu)
+        audio_vae.device = cpu
+        audio_vae._cpu_fallback = True
+        empty_device_cache(target_device)
+        logger.warning(
+            "Vidu S3 DAC encode failed with OOM (phase=encode, target_device=%s, final_device=%s); "
+            "retrying from raw audio on CPU",
+            target_device,
+            audio_vae.device,
+        )
+        latents = encode_dac()
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
     # [1, 768, 8 + 25*N]
@@ -538,8 +564,19 @@ class Snake1d(nn.Module):
         return x.reshape(shape)
 
 
+class _ExplicitPadConv1d(nn.Conv1d):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type != "cpu":
+            return super().forward(x)
+        pad = self.padding[0]
+        return F.conv1d(F.pad(x, (pad, pad)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
+
+
 def conv(*args, **kwargs) -> nn.Conv1d:
-    return nn.utils.weight_norm(nn.Conv1d(*args, **kwargs))
+    cls = nn.Conv1d
+    if kwargs.get("dilation") == 9 and platform.machine().lower() in ("aarch64", "arm64"):
+        cls = _ExplicitPadConv1d
+    return nn.utils.weight_norm(cls(*args, **kwargs))
 
 
 class ResidualUnit(nn.Module):

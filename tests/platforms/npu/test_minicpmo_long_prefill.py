@@ -119,21 +119,45 @@ def test_talker_static_kernel_blacklist_extends_runtime_tuple(monkeypatch):
     assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
 
 
+def test_talker_static_kernel_blacklist_reaches_runtime(monkeypatch):
+    static_kernel = pytest.importorskip("vllm_ascend.compilation.static_kernel")
+    from npugraph_ex._acl_concrete_graph import static_kernel as runtime
+    from vllm_ascend.compilation import compiler_interface
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
+    monkeypatch.setattr(static_kernel, "STATIC_KERNEL_BLACKLIST", ("StockKernel",))
+    setter = Mock()
+    monkeypatch.setattr(runtime, "_set_static_kernel_blacklist", setter)
+
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+    static_kernel.initialize_static_kernel_runtime(Mock())
+
+    setter.assert_called_once_with(["StockKernel", "ScatterPaKvCache"])
+
+
 def test_talker_static_kernel_blacklist_is_noop_without_supported_contract(monkeypatch):
     from vllm_ascend.compilation import compiler_interface
 
     module_name = "vllm_ascend.compilation.static_kernel"
+    warning = Mock()
+    monkeypatch.setattr(minicpmo_runner.logger, "warning_once", warning)
     unsupported = SimpleNamespace(STATIC_KERNEL_BLACKLIST=["StockKernel"])
     monkeypatch.setitem(sys.modules, module_name, unsupported)
     monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
 
     minicpmo_runner._install_talker_static_kernel_blacklist()
 
+    warning.assert_called_once()
+    assert "ScatterPaKvCache" in warning.call_args.args[0]
     assert unsupported.STATIC_KERNEL_BLACKLIST == ["StockKernel"]
     assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
 
+    warning.reset_mock()
     monkeypatch.setitem(sys.modules, module_name, None)
     minicpmo_runner._install_talker_static_kernel_blacklist()
+    warning.assert_called_once()
 
     assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
 

@@ -3,12 +3,17 @@
 """K-step fallback and decode span checks for the MiniCPM-o Ascend runner."""
 
 import types
+from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("vllm_ascend")
 
+from vllm.forward_context import BatchDescriptor
+from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+
 from tests.helpers.mark import hardware_marks
+from vllm_omni.platforms.npu.models import minicpmo_runner, minicpmo_talker_fused_batch, minicpmo_talker_fused_decode
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
@@ -21,6 +26,7 @@ def _make_runner(spans, infos, has_prefill=False):
     ns = types.SimpleNamespace()
     ns.vllm_config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"]),
+        additional_config=None,
         speculative_config=KSTEP_SPEC,
     )
     ns.model_state = types.SimpleNamespace(
@@ -37,6 +43,48 @@ def _make_runner(spans, infos, has_prefill=False):
 def _run(ns, input_batch, model_inputs, run_model=None):
     func = MiniCPMONPUARModelRunner._run_kstep_frames
     return func(ns, model_inputs, input_batch, run_model)
+
+
+@pytest.mark.parametrize(
+    ("rows", "static_graph", "has_triton", "fused_batch_decode", "expected"),
+    [
+        (4, True, True, None, "per-frame"),
+        (4, True, True, False, "per-frame"),
+        (2, True, True, True, "fused"),
+        (8, True, True, True, "fused"),
+        (1, True, True, True, "single"),
+        (9, True, True, True, "per-frame"),
+        (4, False, True, True, "per-frame"),
+        (4, True, False, True, "per-frame"),
+    ],
+)
+def test_full_graph_dispatches_fused_batch_when_enabled(
+    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected
+):
+    descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
+    graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
+    spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
+    runner, batch, inputs = _make_runner(spans, [{"req_id": str(i)} for i in range(rows)])
+    batch.num_reqs = rows
+    if fused_batch_decode is not None:
+        runner.vllm_config.additional_config = {"fused_batch_decode": fused_batch_decode}
+    runner.vllm_config.speculative_config = {"method": "ngram", "num_speculative_tokens": 15}
+    runner._kstep_active = types.MethodType(MiniCPMONPUARModelRunner._kstep_active, runner)
+    runner.cudagraph_manager = types.SimpleNamespace(graphs={descriptor: graph})
+    runner._run_kstep_frames = Mock(return_value="per-frame")
+    single_step = Mock(return_value="single")
+    monkeypatch.setattr(minicpmo_talker_fused_decode, "run_fused_step", single_step)
+    fused_step = Mock(return_value="fused")
+    monkeypatch.setattr(minicpmo_runner, "HAS_TRITON", has_triton)
+    monkeypatch.setattr(minicpmo_talker_fused_batch, "run_fused_batch_step", fused_step)
+
+    result = MiniCPMONPUARModelRunner._full_graph_step_output(
+        runner, descriptor, model_inputs=inputs, input_batch=batch
+    )
+    assert result == expected
+    assert single_step.call_count == int(expected == "single")
+    assert fused_step.call_count == int(expected == "fused")
+    assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
 
 
 def test_decode_width_outside_k_window_declines():

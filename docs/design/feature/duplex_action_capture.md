@@ -21,7 +21,8 @@ contract is engine-side Python with no wire route: a trainer constructs
 process after the session closes.
 
 This page owns `vllm_omni/protocol/duplex/action_records.py`,
-`vllm_omni/engine/duplex/session/action_ledger.py`, the capture fields on
+`vllm_omni/engine/duplex/session/action_ledger.py`, the weight-sync fence in
+`vllm_omni/engine/duplex/session/weight_sync_fence.py`, the capture fields on
 `OmniSamplingOutput`, `OmniModelRunnerOutput` and `OmniEngineCoreOutput`, the
 `action_capture_stage_ids` plugin hook, the terminal cache in
 `vllm_omni/engine/duplex/session/manager.py`, and the model-side producer
@@ -218,6 +219,105 @@ The typed error codes, on the existing error surfaces:
 | `action_capture_not_retained` | `invalid_request_error` | A post-close drain finds no retained set. |
 | `action_capture_session_open` | `invalid_request_error` | A collect arrives while the session is still open. |
 
+## Training readiness
+
+Two invariants make a rollout usable for on-policy training. An open session
+performs no forward: opening only reserves the stage-0 request, so a pre-warmed
+session holds no KV and never blocks a weight update. And a session that has
+appended data closes before the next weight update: its KV was computed under
+the weights in force at each submit, so an update under it would sample from
+mixed weights.
+
+| Hazard | Rule | Where |
+| --- | --- | --- |
+| Weight update under an open session | The update is refused until every session that appended data has closed. | [Weight Transfer Engine](weight_transfer.md#lifecycle-and-ownership) |
+| Close before the capture lands | A client close drains admitted audio into the ledger before it seals. | [Graceful capture close](#graceful-capture-close) |
+
+### Weight-sync fence
+
+`DuplexWeightSyncFence`, owned by the session manager behind one lock, is the
+engine-side enforcement of the second invariant. `DuplexOmni` arms it around
+every fenced entry point — `start_weight_update(update_id)`,
+`update_weights(update_info)`, `finish_weight_update(weight_version)`,
+`add_lora(lora_request)` and `remove_lora(adapter_id)` — and refuses the call
+while any session is *appending*. A session is appending once one of its stage
+submits completed or while one is in flight, until its stage cleanup completes;
+a session that is closing, draining, or awaiting cleanup retry stays appending.
+The submit site counts a submit in
+flight before it awaits and notes the completed submit after it, each in the
+same critical section as its gate check. An append that passed the gate before
+the fence armed is therefore counted when the arming call reads the fence, and
+one that arrives after is refused.
+
+A fenced call holds the per-call arm from entry to exit, whether it raised or
+not; overlapping calls hold it until the last one exits. A successful
+`start_weight_update` opens an update session that keeps input refused until a
+successful `finish_weight_update` closes it, including between chunks. When
+`update_weights` or `finish_weight_update` raises, the update session stays
+open and `dirty` is set because weights may be mixed; `start_weight_update` (a
+retry), `update_weights` and `finish_weight_update` proceed so recovery can
+complete (the base validates call order), and only a successful
+`finish_weight_update` closes the session and clears `dirty`. `add_lora` and
+`remove_lora` wait for `finish_weight_update`: they are refused while an update
+session is open or `dirty`. A failed `start_weight_update`, `add_lora` or
+`remove_lora` disarms and leaves the update session and `dirty` as they were.
+
+| Code | Class | Raised when |
+| --- | --- | --- |
+| `weight_sync_sessions_open` | `invalid_request_error` | A fenced entry point runs while a session is appending. `DuplexSessionError`, `retryable=True`, naming the sorted session ids. |
+| `weight_sync_dirty` | `invalid_request_error` | `add_lora` or `remove_lora` runs after an update failed and before `finish_weight_update` succeeds. `DuplexSessionError`, `retryable=True`, naming the remedy. |
+| `weight_sync_in_progress` | `rate_limit_error` | An audio or text append, a commit or `response.create` arrives while an update session is open, a fenced call is in flight, or an update failed (an `error` with `retryable=True`; the session stays open and the client sends the input again after `finish_weight_update`); or `add_lora` / `remove_lora` runs while an update session is open (`DuplexSessionError`, `retryable=True`). |
+
+Input is refused at admission like `input_backpressure`, with the client's
+event id; an input-clocked session acknowledges it as `rejected` with that
+code. An append admitted before the fence armed still meets the gate at its
+submit site: it is refused there as a `DuplexInputCapacityError`, the
+recoverable class, and dropped, so nothing of it stays buffered for a later
+drain and the resend cannot double it.
+
+The fence is in-process only. `ProcessDuplexEngineClient` has no reachable
+manager, so on that backend the fenced calls proceed unfenced and log one
+warning per process naming the backend. `DuplexOmni.duplex_weight_sync_state()`
+returns `{"armed": bool, "dirty": bool, "sessions": list[str]}`: whether input
+is refused (an update session is open, a fenced call is in flight, or the fence
+is dirty), whether an update failed and has not yet finished cleanly, and the
+sorted ids of the appending sessions. It is a check a driver consults before
+opening
+episodes or before a sync, not a quiesce: closing the named sessions and
+waiting for the list to empty are the driver's job. On the process backend it
+raises `unsupported_operation`. `pause_generation` holds `generate()` but no
+duplex session, so the fence is the only admission gate a session has.
+
+### Graceful capture close
+
+A client close of a capture-enabled session drains before it seals. Expiry and
+shutdown do not drain, and a capture-off session takes the old path. The drain
+refuses new commands while the mailbox keeps ingesting the stage outputs in
+flight, and polls the ledger's capture account every 10 ms. It is ready once no
+submitted input note is outstanding; incomplete after 2 s
+(`GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S`) when nothing has been recorded yet; at
+5 s (`GRACEFUL_CLOSE_FLUSH_TIMEOUT_S`) ready if at most one note remains after
+something was recorded, else incomplete. The one tolerated note is a partial
+unit the model never sampled. The account counts units recorded under the
+session's epoch and that epoch's unclaimed notes, so audio buffered but not yet
+submitted never trips it. `incomplete` logs `action_capture_incomplete` at ERROR
+with the session id and both counts, and the close proceeds either way: the
+seal is `truncated_close`, with the tail units present when they landed. A
+close while listening seals the open listening set as `truncated_close` too.
+
+### Parked stage-0 sessions
+
+A stage-0 request that stops on a unit terminator parks until its next input
+arrives, and vLLM counts it against `max_num_seqs` because it keeps its
+model-runner row. On duplex stage 0 the park instead lists the request in the
+next step's `preempted_req_ids`: the runner frees the row before its next add,
+the scheduler keeps the KV blocks, and the next input re-adds the request
+through `scheduled_new_reqs` as a resumed one. That `schedule()` call admits
+while fewer than `max_num_seqs` requests are running — the parked count is
+folded once into the base cap before seeded-isolation clamping, running
+requests still fill the cap, and the cap is restored after the call — so a
+joining wave is bounded by the session capacity, not `max_num_seqs`.
+
 ## Log-probability measure
 
 The recorded `logprob` of a sampled action is its log-probability under the
@@ -332,7 +432,16 @@ generator map is the sampling metadata's own.
   with one warning and never folded into the next response, close
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
-  admission rejection, `session.update` immutability.
+  admission rejection, `session.update` immutability; the weight-sync fence
+  counts a submit in flight, refuses input across an update session and after
+  a failed chunk through a retried start until finish succeeds, drops an
+  append that met the gate at its submit and forgets a closed session, with
+  capture on or off.
+- `tests/entrypoints/test_duplex_omni.py`: the fenced entry points refuse over
+  an appending session and forward to `AsyncOmni` with the fence armed, input
+  and LoRA calls are refused from `start_weight_update` until
+  `finish_weight_update` succeeds (including across a failed chunk or finish
+  and a retried start), the process backend proceeds unfenced with one warning.
 - Scheduler forwarding, including a capture-only step and a step the model would
   otherwise withhold: `tests/core/sched/test_omni_ar_scheduler_fast_decode.py`
   and `tests/core/sched/test_omni_generation_scheduler_update_session.py`.

@@ -12,8 +12,8 @@ Mirrors the qwen3_tts contract:
   flushes an ``OmniPayloadStruct`` once a chunk is ready (or at end-of-stream).
 
 Stage 1 strictly rejects any code id >= ``audio_stream_bos_id`` (1024). This
-processor filters frames that still carry stream specials so the codec sees
-only real codes in [0, 1023], regardless of where Stage 0 emitted them.
+processor reverses the delay pattern before clipping codes to [0, 1023] and
+trimming the first and last aligned frames.
 """
 
 from __future__ import annotations
@@ -152,10 +152,32 @@ def _extract_last_frame(pooling_output: OmniPayload) -> torch.Tensor | None:
     if frame.numel() == 0:
         return None
     frame = frame.to(torch.long).reshape(-1)
-    # Filter frames that still carry stream specials.
-    if int(frame.min().item()) < 0 or int(frame.max().item()) >= _NUM_REAL_CODES:
-        return None
+    if frame.numel() != _NUM_CODEBOOKS:
+        raise ValueError(f"expected {_NUM_CODEBOOKS} codebooks per frame; got {frame.numel()}")
     return frame
+
+
+def _append_aligned_frame(
+    state: dict[str, Any], frames: list[list[int]], frame: torch.Tensor | None, finished: bool
+) -> None:
+    """Stream the same diagonal slices and edge trim as talker2code2wav."""
+    window = state.setdefault("higgs_delay_window", [])
+    if frame is not None:
+        row = frame.cpu().tolist()
+        if min(row) >= 0:
+            window.append(row)
+
+    if len(window) == _NUM_CODEBOOKS + 2:
+        frames.append([min(window[q + 1][q], _NUM_REAL_CODES - 1) for q in range(_NUM_CODEBOOKS)])
+        window.pop(0)
+
+    if finished:
+        if window and not frames:
+            codes = _revert_delay_pattern(torch.tensor(window, dtype=torch.long).T).clamp(0, _NUM_REAL_CODES - 1)
+            if codes.shape[1] >= 3:
+                codes = codes[:, 1:-1]
+            frames.extend(codes.T.tolist())
+        state.pop("higgs_delay_window", None)
 
 
 def talker2code2wav_async_chunk(
@@ -172,14 +194,11 @@ def talker2code2wav_async_chunk(
     """
     request_id = request.external_req_id
     finished = bool(is_finished or request.is_finished())
-    pooling_output = multimodal_output
-
-    if isinstance(pooling_output, dict):
-        frame = _extract_last_frame(pooling_output)
-        if frame is not None:
-            transfer_manager.code_prompt_token_ids[request_id].append(frame.cpu().tolist())
-    elif not finished:
+    frame = _extract_last_frame(multimodal_output) if isinstance(multimodal_output, dict) else None
+    if frame is None and not finished:
         return None
+    state = transfer_manager.request_payload.setdefault(request_id, {})
+    _append_aligned_frame(state, transfer_manager.code_prompt_token_ids[request_id], frame, finished)
 
     connector = getattr(transfer_manager, "connector", None)
     raw_cfg = getattr(connector, "config", {}) or {}
@@ -194,7 +213,6 @@ def talker2code2wav_async_chunk(
         )
 
     length = len(transfer_manager.code_prompt_token_ids[request_id])
-    state = transfer_manager.request_payload.setdefault(request_id, {})
     pending_frames = length - int(state.get("higgs_frames_sent", 0))
     if pending_frames <= 0:
         if finished:

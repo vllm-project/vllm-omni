@@ -17,6 +17,7 @@ from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,
+    split_turn_enabled,
 )
 
 logger = init_logger(__name__)
@@ -205,13 +206,7 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     rows = input_batch.num_reqs
     if width != 16 or input_batch.has_prefill or not 2 <= rows <= 16:
         return None
-    extra = getattr(runner.vllm_config, "additional_config", None)
-    # The split Talker profile captures these extra batch sizes for Turn traffic.
-    route = extra.get("replica_routing_policy") if isinstance(extra, dict) else None
-    if route is None and isinstance(extra, dict):
-        route = extra.get("minicpmo_talker_replica_route")
-    near_full_enabled = runner.model_config.session_mode == "turn" and route in ("alternate", "half")
-    if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
+    if 8 < rows < 16 and not split_turn_enabled(runner):
         return None
     if model_inputs.get("intermediate_tensors") is not None:
         return None
@@ -276,6 +271,7 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     preferred = full_capacity
     # Keep one capture per enabled large batch and let longer contexts use the reference path.
     if rows > 8:
+        extra = getattr(runner.vllm_config, "additional_config", None)
         short_capacity: int | None = full_capacity
         if isinstance(extra, dict):
             short_capacity = extra.get("wide_decode_graph_max_context")

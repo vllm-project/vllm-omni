@@ -109,6 +109,8 @@ class _FakeBackend:
     def __init__(self, token2wav, **kwargs):
         self.token2wav = token2wav
         self.kwargs = kwargs
+        self.speech_window = torch.zeros(4)
+        self.flow = torch.nn.Identity().eval()
         self._whole_euler_graph_wrapper = None
 
 
