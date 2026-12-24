@@ -291,7 +291,7 @@ class FakeOffloader:
         self.compile_calls += 1
 
 
-class FakeStackFactory:
+class FakeRuntimeFactory:
     """Factory that builds and exposes the three fake modules for assertions."""
 
     def __init__(self) -> None:
@@ -331,7 +331,7 @@ def make_startup_context(
     )
 
 
-def install_stack(monkeypatch, factory):
+def install_runtime(monkeypatch, factory):
     """Substitute only module construction, leaving real ownership transitions in place."""
     from vllm_omni.diffusion.weight_management.startup import _Startup
 
@@ -341,7 +341,7 @@ def install_stack(monkeypatch, factory):
     monkeypatch.setattr(_Startup, "construct_modules", construct)
 
 
-def run_stack(ctx, factory, group=None, *, fail_at=None):
+def run_startup(ctx, factory, group=None, *, fail_at=None):
     """Run real startup with test peers and optional failure in a local step or payload."""
     import pytest
 
@@ -352,7 +352,7 @@ def run_stack(ctx, factory, group=None, *, fail_at=None):
         raise RuntimeError(f"failed at {fail_at}")
 
     with pytest.MonkeyPatch.context() as patch:
-        install_stack(patch, factory)
+        install_runtime(patch, factory)
         if group is not None:
             if ctx.world_size == 1:
                 patch.setattr("vllm_omni.diffusion.weight_management.group.GroupConfirmation", lambda **kw: group)

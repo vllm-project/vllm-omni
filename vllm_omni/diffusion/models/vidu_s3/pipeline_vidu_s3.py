@@ -80,7 +80,7 @@ from vllm_omni.diffusion.models.interface import (
 )
 from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -116,7 +116,8 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
-    ascend_avatar_acceleration,
+    empty_device_cache,
+    is_accelerator_device,
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
@@ -197,6 +198,31 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     return result
 
 
+def resolve_avatar_dac_device(
+    *,
+    device: torch.device,
+    text_encoder_device: torch.device,
+    dac_device: torch.device | None = None,
+    step_execution: bool = False,
+) -> torch.device:
+    """Resolve the initial target device for Avatar's DAC audio encoder."""
+    if dac_device is not None:
+        return dac_device
+    if device.type == "npu" and text_encoder_device.type == "npu":
+        from vllm_omni.platforms.npu import is_a5
+        from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+        if is_a5(device) or (not step_execution and supports_avatar_acceleration(device)):
+            return text_encoder_device
+    if (
+        is_gpu_device(text_encoder_device)
+        and text_encoder_device.type == device.type
+        and not same_device(text_encoder_device, device)
+    ):
+        return text_encoder_device
+    return torch.device("cpu")
+
+
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
     return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
 
@@ -241,9 +267,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
-        enable_a5_dac (bool):
-            Run Avatar DAC on the A5 text encoder device by default. Set to
-            False to keep DAC on CPU without moving T5 or Wav2Vec2.
+        dac_device (str | torch.device):
+            Optional explicit device for Avatar's DAC audio encoder (e.g.
+            ``"cpu"``, ``"cuda:0"``, ``"npu:0"``). Defaults to ``None`` (auto:
+            resident on the text encoder device for split GPUs, A5 and offline
+            910B4, otherwise CPU with on-demand staging on GPUs only).
+            Setting ``"cpu"`` keeps DAC on CPU without moving T5 or Wav2Vec2.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -306,6 +335,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_configuration(od_config)
 
         cfg = getattr(od_config, "model_config", None) or {}
+        if "enable_a5_dac" in cfg:
+            raise ValueError(
+                'model_config.enable_a5_dac was removed. Set dac_device="cpu" to keep DAC on CPU '
+                "or omit dac_device for automatic placement."
+            )
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
@@ -347,14 +381,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
-        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
-        if not isinstance(self.enable_a5_dac, bool):
-            raise ValueError("model_config.enable_a5_dac must be a boolean")
-        self.ascend_avatar_fast = False
-        if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
-            from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
-
-            self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
+        raw_dac_device = cfg.get("dac_device")
+        if raw_dac_device is None:
+            self.dac_device: torch.device | None = None
+        elif isinstance(raw_dac_device, (str, torch.device)):
+            try:
+                self.dac_device = torch.device(raw_dac_device)
+            except RuntimeError as exc:
+                raise ValueError(f"Invalid model_config.dac_device: {raw_dac_device!r}") from exc
+            if self.dac_device.type != "cpu" and not is_accelerator_device(self.dac_device):
+                raise ValueError("model_config.dac_device must be 'cpu' or a supported accelerator device")
+        else:
+            raise ValueError("model_config.dac_device must be a device string or torch.device")
         self.loaded = False
         resident = cfg.get("keep_models_resident", None if self.variant == "mini" else False)
         if resident is not None and not isinstance(resident, bool):
@@ -546,27 +584,30 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             torch.accelerator.empty_cache()
 
     def _load_avatar_audio(self) -> None:
-        device = torch.device("cpu")
-        speech_first = False
-        if self.device.type == "npu":
-            from vllm_omni.platforms.npu import is_a5
-
-            if self.ascend_avatar_fast or (self.enable_a5_dac and is_a5(self.device)):
-                device = self.text_encoder_device
-                speech_first = same_device(device, self.device)
-        elif is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device):
-            device = self.text_encoder_device
+        target_device = resolve_avatar_dac_device(
+            device=self.device,
+            text_encoder_device=self.text_encoder_device,
+            dac_device=self.dac_device,
+            step_execution=self.od_config.step_execution,
+        )
+        speech_first = target_device.type != "cpu" and same_device(target_device, self.device)
 
         def load_dac() -> None:
             path = self.model_root / "audio_vae"
             try:
-                self.audio_vae = DacAudioVAE(path, device=device)
+                self.audio_vae = DacAudioVAE(path, device=target_device)
                 return
             except RuntimeError as exc:
-                if device.type != "npu" or not out_of_memory(exc):
+                if target_device.type == "cpu" or not out_of_memory(exc):
                     raise
-                logger.warning("Vidu S3 ran out of memory loading DAC on %s, loading on CPU", device)
+                logger.warning(
+                    "Vidu S3 DAC load failed with OOM (phase=load, target_device=%s, final_device=cpu); "
+                    "loading DAC on CPU",
+                    target_device,
+                )
+            empty_device_cache(target_device)
             self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+            self.audio_vae._cpu_fallback = True
 
         def load_speech() -> None:
             local_w2v = self.model_root / "local" / "wav2vec"
@@ -575,6 +616,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         for load in (load_speech, load_dac) if speech_first else (load_dac, load_speech):
             load()
+
+        logger.info(
+            "Vidu S3 Avatar DAC loaded (target_device=%s, final_device=%s, speech_first=%s)",
+            target_device,
+            self.audio_vae.device,
+            speech_first,
+        )
 
     def ensure_loaded(self) -> None:
         """Build the conditioning encoders (idempotent).
@@ -876,14 +924,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     # ── forward ──────────────────────────────────────────────────────────────
 
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
-        if self.ascend_avatar_fast:
-            from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings
-
-            with ascend_avatar_acceleration(), fast_runtime_settings():
-                return self._forward(request)
-        return self._forward(request)
-
-    def _forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         self.ensure_loaded()
         if request.is_dummy_run():
             return DiffusionOutput(output=None)
@@ -942,7 +982,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         with self._audio_stage_lock:
             dac = self.audio_vae
-            if dac is None or dac.device.type != "cpu" or not is_gpu_device(self.device):
+            if (
+                dac is None
+                or dac.device.type != "cpu"
+                or self.dac_device is not None
+                or getattr(dac, "_cpu_fallback", False)
+                or not is_gpu_device(self.device)
+            ):
                 return encode()
 
             try:
@@ -957,15 +1003,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             try:
                 dac.to(self.device)
                 dac.device = self.device
-                return encode()
             except RuntimeError as exc:
                 if not out_of_memory(exc):
                     raise
-                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
+                logger.warning("Vidu S3 ran out of memory staging DAC on %s, retrying on CPU", self.device)
+            else:
+                return encode()
             finally:
                 cpu = torch.device("cpu")
                 dac.to(cpu)
                 dac.device = cpu
+                dac._cpu_fallback = False
+            empty_device_cache(self.device)
             return encode()
 
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
@@ -1141,28 +1190,24 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def refine_to_mp4(self, *, windows: list[torch.Tensor], rollout: _ViduS3Rollout) -> bytes | None:
         """Refine every backbone window and return the output rank's MP4, ``None`` elsewhere.
 
-        The output rank encodes each window while later ones are refined. Ascend
-        keeps muxing once after the last window, except on the accelerated Avatar
-        path, until the streaming encoder is validated there. An encoder that
-        fails to start is raised only after the last window, like a failure
-        while encoding, so the output rank stays in every collective.
+        The output rank encodes each window while later ones are refined. An
+        encoder that fails to start is raised only after the last window, like a
+        failure while encoding, so the output rank stays in every collective.
         """
-        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None = None
+        encoder: ChunkedMP4Encoder | None = None
         setup_error: Exception | None = None
         if rollout.output_rank:
             soundtrack = rollout.soundtrack
-            settings = {
-                "fps": VIDEO_FPS,
-                "crf": "18",
-                "audio_waveform": None if soundtrack is None else soundtrack.cpu().float().numpy(),
-                "audio_sample_rate": None if soundtrack is None else AUDIO_SAMPLE_RATE,
-            }
             try:
-                if self.device.type != "npu" or self.ascend_avatar_fast:
-                    height, width = (2 * 16 * n for n in rollout.cond.shape[-2:])
-                    encoder = ChunkedMP4Encoder(width=width, height=height, **settings)
-                else:
-                    encoder = BufferedMP4Encoder(**settings)
+                height, width = (2 * 16 * n for n in rollout.cond.shape[-2:])
+                encoder = ChunkedMP4Encoder(
+                    width=width,
+                    height=height,
+                    fps=VIDEO_FPS,
+                    crf="18",
+                    audio_waveform=None if soundtrack is None else soundtrack.cpu().float().numpy(),
+                    audio_sample_rate=None if soundtrack is None else AUDIO_SAMPLE_RATE,
+                )
             except Exception as error:
                 setup_error = error
         try:
@@ -1179,7 +1224,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         *,
         windows: list[torch.Tensor],
         rollout: _ViduS3Rollout,
-        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None,
+        encoder: ChunkedMP4Encoder | None,
     ) -> None:
         """Refine and causally decode every backbone window.
 
@@ -1418,6 +1463,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
         "graph compilation": not od_config.enforce_eager or od_config.diffusion_use_graph,
+        "generic offloading": od_config.offload_enabled,
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
@@ -1893,29 +1939,6 @@ class ConditioningCache:
         while len(entries) > self.capacity:
             entries.popitem(last=False)
         return value
-
-
-class BufferedMP4Encoder:
-    """Collect the refined windows and mux them into one MP4 after the last.
-
-    The interface of ``ChunkedMP4Encoder``, with the output of muxing all frames
-    at once through ``mux_video_audio_bytes``.
-    """
-
-    def __init__(self, *, fps: int, crf: str, audio_waveform: np.ndarray | None, audio_sample_rate: int | None) -> None:
-        self.settings = {"fps": fps, "crf": crf, "audio_sample_rate": audio_sample_rate or AUDIO_SAMPLE_RATE}
-        self.audio_waveform = audio_waveform
-        self.frames: list[np.ndarray] = []
-
-    def push(self, frames: np.ndarray) -> None:
-        """Keep ``[F, H, W, 3]`` uint8 frames."""
-        self.frames.append(frames)
-
-    def finish(self) -> bytes:
-        return mux_video_audio_bytes(np.concatenate(self.frames), self.audio_waveform, **self.settings)
-
-    def abort(self) -> None:
-        self.frames.clear()
 
 
 def rgb24_frames(video: torch.Tensor) -> torch.Tensor:

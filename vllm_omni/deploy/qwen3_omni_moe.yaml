@@ -176,6 +176,8 @@ platforms:
         max_num_batched_tokens: 8192
         env:
           HCCL_OP_EXPANSION_MODE: AIV
+        # For optional DFlash graph sizing on Ascend TP2, see
+        # docs/user_guide/examples/online_serving/qwen3_omni.md#optional-ascend-graph-sizing-for-dflash
         compilation_config:
           cudagraph_mode: PIECEWISE   # Qwen3-Omni not FULL-cudagraph-safe on NPU
         devices: "0,1"

@@ -20,8 +20,8 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.platforms import current_omni_platform
 
 from .kernels import gemm
-from .kernels.gemm import dense_bucket_splits
-from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
+from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights
+from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
@@ -32,7 +32,7 @@ from .layers import (
     TimestepEmbedding,
     ViduS3BackboneBlock,
     W4A8Linear,
-    move_adaln_to_device,
+    precompute_adaln,
 )
 from .pro_offload import OfflineStageCache
 from .pro_tp4 import gather_rows, split_experts
@@ -40,7 +40,6 @@ from .pro_transfer import upload
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -183,26 +182,18 @@ class ViduS3MoEBackbone(nn.Module):
                     block.x_mlp.split_video = True
             stage_cache.bind(self.path, tp_rank, self.device)
             load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size, resident_buffers=stage_cache.experts)
-        if ascend_fast_mode(self.device):
-            from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
+        prepare_quantized_weights(self, self.device, path=self.path, tp_rank=tp_rank, tp_size=tp_size)
 
-            load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
-            self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}
-            embeddings = tuple(
-                self.timestep_embed(time.reshape(1).to(device=precompute_device, dtype=self.dtype)) for time in times
-            )
-            if stage_cache is None:
-                for block in self.vidu_blocks:
-                    block.precompute_adaln(embeddings)
-                self.final_layer.precompute_adaln(embeddings)
-            else:
-                stage_cache.precompute((*self.vidu_blocks, self.final_layer), embeddings)
+        times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu").tolist()
+        self.timestep_indices = {time: index for index, time in enumerate(times)}
+        precompute_device = precompute_adaln(
+            self.device,
+            self.timestep_embed,
+            (*self.vidu_blocks, self.final_layer),
+            times,
+            dtype=self.dtype,
+            stage_cache=stage_cache,
+        )
         self.timestep_embed = None
         self._expand_projections = backend == "w4a8" and current_omni_platform.is_cuda()
         if defer_upload:
@@ -210,7 +201,7 @@ class ViduS3MoEBackbone(nn.Module):
         if stage_cache is not None:
             upload(self, self.device)
         else:
-            self.to(self.device, non_blocking=precompute_device.type == "npu")
+            self.to(self.device, non_blocking=precompute_device.type != "cpu")
         self.finish_loading()
 
     def finish_loading(self) -> None:
@@ -959,20 +950,7 @@ class GroupedBF16Linear(nn.Module):
         self.weight = nn.Parameter(torch.empty(experts, in_features, out_features, dtype=torch.bfloat16))
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
-        if gather:
-            x = x.index_select(0, routing.token_indices.long())
-        if not x.shape[0]:
-            return x.new_empty((0, self.weight.shape[-1]))
-        if x.device.type == "npu":
-            from vllm_omni.platforms.npu.models.vidu_s3 import grouped_bf16_linear
-
-            return grouped_bf16_linear(x, self.weight, routing.row_offsets)
-        offsets = routing.row_offsets.tolist()
-        output = x.new_empty((x.shape[0], self.weight.shape[-1]))
-        for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
-            if start < end:
-                output[start:end] = x[start:end] @ self.weight[expert]
-        return output
+        return grouped_bf16_linear(x, self.weight, routing, gather=gather)
 
 
 class GroupedMLP(nn.Module):

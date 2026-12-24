@@ -33,7 +33,7 @@ Health: `GET /health`, `GET /v1/models`.
 | `POST /v1/chat/completions` | Multimodal in, text and/or audio out | `messages` (image/audio/video parts), `modalities`: `["text"]`, `["audio"]`, `["text","audio"]`, `stream` |
 | `POST /v1/audio/speech` | TTS-style | `input`, `voice`, `response_format`, `stream`, `ref_audio`/`ref_text` |
 | `WS /v1/realtime` | Realtime turn or duplex (on duplex servers) | See `docs/serving/realtime_duplex_api.md` |
-| `WS /v1/realtime?duplex=1`, `WS /v1/duplex` | Full-duplex speech-to-speech | `docs/serving/full_duplex_api.md` |
+| `WS /v1/realtime?duplex=1` | Full-duplex speech-to-speech | `docs/serving/full_duplex_api.md` |
 | `WS /v1/video/chat/stream` | Live video understanding | `docs/serving/video_stream_api.md` |
 
 Minimal text + audio request:

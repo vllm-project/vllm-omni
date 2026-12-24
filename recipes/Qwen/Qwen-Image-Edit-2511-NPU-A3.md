@@ -1,0 +1,281 @@
+# Qwen-Image-Edit-2511 on Ascend A3
+
+> Multi-image edit serving on one 16-card Atlas 800I A3 node with vLLM-Omni v0.34.0.
+
+## Summary
+
+- Vendor: Qwen
+- Model: [`Qwen/Qwen-Image-Edit-2511`](https://huggingface.co/Qwen/Qwen-Image-Edit-2511)
+- Task: multi-image edit
+- Mode: OpenAI-compatible online serving (`/v1/images/edits`)
+- Hardware: Atlas 800I A3, Ascend 910B family, 64 GB HBM per die
+- Maintainer: Community
+- Measurement scope: A3 only, image `quay.io/ascend/vllm-omni:v0.34.0-a3`. Other hardware and images are out of scope.
+- Quick start: [TP1 quick start](#quick-start)
+
+## When to use this recipe
+
+Use it to evaluate Qwen-Image-Edit-2511 multi-image edit serving latency and scaling on one A3 node across TP1/TP2/SP2/SP4 at 1024x1024 and 2048x2048 with 1, 2, or 3 condition images.
+
+For production memory headroom, prefer **TP2**: on 3-image workloads TP1, SP2, and SP4 reach `58.7–61.2 GB` peak HBM per die out of 64 GB (over 91%–95%, close to the 64 GB OOM ceiling), whereas TP2 stays at `40.3–41.6 GB` per die. Choose **SP4** only when memory headroom is controlled and lower latency is required. Treat `TP1 2048x2048 (extreme), 3 img` (`515.78 s`, `61.2 GB`) as an extreme stress-boundary measurement, not a recommended production profile.
+
+## Quick start
+
+### Download weights (optional)
+
+Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online:
+
+```bash
+hf download Qwen/Qwen-Image-Edit-2511
+```
+
+### Start the container
+
+Mount four free dies (check with `npu-smi`) so TP1, TP2, SP2, and SP4 can all run in the same container via `ASCEND_RT_VISIBLE_DEVICES`; for TP1 only, a single `--device /dev/davinci0` is enough.
+
+```bash
+export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
+
+docker run --rm --name vllm-omni-npu --shm-size=64g \
+  --device /dev/davinci0 --device /dev/davinci1 \
+  --device /dev/davinci2 --device /dev/davinci3 \
+  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
+  -v /usr/local/dcmi:/usr/local/dcmi -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+  -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
+  -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+  -v /data:/data -p 8091:8091 -it "$IMAGE" bash
+```
+
+The HF-cache mount shares host downloads with `vllm serve`; `/data` is an optional workspace.
+
+### Start the server (TP1)
+
+Inside the container, start the TP1 server with the public Hugging Face model ID (downloaded automatically into the mounted cache if not already present):
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+# ASCEND_RT_VISIBLE_DEVICES: comma-separated die ids matching docker --device; TP1=0, TP2/SP2=0,1, SP4=0,1,2,3.
+export ASCEND_RT_VISIBLE_DEVICES=0
+
+export PORT=8091
+
+vllm serve Qwen/Qwen-Image-Edit-2511 \
+  --omni --host 0.0.0.0 --port "$PORT" \
+  --served-model-name Qwen/Qwen-Image-Edit-2511 \
+  --num-gpus 1 --enforce-eager --trust-remote-code --vae-use-tiling
+```
+
+`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 40 steps, `true_cfg_scale=4.0`, and `guidance_scale=1.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImageEditPlusPipeline`, matching the official model card.
+
+### Verification
+
+Open a second terminal on the host, in the repo root (if not cloned yet, run `git clone https://github.com/vllm-project/vllm-omni.git && cd vllm-omni`). The container command above does not mount the repository directory, while `curl` reads the two bundled test images from `tests/assets/qwen_image_edit/` on the host. With the TP1 server running, send a two-image edit request and decode `b64_json` to `verify.png`:
+
+```bash
+curl -fsS http://127.0.0.1:8091/v1/images/edits \
+  -F 'model=Qwen/Qwen-Image-Edit-2511' \
+  -F "prompt=Replace the cat's head in the first image with the dog's head from the second image and remove the green circle" \
+  -F 'negative_prompt= ' -F 'size=1024x1024' -F 'num_inference_steps=40' \
+  -F 'true_cfg_scale=4.0' -F 'guidance_scale=1.0' -F 'seed=42' \
+  -F 'response_format=b64_json' \
+  -F 'image=@tests/assets/qwen_image_edit/qwen_image_edit_2511_test1.png' \
+  -F 'image=@tests/assets/qwen_image_edit/qwen_image_edit_2511_test2.png' \
+  | python3 -c 'import base64, json, sys; open("verify.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
+Repeat `-F 'image=@...'` to pass up to 4 condition images.
+
+### Scale out
+
+| Profile | Example visible dies | `--num-gpus` | Additional flags |
+| - | - | -: | - |
+| TP1 | `0` | 1 | — |
+| TP2 | `0,1` | 2 | `--tensor-parallel-size 2` |
+| SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
+| SP4 | `0,1,2,3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
+
+All profiles add `--vae-use-tiling`.
+
+Stop the TP1 server with `Ctrl+C` first (both examples bind port 8091), then reuse the same container (it already mounts `davinci0`–`davinci3`) to launch the SP4 server:
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export PORT=8091
+
+vllm serve Qwen/Qwen-Image-Edit-2511 \
+  --omni --host 0.0.0.0 --port "$PORT" \
+  --served-model-name Qwen/Qwen-Image-Edit-2511 \
+  --num-gpus 4 --ulysses-degree 4 --ulysses-mode strict \
+  --enforce-eager --trust-remote-code --vae-use-tiling
+```
+
+## Supported model contract
+
+| Item | Contract |
+| - | - |
+| Tasks | Multi-image edit (i2i) |
+| Endpoint | `/v1/images/edits` |
+| Pipeline | `QwenImageEditPlusPipeline` (accepts up to 4 condition images) |
+| Condition images | 1–3 per request in this test (`ref1.png`, `ref2.png`, `ref3.png`, each 1024x1024) |
+| Resolutions | 1024x1024 (native reference-image size), 2048x2048 (extreme) |
+| Steps | 40 |
+| CFG | `true_cfg_scale=4.0`, `guidance_scale=1.0`; `negative_prompt=" "` |
+| Deployment profiles | TP1 (1 die), TP2 (2-die TP), SP2/SP4 (Ulysses SP) |
+| Server | `vllm serve <model> --omni --enforce-eager --trust-remote-code --vae-use-tiling` |
+
+## Hardware
+
+| Item | A3 |
+| - | - |
+| Accelerator / physical cards | Ascend A3 / 16; HCCS interconnect |
+| Dies per card / HBM per die | 2 / 64 GB |
+| Visible dies per profile | 1 (TP1), 2 (TP2/SP2), 4 (SP4) |
+| Qualification scope | Single node; exclusive selected dies (on shared hosts, `npu-smi` includes card/baseline overhead) |
+
+## Software environment
+
+| Item | Value |
+| --- | --- |
+| Hardware | Atlas 800I A3 |
+| Image | `quay.io/ascend/vllm-omni:v0.34.0-a3` (sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b) |
+| OS | Ubuntu 22.04.5 LTS |
+| Python | 3.12.13 |
+| vLLM / vLLM-Ascend | vLLM 0.34.0; vLLM-Ascend 0.19.1rc2.dev3635+g19c063b54 |
+| vLLM-Omni | 0.34.0+npu; tag v0.34.0; commit 06a28821a7f7 |
+| Runtime | CANN 9.3.0; torch_npu 2.10.0.post7; PyTorch 2.10.0+cpu; triton_ascend 3.6.0.post2 |
+| Driver | Ascend HDK 25.5.0 |
+| Environment | PYTORCH_NPU_ALLOC_CONF=expandable_segments:True; VLLM_WORKER_MULTIPROC_METHOD=spawn |
+
+## Benchmarks (measured)
+
+Measured on one A3 node with 16 physical cards (1, 2, or 4 visible dies per profile) for Qwen-Image-Edit-2511 (40 steps) at 1024x1024 and 2048x2048 with 1, 2, and 3 condition images. All latency values are client-side end-to-end medians (s) over N measured requests after one discarded warmup, at concurrency 1, with a fresh server per profile; `SP4 vs TP1` is TP1 median divided by SP4 median. Peak HBM/die is the mean per-die `npu-smi` maximum (GB, 1 GB = 1024 MB) from a separate memory run per table row.
+
+### Fixed inputs and sample counts
+
+| Workload group | Input file | Seeds | Measured N |
+| - | - | - | -: |
+| Multi-image edit, 1 image | `edit1.jsonl` (5) | 1234–1238 | 5 |
+| Multi-image edit, 2 images | `edit2.jsonl` (3) | 1334–1336 | 5 |
+| Multi-image edit, 3 images | `edit3.jsonl` (3) | 2334–2336 | 5 |
+
+Both resolutions run the 1-, 2-, and 3-condition-image workloads, each with one discarded 2-step warmup (`--warmup-num-inference-steps 2`). Peak HBM/die runs separately per memory-table row with a fresh server, one 2-step warmup, and one 40-step measured request; `--vae-use-tiling` keeps all profiles and the 2048x2048 tier within 64 GB per die.
+
+### Reproducing a workload
+
+Run from the repository root on the host so the relative image paths resolve against `tests/assets/qwen_image_edit/`; the client needs only `pip install aiohttp numpy pillow requests tqdm` (no torch/vLLM).
+
+Create a **sample manifest** `edit.jsonl` with the two bundled repository test images:
+
+```bash
+cat <<'EOF' > edit.jsonl
+{"prompt": "Replace the cat's head in the first image with the dog's head from the second image and remove the green circle", "seed": 42, "image_paths": ["tests/assets/qwen_image_edit/qwen_image_edit_2511_test1.png", "tests/assets/qwen_image_edit/qwen_image_edit_2511_test2.png"]}
+EOF
+```
+
+Rows hold `prompt`, optional `seed`, and `image_paths`; if `--num-prompts` is larger than the file, requests cycle rows in order, and row fields override CLI values.
+
+`qwen_image_edit_2511_test1.png` is `1190x2032` while `qwen_image_edit_2511_test2.png` is `1024x1024`, unlike the `1024x1024` internal reference images (`ref1.png`–`ref3.png`) used for the measured tables, which are not distributed with this repository. The command below is a 1-request sample (`--num-prompts 1`; measured tables used `--num-prompts 5`), so table values reproduce only with those same internal inputs.
+
+```bash
+python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
+  --endpoint /v1/images/edits --dataset custom --dataset-path edit.jsonl \
+  --task i2i --model Qwen/Qwen-Image-Edit-2511 --host 127.0.0.1 --port 8091 \
+  --num-prompts 1 --max-concurrency 1 --warmup-requests 1 \
+  --warmup-num-inference-steps 2 \
+  --width 1024 --height 1024 --num-inference-steps 40 --seed 42 \
+  --extra-body '{"true_cfg_scale": 4.0, "guidance_scale": 1.0, "negative_prompt": " "}'
+```
+
+**TP1 timeout for 2048x2048**: stock `benchmarks/diffusion/diffusion_benchmark_serving.py` creates `aiohttp.ClientSession()` without a `timeout`, so `/v1/images/edits` inherits aiohttp's default **300 s** total timeout (`--video-job-timeout` only applies to `/v1/videos`). On TP1 at 2048x2048, the median is `298.97 s` for 1 image, `399.49 s` for 2 images, and `515.78 s` for 3 images; the A3 measurements used a **900 s** request timeout for 1024x1024 and **1800 s** for 2048x2048. To run `--width 2048 --height 2048` without modifying repository code, override the default `aiohttp.ClientSession` timeout in a temporary directory:
+
+```bash
+mkdir -p /tmp/aiohttp_timeout
+cat <<'EOF' > /tmp/aiohttp_timeout/sitecustomize.py
+import aiohttp
+
+_orig_init = aiohttp.ClientSession.__init__
+
+
+def _patched_init(self, *args, **kwargs):
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = aiohttp.ClientTimeout(total=1800)
+    return _orig_init(self, *args, **kwargs)
+
+
+aiohttp.ClientSession.__init__ = _patched_init
+EOF
+
+PYTHONPATH=/tmp/aiohttp_timeout python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
+  --endpoint /v1/images/edits --dataset custom --dataset-path edit.jsonl \
+  --task i2i --model Qwen/Qwen-Image-Edit-2511 --host 127.0.0.1 --port 8091 \
+  --num-prompts 1 --max-concurrency 1 --warmup-requests 1 \
+  --warmup-num-inference-steps 2 \
+  --width 2048 --height 2048 --num-inference-steps 40 --seed 42 \
+  --extra-body '{"true_cfg_scale": 4.0, "guidance_scale": 1.0, "negative_prompt": " "}'
+```
+
+### Multi-image edit latency (s, median)
+
+| Model | Workload | Steps | TP1 | TP2 | SP2 | SP4 | SP4 vs TP1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen-Image-Edit-2511 | 1024x1024, 1 img | 40 | 81.80 s | 52.90 s | 49.31 s | 30.53 s | 2.68x |
+| Qwen-Image-Edit-2511 | 1024x1024, 2 img | 40 | 143.03 s | 86.07 s | 79.76 s | 46.13 s | 3.10x |
+| Qwen-Image-Edit-2511 | 1024x1024, 3 img | 40 | 223.16 s | 128.03 s | 119.10 s | 65.41 s | 3.41x |
+| Qwen-Image-Edit-2511 | 2048x2048 (extreme), 1 img | 40 | 298.97 s | 169.39 s | 156.98 s | 82.94 s | 3.60x |
+| Qwen-Image-Edit-2511 | 2048x2048 (extreme), 2 img | 40 | 399.49 s | 221.82 s | 207.07 s | 107.93 s | 3.70x |
+| Qwen-Image-Edit-2511 | 2048x2048 (extreme), 3 img | 40 | 515.78 s | 285.78 s | 270.26 s | 137.68 s | 3.75x |
+
+### Peak HBM per die (npu-smi)
+
+| Model | Task | Parallelism | Workload | NPU dies | Peak HBM/die |
+| --- | --- | --- | --- | ---: | ---: |
+| Qwen-Image-Edit-2511 | Multi-image edit | TP1 | 1024x1024, 3 img | 1 | 59.5 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | TP2 | 1024x1024, 3 img | 2 | 40.3 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | SP2 | 1024x1024, 3 img | 2 | 59.3 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | SP4 | 1024x1024, 3 img | 4 | 58.7 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | TP1 | 2048x2048 (extreme), 3 img | 1 | 61.2 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | TP2 | 2048x2048 (extreme), 3 img | 2 | 41.6 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | SP2 | 2048x2048 (extreme), 3 img | 2 | 60.1 GB |
+| Qwen-Image-Edit-2511 | Multi-image edit | SP4 | 2048x2048 (extreme), 3 img | 4 | 59.2 GB |
+
+## Reproducibility
+
+- **Image**: tag `quay.io/ascend/vllm-omni:v0.34.0-a3`, digest in the Software environment table; vLLM-Omni is upstream `v0.34.0` tag (`06a28821a`), vLLM 0.34.0. For the pullable digest run:
+
+  ```bash
+  docker image inspect quay.io/ascend/vllm-omni:v0.34.0-a3 --format '{{index .RepoDigests 0}}'
+  ```
+
+  `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
+- **Measured checkpoint**: `Qwen/Qwen-Image-Edit-2511@6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9`.
+- **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
+
+## Notes
+
+- **Memory**: selected dies are exclusive to the test, but on shared hosts `npu-smi` includes card/baseline overhead. Ulysses SP shards sequence/tokens, not weights, so per-die HBM stays close to TP1; TP2 shards weights and keeps lower per-die HBM.
+- **Condition images**: the test covers 1, 2, and 3 condition images (`ref1.png`–`ref3.png`); the pipeline accepts up to 4.
+- **Limits**: single shared A3 host, single measurement session, latency and memory only; run-to-run variation is not isolated.
+
+## Supported features
+
+| Capability | Status | Notes |
+| - | - | - |
+| Multi-image edit serving | Supported | OpenAI-compatible `/v1/images/edits` via `QwenImageEditPlusPipeline`; up to 4 condition images |
+| Condition-image counts | Supported | 1, 2, and 3 condition images (`ref1.png`–`ref3.png`) |
+| Resolution ladder | See the latency table above | 1024x1024 (native reference-image size) and 2048x2048 (extreme) |
+| TP1 / TP2 / SP2 / SP4 serving | See the latency table above | TP2 is tensor-parallel; SP2/SP4 are Ulysses |
+| FP8 | Not supported | Ascend 910B family has no FP8 datatype |
+| Diffusion CUDA / NPU graph | Not supported | Runs eager via `--enforce-eager` |
+
+## References
+
+- [`Qwen-Image-Edit.md`](./Qwen-Image-Edit.md) — GPU recipe for the Qwen-Image-Edit family
+- [NPU installation](../../docs/getting_started/installation/npu.md)
+- [`diffusion_benchmark_serving.py`](../../benchmarks/diffusion/diffusion_benchmark_serving.py) — benchmark client
+- [`supported_models.md`](../../docs/models/supported_models.md)
+- [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md) — diffusion feature matrix

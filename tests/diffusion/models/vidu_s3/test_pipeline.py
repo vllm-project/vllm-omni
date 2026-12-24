@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import threading
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -307,6 +307,21 @@ def test_pipeline_rejects_unsupported_options(od_config, attribute, value, messa
     setattr(od_config, attribute, value)
     with pytest.raises(ValueError, match=message):
         ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize(
+    "offload",
+    [
+        {"enable_cpu_offload": True},
+        {"enable_layerwise_offload": True},
+        {"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}},
+        {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}},
+    ],
+)
+def test_pipeline_rejects_generic_offloading(od_config, offload):
+    config = replace(od_config, model_config={**od_config.model_config, "dac_device": "cpu"}, **offload)
+    with pytest.raises(ValueError, match="generic offloading"):
+        ViduS3Pipeline(od_config=config)
 
 
 def test_pipeline_rejects_text_encoder_device_with_tensor_parallelism(tmp_path):
@@ -726,8 +741,11 @@ def test_int8_tile_follows_the_product_size_and_the_card(
 ):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
-    monkeypatch.setattr(gemm.current_omni_platform, "is_cuda", lambda: is_cuda)
-    monkeypatch.setattr(gemm.current_omni_platform, "get_device_capability", lambda device_id=0: capability)
+    monkeypatch.setattr(
+        gemm,
+        "current_omni_platform",
+        SimpleNamespace(is_cuda=lambda: is_cuda, get_device_capability=lambda device_id=0: capability),
+    )
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
 
@@ -1569,48 +1587,24 @@ def test_an_inline_image_digest_follows_its_pixels():
 
 
 @pytest.mark.parametrize(
-    ("device", "ascend_avatar_fast", "streams"),
-    [("cuda", False, True), ("npu", False, False), ("npu", True, True)],
+    ("device_type", "variant"), [("cuda", "avatar-mini"), ("npu", "editing-mini"), ("npu", "avatar-pro")]
 )
-def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
-    tmp_path, monkeypatch, device, ascend_avatar_fast, streams
-):
-    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
-    pipeline.device = SimpleNamespace(type=device)
-    pipeline.ascend_avatar_fast = ascend_avatar_fast
-    built: list[tuple[str, int | None, int | None]] = []
+def test_offline_mp4_uses_chunked_encoder(tmp_path, monkeypatch, device_type, variant):
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4) if variant.endswith("-pro") else None
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel=parallel))
+    pipeline.device = _DeviceDouble(device_type, 0)
+    built: list[tuple[int | None, int | None]] = []
 
-    def encoder(kind: str):
-        def build(**settings):
-            built.append((kind, settings.get("width"), settings.get("height")))
-            return _EncoderDouble()
+    def _build_encoder(**settings):
+        built.append((settings.get("width"), settings.get("height")))
+        return _EncoderDouble()
 
-        return build
-
-    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
-    monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", _build_encoder)
     monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
     rollout = _rollout(True)
     rollout.cond = torch.zeros(1, 4, 1, 2, 3)
     assert pipeline.refine_to_mp4(windows=[], rollout=rollout) == b"mp4"
-    assert built == [("chunked", 96, 64) if streams else ("buffered", None, None)]
-
-
-@pytest.mark.parametrize("with_audio", [False, True])
-def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
-    pytest.importorskip("av")
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
-
-    generator = torch.Generator().manual_seed(0)
-    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
-    audio = (torch.rand((2, 26_000), generator=generator) - 0.5).numpy() if with_audio else None
-    encoder = pipeline_vidu_s3.BufferedMP4Encoder(
-        fps=24, crf="18", audio_waveform=audio, audio_sample_rate=48_000 if with_audio else None
-    )
-    for start, end in ((0, 1), (1, 7), (7, 13)):
-        encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
-    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
-    assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")
+    assert built == [(96, 64)]
 
 
 def test_vidu_s3_default_attention_backend_metadata():
@@ -2448,19 +2442,22 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.checkpoint = SimpleNamespace(refiner="ref", refiner_precision="int8")
     calls = []
 
-    def record(x, weight, scale, *, autotune, **kwargs):
-        calls.append(autotune)
-        return x.new_empty((len(x), weight.shape[0]))
+    def record(kind):
+        def _record(x, weight, scale, *, autotune, **kwargs):
+            calls.append((kind, autotune))
+            return x.new_empty((len(x), weight.shape[0]))
 
-    monkeypatch.setattr(layers, "is_gpu_tensor", lambda x: True)
-    monkeypatch.setattr(gemm, "int8_linear", record)
-    monkeypatch.setattr(gemm, "swiglu_int8_linear", record)
+        return _record
+
+    monkeypatch.setattr(layers, "swiglu_int8_supported", lambda x: True)
+    monkeypatch.setattr(gemm, "int8_linear", record("int8"))
+    monkeypatch.setattr(gemm, "swiglu_int8_linear", record("swiglu_int8"))
     x = torch.empty(128, 128)
     pipe.load_refiner().mlp(x)
     # A separate Mini MLP in the same process must still use fixed tiles.
     layers.GatedMLP(128, 128, quantized=True)(x)
     enabled = variant == "pro" and cuda
-    assert calls == [enabled, enabled, False, False]
+    assert calls == [("int8", enabled), ("swiglu_int8", enabled), ("int8", False), ("swiglu_int8", False)]
 
 
 def test_int8_linear_enable_fp8_linear_and_validation():
@@ -2732,7 +2729,6 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.device == torch.device("cpu")
 
     pipeline.loaded = False
-    pipeline.ascend_avatar_fast = False
     pipeline.device = _DeviceDouble("musa", 0)
     pipeline.text_encoder_device = _DeviceDouble("musa", None)
     pipeline.ensure_loaded()
@@ -2741,7 +2737,6 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.moves == [pipeline.device, torch.device("cpu")]
 
     pipeline.loaded = False
-    pipeline.ascend_avatar_fast = False
     pipeline.device = _DeviceDouble("musa", 0)
     pipeline.text_encoder_device = _DeviceDouble("musa", 1)
     pipeline.ensure_loaded()
@@ -2750,16 +2745,8 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.moves == []
 
     pipeline.loaded = False
-    pipeline.ascend_avatar_fast = True
     pipeline.device = _DeviceDouble("npu", 0)
     pipeline.text_encoder_device = _DeviceDouble("npu", 1)
-    pipeline.ensure_loaded()
-    assert recorded["dac_device"] == pipeline.text_encoder_device
-    pipeline._encode_avatar_audio(torch.zeros((1, 2, 48_000)), 1.0)
-    assert pipeline.audio_vae.moves == []
-
-    pipeline.ascend_avatar_fast = False
-    pipeline.loaded = False
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     pipeline.ensure_loaded()
     assert recorded["dac_device"] == pipeline.text_encoder_device
@@ -2769,12 +2756,11 @@ def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(avatar_audio_pipeli
     assert pipeline.audio_vae.moves == []
 
 
-@pytest.fixture(params=["a5", "910b4"])
-def avatar_npu_pipeline(avatar_audio_pipeline, monkeypatch, request):
+@pytest.fixture
+def avatar_npu_pipeline(avatar_audio_pipeline):
     pipeline, recorded = avatar_audio_pipeline
     pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
-    pipeline.ascend_avatar_fast = request.param == "910b4"
-    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: request.param == "a5")
+    pipeline.dac_device = pipeline.device
     return pipeline, recorded
 
 
@@ -2791,6 +2777,7 @@ def avatar_npu_pipeline(avatar_audio_pipeline, monkeypatch, request):
 def test_avatar_dac_startup_budget(avatar_npu_pipeline, monkeypatch, dac_index, budget, expected):
     pipeline, _ = avatar_npu_pipeline
     pipeline.text_encoder_device = _DeviceDouble("npu", dac_index)
+    pipeline.dac_device = pipeline.text_encoder_device
     free = [budget, budget]
     attempts = []
 
@@ -2826,7 +2813,7 @@ def test_avatar_dac_startup_budget(avatar_npu_pipeline, monkeypatch, dac_index, 
 
 
 @pytest.mark.parametrize("failure", ["oom", "other", "retry"])
-def test_avatar_dac_load_retries_only_npu_oom(avatar_npu_pipeline, monkeypatch, failure):
+def test_avatar_dac_load_retries_only_accelerator_oom(avatar_npu_pipeline, monkeypatch, failure):
     pipeline, recorded = avatar_npu_pipeline
     attempts = []
 
@@ -2834,7 +2821,7 @@ def test_avatar_dac_load_retries_only_npu_oom(avatar_npu_pipeline, monkeypatch, 
         attempts.append(device)
         if failure == "other":
             raise RuntimeError("invalid weights")
-        if device.type == "npu":
+        if device.type != "cpu":
             raise torch.OutOfMemoryError("DAC weights")
         if failure == "retry":
             raise torch.OutOfMemoryError("CPU retry")
@@ -2858,8 +2845,8 @@ def test_avatar_dac_load_retries_only_npu_oom(avatar_npu_pipeline, monkeypatch, 
     assert recorded["w2v_device"] == pipeline.device
 
 
-@pytest.mark.parametrize("failure", ["head", "chunk", "speech", "other", "retry"])
-def test_avatar_dac_encode_retries_only_npu_oom(avatar_npu_pipeline, failure):
+@pytest.mark.parametrize("failure", ["head", "chunk", "speech", "mismatch", "other", "retry"])
+def test_avatar_dac_encode_retries_only_accelerator_oom(avatar_npu_pipeline, caplog, failure):
     pipeline, _ = avatar_npu_pipeline
     pipeline.ensure_loaded()
     cpu = torch.device("cpu")
@@ -2875,8 +2862,12 @@ def test_avatar_dac_encode_retries_only_npu_oom(avatar_npu_pipeline, failure):
         attempts.append(dac.device)
         if failure == "other":
             raise RuntimeError("invalid audio")
-        if dac.device == npu and failure != "speech" and (failure != "chunk" or wave.shape[-1] == 24000):
-            raise RuntimeError("NPU out of memory")
+        if (
+            dac.device == npu
+            and failure not in ("speech", "mismatch")
+            and (failure != "chunk" or wave.shape[-1] == 24000)
+        ):
+            raise RuntimeError("out of memory")
         if failure == "retry":
             raise torch.OutOfMemoryError("CPU retry")
         return torch.zeros(1, 64, wave.shape[-1] // 960)
@@ -2885,6 +2876,8 @@ def test_avatar_dac_encode_retries_only_npu_oom(avatar_npu_pipeline, failure):
         speech_calls.append(dac.device)
         if failure == "speech":
             raise torch.OutOfMemoryError("Wav2Vec2")
+        if failure == "mismatch":
+            return torch.zeros(1, 17, 768)
         return torch.zeros(1, 33, 768)
 
     dac.encode = encode
@@ -2897,30 +2890,50 @@ def test_avatar_dac_encode_retries_only_npu_oom(avatar_npu_pipeline, failure):
         assert attempts == [npu, npu]
         assert dac.device == npu and not dac.moves
         return
+    if failure == "mismatch":
+        with pytest.raises(ValueError, match="length mismatch"):
+            pipeline._encode_avatar_audio(wave, 0.5)
+        assert speech_calls == [npu]
+        assert attempts == [npu, npu]
+        assert dac.device == npu and not dac.moves
+        return
     if failure == "other":
         with pytest.raises(RuntimeError, match="invalid audio"):
             pipeline._encode_avatar_audio(wave, 0.5)
         assert attempts == [npu]
-        assert not dac.moves and not speech_calls
+        assert dac.device == npu and not dac.moves and not speech_calls
         return
     if failure == "retry":
         with pytest.raises(torch.OutOfMemoryError, match="CPU retry"):
             pipeline._encode_avatar_audio(wave, 0.5)
         assert attempts == [npu, cpu] and not speech_calls
-    else:
+        assert dac.moves == [cpu] and dac.device == cpu
+        return
+
+    with caplog.at_level("WARNING"):
         assert pipeline._encode_avatar_audio(wave, 0.5).shape == (1, 832, 33)
-        assert attempts == [npu] * (2 if failure == "chunk" else 1) + [cpu, cpu]
-        assert speech_calls == [cpu]
-        pipeline._encode_avatar_audio(wave, 0.5)
-        assert attempts[-2:] == [cpu, cpu] and speech_calls == [cpu, cpu]
+    assert attempts == [npu] * (2 if failure == "chunk" else 1) + [cpu, cpu]
+    assert speech_calls == [cpu]
     assert dac.moves == [cpu] and dac.device == cpu
+    assert getattr(dac, "_cpu_fallback", False) is True
+    assert any("phase=encode" in rec.message and "final_device=cpu" in rec.message for rec in caplog.records)
+
+    new_wave = torch.ones(1, 2, 24_000)
+    cached = pipeline.conditioning.get(
+        "audio",
+        lambda: (0.5, "new-uncached-audio"),
+        lambda: pipeline._encode_avatar_audio(new_wave, 0.5),
+    )
+    assert cached.shape == (1, 832, 33)
+    assert attempts[-2:] == [cpu, cpu] and speech_calls == [cpu, cpu]
+    assert dac.moves == [cpu]
 
 
-@pytest.mark.parametrize("dac_device", [torch.device("cpu"), torch.device("cuda:1")])
-def test_avatar_dac_non_npu_oom_propagates(avatar_audio_pipeline, monkeypatch, dac_device):
+def test_avatar_dac_cpu_oom_propagates(avatar_audio_pipeline, monkeypatch):
     pipeline, _ = avatar_audio_pipeline
+    cpu = torch.device("cpu")
     pipeline.device = torch.device("cuda:0")
-    pipeline.text_encoder_device = dac_device
+    pipeline.text_encoder_device = cpu
     attempts = []
 
     def load(path, device):
@@ -2930,9 +2943,9 @@ def test_avatar_dac_non_npu_oom_propagates(avatar_audio_pipeline, monkeypatch, d
     monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", load)
     with pytest.raises(torch.OutOfMemoryError, match="DAC weights"):
         pipeline.ensure_loaded()
-    assert attempts == [dac_device]
+    assert attempts == [cpu]
 
-    dac = _AudioVAEDouble(dac_device)
+    dac = _AudioVAEDouble(cpu)
     dac.downsampling_ratio = 960
 
     def encode(wave):
@@ -2945,46 +2958,243 @@ def test_avatar_dac_non_npu_oom_propagates(avatar_audio_pipeline, monkeypatch, d
 
 
 @pytest.mark.parametrize("variant,tp", [("avatar-mini", 1), ("avatar-pro", 4)])
-@pytest.mark.parametrize("enabled", [None, True, False])
-def test_avatar_a5_dac_config(avatar_audio_pipeline, tmp_path, monkeypatch, variant, tp, enabled):
+@pytest.mark.parametrize("dac_device", [None, "cpu"])
+def test_avatar_a5_dac_config(avatar_audio_pipeline, tmp_path, monkeypatch, variant, tp, dac_device):
     _, recorded = avatar_audio_pipeline
     (tmp_path / "config").mkdir()
     config = _config_for(tmp_path / "config", variant, DiffusionParallelConfig(tensor_parallel_size=tp))
-    if enabled is not None:
-        config.model_config["enable_a5_dac"] = enabled
+    if dac_device is not None:
+        config.model_config["dac_device"] = dac_device
     pipeline = ViduS3Pipeline(od_config=config)
     pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
-    pipeline.ascend_avatar_fast = False
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     pipeline._load_avatar_audio()
-    assert recorded["dac_device"] == (torch.device("cpu") if enabled is False else pipeline.device)
+    assert recorded["dac_device"] == (pipeline.device if dac_device is None else torch.device("cpu"))
     assert recorded["w2v_device"] == pipeline.device
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert not pipeline.audio_vae.moves
 
 
-def test_avatar_a5_dac_rejects_non_boolean(od_config):
-    od_config.model_config["enable_a5_dac"] = "false"
-    with pytest.raises(ValueError, match="enable_a5_dac"):
-        ViduS3Pipeline(od_config=od_config)
+def test_avatar_explicit_dac_device_overrides_a5_default(avatar_npu_pipeline, monkeypatch):
+    pipeline, recorded = avatar_npu_pipeline
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    pipeline.dac_device = _DeviceDouble("npu", 1)
+    pipeline._load_avatar_audio()
+    assert recorded["dac_device"] == pipeline.dac_device
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert pipeline.audio_vae.device == pipeline.dac_device
+    assert not pipeline.audio_vae.moves
 
 
 @pytest.mark.parametrize(
-    ("device", "encoder", "a5", "expected"),
+    ("legacy", "dac_device"), [(False, None), (True, None), ("false", None), (None, None), (False, "cpu")]
+)
+def test_avatar_rejects_removed_enable_a5_dac(od_config, legacy, dac_device):
+    od_config.model_config["enable_a5_dac"] = legacy
+    if dac_device is not None:
+        od_config.model_config["dac_device"] = dac_device
+    with pytest.raises(ValueError, match=r'enable_a5_dac.*dac_device="cpu"'):
+        ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("device_name", ["Ascend910B4", "Ascend910B2"])
+def test_avatar_910b_dac_default(avatar_audio_pipeline, monkeypatch, streaming, split, device_name):
+    import sys
+
+    pipeline, recorded = avatar_audio_pipeline
+    pipeline.device = _DeviceDouble("npu", 0)
+    pipeline.text_encoder_device = _DeviceDouble("npu", int(split))
+    pipeline.od_config.step_execution = streaming
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: False)
+    torch_npu = SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: device_name))
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    pipeline._load_avatar_audio()
+    use_npu = device_name == "Ascend910B4" and not streaming
+    assert recorded["dac_device"] == (pipeline.text_encoder_device if use_npu else torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert not pipeline.audio_vae.moves
+
+
+def test_avatar_staged_dac_does_not_retry_speech_oom(avatar_audio_pipeline):
+    pipeline, _ = avatar_audio_pipeline
+    pipeline.ensure_loaded()
+    pipeline.audio_vae.downsampling_ratio = 960
+    pipeline.audio_vae.encode = lambda wave: torch.zeros(1, 64, wave.shape[-1] // 960)
+    calls = []
+
+    def speech(wave):
+        calls.append(pipeline.audio_vae.device)
+        raise torch.OutOfMemoryError("Wav2Vec2")
+
+    pipeline.speech_encoder = speech
+    with pytest.raises(torch.OutOfMemoryError, match="Wav2Vec2"):
+        pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert calls == [pipeline.device]
+    assert pipeline.audio_vae.device.type == "cpu"
+
+
+def test_avatar_dac_device_config(avatar_audio_pipeline, tmp_path, monkeypatch):
+    _, recorded = avatar_audio_pipeline
+    mini_dir = tmp_path / "mini-cfg"
+    mini_dir.mkdir()
+    mini_cfg = _config_for(mini_dir, "avatar-mini")
+    for bad_dac in (False, "meta", "invalid"):
+        mini_cfg.model_config["dac_device"] = bad_dac
+        with pytest.raises(ValueError, match="dac_device"):
+            ViduS3Pipeline(od_config=mini_cfg)
+
+    mini_cfg.model_config["dac_device"] = "cpu"
+    pipeline = ViduS3Pipeline(od_config=mini_cfg)
+    pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
+    pipeline._load_avatar_audio()
+    assert recorded["dac_device"] == torch.device("cpu")
+    assert recorded["w2v_device"] == pipeline.device
+
+    pipeline.audio_vae = _AudioVAEDouble()
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "get_free_memory", lambda d: 8 << 30)
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert pipeline.audio_vae.moves == []
+
+    pipeline.dac_device = None
+    pipeline.device = torch.device("cuda:0")
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert pipeline.audio_vae.moves == [pipeline.device, torch.device("cpu")]
+
+    pipeline.audio_vae.moves.clear()
+    pipeline.audio_vae._cpu_fallback = True
+    pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert pipeline.audio_vae.moves == []
+
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import build_avatar_audio as real_build_avatar_audio
+
+    dyn_dir = tmp_path / "dyn-oom"
+    dyn_dir.mkdir()
+    staged_pipe = ViduS3Pipeline(od_config=_config_for(dyn_dir, "avatar-mini"))
+    staged_pipe.device = torch.device("cuda:0")
+    staged_pipe.audio_vae = _AudioVAEDouble()
+    staged_pipe.audio_vae.downsampling_ratio = 960
+    dyn_attempts = []
+
+    def _fail_twice(wave):
+        dyn_attempts.append(staged_pipe.audio_vae.device)
+        raise torch.OutOfMemoryError("always OOM")
+
+    staged_pipe.audio_vae.encode = _fail_twice
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", real_build_avatar_audio)
+    with pytest.raises(torch.OutOfMemoryError, match="always OOM"):
+        staged_pipe._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+    assert dyn_attempts == [torch.device("cuda:0"), torch.device("cpu")]
+    assert staged_pipe.audio_vae.device == torch.device("cpu")
+    assert getattr(staged_pipe.audio_vae, "_cpu_fallback", False) is False
+
+    pro_dir = tmp_path / "pro-cfg"
+    pro_dir.mkdir()
+    pro_cfg = _config_for(pro_dir, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    pro_cfg.model_config["dac_device"] = "cuda:0"
+    pro_pipe = ViduS3Pipeline(od_config=pro_cfg)
+    pro_pipe.device = pro_pipe.text_encoder_device = _DeviceDouble("npu", 0)
+    pro_pipe._load_avatar_audio()
+    assert recorded["dac_device"] == torch.device("cuda:0")
+
+
+@pytest.mark.parametrize(
+    ("gen_type", "gen_idx", "te_type", "te_idx", "dac_override", "expected"),
     [
-        ("npu", "npu", True, "npu"),
-        ("npu", "cpu", True, "cpu"),
-        ("npu", "npu", False, "cpu"),
-        ("cuda", "cuda:0", False, "cpu"),
-        ("cuda", "cuda:1", False, "cuda:1"),
+        ("npu", 0, "npu", 0, None, "te"),
+        ("npu", 0, "npu", 1, None, "te"),
+        ("npu", 0, "cpu", None, None, "cpu"),
+        ("npu", 0, "npu", 0, ("npu", 0), "override"),
+        ("npu", 0, "npu", 1, ("cpu", None), "cpu"),
+        ("cuda", 0, "cuda", 0, None, "cpu"),
+        ("cuda", 0, "cuda", 1, None, "te"),
+        ("cuda", 0, "cuda", 0, ("cuda", 0), "override"),
+        ("cuda", 0, "cuda", 1, ("cpu", None), "cpu"),
+        ("musa", 0, "musa", 1, None, "te"),
+        ("musa", 1, "npu", 1, None, "cpu"),
+        ("npu", 0, "cuda", 0, None, "cpu"),
     ],
 )
-def test_avatar_dac_device(avatar_audio_pipeline, monkeypatch, device, encoder, a5, expected):
-    pipeline, recorded = avatar_audio_pipeline
-    pipeline.device = _DeviceDouble(device, 0)
-    pipeline.text_encoder_device = _DeviceDouble("npu", 0) if encoder == "npu" else torch.device(encoder)
-    pipeline.ascend_avatar_fast = False
-    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
-    pipeline.ensure_loaded()
-    assert recorded["dac_device"] == (pipeline.device if expected == "npu" else torch.device(expected))
+def test_resolve_avatar_dac_device(monkeypatch, gen_type, gen_idx, te_type, te_idx, dac_override, expected):
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+
+    def _dev(dev_type: str, idx: int | None):
+        return torch.device(dev_type) if idx is None else _DeviceDouble(dev_type, idx)
+
+    gen, te = _dev(gen_type, gen_idx), _dev(te_type, te_idx)
+    override = None if dac_override is None else _dev(*dac_override)
+    resolved = pipeline_vidu_s3.resolve_avatar_dac_device(device=gen, text_encoder_device=te, dac_device=override)
+    want = override if expected == "override" else (te if expected == "te" else torch.device("cpu"))
+    assert resolved == want
+
+
+@pytest.mark.parametrize(
+    ("device_name", "expects_native"),
+    [("Ascend910B4", True), ("Ascend910B2", True), ("Ascend950DT", False), ("Ascend910_9391", False)],
+)
+def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
+    import sys
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    called: list[str] = []
+
+    def _native(flat, w, s, *, antiquant_group_size):
+        called.append("native")
+        assert w.is_contiguous() and s.is_contiguous() and s.dtype == torch.bfloat16
+        return torch.zeros(flat.shape[0], w.shape[-1], dtype=torch.bfloat16)
+
+    def _fallback(x, w, ws, **_kwargs):
+        called.append("gemm")
+        return torch.zeros((*x.shape[:-1], w.shape[0]), dtype=x.dtype)
+
+    fake_torch_npu = SimpleNamespace(
+        npu=SimpleNamespace(get_device_name=lambda d: device_name),
+        npu_weight_quant_batchmatmul=_native,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(gemm, "int8_linear", _fallback)
+
+    container = torch.nn.Module()
+    layer = Int8Linear(128, 64, group_size=64, bias=False)
+    ineligible = Int8Linear(128, 16, group_size=64, bias=False)
+    container.add_module("eligible", layer)
+    container.add_module("ineligible", ineligible)
+
+    before_bytes = sum(t.nbytes for t in layer.buffers())
+    npu_vidu_s3.prepare_native_int8_weights(container, _DeviceDouble("npu", 0))
+    if expects_native:
+        assert layer._native_weight_t is not None and layer._native_weight_t.shape == (128, 64)
+        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (2, 64)
+        assert layer.weight is None and layer.weight_scale is None
+        assert sum(t.nbytes for t in layer.buffers()) < before_bytes
+        layer.to("cpu")
+        assert layer._native_weight_t.is_contiguous()
+        assert layer(torch.zeros((0, 128), dtype=torch.bfloat16)).shape == (0, 64)
+    else:
+        assert layer._native_weight_t is None and layer._native_weight_scale is None
+    assert ineligible._native_weight_scale is None
+
+    layer(torch.zeros((2, 128), dtype=torch.bfloat16))
+    assert called == ["native" if expects_native else "gemm"]
+
+    ckpt = tmp_path / "model.safetensors.index.json"
+    ckpt.write_text("{}")
+    cache_dir = tmp_path / "ascend_g16"
+    cache_dir.mkdir()
+    (cache_dir / "manifest.json").write_text('{"schema": 0, "source_index_sha256": ""}')
+    if expects_native:
+        with pytest.raises(ValueError, match="Vidu G16 cache"):
+            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+    else:
+        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
 
 
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])
@@ -3014,7 +3224,7 @@ def test_avatar_audio_vae_checks_headroom(od_config, monkeypatch, free, stage):
     assert pipeline.audio_vae.device == cpu
 
 
-@pytest.mark.parametrize("failure", ["transfer", "encode", "retry", "other"])
+@pytest.mark.parametrize("failure", ["transfer", "retry", "other"])
 def test_avatar_audio_vae_retries_only_staged_oom(od_config, monkeypatch, failure):
     pipeline = ViduS3Pipeline(od_config=od_config)
     pipeline.device = torch.device("cuda:0")
@@ -3025,15 +3235,13 @@ def test_avatar_audio_vae_retries_only_staged_oom(od_config, monkeypatch, failur
 
     def transfer(device):
         move(device)
-        if device == pipeline.device and failure == "transfer":
+        if device == pipeline.device and failure in ("transfer", "retry"):
             raise torch.OutOfMemoryError("partial transfer")
 
     def build(wave, duration, audio_vae, speech_encoder, device):
         encodes.append(audio_vae.device)
         if failure == "other":
             raise RuntimeError("invalid audio")
-        if audio_vae.device != cpu:
-            raise RuntimeError("cuDNN error: out of memory")
         if failure == "retry":
             raise torch.OutOfMemoryError("speech encoder")
         assert device == pipeline.device
@@ -3050,10 +3258,10 @@ def test_avatar_audio_vae_retries_only_staged_oom(od_config, monkeypatch, failur
     elif failure == "retry":
         with pytest.raises(torch.OutOfMemoryError, match="speech encoder"):
             pipeline._encode_avatar_audio(wave, 0.5)
-        assert encodes == [pipeline.device, cpu]
+        assert encodes == [cpu]
     else:
         assert pipeline._encode_avatar_audio(wave, 0.5) is wave
-        assert encodes == ([cpu] if failure == "transfer" else [pipeline.device, cpu])
+        assert encodes == [cpu]
     assert pipeline.audio_vae.moves == [pipeline.device, cpu]
     assert pipeline.audio_vae.device == cpu
 
@@ -3725,3 +3933,87 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
                 model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("initial_internal_format", "initial_jit_compile", "fail"),
+    [(True, True, False), (True, False, True), (False, False, False)],
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    ["load_weights", "forward", "prepare_encode", "encode_prompt", "denoise_step", "post_decode"],
+)
+def test_vidu_s3_npu_runtime_patches_scope_and_restore_settings(
+    avatar_audio_pipeline,
+    monkeypatch,
+    initial_internal_format,
+    initial_jit_compile,
+    fail,
+    entrypoint,
+):
+    import sys
+
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    internal_writes: list[bool] = []
+    jit_calls: list[bool] = []
+    state = {"internal": initial_internal_format, "jit": initial_jit_compile}
+
+    class _FakeConfig:
+        @property
+        def allow_internal_format(self) -> bool:
+            return state["internal"]
+
+        @allow_internal_format.setter
+        def allow_internal_format(self, value: bool) -> None:
+            internal_writes.append(value)
+            state["internal"] = value
+
+    def _set_compile_mode(*, jit_compile: bool) -> None:
+        jit_calls.append(jit_compile)
+        state["jit"] = jit_compile
+
+    fake_npu = SimpleNamespace(
+        config=_FakeConfig(),
+        is_jit_compile_false=lambda: not state["jit"],
+        set_compile_mode=_set_compile_mode,
+    )
+    fake_native = SimpleNamespace(_npu_getOption=lambda name: b"enable" if state["internal"] else b"disable")
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=fake_native))
+
+    other = torch.nn.Linear(2, 2)
+    other_forward = other.forward
+    npu_vidu_s3.apply_vidu_s3_patches(other)
+    assert other.forward == other_forward
+
+    pipeline, _ = avatar_audio_pipeline
+    observed: list[tuple[bool, bool]] = []
+
+    def _stub(*args, **kwargs):
+        observed.append((state["internal"], state["jit"]))
+        if fail:
+            raise RuntimeError("boom")
+        return "ok"
+
+    setattr(pipeline, entrypoint, _stub)
+    npu_vidu_s3.apply_vidu_s3_patches(pipeline)
+    wrapped = getattr(pipeline, entrypoint)
+    npu_vidu_s3.apply_vidu_s3_patches(pipeline)
+    assert getattr(pipeline, entrypoint) is wrapped
+    assert state == {"internal": initial_internal_format, "jit": initial_jit_compile}
+    assert internal_writes == [] and jit_calls == []
+
+    target = pipeline if entrypoint == "forward" else getattr(pipeline, entrypoint)
+    if fail:
+        with pytest.raises(RuntimeError, match="boom"):
+            target()
+    else:
+        assert target() == "ok"
+
+    assert observed == [(False, False)]
+    assert state == {"internal": initial_internal_format, "jit": initial_jit_compile}
+    if not initial_internal_format:
+        assert internal_writes == []
+    if not initial_jit_compile:
+        assert jit_calls == []
