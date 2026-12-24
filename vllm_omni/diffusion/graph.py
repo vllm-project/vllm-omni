@@ -28,7 +28,6 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from inspect import getattr_static
 from itertools import count
 from types import BuiltinMethodType, FunctionType, MethodType
 from typing import Any, Literal, TypedDict, cast
@@ -138,16 +137,25 @@ def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> Diffusio
                 continue
         if paths is not None and path not in declared:
             unresolved.append(path)
+        owner_id = _OWNER_IDS.get(runner)
+        if owner_id is None:
+            owner_id = next(_OWNER_SEQUENCE)
+            _OWNER_IDS[runner] = owner_id
         owners.append(
             GraphOwnerState(
-                owner_id=_OWNER_IDS.setdefault(runner, next(_OWNER_SEQUENCE)),
+                owner_id=owner_id,
                 path=path,
                 kind=runner.graph_kind,
                 enabled=runner.enabled,
                 num_graphs=runner.num_graphs,
             )
         )
-    release = getattr_static(pipeline, "release_captured_graphs", None)
+    release = vars(pipeline).get("release_captured_graphs")
+    if release is None:
+        for cls in type(pipeline).__mro__:
+            if "release_captured_graphs" in vars(cls):
+                release = vars(cls)["release_captured_graphs"]
+                break
     if issubclass(type(release), (staticmethod, classmethod)):
         release = release.__func__
     return DiffusionGraphState(
