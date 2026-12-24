@@ -108,7 +108,7 @@ def test_postprocess_batch_gathers_each_request_tail():
     model = _make_minimal_talker()
     hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
 
-    key, values = model.postprocess_batch_mrv2(
+    key, values = model.postprocess_batch(
         hidden_states=hidden,
         last_token_indices=torch.tensor([1, 3]),
     )
@@ -617,7 +617,7 @@ def test_decode_batch_preprocess_matches_decode_state_updates(mrv2):
     last_a = torch.full((4,), 2.0, dtype=torch.float32)
     last_b = torch.full((4,), 3.0, dtype=torch.float32)
 
-    preprocess = model.preprocess_decode_batch_mrv2 if mrv2 else model.preprocess_decode_batch
+    preprocess = model.preprocess_decode_rows if mrv2 else model.preprocess_decode_batch
     prepared = torch.tensor([[101.0] * 4, [202.0] * 4], dtype=torch.bfloat16)
     out_ids, out_embeds, past_hidden, text_step, updates = preprocess(
         **({"input_embeds": prepared} if mrv2 else {}),

@@ -144,7 +144,7 @@ class PhononTalkerForConditionalGeneration(nn.Module):
     has_preprocess = True
     has_postprocess = True
     have_multimodal_outputs = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
     gpu_resident_buffer_keys = set()
 
     def __init__(self, *, vllm_config, prefix=""):
@@ -188,7 +188,7 @@ class PhononTalkerForConditionalGeneration(nn.Module):
             logits[:, self.eos_token_id] = torch.where(self._continue, float("-inf"), 0.0)
         return logits
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import PhononModelState
 
         return PhononModelState(vllm_config, self, encoder_cache, device)

@@ -1060,12 +1060,12 @@ class Qwen2_5OmniEagle3Mixin(SupportsEagle3):
             )
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         stage = getattr(self, "model_stage", "thinker")
         return stage == "talker" or (stage == "thinker" and not self._returns_aux_hidden_states)
 
     @property
-    def mrv2_forward_returns_native_aux(self) -> bool:
+    def forward_returns_native_aux(self) -> bool:
         return getattr(self, "model_stage", "thinker") == "thinker" and self._returns_aux_hidden_states
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:

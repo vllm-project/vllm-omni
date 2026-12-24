@@ -87,7 +87,7 @@ def test_decode_batches_preserve_independent_positions(model):
     _, actual, updates = model.preprocess_decode_batch(input_ids=ids, req_infos=infos)
     torch.testing.assert_close(actual, expected)
     assert updates == [{}, {}, {}]
-    _, actual_v2, codebooks, residuals, updates_v2 = model.preprocess_decode_batch_mrv2(
+    _, actual_v2, codebooks, residuals, updates_v2 = model.preprocess_decode_rows(
         input_ids=ids, input_embeds=torch.zeros_like(expected), req_infos=infos
     )
     torch.testing.assert_close(actual_v2, expected)

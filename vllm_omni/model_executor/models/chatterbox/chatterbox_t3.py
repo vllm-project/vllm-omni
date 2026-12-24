@@ -219,7 +219,7 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
         """Embed sampled speech ids. Part of vLLM's text-generation contract."""
         return self.heads.speech_emb(input_ids)
 
-    def mrv2_custom_sampler(self, sampler):
+    def create_custom_sampler(self, sampler):
         """Use upstream sampling without transporting unused hidden states."""
         return ChatterboxMRv2Sampler(sampler), None
 
@@ -293,7 +293,7 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
         """
         return input_ids, self.embed_input_ids(input_ids), [{} for _ in req_infos]
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self, *, input_ids: torch.Tensor, input_embeds: torch.Tensor, req_infos: list[dict]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
         """A step's decode rows on Model Runner V2, which has already embedded them.

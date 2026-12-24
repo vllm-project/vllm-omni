@@ -68,7 +68,7 @@ class Confucius4TTSTalkerForConditionalGeneration(nn.Module):
     # forward() returns the hidden-state tensor; the multimodal payload is built
     # afterwards in make_omni_output. Declaring this keeps FULL CUDA graphs
     # available to MRv2 instead of dropping to PIECEWISE.
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

@@ -84,22 +84,22 @@ def test_set_aux_hidden_state_layers_arms_thinker_and_rejects_other_stages() -> 
     thinker = _FakeThinker(output=torch.zeros(2, 4))
     model = _bare_omni("thinker", thinker=thinker)
 
-    assert model.mrv2_forward_returns_tensor is True
-    assert model.mrv2_forward_returns_native_aux is False
+    assert model.forward_returns_tensor is True
+    assert model.forward_returns_native_aux is False
     assert _needs_capture_tensor_unwrap(model) is False
     assert model.get_eagle3_default_aux_hidden_state_layers() == (2, 14, 25)
     model.set_aux_hidden_state_layers((2, 14, 25))
     assert thinker.language_model.model.aux_hidden_state_layers == (2, 14, 25)
     assert model._returns_aux_hidden_states is True
     assert model._num_aux_hidden_states == 3
-    assert model.mrv2_forward_returns_tensor is False
-    assert model.mrv2_forward_returns_native_aux is True
+    assert model.forward_returns_tensor is False
+    assert model.forward_returns_native_aux is True
     assert _needs_capture_tensor_unwrap(model) is False
 
     for non_thinker in ("talker", "code2wav"):
         other = _bare_omni(non_thinker)
-        assert other.mrv2_forward_returns_native_aux is False
-        assert other.mrv2_forward_returns_tensor is (non_thinker == "talker")
+        assert other.forward_returns_native_aux is False
+        assert other.forward_returns_tensor is (non_thinker == "talker")
         assert _needs_capture_tensor_unwrap(other) is (non_thinker == "code2wav")
         with pytest.raises(NotImplementedError, match="thinker"):
             other.get_eagle3_default_aux_hidden_state_layers()
@@ -119,8 +119,8 @@ def test_set_aux_hidden_state_layers_empty_disarms_aux_output() -> None:
     assert thinker.language_model.model.aux_hidden_state_layers == ()
     assert model._returns_aux_hidden_states is False
     assert model._num_aux_hidden_states == 0
-    assert model.mrv2_forward_returns_tensor is True
-    assert model.mrv2_forward_returns_native_aux is False
+    assert model.forward_returns_tensor is True
+    assert model.forward_returns_native_aux is False
 
     out_hidden = model.forward(
         input_ids=torch.tensor([1, 2]),
@@ -142,23 +142,23 @@ def test_aux_layers_when_language_model_is_the_eagle_decoder() -> None:
     assert model._num_aux_hidden_states == 3
 
 
-def test_standalone_thinker_arms_aux_hidden_states_and_mrv2_contract() -> None:
+def test_standalone_thinker_arms_aux_hidden_states_and_forward_contract() -> None:
     from vllm_omni.worker.omni_model_runner import _needs_capture_tensor_unwrap
 
     thinker = object.__new__(Qwen2_5OmniThinkerForConditionalGeneration)
     nn.Module.__init__(thinker)
     thinker.language_model = _FakeLanguageModel()
 
-    assert thinker.mrv2_forward_returns_tensor is True
-    assert thinker.mrv2_forward_returns_native_aux is False
+    assert thinker.forward_returns_tensor is True
+    assert thinker.forward_returns_native_aux is False
     assert _needs_capture_tensor_unwrap(thinker) is False
 
     thinker.set_aux_hidden_state_layers((2, 14, 25))
     assert thinker.language_model.model.aux_hidden_state_layers == (2, 14, 25)
     assert thinker._returns_aux_hidden_states is True
     assert thinker._num_aux_hidden_states == 3
-    assert thinker.mrv2_forward_returns_tensor is False
-    assert thinker.mrv2_forward_returns_native_aux is True
+    assert thinker.forward_returns_tensor is False
+    assert thinker.forward_returns_native_aux is True
     assert _needs_capture_tensor_unwrap(thinker) is False
 
     hidden = torch.randn(3, 8)

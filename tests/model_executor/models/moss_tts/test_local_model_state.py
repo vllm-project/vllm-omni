@@ -345,12 +345,12 @@ def test_factory_requires_explicit_class_capability_and_valid_state(monkeypatch)
     monkeypatch.setattr(OmniModelState, "__init__", lambda *args: None)
     dynamic = MagicMock(has_preprocess=True, create_omni_model_state=None)
     assert isinstance(init_omni_model_state(None, dynamic, None, torch.device("cpu")), OmniModelState)
-    dynamic.create_mrv2_model_state.assert_not_called()
+    dynamic.create_model_state.assert_not_called()
 
     class Invalid:
         has_preprocess = True
 
-        def create_mrv2_model_state(self, *args):
+        def create_model_state(self, *args):
             return object()
 
     with pytest.raises(TypeError, match="must return a ModelState"):
@@ -376,4 +376,4 @@ def test_local_factory_selects_ascend_state_on_npu(monkeypatch):
     monkeypatch.setitem(sys.modules, npu_module, SimpleNamespace(NPUMossLocalModelState=lambda *a, **k: sentinel))
     monkeypatch.setattr(talker_module, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     model = _model(torch.device("cpu"))
-    assert model.create_mrv2_model_state(None, None, torch.device("cpu")) is sentinel
+    assert model.create_model_state(None, None, torch.device("cpu")) is sentinel

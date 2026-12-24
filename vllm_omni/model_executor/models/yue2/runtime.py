@@ -40,7 +40,7 @@ class Yue2ModelRunnerOutput(OmniModelRunnerOutput):
 class Yue2ForCausalLM(Yue2Backbone):
     # Request state is prepared outside replay; the captured AR forward only
     # returns hidden states. Acoustic work runs later on its own stream.
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
 
     def __init__(self, *, vllm_config, prefix=""):
         parallel = vllm_config.parallel_config
@@ -74,7 +74,7 @@ class Yue2ForCausalLM(Yue2Backbone):
                 self, *sizes, batch_wait_ms=batch_wait_ms, batch_max_tokens=batch_max_tokens
             )
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import Yue2ModelState
 
         return Yue2ModelState(vllm_config, self, encoder_cache, device)

@@ -137,7 +137,7 @@ class MiniMaxMusic3TalkerForConditionalGeneration(nn.Module):
     # Sampling, feedback and window emission are all model-owned.
     have_multimodal_outputs: bool = True
     # make_omni_output builds the codec payload outside forward.
-    mrv2_forward_returns_tensor: bool = True
+    forward_returns_tensor: bool = True
     has_postprocess: bool = True
     postprocess_uses_hidden_states: bool = False
     postprocess_uses_multimodal_outputs: bool = False
@@ -279,7 +279,7 @@ class MiniMaxMusic3TalkerForConditionalGeneration(nn.Module):
         # The depth loop is recorded per pair count and replayed after that.
         self._depth_graphs = DepthGraphCache(self._depth_decode_eager)
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import create_minimax_music3_talker_model_state
 
         return create_minimax_music3_talker_model_state(vllm_config, self, encoder_cache, device)

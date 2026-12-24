@@ -379,7 +379,7 @@ def test_make_omni_output_mrv2_uses_request_slots_and_sampling_cfg():
     )()
     hidden_states = torch.zeros((3, 4))
 
-    output = model.make_omni_output_mrv2(
+    output = model.make_omni_output_from_batch(
         hidden_states,
         input_batch=input_batch,
         req_states=None,
@@ -427,7 +427,7 @@ def test_make_omni_output_mrv2_filters_intermediate_prefill_frames_by_request():
         },
     )()
 
-    output = model.make_omni_output_mrv2(
+    output = model.make_omni_output_from_batch(
         torch.zeros((3, 4)),
         input_batch=input_batch,
         req_states=None,

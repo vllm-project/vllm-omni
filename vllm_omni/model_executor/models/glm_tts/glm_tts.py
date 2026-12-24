@@ -1335,7 +1335,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                 recent.append(-1)
         return recent
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
+    def create_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
         """Install GLM-TTS's official audio-only RAS policy on MRv2."""
         if self.model_stage != "glm_tts":
             return None

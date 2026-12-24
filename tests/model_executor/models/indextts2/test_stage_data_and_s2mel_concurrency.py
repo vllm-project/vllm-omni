@@ -722,7 +722,7 @@ def test_indextts2_talker_mrv2_enables_full_cuda_graph_capture():
     model = object.__new__(IndexTTS2TalkerForConditionalGeneration)
     nn.Module.__init__(model)
     assert model.have_multimodal_outputs is True
-    assert model.mrv2_forward_returns_tensor is True
+    assert model.forward_returns_tensor is True
 
     runner = object.__new__(OmniGPUModelRunner)
     runner.model = model
@@ -947,7 +947,7 @@ def test_mrv2_batched_decode_preprocess_and_postprocess_match_serial(use_gpt_lat
         serial_embeds.append(emb_i)
         serial_updates.append(upd_i)
 
-    batch_ids, batch_embeds, batch_updates = talker.preprocess_decode_batch_mrv2(
+    batch_ids, batch_embeds, batch_updates = talker.preprocess_decode_rows(
         input_ids=input_ids,
         input_embeds=torch.zeros(batch_size, HIDDEN),
         req_infos=req_infos,
@@ -964,11 +964,11 @@ def test_mrv2_batched_decode_preprocess_and_postprocess_match_serial(use_gpt_lat
         else:
             assert "codes" not in batch_updates[i]
 
-    # Verify postprocess_batch_mrv2 matches serial postprocess
+    # Verify postprocess_batch matches serial postprocess
     hidden = torch.randn(7, HIDDEN)
     last_indices = torch.tensor([2, 4, 6], dtype=torch.long)
     if use_gpt_latent:
-        key, owned = talker.postprocess_batch_mrv2(hidden_states=hidden, last_token_indices=last_indices)
+        key, owned = talker.postprocess_batch(hidden_states=hidden, last_token_indices=last_indices)
         assert key == ("meta", "latent_acc")
         assert isinstance(owned, OwnedBatchTensor)
         assert owned.tensor.shape == (3, 1, HIDDEN)

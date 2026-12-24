@@ -682,7 +682,7 @@ def test_decode_batch_restores_mixed_prefill_batch_order(monkeypatch: pytest.Mon
 
     def run_generic(_owner, _batch, _inputs, _req_states, _dispatcher):
         infos = [state.intermediate_buffer.buffers[slot] for slot in (2, 1)]
-        _ids, embeds, _hidden, _text_step, _updates = model.preprocess_decode_batch_mrv2(
+        _ids, embeds, _hidden, _text_step, _updates = model.preprocess_decode_rows(
             input_ids=torch.zeros(2, dtype=torch.long), input_embeds=torch.zeros(2, 6), req_infos=infos
         )
         assert embeds.tolist() == [[7.0] * 6, [0.0] * 6]
@@ -720,7 +720,7 @@ def test_prefill_batch_embeds_zero_shot_once_and_cleans_scratch(monkeypatch: pyt
 
     def run_generic(owner, _batch, _inputs, _req_states, _dispatcher):
         infos = owner.intermediate_buffer.buffers
-        model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+        model.prepare_prefill_batch(req_infos=infos, device=torch.device("cpu"))
         assert infos[0]["prefill_text_embed"][:, 0].tolist() == [2.0, 9.0]
         assert infos[2]["prefill_text_embed"][:, 0].tolist() == [4.0, 5.0, 9.0]
         assert "prefill_text_embed" not in infos[1]
@@ -821,7 +821,7 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
             prompt_bytes = np.asarray([11.0, 12.0, 13.0], dtype=np.float32).tobytes()
             info.update(prompt_audio=[[prompt_bytes, 8000]], prompt_text=["hello"])
         infos.append(info)
-    model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+    model.prepare_prefill_batch(req_infos=infos, device=torch.device("cpu"))
     assert vae.batch_sizes == [1, 1, 1, 1]
     for index, info in enumerate(infos):
         cache, embeds, text_mask, audio_mask, audio_feat, feat_embed = info["prepared_prefill"]
@@ -865,7 +865,7 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
     state.slots[0].prefill_embeds = None
     state.slots[0].prompt_cache = None
     before = list(vae.batch_sizes)
-    model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+    model.prepare_prefill_batch(req_infos=infos, device=torch.device("cpu"))
     assert "prepared_prefill" not in infos[0]
     assert vae.batch_sizes == before
 

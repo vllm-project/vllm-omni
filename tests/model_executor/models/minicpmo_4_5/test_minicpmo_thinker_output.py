@@ -211,7 +211,7 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
         batch.num_tokens = len(ids)
         batch.num_tokens_after_padding = len(ids)
         batch.query_start_loc_np = np.concatenate(([0], np.cumsum(batch.num_scheduled_tokens)))
-        output = model.make_omni_output_mrv2(
+        output = model.make_omni_output_from_batch(
             payload(batch.input_ids, batch.positions),
             input_batch=batch,
             req_states=None,
@@ -288,7 +288,7 @@ def test_row_ledger_uses_live_batch_after_replay(mocker):
     for token in [41, 53]:
         batch.input_ids[2] = token
         batch.positions[2] += 1
-        out = model.make_omni_output_mrv2(
+        out = model.make_omni_output_from_batch(
             hidden,
             input_batch=batch,
             req_states=None,
@@ -333,7 +333,7 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker, pack_prompt_ids):
         },
         {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "next-commit"}}},
     ]
-    out = model.make_omni_output_mrv2(
+    out = model.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=None,
@@ -359,12 +359,14 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker, pack_prompt_ids):
 
     batch.is_prefilling_np = np.array([False, True])
     batch.num_computed_prefill_tokens_np[1] = 4
-    out = model.make_omni_output_mrv2(hidden, input_batch=batch, req_states=None, model_intermediate_buffer=buffers)
+    out = model.make_omni_output_from_batch(
+        hidden, input_batch=batch, req_states=None, model_intermediate_buffer=buffers
+    )
     assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"", b"next-commit"]
 
     # Pure decode steps leave the accumulated prompt/meta snapshot untouched.
     batch.is_prefilling_np = np.array([False, False])
-    out = model.make_omni_output_mrv2(
+    out = model.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=None,
@@ -425,7 +427,7 @@ def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
 
     model = _model(mocker, session="duplex")
     base_sampler = mocker.MagicMock()
-    sampler, _ = model.mrv2_custom_sampler(base_sampler)
+    sampler, _ = model.create_custom_sampler(base_sampler)
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
     assert model._mrv2_duplex_sampler is sampler
 
@@ -509,12 +511,12 @@ def test_duplex_thinker_batches_prefill_appends(mocker):
         {"req_id": "c"},  # not a duplex row
         {},
     ]
-    model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+    model.prepare_prefill_batch(req_infos=infos, device=torch.device("cpu"))
     kwargs = batch.call_args.kwargs
     assert kwargs["req_ids"] == ["a", "b"]
     assert kwargs["model_intermediate_buffer"] == {"a": infos[0], "b": infos[1]}
     batch.reset_mock()
-    model.preprocess_batch_mrv2(req_infos=[{"req_id": "c"}], device=torch.device("cpu"))
+    model.prepare_prefill_batch(req_infos=[{"req_id": "c"}], device=torch.device("cpu"))
     batch.assert_not_called()
 
 
@@ -525,7 +527,7 @@ def test_only_the_mrv2_duplex_thinker_keeps_native_multimodal_inputs(mocker, ses
 
 
 def test_mrv2_batch_preprocess_hook_is_duplex_mrv2_only(mocker):
-    assert not hasattr(_model(mocker, session="turn"), "preprocess_batch_mrv2")
+    assert not hasattr(_model(mocker, session="turn"), "prepare_prefill_batch")
 
 
 def test_mrv2_thinker_returns_drafter_layers_with_hidden_states(mocker):
@@ -543,7 +545,7 @@ def test_mrv2_thinker_returns_drafter_layers_with_hidden_states(mocker):
     # Drafters share the Thinker decoder's embedding and lm_head.
     assert model.get_language_model() is language_model
     # The turn Thinker keeps the runner's samplers, so drafts get verified.
-    assert model.mrv2_custom_sampler(object()) is None
+    assert model.create_custom_sampler(object()) is None
 
     hidden, aux = torch.randn(3, 4), [torch.randn(3, 4) for _ in range(3)]
     model.thinker.forward = mocker.Mock(return_value=hidden)
@@ -687,7 +689,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
         },
         {},
     ]
-    out = model.make_omni_output_mrv2(
+    out = model.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=None,
@@ -724,7 +726,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     assert "latent" not in inter_stage[0]
 
     batch.is_prefilling_np = np.array([False, False])
-    decode_out = model.make_omni_output_mrv2(
+    decode_out = model.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=None,

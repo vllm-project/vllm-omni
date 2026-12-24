@@ -257,7 +257,7 @@ def _decode(model: Qwen3TTSTalkerForConditionalGeneration, runtime: dict[str, An
 
 
 def _eos_allowed(model: Qwen3TTSTalkerForConditionalGeneration, frame: int) -> bool:
-    with model.mrv2_sampling_context(req_ids=["r"], num_output_tokens=torch.tensor([frame])):
+    with model.sampling_context(req_ids=["r"], num_output_tokens=torch.tensor([frame])):
         logits = model.compute_logits(torch.zeros(1, 16))
     return not bool(torch.isinf(logits[0, CODEC_EOS]))
 
@@ -300,9 +300,9 @@ def test_the_eos_check_applies_to_mrv2_sampling_only():
     # Prompt logprobs and the v1 runner compute logits outside the MRV2 sampling context.
     assert not torch.isinf(model.compute_logits(hidden)).any()
     assert not torch.isinf(model.compute_logits(hidden, sampling_metadata=object())).any()
-    with model.mrv2_sampling_context(req_ids=["plain", "r"], num_output_tokens=torch.tensor([1, 1])):
+    with model.sampling_context(req_ids=["plain", "r"], num_output_tokens=torch.tensor([1, 1])):
         early = model.compute_logits(hidden)
-    with model.mrv2_sampling_context(req_ids=["plain", "r"], num_output_tokens=torch.tensor([1, 2])):
+    with model.sampling_context(req_ids=["plain", "r"], num_output_tokens=torch.tensor([1, 2])):
         late = model.compute_logits(hidden)
     assert torch.isinf(early[1, CODEC_EOS]) and torch.isinf(early).sum() == 1
     assert not torch.isinf(late).any()

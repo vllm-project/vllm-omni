@@ -34,8 +34,8 @@ BuiltStage = Callable[[str, int], ChatterboxForConditionalGeneration]
                 "have_multimodal_outputs": True,
                 "omni_pooler_payload_include_hidden": False,
             },
-            ["preprocess", "preprocess_decode_batch", "preprocess_decode_batch_mrv2", "on_requests_finished"],
-            ["mrv2_decode_preprocess_is_identity", "make_omni_output_mrv2"],
+            ["preprocess", "preprocess_decode_batch", "preprocess_decode_rows", "on_requests_finished"],
+            ["decode_preprocess_is_identity", "make_omni_output_from_batch"],
         ),
         (
             "original",

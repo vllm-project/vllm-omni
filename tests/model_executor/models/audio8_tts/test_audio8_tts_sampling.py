@@ -205,7 +205,7 @@ def _mrv2_sampler() -> tuple[MRv2Sampler, Mock]:
     sampler.logits_processors = []
     sampler.thinking_budget_state = SimpleNamespace(apply=Mock())
     sampler.use_fp64_gumbel = False
-    assert model.mrv2_custom_sampler(sampler) == (sampler, None)
+    assert model.create_custom_sampler(sampler) == (sampler, None)
     return sampler, fallback
 
 

@@ -389,7 +389,7 @@ def test_minicpmo_stage0_routes_duplex_metadata_per_batched_request():
     hidden = model.forward(input_ids=batch.input_ids, positions=batch.positions)
     assert isinstance(hidden, torch.Tensor)
     # MRv2 attaches request metadata from the live batch after forward/replay.
-    output = model.make_omni_output_mrv2(
+    output = model.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=None,

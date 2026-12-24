@@ -20,9 +20,38 @@ __all__ = [
     "SupportsKStepDecode",
     "SupportsMRv2MultiFrameDecode",
     "SupportsMultiFrameDecode",
+    "get_model_capability",
     "requires_request_sample_eligibility",
     "supports_multi_frame_decode",
 ]
+
+
+# Older external models still implement versioned hooks. Keep the fallback
+# here so model authors and runners use a single spelling for each capability.
+_LEGACY_MODEL_ATTRIBUTES = {
+    "create_custom_sampler": "mrv2_custom_sampler",
+    "create_model_state": "create_mrv2_model_state",
+    "decode_preprocess_is_identity": "mrv2_decode_preprocess_is_identity",
+    "forward_returns_native_aux": "mrv2_forward_returns_native_aux",
+    "forward_returns_tensor": "mrv2_forward_returns_tensor",
+    "make_omni_output_from_batch": "make_omni_output_mrv2",
+    "postprocess_batch": "postprocess_batch_mrv2",
+    "prepare_prefill_batch": "preprocess_batch_mrv2",
+    "preprocess_decode_rows": "preprocess_decode_batch_mrv2",
+    "preprocess_prefill_rows": "preprocess_prefill_rows_mrv2",
+    "sampling_context": "mrv2_sampling_context",
+    "sampling_needs_runtime_info": "mrv2_sampling_needs_runtime_info",
+    "supports_full_graph_aux_outputs": "supports_mrv2_full_graph_aux_outputs",
+}
+_MISSING = object()
+
+
+def get_model_capability(model: object, name: str) -> Any:
+    """Prefer the canonical attribute, including an explicit False or None."""
+    value = getattr(model, name, _MISSING)
+    if value is _MISSING:
+        return getattr(model, _LEGACY_MODEL_ATTRIBUTES[name], None)
+    return value
 
 
 @runtime_checkable

@@ -1116,7 +1116,7 @@ class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppor
             self.model = self.ar
             # Keep input_ids for MoE routing and refresh metadata during sampling.
             self.requires_raw_input_tokens = True
-            self.mrv2_sampling_needs_runtime_info = True
+            self.sampling_needs_runtime_info = True
         elif self.model_stage == "dit":
             self.dit = init_vllm_registered_model(
                 vllm_config=vllm_config,
@@ -1214,7 +1214,7 @@ class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppor
             update(**kwargs)
 
     @contextmanager
-    def mrv2_sampling_context(
+    def sampling_context(
         self,
         *,
         req_ids: list[str],
