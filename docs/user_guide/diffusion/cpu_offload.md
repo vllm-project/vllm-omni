@@ -69,6 +69,12 @@ Layerwise support requires transformer block topology. Distributed support
 reuses that topology but still requires validation for the model, checkpoint,
 and parallel configuration.
 
+MiniMax-H3 has two model-specific modes outside this table:
+[submodule offloading](offloader/submodule_offload.md) streams finer-grained
+DiT units, and [file-backed offloading](offloader/file_backed_offload.md) keeps
+one DiT block resident on a single CUDA GPU and streams the rest from the
+checkpoint.
+
 ## Compatibility anchors
 
 These headings preserve links to sections that moved into dedicated guides.

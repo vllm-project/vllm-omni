@@ -9,6 +9,7 @@ The offload strategies have separate user and design pages:
 | Layerwise | [Guide](../../../user_guide/diffusion/offloader/layerwise_offload.md) | [Design](layerwise_offload.md) |
 | Distributed layerwise | [Guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md) | [Design](distributed_layerwise_offload.md) |
 | Submodule (MiniMax-H3 only) | [Guide](../../../user_guide/diffusion/offloader/submodule_offload.md) | Reuses the [DLO design](distributed_layerwise_offload.md) |
+| File-backed (MiniMax-H3 only) | [Guide](../../../user_guide/diffusion/offloader/file_backed_offload.md) | Reuses the [DLO design](distributed_layerwise_offload.md) |
 
 ## Strategy selection
 
