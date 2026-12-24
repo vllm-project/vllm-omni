@@ -321,6 +321,13 @@ def consume_embeddings(connector, directory, descriptor, ipc_buffer=None, *, rec
     return tree_unflatten([None if r is None else next(pieces) for r in rows], layout)
 
 
+def detach_shared_storage(tensor: torch.Tensor) -> torch.Tensor:
+    """Clone *tensor* only when it is a view pinning a larger shared storage."""
+    if tensor.untyped_storage().nbytes() > tensor.nbytes:
+        return tensor.clone()
+    return tensor
+
+
 def _load_ec_batch(connector, directory, key, rows):
     if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
         raise EncoderRequestError("Invalid encoder EC key")

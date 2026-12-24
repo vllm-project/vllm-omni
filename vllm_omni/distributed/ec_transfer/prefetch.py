@@ -17,7 +17,7 @@ from vllm.multimodal.inputs import BatchedTensorInputs, MultiModalFeatureSpec
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
 from .errors import EncoderBatchRejectedError, EncoderRequestError
-from .transport import create_device_executor
+from .transport import create_device_executor, detach_shared_storage
 
 logger = init_logger(__name__)
 
@@ -273,16 +273,20 @@ class ExternalMMFeaturePrefetcher:
 
         for mm_hash, entry in entries_to_claim.items():
             ready = entry.future.result()
-            tensor = entry.tensor
+            with self._lock:
+                if self._entries.get(mm_hash) is not entry:
+                    continue
+                tensor = entry.tensor
             if tensor is None:
                 continue
             if ready is not None:
                 ready.wait()
             if tensor.device.type != "cpu":
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
+            owned = detach_shared_storage(tensor)
             with self._lock:
                 if self._entries.get(mm_hash) is entry:
-                    encoder_cache.encoder_outputs[mm_hash] = tensor
+                    encoder_cache.encoder_outputs[mm_hash] = owned
                     self._remove(entry)
 
     def release_request_features(self, request_id: str, mm_features: Sequence[Any], num_computed_tokens: int) -> None:

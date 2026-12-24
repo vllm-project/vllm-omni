@@ -29,6 +29,7 @@ from vllm_omni.distributed.ec_transfer.transport import (
     EncoderChannel,
     capture_encoder_work,
     create_device_executor,
+    detach_shared_storage,
 )
 
 from ..config import resolve_vision_resampler_max_frames
@@ -441,7 +442,12 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         return _encode_vision_frames(self._client, processed, early=early)
 
     def multimodal_embeddings(self, inputs):
-        return self._call("multimodal", inputs)
+        outputs = self._call("multimodal", inputs)
+        if isinstance(outputs, torch.Tensor):
+            return detach_shared_storage(outputs)
+        if isinstance(outputs, (list, tuple)):
+            return type(outputs)(detach_shared_storage(t) if isinstance(t, torch.Tensor) else t for t in outputs)
+        return outputs
 
     def _call_audio(self, payload):
         # Only the foreground can start a session. A reused ID must follow

@@ -24,7 +24,7 @@ from .client import (
 )
 from .prefetch import ExternalMMFeaturePrefetcher
 from .server import EncoderProducerMixin, EncoderWork
-from .transport import IPC_BUFFER_BYTES, IpcInputs, mapped_tensors
+from .transport import IPC_BUFFER_BYTES, IpcInputs, detach_shared_storage, mapped_tensors
 
 _SERVER_MODULE = "vllm_omni.distributed.ec_transfer.server"
 _DICT_IPC_SUFFIX = "__dict_ipc"
@@ -242,7 +242,9 @@ class StatelessEncoderClient:
         return _encode_mm_inputs_via_client(self._client, modality, mm_kwargs, num_tokens=num_tokens, early=early)
 
     def embed_multimodal(self, **kwargs: Any) -> tuple[torch.Tensor, ...]:
-        return self.encode_mm_inputs("multimodal", dict(kwargs)) if kwargs else ()
+        if not kwargs:
+            return ()
+        return tuple(detach_shared_storage(tensor) for tensor in self.encode_mm_inputs("multimodal", dict(kwargs)))
 
 
 def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSpec) -> type[Any]:

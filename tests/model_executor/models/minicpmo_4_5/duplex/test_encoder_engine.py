@@ -1298,3 +1298,19 @@ def test_external_encoder_runtime_binds_cuda_device_on_background_executors(monk
     finally:
         runtime.close()
     assert bound == [1, 1]
+
+
+def test_runtime_multimodal_embeddings_detaches_split_views_and_preserves_single_tensor():
+    runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
+    packed = torch.arange(32, dtype=torch.float32).view(8, 4)
+    solo = torch.arange(16, dtype=torch.float32).view(4, 4)
+    runtime._call = Mock(side_effect=[list(packed.split([1, 7])), [solo]])
+
+    split_out = runtime.multimodal_embeddings({"pixel_values": torch.ones(2)})
+    assert len(split_out) == 2
+    assert split_out[0].untyped_storage().nbytes() == split_out[0].nbytes
+    assert split_out[1].untyped_storage().nbytes() == split_out[1].nbytes
+    assert split_out[0].untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
+
+    solo_out = runtime.multimodal_embeddings({"pixel_values": torch.ones(1)})
+    assert len(solo_out) == 1 and solo_out[0] is solo

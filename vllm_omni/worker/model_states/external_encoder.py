@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.distributed.ec_transfer.prefetch import validate_mm_embeddings
+from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
@@ -206,7 +207,8 @@ class ExternalEncoderModelState(OmniModelState):
                 rows = [hash_to_tokens[key] for key in batch_hashes]
                 batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=sum(rows))
                 validate_mm_embeddings(batch_outputs, rows)
-                self.encoder_cache.encoder_outputs.update(zip(batch_hashes, batch_outputs, strict=True))
+                owned_outputs = [detach_shared_storage(tensor) for tensor in batch_outputs]
+                self.encoder_cache.encoder_outputs.update(zip(batch_hashes, owned_outputs, strict=True))
                 if client.prefetcher is not None:
                     client.prefetcher.discard_hashes(batch_hashes)
                 offset += num_items

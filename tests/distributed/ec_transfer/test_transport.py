@@ -23,6 +23,7 @@ from vllm_omni.distributed.ec_transfer.transport import (
     create_device_executor,
     create_ec_connector,
     cuda_ipc_buffer,
+    detach_shared_storage,
     mapped_tensors,
     pack_embeddings,
     receive_message,
@@ -364,3 +365,17 @@ def test_pack_and_consume_single_scalar_tensor(tmp_path):
     )
     assert len(restored) == 1 and restored[0].shape == ()
     torch.testing.assert_close(restored[0], scalar, atol=0, rtol=0)
+
+
+def test_detach_shared_storage_clones_only_larger_backing_views():
+    solo = torch.arange(8, dtype=torch.float32).view(2, 4)
+    assert detach_shared_storage(solo) is solo
+    assert detach_shared_storage(solo.split([2])[0]).untyped_storage().data_ptr() == solo.untyped_storage().data_ptr()
+
+    packed = torch.arange(32, dtype=torch.float32).view(8, 4)
+    small, large, empty = packed.split([1, 7, 0])
+    for view in (small, large, empty):
+        detached = detach_shared_storage(view)
+        assert detached is not view
+        assert detached.untyped_storage().nbytes() == view.nbytes
+        torch.testing.assert_close(detached, view, atol=0, rtol=0)

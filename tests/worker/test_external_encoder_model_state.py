@@ -389,3 +389,31 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
     assert reasons == {"mixed": "bad i1"}
     assert set(cache.encoder_outputs) == {"a1", "i2"}
     assert state._missing_cache_keys == {"i1"}
+
+
+def test_stateless_sync_publication_detaches_split_views_and_keeps_single_tensor_zero_copy(state):
+    cache = state.encoder_cache
+    small = replace(_image("small"), mm_position=PlaceholderRange(offset=0, length=1))
+    large = replace(_image("large"), mm_position=PlaceholderRange(offset=1, length=7))
+    solo = replace(_image("solo"), mm_position=PlaceholderRange(offset=0, length=4))
+    cache.add_request("r_small", [small])
+    cache.add_request("r_large", [large])
+    cache.add_request("r_solo", [solo])
+
+    packed = torch.arange(32, dtype=torch.float32).view(8, 4)
+    packed_ptr = packed.untyped_storage().data_ptr()
+    solo_tensor = torch.arange(16, dtype=torch.float32).view(4, 4)
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.side_effect = [packed.split([1, 7]), (solo_tensor,)]
+    state._external_encoder_client = client
+
+    state.execute_mm_encoder({"r_small": [0], "r_large": [0]})
+    cache.free_encoder_cache("large")
+    cached_small = cache.encoder_outputs["small"]
+    assert cached_small.shape == (1, 4)
+    assert cached_small.untyped_storage().nbytes() == cached_small.nbytes
+    assert cached_small.untyped_storage().data_ptr() != packed_ptr
+    torch.testing.assert_close(cached_small, packed[:1])
+
+    state.execute_mm_encoder({"r_solo": [0]})
+    assert cache.encoder_outputs["solo"] is solo_tensor

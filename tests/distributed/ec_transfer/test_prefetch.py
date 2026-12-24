@@ -521,3 +521,57 @@ def test_prefetcher_uses_device_bound_executor(monkeypatch):
     finally:
         prefetcher.close()
     assert bound == [1]
+
+
+@pytest.mark.parametrize("abort_before_claim", [False, True])
+def test_prefetch_partial_claim_and_abort_releases_packed_storage_across_batches(monkeypatch, abort_before_claim):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    packed_ptrs: list[int] = []
+    solo_tensors: list[torch.Tensor] = []
+
+    def encode(modality, kwargs, tokens):
+        output = torch.arange(tokens * 4, dtype=torch.float32).view(tokens, 4)
+        if len(kwargs["pixel_values"]) == 2:
+            packed_ptrs.append(output.untyped_storage().data_ptr())
+            return output.split([1, 7])
+        solo_tensors.append(output)
+        return (output,)
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=16)
+    cache = EncoderCache()
+    try:
+        for i in range(4):
+            small = _mm_feature(f"small{i}", length=1, value=float(i + 1))
+            large = _mm_feature(f"large{i}", length=7, value=float(i + 10))
+            prefetcher.prefetch_request(_request(f"r_large_{i}", small, large))
+            prefetcher.prefetch_request(_request(f"r_small_{i}", small))
+            prefetcher._executor.submit(lambda: None).result(timeout=5)
+            assert len(packed_ptrs) == i + 1
+
+            cache.add_request(f"r_small_{i}", [small])
+            if abort_before_claim:
+                prefetcher.finish_requests({f"r_large_{i}"})
+                assert prefetcher._retained_tokens == 8
+                prefetcher.claim_scheduled({f"r_small_{i}": [0]}, cache)
+            else:
+                prefetcher.claim_scheduled({f"r_small_{i}": [0]}, cache)
+                assert prefetcher._retained_tokens == 8
+                prefetcher.finish_requests({f"r_large_{i}"})
+
+            assert prefetcher._retained_tokens == 0
+            assert not prefetcher._entries
+            cached = cache.encoder_outputs[f"small{i}"]
+            assert cached.shape == (1, 4)
+            assert cached.untyped_storage().nbytes() == cached.nbytes
+            assert cached.untyped_storage().data_ptr() != packed_ptrs[-1]
+
+        # Single-tensor RPCs stay zero-copy when transferred into EncoderCache.
+        solo = _mm_feature("solo", length=4, value=99.0)
+        prefetcher.prefetch_request(_request("r_solo", solo))
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        cache.add_request("r_solo", [solo])
+        prefetcher.claim_scheduled({"r_solo": [0]}, cache)
+        assert cache.encoder_outputs["solo"] is solo_tensors[0]
+        assert cache.encoder_outputs["solo"].untyped_storage().nbytes() == solo_tensors[0].nbytes
+    finally:
+        prefetcher.close()
