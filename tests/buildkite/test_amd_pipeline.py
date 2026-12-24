@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1559
+R2_01_EXPECTED_COUNT = 1556
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -901,7 +901,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        264,
+        273,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1016,10 +1016,11 @@ def test_rocm_fp8_dispatch_selection() -> None:
         "bash",
         ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
         "1",
-        "35",
+        "88",
         "30m",
         "rocm-fp8-dispatch",
         "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
+        "tests/diffusion/rocm_fp8/test_flash_attn_fp8_rotation.py",
         "-m",
         "core_model and diffusion and rocm and MI325 and cards_1",
     ]
