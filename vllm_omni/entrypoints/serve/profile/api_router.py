@@ -13,7 +13,7 @@ from vllm_omni.entrypoints.serve.profile.utils import raise_for_profile_rpc_fail
 
 logger = init_logger(__name__)
 router = APIRouter()
-_START_PROFILE_OVERRIDE_FIELDS = frozenset({"profile_prefix", "delay_iterations", "max_iterations", "profiler_kwargs"})
+_START_PROFILE_OVERRIDE_FIELDS = {"profile_prefix", "delay_iterations", "max_iterations", "profiler_kwargs"}
 
 
 @router.post("/start_profile")
