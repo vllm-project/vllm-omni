@@ -11,7 +11,7 @@ stage:
 | Stage | Effect |
 | --- | --- |
 | Autoregressive, or generation with a vLLM-managed KV cache | Sizes the KV cache |
-| Generation without a vLLM-managed KV cache, such as Qwen3-Omni Code2Wav | No KV cache is allocated from it |
+| Generation without a vLLM-managed KV cache, such as Qwen3-Omni Code2Wav | No KV cache is allocated from it, but the startup free-memory check uses it |
 | Diffusion with `diffusion_kv_mode: paged_scheduler` | Sizes the paged KV pool |
 | Diffusion with the default `dense_legacy` mode, such as OmniVoice | Does not size or pre-allocate memory |
 
@@ -44,9 +44,9 @@ This value is a budget from which model weights, activation peaks, and other
 non-cache allocations are subtracted. What remains goes to the KV cache.
 `dense_legacy` diffusion stages skip this calculation.
 
-On discrete CUDA, ROCm, and MUSA GPUs, Omni caps the budget of autoregressive and
-generation stages when it exceeds the free memory, for example because other stages
-already occupy the GPU:
+On discrete CUDA and ROCm GPUs, Omni caps the budget of autoregressive and generation
+stages when it exceeds the free memory, for example because other stages already
+occupy the GPU:
 
 ```text
 requested_memory = min(requested_memory, free_memory)
@@ -55,6 +55,12 @@ requested_memory = min(requested_memory, free_memory)
 The worker logs a warning when it caps the budget. Initialization can still fail
 if the remaining budget cannot hold the required cache. Raising
 `gpu_memory_utilization` does not increase a budget already capped to free memory.
+
+There is one exception. If vLLM turns the [extensible KV cache](#extensible-kv-cache)
+off during startup, it checks the budget again without capping it, and a budget above
+free memory raises `ValueError`. On CUDA and ROCm this happens by default for
+generation stages without a KV cache, and for any stage whose driver does not support
+the extensible cache.
 
 XPU does not cap: a budget above free memory raises `ValueError` at startup.
 
@@ -81,12 +87,13 @@ actually in use, instead of from a startup estimate. It is off on other platform
 when `kv_cache_memory_bytes` is set, and for LLM stages that share a GPU with other
 LLM stages under
 [`--parallel-stage-init`](#initializing-stages-that-share-a-gpu-in-parallel). Some KV
-connectors and drivers also turn it off.
+connectors also turn it off, and vLLM turns it off during startup for stages without a
+KV cache or with an unsupported driver.
 
 It also changes the default for autoregressive and generation stages: an unset
 `gpu_memory_utilization` means `1.0` when the extensible cache is on, and a lower
-fraction when it is off. Set the value explicitly for every cache-sized stage that
-shares a GPU.
+fraction when it is off. Set the value explicitly for every stage that shares a GPU,
+including stages without a KV cache.
 
 ### Memory Components
 
@@ -156,8 +163,9 @@ AR stage memory commonly includes:
 Non-diffusion NAR stages take `gpu_memory_utilization` from the model's deploy
 YAML when you do not set it. For example, the Qwen3-Omni-MoE Code2Wav stage uses
 `0.06` on CUDA. If the YAML does not set it either, the stage gets the same
-[vLLM default](#extensible-kv-cache) as an AR stage, which is `1.0` when the
-extensible KV cache is on.
+[vLLM default](#extensible-kv-cache) as an AR stage. On CUDA and ROCm, that default
+needs most of the device to be free at startup when the stage has no KV cache, so set
+a small value if the stage shares a GPU.
 
 What the value does depends on whether the stage's attention layers use vLLM's KV
 cache manager:
@@ -167,7 +175,8 @@ cache manager:
   stages, so leave extra room for it.
 - If they do not, or the stage has no attention layers, no KV cache is profiled
   or allocated. Weights, activations, workspaces, and graph pools determine actual
-  usage, so lowering the value does not cap it. Measure peak usage instead.
+  usage, so lowering the value does not cap it. Measure peak usage instead. By
+  default, the value must still fit in the free memory at startup.
 
 #### For Diffusion Stages
 
@@ -299,11 +308,17 @@ not reserve 8GB on GPU 0; leave room for its measured peak instead.
 ### Warning or error about insufficient free memory
 
 The stage's budget exceeds the free memory on the GPU when it starts.
-Autoregressive and generation stages on discrete CUDA, ROCm, and MUSA GPUs log a
-warning and continue with the capped budget described above. The error comes from XPU,
-from integrated GPUs with the extensible KV cache off, and from `paged_scheduler`
-diffusion stages on NPU. On CUDA, `paged_scheduler` stages skip this check and can run
-out of memory instead; the same solutions apply.
+Autoregressive and generation stages on discrete CUDA and ROCm GPUs log a warning and
+usually continue with the capped budget described above. The error comes from:
+
+- XPU
+- Integrated GPUs with the extensible KV cache off
+- `paged_scheduler` diffusion stages on NPU
+- CUDA or ROCm stages where vLLM turned the extensible KV cache off during startup,
+  such as generation stages without a KV cache
+
+On CUDA, `paged_scheduler` stages skip this check and can run out of memory instead;
+the same solutions apply.
 
 **Solutions:**
 
