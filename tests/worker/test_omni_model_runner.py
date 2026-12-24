@@ -752,7 +752,7 @@ def test_hybrid_omni_stage_keeps_recurrent_state_and_omni_lifecycle(monkeypatch,
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_hybrid_model_keeps_its_state_factory(legacy):
+def test_hybrid_model_keeps_its_state_factory(legacy, monkeypatch):
     """Drama 3 is hybrid and owns create_model_state.
 
     The generic hybrid state has no Ascend attention metadata, so the NPU
@@ -789,8 +789,8 @@ def test_hybrid_model_keeps_its_state_factory(legacy):
             return sentinel
 
     if legacy:
-        DramaModel.create_mrv2_model_state = DramaModel.create_model_state
-        del DramaModel.create_model_state
+        monkeypatch.setattr(DramaModel, "create_mrv2_model_state", DramaModel.create_model_state, raising=False)
+        monkeypatch.delattr(DramaModel, "create_model_state")
 
     state = init_omni_model_state(
         SimpleNamespace(model_config=object.__new__(HybridConfig)),

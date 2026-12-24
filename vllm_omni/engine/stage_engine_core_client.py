@@ -50,7 +50,6 @@ if TYPE_CHECKING:
         Both concrete clients place an ``AsyncMPClient`` after the mixin, so
         the mixin may use its attributes and ``super()`` methods.
         """
-
 else:
     _StageClientBase = StageClientBase
 
