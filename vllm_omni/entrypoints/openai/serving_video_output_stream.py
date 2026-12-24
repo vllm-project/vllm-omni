@@ -68,6 +68,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
     decode_input_reference,
+    normalize_video_outputs,
 )
 from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
 from vllm_omni.inputs.data import (
@@ -1392,33 +1393,6 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
             yield output
 
-    @staticmethod
-    def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
-        if videos is None:
-            return []
-        if isinstance(videos, (torch.Tensor, np.ndarray)) and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
-        if isinstance(videos, list):
-            if not videos:
-                return []
-            first = videos[0]
-            if isinstance(first, (torch.Tensor, np.ndarray)) and first.ndim == 5:
-                flattened: list[DiffusionPayloadValue] = []
-                for item in videos:
-                    if isinstance(item, (torch.Tensor, np.ndarray)) and item.ndim == 5:
-                        flattened.extend([item[i] for i in range(item.shape[0])])
-                    else:
-                        flattened.append(item)
-                return flattened
-            if isinstance(first, list):
-                return videos
-            if isinstance(first, (torch.Tensor, np.ndarray)) and first.ndim == 3:
-                return [videos]
-            if isinstance(first, Image.Image):
-                return [videos]
-            return videos
-        return [videos]
-
     def _extract_video_outputs(self, result: OmniRequestOutput) -> list[DiffusionPayloadValue]:
         videos: DiffusionPayloadValue | None = None
         if result.images:
@@ -1429,7 +1403,7 @@ class OmniStreamingVideoOutputHandler:
         if videos is None:
             videos = result.multimodal_output.get("video")
 
-        normalized = self._normalize_video_outputs(videos)
+        normalized = normalize_video_outputs(videos, arrays_only=True)
         if not normalized:
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

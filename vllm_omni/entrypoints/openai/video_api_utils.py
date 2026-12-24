@@ -70,6 +70,8 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
 if TYPE_CHECKING:
     import av
 
+    from vllm_omni.outputs.output_metadata import DiffusionPayloadValue
+
 
 logger = init_logger(__name__)
 
@@ -483,6 +485,38 @@ async def decode_input_reference(
         raise InvalidInputReferenceError("Invalid video_reference: file_id is not supported yet.")
 
     return None
+
+
+def normalize_video_outputs(
+    videos: DiffusionPayloadValue | None, *, arrays_only: bool = False
+) -> list[DiffusionPayloadValue]:
+    """Split 5-D batches into videos while keeping a list of frames together."""
+
+    def ndim(value: Any) -> int | None:
+        if arrays_only and not isinstance(value, (torch.Tensor, np.ndarray)):
+            return None
+        return getattr(value, "ndim", None)
+
+    def unpack(batch: Any) -> list[DiffusionPayloadValue]:
+        return [batch[i] for i in range(batch.shape[0])]
+
+    if videos is None:
+        return []
+    if ndim(videos) == 5:
+        return unpack(videos)
+    if not isinstance(videos, list):
+        return [videos]
+    if not videos:
+        return []
+    first = videos[0]
+    if ndim(first) == 5:
+        flattened: list[DiffusionPayloadValue] = []
+        for item in videos:
+            flattened.extend(unpack(item) if ndim(item) == 5 else [item])
+        return flattened
+    if not isinstance(first, list) and (ndim(first) == 3 or isinstance(first, Image.Image)):
+        return [videos]
+    return videos
 
 
 def _normalize_video_tensor(video_tensor: torch.Tensor) -> np.ndarray:
