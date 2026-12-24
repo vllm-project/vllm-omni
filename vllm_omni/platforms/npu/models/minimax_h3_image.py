@@ -221,6 +221,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 if eager_batch:
                     decoded = original_tile(packed)
                 else:
+                    assert runner is not None
                     decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
                 outputs.extend(decoded.split(1, dim=0))
             return outputs
