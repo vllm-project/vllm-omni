@@ -339,7 +339,11 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         if backends != {("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")}:
             return
 
-        from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_sizes
+        try:
+            from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_sizes
+        except ImportError:
+            # Newer vllm-ascend removed the host-side capture sizes. Keep its native plan.
+            return
 
         manager = self.cudagraph_manager
         if manager is None or not add_ngram_single_token_graphs(manager):

@@ -356,6 +356,8 @@ The extra captures can increase startup time and HBM use. Set
 `ngram_single_token_graphs: false` under NPU stage 0
 `engine_extras.additional_config` to restore the previous capture plan
 while keeping Ngram enabled. Other attention backends retain that plan.
+The runner also keeps the original plan if it cannot import
+`collect_sorted_captured_token_sizes` from vllm-ascend.
 
 To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there

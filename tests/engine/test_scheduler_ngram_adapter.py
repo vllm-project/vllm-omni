@@ -125,21 +125,24 @@ def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_co
 
 
 @pytest.mark.parametrize(
-    ("enabled", "backends", "missing_size", "dynamic", "extends"),
+    ("enabled", "backends", "missing_size", "dynamic", "has_helper", "extends"),
     [
-        pytest.param(True, ("fa3",), None, False, True, id="fa3"),
-        pytest.param(False, ("fa3",), None, False, False, id="disabled"),
-        pytest.param(True, ("fia",), None, False, False, id="non-fa3"),
-        pytest.param(True, ("fa3", "fia"), None, False, False, id="mixed"),
-        pytest.param(True, ("fa3",), 4, False, False, id="missing-b4"),
-        pytest.param(True, ("fa3",), 8, False, False, id="missing-b8"),
-        pytest.param(True, ("fa3",), None, True, False, id="dynamic"),
+        pytest.param(True, ("fa3",), None, False, True, True, id="fa3"),
+        pytest.param(True, ("fa3",), None, False, False, False, id="missing-capture-helper"),
+        pytest.param(False, ("fa3",), None, False, True, False, id="disabled"),
+        pytest.param(True, ("fia",), None, False, True, False, id="non-fa3"),
+        pytest.param(True, ("fa3", "fia"), None, False, True, False, id="mixed"),
+        pytest.param(True, ("fa3",), 4, False, True, False, id="missing-b4"),
+        pytest.param(True, ("fa3",), 8, False, True, False, id="missing-b8"),
+        pytest.param(True, ("fa3",), None, True, True, False, id="dynamic"),
     ],
 )
-def test_npu_ngram_graphs_at_kv_init(monkeypatch, thinker_config, enabled, backends, missing_size, dynamic, extends):
+def test_npu_ngram_graphs_at_kv_init(
+    monkeypatch, thinker_config, enabled, backends, missing_size, dynamic, has_helper, extends
+):
     pytest.importorskip("vllm_ascend")
     from vllm.config import CUDAGraphMode
-    from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_sizes
+    from vllm_ascend.worker.v2 import aclgraph_utils
 
     from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner, NPUOmniV2RunnerMixin
 
@@ -147,7 +150,18 @@ def test_npu_ngram_graphs_at_kv_init(monkeypatch, thinker_config, enabled, backe
     original = list(manager._capture_descs[CUDAGraphMode.FULL])
     tables = {key: list(table) for key, table in manager._decode_descs.items()}
     limits = manager.decode_max_reqs.copy()
-    manager.capture_sizes = collect_sorted_captured_token_sizes(manager._capture_descs)
+
+    def collect_sizes(descs):
+        return sorted({desc.num_tokens for group in descs.values() for desc in group})
+
+    helper = "collect_sorted_captured_token_sizes"
+    if has_helper:
+        if not hasattr(aclgraph_utils, helper):
+            monkeypatch.setattr(aclgraph_utils, helper, collect_sizes, raising=False)
+        manager.capture_sizes = collect_sizes(manager._capture_descs)
+    else:
+        monkeypatch.delattr(aclgraph_utils, helper, raising=False)
+
     names = {
         "fa3": ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
         "fia": ("vllm_ascend.attention.fa_v1", "AscendFlashAttentionBackend"),
@@ -172,7 +186,10 @@ def test_npu_ngram_graphs_at_kv_init(monkeypatch, thinker_config, enabled, backe
     runner.initialize_kv_cache(None)
 
     captures = manager._capture_descs[CUDAGraphMode.FULL]
-    assert manager.capture_sizes == sorted({d.num_tokens for d in captures})
+    if has_helper:
+        assert manager.capture_sizes == sorted({d.num_tokens for d in captures})
+    else:
+        assert not hasattr(manager, "capture_sizes")
     if extends:
         assert len(captures) == len(original) + 3
         assert set(original).issubset(captures)
