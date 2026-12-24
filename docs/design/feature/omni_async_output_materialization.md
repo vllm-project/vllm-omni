@@ -37,8 +37,10 @@ their existing ordering; publication adds no synchronous delivery wait.
 ## AR and generation stage behavior
 
 The AR runner can publish model-declared client keys even for a text stage.
-For sparse audio it routes rows by request ID. A request without a waveform
-gets an empty payload so later stages cannot mistake hidden states for audio.
+For sparse audio it routes rows by request ID. Requests absent from the sparse
+declaration receive no payload. A declared request with a missing waveform
+keeps valid metadata such as the sample rate. The runner omits its hidden
+states so later stages cannot interpret them as audio.
 The generation runner publishes final audio through `multimodal_outputs` only.
 Returning the same audio through the pooling channel can duplicate it during
 output accumulation.

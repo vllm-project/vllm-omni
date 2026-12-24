@@ -612,10 +612,8 @@ def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode)
     assert calls == ["enter", "sample", "exit", "prompt_logprobs"]
 
 
-@pytest.mark.parametrize("num_spec_tokens", [3, 2])
-@pytest.mark.cpu
-def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, num_spec_tokens) -> None:
-    """MRv2 AR stages propose the next drafts from this step's target layers."""
+@pytest.fixture
+def two_request_ar_runner(monkeypatch):
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     input_batch = SimpleNamespace(req_ids=["a", "b"], num_reqs=2, seq_lens=torch.tensor([5, 9]))
     input_batch.idx_mapping, input_batch.query_start_loc = torch.tensor([1, 0]), torch.tensor([0, 4, 8])
@@ -629,7 +627,6 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, 
         slot_mappings_by_layer="slots",
         aux_hidden_states=aux,
         dp_sync_state=None,
-        num_spec_tokens_to_schedule=num_spec_tokens,
     )
     runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
     runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
@@ -652,9 +649,6 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, 
     )
     runner.main_stream = runner.output_copy_stream = MagicMock()
     runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = MagicMock()
-    runner.sampler = SimpleNamespace(
-        sampling_states=SimpleNamespace(temperature=SimpleNamespace(gpu="temp"), seeds=SimpleNamespace(gpu="seeds"))
-    )
     num_sampled, num_rejected = torch.tensor([3, 1]), torch.tensor([0, 2])
     runner.sample = MagicMock(
         return_value=(SimpleNamespace(sampled_token_ids=torch.zeros(2, 4, dtype=torch.long)), num_sampled, num_rejected)
@@ -662,6 +656,64 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, 
     runner.prompt_logprobs_worker = SimpleNamespace(
         compute_prompt_logprobs=MagicMock(return_value={}),
         compute_prompt_token_id_logprobs=MagicMock(return_value={}),
+    )
+    runner.num_speculative_steps = 0
+    runner.speculator = None
+    runner.kv_connector = MagicMock()
+    runner.postprocess_sampled = MagicMock()
+    monkeypatch.setattr(
+        omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=SimpleNamespace(copy_event=None))
+    )
+    return runner
+
+
+@pytest.mark.cpu
+def test_sample_tokens_publishes_capture_in_batch_order_for_one_step(two_request_ar_runner) -> None:
+    from vllm_omni.protocol.duplex.action_records import build_unit_payload, encode_unit_payload
+    from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput
+
+    runner = two_request_ar_runner
+    state = runner.execute_model_state
+    entry = build_unit_payload(
+        session_id="s",
+        stage_id=0,
+        unit_index=1,
+        seq=1,
+        epoch=0,
+        token_ids=[11],
+        logprobs=[-0.25],
+        action_kinds=["sampled"],
+    )
+    runner.sampler = MagicMock(spec=OmniSampler)
+    runner.sampler.sample_step.side_effect = [
+        OmniSamplingOutput(*runner.sample.return_value, action_capture={"b": entry}),
+        OmniSamplingOutput(*runner.sample.return_value),
+    ]
+
+    runner.sample_tokens(None)
+    first = omni_ar_model_runner.OmniAsyncOutput.call_args.kwargs["model_runner_output"]
+    assert first.req_ids == ["a", "b"]
+    assert first.action_capture_payloads == [None, encode_unit_payload(entry)]
+    assert first.action_capture_expected == [False, True]
+
+    runner.execute_model_state = state
+    runner.sample_tokens(None)
+    second = omni_ar_model_runner.OmniAsyncOutput.call_args.kwargs["model_runner_output"]
+    assert second.action_capture_payloads is None
+    assert second.action_capture_expected is None
+
+
+@pytest.mark.parametrize("num_spec_tokens", [3, 2])
+@pytest.mark.cpu
+def test_sample_tokens_drafts_from_target_layers_after_postprocess(two_request_ar_runner, num_spec_tokens) -> None:
+    """MRv2 AR stages propose the next drafts from this step's target layers."""
+    runner = two_request_ar_runner
+    state = runner.execute_model_state
+    state.num_spec_tokens_to_schedule = num_spec_tokens
+    input_batch, hidden, aux = state.input_batch, state.hidden_states, state.aux_hidden_states
+    _, num_sampled, num_rejected = runner.sample.return_value
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(gpu="temp"), seeds=SimpleNamespace(gpu="seeds"))
     )
     order = []
     runner.postprocess_sampled = MagicMock(side_effect=lambda *_: order.append("postprocess"))
@@ -678,9 +730,6 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, 
         return torch.tensor([[7, 8, 9], [4, 5, 6]])
 
     runner.speculator.propose.side_effect = propose
-    monkeypatch.setattr(
-        omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=SimpleNamespace(copy_event=None))
-    )
 
     runner.sample_tokens(None)
 
