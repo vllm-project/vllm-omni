@@ -344,7 +344,7 @@ def test_runner_finish_path_drops_finished_generators_and_keeps_preempted(mocker
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
         MiniCPMO45OmniForConditionalGeneration,
     )
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     talker = object.__new__(tts.MiniCPMO45OmniTTSForConditionalGeneration)
     talker._deferred_cleanup_ids = set()

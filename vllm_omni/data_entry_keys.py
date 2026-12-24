@@ -28,6 +28,18 @@ REQUEST_ARTIFACT_DIRS_KEY = "_omni_request_artifact_dirs"
 # next stage. Set on run requests whose next stage takes a full payload.
 RETURN_STAGE_PAYLOAD_KEY = "omni_return_stage_payload"
 TRANSFORM_OWNED_META_KEYS = frozenset({"minimax_h3_prepared_reference_videos"})
+# Flattened payload keys whose producers intentionally wrap a single
+# request-invariant tensor in a 1-element list (``[tensor]``) so dense pooler
+# slicing does not split dim-0 when ``total_tokens == 1``. Any other singleton
+# list is request-owned and must never broadcast across requests.
+SHARED_SINGLETON_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "embed.tts_bos",
+        "embed.tts_eos",
+        "embed.tts_pad",
+    }
+)
+
 # Prefix of the flat ``f"{NS}.<name>"`` additional_information keys that carry
 # an async-chunk placeholder's prewarm payload. Values stay top-level tensors or
 # scalars (a dict holding a tensor would come back as a list); the receiving
@@ -558,8 +570,8 @@ def deserialize_payload(
 def returns_stage_payload(tags: Mapping[str, object] | AdditionalInformationPayload | None) -> bool:
     """Return whether a request's routing tags ask its stage to return its full payload.
 
-    NOTE: Currently we support reading the serialized or deserialized format for compatibility
-    with both model runner v1 & v2.
+    Accepts either a plain mapping or a serialized ``AdditionalInformationPayload``
+    so callers on both sides of the EngineCore wire boundary can inspect it.
     """
     if tags is None:
         return False
