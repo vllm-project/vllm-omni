@@ -73,20 +73,48 @@ def test_dummy_run_uses_enough_steps_for_execution_mode(
     assert captured_requests[0].sampling_params.num_inference_steps == 2
 
 
-def test_startup_runs_vae_warmup_after_generic_dummy():
-    events = []
+@pytest.mark.parametrize("strategy", [False, True])
+def test_startup_syncs_workers_after_dummy_request(strategy: bool, mocker) -> None:
     engine = object.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
-    engine.od_config.additional_config = {"helios_vae_warmup_profiles": [{"height": 384, "width": 640}]}
-    engine._dummy_run = lambda: events.append("dummy_run")
-    engine.collective_rpc = Mock(side_effect=lambda method: events.append("vae_warmup"))
-    engine.close = Mock()
+    engine.od_config.diffusion_attention_config = mocker.Mock(strategy=object() if strategy else None)
+    engine._make_dummy_request = mocker.Mock(return_value=mocker.sentinel.request)
+    calls = mocker.Mock()
+    engine.add_req_and_wait_for_response = calls.submit
+    calls.submit.return_value.error = None
+    engine.collective_rpc = calls.rpc
 
     engine.run_startup_warmup()
 
-    assert events == ["dummy_run", "vae_warmup"]
-    engine.collective_rpc.assert_called_once_with(method="run_helios_vae_warmup")
-    engine.close.assert_not_called()
+    expected = [mocker.call.submit(mocker.sentinel.request)]
+    if strategy:
+        expected.insert(0, mocker.call.rpc(method="attention_strategy_warmup", args=(True,)))
+        expected.append(mocker.call.rpc(method="attention_strategy_warmup", args=(False,)))
+    assert calls.mock_calls == [*expected, mocker.call.rpc(method="synchronize_device")]
+
+
+@pytest.mark.parametrize("ran_dummy", [False, True])
+@pytest.mark.parametrize("profile_key", ["diffusion_graph_warmup_profiles", "helios_vae_warmup_profiles"])
+def test_startup_syncs_once_after_optional_warmup(profile_key: str, ran_dummy: bool, mocker) -> None:
+    profiles = [{"height": 384, "width": 640}]
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
+    engine.od_config.additional_config = {profile_key: profiles}
+    calls = mocker.Mock()
+    calls.dummy.return_value = ran_dummy
+    engine._dummy_run = calls.dummy
+    engine._warmup_denoise_graph_profiles = calls.graph
+    engine.collective_rpc = calls.rpc
+    engine.close = calls.close
+
+    engine.run_startup_warmup()
+
+    warmup = (
+        mocker.call.graph(profiles)
+        if profile_key == "diffusion_graph_warmup_profiles"
+        else mocker.call.rpc(method="run_helios_vae_warmup")
+    )
+    assert calls.mock_calls == [mocker.call.dummy(), warmup, mocker.call.rpc(method="synchronize_device")]
 
 
 @pytest.mark.parametrize(
@@ -102,7 +130,7 @@ def test_startup_skips_vae_warmup_when_profiles_are_disabled(additional_config: 
     engine = object.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
     engine.od_config.additional_config = additional_config
-    engine._dummy_run = mocker.Mock()
+    engine._dummy_run = mocker.Mock(return_value=False)
     engine.collective_rpc = mocker.Mock()
     engine.close = mocker.Mock()
 
@@ -179,7 +207,7 @@ def test_startup_closes_engine_when_vae_warmup_fails():
     engine.close.assert_called_once_with()
 
 
-def test_allgather_startup_runs_broadcast_dummy_request() -> None:
+def test_allgather_startup_runs_broadcast_dummy_request(mocker) -> None:
     engine = object.__new__(DiffusionEngine)
     engine.od_config = SimpleNamespace(
         diffusion_offload_config={
@@ -189,13 +217,13 @@ def test_allgather_startup_runs_broadcast_dummy_request() -> None:
         },
         parallel_config=SimpleNamespace(data_parallel_size=2, sequence_parallel_size=1),
     )
-    engine._dummy_run = Mock()
-    engine.collective_rpc = Mock()
+    engine._dummy_run = mocker.Mock(return_value=True)
+    engine.collective_rpc = mocker.Mock()
 
     engine.run_startup_warmup()
 
     engine._dummy_run.assert_called_once_with()
-    engine.collective_rpc.assert_not_called()
+    engine.collective_rpc.assert_called_once_with(method="synchronize_device")
 
 
 def test_dummy_run_num_frames_uses_explicit_model_setting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -426,3 +454,35 @@ def test_paged_kv_admission_accepts_shape_at_profile_envelope() -> None:
     )
 
     assert engine._prepare_request_for_admission(request) is request
+
+
+def test_strategy_dummy_run_explicitly_warms_all_layouts():
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(diffusion_attention_config=SimpleNamespace(strategy=object()))
+    request = object()
+    engine._make_dummy_request = Mock(return_value=request)
+    engine.warmup_attention_strategy = Mock()
+    engine._dummy_run()
+    engine.warmup_attention_strategy.assert_called_once_with([request])
+    assert engine._make_dummy_request.call_args.kwargs["num_inference_steps"] == 2
+
+
+@pytest.mark.parametrize("failure", [None, "kernel failed"])
+def test_explicit_strategy_warmup_restores_serving_policy(failure):
+    engine = object.__new__(DiffusionEngine)
+    events = []
+    status = [{"transformer": {"layouts_exercised": ("dense", "sparse")}}]
+
+    def rpc(*, method, args):
+        assert method == "attention_strategy_warmup"
+        events.append(args[0])
+        return status
+
+    engine.collective_rpc = rpc
+    engine.add_req_and_wait_for_response = Mock(return_value=SimpleNamespace(error=failure))
+    if failure:
+        with pytest.raises(RuntimeError, match="kernel failed"):
+            engine.warmup_attention_strategy([object()])
+    else:
+        assert engine.warmup_attention_strategy([object()]) == status
+    assert events == [True, False]

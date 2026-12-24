@@ -172,6 +172,30 @@ def test_mismatched_text_rows_are_rejected():
         _packed(model, grids, latents, ctx[:3], mask[:3], cond)
 
 
+def test_dense_attention_mask_is_deferred_across_request_turnover():
+    model = _FakeDiT()
+    apply_mixfusion(model, model._mixfusion_plan)
+    latents = [torch.zeros(1, length, DIM) for length in (4, 4, 8)]
+    text_lens = [1, 3, 2]
+    previous = None
+    for indices in ([0, 1], [0, 1], [1, 0], [1], [1, 2], [0, 1]):
+        ctx = torch.zeros(len(indices), 3, DIM)
+        mask = torch.arange(3)[None, :] < torch.tensor([text_lens[i] for i in indices])[:, None]
+        _, plan = _packed(
+            model,
+            [(1, latents[i].shape[1]) for i in indices],
+            [latents[i] for i in indices],
+            ctx,
+            mask,
+            torch.zeros(len(indices), 1),
+        )
+        if previous is not None:
+            old_indices, old_plan = previous
+            assert (plan is old_plan) == (indices == old_indices)
+        assert plan.dense_attention_mask is None
+        previous = (indices, plan)
+
+
 def test_serial_forward_is_untouched_without_an_armed_step():
     grids, latents, ctx, _, cond = _requests()
     model = _FakeDiT()

@@ -179,6 +179,11 @@ def _parse_generated_tokens(
                 f"i2i token parse failed: actual_tokens={actual_tokens} < expected_large_tokens={large_image_tokens}"
             )
     elif actual_tokens >= small_image_tokens + large_image_tokens:
+        # At low resolution the preview can already match the DiT patch grid.
+        # Use those spatially distinct IDs instead of repeating the coarser target IDs.
+        if (layout.small_token_h, layout.small_token_w) == (2 * token_h, 2 * token_w):
+            return token_tensor[:small_image_tokens], height, width
+
         # Text-to-image: extract large image tokens after small image tokens
         large_start = small_image_tokens
         large_end = large_start + large_image_tokens

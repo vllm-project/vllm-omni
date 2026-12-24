@@ -4,14 +4,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+from vllm_omni.diffusion.vae_tile_backend import packed_signature
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileRunner
 
 logger = init_logger(__name__)
 
@@ -37,14 +42,41 @@ class TileTask:
 @dataclass
 class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
-    exec: Callable[[TileTask], torch.Tensor]
+    exec: Callable[[TileTask], torch.Tensor] | None
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
+    runner: VaeTileRunner | None = None
+
+
+def is_image_tile(tensor: torch.Tensor) -> bool:
+    return tensor.ndim == 4 or (tensor.ndim == 5 and tensor.shape[2] == 1)
+
+
+def dispatch_tiles(
+    tasks: list[TileTask],
+    exec_one: Callable[[TileTask], torch.Tensor] | None,
+    runner: VaeTileRunner | None = None,
+) -> list[tuple[int, torch.Tensor]]:
+    if not tasks:
+        return []
+    if runner is not None:
+        return runner.run(tasks)
+    if exec_one is None:
+        raise ValueError("Native tiling requires a tile callback")
+    return [(task.tile_id, exec_one(task)) for task in tasks]
 
 
 class DistributedVaeExecutor:
     """
     Abstract util class for distributed patch/tile parallel VAE decoding.
     """
+
+    #: dtype of the int control tensors (tile counts, padding shape, tile
+    #: metadata, output shape) that cross the group's collectives. int64 is what
+    #: every backend here was validated with; a backend whose collectives cannot
+    #: carry it (Ascend 310P HCCL accepts INT8/INT16/INT32/FP16/FP32 only)
+    #: overrides this from its platform patch, so the shared path keeps the
+    #: dtype the other backends run with.
+    _control_dtype: torch.dtype = torch.int64
 
     def __init__(self):
         # Use a dedicated process group spanning the complete worker WORLD.
@@ -62,30 +94,8 @@ class DistributedVaeExecutor:
         self.parallel_size = parallel_size
         self.parallel_mode = mode
 
-    @contextmanager
     def _sync_errors(self, stage: str):
-        """Agree on local-stage failures before entering the next collective."""
-        status = 0
-        message = ""
-        try:
-            yield
-        except torch.OutOfMemoryError as error:
-            status = 1
-            message = str(error)
-        except Exception as error:
-            # A non-retryable error takes precedence over OOM on another rank.
-            status = 2
-            message = f"{type(error).__name__}: {error}"
-
-        self._error_status.fill_(status)
-        dist.all_reduce(self._error_status, op=dist.ReduceOp.MAX, group=self._error_group)
-        global_status = self._error_status.item()
-        if global_status == 2:
-            detail = message if status == 2 else "another rank failed"
-            raise RuntimeError(f"Distributed VAE {stage} failed: {detail}")
-        if global_status == 1:
-            detail = message if status == 1 else "another rank ran out of memory"
-            raise torch.OutOfMemoryError(f"Distributed VAE {stage} failed: {detail}")
+        return sync_stage_errors(f"Distributed VAE {stage}", self._error_group, self._error_status)
 
     def gather_tensors(self, tensor: torch.Tensor):
         """Gather tile data to WORLD rank zero with guarded receive allocations."""
@@ -103,8 +113,12 @@ class DistributedVaeExecutor:
             dist.gather(tensor, gather_list=gather_list, dst=0, group=self.group)
         return gather_list if self.rank == 0 else None
 
-    def broadcast_tensor(self, tensor: torch.Tensor):
+    def _publish_tensor(self, tensor: torch.Tensor) -> None:
+        """Replicate rank 0's ``tensor`` to every rank of the group."""
         dist.broadcast(tensor, src=0, group=self.group)
+
+    def broadcast_tensor(self, tensor: torch.Tensor):
+        self._publish_tensor(tensor)
         return tensor
 
     def _compute_global_padding_shape(self, local_results, output_ndim: int, device):
@@ -113,7 +127,9 @@ class DistributedVaeExecutor:
             for _, tile_tensor in local_results:
                 for dim_idx, dim_size in enumerate(tile_tensor.shape):
                     local_tile_max_dims[dim_idx] = max(local_tile_max_dims[dim_idx], dim_size)
-            local_shape_stat = torch.tensor([len(local_results), *local_tile_max_dims], device=device)
+            local_shape_stat = torch.tensor(
+                [len(local_results), *local_tile_max_dims], device=device, dtype=self._control_dtype
+            )
         dist.all_reduce(
             local_shape_stat,
             op=dist.ReduceOp.MAX,
@@ -124,7 +140,7 @@ class DistributedVaeExecutor:
     def _pack_local_tiles(self, local_results, global_padding_shape, grid_spec, device, dtype):
         tile_tensor = torch.zeros(global_padding_shape, device=device, dtype=dtype)
         meta_tensor = torch.full(
-            (global_padding_shape[0], len(grid_spec.split_dims) + 1), -1, device=device, dtype=torch.int64
+            (global_padding_shape[0], len(grid_spec.split_dims) + 1), -1, device=device, dtype=self._control_dtype
         )
         for idx, (tid, t_tensor) in enumerate(local_results):
             meta_tensor[idx, 0] = tid
@@ -161,15 +177,19 @@ class DistributedVaeExecutor:
 
         return assigned
 
-    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
-        pp_size = min(self.parallel_size, self.world_size)
+    def local_tasks(self, tasks: list[TileTask]) -> list[TileTask]:
+        """Assign the same local work for bounded examples and real requests."""
+        size = min(self.parallel_size, self.world_size)
+        if self.rank >= size:
+            return []
+        return self._balance_tasks(tasks, size)[self.rank]
 
+    def execute(self, z: torch.Tensor, operator: DistributedOperator, broadcast_result: bool = True):
         with self._sync_errors("tile decode"):
             tiletask_list, grid_spec = operator.split(z)
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
-            assigned = self._balance_tasks(tiletask_list, pp_size)
-            local_tasks = assigned[self.rank] if self.rank < pp_size else []
-            local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+            local_tasks = self.local_tasks(tiletask_list)
+            local_results = dispatch_tiles(local_tasks, operator.exec, getattr(operator, "runner", None))
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
@@ -203,21 +223,104 @@ class DistributedVaeExecutor:
 
     def _sync_final_result(self, rank0_result, output_ndim, output_device, output_dtype):
         with self._sync_errors("output shape preparation"):
-            shape_tensor = torch.empty((output_ndim,), device=output_device, dtype=torch.int64)
+            shape_tensor = torch.empty((output_ndim,), device=output_device, dtype=self._control_dtype)
             if self.rank == 0:
-                shape_tensor.copy_(torch.tensor(tuple(rank0_result.shape), device=output_device, dtype=torch.int64))
-        dist.broadcast(shape_tensor, src=0, group=self.group)
+                shape_tensor.copy_(
+                    torch.tensor(tuple(rank0_result.shape), device=output_device, dtype=self._control_dtype)
+                )
+        self._publish_tensor(shape_tensor)
 
         with self._sync_errors("output allocation"):
             if self.rank != 0:
                 sync_result = torch.empty(tuple(shape_tensor.tolist()), device=output_device, dtype=output_dtype)
             else:
                 sync_result = rank0_result
-        dist.broadcast(sync_result, src=0, group=self.group)
+        self._publish_tensor(sync_result)
         return sync_result
 
 
+ImageForward = Callable[[torch.Tensor], torch.Tensor]
+
+
 class DistributedVaeMixin:
+    supports_tile_batch_decode = False
+    supports_tile_batch_encode = False
+    tile_input_ndim = 5
+    vae_tile_runner: VaeTileRunner | None = None
+    vae_tile_encode_runner: VaeTileRunner | None = None
+
+    def tile_input_dtype(self, direction, config, autocast_dtype):
+        return None
+
+    def attach_vae_tile_runner(self, runner: VaeTileRunner) -> None:
+        if runner.contract.operation == "encode":
+            self.vae_tile_encode_runner = runner
+        else:
+            self.vae_tile_runner = runner
+
+    def tile_batch_input(self, tensor: torch.Tensor, operation: str) -> torch.Tensor | None:
+        return tensor if is_image_tile(tensor) else None
+
+    def execute_tiled_encode(self, x: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(x, "encode", native)
+
+    def execute_tiled_decode(self, z: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(z, "decode", native)
+
+    def _execute_image_tiles(
+        self, tensor: torch.Tensor, operation: Literal["encode", "decode"], native: ImageForward | None
+    ) -> torch.Tensor:
+        encode = operation == "encode"
+        runner = self.vae_tile_encode_runner if encode else self.vae_tile_runner
+        image = self.tile_batch_input(tensor, operation) if runner else None
+        distributed = self.is_distributed_enabled()
+        profile = getattr(self, f"_tile_{operation}_profile", None)
+        if (
+            runner is not None
+            and profile is not None
+            and (runner.prepared_report is None or image is None or packed_signature(image) != profile)
+        ):
+            image = None
+
+        def check_native_fallback() -> None:
+            if runner is not None:
+                runner.check_live()
+                runner.last_run = dict(
+                    mode="native",
+                    fallback_reason="unprepared" if runner.prepared_report is None else "profile_miss",
+                    graph_batches=0,
+                    eager_batches=0,
+                    units=0,
+                )
+
+        if image is None and not distributed and native is not None:
+            check_native_fallback()
+            return native(tensor)
+
+        prefix = "encode_tile" if encode else "tile"
+
+        def split(value: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+            if image is None:
+                check_native_fallback()
+            return getattr(self, f"{prefix}_split")(value)
+
+        exec_one = getattr(self, f"{prefix}_exec", None)
+        if exec_one is None and image is None:
+            raise ValueError(f"Native tiling requires {prefix}_exec")
+        op = DistributedOperator(
+            split=split,
+            exec=exec_one,
+            merge=getattr(self, f"{prefix}_merge"),
+            runner=runner if image is not None else None,
+        )
+        if image is not None:
+            tensor = image
+        if distributed:
+            return self.distributed_executor.execute(tensor, op, broadcast_result=True)
+        tasks, grid = op.split(tensor)
+        outputs = dict(dispatch_tiles(tasks, op.exec, op.runner))
+        return op.merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
+
     def init_distributed(self):
         self.distributed_executor = DistributedVaeExecutor()
 
@@ -231,7 +334,8 @@ class DistributedVaeMixin:
         assigned image chunk keep the native tiling/slicing settings.
         """
         if (
-            self.distributed_executor.parallel_size <= 1
+            getattr(self, "distributed_executor", None) is None
+            or self.distributed_executor.parallel_size <= 1
             or self.distributed_executor.parallel_mode == "batch"
             or not dist.is_initialized()
         ):

@@ -75,6 +75,38 @@ def _result_queue_worker(connection: Connection, rank: int) -> None:
         connection.close()
 
 
+def test_lingbot_ring_rgb_owns_bytes_after_queue_slot_reuse() -> None:
+    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunks=1)
+    reader = MessageQueue.create_from_handle(writer.export_handle(), 0)
+    held = []
+    try:
+        for chunk, frames in enumerate((9, 12, 12)):
+            rgb = np.full((frames, 480, 832, 3), chunk, dtype=np.uint8).view(diffusion_ipc.LingBotRingRGB)
+            result = DiffusionOutput(output={"payload": {"video": rgb}, "metadata": {"chunk_index": chunk}})
+            pack_diffusion_output_shm(result)
+            assert np.shares_memory(result.output["payload"]["video"], rgb)
+            writer.enqueue(result, timeout=5)
+            received = reader.dequeue(timeout=5)
+            unpack_diffusion_output_shm(received)
+            assert received.output["metadata"] == {"chunk_index": chunk}
+            pixels = received.output["payload"]["video"]
+            assert type(pixels) is np.ndarray and pixels.flags.writeable and pixels.flags.c_contiguous
+            assert pixels.shape == rgb.shape and pixels.dtype == rgb.dtype
+            held.append(pixels)
+        for index, pixels in enumerate(held):
+            assert np.all(pixels == index)
+    finally:
+        reader.shutdown()
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("shape", [(8, 480, 832, 3), (12, 480, 832, 4)])
+def test_lingbot_ring_rgb_rejects_unexpected_geometry(shape) -> None:
+    invalid = np.empty(shape, dtype=np.uint8).view(diffusion_ipc.LingBotRingRGB)
+    with pytest.raises(ValueError, match="Unexpected LingBot ring RGB"):
+        _pack_value_if_large(invalid)
+
+
 def test_per_worker_result_queues_release_nested_numpy_shm_and_processes() -> None:
     """Exercise the production per-worker queue/pump/SHM lifecycle."""
     ctx = mp.get_context("spawn")
@@ -625,26 +657,32 @@ def _drive_d2h(monkeypatch: pytest.MonkeyPatch, *, pin_error: Exception | None =
     """
 
     class FakeStream:
-        def synchronize(self) -> None:
-            pass
+        def __init__(self) -> None:
+            self.active = False
 
+        def __enter__(self) -> None:
+            self.active = True
+
+        def __exit__(self, *_exc_info: object) -> None:
+            self.active = False
+
+        def synchronize(self) -> None:
+            assert not self.active
+
+    stream = FakeStream()
     attempts: list[bool] = []
     real_empty = torch.empty
 
     def fake_empty(shape, dtype=None, pin_memory=False, **kwargs):
+        assert stream.active
         attempts.append(pin_memory)
         if pin_memory and pin_error is not None:
             raise pin_error
         return real_empty(shape, dtype=dtype)
 
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *a, **k: None)
-    monkeypatch.setattr(torch.accelerator, "set_stream", lambda *a, **k: None)
     monkeypatch.setattr(torch, "empty", fake_empty)
-    # Drive the fallback contract (pinned attempt, then pageable) regardless
-    # of how the host resolves PIN_MEMORY. raising=False keeps this file
-    # runnable against a pre-PIN_MEMORY ipc.py for base comparisons.
-    monkeypatch.setattr(diffusion_ipc, "PIN_MEMORY", True, raising=False)
-    return attempts, FakeStream()
+    monkeypatch.setattr(diffusion_ipc, "PIN_MEMORY", True)
+    return attempts, stream
 
 
 def test_d2h_pinned_failure_falls_back_to_pageable(monkeypatch):
@@ -674,6 +712,7 @@ def test_d2h_re_raises_unrelated_pinned_allocation_errors(monkeypatch):
         _tensor_to_shm(_DeviceTensorDouble(x), stream, created=[])
 
     assert attempts == [True]
+    assert not stream.active
 
 
 def test_d2h_uses_pinned_buffer_when_available(monkeypatch):

@@ -45,6 +45,7 @@ class OmniRequest(Request):
         additional_information: AdditionalInformationPayload | None = None,
         model_intermediate_buffer: dict | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
+        return_hidden_states: bool = False,
         **kwargs,
     ):
         if prompt_embeds is not None:
@@ -66,6 +67,11 @@ class OmniRequest(Request):
         self.model_intermediate_buffer: dict | None = model_intermediate_buffer
         # Sender's connector address, or the payload itself for run requests.
         self.payload_sender_info: PayloadSenderInfo | None = payload_sender_info
+        # Typed per-request opt-in for last-layer hidden-state return
+        # (RL teacher rollouts); read by the MRv2 runner's add_requests.
+        self.return_hidden_states: bool = bool(return_hidden_states)
+        # Active Hybrid (KV + GDN/Mamba) state checkpoint record (C_floor / C_turn).
+        self.hybrid_checkpoint: object | None = None
 
     @staticmethod
     def _maybe_decode_prompt_embeds(
@@ -119,6 +125,7 @@ class OmniRequest(Request):
             additional_information=request.additional_information,
             model_intermediate_buffer=getattr(request, "model_intermediate_buffer", None),
             payload_sender_info=request.payload_sender_info,
+            return_hidden_states=getattr(request, "return_hidden_states", False),
             resumable=request.resumable,
             session_id=request.session_id,
             kv_hints=request.kv_hints,

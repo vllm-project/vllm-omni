@@ -122,7 +122,7 @@ def _run_cosmos3_hsdp_modes(rank: int, rendezvous: str) -> None:
         dist.destroy_process_group()
 
 
-@hardware_test(res={"cuda": ["L4", "B200"]}, num_cards=2)
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=2)
 @pytest.mark.skipif(
     not dist.is_nccl_available() or torch.accelerator.device_count() < 2,
     reason="requires two CUDA GPUs and NCCL",

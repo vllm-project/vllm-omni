@@ -65,6 +65,7 @@ class DiffusionAttentionBackendEnum(Enum, metaclass=_DiffusionBackendEnumMeta):
     FLASHINFER_ATTN = "vllm_omni.diffusion.attention.backends.flashinfer_attn.FlashInferAttentionBackend"
     FASTVIDEO_VSA = "vllm_omni.diffusion.attention.backends.fastvideo_vsa.FastVideoVSABackend"
     VDNH3_ATTN = "vllm_omni.diffusion.attention.backends.vdnh3_attn.VDNAttentionBackend"
+    SLA_ATTN = "vllm_omni.diffusion.attention.backends.sla_attn.SLAAttentionBackend"
     FLASH_ATTN_HUB = "vllm_omni.diffusion.attention.backends.flash_attn_hub.FlashAttentionHubBackend"
     FLASH_ATTN_3_HUB = "vllm_omni.diffusion.attention.backends.flash_attn_hub.FlashAttention3HubBackend"
     TRTLLM_ATTN = "vllm_omni.diffusion.attention.backends.trtllm_attn.TrtllmAttentionBackend"
@@ -73,13 +74,20 @@ class DiffusionAttentionBackendEnum(Enum, metaclass=_DiffusionBackendEnumMeta):
     def get_path(self, include_classname: bool = True) -> str:
         """Get the class path for this backend (respects overrides).
 
+        A ``register_diffusion_backend`` override wins, then the current platform's implementation
+        (``OmniPlatform.get_attn_backend_impl_path``), then the enum's default path.
+
         Returns:
             The fully qualified class path string
 
         Raises:
             ValueError: If backend has empty path and is not registered
         """
-        path = _DIFFUSION_ATTN_OVERRIDES.get(self, self.value)
+        path = _DIFFUSION_ATTN_OVERRIDES.get(self)
+        if path is None:
+            from vllm_omni.platforms import current_omni_platform
+
+            path = current_omni_platform.get_attn_backend_impl_path(self.name) or self.value
         if not path:
             raise ValueError(
                 f"Backend {self.name} must be registered before use. "

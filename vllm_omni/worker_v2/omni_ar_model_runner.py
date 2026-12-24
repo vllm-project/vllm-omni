@@ -33,7 +33,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
 
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
@@ -42,7 +42,8 @@ from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async
 from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
-from vllm_omni.utils.mm_outputs import partition_flat_payload
+from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
+from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
 from vllm_omni.worker_v2.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
@@ -55,6 +56,13 @@ logger = init_logger(__name__)
 _ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT = 64
 _SPARSE_AUDIO_META_FIELDS = frozenset({"req_id", "sparse_audio"})
 _SPARSE_AUDIO_PROTOCOL_KEYS = frozenset({"meta.req_id", "meta.sparse_audio"})
+_PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
+# Per-request last-layer hidden states for opted-in requests ride the
+# ``multimodal_output`` channel (``CompletionOutput.multimodal_output``) under
+# this key. It is the name RL teacher consumers already read, and unlike
+# ``"hidden_states"`` it is not one of the reserved ``OmniPayload`` nests in
+# ``data_entry_keys`` (thinker -> talker ``hidden_states.*`` pooler entries).
+TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
 
 
 def _without_sparse_audio_protocol(payload: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +156,22 @@ def _guard_graph_replay_for_pooler_copy(
         main_stream.wait_event(copy_event)
 
 
+def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
+    """Flattened payload keys the model requires on the client channel.
+
+    The async-chunk split sends only fixed allowlisted roots to the client.
+    A model whose client-side consumer reads other per-step outputs (for
+    example Nemotron VoiceChat's function-call tokens) declares them in
+    ``omni_client_multimodal_output_keys``.
+    """
+    raw = getattr(model, "omni_client_multimodal_output_keys", ())
+    if not isinstance(raw, tuple) or any(not isinstance(key, str) or not key for key in raw):
+        raise TypeError("omni_client_multimodal_output_keys must be a tuple of non-empty strings")
+    if len(raw) != len(set(raw)):
+        raise ValueError("omni_client_multimodal_output_keys must not contain duplicates")
+    return raw
+
+
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
 
@@ -160,6 +184,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._async_mm_snapshot_pending = [False] * 4
         self._async_mm_snapshot_cursor = 0
         self._last_multimodal_snapshot_slot: int | None = None
+        # Per-step capture payloads keyed by request id, and the ids that sampled a
+        # unit this step; consumed when the model-runner output is built.
+        self._action_capture_step: dict[str, bytes] = {}
+        self._action_capture_expected_ids: set[str] = set()
 
     def _dummy_run(self, num_tokens: int, *args: Any, **kwargs: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         # Upstream autotuning uses the batch token budget even when one dummy
@@ -169,8 +197,17 @@ class OmniARModelRunner(OmniGPUModelRunner):
         num_tokens = min(num_tokens, self.max_num_reqs * self.max_model_len)
         return super()._dummy_run(num_tokens, *args, **kwargs)
 
+    @property
+    def _model_state_drafts(self) -> bool:
+        """Whether the speculator drafts through the model state (Higgs audio)."""
+        return hasattr(self.speculator, "bind_model_state")
+
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         super().load_model(*args, **kwargs)
+        if self._model_state_drafts:
+            # The model state embeds and verifies these drafts in its sampler.
+            self.speculator.bind_model_state(self.model_state)
+            return
         if (
             self.num_speculative_steps > 0
             and self.is_last_pp_rank
@@ -189,6 +226,108 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
     # execute_model: KV transfer pre-hook + delegate to super
     # ------------------------------------------------------------------
+
+    def _cache_mamba_block_ids(self, scheduler_output: SchedulerOutput) -> None:
+        """Record per-group Mamba/GDN physical block indices directly from scheduled_new_reqs."""
+        mamba_group_ids = getattr(self.model_state, "_mamba_kv_group_ids", ())
+        if not mamba_group_ids:
+            return
+        cache: dict[str, dict[int, int]] | None = getattr(self, "_req_mamba_block_ids", None)
+        if cache is None:
+            cache = {}
+            self._req_mamba_block_ids: dict[str, dict[int, int]] = cache
+        for req_id in getattr(scheduler_output, "finished_req_ids", ()):
+            cache.pop(req_id, None)
+        for new_req in getattr(scheduler_output, "scheduled_new_reqs", ()):
+            block_ids = getattr(new_req, "block_ids", None)
+            if not block_ids:
+                continue
+            gid_map: dict[int, int] = {}
+            for gid in mamba_group_ids:
+                if gid < len(block_ids) and block_ids[gid]:
+                    gid_map[gid] = int(block_ids[gid][0])
+            if gid_map:
+                cache[new_req.req_id] = gid_map
+
+    def _apply_hybrid_checkpoint_ops(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        phase: str,
+        truncate_block_tables: bool = True,
+    ) -> None:
+        """Execute scheduler-emitted hybrid (KV + GDN/Mamba) checkpoint ops on the CUDA stream."""
+        ops = getattr(scheduler_output, "omni_checkpoint_ops", None)
+        if not ops:
+            return
+        apply_fn = getattr(self.model_state, "apply_checkpoint_ops", None)
+        if not callable(apply_fn):
+            return
+        mamba_group_ids = set(getattr(self.model_state, "_mamba_kv_group_ids", ()))
+        tensor_group_ids = list(getattr(self.model_state, "_mamba_tensor_group_ids", ()))
+        block_tables = getattr(self, "block_tables", None)
+        raw_tables = getattr(block_tables, "block_tables", ()) if block_tables is not None else ()
+        full_attn_tables = [bt for idx, bt in enumerate(raw_tables) if idx not in mamba_group_ids]
+        cached_mamba_blocks = getattr(self, "_req_mamba_block_ids", None) or {}
+        new_req_ids = {r.req_id for r in getattr(scheduler_output, "scheduled_new_reqs", ())}
+
+        def _mamba_block_idx(req_id: str) -> list[int] | None:
+            if not mamba_group_ids or not tensor_group_ids:
+                return None
+            gid_map = cached_mamba_blocks.get(req_id)
+            if gid_map and all(gid in gid_map for gid in tensor_group_ids):
+                return [gid_map[gid] for gid in tensor_group_ids]
+            if not raw_tables:
+                return None
+            req_idx = self.req_states.req_id_to_index.get(req_id)
+            if req_idx is None:
+                return None
+            indices: list[int] = []
+            for gid in tensor_group_ids:
+                if gid >= len(raw_tables):
+                    return None
+                bt = raw_tables[gid]
+                if hasattr(bt, "block_table_np"):
+                    indices.append(int(bt.block_table_np[req_idx, 0]))
+                elif hasattr(bt, "np"):
+                    indices.append(int(bt.np[req_idx, 0]))
+                elif hasattr(bt, "gpu"):
+                    indices.append(int(bt.gpu[req_idx, 0].item()))
+                else:
+                    return None
+            return indices
+
+        # Requests re-added in scheduled_new_reqs already had add_requests() apply
+        # exact tokens/sampling_params/block_tables(overwrite=True); only cached
+        # updates need pre_update_requests truncation or req_states re-sync.
+        filtered_ops = [op for op in ops if not (phase == "pre_update_requests" and op.request_id in new_req_ids)]
+        if not filtered_ops:
+            return
+        sync_req_states = not all(op.request_id in new_req_ids for op in filtered_ops if op.op == "restore")
+
+        apply_bt = getattr(self, "_apply_block_table_staged_writes_if_available", None)
+        apply_fn(
+            filtered_ops,
+            phase=phase,
+            mamba_block_idx_for_req=_mamba_block_idx,
+            req_states=self.req_states if sync_req_states else None,
+            full_attn_block_tables=full_attn_tables if sync_req_states else (),
+            apply_block_table_writes=apply_bt if (callable(apply_bt) and sync_req_states) else None,
+            mtp_state=getattr(self, "mtp_model_state", None),
+            data_plane=getattr(self, "_omni_data_plane", None),
+            truncate_block_tables=truncate_block_tables and sync_req_states,
+        )
+
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        super().add_requests(scheduler_output)
+        self._cache_mamba_block_ids(scheduler_output)
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        """Apply hybrid checkpoint block truncation before and state restore after MRv2 updates."""
+        self._cache_mamba_block_ids(scheduler_output)
+        self._apply_hybrid_checkpoint_ops(scheduler_output, phase="pre_update_requests")
+        super().update_requests(scheduler_output)
+        self._apply_hybrid_checkpoint_ops(scheduler_output, phase="pre_forward", truncate_block_tables=False)
 
     def execute_model(
         self,
@@ -219,6 +358,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             valid_dummy_state_slots=valid_dummy_state_slots,
             randomize_inputs=randomize_inputs,
         )
+        if not dummy_run:
+            self._apply_hybrid_checkpoint_ops(scheduler_output, phase="post_forward")
         state = self.execute_model_state
         if not dummy_run and state is not None and state is not previous_state:
             # Preserve model-owned RoPE metadata in the actual forward order
@@ -301,6 +442,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         text_hidden, multimodal_outputs = self.model_state.postprocess_model_output(
             raw_output, input_batch, self.req_states
         )
+        # Per-request hidden-state opt-in (RL teacher rollouts): slice the
+        # logits-consumed tensor now, while input_batch still reflects this
+        # step's schedule; OmniAsyncOutput owns the D2H copy.
+        hidden_state_slices = self._collect_hidden_state_slices(text_hidden, input_batch)
         if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
             # The raw forward cannot publish this state: make_omni_output()
             # above creates the current feedback frame.
@@ -321,15 +466,33 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # --- Standard v2 sampling ---
         sampling_context = nullcontext()
         model_sampling_context = getattr(self.model, "mrv2_sampling_context", None)
-        if callable(model_sampling_context) and getattr(self.model, "logitsprocs_need_output_token_ids", False):
+        needs_runtime_info = getattr(self.model, "mrv2_sampling_needs_runtime_info", False) is True
+        if callable(model_sampling_context) and (
+            needs_runtime_info or getattr(self.model, "logitsprocs_need_output_token_ids", False)
+        ):
             # seq_lens includes this forward's input, but not its sampled token:
             # final prefill has zero prior outputs; the first decode has one.
+            num_reqs = input_batch.num_reqs
+            request_slots = input_batch.idx_mapping[:num_reqs]
+            sequence_lengths = input_batch.seq_lens[:num_reqs]
+            runtime_kwargs = {}
+            if needs_runtime_info:
+                runtime_kwargs["runtime_additional_information"] = self.model_state.intermediate_buffer.gather(
+                    input_batch
+                )
+                if input_batch.num_draft_tokens:
+                    # Verification produces one logit row per candidate position.
+                    # Use the positions and request slots selected by the sampler.
+                    sequence_lengths = input_batch.positions[input_batch.logits_indices] + 1
+                    request_slots = input_batch.expanded_idx_mapping
+                    # Adaptive verification can reassign rows on the device
+                    # even when admitted draft counts are not copied to the host.
+                    runtime_kwargs["num_logits_per_req"] = input_batch.cu_num_logits.diff().tolist()
+            num_output_tokens = sequence_lengths - self.req_states.prompt_len.gpu[request_slots]
             sampling_context = model_sampling_context(
                 req_ids=input_batch.req_ids,
-                num_output_tokens=(
-                    input_batch.seq_lens[: input_batch.num_reqs]
-                    - self.req_states.prompt_len.gpu[input_batch.idx_mapping]
-                ),
+                num_output_tokens=num_output_tokens,
+                **runtime_kwargs,
             )
         with sampling_context:
             sampling_output = sample_with_output(
@@ -369,6 +532,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
             multimodal_outputs = self._retain_multimodal_outputs(multimodal_outputs)
             snapshot_slot = self._last_multimodal_snapshot_slot
             self._last_multimodal_snapshot_slot = None
+
+        if sampling_output.action_capture is not None:
+            self._action_capture_step, self._action_capture_expected_ids = encode_action_capture_step(
+                sampling_output.action_capture, input_batch.req_ids
+            )
+        else:
+            self._action_capture_step = {}
+            self._action_capture_expected_ids = set()
+
         post_sample = getattr(self.model_state, "post_sample", None)
         if post_sample is not None:
             post_sample(
@@ -419,6 +591,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # --- Omni: pooler_output ---
         engine_output_type = getattr(self.vllm_config.model_config, "engine_output_type", "text")
         need_pooler = engine_output_type != "text"
+        client_output_keys = _client_multimodal_output_keys(self.model)
+        # A text stage still publishes model-declared client keys (as V1 did),
+        # without hidden states or an inter-stage payload.
+        publish_multimodal = need_pooler or bool(client_output_keys)
         # The model's output contract applies independently of the sampler.
         # Keep text_hidden for logits above even when downstream only needs codes.
         include_hidden = sampling_output.include_hidden_states and bool(
@@ -435,6 +611,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
+        # Expected ids are the requests that sampled a capture unit, fixed before encoding.
+        step = self._action_capture_step
+        expected_ids = self._action_capture_expected_ids
+        self._action_capture_step = {}
+        self._action_capture_expected_ids = set()
+        if step:
+            model_runner_output.action_capture_payloads = [step.get(req_id) for req_id in input_batch.req_ids]
+            model_runner_output.action_capture_expected = [req_id in expected_ids for req_id in input_batch.req_ids]
 
         prepare_streaming = getattr(self.model_state, "prepare_streaming_audio_output", None)
         streaming_audio = (
@@ -456,6 +640,32 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if finalize_multimodal is not None or streaming_audio is not None:
                 raise ValueError("Mooncake Thinker captures cannot use model-owned output materialization")
             finalize_output = mooncake_rewrite.finalize(finalize_output)
+        defer_full_payload_d2h = (
+            need_pooler
+            and not async_chunk
+            and prefix_cache_rewrite is None
+            and mooncake_rewrite is None
+            and getattr(self, "omni_prefix_cache", None) is None
+            and bool(getattr(self.model, "omni_payload_at_request_end", False))
+            and getattr(self, "_omni_data_plane", None) is not None
+            and bool(getattr(self._omni_data_plane, "_can_send", False))
+        )
+        frame_hook = getattr(self.model, "make_frame_finalizer", None)
+        if (
+            callable(frame_hook)
+            and materialize_native
+            and async_chunk
+            and publish_multimodal
+            and not client_output_keys
+            and finalize_multimodal is None
+            and finalize_pooler_payload is None
+            and streaming_audio is None
+            and draft_inputs is None
+            and prefix_cache_rewrite is None
+            and mooncake_rewrite is None
+            and getattr(self.model, "eager_frames_active", False)
+        ):
+            finalize_multimodal = frame_hook(input_batch)
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -463,14 +673,16 @@ class OmniARModelRunner(OmniGPUModelRunner):
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
             text_hidden=text_hidden if need_pooler and include_hidden else None,
-            multimodal_outputs=multimodal_outputs if need_pooler else None,
-            input_batch=input_batch if need_pooler else None,
+            multimodal_outputs=multimodal_outputs if publish_multimodal else None,
+            input_batch=input_batch if publish_multimodal else None,
             async_chunk=async_chunk,
             engine_output_type=engine_output_type,
             # Connector senders drop the orchestrator pooler. Stage 0 still
             # partitions latent off the client channel and publishes it once
             # through pooling_output for llm2tts.
             partition_async_payload=async_chunk and stage_sends_async_output(self.model_config),
+            defer_full_payload_d2h=defer_full_payload_d2h,
+            client_output_keys=client_output_keys,
             finalize_output=finalize_output,
             finalize_multimodal=finalize_multimodal,
             finalize_pooler_payload=finalize_pooler_payload,
@@ -480,14 +692,24 @@ class OmniARModelRunner(OmniGPUModelRunner):
             request_errors=get_request_errors() if get_request_errors is not None else None,
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
             extra_multimodal_outputs=extra_outputs,
+            hidden_state_slices=hidden_state_slices,
         )
         self._release_multimodal_snapshot(snapshot_slot, async_output.copy_event)
         _guard_graph_replay_for_pooler_copy(
             self.main_stream,
             async_output.copy_event,
-            need_pooler=need_pooler and (include_hidden or not sampling_output.owns_multimodal_outputs),
-            async_chunk=bool(getattr(self.model_config, "async_chunk", False)),
+            need_pooler=(
+                (need_pooler and include_hidden) or (publish_multimodal and not sampling_output.owns_multimodal_outputs)
+            )
+            and not defer_full_payload_d2h,
+            async_chunk=async_chunk,
         )
+        if hidden_state_slices is not None:
+            # The slices view this step's hidden-states buffer, which the next
+            # CUDA graph replay overwrites, and unlike pooler payloads they are
+            # not snapshotted. Keep the main stream behind their copy in every
+            # mode.
+            self.main_stream.wait_event(async_output.copy_event)
 
         mm_inputs = None
         if self.speculator is not None and self.speculator.supports_mm_inputs and self.model_state.supports_mm_inputs:
@@ -513,14 +735,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return self._finalize_runner_output(output, idle=False)
 
     def _uses_scheduler_speculative_payload(self) -> bool:
+        if not getattr(self.model_config, "async_chunk", False):
+            return False
+        spec = self.speculative_config
         return (
-            bool(getattr(self.model_config, "async_chunk", False))
-            and (
-                (self._shares_drafter_aux_output() and self.speculative_config.use_dflash())
-                or self._uses_draft_free_speculative_payload()
-            )
-            and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
-        )
+            (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
+            or self._uses_draft_free_speculative_payload()
+        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs
@@ -542,6 +763,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
     ) -> None:
         """Draft the next step's tokens, as the parent runner's ``sample_tokens`` does."""
         num_spec_tokens = draft.num_spec_tokens
+        if self._model_state_drafts:
+            proposal = self.speculator.reserve_audio_drafts(self.model_state, input_batch, num_sampled, num_spec_tokens)
+            if proposal is not None:
+                rows, control = proposal
+                self.req_states.draft_tokens[input_batch.idx_mapping[rows]] = control
+            return
         if self._kstep_frames > 1:
             # The placeholders reserve query positions for the next Talker
             # step. Only rows with confirmed codec state may enter that loop.
@@ -595,6 +822,68 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         if self.pp_handler is not None:
             self.pp_handler.broadcast_drafts(self.req_states.draft_tokens, input_batch)
+
+    def _collect_hidden_state_slices(
+        self, text_hidden: torch.Tensor | None, input_batch: Any
+    ) -> dict[str, torch.Tensor] | None:
+        """GPU slices of the last-layer hidden states for opted-in requests.
+
+        Returns ``None`` when no scheduled request opted in, so ordinary
+        batches pay nothing. A request's prefill rows are collected exactly
+        once, on the step whose schedule completes its prefill. ``prefill_len``
+        counts the tokens the runner actually sees (multimodal placeholders
+        expanded), so the slice matches ``text_hidden`` for multimodal prompts.
+
+        Nothing is emitted on a guess. A later prefill chunk or a prefix-cache
+        resume needs rows that are not in this step's tensor, and without the
+        prefill counters a decode row cannot be told from a prefill row; a
+        partial or repeated slice would hand the consumer a wrong-shaped
+        payload, so those cases raise instead.
+        """
+        opted_in = self._hidden_state_req_ids
+        if not opted_in or text_hidden is None:
+            return None
+        num_reqs = input_batch.num_reqs
+        opted_in = opted_in.intersection(input_batch.req_ids[:num_reqs])
+        if not opted_in:
+            return None
+        prefill_len = getattr(input_batch, "prefill_len_np", None)
+        num_computed_prefill = getattr(input_batch, "num_computed_prefill_tokens_np", None)
+        if prefill_len is None or num_computed_prefill is None:
+            raise RuntimeError(
+                "return_hidden_states needs InputBatch.prefill_len_np and "
+                "num_computed_prefill_tokens_np to tell prefill rows from decode rows; "
+                f"got a {type(input_batch).__name__} without them."
+            )
+        query_start_loc = input_batch.query_start_loc_np
+        num_scheduled = input_batch.num_scheduled_tokens
+        slices: dict[str, torch.Tensor] = {}
+        for index in range(num_reqs):
+            req_id = input_batch.req_ids[index]
+            if req_id not in opted_in:
+                continue
+            done = int(num_computed_prefill[index])
+            total = int(prefill_len[index])
+            if done >= total:
+                # Decode row: the prefill step already delivered the payload.
+                continue
+            if done > 0:
+                raise RuntimeError(
+                    f"return_hidden_states cannot return the full prompt hidden states for req {req_id}: "
+                    f"{done} of its {total} prefill tokens were computed before this step (chunked prefill "
+                    "or a prefix-cache hit), so this step's tensor holds neither the complete prompt nor "
+                    "a rebuilt prefix. Run engines that return hidden states with "
+                    "enable_chunked_prefill=False and enable_prefix_caching=False."
+                )
+            rows = min(total, int(num_scheduled[index]))
+            if rows < total:
+                raise RuntimeError(
+                    f"return_hidden_states does not support chunked prefill (req={req_id}: {rows} of {total} "
+                    "prefill tokens scheduled). Launch the engine with enable_chunked_prefill=False."
+                )
+            start = int(query_start_loc[index])
+            slices[req_id] = text_hidden[start : start + rows]
+        return slices or None
 
     def _retain_multimodal_outputs(self, outputs: dict[str, Any]) -> dict[str, Any]:
         if not bool(getattr(self.model_config, "async_chunk", False)) or not outputs:
@@ -661,6 +950,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         num_output_rows: np.ndarray | None = None,
         req_ids: list[str] | None = None,
         engine_output_type: str = "audio",
+        owned_snapshot: bool = False,
     ) -> list[dict[str, Any]]:
         """Build per-request payloads, excluding any CUDA Graph padding.
 
@@ -702,6 +992,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     end=end,
                     total_tokens=total,
                     padded_total_tokens=padded_total_tokens,
+                    owned_snapshot=owned_snapshot,
                 )
             pooler.append(flatten_payload(payload))
         return pooler
@@ -717,8 +1008,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         req_ids: list[str] | None = None,
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
+        client_output_keys: tuple[str, ...] = (),
     ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
-        """Build async-chunk payloads without materializing hidden on CPU."""
+        """Build async-chunk payloads without materializing hidden on CPU.
+
+        ``client_output_keys`` are model-declared flattened keys copied onto
+        the client channel in addition to the fixed allowlist (see
+        :func:`partition_flat_payload`).
+        """
         if not mm_outputs:
             return None, None
 
@@ -754,7 +1051,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             flat = flatten_payload(payload)
             if finalize_pooler_payload is not None:
                 flat = flatten_payload(finalize_pooler_payload(flat, multimodal_outputs=mm_outputs, idx=i))
-            inter_stage, client_mm = partition_flat_payload(flat)
+            inter_stage, client_mm = partition_flat_payload(flat, client_output_keys)
             inter_stage_list.append(inter_stage or None)
             client_mm_list.append(client_mm or None)
 
@@ -772,7 +1069,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if not finished:
             return
 
-        kv_caches = getattr(self, "kv_caches", None)
+        kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
         if kv_caches is None:
             return
 
@@ -946,6 +1243,7 @@ def _slice_pooler_value(
     total_tokens: int,
     padded_total_tokens: int | None = None,
     request_scoped: bool = False,
+    owned_snapshot: bool = False,
 ) -> Any:
     if isinstance(value, torch.Tensor):
         token_axis_sizes = {total_tokens}
@@ -953,7 +1251,7 @@ def _slice_pooler_value(
             token_axis_sizes.add(padded_total_tokens)
         if not request_scoped and value.dim() > 0 and value.shape[0] in token_axis_sizes:
             return value[start:end].contiguous()
-        return value.clone()
+        return value if (owned_snapshot and request_scoped) else value.clone()
     if isinstance(value, dict):
         return {
             key: _slice_pooler_value(
@@ -964,6 +1262,7 @@ def _slice_pooler_value(
                 total_tokens=total_tokens,
                 padded_total_tokens=padded_total_tokens,
                 request_scoped=request_scoped,
+                owned_snapshot=owned_snapshot,
             )
             for key, val in value.items()
         }
@@ -981,11 +1280,44 @@ def _slice_pooler_value(
                 end=end,
                 total_tokens=total_tokens,
                 request_scoped=True,
+                owned_snapshot=owned_snapshot,
             )
             for item in values
         ]
         return owned if request_scoped else owned[0]
     return value
+
+
+def _merge_hidden_state_payloads(model_runner_output: Any, payloads: dict[str, torch.Tensor]) -> None:
+    """Merge per-request hidden-state opt-in payloads into the wire channel.
+
+    Writes ``multimodal_output[TEACHER_HIDDEN_STATES_KEY]`` per opted-in
+    request as a separate top-level key, so pooler entries already in that
+    slot (including the reserved ``hidden_states.*`` nest) are untouched.
+    """
+    req_ids = list(model_runner_output.req_ids)
+    req_id_to_index = {req_id: index for index, req_id in enumerate(req_ids)}
+    num_reqs = len(req_ids)
+    mm = list(model_runner_output.multimodal_outputs or ()) or [None] * num_reqs
+    while len(mm) < num_reqs:
+        mm.append(None)
+    for req_id, tensor in payloads.items():
+        index = req_id_to_index.get(req_id)
+        if index is None or index >= num_reqs:
+            continue
+        entry = mm[index]
+        if entry is None:
+            mm[index] = {TEACHER_HIDDEN_STATES_KEY: tensor}
+        elif isinstance(entry, dict):
+            merged_entry = dict(entry)
+            merged_entry[TEACHER_HIDDEN_STATES_KEY] = tensor
+            mm[index] = merged_entry
+        else:
+            raise RuntimeError(
+                f"cannot attach {TEACHER_HIDDEN_STATES_KEY} to req {req_id}: multimodal_outputs"
+                f"[{index}] already holds a {type(entry).__name__}."
+            )
+    model_runner_output.multimodal_outputs = mm
 
 
 def _ensure_tensor_values(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
@@ -1033,15 +1365,17 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         model_runner_output: OmniModelRunnerOutput,
         sampler_output: Any,
         num_sampled_tokens: torch.Tensor,
-        main_stream: torch.cuda.Stream,
-        copy_stream: torch.cuda.Stream,
-        copy_event: torch.cuda.Event | None = None,
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+        copy_event: torch.Event | None = None,
         text_hidden: torch.Tensor | None = None,
         multimodal_outputs: dict | None = None,
         input_batch: Any | None = None,
         async_chunk: bool = False,
         engine_output_type: str = "audio",
         partition_async_payload: bool | None = None,
+        defer_full_payload_d2h: bool = False,
+        client_output_keys: tuple[str, ...] = (),
         finalize_output: Any | None = None,
         finalize_multimodal: Any | None = None,
         finalize_pooler_payload: Any | None = None,
@@ -1049,14 +1383,15 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: Any | None = None,
         streaming_audio: StreamingAudioSnapshot | None = None,
         extra_multimodal_outputs: tuple[dict[str, Any], torch.cuda.Event] | None = None,
-        request_errors: tuple[torch.Tensor, str] | None = None,
+        request_errors: tuple[torch.Tensor, str | dict[str, str]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
+        hidden_state_slices: dict[str, torch.Tensor] | None = None,
     ):
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
+        self.copy_event = copy_event if copy_event is not None else torch.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
         # None preserves the historical split whenever async_chunk is on.
@@ -1064,6 +1399,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self._partition_async_payload = (
             self._async_chunk if partition_async_payload is None else bool(partition_async_payload)
         )
+        self._defer_full_payload_d2h = bool(defer_full_payload_d2h)
+        self._client_output_keys = client_output_keys
         self._finalize_output = finalize_output
         self._finalize_multimodal = finalize_multimodal
         self._finalize_pooler_payload = finalize_pooler_payload
@@ -1099,10 +1436,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         @contextlib.contextmanager
         def _stream(to_stream, from_stream):
             try:
-                torch.cuda.set_stream(to_stream)
+                torch.accelerator.set_stream(to_stream)
                 yield
             finally:
-                torch.cuda.set_stream(from_stream)
+                torch.accelerator.set_stream(from_stream)
 
         with _stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -1217,6 +1554,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                             pin_memory=pin_memory,
                         ),
                     )
+            elif self._need_pooler and self._defer_full_payload_d2h:
+                with _stream(main_stream, copy_stream):
+                    if text_hidden is not None:
+                        self._hidden_cpu = text_hidden.detach().clone()
+                    self._mm_cpu = snapshot_mm_payload(multimodal_outputs) if multimodal_outputs else {}
+                copy_stream.wait_stream(main_stream)
             elif self._need_pooler:
                 if text_hidden is not None:
                     self._hidden_cpu = _async_copy_tensor(
@@ -1231,6 +1574,21 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     copy_stream=copy_stream,
                     pin_memory=pin_memory,
                 )
+
+            # Per-request hidden-state opt-in: non-blocking D2H of the sliced
+            # rows, on the same copy stream and event as the rest of the output.
+            self._hidden_state_payloads = (
+                {
+                    req_id: _async_copy_tensor(
+                        tensor,
+                        copy_stream=copy_stream,
+                        pin_memory=pin_memory,
+                    )
+                    for req_id, tensor in hidden_state_slices.items()
+                }
+                if hidden_state_slices
+                else None
+            )
 
             self.copy_event.record(copy_stream)
 
@@ -1301,6 +1659,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._req_ids,
                     self._engine_output_type,
                     self._finalize_pooler_payload,
+                    self._client_output_keys,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()
@@ -1333,16 +1692,24 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 num_output_rows,
                 self._req_ids,
                 self._engine_output_type,
+                owned_snapshot=self._defer_full_payload_d2h,
             )
             pooler_payload = cast(list[dict[str, Any] | None], pooler_output) if pooler_output else None
             self.model_runner_output.pooler_output = pooler_payload
             self.model_runner_output.inter_stage_outputs = pooler_payload
             self.model_runner_output.multimodal_outputs = (
-                [_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None
+                None
+                if self._defer_full_payload_d2h
+                else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
             )
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
                 self.model_runner_output.full_payload_token_ranges = token_ranges
+        if self._need_pooler and self._engine_output_type == "text":
+            self._restrict_text_stage_output()
+
+        if self._hidden_state_payloads:
+            _merge_hidden_state_payloads(self.model_runner_output, self._hidden_state_payloads)
 
         if self._request_errors is not None:
             flags, reason = self._request_errors
@@ -1351,7 +1718,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             for index, (req_id, failed) in enumerate(zip(output.req_ids, flags.tolist(), strict=True)):
                 if not failed:
                     continue
-                output.request_errors[req_id] = reason
+                output.request_errors[req_id] = (
+                    reason if isinstance(reason, str) else reason.get(req_id, _PREPROCESS_FAILURE_FALLBACK)
+                )
                 # Never publish failed audio or an ordinary EOS to the native
                 # data plane; the scheduler supplies the ERROR termination.
                 output.sampled_token_ids[index] = []
@@ -1364,6 +1733,22 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output
+
+    def _restrict_text_stage_output(self) -> None:
+        """Publish only model-declared client keys from a text stage.
+
+        Text stages have no inter-stage payload; their multimodal outputs reach
+        the runner only because the model declared client keys.
+        """
+        output = self.model_runner_output
+        output.pooler_output = None
+        output.inter_stage_outputs = None
+        output.full_payload_token_ranges = None
+        keys = self._client_output_keys
+        client = [
+            {key: value for key, value in payload.items() if key in keys} for payload in output.multimodal_outputs or ()
+        ]
+        output.multimodal_outputs = client if any(client) else None
 
     def _full_payload_token_ranges(self, num_output_rows: np.ndarray | None) -> dict[str, tuple[int, int]] | None:
         """Input-token span of each request's full-payload rows."""

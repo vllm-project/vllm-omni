@@ -160,10 +160,18 @@ def test_batch_rows_match_single_rows_with_different_references(
     lengths = [ref.prompt_token.shape[1] + row.numel() for ref, row in zip(refs, tokens, strict=True)]
     noise = torch.randn(3, 80, 2 * max(lengths))
 
-    batched = flow_mels(decoder.flow, tokens, refs, finalize, 2, True, noise)
+    batched = flow_mels(
+        decoder.flow, tokens, refs, finalize, decoder.config.n_cfm_timesteps, decoder.config.meanflow, noise
+    )
     for i in range(3):
         (alone,) = flow_mels(
-            decoder.flow, [tokens[i]], [refs[i]], [finalize[i]], 2, True, noise[i : i + 1, :, : 2 * lengths[i]]
+            decoder.flow,
+            [tokens[i]],
+            [refs[i]],
+            [finalize[i]],
+            decoder.config.n_cfm_timesteps,
+            decoder.config.meanflow,
+            noise[i : i + 1, :, : 2 * lengths[i]],
         )
         frames = 2 * tokens[i].numel() - (0 if finalize[i] else 2 * decoder.config.pre_lookahead_len)
         assert batched[i].shape == alone.shape == (1, 80, frames)
@@ -173,7 +181,13 @@ def test_batch_rows_match_single_rows_with_different_references(
     # Not vacuous: the same tokens and noise under another voice of the
     # same length give another mel (measured: 1.1 apart).
     (other_voice,) = flow_mels(
-        decoder.flow, [tokens[0]], [reference(20)], [False], 2, True, noise[:1, :, : 2 * lengths[0]]
+        decoder.flow,
+        [tokens[0]],
+        [reference(20)],
+        [False],
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        noise[:1, :, : 2 * lengths[0]],
     )
     assert other_voice.shape == batched[0].shape
     assert (other_voice - batched[0]).abs().max() > 0.1
@@ -196,7 +210,9 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
     noise = torch.randn(1, 80, 2 * length)
 
     with torch.inference_mode():
-        (mel,) = flow_mels(flow, [tokens], [ref], [True], 2, True, noise)
+        (mel,) = flow_mels(
+            flow, [tokens], [ref], [True], decoder.config.n_cfm_timesteps, decoder.config.meanflow, noise
+        )
 
         token = torch.cat([ref.prompt_token, tokens[None]], dim=1)
         embedding = flow.spk_embed_affine_layer(nn.functional.normalize(ref.embedding, dim=1))
@@ -211,13 +227,36 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
             mask=torch.ones(1, 1, 2 * length),
             spks=embedding,
             cond=conds.transpose(1, 2),
-            n_timesteps=2,
+            n_timesteps=decoder.config.n_cfm_timesteps,
             noised_mels=noise,
-            meanflow=True,
+            meanflow=decoder.config.meanflow,
         )
 
     assert mel.shape == (1, 80, 2 * tokens.numel())
     assert torch.equal(mel, feat[:, :, prompt_frames:])
+
+
+def test_encoder_attention_returns_the_key_value_cache_without_an_input_cache() -> None:
+    """A first chunk with no ``cache`` gets back its keys and values, as an empty cache of the right shape does.
+
+    The encoder discards the returned cache, but an incremental caller passes
+    it to the next chunk.
+    """
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.attention import EspnetRelPositionMultiHeadedAttention
+
+    torch.manual_seed(3)
+    attention = EspnetRelPositionMultiHeadedAttention(n_head=2, n_feat=8, dropout_rate=0.0).eval()
+    x = torch.randn(1, 3, 8)
+    pos = torch.randn(1, 5, 8)
+
+    with torch.no_grad():
+        out, cache = attention(x, x, x, pos_emb=pos)
+        shaped_out, shaped_cache = attention(x, x, x, pos_emb=pos, cache=torch.zeros(1, 2, 0, 8))
+        _, k, v = attention.forward_qkv(x, x, x)
+
+    assert cache.shape == (1, 2, 3, 8)
+    assert torch.equal(cache, torch.cat((k, v), dim=-1))
+    assert torch.equal(cache, shaped_cache) and torch.equal(out, shaped_out)
 
 
 def test_the_encoder_is_upstreams_when_nothing_is_padded(decoder: S3GenDecoder) -> None:
@@ -297,7 +336,7 @@ def test_chunked_and_one_shot_agree_in_length(decoder: S3GenDecoder, references:
     tokens = torch.randint(0, 6561, (140,))
     ((whole, final_state),) = decoder.chunked_decode_streaming([Chunk(tokens, 0, references[0], None, True)])
     assert final_state is None
-    assert whole.shape == (1, 2 * (140 + 3) * SAMPLES_PER_FRAME)
+    assert whole.shape == (1, 2 * (140 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME)
 
     pieces = []
     state: StreamState | None = None
@@ -323,7 +362,7 @@ def test_decode_step_keeps_state_until_the_stream_finishes(decoder: S3GenDecoder
     assert set(decoder.streams) == {"scheduler-id"}
 
     (last,) = decoder.decode_step(tokens, [60], [stream_payload(references[0], True, 20)], ["scheduler-id"])
-    assert first.numel() + last.numel() == 2 * (60 + 3) * SAMPLES_PER_FRAME
+    assert first.numel() + last.numel() == 2 * (60 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -361,7 +400,7 @@ def test_the_voice_arrives_once_and_is_kept_for_the_stream(decoder: S3GenDecoder
     once = decode_stream(decoder, tokens, "once", references[0], later=None)
     other_later = decode_stream(decoder, tokens, "other-later", references[0], later=references[1])
 
-    assert sum(piece.numel() for piece in once) == 2 * (70 + 3) * SAMPLES_PER_FRAME
+    assert sum(piece.numel() for piece in once) == 2 * (70 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert all(torch.equal(a, b) for a, b in zip(once, other_later, strict=True))
     assert decoder.streams == {}
     # Not vacuous: the other voice from the first chunk on gives other audio in the later chunks.
@@ -520,7 +559,7 @@ def test_a_row_does_not_depend_on_its_batch(decoder: S3GenDecoder, references: l
         Chunk(tokens[:23], 0, references[0], None, False),
     ]
     batched = decoder.chunk_mels(chunks)
-    assert [mel.shape[2] for mel in batched] == [60, 2 * (63 + 3), 40]
+    assert [mel.shape[2] for mel in batched] == [60, 2 * (63 + decoder.config.n_silence_tokens), 40]
     for chunk, mel in zip(chunks, batched, strict=True):
         (alone,) = decoder.chunk_mels([chunk])
         # Measured on CPU float32: at most 5.2e-6.
@@ -545,7 +584,15 @@ def test_noise_is_taken_by_position_for_every_prompt_length(decoder: S3GenDecode
                 ],
                 dim=2,
             )
-            (whole,) = flow_mels(decoder.flow, [kept], [ref], [False], 2, True, noise)
+            (whole,) = flow_mels(
+                decoder.flow,
+                [kept],
+                [ref],
+                [False],
+                decoder.config.n_cfm_timesteps,
+                decoder.config.meanflow,
+                noise,
+            )
             return whole[:, :, 2 * LEFT_CONTEXT :]
 
         assert torch.equal(mel, decoded_from(start))
@@ -567,16 +614,16 @@ def test_chunked_mel_is_closer_to_one_chunk_than_a_noise_redraw(
         ],
         dim=2,
     )
-    assert stitched.shape == whole.shape == (1, 80, 2 * (140 + 3))
+    assert stitched.shape == whole.shape == (1, 80, 2 * (140 + decoder.config.n_silence_tokens))
 
     (redrawn,) = flow_mels(
         decoder.flow,
         [torch.cat([tokens, decoder.silence])],
         [references[0]],
         [True],
-        2,
-        True,
-        torch.randn(1, 80, 2 * (references[0].prompt_token.shape[1] + 140 + 3)),
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        torch.randn(1, 80, 2 * (references[0].prompt_token.shape[1] + 140 + decoder.config.n_silence_tokens)),
     )
     # Measured: 0.10 against 1.17. Noise drawn per chunk would put the
     # stitched mel as far from the one-chunk mel as a redraw is.
@@ -631,8 +678,16 @@ def test_an_utterance_at_the_context_limit_has_noise_for_its_last_frame(
     (mel,) = decoder.chunk_mels([Chunk(tokens[first:], LEFT_CONTEXT, references[0], None, True, start=first)])
 
     noise = torch.cat([decoder.flow_noise[:, :, :prompt], decoder.flow_noise[:, :, start:]], dim=2)
-    (whole,) = flow_mels(decoder.flow, [kept], [references[0]], [True], 2, True, noise)
-    assert mel.shape == (1, 80, 2 * (48 + 3))
+    (whole,) = flow_mels(
+        decoder.flow,
+        [kept],
+        [references[0]],
+        [True],
+        decoder.config.n_cfm_timesteps,
+        decoder.config.meanflow,
+        noise,
+    )
+    assert mel.shape == (1, 80, 2 * (48 + decoder.config.n_silence_tokens))
     assert torch.equal(mel, whole[:, :, 2 * LEFT_CONTEXT :])
 
 
@@ -660,7 +715,7 @@ def test_an_utterance_of_a_few_tokens_decodes_as_one_final_chunk(
 
     (audio,) = decoder.decode_step(tokens, [length], [stream_payload(references[0], True, 0)], ["short"])
 
-    assert audio.shape == (2 * (length + 3) * SAMPLES_PER_FRAME,)
+    assert audio.shape == (2 * (length + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME,)
     assert torch.isfinite(audio).all() and audio.abs().max() > 0
     # Upstream's trim: the first 20 ms are silenced.
     assert torch.count_nonzero(audio[:SAMPLES_PER_FRAME]) == 0
@@ -787,7 +842,7 @@ def test_a_step_budget_that_can_split_an_utterance_is_refused_at_startup(
     """
     config = stage_vllm_config(
         model_dir,
-        DEPLOY["turbo"],
+        DEPLOY["original"],
         1,
         max_num_batched_tokens=max_num_batched_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
@@ -801,7 +856,7 @@ def test_a_step_budget_that_can_split_an_utterance_is_refused_at_startup(
 @pytest.fixture(scope="module")
 def stage(built_stage: Callable[[str, int], ChatterboxForConditionalGeneration]) -> ChatterboxS3Gen:
     """Stage 1 as the engine builds it from the deploy file."""
-    return built_stage("turbo", 1).model
+    return built_stage("original", 1).model
 
 
 def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise(
@@ -815,7 +870,7 @@ def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise
 def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -> None:
     """The schedule grows from codec_chunk_frames to codec_max_chunk_frames; a cap below the start is a typo."""
     deploy = modify_stage_config(
-        get_deploy_config_path(DEPLOY["turbo"]),
+        get_deploy_config_path(DEPLOY["original"]),
         updates={"connectors.connector_of_shared_memory.extra.codec_max_chunk_frames": 10},
     )
     with pytest.raises(ValueError, match="codec_max_chunk_frames"):
@@ -824,7 +879,7 @@ def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -
 
 def test_the_stage_seeds_its_flow_noise_with_its_own_seed(model_dir: str) -> None:
     """The flow noise is the draw of stage 1's vLLM ``seed``, as ``--stage-overrides`` gives it."""
-    config = stage_vllm_config(model_dir, DEPLOY["turbo"], 1, seed=7)
+    config = stage_vllm_config(model_dir, DEPLOY["original"], 1, seed=7)
     stage = build_stage(config, "cpu")
 
     expected = S3GenDecoder(config.model_config.hf_config, config.model_config.max_model_len, 7)
@@ -859,6 +914,29 @@ def test_forward_returns_each_requests_new_audio_and_rate(stage: ChatterboxS3Gen
     stage.on_requests_finished({"live"})
 
 
+@pytest.mark.parametrize(("rocm", "expected"), [(True, False), (False, True)], ids=["rocm", "cuda"])
+def test_forward_decodes_without_miopen_on_rocm(
+    stage: ChatterboxS3Gen, monkeypatch: pytest.MonkeyPatch, rocm: bool, expected: bool
+) -> None:
+    """MIOpen searches every new convolution shape; ROCm decodes with native convolutions and restores the flag."""
+    from vllm_omni.model_executor.models.chatterbox import chatterbox_s3gen
+
+    monkeypatch.setattr(chatterbox_s3gen.current_omni_platform, "is_rocm", lambda: rocm)
+    seen = []
+
+    def decode_step(*args: object) -> list[torch.Tensor]:
+        seen.append(torch.backends.cudnn.enabled)
+        return []
+
+    monkeypatch.setattr(stage, "decode_step", decode_step)
+    before = torch.backends.cudnn.enabled
+
+    stage(torch.zeros(0, dtype=torch.long), torch.zeros(0), seq_token_counts=[], model_intermediate_buffer=[])
+
+    assert seen == [expected and before]
+    assert torch.backends.cudnn.enabled == before
+
+
 def test_load_weights_fills_every_parameter_and_skips_the_reference_encoders(tmp_path: Path) -> None:
     """The checkpoint also holds the tokenizer and speaker encoder, which run in the API process.
 
@@ -866,7 +944,7 @@ def test_load_weights_fills_every_parameter_and_skips_the_reference_encoders(tmp
     loader, which fails on any parameter the stage reports it did not fill.
     """
     directory = write_model_dir(tmp_path)
-    config = stage_vllm_config(directory, DEPLOY["turbo"], 1)
+    config = stage_vllm_config(directory, DEPLOY["original"], 1)
     unified = build_stage(config, "cpu")
     checkpoint = write_s3gen_checkpoint(directory, config.model_config.hf_config, seed=0)
 
@@ -948,7 +1026,7 @@ def test_flow_batches_all_scheduled_rows_and_keeps_distinct_voices(decoder: S3Ge
         hook.remove()
 
     assert calls == [64]
-    assert [mel.shape for mel in mels] == [(1, 80, 2 * (15 + 3))] * 64
+    assert [mel.shape for mel in mels] == [(1, 80, 2 * (15 + decoder.config.n_silence_tokens))] * 64
     for chunk, mel in zip(chunks, mels, strict=True):
         (alone,) = decoder.chunk_mels([chunk])
         torch.testing.assert_close(mel, alone, atol=TOLERANCE, rtol=TOLERANCE)
@@ -1004,7 +1082,7 @@ def test_profile_with_64_slots_skips_neural_decode(decoder: S3GenDecoder) -> Non
     assert all(audio.numel() == 0 for audio in audios)
 
 
-@pytest.mark.parametrize("variant", ["turbo", "original"])
+@pytest.mark.parametrize("variant", ["original"])
 def test_each_profiles_stage_1_passes_its_startup_budget_check(model_dir: str, variant: str) -> None:
     """Stage 1 refuses at startup a step budget that could split an utterance; each profile's must pass.
 
@@ -1081,3 +1159,48 @@ def test_streaming_batch_preserves_request_state(decoder: S3GenDecoder) -> None:
             if i != 10:
                 assert torch.equal(changed_state.source, state.source)
                 assert torch.equal(changed_state.speech, state.speech)
+
+
+def test_sinusoidal_pos_emb_preserves_fp32_phase_for_bf16_timesteps() -> None:
+    """1000 * t must be computed in FP32 so BF16 timesteps do not introduce phase errors."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.matcha_decoder import SinusoidalPosEmb
+
+    pos_emb = SinusoidalPosEmb(320)
+    t_bf16 = torch.tensor([0.546875], dtype=torch.bfloat16)
+    t_fp32 = t_bf16.float()
+    out_bf16 = pos_emb(t_bf16)
+    out_fp32 = pos_emb(t_fp32)
+    assert out_bf16.dtype == torch.float32
+    assert torch.allclose(out_bf16, out_fp32, atol=1e-6, rtol=0.0)
+
+
+def test_original_cfm_schedule_matches_mu_dtype_quantized_times() -> None:
+    """Original flow computes the cosine schedule in mu.dtype, then promotes to FP32 in solve_euler."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM
+
+    seen_t: list[torch.Tensor] = []
+
+    class _CaptureEstimator(nn.Module):
+        dtype = torch.float32
+
+        def attention_inputs(self, mask, dtype):
+            return {}
+
+        def forward(self, x, mask=None, mu=None, t=None, spks=None, cond=None, r=None):
+            seen_t.append(t.clone())
+            return torch.zeros_like(x)
+
+    cfm = CausalConditionalCFM(estimator=_CaptureEstimator())
+    mu = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    mask = torch.ones(1, 1, 4, dtype=torch.bfloat16)
+    noised = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    spks = torch.zeros(1, 80, dtype=torch.bfloat16)
+    cond = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    cfm(mu, mask, n_timesteps=10, noised_mels=noised, spks=spks, cond=cond, meanflow=False)
+
+    expected = torch.linspace(0, 1, 11, dtype=torch.bfloat16)
+    expected = (1 - torch.cos(expected * 0.5 * torch.pi)).float()
+    assert len(seen_t) == 10
+    assert all(t.dtype == torch.float32 for t in seen_t)
+    actual = torch.stack([t[0] for t in seen_t])
+    assert torch.equal(actual, expected[:-1])

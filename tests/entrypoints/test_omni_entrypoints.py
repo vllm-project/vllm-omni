@@ -21,6 +21,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import StageConfig, StageType
@@ -203,7 +204,7 @@ class FakeAsyncOmniEngine:
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: FakeAsyncOmniEngine) -> None:
     monkeypatch.setattr("vllm_omni.entrypoints.omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
     monkeypatch.setattr("vllm_omni.entrypoints.async_omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
-    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model: model)
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
     # Don't add random UUIDs to requests calling .generate since we usually
     # just want to check for present requests anyway, and would need to just
     # strip the UUID. Explicit checks against the mapping are in tests for
@@ -751,6 +752,28 @@ async def test_async_omni_stops_on_final_stage_finished(monkeypatch: pytest.Monk
         "req-1-stage2-final",
     ]
     assert "req-1" not in app.request_states
+
+
+@pytest.mark.parametrize(
+    ("cli_enabled", "stage_enabled"),
+    [(False, True), (True, False)],
+)
+@pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
+def test_execution_summary_follows_resolved_stage_config(monkeypatch, tmp_path, cli_enabled, stage_enabled, typed):
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META)
+    if typed:
+        engine.stage_configs = StageConfigFactory.create_typed_default_diffusion(
+            str(tmp_path), {"enable_execution_summary": stage_enabled}
+        ).stage_configs
+    else:
+        engine.stage_configs[0].engine_args.enable_execution_summary = stage_enabled
+    _patch_engine(monkeypatch, engine)
+
+    app = AsyncOmni("dummy-model", enable_execution_summary=cli_enabled)
+    try:
+        assert app.enable_execution_summary is stage_enabled
+    finally:
+        app.shutdown()
 
 
 @pytest.mark.asyncio

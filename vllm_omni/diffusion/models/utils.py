@@ -174,10 +174,11 @@ def release_module_parameters_to_meta(module: nn.Module) -> None:
     The module must finish construction first so initialization code and vLLM
     weight-loader metadata follow the ordinary CPU path. ``swap_tensors`` keeps
     each registered Parameter object's identity while dropping only its storage.
-    Persistent buffers intentionally remain materialized.
+    Persistent buffers and optional checkpoint parameters remain materialized
+    so their initialized defaults survive when the checkpoint omits them.
     """
     for param in module.parameters():
-        if param.device.type == "meta":
+        if param.device.type == "meta" or getattr(param, "is_checkpoint_optional", False):
             continue
 
         meta_tensor = torch.empty_like(param, device="meta")
@@ -240,6 +241,20 @@ def create_transformers_model_with_vllm_linears(
     recursive_replace_linear_with_quantization_config(model, quant_config, prefix=prefix, skip_modules=skip_modules)
     init_parameters_preserving_vllm_linear(model, dtype=dtype, device=device)
     return model
+
+
+# Copied from diffusers.pipelines.flux.pipeline_flux.calculate_shift
+def calculate_shift(
+    image_seq_len,
+    base_seq_len: int = 256,
+    max_seq_len: int = 4096,
+    base_shift: float = 0.5,
+    max_shift: float = 1.15,
+):
+    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
+    b = base_shift - m * base_seq_len
+    mu = image_seq_len * m + b
+    return mu
 
 
 def _load_json(model_path: str, filename: str, local_files_only: bool = True) -> dict:
