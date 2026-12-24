@@ -115,9 +115,7 @@ class EncoderProducerMixin:
     """Reusable V1 producer protocol for models served by ``EncoderServer``.
 
     Subclasses call ``_init_encoder_producer()`` in ``__init__`` and implement
-    ``prepare_request()`` and ``dispatch_encoder_work()``. Optional hooks
-    ``can_merge_encoder_work()``, ``retry_encoder_group_individually()``, and
-    ``discard_state()`` control cross-request batch coalescing and cleanup.
+    ``prepare_request()`` and ``dispatch_encoder_work()``.
     """
 
     pending: list[EncoderWork]
@@ -132,28 +130,6 @@ class EncoderProducerMixin:
 
     def dispatch_encoder_work(self, operation: str, payload: Any) -> Any:
         raise NotImplementedError
-
-    def can_merge_encoder_work(self, work: EncoderWork) -> tuple[bool, set[Any]]:
-        """Return ``(compatible, conflict_keys)`` for coalescing adjacent scheduled works."""
-        return False, set()
-
-    def merge_encoder_payloads(self, operation: str, group: list[EncoderWork]) -> Any:
-        return [item for work in group for item in work.payload]
-
-    def split_merged_encoder_outputs(self, operation: str, group: list[EncoderWork], output: Any) -> list[Any]:
-        total = sum(len(work.payload) for work in group)
-        if output is None or len(output) != total:
-            raise ValueError("Encoder returned an incomplete batch")
-        parts = []
-        start = 0
-        for work in group:
-            end = start + len(work.payload)
-            parts.append(output[start:end])
-            start = end
-        return parts
-
-    def retry_encoder_group_individually(self, operation: str) -> bool:
-        return False
 
     def _encoder_hidden_size(self) -> int:
         config = getattr(self, "config", None)
@@ -184,60 +160,25 @@ class EncoderProducerMixin:
     def embed_multimodal(self, *, duplex_slot=None, **kwargs):
         if duplex_slot is None:
             return super().embed_multimodal(**kwargs)  # type: ignore[misc]
-        works = [self.pending[i] for i in duplex_slot.tolist()]
-        if len(works) == 1:
-            return [self._encode_work(works[0])]
-        results: list[torch.Tensor] = []
-        group: list[EncoderWork] = []
-        owners: set[Any] = set()
-        for work in works:
-            compatible, work_owners = self.can_merge_encoder_work(work)
-            if group and (not compatible or work.operation != group[0].operation or owners.intersection(work_owners)):
-                results.extend(self._encode_work_group(group))
-                group.clear()
-                owners.clear()
-            if compatible:
-                group.append(work)
-                owners.update(work_owners)
-            else:
-                results.append(self._encode_work(work))
-        if group:
-            results.extend(self._encode_work_group(group))
-        return results
+        return [self._encode_work(self.pending[i]) for i in duplex_slot.tolist()]
 
-    def _dispatch_work_group(self, group: list[EncoderWork], payload: Any) -> Any:
+    def _dispatch_timed(self, works: list[EncoderWork], operation: str, payload: Any) -> Any:
         """Time the host dispatch once per batch, outside the queue and EC transfer."""
-        operation = group[0].operation
-        if not any(work.spans is not None for work in group):
+        if not any(work.spans is not None for work in works):
             return self.dispatch_encoder_work(operation, payload)
         start = monotonic_ns()
         try:
             return self.dispatch_encoder_work(operation, payload)
         finally:
             end = monotonic_ns()
-            for work in group:
+            for work in works:
                 if work.spans is not None:
                     work.spans.append((start, end))
-
-    def _encode_work_group(self, group: list[EncoderWork]) -> list[torch.Tensor]:
-        """Run compatible slots once, keeping the EC descriptor private to each request."""
-        if len(group) == 1:
-            return [self._encode_work(group[0])]
-        operation = group[0].operation
-        payload = self.merge_encoder_payloads(operation, group)
-        try:
-            output = self._dispatch_work_group(group, payload)
-            parts = self.split_merged_encoder_outputs(operation, group, output)
-        except Exception as exc:  # noqa: BLE001
-            if self.retry_encoder_group_individually(operation):
-                return [self._encode_work(work) for work in group]
-            return [self._failed_work(work, exc) for work in group]
-        return [self._encode_work(work, part) for work, part in zip(group, parts, strict=True)]
 
     def _encode_work(self, work: EncoderWork, output: Any = None) -> torch.Tensor:
         try:
             if output is None:
-                output = self._dispatch_work_group([work], work.payload)
+                output = self._dispatch_timed([work], work.operation, work.payload)
             packed, layout, rows = pack_embeddings(output)
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
@@ -619,15 +560,10 @@ def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
         architectures = getattr(hf_config, "architectures", None) or []
         outer_cls = _load_registered_model_cls(ModelRegistry, architectures)
         spec = resolve_external_encoder_spec(outer_cls, args.model_stage)
-        if spec.model_arch:
-            target_cls = _load_registered_model_cls(ModelRegistry, [spec.model_arch])
-        else:
-            target_cls = outer_cls
+        target_cls = _load_registered_model_cls(ModelRegistry, [spec.model_arch]) if spec.model_arch else outer_cls
     producer_cls = make_generic_encoder_producer(target_cls, spec)
     ModelRegistry.register_model(producer_cls.__name__, producer_cls)
-    overrides: dict[str, Any] = {}
-    if spec.enforce_eager:
-        overrides["enforce_eager"] = True
+    overrides: dict[str, Any] = {"enforce_eager": True}
     if spec.limit_mm_per_prompt is not None:
         overrides["limit_mm_per_prompt"] = dict(spec.limit_mm_per_prompt)
     engine_args = build_encoder_engine_args(

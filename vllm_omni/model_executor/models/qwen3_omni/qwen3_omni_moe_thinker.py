@@ -1256,7 +1256,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
-        from vllm_omni.distributed.ec_transfer.stateless import uses_external_encoder
+        from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
 
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
@@ -2001,12 +2001,7 @@ def _qwen3_external_encoder_spec():
         model_stage="thinker",
         weight_prefixes=("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."),
         cpu_metadata_keys=("image_grid_thw", "video_grid_thw", "audio_feature_lengths"),
-        ipc_tensor_keys={"image": ("pixel_values",), "video": ("pixel_values_videos",)},
-        modality_kwargs={
-            "image": ("pixel_values", "image_embeds", "image_grid_thw"),
-            "video": ("pixel_values_videos", "video_embeds", "video_grid_thw", "second_per_grid_ts"),
-            "audio": ("input_audio_features", "audio_feature_lengths", "feature_attention_mask"),
-        },
+        ipc_tensor_keys=("pixel_values", "pixel_values_videos"),
         # DeepStack vision embeddings are 4x wider than text hidden_size (8192 * bf16 = 16 KiB/token).
         ipc_buffer_bytes=64 * 1024 * 1024,
         default_prefetch_batch_tokens=3584,

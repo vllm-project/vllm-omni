@@ -132,7 +132,7 @@ class MiniCPMODuplexEncoder(EncoderProducerMixin, MiniCPMO45OmniLLMForConditiona
     def dispatch_encoder_work(self, operation: str, payload):
         return self.runtime.dispatch(operation, payload)
 
-    def can_merge_encoder_work(self, work: EncoderWork) -> tuple[bool, set]:
+    def _can_merge_work(self, work: EncoderWork) -> tuple[bool, set]:
         if work.operation == "vision":
             return bool(self.runtime.thinker.vision_packed_encode), set()
         if work.operation == "audio":
@@ -146,8 +146,50 @@ class MiniCPMODuplexEncoder(EncoderProducerMixin, MiniCPMO45OmniLLMForConditiona
             return compatible, owners
         return False, set()
 
-    def retry_encoder_group_individually(self, operation: str) -> bool:
-        return operation == "vision"
+    def _encode_group(self, group: list[EncoderWork]) -> list[torch.Tensor]:
+        if len(group) == 1:
+            return [self._encode_work(group[0])]
+        operation = group[0].operation
+        payload = [item for work in group for item in work.payload]
+        try:
+            output = self._dispatch_timed(group, operation, payload)
+            if output is None or len(output) != len(payload):
+                raise ValueError("Encoder returned an incomplete batch")
+        except Exception as exc:  # noqa: BLE001
+            if operation == "vision":
+                return [self._encode_work(work) for work in group]
+            return [self._failed_work(work, exc) for work in group]
+        parts = []
+        start = 0
+        for work in group:
+            end = start + len(work.payload)
+            parts.append(self._encode_work(work, output[start:end]))
+            start = end
+        return parts
+
+    def embed_multimodal(self, *, duplex_slot=None, **kwargs):
+        if duplex_slot is None:
+            return super().embed_multimodal(**kwargs)
+        works = [self.pending[i] for i in duplex_slot.tolist()]
+        if len(works) == 1:
+            return [self._encode_work(works[0])]
+        results: list[torch.Tensor] = []
+        group: list[EncoderWork] = []
+        owners: set = set()
+        for work in works:
+            compatible, work_owners = self._can_merge_work(work)
+            if group and (not compatible or work.operation != group[0].operation or owners.intersection(work_owners)):
+                results.extend(self._encode_group(group))
+                group.clear()
+                owners.clear()
+            if compatible:
+                group.append(work)
+                owners.update(work_owners)
+            else:
+                results.append(self._encode_work(work))
+        if group:
+            results.extend(self._encode_group(group))
+        return results
 
 
 def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:

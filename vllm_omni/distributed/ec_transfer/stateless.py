@@ -5,10 +5,8 @@
 from __future__ import annotations
 
 import inspect
-import math
 import weakref
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -18,92 +16,114 @@ from torch.utils._pytree import tree_map_only
 
 from .client import (
     EncoderClient,
+    parse_encoder_int,
+    parse_encoder_number,
     parse_encoder_rpc_timeout,
     parse_external_encoder_settings,
+    resolve_tp_group,
+    uses_external_encoder,
 )
 from .prefetch import ExternalMMFeaturePrefetcher
 from .server import EncoderProducerMixin, EncoderWork
-from .transport import (
-    DICT_IPC_SUFFIX,
-    IPC_BUFFER_BYTES,
-    IpcInputs,
-    prepare_dict_ipc,
-    unpack_dict_ipc,
-)
+from .transport import IPC_BUFFER_BYTES, IpcInputs, mapped_tensors
 
+_SERVER_MODULE = "vllm_omni.distributed.ec_transfer.server"
+_DICT_IPC_SUFFIX = "__dict_ipc"
+_AUTO_IPC_MIN_BYTES = 64 * 1024
 _DEFAULT_TOKEN_BUDGET = 32768
 _DEFAULT_GPU_MEMORY_UTILIZATION = 0.08
 _DEFAULT_PREFETCH_BATCH_TOKENS = 2048
 _DEFAULT_DEFER_SECONDS = 0.080
 
+__all__ = [
+    "ExternalEncoderSpec",
+    "StatelessEncoderClient",
+    "make_generic_encoder_producer",
+    "prepare_dict_ipc",
+    "resolve_external_encoder_spec",
+    "unpack_dict_ipc",
+    "uses_external_encoder",
+]
+
 
 @dataclass(frozen=True)
 class ExternalEncoderSpec:
-    """Declarative specification for offloading a stateless ``SupportsMultiModal`` model's encoders.
-
-    Models using standard vLLM ``Request.mm_features`` only need to declare an
-    instance of this spec (or omit it to use defaults) and skip instantiating
-    their encoder towers when ``uses_external_encoder(vllm_config)`` is true.
-    """
+    """Declarative specification for offloading a stateless ``SupportsMultiModal`` model's encoders."""
 
     model_arch: str | None = None
     model_stage: str | None = None
-    module: str = "vllm_omni.distributed.ec_transfer.server"
     weight_prefixes: tuple[str, ...] = ()
     cpu_metadata_keys: tuple[str, ...] = ()
-    ipc_tensor_keys: dict[str, tuple[str, ...]] | None = None
-    modality_kwargs: dict[str, tuple[str, ...]] | None = None
+    ipc_tensor_keys: tuple[str, ...] = ()
     ipc_buffer_bytes: int = IPC_BUFFER_BYTES
-    default_token_budget: int = _DEFAULT_TOKEN_BUDGET
-    default_gpu_memory_utilization: float = _DEFAULT_GPU_MEMORY_UTILIZATION
     default_prefetch_batch_tokens: int = _DEFAULT_PREFETCH_BATCH_TOKENS
-    default_defer_seconds: float = _DEFAULT_DEFER_SECONDS
     limit_mm_per_prompt: dict[str, int] | None = None
-    enforce_eager: bool = True
-
-
-def uses_external_encoder(vllm_config: Any, *, encoder_only: bool = False) -> bool:
-    """Return True when *vllm_config* enables an external encoder for this consumer stage."""
-    if encoder_only:
-        return False
-    encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
-    enabled = encoder_config is not None or bool(encoder_endpoints)
-    if enabled:
-        from vllm_omni.platforms import current_omni_platform
-
-        if not current_omni_platform.is_cuda():
-            raise ValueError("An independent encoder engine requires a CUDA consumer stage")
-    return enabled
 
 
 def resolve_external_encoder_spec(model_or_cls: Any, model_stage: str | None = None) -> ExternalEncoderSpec:
     """Resolve a model's declarative ``ExternalEncoderSpec`` (falling back to defaults)."""
-    getter = getattr(model_or_cls, "get_external_encoder_spec", None)
-    if callable(getter):
-        spec = getter(model_stage)
-        if spec is not None:
+    for target in (model_or_cls, getattr(model_or_cls, "model", None)):
+        if target is None:
+            continue
+        getter = getattr(target, "get_external_encoder_spec", None)
+        if callable(getter):
+            spec = getter(model_stage)
+            if spec is not None:
+                return spec
+        spec = getattr(target, "external_encoder_spec", None)
+        if isinstance(spec, ExternalEncoderSpec):
             return spec
-    spec = getattr(model_or_cls, "external_encoder_spec", None)
-    if isinstance(spec, ExternalEncoderSpec):
-        return spec
-    inner = getattr(model_or_cls, "model", None)
-    if inner is not None and inner is not model_or_cls:
-        return resolve_external_encoder_spec(inner, model_stage)
     return ExternalEncoderSpec(model_stage=model_stage)
 
 
-def _parse_defer_seconds(additional_config: Mapping[str, Any] | None, default: float) -> float:
-    raw = (additional_config or {}).get("duplex_encoder_defer_seconds", default)
-    if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0:
-        raise ValueError("duplex_encoder_defer_seconds must be a finite non-negative number")
-    return float(raw)
+def prepare_dict_ipc(
+    operation: str,
+    payload: Any,
+    *,
+    tensor_keys: Sequence[str] = (),
+    min_bytes: int = _AUTO_IPC_MIN_BYTES,
+) -> IpcInputs | None:
+    """Stage CPU tensors from a mapping (or ``(mapping, *extra)``) into a CUDA IPC slot."""
+    extra: tuple[Any, ...] = ()
+    mapping = payload
+    if isinstance(payload, (tuple, list)) and payload and isinstance(payload[0], dict):
+        mapping, extra = payload[0], tuple(payload[1:])
+    if not isinstance(mapping, dict):
+        return None
+    if tensor_keys:
+        candidates = [
+            (k, val)
+            for k in tensor_keys
+            if isinstance((val := mapping.get(k)), torch.Tensor) and val.device.type == "cpu"
+        ]
+    else:
+        candidates = [
+            (k, val)
+            for k, val in mapping.items()
+            if isinstance(val, torch.Tensor) and val.device.type == "cpu" and val.nbytes >= min_bytes
+        ]
+    if not candidates:
+        return None
+    target_dtype = candidates[0][1].dtype if tensor_keys else max(candidates, key=lambda item: item[1].nbytes)[1].dtype
+    selected = [(k, t) for k, t in candidates if t.dtype == target_dtype]
+    staged_keys = tuple(k for k, _ in selected)
+    staged_set = set(staged_keys)
+    rest = {k: v for k, v in mapping.items() if k not in staged_set}
+    return IpcInputs(f"{operation}{_DICT_IPC_SUFFIX}", [t for _, t in selected], (staged_keys, rest, *extra))
 
 
-def _parse_prefetch_batch_tokens(additional_config: Mapping[str, Any] | None, default: int) -> int:
-    raw = (additional_config or {}).get("duplex_encoder_prefetch_batch_tokens", default)
-    if type(raw) is not int or raw <= 0:
-        raise ValueError("duplex_encoder_prefetch_batch_tokens must be a positive integer")
-    return raw
+def unpack_dict_ipc(
+    operation: str,
+    descriptor: tuple[Any, ...],
+    buffer: torch.Tensor,
+) -> tuple[str, dict[str, Any], tuple[Any, ...]]:
+    """Reconstruct a mapping staged by ``prepare_dict_ipc()`` from the mapped IPC buffer."""
+    base_op = operation.removesuffix(_DICT_IPC_SUFFIX)
+    dtype, shapes, staged_keys, rest, *extra = descriptor
+    restored = dict(rest)
+    for key, tensor in zip(staged_keys, mapped_tensors(dtype, shapes, buffer), strict=True):
+        restored[key] = tensor
+    return base_op, restored, tuple(extra)
 
 
 def _encode_mm_inputs_via_client(
@@ -119,8 +139,7 @@ def _encode_mm_inputs_via_client(
         lambda t: t.detach().cpu() if t.device.type != "cpu" else t,
         mm_kwargs,
     )
-    outputs = client.call_stateless(modality, (cpu_kwargs, num_tokens), early=early)
-    return tuple(outputs)
+    return tuple(client.call_stateless(modality, (cpu_kwargs, num_tokens), early=early))
 
 
 def _managed_encoder_options(
@@ -132,41 +151,19 @@ def _managed_encoder_options(
     if "max_num_batched_tokens" not in options:
         sched = getattr(vllm_config, "scheduler_config", None)
         options["max_num_batched_tokens"] = max(
-            spec.default_token_budget,
-            int(getattr(sched, "max_num_batched_tokens", spec.default_token_budget)),
+            _DEFAULT_TOKEN_BUDGET,
+            int(getattr(sched, "max_num_batched_tokens", _DEFAULT_TOKEN_BUDGET)),
         )
-    if "gpu_memory_utilization" not in options:
-        options["gpu_memory_utilization"] = spec.default_gpu_memory_utilization
-    if spec.module == "vllm_omni.distributed.ec_transfer.server":
-        if spec.model_arch is not None:
-            options.setdefault("target_arch", spec.model_arch)
-        if spec.model_stage is not None:
-            options.setdefault("model_stage", spec.model_stage)
+    options.setdefault("gpu_memory_utilization", _DEFAULT_GPU_MEMORY_UTILIZATION)
+    if spec.model_arch is not None:
+        options.setdefault("target_arch", spec.model_arch)
+    if spec.model_stage is not None:
+        options.setdefault("model_stage", spec.model_stage)
     return options
 
 
-class _DictIpcPreparers(Mapping[str, Callable[[Any], IpcInputs]]):
-    """Build dict-tensor CUDA IPC preparers on demand for every modality."""
-
-    def __init__(self, tensor_keys: Mapping[str, tuple[str, ...]] | None = None) -> None:
-        self._tensor_keys = None if tensor_keys is None else dict(tensor_keys)
-
-    def __getitem__(self, operation: str) -> Callable[[Any], IpcInputs]:
-        if self._tensor_keys is None:
-            return partial(prepare_dict_ipc, operation)
-        if operation not in self._tensor_keys:
-            raise KeyError(operation)
-        return partial(prepare_dict_ipc, operation, tensor_keys=self._tensor_keys[operation])
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._tensor_keys or ())
-
-    def __len__(self) -> int:
-        return len(self._tensor_keys or ())
-
-
 class StatelessEncoderClient:
-    """Generic consumer adapter bridging any stateless ``SupportsMultiModal`` model to ``EncoderClient``."""
+    """Generic consumer adapter bridging a stateless ``SupportsMultiModal`` model to ``EncoderClient``."""
 
     def __init__(
         self,
@@ -185,42 +182,41 @@ class StatelessEncoderClient:
         self.device = torch.device(device)
         extra = getattr(vllm_config, "additional_config", None) or {}
         timeout_s = parse_encoder_rpc_timeout(extra)
-        self.input_defer_seconds = _parse_defer_seconds(extra, spec.default_defer_seconds)
-        tp_group = None
-        if getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1) > 1:
-            from vllm.distributed import get_tp_group
-
-            tp_group = get_tp_group()
+        self.input_defer_seconds = parse_encoder_number(
+            extra, "duplex_encoder_defer_seconds", _DEFAULT_DEFER_SECONDS, allow_zero=True
+        )
+        tp_group = resolve_tp_group(vllm_config)
         enable_prefetch = tp_group is None and bool(extra.get("duplex_encoder_prefetch", True))
         self.prefetcher: ExternalMMFeaturePrefetcher | None = None
-        with ExitStack() as resources:
-            client = EncoderClient(
-                vllm_config.model_config,
-                encoder_endpoints,
-                module=spec.module,
-                options={} if encoder_endpoints else _managed_encoder_options(vllm_config, encoder_config or {}, spec),
-                device=self.device,
-                timeout_s=timeout_s,
-                background=enable_prefetch,
-                tp_group=tp_group,
-                ipc_preparers=_DictIpcPreparers(spec.ipc_tensor_keys),
-                ipc_buffer_bytes=spec.ipc_buffer_bytes,
-            )
-            self._client = client
-            resources.callback(client.close)
+        client = EncoderClient(
+            vllm_config.model_config,
+            encoder_endpoints,
+            module=_SERVER_MODULE,
+            options={} if encoder_endpoints else _managed_encoder_options(vllm_config, encoder_config or {}, spec),
+            device=self.device,
+            timeout_s=timeout_s,
+            background=enable_prefetch,
+            tp_group=tp_group,
+            prepare_ipc=partial(prepare_dict_ipc, tensor_keys=spec.ipc_tensor_keys),
+            ipc_buffer_bytes=spec.ipc_buffer_bytes,
+        )
+        self._client = client
+        try:
             if enable_prefetch and client.early:
-                max_batch_tokens = _parse_prefetch_batch_tokens(extra, spec.default_prefetch_batch_tokens)
+                max_batch_tokens = parse_encoder_int(
+                    extra, "duplex_encoder_prefetch_batch_tokens", spec.default_prefetch_batch_tokens
+                )
                 # Capture only the underlying client so the finalizer never retains ``self``.
                 self.prefetcher = ExternalMMFeaturePrefetcher(
                     partial(_encode_mm_inputs_via_client, client, early=True),
                     self.device,
                     max_tokens_per_batch=max_batch_tokens,
-                    thread_name_prefix="ec-mm-prefetch",
                 )
-                resources.callback(self.prefetcher.close)
-            # Interrupt blocked RPCs before joining prefetch threads and freeing IPC buffers.
-            resources.callback(client.interrupt)
-            self._finalize = weakref.finalize(self, resources.pop_all().close)
+                client.register_teardown(self.prefetcher.close)
+        except Exception:
+            client.close()
+            raise
+        self._finalize = weakref.finalize(self, client.close)
 
     def close(self) -> None:
         self._finalize()
@@ -243,26 +239,7 @@ class StatelessEncoderClient:
         return _encode_mm_inputs_via_client(self._client, modality, mm_kwargs, num_tokens=num_tokens, early=early)
 
     def embed_multimodal(self, **kwargs: Any) -> tuple[torch.Tensor, ...]:
-        if not kwargs:
-            return ()
-        modality_kwargs = self.spec.modality_kwargs
-        if not modality_kwargs:
-            return self.encode_mm_inputs("multimodal", dict(kwargs))
-        key_to_modality: dict[str, str] = {}
-        for modality, keys in modality_kwargs.items():
-            for key in keys:
-                key_to_modality.setdefault(key, modality)
-        outputs: tuple[torch.Tensor, ...] = ()
-        seen: set[str] = set()
-        for key in kwargs:
-            resolved = key_to_modality.get(key)
-            if resolved is None or resolved in seen:
-                continue
-            seen.add(resolved)
-            sub = {k: kwargs[k] for k in modality_kwargs[resolved] if k in kwargs}
-            if sub:
-                outputs += self.encode_mm_inputs(resolved, sub)
-        return outputs
+        return self.encode_mm_inputs("multimodal", dict(kwargs)) if kwargs else ()
 
 
 def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSpec) -> type[Any]:
@@ -289,7 +266,7 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
 
         def prepare_request(self, work: EncoderWork, index: int, budget: int):
             num_tokens: int | None = None
-            if work.operation.endswith(DICT_IPC_SUFFIX) and work.slot is not None:
+            if work.operation.endswith(_DICT_IPC_SUFFIX) and work.slot is not None:
                 work.operation, work.payload, extra = unpack_dict_ipc(work.operation, work.payload, work.slot.buffer)
                 if extra and type(extra[0]) is int:
                     num_tokens = extra[0]

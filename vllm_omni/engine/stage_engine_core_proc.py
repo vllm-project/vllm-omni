@@ -14,7 +14,6 @@ import contextlib
 import math
 import os
 import signal
-from collections.abc import Callable
 from typing import Any
 
 import msgspec
@@ -40,6 +39,7 @@ from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_init_utils import (
+    adapt_request_input_ready,
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
@@ -166,27 +166,6 @@ def _extend_handshake_timeout(timeout_s: float) -> None:
         _vllm_engine_core_module.HANDSHAKE_TIMEOUT_MINS = minutes
 
 
-def _adapt_request_input_ready(
-    input_ready: Callable[[str, dict[str, Any]], bool] | None,
-    request_input_ready: Callable[[Any], bool] | None,
-) -> Callable[[Any], bool] | None:
-    """Adapt optional buffer-level and request-level readiness hooks to one request callback."""
-    has_buffer = callable(input_ready)
-    has_request = callable(request_input_ready)
-    if not has_buffer and not has_request:
-        return None
-    if has_request and not has_buffer:
-        return request_input_ready
-
-    def _check_buffer(request: Any) -> bool:
-        buffer = getattr(request, "model_intermediate_buffer", None)
-        return not isinstance(buffer, dict) or input_ready(request.request_id, buffer)  # type: ignore[misc]
-
-    if not has_request:
-        return _check_buffer
-    return lambda request: request_input_ready(request) and _check_buffer(request)  # type: ignore[misc]
-
-
 class StageEngineCoreProc(EngineCoreProc):
     """Stage-specific engine core process for vLLM-Omni.
 
@@ -212,7 +191,7 @@ class StageEngineCoreProc(EngineCoreProc):
             self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or (
                 None if ext_client is None else ext_client.early_request_prefetch
             )
-            ready_hook = _adapt_request_input_ready(
+            ready_hook = adapt_request_input_ready(
                 getattr(model, "input_ready", None),
                 getattr(model, "request_input_ready", None)
                 or (None if ext_client is None else ext_client.request_input_ready),

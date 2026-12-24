@@ -24,7 +24,6 @@ from vllm_omni.distributed.ec_transfer import server as ec_server
 from vllm_omni.distributed.ec_transfer.client import EncoderClient
 from vllm_omni.distributed.ec_transfer.client import connect_encoder as _connect
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.distributed.ec_transfer.prefetch import PendingItem
 from vllm_omni.distributed.ec_transfer.server import EncoderConnection as _Connection
 from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector
 from vllm_omni.distributed.ec_transfer.server import EncoderServer as _EncoderServer
@@ -54,6 +53,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     ExternalEncoderRuntime,
     _encoder_options,
     _Endpoint,
+    _PendingVision,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
@@ -487,7 +487,7 @@ def _managed_runtime(monkeypatch, *, config=None, device="cpu", connect=None, op
 def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, explicit_ec):
     events: list[str] = []
 
-    def open_slot(resources, device, exchange):
+    def open_slot(resources, device, exchange, *, buffer_bytes=None):
         resources.callback(events.append, "free")
         return object()
 
@@ -514,6 +514,8 @@ def _stub_client(endpoints=None):
     client._stateless_cursor = 0
     client._prefetch_cursor = 0
     client._resources = ExitStack()
+    client._teardowns = []
+    client._closed = False
     return client
 
 
@@ -690,8 +692,8 @@ def test_pending_audio_is_never_replayed(pipeline, case):
 def test_failed_vision_after_pipelined_audio_ends_request(pipeline, failed_vision):
     runtime, state, buffer, waveform = pipeline
     buffer["duplex"]["payload"]["video_frames"] = ["frame"]
-    future: Future[list[PendingItem]] = Future()
-    frame = PendingItem({}, Event())
+    future: Future[list[_PendingVision]] = Future()
+    frame = _PendingVision({}, Event())
     future.set_result([frame])
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
     runtime._call = Mock(return_value=[torch.ones(1, 2)])
@@ -769,7 +771,7 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     # First audio chunk stays on foreground even while early vision runs.
     state.audio_encoder_chunk_idx = 0
     first_future: Future = Future()
-    first_frame = PendingItem({}, Event())
+    first_frame = _PendingVision({}, Event())
     first_future.set_result([first_frame])
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), first_future, Event())
     assert not runtime.input_ready("request", buffer)
@@ -781,7 +783,7 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     future: Future = Future()
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
     assert not runtime.input_ready("request", buffer)
-    frame = PendingItem({}, Event(), ready=Mock())
+    frame = _PendingVision({}, Event(), ready=Mock())
     future.set_result([frame])
     assert not runtime.input_ready("request", buffer)
     assert len(runtime._queued_audio) == 1
@@ -926,7 +928,7 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
         peers.append(peer)
         return _Channel(local_sock, str(tmp_path)), True
 
-    def open_slot(resources, device, exchange):
+    def open_slot(resources, device, exchange, *, buffer_bytes=None):
         resources.callback(events.append, "free")
         return None
 

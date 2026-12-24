@@ -3,9 +3,8 @@
 
 import socket
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from threading import Event, RLock
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -18,17 +17,17 @@ from vllm_omni.distributed.ec_transfer import transport as ec_transport
 from vllm_omni.distributed.ec_transfer.client import (
     EncoderClient,
     EncoderEndpoint,
-    StatefulEncoderEndpoint,
     client_safe_error,
-    create_replica_executor,
     launch_local_encoder,
+    parse_encoder_int,
+    parse_encoder_number,
     parse_encoder_rpc_timeout,
     parse_external_encoder_settings,
+    uses_external_encoder,
     validate_encoder_config,
-    validate_encoder_endpoints,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.distributed.ec_transfer.transport import send_message
+from vllm_omni.distributed.ec_transfer.transport import IPC_BUFFER_BYTES, send_message
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -43,6 +42,8 @@ def _make_client(endpoints, *, tp_group=None):
     client._stateless_cursor = 0
     client._prefetch_cursor = 0
     client._resources = ExitStack()
+    client._teardowns = []
+    client._closed = False
     return client
 
 
@@ -67,18 +68,29 @@ def test_validate_encoder_config_rejects_invalid_options(config):
         validate_encoder_config(config, key="custom_encoder_config")
 
 
-@pytest.mark.parametrize("timeout_s", [0, -1, True, "10", float("nan"), float("inf")])
-def test_parse_encoder_rpc_timeout_rejects_invalid_values(timeout_s):
-    with pytest.raises(ValueError, match="duplex_encoder_rpc_timeout_s"):
-        parse_encoder_rpc_timeout({"duplex_encoder_rpc_timeout_s": timeout_s})
+def test_parse_encoder_settings_and_numeric_options(monkeypatch):
+    for bad_timeout in (0, -1, True, "10", float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="duplex_encoder_rpc_timeout_s"):
+            parse_encoder_rpc_timeout({"duplex_encoder_rpc_timeout_s": bad_timeout})
+    assert parse_encoder_number({"defer": 0}, "defer", 0.08, allow_zero=True) == 0.0
+    with pytest.raises(ValueError, match="non-negative"):
+        parse_encoder_number({"defer": -0.1}, "defer", 0.08, allow_zero=True)
+    for bad_int in (0, -1, True, "3584"):
+        with pytest.raises(ValueError, match="batch_tokens"):
+            parse_encoder_int({"batch_tokens": bad_int}, "batch_tokens", 2048)
 
-
-def test_validate_encoder_endpoints_and_parse_settings():
-    assert validate_encoder_endpoints(None) == ()
-    assert validate_encoder_endpoints(["/run/e0.sock", "/run/e1.sock"]) == ("/run/e0.sock", "/run/e1.sock")
+    vc_ok = SimpleNamespace(
+        additional_config={"duplex_encoder_endpoints": ["/run/e0.sock", "/run/e1.sock"]},
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    assert parse_external_encoder_settings(vc_ok) == (None, ("/run/e0.sock", "/run/e1.sock"))
     for bad in ("/run/e.sock", [], ["relative.sock"], ["/run/e.sock", "/run/e.sock"]):
+        vc_bad = SimpleNamespace(
+            additional_config={"duplex_encoder_endpoints": bad},
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        )
         with pytest.raises(ValueError, match="distinct absolute"):
-            validate_encoder_endpoints(bad)
+            parse_external_encoder_settings(vc_bad)
 
     vc_conflict = SimpleNamespace(
         additional_config={"duplex_encoder_config": {}, "duplex_encoder_endpoints": ["/run/e.sock"]},
@@ -87,44 +99,10 @@ def test_validate_encoder_endpoints_and_parse_settings():
     with pytest.raises(ValueError, match="single-rank Thinker"):
         parse_external_encoder_settings(vc_conflict)
 
-
-def test_stateful_encoder_endpoint_requires_explicit_operation_and_filters_stale_continuations():
-    # Base StatefulEncoderEndpoint carries no model-specific operation default.
-    base = StatefulEncoderEndpoint.__new__(StatefulEncoderEndpoint)
-    base.lock = RLock()
-    base.closed = False
-    base.channel = Mock(slot=None)
-    base._sessions = set()
-    base.channel.call.return_value = ["passed-through"]
-    assert base.stateful_operation is None
-    assert base.call("audio", [("s2", 1, {})]) == ["passed-through"]
-
-    class StreamEndpoint(StatefulEncoderEndpoint):
-        stateful_operation = "stream"
-
-    ep = StreamEndpoint.__new__(StreamEndpoint)
-    ep.lock = RLock()
-    ep.closed = False
-    ep.channel = Mock(slot=None)
-    ep._sessions = set()
-    ep.channel.call.side_effect = lambda op, units: [torch.full((1, 2), float(idx)) for _, idx, _ in units]
-
-    # Fresh chunk 0 establishes session "s1"; stale continuation for unknown "s2" fails locally.
-    out = ep.call("stream", [("s1", 0, {}), ("s2", 1, {})])
-    assert torch.is_tensor(out[0])
-    assert isinstance(out[1], EncoderRequestError)
-    assert ep._sessions == {"s1"}
-    assert ep.channel.call.call_args.args == ("stream", [("s1", 0, {})])
-
-    # Continuation for established "s1" reaches the channel.
-    out2 = ep.call("stream", [("s1", 1, {})])
-    assert torch.is_tensor(out2[0])
-
-    # Explicit release clears session tracking so subsequent continuation fails locally.
-    ep.release("s1")
-    assert "s1" not in ep._sessions
-    out3 = ep.call("stream", [("s1", 2, {})])
-    assert len(out3) == 1 and isinstance(out3[0], EncoderRequestError)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_cuda", lambda: False)
+    assert uses_external_encoder(vc_ok, encoder_only=True) is False
+    with pytest.raises(ValueError, match="CUDA consumer stage"):
+        uses_external_encoder(vc_ok)
 
 
 def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_errors(monkeypatch):
@@ -215,79 +193,6 @@ def test_stateless_failover_skips_cooled_down_replica_until_cooldown_expires(mon
         client.close()
 
 
-def test_map_by_owner_fans_out_concurrently_isolates_errors_and_sets_cuda_affinity(monkeypatch):
-    seen_kwargs: list[dict] = []
-    real_executor = ThreadPoolExecutor
-
-    def spy_executor(*args, **kwargs):
-        seen_kwargs.append(kwargs)
-        return real_executor(*args, **kwargs)
-
-    monkeypatch.setattr(ec_client, "ThreadPoolExecutor", spy_executor)
-    with create_replica_executor("cuda:1", 2, thread_name_prefix="test-replica") as executor:
-        assert seen_kwargs == [
-            {
-                "max_workers": 2,
-                "thread_name_prefix": "test-replica",
-                "initializer": torch.accelerator.set_device_index,
-                "initargs": (1,),
-            }
-        ]
-        assert executor is not None
-
-    entered = [Event(), Event()]
-    client = _make_client([Mock(), Mock()])
-
-    def worker(group):
-        owner = EncoderClient.owner_index(group[0], 2)
-        entered[owner].set()
-        assert entered[1 - owner].wait(timeout=5), "replicas should execute concurrently"
-        if owner == 0:
-            raise EncoderRequestError("replica 0 failed")
-        return [item * 10 for item in group]
-
-    failed_indices: list[tuple[list[int], str]] = []
-    with create_replica_executor("cpu", 2, thread_name_prefix="test-cpu") as executor:
-        out = client.map_by_owner(
-            [2, 1, 3],
-            lambda sid: sid,
-            worker,
-            executor=executor,
-            on_error=lambda idxs, exc: failed_indices.append((idxs, str(exc))),
-        )
-    assert out == [None, 10, 30]
-    assert failed_indices == [([0], "replica 0 failed")]
-
-    # Single-group / single-replica path invokes on_error consistently instead of raising.
-    single_failed: list[tuple[list[int], str]] = []
-    single_client = _make_client([Mock()])
-    single_out = single_client.map_by_owner(
-        [10, 20],
-        lambda sid: sid,
-        Mock(side_effect=EncoderRequestError("single failed")),
-        on_error=lambda idxs, exc: single_failed.append((idxs, str(exc))),
-    )
-    assert single_out == [None, None]
-    assert single_failed == [([0, 1], "single failed")]
-
-    # Raising on_error=None waits for sibling futures before returning to the caller.
-    started_other, finished_other = Event(), Event()
-
-    def failing_pair(group):
-        owner = EncoderClient.owner_index(group[0], 2)
-        if owner == 0:
-            assert started_other.wait(timeout=5)
-            raise EncoderRequestError("boom")
-        started_other.set()
-        finished_other.set()
-        return [item for item in group]
-
-    with create_replica_executor("cpu", 2, thread_name_prefix="test-wait") as executor:
-        with pytest.raises(EncoderRequestError, match="boom"):
-            client.map_by_owner([2, 1], lambda sid: sid, failing_pair, executor=executor)
-    assert finished_other.is_set()
-
-
 @pytest.mark.parametrize("failure", ["event", "stream", "eof"])
 def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
     events: list[object] = []
@@ -304,7 +209,7 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
         return channel, True
 
     @contextmanager
-    def buffer(device):
+    def buffer(device, *, size_bytes=IPC_BUFFER_BYTES):
         try:
             yield object(), b"export"
         finally:
@@ -322,7 +227,7 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
     with ExitStack() as exported:
         endpoint = EncoderEndpoint("/local", None)
         endpoint.enable_ipc(exported, torch.device("cpu"))
-        first.exchange.assert_called_once_with(("open_ipc", (b"export", b"owner-event")))
+        first.exchange.assert_called_once_with(("open_ipc", (b"export", b"owner-event", IPC_BUFFER_BYTES)))
         assert events == [first]
         assert endpoint.channel is second and second.slot is None
         endpoint.call("dense", [])
@@ -341,7 +246,7 @@ def test_managed_endpoint_reconnect_restores_ipc_once_then_warns_on_host_ec(monk
     slots = [object(), object()]
     open_calls: list[object] = []
 
-    def open_slot(resources, device, exchange):
+    def open_slot(resources, device, exchange, *, buffer_bytes=IPC_BUFFER_BYTES):
         slot = slots[len(open_calls)]
         open_calls.append(slot)
         return slot
@@ -371,12 +276,21 @@ def test_managed_endpoint_reconnect_restores_ipc_once_then_warns_on_host_ec(monk
         assert endpoint.channel is None
 
 
-def test_route_stateless_early_falls_back_when_background_disabled_and_endpoint_release():
+def test_route_stateless_early_fallback_release_and_teardown_order():
+    events: list[str] = []
     main = Mock()
     main.call.return_value = "from-main"
+    main.interrupt.side_effect = lambda: events.append("interrupt")
     client = _make_client([main])
+    client._resources.callback(events.append, "resources")
+    client.register_teardown(lambda: events.append("first_worker"))
+    client.register_teardown(lambda: events.append("second_worker"))
     assert client.call_stateless("dense", [], early=True) == "from-main"
     main.call.assert_called_once_with("dense", [])
+
+    client.close()
+    client.close()  # idempotent
+    assert events == ["interrupt", "second_worker", "first_worker", "resources"]
 
     empty = _make_client([])
     with pytest.raises(RuntimeError, match="No encoder endpoints"):

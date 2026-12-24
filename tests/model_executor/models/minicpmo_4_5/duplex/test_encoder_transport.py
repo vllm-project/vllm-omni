@@ -14,7 +14,6 @@ import torch
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.prefetch import AsyncStreamBatcher
 from vllm_omni.distributed.ec_transfer.transport import (
     EncoderChannel,
     pack_embeddings,
@@ -22,7 +21,10 @@ from vllm_omni.distributed.ec_transfer.transport import (
     send_message,
     stage_tensors,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
+    ExternalEncoderRuntime,
+    _VisionBatcher,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import _ProducerRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_inputs import _mapped_vision_inputs, vision_inputs
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
@@ -138,9 +140,8 @@ def early_vision(monkeypatch):
     runtime._vision_prefetch_chunk_size = lambda: 3
     runtime._prepare_vision_payload = list
     runtime._encode_frames = Mock()
-    batcher: AsyncStreamBatcher = AsyncStreamBatcher.__new__(AsyncStreamBatcher)
+    batcher = _VisionBatcher.__new__(_VisionBatcher)
     batcher._encode_batch = lambda frames: runtime._encode_frames(frames, early=True)
-    batcher._incomplete_error = "MiniCPM-o encoder returned an incomplete vision batch"
     batcher._queue = []
     batcher._lock = Lock()
     batcher._stream = MagicMock()

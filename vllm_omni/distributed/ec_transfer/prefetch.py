@@ -1,167 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Reusable background CUDA-stream micro-batching and MRv2 multimodal prefetchers."""
+"""Background CUDA-stream prefetcher for stateless MRv2 multimodal features."""
 
 from __future__ import annotations
 
-import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
-from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork
-
 from .errors import EncoderRequestError
-from .transport import capture_encoder_work
 
 logger = init_logger(__name__)
-
-T = TypeVar("T")
-R = TypeVar("R")
-
-
-@dataclass
-class PendingItem(Generic[T, R]):
-    """One item queued on an ``AsyncStreamBatcher`` for background encoding."""
-
-    item: T
-    discarded: threading.Event
-    ready: torch.Event | None = None
-    result: Future[R | None] = field(default_factory=Future)
-    work: DuplexInputWork | None = None
-    spans: list[tuple[int, int]] | None = None
-
-
-class AsyncStreamBatcher(Generic[T, R]):
-    """Coalesce stateless items into background RPC micro-batches on a dedicated stream."""
-
-    def __init__(
-        self,
-        encode_batch: Callable[[list[T]], list[R] | None],
-        device: torch.device | str,
-        *,
-        thread_name_prefix: str = "ec-prefetch",
-        incomplete_error: str = "Encoder returned an incomplete batch",
-    ) -> None:
-        self._encode_batch = encode_batch
-        self._incomplete_error = incomplete_error
-        self._queue: list[PendingItem[T, R]] = []
-        self._lock = Lock()
-        self._stream = torch.Stream(device=device)
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_name_prefix)
-
-    def close(self) -> None:
-        with self._lock:
-            queued, self._queue = self._queue, []
-        for entry in queued:
-            entry.result.cancel()
-        self._executor.shutdown(wait=True)
-
-    def submit(
-        self,
-        items: Sequence[T],
-        *,
-        discarded: threading.Event,
-        max_queue_size: int,
-        work: DuplexInputWork | None = None,
-    ) -> list[PendingItem[T, R]] | None:
-        """Enqueue *items* if within *max_queue_size*, else return ``None`` for sync fallback."""
-        if not items or discarded.is_set():
-            return None
-        with self._lock:
-            if len(self._queue) + len(items) > max_queue_size:
-                return None
-            if not self._queue:
-                try:
-                    self._executor.submit(self._drain)
-                except (RuntimeError, OSError):
-                    return None
-            pending: list[PendingItem[T, R]] = [PendingItem(item, discarded, work=work) for item in items]
-            self._queue.extend(pending)
-            return pending
-
-    @torch.inference_mode()
-    def _drain(self) -> None:
-        with self._lock:
-            queued, self._queue = self._queue, []
-        active = [
-            entry for entry in queued if not entry.discarded.is_set() and entry.result.set_running_or_notify_cancel()
-        ]
-        if not active:
-            return
-        try:
-            with self._stream, capture_encoder_work(any(entry.work is not None for entry in active)) as spans:
-                encoded = self._encode_batch([entry.item for entry in active])
-                ready = self._stream.record_event()
-            if encoded is not None and len(encoded) != len(active):
-                raise EncoderRequestError(self._incomplete_error)
-        except EncoderRequestError:
-            ready = encoded = None
-        except Exception as exc:  # noqa: BLE001
-            for entry in active:
-                entry.result.set_exception(exc)
-            return
-        values: list[R | None] = list(encoded) if encoded is not None else [None] * len(active)
-        for entry, value in zip(active, values, strict=True):
-            entry.ready = ready
-            entry.spans = spans
-            entry.result.set_result(value)
-
-    @staticmethod
-    def resolve_batch(
-        items: Sequence[Any],
-        fallback_encode: Callable[[list[T]], list[R] | None],
-        *,
-        on_hit: Callable[[R], None] | None = None,
-    ) -> list[R] | None:
-        """Claim completed/running background items, encode misses synchronously, and preserve order."""
-        slots: list[R | None] = []
-        missing: list[T] = []
-        for entry in items:
-            value: R | None = None
-            raw = entry
-            if isinstance(entry, PendingItem):
-                if not entry.result.cancel():
-                    value = entry.result.result()
-                    if value is not None and entry.work is not None and entry.spans:
-                        entry.work.spans.update(entry.spans)
-                    if value is not None and entry.ready is not None:
-                        entry.ready.wait()
-                raw = entry.item
-            if value is None:
-                missing.append(raw)
-            elif on_hit is not None:
-                on_hit(value)
-            slots.append(value)
-        if not missing:
-            return slots  # type: ignore[return-value]
-        encoded = fallback_encode(missing)
-        if encoded is None or len(encoded) != len(missing):
-            return None
-        results = iter(encoded)
-        return [next(results) if value is None else value for value in slots]
-
-    @staticmethod
-    def batch_status(items: Sequence[Any]) -> tuple[bool, bool]:
-        """Return ``(all_active_pending, all_done)`` for scheduler readiness probes."""
-        if not items:
-            return False, True
-        ready = True
-        for entry in items:
-            if not isinstance(entry, PendingItem) or entry.discarded.is_set():
-                return False, True
-            if not entry.result.done():
-                ready = False
-            elif entry.result.cancelled() or entry.result.exception() is not None or not entry.result.result():
-                return False, True
-        return True, ready
 
 
 @dataclass
@@ -347,11 +203,12 @@ class ExternalMMFeaturePrefetcher:
                     continue
                 for index in indices:
                     mm_hash = features[index].identifier
-                    if mm_hash in encoder_cache.encoder_outputs:
-                        self._entries.pop(mm_hash, None)
-                        continue
                     entry = self._entries.pop(mm_hash, None)
                     if entry is None:
+                        continue
+                    if mm_hash in encoder_cache.encoder_outputs:
+                        if entry.future.cancel():
+                            entry.data = None
                         continue
                     if entry.future.cancelled():
                         entry.data = None

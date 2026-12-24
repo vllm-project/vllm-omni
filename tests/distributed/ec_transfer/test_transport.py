@@ -15,7 +15,7 @@ import torch
 from vllm_omni.distributed.ec_transfer.client import EncoderEndpoint, connect_encoder
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.distributed.ec_transfer.transport import (
-    DICT_IPC_SUFFIX,
+    IPC_BUFFER_BYTES,
     EncoderChannel,
     IpcInputs,
     IpcSlot,
@@ -24,12 +24,10 @@ from vllm_omni.distributed.ec_transfer.transport import (
     cuda_ipc_buffer,
     mapped_tensors,
     pack_embeddings,
-    prepare_dict_ipc,
     receive_message,
     send_message,
     stage_tensors,
     thread_codec,
-    unpack_dict_ipc,
 )
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -75,7 +73,7 @@ def test_ipc_event_unavailable_releases_allocation(monkeypatch):
     released = Event()
 
     @contextmanager
-    def allocate(device):
+    def allocate(device, *, size_bytes=IPC_BUFFER_BYTES):
         try:
             yield torch.empty(8), b"memory"
         finally:
@@ -199,7 +197,7 @@ def test_ipc_slot_accept_omits_unused_server_stream(monkeypatch):
     from vllm_omni.distributed.ec_transfer import transport as enc
 
     @contextmanager
-    def map_buffer(device, *, handle=None):
+    def map_buffer(device, *, handle=None, size_bytes=IPC_BUFFER_BYTES):
         yield torch.empty(16, dtype=torch.uint8), handle
 
     event_cls = Mock()
@@ -222,6 +220,7 @@ def test_channel_stages_opaque_inputs_or_sends_original_payload(capacity):
         channel.exchange = Mock(return_value=pack_embeddings([None]))
         channel.slot = IpcSlot(torch.zeros(capacity, dtype=torch.uint8), Mock(), Mock(), MagicMock())
         assert channel.call("features", payload, prepare_ipc=prepare) == [None]
+        prepare.assert_called_once_with("features", payload)
         operation, descriptor = channel.exchange.call_args.args[0]
         if capacity < data.nbytes:
             assert operation == "features" and descriptor is payload
@@ -241,31 +240,3 @@ def test_pack_single_tensor_fast_path_and_stage_tensors_rejects_ineligible_input
     for tensors in ([torch.ones(9)], [torch.ones(1), torch.ones(1, dtype=torch.bfloat16)], []):
         assert stage_tensors(tensors, slot) is None
         assert (slot == 17).all()
-
-
-def test_prepare_and_unpack_dict_ipc_explicit_and_auto():
-    pixels = torch.arange(24, dtype=torch.float32).reshape(6, 4)
-    grid = torch.tensor([[1, 2, 2], [1, 4, 2]], dtype=torch.int32)
-    payload = ({"pixel_values": pixels, "image_grid_thw": grid}, 12)
-
-    ipc = prepare_dict_ipc("image", payload, tensor_keys=("pixel_values",))
-    assert ipc.operation == f"image{DICT_IPC_SUFFIX}"
-    buf = torch.zeros(4096, dtype=torch.uint8)
-    desc = stage_tensors(ipc.tensors, buf)
-    assert desc is not None
-    op, restored, extra = unpack_dict_ipc(ipc.operation, (*desc, *ipc.metadata), buf)
-    assert op == "image"
-    assert extra == (12,)
-    torch.testing.assert_close(restored["pixel_values"], pixels)
-    torch.testing.assert_close(restored["image_grid_thw"], grid)
-
-    # Auto mode stages CPU tensors >= min_bytes matching the largest tensor's dtype.
-    auto_ipc = prepare_dict_ipc("video", payload, min_bytes=64)
-    assert len(auto_ipc.tensors) == 1
-    auto_desc = stage_tensors(auto_ipc.tensors, buf)
-    assert auto_desc is not None
-    auto_op, auto_restored, auto_extra = unpack_dict_ipc(auto_ipc.operation, (*auto_desc, *auto_ipc.metadata), buf)
-    assert auto_op == "video"
-    assert auto_extra == (12,)
-    torch.testing.assert_close(auto_restored["pixel_values"], pixels)
-    torch.testing.assert_close(auto_restored["image_grid_thw"], grid)

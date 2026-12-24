@@ -16,11 +16,8 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-from vllm_omni.distributed.ec_transfer.prefetch import (
-    AsyncStreamBatcher,
-    ExternalMMFeaturePrefetcher,
-    PendingItem,
-)
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.prefetch import ExternalMMFeaturePrefetcher
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -33,37 +30,6 @@ def _mm_feature(key: str, modality: str = "image", length: int = 4, value: float
         identifier=key,
         mm_position=PlaceholderRange(offset=0, length=length),
     )
-
-
-def test_async_stream_batcher_coalesces_resolves_and_falls_back(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    seen: list[list[int]] = []
-
-    def encode(items: list[int]) -> list[torch.Tensor]:
-        seen.append(list(items))
-        return [torch.full((1, 2), float(x)) for x in items]
-
-    batcher: AsyncStreamBatcher[int, torch.Tensor] = AsyncStreamBatcher(encode, "cpu")
-    try:
-        discarded = Event()
-        pending = batcher.submit([1, 2], discarded=discarded, max_queue_size=4)
-        assert pending is not None and len(pending) == 2
-        # Over capacity returns None for sync fallback.
-        assert batcher.submit([3, 4, 5], discarded=discarded, max_queue_size=2) is None
-        batcher._executor.submit(lambda: None).result(timeout=5)
-
-        hits: list[torch.Tensor] = []
-        miss_item = PendingItem(9, discarded)
-        miss_item.result.set_result(None)
-        resolved = AsyncStreamBatcher.resolve_batch(
-            [pending[0], miss_item, pending[1]],
-            lambda missing: [torch.full((1, 2), float(x)) for x in missing],
-            on_hit=hits.append,
-        )
-        assert resolved is not None and [int(t[0, 0].item()) for t in resolved] == [1, 9, 2]
-        assert len(hits) == 2
-    finally:
-        batcher.close()
 
 
 def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch):
@@ -108,7 +74,7 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         prefetcher.close()
 
 
-def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_without_waiting_for_earlier_chunk(monkeypatch):
+def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entries(monkeypatch):
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     chunk_a_started = Event()
     chunk_a_gate = Event()
@@ -122,21 +88,23 @@ def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_without_waiting_
             assert chunk_a_gate.wait(timeout=5)
         return [torch.full((1, 2), v) for v in vals]
 
-    # Token budget 4 splits a single queued request with two 4-token features into two serial chunks: A then B.
+    # Token budget 4 splits a queued request with three 4-token features into serial chunks: A, B, C.
     prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=4)
     try:
         feat_a = _mm_feature("a", "image", 4, value=1.0)
         feat_b = _mm_feature("b", "image", 4, value=2.0)
-        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat_a, feat_b]))
+        feat_c = _mm_feature("c", "image", 4, value=3.0)
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat_a, feat_b, feat_c]))
         assert chunk_a_started.wait(timeout=5)
 
-        # Claim chunk B while chunk A is blocked: B must cancel immediately for sync fallback instead of blocking on A.
+        # Claim B (uncached) and C (already cached): both cancel before starting without waiting for A.
         cache = EncoderCache()
-        cache.add_request("rb", [feat_b])
-        prefetcher.claim_scheduled({"rb": [0]}, cache)
+        cache.add_request("rb", [feat_b, feat_c])
+        cache.encoder_outputs["c"] = torch.full((1, 2), 99.0)
+        prefetcher.claim_scheduled({"rb": [0, 1]}, cache)
         assert "b" not in cache.encoder_outputs
 
-        # Release chunk A and confirm chunk B is skipped by the background worker.
+        # Release chunk A and confirm neither B nor C runs on the background worker.
         chunk_a_gate.set()
         prefetcher._executor.submit(lambda: None).result(timeout=5)
         assert encoded_values == [[1.0]]
@@ -146,6 +114,42 @@ def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_without_waiting_
         assert "a" in cache.encoder_outputs
     finally:
         chunk_a_gate.set()
+        prefetcher.close()
+
+
+def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_hash(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    first_started = Event()
+    first_gate = Event()
+    attempt = 0
+
+    def encode_fn(modality: str, kwargs: dict, batch_tokens: int):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            first_started.set()
+            assert first_gate.wait(timeout=5)
+            raise EncoderRequestError("stale failure")
+        return [torch.full((1, 2), 7.0)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=16)
+    try:
+        feat = _mm_feature("same", "image", 4)
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat]))
+        assert first_started.wait(timeout=5)
+
+        # Discard while first RPC is in flight and re-enqueue the same hash.
+        prefetcher.discard_hashes(["same"])
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat]))
+        first_gate.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+
+        cache = EncoderCache()
+        cache.add_request("r1", [feat])
+        prefetcher.claim_scheduled({"r1": [0]}, cache)
+        torch.testing.assert_close(cache.encoder_outputs["same"], torch.full((1, 2), 7.0))
+    finally:
+        first_gate.set()
         prefetcher.close()
 
 

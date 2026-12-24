@@ -373,7 +373,7 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     model.discard_state.assert_called_with(bad_work)
 
 
-def test_encoder_producer_mixin_coalescing_spans_mrope_and_engine_args():
+def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args():
     class Base:
         def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
             return torch.full((3, len(input_tokens)), 7, dtype=torch.long), 42
@@ -388,19 +388,15 @@ def test_encoder_producer_mixin_coalescing_spans_mrope_and_engine_args():
             self.calls.append((operation, list(payload)))
             return [torch.ones(1, 4) * x for x in payload]
 
-        def can_merge_encoder_work(self, work):
-            return work.operation == "vision", set()
-
     producer = DummyProducer()
     w1 = EncoderWork("vision", [1, 2], spans=[])
-    w2 = EncoderWork("vision", [3], spans=[])
-    w3 = EncoderWork("other", [4])
-    producer.pending = [w1, w2, w3]
-    out = producer.embed_multimodal(duplex_slot=torch.tensor([0, 1, 2]))
-    assert len(out) == 3
-    assert producer.calls == [("vision", [1, 2, 3]), ("other", [4])]
-    assert w1.spans and w2.spans and w1.spans == w2.spans
-    assert w1.descriptor is not None and w2.descriptor is not None and w3.descriptor is not None
+    w2 = EncoderWork("other", [4])
+    producer.pending = [w1, w2]
+    out = producer.embed_multimodal(duplex_slot=torch.tensor([0, 1]))
+    assert len(out) == 2
+    assert producer.calls == [("vision", [1, 2]), ("other", [4])]
+    assert w1.spans and w2.spans is None
+    assert w1.descriptor is not None and w2.descriptor is not None
 
     duplex_feature = SimpleNamespace(data={"duplex_slot": SimpleNamespace(data=torch.tensor([0]))})
     positions, delta = producer.get_mrope_input_positions([1, 2, 3, 4], mm_features=[duplex_feature])

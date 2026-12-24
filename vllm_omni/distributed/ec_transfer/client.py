@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Lifecycle, TP broadcast, and multi-replica routing for independent encoder engines."""
+"""Lifecycle, TP broadcast, and stateless multi-replica routing for independent encoders."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ import socket
 import subprocess
 import sys
 import time
-import zlib
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from threading import Lock
@@ -63,20 +61,6 @@ def validate_encoder_config(config: Any, *, key: str = "duplex_encoder_config") 
         raise ValueError(f"{key}.ec_transfer_config must be an object")
 
 
-def validate_encoder_endpoints(endpoints: Any, *, key: str = "duplex_encoder_endpoints") -> tuple[str, ...]:
-    """Validate explicit Unix socket endpoints for external encoder engines."""
-    if endpoints is None:
-        return ()
-    if (
-        not isinstance(endpoints, list)
-        or not endpoints
-        or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
-        or len(set(endpoints)) != len(endpoints)
-    ):
-        raise ValueError(f"{key} requires distinct absolute Unix socket paths")
-    return tuple(endpoints)
-
-
 def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
     """Parse and validate ``duplex_encoder_config`` and ``duplex_encoder_endpoints``."""
     options = getattr(vllm_config, "additional_config", None) or {}
@@ -87,8 +71,51 @@ def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | 
         if endpoints is not None or tp_size != 1:
             raise ValueError("duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints")
         validate_encoder_config(encoder_config)
-    encoder_endpoints = validate_encoder_endpoints(endpoints) if endpoints is not None else ()
-    return encoder_config, encoder_endpoints
+    if endpoints is None:
+        return encoder_config, ()
+    if (
+        not isinstance(endpoints, list)
+        or not endpoints
+        or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
+        or len(set(endpoints)) != len(endpoints)
+    ):
+        raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
+    return encoder_config, tuple(endpoints)
+
+
+def uses_external_encoder(vllm_config: Any, *, encoder_only: bool = False) -> bool:
+    """Return True when *vllm_config* enables an external encoder for this consumer stage."""
+    if encoder_only:
+        return False
+    encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
+    enabled = encoder_config is not None or bool(encoder_endpoints)
+    if enabled:
+        from vllm_omni.platforms import current_omni_platform
+
+        if not current_omni_platform.is_cuda():
+            raise ValueError("An independent encoder engine requires a CUDA consumer stage")
+    return enabled
+
+
+def parse_encoder_number(
+    additional_config: Mapping[str, Any] | None,
+    key: str,
+    default: float,
+    *,
+    allow_zero: bool = False,
+) -> float:
+    raw = (additional_config or {}).get(key, default)
+    if type(raw) not in (int, float) or not math.isfinite(raw) or (raw < 0 if allow_zero else raw <= 0):
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{key} must be a finite {qualifier} number")
+    return float(raw)
+
+
+def parse_encoder_int(additional_config: Mapping[str, Any] | None, key: str, default: int) -> int:
+    raw = (additional_config or {}).get(key, default)
+    if type(raw) is not int or raw <= 0:
+        raise ValueError(f"{key} must be a positive integer")
+    return raw
 
 
 def parse_encoder_rpc_timeout(
@@ -98,10 +125,16 @@ def parse_encoder_rpc_timeout(
     default: float = DEFAULT_RPC_TIMEOUT_S,
 ) -> float:
     """Read and validate the per-RPC deadline for encoder requests."""
-    timeout_s = (additional_config or {}).get(key, default)
-    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError(f"{key} must be a finite positive number")
-    return float(timeout_s)
+    return parse_encoder_number(additional_config, key, default)
+
+
+def resolve_tp_group(vllm_config: Any) -> Any:
+    """Return the active TP process group when tensor parallelism is enabled, else None."""
+    if getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1) > 1:
+        from vllm.distributed import get_tp_group
+
+        return get_tp_group()
+    return None
 
 
 def client_safe_error(exc: Exception) -> str:
@@ -114,25 +147,6 @@ def client_safe_error(exc: Exception) -> str:
             return f"Encoder transport failed: {exc.strerror}" if exc.strerror else "Encoder transport failed"
         return str(exc) or "Encoder transport failed"
     return str(exc) or type(exc).__name__
-
-
-def create_replica_executor(
-    device: torch.device | str,
-    max_workers: int,
-    *,
-    thread_name_prefix: str = "ec-replica",
-) -> ThreadPoolExecutor:
-    """Create a thread pool with CUDA device affinity for concurrent replica fan-out."""
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        device_index = dev.index if dev.index is not None else torch.accelerator.current_device_index()
-        return ThreadPoolExecutor(
-            max_workers=max_workers,
-            thread_name_prefix=thread_name_prefix,
-            initializer=torch.accelerator.set_device_index,
-            initargs=(device_index,),
-        )
-    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
 
 
 @contextmanager
@@ -216,9 +230,7 @@ def connect_encoder(
 
 
 class EncoderEndpoint:
-    """Reconnect only this socket, without replaying an ambiguous stateful request."""
-
-    _ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] = {}
+    """Reconnect only this socket, without replaying an ambiguous request."""
 
     def __init__(
         self,
@@ -226,14 +238,13 @@ class EncoderEndpoint:
         mc,
         timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
         *,
-        ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] | None = None,
+        prepare_ipc: Callable[[str, Any], IpcInputs | None] | None = None,
         ipc_buffer_bytes: int = IPC_BUFFER_BYTES,
     ):
         self.timeout_s = timeout_s
         self.path = path
         self.mc = mc
-        if ipc_preparers is not None:
-            self._ipc_preparers = ipc_preparers
+        self._prepare_ipc = prepare_ipc
         self._ipc_buffer_bytes = ipc_buffer_bytes
         self.lock = Lock()
         self.closed = False
@@ -262,11 +273,12 @@ class EncoderEndpoint:
         """The exporter must outlive the encoder, including during teardown."""
         assert self.channel is not None
         try:
-            buffer_bytes = getattr(self, "_ipc_buffer_bytes", IPC_BUFFER_BYTES)
-            if buffer_bytes != IPC_BUFFER_BYTES:
-                self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange, buffer_bytes=buffer_bytes)
-            else:
-                self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange)
+            self.channel.slot = IpcSlot.open(
+                resources,
+                device,
+                self.channel.exchange,
+                buffer_bytes=getattr(self, "_ipc_buffer_bytes", IPC_BUFFER_BYTES),
+            )
         except (OSError, EOFError, RuntimeError) as exc:
             self._ipc_target = None
             self._disconnect()
@@ -316,9 +328,9 @@ class EncoderEndpoint:
 
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
         """Run model-specific preparation and the RPC under the same connection lock."""
-        prepare_ipc = self._ipc_preparers.get(operation) if channel.slot is not None else None
-        if prepare_ipc is not None:
-            return channel.call(operation, payload, prepare_ipc=prepare_ipc)
+        prepare = getattr(self, "_prepare_ipc", None) if channel.slot is not None else None
+        if prepare is not None:
+            return channel.call(operation, payload, prepare_ipc=prepare)
         return channel.call(operation, payload)
 
     def _notify(self, message: tuple) -> None:
@@ -342,59 +354,8 @@ class EncoderEndpoint:
             self._notify(("release", session_id))
 
 
-class StatefulEncoderEndpoint(EncoderEndpoint):
-    """Track connection-scoped session continuity for stateful streaming RPC batches.
-
-    Each item in a batch for ``stateful_operation`` is a ``(session_id, chunk_idx, features)``
-    tuple. A continuation (``chunk_idx != 0``) is valid only if ``chunk_idx == 0`` succeeded
-    on this live socket; stale continuations fail locally without polluting valid rows in the
-    same batch.
-    """
-
-    stateful_operation: str | None = None
-    lost_history_message: str = "Encoder lost session history on this connection"
-    incomplete_batch_message: str = "Encoder returned an incomplete stateful batch"
-
-    def __init__(self, *args, **kwargs):
-        self._sessions: set[Any] = set()
-        super().__init__(*args, **kwargs)
-
-    def _open(self, *, restore_ipc: bool = False):
-        self._sessions = set()
-        return super()._open(restore_ipc=restore_ipc)
-
-    def _disconnect(self):
-        self._sessions.clear()
-        super()._disconnect()
-
-    def _on_release(self, session_id: Any) -> None:
-        self._sessions.discard(session_id)
-
-    def _invoke(self, channel: EncoderChannel, operation: str, payload):
-        if self.stateful_operation is None or operation != self.stateful_operation:
-            return super()._invoke(channel, operation, payload)
-        stale = {i for i, (sid, idx, _) in enumerate(payload) if sid is not None and idx and sid not in self._sessions}
-        valid = [unit for i, unit in enumerate(payload) if i not in stale] if stale else payload
-        if not valid:
-            return [EncoderRequestError(self.lost_history_message) for _ in payload]
-        try:
-            result = channel.call(operation, valid)
-            if len(result) != len(valid):
-                raise EncoderRequestError(self.incomplete_batch_message)
-        except EncoderRequestError:
-            self._sessions.difference_update(sid for sid, _, _ in valid)
-            raise
-        self._sessions.update(sid for sid, index, _ in valid if sid is not None and index == 0)
-        if not stale:
-            return result
-        outputs = iter(result)
-        return [
-            EncoderRequestError(self.lost_history_message) if i in stale else next(outputs) for i in range(len(payload))
-        ]
-
-
 class EncoderClient:
-    """Own connections, colocated process, TP broadcast, and multi-replica routing."""
+    """Own connections, colocated process, TP broadcast, teardown order, and stateless routing."""
 
     def __init__(
         self,
@@ -408,7 +369,7 @@ class EncoderClient:
         background: bool = False,
         endpoint_type: type[EncoderEndpoint] = EncoderEndpoint,
         tp_group: Any = None,
-        ipc_preparers: Mapping[str, Callable[[Any], IpcInputs]] | None = None,
+        prepare_ipc: Callable[[str, Any], IpcInputs | None] | None = None,
         ipc_buffer_bytes: int = IPC_BUFFER_BYTES,
     ) -> None:
         self.tp_group = tp_group
@@ -419,13 +380,10 @@ class EncoderClient:
         self._stateless_cursor = 0
         self._prefetch_cursor = 0
         self._resources = ExitStack()
+        self._teardowns: list[Callable[[], None]] = []
+        self._closed = False
         dev = torch.device(device)
         error: str | None = None
-        endpoint_kwargs: dict[str, Any] = {}
-        if ipc_preparers is not None:
-            endpoint_kwargs["ipc_preparers"] = ipc_preparers
-        if ipc_buffer_bytes != IPC_BUFFER_BYTES:
-            endpoint_kwargs["ipc_buffer_bytes"] = ipc_buffer_bytes
         with ExitStack() as resources:
             try:
                 if tp_group is None or tp_group.is_first_rank:
@@ -437,7 +395,13 @@ class EncoderClient:
                         resolved_paths = (resources.enter_context(launch_local_encoder(mc, options, module)),)
                     for path in resolved_paths:
                         for pool in (self.main, self.early) if background else (self.main,):
-                            endpoint = endpoint_type(path, mc, timeout_s, **endpoint_kwargs)
+                            endpoint = endpoint_type(
+                                path,
+                                mc,
+                                timeout_s,
+                                prepare_ipc=prepare_ipc,
+                                ipc_buffer_bytes=ipc_buffer_bytes,
+                            )
                             resources.callback(endpoint.close)
                             if ipc is not None:
                                 reopened = endpoint.enable_ipc(ipc, dev)
@@ -456,20 +420,9 @@ class EncoderClient:
                     raise RuntimeError(f"Encoder connection failed: {error}")
             self._resources = resources.pop_all()
 
-    @staticmethod
-    def owner_index(session_id: Any, count: int) -> int:
-        if isinstance(session_id, int):
-            return session_id % count
-        return zlib.crc32(str(session_id).encode()) % count
-
-    def owner(self, session_id: Any) -> EncoderEndpoint:
-        return self.main[self.owner_index(session_id, len(self.main))]
-
-    def group_by_owner(self, items: Sequence[Any], key_fn: Callable[[Any], Any]) -> dict[int, list[int]]:
-        groups: dict[int, list[int]] = {}
-        for i, item in enumerate(items):
-            groups.setdefault(self.owner_index(key_fn(item), self.endpoint_count), []).append(i)
-        return groups
+    def register_teardown(self, callback: Callable[[], None]) -> None:
+        """Register worker cleanup to run after ``interrupt()`` and before closing sockets/IPC."""
+        self._teardowns.append(callback)
 
     def route_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
         pool = self.early if (early and self.early) else self.main
@@ -535,60 +488,20 @@ class EncoderClient:
     def call_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
         return self.execute(lambda: self.route_stateless(operation, payload, early=early))
 
-    def map_by_owner(
-        self,
-        items: Sequence[Any],
-        key_fn: Callable[[Any], Any],
-        worker_fn: Callable[[list[Any]], list[Any]],
-        *,
-        executor: ThreadPoolExecutor | None = None,
-        on_error: Callable[[list[int], EncoderRequestError], None] | None = None,
-    ) -> list[Any]:
-        """Partition *items* by owning replica, run concurrently when safe, and reassemble in order."""
-        groups = (
-            {0: list(range(len(items)))}
-            if self.endpoint_count <= 1 or len(items) <= 1
-            else self.group_by_owner(items, key_fn)
-        )
-        if len(groups) <= 1:
-            try:
-                return worker_fn(list(items))
-            except EncoderRequestError as exc:
-                if on_error is None:
-                    raise
-                on_error(list(range(len(items))), exc)
-                return [None] * len(items)
-        results: list[Any] = [None] * len(items)
-        futures: dict[int, Future[list[Any]]] = {}
-        try:
-            if executor is not None and self.tp_group is None:
-                for owner, indices in groups.items():
-                    futures[owner] = executor.submit(worker_fn, [items[i] for i in indices])
-            for owner, indices in groups.items():
-                try:
-                    if owner in futures:
-                        outputs = futures[owner].result()
-                    else:
-                        outputs = worker_fn([items[i] for i in indices])
-                except EncoderRequestError as exc:
-                    if on_error is None:
-                        raise
-                    on_error(indices, exc)
-                    continue
-                for i, out in zip(indices, outputs, strict=True):
-                    results[i] = out
-        finally:
-            pending = [fut for fut in futures.values() if not fut.done()]
-            for fut in pending:
-                fut.cancel()
-            if pending:
-                wait(pending)
-        return results
-
     def interrupt(self) -> None:
-        """Wake blocked calls before the model joins its worker threads."""
+        """Wake blocked calls before joining worker threads."""
         for endpoint in (*self.main, *self.early):
             endpoint.interrupt()
 
     def close(self) -> None:
-        self._resources.close()
+        """Interrupt blocked RPCs, drain registered workers LIFO, then close child and IPC."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self.interrupt()
+        teardowns = getattr(self, "_teardowns", [])
+        with ExitStack() as stack:
+            stack.callback(self._resources.close)
+            for callback in teardowns:
+                stack.callback(callback)
+        teardowns.clear()

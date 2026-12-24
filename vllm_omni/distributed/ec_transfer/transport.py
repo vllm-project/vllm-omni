@@ -10,7 +10,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -43,8 +43,6 @@ _dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("encoder_
 DEFAULT_RPC_TIMEOUT_S = 10.0
 RELEASE_TIMEOUT_S = 1
 IPC_BUFFER_BYTES = 16 * 1024 * 1024
-DICT_IPC_SUFFIX = "__dict_ipc"
-DEFAULT_DICT_IPC_MIN_BYTES = 64 * 1024
 
 
 @contextmanager
@@ -206,58 +204,6 @@ def mapped_tensors(dtype: str, shapes, buffer: torch.Tensor) -> list[torch.Tenso
     return [v.view(s) for v, s in zip(views, shapes, strict=True)]
 
 
-def prepare_dict_ipc(
-    operation: str,
-    payload: Any,
-    *,
-    tensor_keys: Sequence[str] | None = None,
-    min_bytes: int = DEFAULT_DICT_IPC_MIN_BYTES,
-) -> IpcInputs:
-    """Stage CPU tensors from a mapping (or ``(mapping, *extra)``) into a CUDA IPC slot."""
-    extra: tuple[Any, ...] = ()
-    mapping = payload
-    if isinstance(payload, (tuple, list)) and payload and isinstance(payload[0], dict):
-        mapping, extra = payload[0], tuple(payload[1:])
-    if not isinstance(mapping, dict):
-        return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", [], ((), mapping, *extra))
-    candidates: list[tuple[str, torch.Tensor]] = []
-    if tensor_keys is not None:
-        for key in tensor_keys:
-            val = mapping.get(key)
-            if isinstance(val, torch.Tensor) and val.device.type == "cpu":
-                candidates.append((key, val))
-    else:
-        for key, val in mapping.items():
-            if isinstance(val, torch.Tensor) and val.device.type == "cpu" and val.nbytes >= min_bytes:
-                candidates.append((key, val))
-    if not candidates:
-        return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", [], ((), mapping, *extra))
-    target_dtype = (
-        candidates[0][1].dtype if tensor_keys is not None else max(candidates, key=lambda item: item[1].nbytes)[1].dtype
-    )
-    selected = [(k, t) for k, t in candidates if t.dtype == target_dtype]
-    staged_keys = tuple(k for k, _ in selected)
-    tensors = [t for _, t in selected]
-    staged_set = set(staged_keys)
-    rest = {k: v for k, v in mapping.items() if k not in staged_set}
-    return IpcInputs(f"{operation}{DICT_IPC_SUFFIX}", tensors, (staged_keys, rest, *extra))
-
-
-def unpack_dict_ipc(
-    operation: str,
-    descriptor: tuple[Any, ...],
-    buffer: torch.Tensor,
-) -> tuple[str, dict[str, Any], tuple[Any, ...]]:
-    """Reconstruct a mapping staged by ``prepare_dict_ipc()`` from the mapped IPC buffer."""
-    base_op = operation.removesuffix(DICT_IPC_SUFFIX)
-    dtype, shapes, staged_keys, rest, *extra = descriptor
-    tensors = mapped_tensors(dtype, shapes, buffer)
-    restored = dict(rest)
-    for key, tensor in zip(staged_keys, tensors, strict=True):
-        restored[key] = tensor
-    return base_op, restored, tuple(extra)
-
-
 def pack_embeddings(output):
     leaves, spec = tree_flatten(output)
     layout = treespec_dumps(spec)
@@ -322,12 +268,7 @@ class IpcSlot:
     @classmethod
     def open(cls, resources: ExitStack, device: torch.device, exchange, *, buffer_bytes: int = IPC_BUFFER_BYTES):
         local = resources.enter_context(ExitStack())
-        buf_cm = (
-            cuda_ipc_buffer(device)
-            if buffer_bytes == IPC_BUFFER_BYTES
-            else cuda_ipc_buffer(device, size_bytes=buffer_bytes)
-        )
-        buffer, handle = local.enter_context(buf_cm)
+        buffer, handle = local.enter_context(cuda_ipc_buffer(device, size_bytes=buffer_bytes))
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:
@@ -336,8 +277,7 @@ class IpcSlot:
             except RuntimeError as exc:
                 logger.warning("CUDA IPC events unavailable, using EC: %s", exc)
             else:
-                open_payload = (handle, token) if buffer_bytes == IPC_BUFFER_BYTES else (handle, token, buffer_bytes)
-                peer = exchange(("open_ipc", open_payload))
+                peer = exchange(("open_ipc", (handle, token, buffer_bytes)))
                 if peer is not None:
                     received = events.from_ipc_handle(device, peer)
                     stream = torch.Stream(device=device)
@@ -354,18 +294,10 @@ class IpcSlot:
 
     @classmethod
     def accept(cls, resources: ExitStack, device, payload):
-        if len(payload) == 3:
-            handle, token, buffer_bytes = payload
-        else:
-            handle, token = payload
-            buffer_bytes = IPC_BUFFER_BYTES
+        handle, token, *rest = payload
+        buffer_bytes = rest[0] if rest else IPC_BUFFER_BYTES
         local = resources.enter_context(ExitStack())
-        buf_cm = (
-            cuda_ipc_buffer(device, handle=handle)
-            if buffer_bytes == IPC_BUFFER_BYTES
-            else cuda_ipc_buffer(device, handle=handle, size_bytes=buffer_bytes)
-        )
-        buffer, _ = local.enter_context(buf_cm)
+        buffer, _ = local.enter_context(cuda_ipc_buffer(device, handle=handle, size_bytes=buffer_bytes))
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:
@@ -408,15 +340,21 @@ class EncoderChannel:
             raise EncoderBatchRejectedError("Encoder request failed")
         return result
 
-    def call(self, operation: str, payload, *, prepare_ipc: Callable[..., IpcInputs] | None = None):
+    def call(
+        self,
+        operation: str,
+        payload,
+        *,
+        prepare_ipc: Callable[[str, Any], IpcInputs | None] | None = None,
+    ):
         with self.lock:
             if self.sock.fileno() < 0:
                 raise OSError("Encoder channel is closed")
             slot = self.slot
             if slot is not None and slot.stream is not None:
                 with slot.stream:
-                    if prepare_ipc is not None:
-                        inputs = prepare_ipc(payload)
+                    inputs = prepare_ipc(operation, payload) if prepare_ipc is not None else None
+                    if inputs is not None:
                         if slot.host_stage is not None:
                             slot.sent.synchronize()
                         descriptor = stage_tensors(inputs.tensors, slot.buffer, slot.host_stage)
