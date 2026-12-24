@@ -105,6 +105,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
         "guidance_scale_2": 1.25,
         "layers": 6,
         "resolution": 1024,
+        "sigmas": [1.0, 0.5, 0.0],
         "lora": {"name": "adapter-a", "path": "/tmp/adapter-a", "scale": 0.6},
     }
     serving_chat._diffusion_engine = engine
@@ -147,16 +148,20 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert sampling_params_list[1].true_cfg_scale == 5.0
     assert sampling_params_list[1].lora_request.name == "adapter-a"
     assert sampling_params_list[1].lora_scale == 0.6
+    assert sampling_params_list[1].sigmas == [1.0, 0.5, 0.0]
     assert sampling_params_list[2].height == 768
     assert sampling_params_list[2].width == 1024
     assert sampling_params_list[2].seed == 0
     assert sampling_params_list[2].num_inference_steps == 28
     assert sampling_params_list[2].lora_request.name == "adapter-a"
     assert sampling_params_list[2].lora_scale == 0.6
+    assert sampling_params_list[2].sigmas == [1.0, 0.5, 0.0]
+    assert sampling_params_list[1].sigmas is not sampling_params_list[2].sigmas
     assert sampling_params_list[1].lora_request is not sampling_params_list[2].lora_request
     assert gen_params.lora_request.name == "adapter-a"
     assert engine.default_sampling_params_list[1].height is None
     assert engine.default_sampling_params_list[1].lora_request is None
+    assert engine.default_sampling_params_list[1].sigmas is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
 

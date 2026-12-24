@@ -9,7 +9,7 @@ from http import HTTPStatus
 from fastapi import APIRouter, HTTPException, Request
 
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
-from vllm_omni.entrypoints.serve.utils.guards import _reject_process_local_state_with_multiple_api_workers
+from vllm_omni.entrypoints.serve.utils.guards import reject_process_local_state_with_multiple_api_workers
 
 router = APIRouter()
 
@@ -22,13 +22,23 @@ def _control_response(acks: Iterable[object]) -> dict[str, object]:
     }
 
 
+def _has_automatic_idle_sleep(engine_client: object) -> bool:
+    idle_timeout = getattr(engine_client, "_idle_timeout_s", None)
+    return not isinstance(idle_timeout, bool) and isinstance(idle_timeout, (int, float))
+
+
+def _has_pending_level2_sleep(engine_client: object) -> bool:
+    pending = getattr(engine_client, "_pending_level2_sleeps", None)
+    return isinstance(pending, set) and bool(pending)
+
+
 @router.post("/v1/omni/sleep")
 async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Sleep")
+    reject_process_local_state_with_multiple_api_workers(raw_request, "Sleep")
     engine_client = raw_request.app.state.engine_client
     if not hasattr(engine_client, "sleep"):
         raise HTTPException(status_code=501, detail="Engine does not support sleep")
-    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
+    if _has_automatic_idle_sleep(engine_client):
         raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     try:
         acks = await engine_client.sleep(stage_ids=request.stage_ids, level=request.level)
@@ -41,14 +51,16 @@ async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
 
 @router.post("/v1/omni/wakeup")
 async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
+    reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
     engine_client = raw_request.app.state.engine_client
-    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
-        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     if not hasattr(engine_client, "wake_up") or not hasattr(engine_client, "is_sleeping"):
         raise HTTPException(status_code=501, detail="Engine does not support wake_up")
+    if _has_automatic_idle_sleep(engine_client):
+        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
     try:
-        if not await engine_client.is_sleeping(stage_ids=request.stage_ids):
+        if not _has_pending_level2_sleep(engine_client) and not await engine_client.is_sleeping(
+            stage_ids=request.stage_ids
+        ):
             return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
         acks = await engine_client.wake_up(stage_ids=request.stage_ids)
     except NotImplementedError:

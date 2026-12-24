@@ -7,6 +7,7 @@ This directory is for server/app utilities shared by Omni entrypoints.
 - FastAPI app/router mutation helpers (`routes.remove_route_from_app`,
   `routes._remove_route_from_router`).
 - Server exception-handler registration.
+- Shared request guards for process-local frontend state (`guards.reject_process_local_state_with_multiple_api_workers`).
 - Engine-failure helpers that are not owned by one endpoint family.
 
 ## Do Not Put Here

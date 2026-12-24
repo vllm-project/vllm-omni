@@ -80,48 +80,86 @@ def test_sleep_empty_stage_ids(sleep_capable_engine):
     sleep_capable_engine.sleep.assert_not_awaited()
 
 
-def test_sleep_failure_keeps_stages_for_wakeup(sleep_capable_engine, mocker):
-    sleep_capable_engine.sleep = mocker.AsyncMock(side_effect=RuntimeError("handle_sleep_task failed: out of memory"))
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
+@pytest.mark.asyncio
+async def test_sleep_failure_keeps_stages_for_wakeup(monkeypatch):
+    from httpx import ASGITransport, AsyncClient
 
-    response = client.post("/v1/omni/sleep", json={"stage_ids": [0], "level": 1})
+    from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
+    from vllm_omni.diffusion.data import OmniACK
 
-    assert response.status_code == 500
-    assert "handle_sleep_task failed: out of memory" in response.json()["detail"]
-    # The stage may be partly asleep, so /v1/omni/wakeup must still reach it.
-    response = client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
-    assert response.status_code == 200
-    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0])
+    engine = _make_omni(stage_types=["diffusion"])
+
+    async def fail_sleep(stage_ids, level):
+        raise RuntimeError("handle_sleep_task failed: out of memory")
+
+    async def ack_wake(stage_ids, tags):
+        return [OmniACK(task_id="test", status="SUCCESS", stage_id=sid, rank=0) for sid in stage_ids]
+
+    monkeypatch.setattr(engine, "_sleep_diffusion", fail_sleep)
+    monkeypatch.setattr(engine, "_wake_diffusion", ack_wake)
+    app = _make_app(engine)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/omni/sleep", json={"stage_ids": [0], "level": 1})
+        assert response.status_code == 500
+        assert "handle_sleep_task failed: out of memory" in response.json()["detail"]
+        # The stage may be partly asleep, so /v1/omni/wakeup must still reach it.
+        wake = await client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
+        assert wake.status_code == 200
+        assert wake.json()["status"] == "SUCCESS"
+        assert not await engine.is_sleeping(stage_ids=[0])
 
 
-def test_sleep_failure_marks_only_stages_the_engine_recorded(sleep_capable_engine, mocker):
-    sleep_capable_engine.sleep = mocker.AsyncMock(side_effect=RuntimeError("sleep failed: out of memory"))
-    sleep_capable_engine.is_sleeping = mocker.AsyncMock(side_effect=lambda stage_ids: stage_ids == [1])
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
+@pytest.mark.asyncio
+async def test_sleep_failure_marks_only_stages_the_engine_recorded(monkeypatch):
+    from httpx import ASGITransport, AsyncClient
 
-    response = client.post("/v1/omni/sleep", json={"stage_ids": [0, 1], "level": 1})
+    from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
+    from vllm_omni.diffusion.data import OmniACK
 
-    assert response.status_code == 500
-    skipped = client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
-    assert skipped.json()["status"] == "SKIPPED"
-    assert client.post("/v1/omni/wakeup", json={"stage_ids": [1]}).json()["status"] == "SUCCESS"
-    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[1])
+    engine = _make_omni(stage_types=["llm", "diffusion"])
+
+    async def fail_sleep(stage_ids, level):
+        raise RuntimeError("sleep failed: out of memory")
+
+    async def ack_wake(stage_ids, tags):
+        return [OmniACK(task_id="test", status="SUCCESS", stage_id=sid, rank=0) for sid in stage_ids]
+
+    monkeypatch.setattr(engine, "_sleep_diffusion", fail_sleep)
+    monkeypatch.setattr(engine, "_wake_diffusion", ack_wake)
+    app = _make_app(engine)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/omni/sleep", json={"stage_ids": [1], "level": 1})
+        assert response.status_code == 500
+        skipped = await client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
+        assert skipped.status_code == 200
+        assert skipped.json()["status"] == "SKIPPED"
+        woken = await client.post("/v1/omni/wakeup", json={"stage_ids": [1]})
+        assert woken.status_code == 200
+        assert woken.json()["status"] == "SUCCESS"
+        assert not await engine.is_sleeping(stage_ids=[1])
 
 
-def test_sleep_client_error_does_not_mark_stages(sleep_capable_engine, mocker):
-    sleep_capable_engine.sleep = mocker.AsyncMock(side_effect=ValueError("unknown stage id 9"))
-    sleep_capable_engine.is_sleeping = mocker.AsyncMock(return_value=False)
-    app = _make_app(sleep_capable_engine)
-    client = TestClient(app)
+@pytest.mark.asyncio
+async def test_sleep_client_error_does_not_mark_stages():
+    from httpx import ASGITransport, AsyncClient
 
-    response = client.post("/v1/omni/sleep", json={"stage_ids": [9], "level": 1})
+    from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
 
-    assert response.status_code == 400
-    assert "unknown stage id 9" in response.json()["detail"]
-    assert client.post("/v1/omni/wakeup", json={"stage_ids": [9]}).json()["status"] == "SKIPPED"
-    sleep_capable_engine.wake_up.assert_not_awaited()
+    engine = _make_omni(stage_types=["diffusion"])
+    app = _make_app(engine)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/omni/sleep", json={"stage_ids": [9], "level": 1})
+        assert response.status_code == 400
+        assert "Invalid stage_ids [9]" in response.json()["detail"]
+        valid_wake = await client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
+        assert valid_wake.status_code == 200
+        assert valid_wake.json()["status"] == "SKIPPED"
+        invalid_wake = await client.post("/v1/omni/wakeup", json={"stage_ids": [9]})
+        assert invalid_wake.status_code == 400
+        assert "Invalid stage_ids [9]" in invalid_wake.json()["detail"]
 
 
 def test_sleep_engine_not_support(sleep_incapable_engine):
@@ -250,6 +288,47 @@ def test_manual_lifecycle_conflicts_with_auto_before_skipping(operation, sleep_c
     assert response.status_code == 409
     sleep_capable_engine.sleep.assert_not_awaited()
     sleep_capable_engine.wake_up.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operation", ["sleep", "wakeup"])
+def test_incapable_engine_returns_501_even_with_idle_timeout(operation):
+    from types import SimpleNamespace
+
+    app = _make_app(SimpleNamespace(_idle_timeout_s=300))
+    response = TestClient(app).post(f"/v1/omni/{operation}", json={"stage_ids": [0], "level": 1})
+    assert response.status_code == 501
+
+
+@pytest.mark.asyncio
+async def test_wakeup_blocked_while_level2_sleep_pending(monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
+    from vllm_omni.diffusion.data import OmniACK
+
+    engine = _make_omni(stage_types=["diffusion"])
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_sleep(stage_ids, level):
+        started.set()
+        await release.wait()
+        return [OmniACK(task_id="test", status="SUCCESS", stage_id=0, rank=0)]
+
+    monkeypatch.setattr(engine, "_sleep_diffusion", slow_sleep)
+    app = _make_app(engine)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        sleep_task = asyncio.create_task(client.post("/v1/omni/sleep", json={"stage_ids": [0], "level": 2}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            wake_resp = await client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
+            assert wake_resp.status_code == 500
+            assert "pending" in wake_resp.json()["detail"]
+        finally:
+            release.set()
+            sleep_resp = await sleep_task
+        assert sleep_resp.status_code == 200
 
 
 @pytest.mark.asyncio

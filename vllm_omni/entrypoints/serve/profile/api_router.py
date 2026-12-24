@@ -13,6 +13,7 @@ from vllm_omni.entrypoints.serve.profile.utils import raise_for_profile_rpc_fail
 
 logger = init_logger(__name__)
 router = APIRouter()
+_START_PROFILE_OVERRIDE_FIELDS = frozenset({"profile_prefix", "delay_iterations", "max_iterations", "profiler_kwargs"})
 
 
 @router.post("/start_profile")
@@ -33,11 +34,15 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
             getattr(engine_client, "stage_configs", None), request.stages if request else None
         )
         logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
-        profile_kwargs = request.model_dump(exclude={"stages"}, exclude_none=True) if request else {}
+        profile_kwargs = (
+            request.model_dump(include=_START_PROFILE_OVERRIDE_FIELDS, exclude_none=True) if request else {}
+        )
         results = await engine_client.start_profile(stages=stages, **profile_kwargs)
         raise_for_profile_rpc_failures(results)
         logger.info("Profiler started.")
         return JSONResponse(content={"status": "SUCCESS"})
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Failed to start profiler: %s", e)
         raise HTTPException(
@@ -67,6 +72,8 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
         raise_for_profile_rpc_failures(results)
         logger.info("Profiler stopped.")
         return JSONResponse(content={"status": "SUCCESS"})
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Failed to stop profiler: %s", e)
         raise HTTPException(
