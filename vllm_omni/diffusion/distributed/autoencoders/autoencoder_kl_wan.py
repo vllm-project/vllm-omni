@@ -379,19 +379,8 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
             dst = self._vllm_omni_wan_spatial_shard_dst
             group = self._vllm_omni_wan_spatial_shard_group
             produce_output = dst is None or dist.get_rank(group=group) == dst
-        # Fast path is incompatible with keep_cache: decode_frames always calls
-        # clear_cache() internally and uses first_chunk=index==0 unconditionally.
-        if (
-            not keep_cache
-            and on_chunk is None
-            and produce_output
-            and is_installed(self)
-            and not torch.is_grad_enabled()
-        ):
-            try:
-                out = decode_frames(self, z)
-            finally:
-                self.clear_cache()
+        if on_chunk is None and produce_output and is_installed(self) and not torch.is_grad_enabled():
+            out = decode_frames(self, z, keep_cache=keep_cache, first_chunk=first_chunk)
             if not return_dict:
                 return (out,)
             return DecoderOutput(sample=out)

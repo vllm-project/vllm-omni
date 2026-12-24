@@ -3756,7 +3756,11 @@ class _DummyWorldGroup:
     ("model_variant", "step_execution", "ulysses_degree", "override", "expected_installed"),
     [
         ("editing-pro", False, 1, None, False),
-        ("editing-mini", True, 1, None, False),
+        ("editing-mini", True, 1, None, True),
+        ("avatar-mini", True, 1, None, True),
+        ("editing-mini", True, 1, False, False),
+        ("editing-mini", True, 4, None, False),
+        ("editing-mini", True, 4, True, True),
         ("editing-mini", False, 4, None, False),
         ("editing-mini", False, 4, True, True),
         ("editing-pro", True, 1, None, False),
@@ -3764,7 +3768,7 @@ class _DummyWorldGroup:
         ("editing-mini", False, 1, False, False),
     ],
 )
-def test_load_vae_keeps_fast_path_opt_in_for_pro_and_realtime(
+def test_load_vae_keeps_fast_path_opt_in_for_pro_and_multi_gpu(
     tmp_path,
     monkeypatch,
     model_variant: str,
@@ -3810,7 +3814,7 @@ def test_load_vae_keeps_fast_path_opt_in_for_pro_and_realtime(
     assert pipe.enable_vae_fast_path is expected_installed
     monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path / "Wan2.2_VAE.pth")
 
-    if step_execution and variant == "pro" and override is None:
+    if step_execution and override is None:
 
         class StubBackbone(torch.nn.Module):
             def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:

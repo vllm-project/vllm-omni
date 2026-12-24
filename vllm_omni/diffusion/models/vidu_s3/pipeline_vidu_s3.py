@@ -221,7 +221,7 @@ def resolve_avatar_dac_device(
 
 
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
-    return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
+    return variant == "mini" and od_config.parallel_config.world_size == 1
 
 
 def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
@@ -301,9 +301,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
-            single-GPU offline Mini and False for multi-GPU Mini, Pro, and
-            realtime (stepwise) execution, keeping unvalidated multi-rank and
-            streaming paths opt-in.
+            single-GPU Mini (offline and realtime stepwise execution) and
+            False for multi-GPU Mini and Pro, keeping unvalidated multi-rank
+            paths opt-in.
     """
 
     supports_request_batch: ClassVar[bool] = False
