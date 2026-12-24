@@ -106,3 +106,34 @@ def test_terminal_flush_uses_same_defaults_as_streaming_path() -> None:
     assert sentinel is not None
     assert sentinel.codes.audio.numel() // 36 == 3
     assert sentinel.meta.finished.item() is True
+
+
+def test_terminal_flush_reuses_streaming_fallbacks_below_minimum() -> None:
+    transfer_manager = _TransferManager()
+    transfer_manager.connector.config = {"extra": {"codec_chunk_frames": 2, "codec_left_context_frames": 3}}
+    request = _Request(external_req_id="below-minimum")
+
+    for group_id in range(1, 13):
+        frame = torch.full((1, 1, 8, 4), group_id, dtype=torch.long)
+        payload = llm2code2wav_async_chunk(transfer_manager, {"codes": {"audio": frame}}, request)
+        if group_id != 10:
+            assert payload is None
+            continue
+
+        assert payload is not None
+        assert payload.meta.finished.item() is False
+        assert payload.meta.left_context_size == 0
+        assert payload.meta.codec_chunk_frames == 10
+        assert payload.meta.codec_left_context_frames == 40
+        assert payload.codes.audio.reshape(-1, 36)[:, 1].tolist() == list(range(1, 11))
+
+    tail = llm2code2wav_async_chunk(transfer_manager, None, request, is_finished=True)
+
+    assert tail is not None
+    assert tail.meta.finished.item() is True
+    assert tail.meta.codec_chunk_frames == 10
+    assert tail.meta.codec_left_context_frames == 40
+    assert tail.meta.left_context_size == 10
+    groups = tail.codes.audio.reshape(-1, 36)[:, 1].tolist()
+    assert groups[: tail.meta.left_context_size] == list(range(1, 11))
+    assert groups[tail.meta.left_context_size :] == [11, 12]
