@@ -4,8 +4,10 @@
 
 ``install_vae_xefmha(decoder, device, logger)`` rebinds each decoder
 block's ``attn.perform_attention`` to ``xpu_ops.flash_attn_varlen_func``
-for calls inside the validated envelope: inference, single sequence,
-non-causal, FP16, 32 heads x 64 head-dim, 64-byte-aligned strides.
+for calls inside the validated envelope: inference, 1 to 8 equal-length
+sequences (the tiled decoder batches its tiles as one varlen call; with
+``max_stacked_decode_tiles=None`` a larger grid falls back), non-causal, FP16, 32 heads x 64 head-dim, 64-byte-aligned
+strides.
 Anything else falls back to the original implementation and logs the
 reason once per reason. Controlled by ``H3_VAE_XEFMHA`` (default on).
 Call it after ``install_h3_vae_optimizations()`` and before
@@ -18,6 +20,8 @@ from types import MethodType
 import torch
 
 _STATS_LOG_INTERVAL = 1000
+# Batched tiles per call checked against SDPA (B=1..8); larger batches fall back.
+_MAX_VALIDATED_BATCH = 8
 
 
 def install_vae_xefmha(decoder, device, logger):
@@ -55,11 +59,12 @@ def install_vae_xefmha(decoder, device, logger):
             query.ndim != 4
             or query.shape != key.shape
             or query.shape != value.shape
-            or query.shape[0] != 1
             or query.shape[1] <= 0
             or query.shape[2:] != (32, 64)
         ):
-            return "shape outside the validated single-sequence 32-head x 64-dim envelope"
+            return "shape outside the validated 32-head x 64-dim envelope"
+        if not 1 <= query.shape[0] <= _MAX_VALIDATED_BATCH:
+            return f"batch of {query.shape[0]} tiles outside the validated 1..{_MAX_VALIDATED_BATCH} range"
         return None
 
     def wrap(original):

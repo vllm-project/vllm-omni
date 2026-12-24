@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -27,7 +28,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture
 def mock_engine():
     with patch("vllm_omni.diffusion.inline_stage_diffusion_client.DiffusionEngine") as mock:
-        engine_instance = MagicMock()
+        engine_instance = MagicMock(shutdown_complete=True)
         engine_instance.executor = SimpleNamespace(
             register_failure_callback=MagicMock(),
             check_health=MagicMock(),
@@ -99,12 +100,14 @@ def test_inline_dispatch_preserves_payload_sender_info(client, mock_engine, stre
 
         mock_engine.step_streaming = _step_streaming
         client.od_config.streaming_output = streaming
+        kv_sender_info = {0: {"host": "10.0.0.2", "zmq_port": 50171}}
         payload_sender_info = {"host": "10.0.0.1", "zmq_port": 50071}
         kv_transfer_params = {"remote_engine_id": "mooncake-producer", "remote_block_ids": [1, 2]}
         await client.add_request_async(
             "req-payload",
             "A test prompt",
             OmniDiffusionSamplingParams(),
+            kv_sender_info=kv_sender_info,
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
         )
@@ -114,6 +117,7 @@ def test_inline_dispatch_preserves_payload_sender_info(client, mock_engine, stre
                 break
             await asyncio.sleep(0.01)
 
+        assert requests[0].kv_sender_info == kv_sender_info
         assert requests[0].payload_sender_info == payload_sender_info
         assert requests[0].kv_transfer_params == kv_transfer_params
 
@@ -235,6 +239,100 @@ async def test_inline_dispatch_request_error(client, mock_engine):
     assert not output.images
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_withdraw_before_inline_dispatch(client, mock_engine, streaming):
+    seen = []
+
+    async def stream(request):
+        seen.append(request.prompt)
+        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+    mock_engine.step_streaming = stream
+    client.od_config.streaming_output = streaming
+    params = OmniDiffusionSamplingParams()
+    await client.add_request_async("x", "old", params)
+    await client.abort_requests_async(["x", "x"])
+    await client.add_request_async("y", "peer", params)
+    await client.add_request_async("x", "new", params)
+    await asyncio.gather(*client._tasks["y"], *client._tasks["x"], return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert seen == ["peer", "new"]
+    assert not client._tasks
+    mock_engine.abort.assert_not_called()
+    assert [client.get_diffusion_output_nowait().request_id for _ in range(2)] == ["y", "x"]
+    assert client.get_diffusion_output_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_inline_shutdown_before_first_task_step(client, mock_engine):
+    await client.add_request_async("x", "old", OmniDiffusionSamplingParams())
+    (queued,) = client._tasks["x"]
+    client.shutdown()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    await asyncio.sleep(0)
+    assert not client._tasks
+    mock_engine.step_streaming.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_inline_dispatch_creation_failure(client, monkeypatch):
+    rejected = []
+
+    def reject(coro):
+        rejected.append(coro)
+        raise RuntimeError("creation failed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncio, "create_task", reject)
+        with pytest.raises(RuntimeError, match="creation failed"):
+            await client.add_request_async("x", "old", OmniDiffusionSamplingParams())
+    assert len(rejected) == 1
+    assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
+    assert not client._tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_inline_abort_reaches_all_dispatches_for_one_id(client, mock_engine, started):
+    entered, release = asyncio.Event(), asyncio.Event()
+    visits = []
+
+    async def stream(request):
+        visits.append(request.prompt)
+        entered.set()
+        await release.wait()
+        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+    mock_engine.step_streaming = stream
+    params = OmniDiffusionSamplingParams()
+    await client.add_request_async("x", "first", params)
+    if started:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    await client.add_request_async("x", "update", params)
+    await client.add_request_async("x", "last", params)
+    group = list(client._tasks["x"])
+    try:
+        await client.abort_requests_async(["x"])
+        if started:
+            mock_engine.abort.assert_called_once_with("x")
+        else:
+            mock_engine.abort.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(*group, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert visits == (["first"] if started else [])
+    if started:
+        output = client.get_diffusion_output_nowait()
+        assert output is not None and output.request_id == "x"
+    else:
+        assert client.get_diffusion_output_nowait() is None
+    assert not client._tasks
+
+
 def test_inline_shutdown(client, mock_engine):
     assert not client._shutting_down
 
@@ -243,6 +341,24 @@ def test_inline_shutdown(client, mock_engine):
 
     assert client._shutting_down
     mock_engine.close.assert_called_once()
+
+
+def test_inline_shutdown_retries_after_engine_close_failure(client, mock_engine):
+    mock_engine.close.side_effect = [RuntimeError("graph retirement"), None]
+
+    with pytest.raises(RuntimeError, match="graph retirement"):
+        client.shutdown()
+
+    assert client._shutting_down
+    assert not client._shutdown_complete
+    mock_engine.close.assert_called_once()
+
+    client.shutdown()
+    assert client._shutdown_complete
+    assert mock_engine.close.call_count == 2
+
+    client.shutdown()
+    assert mock_engine.close.call_count == 2
 
 
 def test_inline_shutdown_runs_after_orchestrator_premark(client, mock_engine):

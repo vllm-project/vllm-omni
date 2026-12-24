@@ -9,11 +9,13 @@ from vllm.sampling_params import SamplingParams
 
 from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE
 from tests.helpers.mark import hardware_test
-from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
+from vllm_omni.model_executor.duplex_action_capture import DuplexActionCaptureProducer
+from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper, DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
     MiniCPMO45DuplexSampler,
     _sampling_context,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model]
 
@@ -37,15 +39,26 @@ def test_mrv2_rows_read_sampling_params_from_intermediate_buffers():
 
 
 @pytest.mark.cpu
-def test_mrv2_thinker_payload_uses_output_channel_contract():
-    sampler = MiniCPMO45DuplexSampler(object(), SimpleNamespace())
+@pytest.mark.parametrize("yielded", [False, True], ids=["no-yield", "yield"])
+def test_mrv2_thinker_payload_uses_output_channel_contract(yielded):
+    state = _MiniCPMO45Stage0SessionState(session_id="s", keep_listen_this_step=yielded)
+    model = SimpleNamespace(
+        _minicpmo45_duplex_request_sessions={"a": "s"},
+        _minicpmo45_duplex_data_plane_helper=SimpleNamespace(sessions={"s": state}),
+    )
+    sampler = MiniCPMO45DuplexSampler(object(), model)
     tokens = torch.tensor([[7]])
     standard = (SimpleNamespace(sampled_token_ids=tokens), torch.ones(1), torch.zeros(1))
-    output = sampler.sample_step(None, None, None, None, lambda *_args: standard)
-    payload = {"latent": torch.ones(1, 2)}
+    batch = SimpleNamespace(req_ids=["a", "b"])
+    output = sampler.sample_step(None, batch, None, None, lambda *_args: standard)
     assert output.sampler_output is standard[0]
     assert output.include_hidden_states is False
-    assert output.finalize_multimodal(payload, [1]) is payload
+    payload = {"latent": torch.ones(1, 2)}
+    final = output.finalize_multimodal(payload, [1, 1])
+    assert final["latent"] is payload["latent"] and "duplex_speech_yield" not in payload
+    assert final["duplex_speech_yield"] == [int(yielded), 0]
+    output = sampler.sample_step(None, batch, None, None, lambda *_args: standard)
+    assert output.finalize_multimodal({}, [1, 1])["duplex_speech_yield"] == [0, 0]
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
@@ -286,3 +299,41 @@ def test_thinker_policy_reads_logits_in_place_when_every_row_is_duplex(mocker, a
         assert policy_logits is not logits
         torch.testing.assert_close(policy_logits, logits[:1])
     assert base.call_args.args[0] is logits
+
+
+@pytest.mark.cpu
+def test_mrv2_sample_step_publishes_capture_payloads_on_the_dedicated_field():
+    # Capture payloads ride the dedicated field: never ``multimodal_outputs``,
+    # whose non-None value replaces the forward's Thinker latent payload.
+    model = SimpleNamespace()
+    sampler = MiniCPMO45DuplexSampler(object(), model)
+    batch = SimpleNamespace(req_ids=["req-1"])
+    tokens = torch.tensor([[7]])
+    standard = (SimpleNamespace(sampled_token_ids=tokens), torch.ones(1), torch.zeros(1))
+
+    output = sampler.sample_step(None, batch, None, None, lambda *_args: standard)
+    assert output.action_capture is None
+    assert output.multimodal_outputs is None
+    assert output.include_hidden_states is False
+    assert output.finalize_multimodal is not None
+
+    producer = model._action_capture_producer = DuplexActionCaptureProducer()
+    row = DuplexSamplingRow(
+        row_idx=0,
+        request_id="req-1",
+        session_id="sess",
+        seq=1,
+        payload=None,
+        max_tokens=None,
+        epoch=0,
+        action_capture={"enabled": True, "seed": 11, "response_index": 0},
+    )
+    producer.begin_step((row,), device=torch.device("cpu"))
+    producer.stash(0, {"schema_version": 1, "token_ids": [3]})
+    output = sampler.sample_step(None, batch, None, None, lambda *_args: standard)
+    assert output.action_capture == {"req-1": {"schema_version": 1, "token_ids": [3]}}
+    assert output.multimodal_outputs is None
+    assert output.include_hidden_states is False
+    assert output.finalize_multimodal is not None
+    assert producer.take_step() == {}
+    assert sampler.sample_step(None, batch, None, None, lambda *_args: standard).action_capture is None

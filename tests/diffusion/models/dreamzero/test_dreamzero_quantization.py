@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Quantization wiring for the DreamZero DiT.
 
@@ -101,7 +101,7 @@ def _build(m, num_layers: int, quant_config=None, model_type: str = "i2v"):
     )
 
 
-def _linears(model) -> dict[str, object]:
+def _linears(model) -> dict[str, _FakeLinear]:
     return {path: mod for path, mod in model.named_modules() if isinstance(mod, _FakeLinear)}
 
 
@@ -207,6 +207,7 @@ class _ReachedTransformerError(Exception):
 def _transformer_quant_config(monkeypatch, quantization_config):
     """Run `DreamZeroPipeline.__init__` up to the DiT and return the quant_config it receives."""
     from vllm_omni.diffusion.models.dreamzero import pipeline_dreamzero as p
+    from vllm_omni.experimental.ar_diffusion.engine import AR_DIFFUSION_MODEL_RUNNER_CLS
 
     captured = {}
 
@@ -231,7 +232,7 @@ def _transformer_quant_config(monkeypatch, quantization_config):
     monkeypatch.setattr(p, "resolve_offload_strategy", lambda od_config: p.OffloadStrategy.MODEL_LEVEL)
     monkeypatch.setattr(p, "CausalWanModel", transformer)
     od_config = SimpleNamespace(
-        engine_backend="ar_diffusion",
+        diffusion_model_runner_cls=AR_DIFFUSION_MODEL_RUNNER_CLS,
         model="/nonexistent/dreamzero",
         model_config={},
         model_paths={},

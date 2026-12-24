@@ -26,14 +26,15 @@ that completion/stream-ordering guarantee, not on host blocking: this chunk's co
 been submitted, so the device has queued work while the caller is inside ``wait()``, and the next
 attention is enqueued immediately afterwards.
 
-All staging buffers and the output are owned by the runner and reused across layers and calls. Reuse is
-safe because each call starts by ordering the side stream behind the compute stream, which already
-contains every earlier read of them.
+All staging buffers and the output are owned by the runner and reused across layers and calls.
+The side stream waits for the compute stream to finish any prior reads before packing.
+Each reverse exchange follows its attention event.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import accumulate
 
 import torch
 import torch.distributed as dist
@@ -53,30 +54,54 @@ class NPUOverlapUlysses:
         self.fwd_in: list[torch.Tensor] = []
         self.fwd_out: list[torch.Tensor] = []
         self.rev_staging: list[torch.Tensor] = []
-        self.output: torch.Tensor | None = None
+        self.output: torch.Tensor
 
-    def _configure(self, seq_local: int, heads: int, head_dim: int, chunks: int, dtype: torch.dtype) -> None:
-        layout = (seq_local, heads, head_dim, chunks, dtype)
+    def _configure(
+        self,
+        seq_local: int,
+        heads: int,
+        head_dim: int,
+        chunks: int,
+        dtype: torch.dtype,
+        partitions: int = 1,
+        chunk_sizes: tuple[int, ...] | None = None,
+    ) -> None:
+        """Rebuild the workspace when the QKV shape, dtype or ordered chunk layout changes.
+
+        Raise ValueError if the chunks cannot partition each rank's heads.
+        Drain queued work before replacing the buffers for a valid new layout.
+        """
+        layout = (seq_local, heads, head_dim, chunks, dtype, partitions, chunk_sizes)
         if layout == self.layout:
             return
         n = self.n
-        if heads % (n * chunks):
-            raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
+        if partitions > 1 and (partitions != n * chunks or chunk_sizes is not None):
+            raise ValueError("Pre-partitioned QKV requires one equal partition per rank and chunk")
+        if chunk_sizes is None:
+            if chunks <= 0 or heads % (n * chunks):
+                raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
+            chunk_sizes = (heads // (n * chunks),) * chunks
+        elif (
+            len(chunk_sizes) != chunks
+            or any(type(w) is not int or w <= 0 for w in chunk_sizes)
+            or sum(chunk_sizes) * n != heads
+        ):
+            raise ValueError(f"expected {chunks} positive chunk sizes covering {heads} heads across {n} ranks")
         # Preserve the previous buffers until no queued work can still touch them.
         torch.npu.synchronize(self.device)
-        self.s, self.h, self.d, self.k = seq_local, heads, head_dim, chunks
-        self.hpr, self.hc = heads // n, heads // (n * chunks)
+        self.s, self.h, self.d = seq_local, heads, head_dim
+        self.hpr = heads // n
+        self.ranges = tuple(zip(accumulate(chunk_sizes, initial=0), chunk_sizes))
         self.dtype = dtype
+        self.grouped = partitions > 1
         # Forward wire layout: [chunk] x {q,k,v}, each [dest rank, local seq, batch, chunk heads, D].
-        self.fwd_in = [
-            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
-        ]
         self.fwd_out = [
-            torch.empty((3, n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
+            torch.empty((3, n, seq_local, 1, w, head_dim), dtype=dtype, device=self.device) for w in chunk_sizes
         ]
+        self.fwd_in = [] if self.grouped else [torch.empty_like(x) for x in self.fwd_out]
         # Reverse wire layout: [chunk] [source rank, local seq, batch, chunk heads, D].
         self.rev_staging = [
-            torch.empty((n, seq_local, 1, self.hc, head_dim), dtype=dtype, device=self.device) for _ in range(chunks)
+            torch.empty((n, seq_local, 1, w, head_dim), dtype=dtype, device=self.device) for w in chunk_sizes
         ]
         self.output = torch.empty((1, seq_local, heads, head_dim), dtype=dtype, device=self.device)
         while len(self.ev_attn) < chunks:
@@ -91,10 +116,10 @@ class NPUOverlapUlysses:
         value: torch.Tensor,
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
-        s, h, d, k = self.s, self.h, self.d, self.k
-        n, hpr, hc = self.n, self.hpr, self.hc
-        expected = (1, s, h, d)
+        """Accept BSND or contiguous [chunks * ranks, S, chunk_heads, D] and restore BSND."""
+        s, h, d, k = self.s, self.h, self.d, len(self.ranges)
+        n, hpr, hc = self.n, self.hpr, self.ranges[0][1]
+        expected = (k * n, s, hc, d) if self.grouped else (1, s, h, d)
         for x in (query, key, value):
             if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
                 raise ValueError(
@@ -106,31 +131,30 @@ class NPUOverlapUlysses:
 
         compute = torch.npu.current_stream(self.device)
         side = self.stream
-        # The inputs were produced on the compute stream; everything queued there also covers the
-        # previous call's reads of our staging buffers.
         side.wait_stream(compute)
 
-        # Forward: every chunk's head slice is permuted and submitted; the next chunk's collective is
-        # already on the side stream while the host waits for this one.
         fwd_works: list[list] = []
         with torch.npu.stream(side):
-            for c in range(k):
-                src = (query, key, value)
+            for c, (start, hc) in enumerate(self.ranges):
                 works = []
-                for t in range(3):
-                    # [1, s, H, D] -> this chunk's [dest rank, s, 1, hc, D] block.
-                    self.fwd_in[c][t].copy_(
-                        src[t].view(1, s, n, hpr, d)[:, :, :, c * hc : (c + 1) * hc, :].permute(2, 1, 0, 3, 4)
-                    )
-                    works.append(
-                        dist.all_to_all_single(self.fwd_out[c][t], self.fwd_in[c][t], group=self.group, async_op=True)
-                    )
+                for t, tensor in enumerate((query, key, value)):
+                    if self.grouped:
+                        send = tensor.view(k, n, s, 1, hc, d)[c]
+                    else:
+                        send = self.fwd_in[c][t]
+                        heads = tensor.view(1, s, n, hpr, d)
+                        send.copy_(heads[:, :, :, start : start + hc, :].permute(2, 1, 0, 3, 4))
+                    works.append(dist.all_to_all_single(self.fwd_out[c][t], send, group=self.group, async_op=True))
                 fwd_works.append(works)
 
         # Attention chunk c waits only for its own exchange; its output exchange is submitted right after.
         rev_works: list = []
-        head_blocks = self.output.view(1, s, n, hpr, d)
-        for c in range(k):
+        if self.grouped:
+            head_blocks = self.output.view(s, k, n, hc, d).unbind(1)
+        else:
+            blocks = self.output.view(s, n, hpr, d)
+            head_blocks = tuple(blocks[:, :, start : start + width] for start, width in self.ranges)
+        for c, (_, hc) in enumerate(self.ranges):
             for work in fwd_works[c]:
                 work.wait()
             out = attn_fn(
@@ -150,11 +174,9 @@ class NPUOverlapUlysses:
                 )
 
         # Chunk c gathers the same head slice from every rank into this rank's rows.
-        for c in range(k):
+        for c, (_, hc) in enumerate(self.ranges):
             rev_works[c].wait()
-            head_blocks[0, :, :, c * hc : (c + 1) * hc, :].copy_(
-                self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3)
-            )
+            head_blocks[c].copy_(self.rev_staging[c].view(n, s, hc, d).permute(1, 0, 2, 3))
         return self.output
 
 
@@ -169,13 +191,19 @@ def run_ulysses_overlap_npu(
     attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     *,
     chunks: int,
+    chunk_sizes: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    _, s, h, d = query.shape
+    """Apply attn_fn to each exchanged QKV group and return the runner's reusable output.
+
+    All ranks in pg must use the same chunks and ordered chunk_sizes.
+    Invalid partitions raise ValueError before the first exchange.
+    """
+    partitions, s, heads_per_partition, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)
     if runner is None:
         runner = _RUNNERS[cache_key] = NPUOverlapUlysses(pg, device=query.device)
-    runner._configure(s, h, d, chunks, query.dtype)
+    runner._configure(s, heads_per_partition * partitions, d, chunks, query.dtype, partitions, chunk_sizes)
     return runner.run(query, key, value, attn_fn)
 
 

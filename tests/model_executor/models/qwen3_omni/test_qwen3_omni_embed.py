@@ -28,6 +28,7 @@ pytestmark = [
     pytest.mark.core_model,
     *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="requires NVIDIA CUDA"),
+    pytest.mark.nvidia_only,
 ]
 
 _SHAPE = ModelShape(

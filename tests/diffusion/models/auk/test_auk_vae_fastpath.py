@@ -256,7 +256,7 @@ def test_fused_activation_is_skipped_off_cuda() -> None:
     assert activation(x).shape == (1, 4, 16)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="The fused activation kernels require CUDA")
 @torch.inference_mode()
 def test_fused_activation_is_skipped_without_triton(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -284,7 +284,7 @@ def _activation_input(layout: str, length: int) -> torch.Tensor:
     return x * 3
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="The fused activation kernels require CUDA")
 @pytest.mark.parametrize("layout", ["contiguous", "transposed", "sliced"])
 @pytest.mark.parametrize("causal", [False, True])
