@@ -92,10 +92,23 @@ if HAS_TRITON:
         spatial,
         channels,
         scale,
+        fix_in0,
+        fix_out0,
+        fix_in1,
+        fix_out1,
+        fix_in2,
+        fix_out2,
+        fix_in3,
+        fix_out3,
         SILU: tl.constexpr,
+        NFIX: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """``out = ((x / denom) * scale * gamma + 0.0)`` [then SiLU] with ATen's rounding points.
+
+        ``SILU``: 0 none, 1 with an IEEE divide, 2 with Triton's fast divide, where the first ``NFIX`` (input bits,
+        output bits) pairs replace the outputs of the inputs it rounds differently. Mode 2 is used only with the
+        pairs :func:`silu_epilogue_is_exact` found by checking every input value.
 
         ``X``/``OUT`` are dense ``(rows, spatial)`` with ``rows = batch * channels``;
         ``DENOM`` is fp32 ``(batch, spatial)``; ``GAMMA`` is ``(channels,)``.
@@ -118,9 +131,24 @@ if HAS_TRITON:
         v = (v * scale).to(dtype).to(tl.float32)
         v = (v * g).to(dtype).to(tl.float32)
         v = (v + 0.0).to(dtype)
-        if SILU:
+        if SILU == 1:
             v32 = v.to(tl.float32)
             v = div_rn(v32, 1.0 + tldevice.exp(-v32)).to(dtype)
+        elif SILU == 2:
+            v32 = v.to(tl.float32)
+            s = (v32 / (1.0 + tldevice.exp(-v32))).to(dtype)
+            if NFIX > 0:
+                ib = v.to(tl.int16, bitcast=True)
+                sb = s.to(tl.int16, bitcast=True)
+                sb = tl.where(ib == fix_in0, fix_out0, sb)
+                if NFIX > 1:
+                    sb = tl.where(ib == fix_in1, fix_out1, sb)
+                if NFIX > 2:
+                    sb = tl.where(ib == fix_in2, fix_out2, sb)
+                if NFIX > 3:
+                    sb = tl.where(ib == fix_in3, fix_out3, sb)
+                s = sb.to(tl.int16).to(dtype, bitcast=True)
+            v = s
         tl.store(OUT + base, v, mask=mask)
 
     _spatial_rms_norm_scale_kernel = triton.jit(_rms_norm_scale_kernel.fn, do_not_specialize=["spatial", "channels"])
@@ -134,6 +162,8 @@ def rms_norm_scale(
     *,
     silu: bool = False,
     spatial_shard: bool | None = None,
+    _silu_mode: int | None = None,
+    _silu_fix: tuple[tuple[int, int], ...] | None = None,
 ) -> torch.Tensor | None:
     """``(x / denom) * scale * gamma + 0.0`` (optionally followed by SiLU), or ``None`` to decline.
 
@@ -164,12 +194,16 @@ def rms_norm_scale(
     if spatial_blocks > _MAX_GRID_Y:
         return None
 
+    if spatial_shard is None:
+        spatial_shard = in_multi_gpu_spatial_decode()
+    key = (_device_key(x.device), x.dtype, spatial_shard)
+    mode = (_silu_mode if _silu_mode is not None else _SILU_MODE.get(key, 1)) if silu else 0
+    fixes = list(_silu_fix if _silu_fix is not None else _SILU_FIX.get(key, ())) if mode == 2 else []
+    fix_args = [v for pair in fixes for v in pair] + [0] * (8 - 2 * len(fixes))
     out = torch.empty_like(x)
     grid = (batch * channels, spatial_blocks)
+    kernel = _spatial_rms_norm_scale_kernel if spatial_shard else _rms_norm_scale_kernel
     with torch.get_device_module().device(x.device):
-        if spatial_shard is None:
-            spatial_shard = in_multi_gpu_spatial_decode()
-        kernel = _spatial_rms_norm_scale_kernel if spatial_shard else _rms_norm_scale_kernel
         kernel[grid](
             x,
             denom,
@@ -178,7 +212,9 @@ def rms_norm_scale(
             spatial,
             channels,
             float(scale),
-            SILU=silu,
+            *fix_args,
+            SILU=mode,
+            NFIX=len(fixes),
             BLOCK=_BLOCK,
             num_warps=_NUM_WARPS,
             # FMA contraction would swallow one of the low-precision roundings.
@@ -196,19 +232,35 @@ def _bitwise_equal_allow_nan(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool((same_bits | both_nan).all().item())
 
 
+def _device_key(device: torch.device) -> str:
+    """``xpu`` and ``xpu:0`` name the same device; key the SiLU verdicts by the indexed form."""
+    device = torch.device(device)
+    if device.index is None and device.type != "cpu":
+        device = torch.device(device.type, torch.get_device_module(device.type).current_device())
+    return str(device)
+
+
 _SILU_EXACT_CACHE: dict[tuple[str, torch.dtype, bool], bool] = {}
+# Kernel SiLU mode per (device, dtype, kernel variant) proven exact by silu_epilogue_is_exact;
+# 1 (IEEE divide) until then.
+_SILU_MODE: dict[tuple[str, torch.dtype, bool], int] = {}
+# Mode 2 corrections: (input bits, output bits) for the inputs the fast divide rounds differently from F.silu.
+_SILU_FIX: dict[tuple[str, torch.dtype, bool], tuple[tuple[int, int], ...]] = {}
+_MAX_SILU_FIX = 4
 
 
 def silu_epilogue_is_exact(device: torch.device, dtype: torch.dtype, *, spatial_shard: bool = False) -> bool:
     """Exhaustively verify the fused SiLU epilogue against ``F.silu`` for one dtype.
 
     bf16 and fp16 have 65,536 values each, so the check is complete and costs
-    about a millisecond. The result is cached per device and kernel variant. fp32 cannot be
-    checked exhaustively and always returns ``False``.
+    about a millisecond. The verdict is the IEEE-divide epilogue's; when it holds,
+    :func:`rms_norm_scale` switches to the fast divide if that (with at most four
+    patched inputs) is also bit-identical for every value. The result is
+    cached per device and kernel variant. fp32 cannot be checked exhaustively and always returns ``False``.
     """
     if dtype not in (torch.bfloat16, torch.float16):
         return False
-    key = (str(device), dtype, spatial_shard)
+    key = (_device_key(device), dtype, spatial_shard)
     cached = _SILU_EXACT_CACHE.get(key)
     if cached is not None:
         return cached
@@ -219,11 +271,45 @@ def silu_epilogue_is_exact(device: torch.device, dtype: torch.dtype, *, spatial_
             x = bits.view(dtype).reshape(1, 1, -1)
             denom = torch.ones((1, 1, x.shape[-1]), dtype=torch.float32, device=device)
             gamma = torch.ones((1,), dtype=dtype, device=device)
-            out = rms_norm_scale(x, denom, gamma, 1.0, silu=True, spatial_shard=spatial_shard)
-            if out is not None:
-                # The reference epilogue also ends with ``+ 0.0`` before SiLU.
-                reference = F.silu(x + 0.0)
-                result = _bitwise_equal_allow_nan(out, reference)
+            # The reference epilogue also ends with ``+ 0.0`` before SiLU.
+            reference = F.silu(x + 0.0)
+            # The verdict is the IEEE-divide epilogue's: other fused kernels that read it (encoder norm + cache)
+            # use that divide, so a dtype only it rounds wrongly (fp16 on CRI) must stay unfused.
+            exact = rms_norm_scale(x, denom, gamma, 1.0, silu=True, spatial_shard=spatial_shard, _silu_mode=1)
+            result = exact is not None and _bitwise_equal_allow_nan(exact, reference)
+            if result:
+                # rms_norm_scale itself may then use the fast divide where it is proven equal for every value.
+                fast = rms_norm_scale(
+                    x, denom, gamma, 1.0, silu=True, spatial_shard=spatial_shard, _silu_mode=2, _silu_fix=()
+                )
+                if fast is not None:
+                    bad = (
+                        (
+                            (fast.view(torch.int16) != reference.view(torch.int16))
+                            & ~(torch.isnan(fast) & torch.isnan(reference))
+                        )
+                        .flatten()
+                        .nonzero()
+                        .flatten()
+                    )
+                    fixes = tuple((int(bits[i]), int(reference.view(torch.int16).flatten()[i])) for i in bad.tolist())
+                    if len(fixes) <= _MAX_SILU_FIX and (
+                        not fixes
+                        or _bitwise_equal_allow_nan(
+                            rms_norm_scale(
+                                x,
+                                denom,
+                                gamma,
+                                1.0,
+                                silu=True,
+                                spatial_shard=spatial_shard,
+                                _silu_mode=2,
+                                _silu_fix=fixes,
+                            ),
+                            reference,
+                        )
+                    ):
+                        _SILU_MODE[key], _SILU_FIX[key] = 2, fixes
         except Exception:  # pragma: no cover - depends on the installed toolkit
             result = False
     _SILU_EXACT_CACHE[key] = result
