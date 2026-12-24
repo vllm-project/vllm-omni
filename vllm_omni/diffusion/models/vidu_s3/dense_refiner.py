@@ -11,29 +11,28 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
-from vllm.triton_utils import tl, triton
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.fused import refiner_affine
+from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, precompute_adaln, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
     is_gpu_collective_backend,
     is_gpu_device,
-    is_gpu_tensor,
     resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
@@ -163,19 +162,12 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
-                for time in (0.0, 0.5)
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+        prepare_quantized_weights(self, self.device)
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
+        )
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
@@ -314,98 +306,6 @@ class ViduS3DenseRefiner(nn.Module):
     def reset(self) -> None:
         self.previous_lr = self.dac_tail = None
         self.next_start = 0
-
-
-@triton.jit
-def _refiner_affine_kernel(
-    x_ptr,
-    scale_ptr,
-    residual_ptr,
-    selector_ptr,
-    out_ptr,
-    scale_stride,
-    width: tl.constexpr,
-    has_residual: tl.constexpr,
-    has_selector: tl.constexpr,
-    block_w: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, block_w)
-    mask = cols < width
-    x = tl.load(x_ptr + row * width + cols, mask, other=0).to(tl.float32)
-    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / width) + 1.0e-6)
-    scale_row = tl.load(selector_ptr + row).to(tl.int64) if has_selector else 0
-    s = tl.load(scale_ptr + scale_row * scale_stride + cols, mask, other=0).to(tl.float32)
-    delta = (x * inv_rms * s).to(out_ptr.dtype.element_ty)
-    if has_residual:
-        res = tl.load(residual_ptr + row * width + cols, mask, other=0)
-        out = res + delta
-    else:
-        out = delta
-    tl.store(out_ptr + row * width + cols, out, mask)
-
-
-def refiner_affine(x, scale, residual=None, *, selector=None):
-    width = x.shape[-1]
-    rows = x.numel() // width if width > 0 else 0
-    has_selector = selector is not None
-    can_fuse = (
-        is_gpu_tensor(x)
-        and rows > 0
-        and width <= 8192
-        and x.is_contiguous()
-        and (
-            residual is None
-            or (
-                residual.shape == x.shape
-                and residual.dtype == x.dtype
-                and residual.is_contiguous()
-                and residual.device == x.device
-            )
-        )
-        and scale.device == x.device
-        and scale.stride(-1) == 1
-        and (
-            (not has_selector and scale.numel() == width)
-            or (
-                has_selector
-                and selector.ndim == 1
-                and selector.shape[0] == rows
-                and selector.is_contiguous()
-                and selector.device == x.device
-                and scale.numel() == scale.shape[0] * width
-            )
-        )
-    )
-    if can_fuse:
-        out = torch.empty_like(x)
-        block_w = max(32, triton.next_power_of_2(width))
-        scale_stride = scale.stride(0) if has_selector else 0
-        with current_omni_platform.device(x.device):
-            _refiner_affine_kernel[(rows,)](
-                x,
-                scale,
-                residual if residual is not None else x,
-                selector if has_selector else x,
-                out,
-                scale_stride,
-                width,
-                residual is not None,
-                has_selector,
-                block_w,
-                num_warps=8 if block_w >= 2048 else 4,
-                enable_fp_fusion=False,
-            )
-        return out
-    values = x.float()
-    if ascend_fast_mode(x.device):
-        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
-
-        normalized = refiner_rms_norm(values)
-    else:
-        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
-    delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
-    return delta if residual is None else residual + delta
 
 
 class RefinerAttention(nn.Module):

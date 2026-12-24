@@ -76,6 +76,7 @@ class InlineStageDiffusionClient(StageClientBase):
         self._engine_dead = False
         self._shutting_down = False
         self._shutdown_complete = False
+        self._executor_stopped = False
         self._shutdown_lock = threading.Lock()
 
         self._engine.executor.register_failure_callback(self._mark_engine_dead)
@@ -141,7 +142,7 @@ class InlineStageDiffusionClient(StageClientBase):
         request_id: str,
         prompt: Any,
         sampling_params: OmniDiffusionSamplingParams,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> None:
@@ -385,11 +386,12 @@ class InlineStageDiffusionClient(StageClientBase):
                 # pool can observe shutdown instead of keeping stage teardown
                 # blocked while the executor waits for that RPC.
                 self._engine.close()
-            except Exception:
-                pass
+            finally:
+                if not self._executor_stopped:
+                    try:
+                        self._executor.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        logger.exception("Inline diffusion thread pool shutdown encountered an error")
+                    self._executor_stopped = True
 
-            try:
-                self._executor.shutdown(wait=True, cancel_futures=True)
-            except Exception:
-                pass
-            self._shutdown_complete = True
+            self._shutdown_complete = self._engine.shutdown_complete
