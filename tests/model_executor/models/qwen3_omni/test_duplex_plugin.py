@@ -1746,8 +1746,9 @@ async def test_visual_capture_records_submitted_pixels_and_request(tmp_path, mon
     try:
         await h.run(CreateItem(item=image_item()))
         await h.run(append_audio())
-        await h.run(Commit(final=True, create_response=True))
-        submission = h.port.submissions[-1]
+        h.submit(Commit(final=True, create_response=True))
+        await asyncio.wait_for(h.port.first_submission.wait(), timeout=10)
+        (submission,) = h.port.submissions
         captures = list(tmp_path.glob("*/input.json"))
         assert len(captures) == 1
         metadata = json.loads(captures[0].read_text())
