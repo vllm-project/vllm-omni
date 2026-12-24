@@ -102,8 +102,7 @@ example. This requires:
 The async_chunk example uses ``AsyncOmni`` instead of the synchronous ``Omni``
 class, which enables the async orchestrator to receive stage-0 intermediate
 outputs and trigger downstream stages early. Chunk data flows directly between
-stage workers via the in-worker ``OmniChunkTransferAdapter`` / connector,
-**not** through the orchestrator.
+stage workers through the MRv2 data plane and its connector.
 
 #### Single prompt
 

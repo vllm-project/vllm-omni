@@ -68,7 +68,7 @@ def test_codes_accumulate_across_steps_and_chunk_is_withheld_until_full():
     assert payload.meta.left_context_size == 0
 
 
-def test_native_async_window_preserves_audio8_codes():
+def test_native_async_window_keeps_audio8_prompt_accounting():
     from vllm_omni.data_entry_keys import to_dict
     from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
@@ -76,9 +76,9 @@ def test_native_async_window_preserves_audio8_codes():
     request = _make_request()
     assert _step(manager, request, 1) is None
     window = to_dict(_step(manager, request, 2))
-    adapter = DefaultSchedulingMetadataAdapter(window_codes_as_placeholder=True)
+    adapter = DefaultSchedulingMetadataAdapter()
     update = adapter.extract(window, model_mode="generation")
-    assert update is not None and update.prompt_token_ids == (0,)
+    assert update is not None and update.prompt_token_ids == (1, 2, 1, 2, 1, 2)
     assert torch.equal(window["codes"]["audio"], torch.tensor([[1, 2], [1, 2], [1, 2]]))
 
 
