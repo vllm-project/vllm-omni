@@ -214,6 +214,13 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --omni-master-port 26000
 ```
 
+With the default async chunk configuration, the headless Talker reports each
+decode step so the API server can track token counts, time to first token and
+inter-token latency. Each process reads its own flags. To disable these
+statistics and skip routine Talker step reports, add `--disable-log-stats`
+to both the Stage 0 and Stage 1 commands. The Talker still sends completion
+and control messages.
+
 #### 3. Stage 2 (Code2Wav)
 
 ```bash

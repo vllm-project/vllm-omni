@@ -1752,7 +1752,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
-        # The per-request emit policy only varies with stop/control state: look the config up once.
         emit_every_step: bool | None = None
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         # Plain decode rows (one sampled token, nothing but the token and the
@@ -2221,6 +2220,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
+            has_logprobs = (
+                new_logprobs is not None or prompt_logprobs_tensors is not None or prompt_token_id_logprobs is not None
+            )
             has_stage_output = (
                 bool(new_token_ids)
                 or mm_output is not None
@@ -2238,9 +2240,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and capture_output is None
                 and not capture_expected
                 and prefill_stats is None
-                and new_logprobs is None
-                and prompt_logprobs_tensors is None
-                and prompt_token_id_logprobs is None
+                and not has_logprobs
                 and kv_transfer_params is None
                 and request.num_nans_in_logits == 0
                 and self._hold_payloadless_outputs
@@ -2262,6 +2262,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 or emit_every_step
                 or capture_output is not None
                 or capture_expected
+                or (has_logprobs and get_stage_connector_role(self.vllm_config.model_config) == "receiver")
             ):
                 OmniSchedulerMixin._append_request_output(
                     self,
