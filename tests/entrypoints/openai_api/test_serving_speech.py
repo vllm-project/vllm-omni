@@ -2627,52 +2627,33 @@ class TestTTSMethods:
         assert f"{expected_variant} checkpoint does not support task_type='{requested_task}'" in result
 
     @pytest.mark.parametrize(
-        "model_path",
+        ("model_path", "variant", "accepts_base"),
         [
-            "/models/base_models/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-            "/models/base_models/Qwen3-TTS-12Hz-1.7B-custom_voice",
+            ("/models/base_models/Qwen3-TTS-12Hz-1.7B-CustomVoice", None, False),
+            ("/models/base_models/Qwen3-TTS-12Hz-1.7B-custom_voice", None, False),
+            ("/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/20260623_01", None, False),
+            ("/mnt/base_models/qwen3-tts-1.7b-ckpt", None, True),
+            ("/mnt/base_models/qwen3-tts-1.7b-ckpt", "custom_voice", False),
+            ("/models/Qwen3-TTS-12Hz-1.7B-Base", "custom_voice", False),
+            ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Base", True),
         ],
+        ids=["path", "underscores", "dated-snapshot", "unrelated-parent", "config", "conflicting-path", "match"],
     )
-    def test_task_type_variant_falls_back_to_model_path(self, speech_server, model_path):
+    def test_qwen3_base_task_variant_resolution(self, speech_server, model_path, variant, accepts_base):
         speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model=model_path,
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
+        config = SimpleNamespace(talker_config=SimpleNamespace(hidden_size=2048))
+        if variant is not None:
+            config.tts_model_type = variant
+        speech_server.engine_client.model_config = SimpleNamespace(model=model_path, hf_config=config)
+        request = OpenAICreateSpeechRequest(
+            input="Hello", task_type="Base", ref_audio="data:audio/wav;base64,abc", x_vector_only_mode=True
         )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
-
-    def test_task_type_variant_falls_back_to_dated_snapshot_directory(self, speech_server):
-        """Metadata-less dated exports use the nearest matching path component."""
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/20260623_01",
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
+        error = speech_server._validate_tts_request(request)
+        if accepts_base:
+            assert error is None
+        else:
+            assert error is not None
+            assert "CustomVoice checkpoint does not support task_type='Base'" in error
 
     def test_task_type_variant_unknown_config_falls_back_to_model_path(self, speech_server):
         """An unrecognized metadata value should not discard a useful path signal."""
@@ -2690,66 +2671,6 @@ class TestTTSMethods:
 
         assert result is not None
         assert "Base checkpoint does not support task_type='CustomVoice'" in result
-
-    def test_task_type_variant_path_does_not_match_nonvariant_parent_components(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/mnt/base_models/qwen3-tts-1.7b-ckpt",
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-
-        # Path fallback walks ancestors for dated snapshots, but base_models
-        # is not a delimited variant marker and must not imply Base.
-        assert speech_server._validate_tts_request(req) is None
-
-    def test_task_type_variant_config_wins_over_conflicting_path(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/mnt/base_models/qwen3-tts-1.7b-ckpt",
-            hf_config=SimpleNamespace(
-                tts_model_type="custom_voice",
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
-
-    def test_matching_task_type_and_model_variant_is_accepted(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-            hf_config=SimpleNamespace(
-                tts_model_type="Base",
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-
-        assert speech_server._validate_tts_request(req) is None
 
     def test_stored_voice_uses_base_then_checks_model_variant(self, speech_server):
         speech_server._tts_model_type = "qwen3_tts"
@@ -2914,12 +2835,6 @@ class TestTTSMethods:
         assert isinstance(vcp["ref_spk_embedding"], list)
         assert len(vcp["ref_spk_embedding"]) == 1024
         assert params["x_vector_only_mode"] == [True]
-
-    def test_build_tts_params_without_speaker_embedding(self, speech_server):
-        """Without speaker_embedding, voice_clone_prompt is not set."""
-        req = OpenAICreateSpeechRequest(input="Hello", voice="Ryan", language="English")
-        params = speech_server._build_tts_params(req)
-        assert "voice_clone_prompt" not in params
 
     @pytest.mark.asyncio
     async def test_resolve_ref_audio_reuses_decoded_audio_for_same_source(self, speech_server):
@@ -3470,50 +3385,15 @@ class TestTTSMethods:
         assert "ref_code_length" not in params
         assert params.get("ref_text") != ["precomputed transcript"]
 
-    def test_precomputed_qwen3_missing_safetensors_is_not_registered(self, speech_server, tmp_path):
-        """Manifest entries are not supported speakers unless their safetensors load."""
-        _write_custom_voice_manifest(
-            tmp_path,
-            model_type="qwen3_tts",
-            voices={"Alice": {"file": "missing.safetensors", "mode": "xvec", "embedding_dim": 4}},
-        )
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                custom_voice_dir=str(tmp_path),
-                talker_config=SimpleNamespace(hidden_size=4),
-            )
-        )
-        speech_server._adapter = speech_server._get_tts_adapter()
-
-        profiles = speech_server._adapter._load_precomputed_speakers()
-        assert profiles == {}
-
-        speech_server._adapter.capabilities = replace(
-            speech_server._adapter.capabilities,
-            precomputed_speakers=profiles,
-        )
-        assert "alice" not in speech_server._adapter.capabilities.precomputed_speakers
-        req = OpenAICreateSpeechRequest(input="Hello", voice="Alice")
-        assert speech_server._validate_tts_request(req) is not None
-
-    def test_precomputed_qwen3_icl_without_ref_code_is_not_registered(self, speech_server, tmp_path):
-        """Qwen3 ICL profiles without ref_code cannot be exposed by the API layer."""
+    @pytest.mark.parametrize("mode", ["xvec", "icl"], ids=["missing-file", "missing-ref-code"])
+    def test_incomplete_qwen3_profile_is_not_registered(self, speech_server, tmp_path, mode):
         from safetensors.torch import save_file
 
-        save_file({"speaker_embedding": torch.arange(4, dtype=torch.float32)}, str(tmp_path / "alice.safetensors"))
-        _write_custom_voice_manifest(
-            tmp_path,
-            model_type="qwen3_tts",
-            voices={
-                "Alice": {
-                    "file": "alice.safetensors",
-                    "mode": "icl",
-                    "ref_text": "reference transcript",
-                    "embedding_dim": 4,
-                }
-            },
-        )
+        profile = {"file": "alice.safetensors", "mode": mode, "embedding_dim": 4}
+        if mode == "icl":
+            save_file({"speaker_embedding": torch.arange(4, dtype=torch.float32)}, str(tmp_path / "alice.safetensors"))
+            profile["ref_text"] = "reference transcript"
+        _write_custom_voice_manifest(tmp_path, model_type="qwen3_tts", voices={"Alice": profile})
         speech_server._tts_model_type = "qwen3_tts"
         speech_server.engine_client.model_config = SimpleNamespace(
             hf_config=SimpleNamespace(
@@ -3661,6 +3541,7 @@ class TestTTSMethods:
         req = OpenAICreateSpeechRequest(input="Hello", voice="Ryan", language="English")
         params = speech_server._build_tts_params(req)
 
+        assert "voice_clone_prompt" not in params
         assert params["text"] == ["Hello"]
         assert params["speaker"] == ["Ryan"]
         assert params["language"] == ["English"]
@@ -7277,62 +7158,21 @@ class TestTTSAsyncOffloading:
         decoded = np.frombuffer(b"".join(chunks), dtype=np.int16)
         assert np.all(np.diff(decoded.astype(np.int32)) >= 0)
 
-    def test_prepare_speech_generation_treats_sse_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream_format=sse should request delta-style multimodal outputs."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="sse")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_treats_stream_true_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream=True should request delta-style multimodal outputs for SSE streaming."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream=True, response_format="pcm")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_treats_audio_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream_format=audio should request delta-style multimodal outputs."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_no_async_chunk_stream_uses_final_only(
-        self, qwen3_tts_server, mocker: MockerFixture
+    @pytest.mark.parametrize(
+        ("options", "async_chunk", "expect_delta"),
+        [
+            ({"stream_format": "sse"}, True, True),
+            ({"stream": True, "response_format": "pcm"}, True, True),
+            ({"stream_format": "audio", "response_format": "pcm"}, True, True),
+            ({"stream_format": "audio", "response_format": "pcm"}, False, False),
+            ({}, True, False),
+        ],
+        ids=["sse", "stream", "audio", "full-payload", "non-streaming"],
+    )
+    def test_prepare_speech_generation_selects_delta_output(
+        self, qwen3_tts_server, mocker, options, async_chunk, expect_delta
     ):
-        """Full-payload TTS streaming should not request delta multimodal outputs."""
-        qwen3_tts_server.engine_client.model_config.async_chunk = False
+        qwen3_tts_server.engine_client.model_config.async_chunk = async_chunk
         qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
         qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
             return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
@@ -7342,11 +7182,9 @@ class TestTTSAsyncOffloading:
             "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
             return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
         )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
-
+        request = OpenAICreateSpeechRequest(input="hello", **options)
         asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
+        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, expect_delta)
 
     @pytest.mark.parametrize(
         ("async_chunk", "expected_output_kind"),
