@@ -522,6 +522,14 @@ class Qwen3OmniMoeAudioEncoder(_Qwen3OmniMoeAudioEncoder):
             dtype=torch.get_default_dtype(),
         )
 
+    @torch.inference_mode()
+    def warm_up(self) -> None:
+        """Initialize audio convolutions with one full mel chunk before serving."""
+        frames = 2 * self.n_window
+        mel = self.conv2d1.weight.new_zeros((self.num_mel_bins, frames))
+        metadata = self.prepare_encoder_metadata([frames])
+        self.forward_with_encoder_metadata(mel, metadata)
+
     def prepare_encoder_metadata(self, feature_lens: Sequence[int]) -> dict[str, object]:
         """Chunk and attention layout for ``forward_with_encoder_metadata``.
 

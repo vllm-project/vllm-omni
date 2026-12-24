@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture
 def mock_engine():
     with patch("vllm_omni.diffusion.inline_stage_diffusion_client.DiffusionEngine") as mock:
-        engine_instance = MagicMock()
+        engine_instance = MagicMock(shutdown_complete=True)
         engine_instance.executor = SimpleNamespace(
             register_failure_callback=MagicMock(),
             check_health=MagicMock(),
@@ -99,12 +99,14 @@ def test_inline_dispatch_preserves_payload_sender_info(client, mock_engine, stre
 
         mock_engine.step_streaming = _step_streaming
         client.od_config.streaming_output = streaming
+        kv_sender_info = {0: {"host": "10.0.0.2", "zmq_port": 50171}}
         payload_sender_info = {"host": "10.0.0.1", "zmq_port": 50071}
         kv_transfer_params = {"remote_engine_id": "mooncake-producer", "remote_block_ids": [1, 2]}
         await client.add_request_async(
             "req-payload",
             "A test prompt",
             OmniDiffusionSamplingParams(),
+            kv_sender_info=kv_sender_info,
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
         )
@@ -114,6 +116,7 @@ def test_inline_dispatch_preserves_payload_sender_info(client, mock_engine, stre
                 break
             await asyncio.sleep(0.01)
 
+        assert requests[0].kv_sender_info == kv_sender_info
         assert requests[0].payload_sender_info == payload_sender_info
         assert requests[0].kv_transfer_params == kv_transfer_params
 
@@ -243,6 +246,24 @@ def test_inline_shutdown(client, mock_engine):
 
     assert client._shutting_down
     mock_engine.close.assert_called_once()
+
+
+def test_inline_shutdown_retries_after_engine_close_failure(client, mock_engine):
+    mock_engine.close.side_effect = [RuntimeError("graph retirement"), None]
+
+    with pytest.raises(RuntimeError, match="graph retirement"):
+        client.shutdown()
+
+    assert client._shutting_down
+    assert not client._shutdown_complete
+    mock_engine.close.assert_called_once()
+
+    client.shutdown()
+    assert client._shutdown_complete
+    assert mock_engine.close.call_count == 2
+
+    client.shutdown()
+    assert mock_engine.close.call_count == 2
 
 
 def test_inline_shutdown_runs_after_orchestrator_premark(client, mock_engine):
