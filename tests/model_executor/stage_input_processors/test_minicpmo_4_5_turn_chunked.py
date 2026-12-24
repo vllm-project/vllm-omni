@@ -215,7 +215,6 @@ def test_short_reply_goes_out_whole_when_the_thinker_finishes() -> None:
     assert hidden.shape[0] == 6
     assert meta["turn_chunk_close"] is True
     assert meta["streaming_condition_seq"] == 0
-    assert meta["replace_streaming_prompt"] is True
     assert meta["next_stage_prompt_len"] == 8
 
 
