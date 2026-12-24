@@ -582,11 +582,8 @@ class VoiceRegistryMixin:
         registered under a built-in speaker before the collision guard would
         keep shadowing it across restarts. Drop such entries from the registry;
         the file stays on disk for the operator to remove."""
-        caps = self._adapter.capabilities if self._adapter is not None else None
-        if caps is None:
-            return
         for voice_name_lower in list(self.uploaded_speakers):
-            if voice_name_lower in caps.supported_speakers or voice_name_lower in caps.precomputed_speakers:
+            if self._is_builtin_voice_name(voice_name_lower):
                 info = self.uploaded_speakers.pop(voice_name_lower)
                 logger.warning(
                     "Uploaded voice %r shadows a built-in speaker and is ignored; remove %s to clear this warning.",
@@ -597,10 +594,7 @@ class VoiceRegistryMixin:
     def _check_registration_allowed(self, voice_name_lower: str, name: str) -> None:
         """Reject names that would shadow a built-in voice or, under the
         immutable policy, silently overwrite an existing upload."""
-        caps = self._adapter.capabilities if self._adapter is not None else None
-        if caps is not None and (
-            voice_name_lower in caps.supported_speakers or voice_name_lower in caps.precomputed_speakers
-        ):
+        if self._is_builtin_voice_name(voice_name_lower):
             raise ValueError(
                 f"Voice name '{name}' is reserved by a built-in speaker of this model; choose a different name."
             )
@@ -611,20 +605,18 @@ class VoiceRegistryMixin:
             )
 
     def _evict_existing_upload(self, voice_name_lower: str, name: str) -> None:
-        """Drop an existing upload with this name so the caller can re-register it."""
+        """Forget a deleted or replaced upload and remove its backing file."""
         if voice_name_lower not in self.uploaded_speakers:
             return
         old = self.uploaded_speakers.pop(voice_name_lower)
         self._disk_voices.pop(voice_name_lower, None)
-        self._ref_audio_data_url_cache.pop(voice_name_lower, None)
+        self._forget_voice_caches(voice_name_lower)
         old_path = old.get("file_path")
         if old_path:
             try:
                 Path(old_path).unlink(missing_ok=True)
             except Exception as e:
                 logger.warning("Failed to remove previous file for '%s': %s", name, e)
-        self._speaker_cache.clear(voice_name_lower)
-        logger.info("Speaker '%s' re-uploaded; previous cache and file overwritten", name)
 
     @contextlib.asynccontextmanager
     async def _voice_upload(self, name: str, consent: str) -> AsyncIterator[tuple[Path, dict[str, Any]]]:
@@ -840,18 +832,7 @@ class VoiceRegistryMixin:
                 err = f"Voice '{name}' not found"
                 raise InvalidVoiceReferenceError(err)
 
-            speaker_info = self.uploaded_speakers.pop(voice_name_lower)
-            self._disk_voices.pop(voice_name_lower, None)
-            self._ref_audio_data_url_cache.pop(voice_name_lower, None)
-
-            file_path = speaker_info.get("file_path")
-            if file_path:
-                try:
-                    Path(file_path).unlink(missing_ok=True)
-                except Exception as e:
-                    logger.warning("Failed to delete audio file for '%s': %s", name, e)
-
-            self._speaker_cache.clear(voice_name_lower)
+            self._evict_existing_upload(voice_name_lower, name)
 
         logger.info("Deleted voice '%s'", name)
 

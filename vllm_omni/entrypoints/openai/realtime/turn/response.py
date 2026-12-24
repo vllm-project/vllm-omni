@@ -191,7 +191,7 @@ class ResponseMixin(TurnConversation):
             target = int(limit * AUTO_TRUNCATION_TARGET_RATIO)
         elif mode == "retention_ratio":
             trigger = limit
-            target = int(limit * ratio)
+            target = min(limit, int(limit * ratio))
         else:  # disabled
             trigger = limit
             target = limit
@@ -207,11 +207,11 @@ class ResponseMixin(TurnConversation):
             )
             return None
 
-        all_items = items
-        if not all_items:
-            return None if total > limit else all_items
+        if not items:
+            return None if total > limit else items
 
         low = 1
+        all_items = items
         high = len(all_items)
         feasible: list[types.ConversationItem] | None = None
         while low < high:

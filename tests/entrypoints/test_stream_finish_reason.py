@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from PIL import Image
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.outputs import CompletionOutput, RequestOutput
 
@@ -132,6 +133,22 @@ async def test_stream_emits_one_final_stop(modalities, emit_audio):
         assert [choice["finish_reason"] for choice in text_ends] == [None if "audio" in modalities else "stop"]
     if emit_audio:
         assert choices[-1][0] == "audio"
+
+
+@pytest.mark.asyncio
+async def test_repeated_image_terminal_emits_one_payload():
+    async def results():
+        output = OmniRequestOutput(final_output_type="image", images=[Image.new("RGB", (4, 4))])
+        yield output
+        yield output
+
+    lines = await _collect_chat_lines(build_serving_chat(), make_request(["image"]), results())
+    [chunk] = parse_sse_chunks(lines)
+    [choice] = chunk["choices"]
+    [image] = choice["delta"]["content"]
+    assert image["image_url"]["url"].startswith("data:image/png;base64,")
+    assert choice["finish_reason"] == "stop"
+    assert lines[-1] == "data: [DONE]\n\n"
 
 
 @pytest.mark.asyncio
@@ -265,7 +282,7 @@ async def test_streaming_wav_header_is_only_in_first_chunk(choice_order, empty_a
             batches.extend(
                 [
                     [make_audio_chunk(second_index, empty=True)],
-                    [make_audio_chunk(second_index, finished=True)],
+                    [make_audio_chunk(first_index, finished=True), make_audio_chunk(second_index, finished=True)],
                 ]
             )
         for batch in batches:

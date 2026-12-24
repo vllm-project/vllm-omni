@@ -96,6 +96,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
         ],
     )
     reference_image = Image.new("RGB", (24, 24), color="green")
+    nested_values = [1]
     extra_body = {
         "negative_prompt": "blurry",
         "num_outputs_per_prompt": 2,
@@ -106,6 +107,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
         "layers": 6,
         "resolution": 1024,
         "sigmas": [1.0, 0.5, 0.0],
+        "extra_params": {"nested": {"values": nested_values}},
         "lora": {"name": "adapter-a", "path": "/tmp/adapter-a", "scale": 0.6},
     }
     serving_chat._diffusion_engine = engine
@@ -157,6 +159,9 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert sampling_params_list[2].lora_scale == 0.6
     assert sampling_params_list[2].sigmas == [1.0, 0.5, 0.0]
     assert sampling_params_list[1].sigmas is not sampling_params_list[2].sigmas
+    sampling_params_list[1].extra_args["nested"]["values"].append(2)
+    assert sampling_params_list[2].extra_args["nested"]["values"] == [1]
+    assert nested_values == [1]
     assert sampling_params_list[1].lora_request is not sampling_params_list[2].lora_request
     assert gen_params.lora_request.name == "adapter-a"
     assert engine.default_sampling_params_list[1].height is None

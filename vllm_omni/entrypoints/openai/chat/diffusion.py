@@ -45,6 +45,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def image_sampling_overrides(extra_body: dict[str, object]) -> dict[str, object]:
+    """Select only explicit overrides so omitted fields keep each stage's defaults."""
+    keys = (
+        "generator_device",
+        "num_outputs_per_prompt",
+        "quality",
+        "num_inference_steps",
+        "guidance_scale",
+        "guidance_scale_2",
+        "num_frames",
+        "layers",
+        "resolution",
+        "strength",
+        "sigmas",
+    )
+    overrides = {key: extra_body[key] for key in keys if extra_body.get(key) is not None}
+    true_cfg_scale = extra_body.get("true_cfg_scale", extra_body.get("cfg_scale"))
+    if true_cfg_scale is not None:
+        overrides["true_cfg_scale"] = true_cfg_scale
+    return overrides
+
+
 def build_multistage_generation_inputs(
     serving: "OmniOpenAIServingChat",
     *,
@@ -57,10 +79,8 @@ def build_multistage_generation_inputs(
 ) -> tuple[OmniTextPrompt, list[Any]]:
     """Build the shared multistage generation prompt and stage params.
 
-    ``gen_params`` carries request-scoped overrides parsed by
-    ``_prepare_diffusion_image_request`` (including resolved dimensions and
-    validated LoRA requests); optional ``None``-default overrides also fall
-    back to ``extra_body`` for direct callers.
+    ``gen_params`` supplies resolved dimensions, seed and parsed LoRA requests.
+    Other overrides are applied directly to each stage's own defaults.
     """
     stage_configs = getattr(engine, "stage_configs", None) or []
     default_params_list = get_default_sampling_params_list(engine)
@@ -68,33 +88,10 @@ def build_multistage_generation_inputs(
     height = gen_params.height
     width = gen_params.width
     seed = gen_params.seed
-    generator_device = (
-        gen_params.generator_device if gen_params.generator_device is not None else extra_body.get("generator_device")
-    )
+    overrides = image_sampling_overrides(extra_body)
+    sigmas = overrides.pop("sigmas", None)
     num_outputs_per_prompt = extra_body.get("num_outputs_per_prompt")
-    num_inference_steps = (
-        gen_params.num_inference_steps
-        if gen_params.num_inference_steps is not None
-        else extra_body.get("num_inference_steps")
-    )
-    quality = gen_params.quality if gen_params.quality is not None else extra_body.get("quality")
-    guidance_scale = (
-        gen_params.guidance_scale if gen_params.guidance_scale is not None else extra_body.get("guidance_scale")
-    )
-    true_cfg_scale = (
-        gen_params.true_cfg_scale
-        if gen_params.true_cfg_scale is not None
-        else extra_body.get("true_cfg_scale", extra_body.get("cfg_scale"))
-    )
     negative_prompt = extra_body.get("negative_prompt")
-    num_frames = extra_body.get("num_frames")
-    guidance_scale_2 = (
-        gen_params.guidance_scale_2 if gen_params.guidance_scale_2 is not None else extra_body.get("guidance_scale_2")
-    )
-    strength = gen_params.strength if gen_params.strength is not None else extra_body.get("strength")
-    sigmas = gen_params.sigmas if gen_params.sigmas is not None else extra_body.get("sigmas")
-    layers = extra_body.get("layers")
-    resolution = extra_body.get("resolution")
     bot_task = extra_body.get("bot_task")
     use_system_prompt = extra_body.get("use_system_prompt") or extra_body.get("sys_type")
     custom_system_prompt = extra_body.get("system_prompt")
@@ -256,9 +253,8 @@ def build_multistage_generation_inputs(
                     serving._get_diffusion_extra_body_params(),
                     extra_body,
                 )
-                seed_for_ar = extra_body.get("seed")
-                if seed_for_ar is not None and hasattr(default_stage_params, "seed"):
-                    default_stage_params.seed = seed_for_ar
+                if seed is not None and hasattr(default_stage_params, "seed"):
+                    default_stage_params.seed = seed
             ar_width = int((ar_prompt_info.get("ar_width") or [0])[0])
             ar_height = int((ar_prompt_info.get("ar_height") or [0])[0])
             ar_grid_budget = ar_grid_max_tokens(ar_width, ar_height)
@@ -304,19 +300,13 @@ def build_multistage_generation_inputs(
                 height=height,
                 width=width,
                 seed=seed,
-                generator_device=generator_device,
-                num_outputs_per_prompt=num_outputs_per_prompt,
-                quality=quality,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
-                true_cfg_scale=true_cfg_scale,
-                num_frames=num_frames,
-                strength=strength,
-                sigmas=copy.copy(sigmas) if sigmas is not None else None,
-                guidance_scale_2=guidance_scale_2,
-                layers=layers,
-                resolution=resolution,
+                sigmas=copy.copy(sigmas),
+                **overrides,
             )
+            if extra_body.get("extra_params"):
+                apply_normalized_diffusion_request_extra_args(
+                    default_stage_params, copy.deepcopy(extra_body["extra_params"])
+                )
             apply_declared_extra_args(
                 default_stage_params,
                 serving._get_diffusion_extra_body_params(),
@@ -337,7 +327,7 @@ def build_multistage_generation_inputs(
                 height=height,
                 width=width,
                 seed=seed,
-                generator_device=generator_device,
+                generator_device=overrides.get("generator_device"),
             )
             apply_declared_extra_args(
                 default_stage_params,

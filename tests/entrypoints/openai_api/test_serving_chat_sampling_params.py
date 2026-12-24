@@ -1050,6 +1050,10 @@ def test_diffusion_chat_lora_parsed_once(mock_engine_client, mocker: MockerFixtu
         ({"name": "missing-path"}, "both name and path"),
         ({"name": "edit", "path": "/tmp/edit", "scale": {}}, "scale"),
         ({"name": "edit", "path": "/tmp/edit", "int_id": []}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": True}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": 0}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": "inf"}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": False}, "scale"),
     ],
 )
 def test_diffusion_chat_invalid_lora_returns_400(mock_engine_client, mocker, adapter, message):
