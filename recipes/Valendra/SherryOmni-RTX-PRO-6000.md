@@ -6,6 +6,11 @@ Serve a local Valendra SherryOmni 1.0 checkpoint for spoken dialogue with
 optional function calls. This development recipe requires a complete local
 snapshot. The planned Hub identifier is `valendra/sherryomni-1.0`.
 
+Use the configuration shipped with the weights. The development packer
+retains rank-eight acoustic residuals. A pre-fused snapshot instead sets
+`acoustic_adapter_rank` to `0` and stores dense attention projections.
+Changing this setting alone does not fuse weights.
+
 ## Supported model contract
 
 | Interface | Contract |

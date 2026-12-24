@@ -535,6 +535,27 @@ def test_ple_config_is_local_to_backbone():
 
 
 @pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires local SherryOmni weights")
+def test_snapshot_acoustic_load():
+    import json
+    from pathlib import Path
+
+    from safetensors.torch import load_file
+
+    from vllm_omni.model_executor.models.sherry_omni.acoustic import SherryAcousticTower
+
+    root = Path(os.environ["SHERRY_TEST_SNAPSHOT"])
+    config = json.loads((root / "config.json").read_text())
+    rank = config.get("acoustic_adapter_rank", 8)
+    with torch.device("meta"):
+        tower = SherryAcousticTower(config["acoustic_config"], adapter_rank=rank)
+    tower.load_state_dict(load_file(root / "acoustic.safetensors"), strict=True, assign=True)
+    assert all(not parameter.is_meta for parameter in tower.parameters())
+    assert tower.projector.project[1].weight.dtype == torch.float32
+    if rank == 0:
+        assert all(layer.self_attn.q_proj.weight.dtype == torch.bfloat16 for layer in tower.encoder.layers)
+
+
+@pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires local SherryOmni weights")
 def test_snapshot_processor_and_speech():
     import numpy as np
     from vllm.multimodal import MULTIMODAL_REGISTRY
