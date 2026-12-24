@@ -87,7 +87,7 @@ processed. This prevents the next Talker prompt or Code2Wav chunk from
 overwriting unconsumed data. Resumable DFlash speech requires async chunks,
 synchronous AR scheduling, disabled Thinker prefix caching, PP=1, and eager
 Thinker and drafter execution. The optional
-`qwen3_omni_moe_resumable` pipeline uses scheduler-owned chunk transfer.
+`qwen3_omni_moe_resumable` pipeline uses the same runner transport and segment commits.
 
 The CUDA TP1/TP2 hardware results used vLLM 0.33.0 and require revalidation on
 the current vLLM 0.34 runtime. See the

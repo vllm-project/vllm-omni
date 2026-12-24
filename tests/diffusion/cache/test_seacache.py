@@ -450,6 +450,7 @@ def _control_cfg_parallel_worker(rank, world_size, init_method, result_queue):
                 _execute_control_branches(transformer, hook, _control_inputs(1.0, local))
             rows.append(hook.full_count - before)
         result_queue.put((rank, rows))
+        torch.distributed.barrier()
     finally:
         parallel_state._CFG = None
         parallel_state._SP = None
