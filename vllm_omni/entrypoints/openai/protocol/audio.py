@@ -321,6 +321,9 @@ class OpenAICreateSpeechRequest(BaseModel):
             number = _finite_extra_number(value, message)
             if number < 0 or (name == "repetition_penalty" and number == 0):
                 raise ValueError(message)
+        top_k = values.get("top_k")
+        if isinstance(top_k, int) and not isinstance(top_k, bool) and not _INT64_MIN <= top_k <= _INT64_MAX:
+            raise ValueError("extra_params.top_k must be a signed 64-bit integer")
         # Canonicalize both public spellings before adapter validation so a
         # model that rejects sampling overrides sees top-level fields too.
         if overrides:

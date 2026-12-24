@@ -31,11 +31,18 @@ def test_extra_params_reject_invalid_sampling_numbers(overrides):
     [
         {"temperature": 10**400},
         {"repetition_penalty": 10**400},
+        {"top_k": 2**64},
+        {"top_k": 10**400},
     ],
 )
 def test_extra_params_reject_overflowing_sampling_values(overrides):
     with pytest.raises(ValidationError, match="extra_params"):
         OpenAICreateSpeechRequest(input="hello", extra_params=overrides)
+
+
+def test_extra_params_top_k_accepts_signed_int64_upper_bound():
+    request = OpenAICreateSpeechRequest(input="hello", extra_params={"top_k": 2**63 - 1})
+    assert request.extra_params == {"top_k": 2**63 - 1}
 
 
 def test_null_overrides_preserve_nested_values_and_empty_subtalker_policy():
