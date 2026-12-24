@@ -61,8 +61,10 @@ class MiniMaxH3Model:
         attention_schedule=None,
         attention_sigma_schedule=(),
         attention_schedule_trace: AttentionScheduleTrace | None = None,
+        paired_pika: bool = False,
     ):
         self.transformer, self.branch, self.rows = transformer, branch, rows
+        self.paired_pika = paired_pika
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
         self.attention_schedule_trace = attention_schedule_trace
@@ -116,7 +118,12 @@ class MiniMaxH3Model:
             prepared.append((row, target_timesteps))
         return rows, prepared, times, cond
 
-    def to_denoised(self, prepared, velocities):
+    def to_denoised(self, prepared, velocities, sigmas=None):
+        if self.paired_pika:
+            return tuple(
+                row.index_select(0, idx) + sigma * v.index_select(0, idx).float()
+                for row, idx, sigma, v in zip(prepared[0], self.indices, sigmas, velocities, strict=True)
+            )
         rows, model_rows, times, _ = prepared
         return tuple(
             minimax_h3_rf_v_to_x0(
@@ -282,7 +289,8 @@ class MiniMaxH3ModelBatch:
             video_parts = video.split([m.rows[0].shape[0] for m in models])
             audio_parts = audio.split([m.rows[1].shape[0] for m in models])
             return [
-                m.to_denoised(p, (v, a)) for m, p, v, a in zip(models, prepared, video_parts, audio_parts, strict=True)
+                m.to_denoised(p, (v, a), e.sigmas)
+                for m, p, v, a, e in zip(models, prepared, video_parts, audio_parts, evaluations, strict=True)
             ]
         finally:
             minimax_h3_publish_denoise_progress(None, None, None)

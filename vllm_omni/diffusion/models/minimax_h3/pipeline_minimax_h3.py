@@ -137,7 +137,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
-from .adaptive_sr import AdaptiveSR, HighbandRefine, resolve_split
+from .adaptive_sr import AdaptiveSR, HighbandRefine, PikaPreview, resolve_split
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -1825,6 +1825,7 @@ class MiniMaxH3Pipeline(
             return config["latents_mean"], config["latents_std"]
 
         self._adaptive_sr = None
+        self._pika_preview = None
         self._adaptive_stats = (
             _upscaler_latent_stats()
             if (getattr(od_config, "additional_config", None) or {}).get("adaptive_sr_bundle")
@@ -3159,6 +3160,7 @@ class MiniMaxH3Pipeline(
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
+                    pika_sampler=(request_context or {}).get("pika_sampler"),
                     model=transformer,
                     positive=branch,
                     initial_video_rows=inputs["video_rows"],
@@ -5161,7 +5163,10 @@ class MiniMaxH3Pipeline(
             )
         ):
             raise OmniClientError("adaptive_sr requires an unedited request without other SR or layout overrides")
-        if canvas.low is not None and (
+        preview = (
+            (self.od_config.additional_config or {}).get("adaptive_sr_pika_checkpoint") if canvas.low is None else None
+        )
+        if (canvas.low is not None or preview) and (
             self._fixed_startup_lora is not None or getattr(self.od_config, "lora_application", "runtime") != "runtime"
         ):
             raise OmniClientError("adaptive_sr requires lora_application=runtime")
@@ -5181,6 +5186,16 @@ class MiniMaxH3Pipeline(
         if canvas.low is None:
             if value is not True:
                 raise OmniClientError("An explicit SR split requires a short edge above 384")
+            if preview:
+                if (
+                    canvas.high != (384, 672)
+                    or parse_pika_turbo_filename(turbo.filename) != turbo
+                    or turbo.denoise_steps != 6
+                    or self.parallel_config.tensor_parallel_size != 1
+                ):
+                    raise OmniClientError("Pika preview needs 384x672, six-step Pika Ref2VA and TP=1")
+                if self._pika_preview is None:
+                    self._pika_preview = PikaPreview(preview, self.device)
             return canvas, None
         if int(getattr(self.parallel_config, "tensor_parallel_size", 1)) != 1:
             raise OmniClientError("adaptive_sr supports sequence parallelism with TP=1")
@@ -5264,6 +5279,8 @@ class MiniMaxH3Pipeline(
                     requested_short=min(adaptive.output),
                     lr_steps=lr_steps,
                 )
+            elif adaptive is not None and getattr(self, "_pika_preview", None) is not None:
+                video_latent, audio_latent = self._pika_preview.run(self, output_kwargs)
             elif regenerate_source is not None:
                 # Open-H3-Regenerate starts from the encoded draft, not noise.
                 video_latent, audio_latent = regenerate_source

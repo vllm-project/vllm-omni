@@ -13,6 +13,8 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.sampler import ModelEvaluation
+
 from . import hybrid_sr
 from .latent_upscaler import MiniMaxH3LatentRefineSpec
 from .packed_tokens import (
@@ -107,7 +109,7 @@ def _student(parts, module, args, result):
     return (out, *result[1:]) if isinstance(result, tuple) else out
 
 
-def student_weights(state, device, rank):
+def student_weights(state, device, rank, *, attention_only=False):
     projections = {
         "attn.qkv_proj": (3, 5376, 7168),
         "attn.out_proj": (1, 7168, 5376),
@@ -115,6 +117,8 @@ def student_weights(state, device, rank):
         "mlp.fc2": (1, 14336, 5376),
         "adaln_proj.linear": (1, 2688, 96768),
     }
+    if attention_only:
+        projections = {k: v for k, v in projections.items() if k.startswith("attn.")}
     layers = {}
     for i in range(50):
         for name, (count, nin, nout) in projections.items():
@@ -157,6 +161,61 @@ def _adapter(state, name, conv, channels, device):
     layer = nn.Sequential(conv(2 * channels, hidden, 1), nn.SiLU(), conv(hidden, channels, 1))
     layer.load_state_dict(weights, strict=True)
     return layer.eval().requires_grad_(False).to(device=device, dtype=weights["0.weight"].dtype)
+
+
+class PikaPreview:
+    def __init__(self, path, device):
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        rank = state["training_blocks.0.attn.qkv_proj.student_a.0"].shape[0]
+        self.weights = student_weights(state, device, rank, attention_only=True)
+
+    def run(self, pipe, kwargs):
+        t, h, w = (kwargs[k] for k in ("latent_t", "latent_h", "latent_w"))
+        seed = kwargs["seed"]
+        high = torch.randn((1, 24, t, 2 * h, 2 * w), generator=torch.Generator().manual_seed(seed), dtype=torch.float32)
+        video = minimax_h3_patchify_video_latent(paired_noise(high.to(pipe.device), (h, w)), patch_size=(1, 2, 2))
+        audio = torch.randn(
+            (2 * kwargs["audio_t"], 32), generator=torch.Generator().manual_seed(seed), dtype=torch.float32
+        )
+        with apply_student(pipe._transformer_for_task("ref2va"), self.weights):
+            return pipe.diffuse(
+                **kwargs,
+                request_context={
+                    "precomputed_initial_noise": (video, audio),
+                    "pika_sampler": PairedPikaSampler(t, h, w, kwargs["audio_t"]),
+                },
+            )
+
+
+class PairedPikaSampler:
+    def __init__(self, t, h, w, audio_t):
+        self.shape = (1, 24, t, 2 * h, 2 * w)
+        self.audio_t = audio_t
+        base = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0], dtype=torch.float64)
+        self.sigmas = tuple((k * base / (1 + (k - 1) * base)).float().tolist() for k in (12, 3))
+
+    def sample(self, model, states, *, callback, step_context):
+        (state,) = states
+        generator = torch.Generator(device="cpu").manual_seed(127)
+        for i in range(6):
+            with step_context(states):
+                sigmas = tuple(s[i] for s in state.sigmas)
+                (clean,) = model([ModelEvaluation(state, state.latents, sigmas)])
+                if i < 5:
+                    high = torch.randn(self.shape, generator=generator, dtype=torch.float32)
+                    low = paired_noise(high.to(clean[0].device), (self.shape[-2] // 2, self.shape[-1] // 2))
+                    audio = torch.randn((2, 32, self.audio_t), generator=generator, dtype=torch.float32)
+                    noise = (
+                        minimax_h3_patchify_video_latent(low, patch_size=(1, 2, 2)),
+                        minimax_h3_pack_audio_latent(audio),
+                    )
+                    clean = tuple(
+                        (1 - s[i + 1]) * x + s[i + 1] * n.to(x.device)
+                        for x, s, n in zip(clean, state.sigmas, noise, strict=True)
+                    )
+                state.latents = tuple(clean)
+                state.step_index += 1
+                callback(state)
 
 
 class AdaptiveSR:

@@ -380,3 +380,21 @@ def test_single_stage_control_reaches_denoise_after_local_encoding(pipeline, moc
         torch.testing.assert_close(rows[:, :96], torch.ones_like(rows[:, :96]))
         torch.testing.assert_close(rows[:, 96:], torch.zeros_like(rows[:, 96:]))
         load_pixels.assert_called_once_with("hint.mp4", height=32, width=32, num_frames=107, mask=False)
+
+
+def test_pika_student_routing(pipeline):
+    from vllm_omni.diffusion.models.minimax_h3.lora import parse_pika_turbo_filename
+
+    spec = parse_pika_turbo_filename("pika_h3_flex_turbo_6step_ref2va.safetensors")
+    pipeline._active_turbo_spec = Mock(return_value=spec)
+    pipeline.parallel_config = SimpleNamespace(ulysses_degree=1, tensor_parallel_size=1)
+    pipeline.od_config.additional_config["adaptive_sr_pika_checkpoint"] = "test"
+    pipeline._pika_preview = SimpleNamespace(run=Mock(return_value=pipeline.diffuse.return_value))
+    request = _request("ref2va")
+    params = request.sampling_params
+    params.height, params.width = 384, 672
+    params.num_inference_steps, params.quality = 6, "lossless"
+    params.extra_args.update(adaptive_sr=True, flow_shift=12.0, aspect_ratio="16:9")
+    pipeline.forward(request)
+    pipeline._pika_preview.run.assert_called_once()
+    pipeline.diffuse.assert_not_called()

@@ -493,6 +493,7 @@ def minimax_h3_denoise_loop(
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
+    pika_sampler=None,
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
@@ -511,6 +512,8 @@ def minimax_h3_denoise_loop(
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
     """
+    if pika_sampler is not None:
+        sigmas_video, sigmas_audio = pika_sampler.sigmas
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
@@ -595,6 +598,7 @@ def minimax_h3_denoise_loop(
             (video_rows, audio_rows),
             (video_edit, audio_edit),
             (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
+            paired_pika=pika_sampler is not None,
         )
         state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
 
@@ -631,7 +635,7 @@ def minimax_h3_denoise_loop(
             return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
-            sampler_object(sampler).sample(
+            (pika_sampler or sampler_object(sampler)).sample(
                 MiniMaxH3ModelBatch({state: adapter}),
                 [state],
                 callback=write_back_and_update_progress,

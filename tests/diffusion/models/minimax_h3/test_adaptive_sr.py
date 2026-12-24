@@ -179,3 +179,30 @@ def test_native_pipeline_schedules(monkeypatch, lr, hr, shift, variant):
     expected = (1 - sv) * clean + sv * video if variant == "fullband" else highband(clean, video, (24, 42), sv)
     torch.testing.assert_close(v, expected)
     torch.testing.assert_close(a, sa * audio.reshape(2, 3, 32).transpose(1, 2))
+
+
+def test_pika_paired_preview():
+    from vllm_omni.diffusion.models.minimax_h3.adaptive_sr import PairedPikaSampler
+    from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_pack_audio_latent
+    from vllm_omni.diffusion.sampler import SamplingState
+
+    sampler = PairedPikaSampler(1, 2, 4, 3)
+    state = SamplingState((torch.zeros(2, 96), torch.zeros(6, 32)), sampler.sigmas)
+    steps = []
+
+    def predict(evaluations):
+        (e,) = evaluations
+        return [tuple(torch.ones_like(x) for x in e.latents)]
+
+    sampler.sample(predict, [state], callback=lambda s: steps.append(s.latents), step_context=lambda _: nullcontext())
+    assert state.step_index == len(steps) == 6
+    rng = torch.Generator().manual_seed(127)
+    for i in range(5):
+        high = torch.randn(1, 24, 1, 4, 8, generator=rng)
+        low = high.reshape(1, 24, 1, 2, 2, 4, 2).sum((4, 6)) / 2
+        video = minimax_h3_patchify_video_latent(low, patch_size=(1, 2, 2))
+        audio = minimax_h3_pack_audio_latent(torch.randn(2, 32, 3, generator=rng))
+        for out, noise, schedule in zip(steps[i], (video, audio), sampler.sigmas, strict=True):
+            sigma = schedule[i + 1]
+            assert torch.equal(out, (1 - sigma) * torch.ones_like(noise) + sigma * noise)
+    assert all(torch.all(x == 1) for x in steps[-1])
