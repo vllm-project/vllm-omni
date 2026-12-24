@@ -2540,32 +2540,22 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if handled is not None:
             return handled
 
-        handled = try_window_policy_update(self, session, update, fence)
-        if handled is not None:
-            if handled:
-                set_request_perf_chunk(session, fence.perf_chunk)
-            return handled
-
-        handled = try_native_downstream_prompt_update(self, session, update, fence)
-        if handled is not None:
-            if handled:
-                set_request_perf_chunk(session, fence.perf_chunk)
-            return handled
-
-        if _streaming_update_replaces_prompt(fence.update_infos):
+        applied = try_window_policy_update(self, session, update, fence)
+        if applied is None:
+            applied = try_native_downstream_prompt_update(self, session, update, fence)
+        if applied is None and _streaming_update_replaces_prompt(fence.update_infos):
             self._release_replaced_streaming_prompt_cache(session)
             self._replace_streaming_session(session, update)
-            set_request_perf_chunk(session, fence.perf_chunk)
-            return True
-
-        applied = extend_streaming_session_upstream(
-            self,
-            session,
-            update,
-            fence,
-            super()._update_request_as_session,
-            pending_save=pending_save,
-        )
+            applied = True
+        if applied is None:
+            applied = extend_streaming_session_upstream(
+                self,
+                session,
+                update,
+                fence,
+                super()._update_request_as_session,
+                pending_save=pending_save,
+            )
         if applied:
             set_request_perf_chunk(session, fence.perf_chunk)
         return applied

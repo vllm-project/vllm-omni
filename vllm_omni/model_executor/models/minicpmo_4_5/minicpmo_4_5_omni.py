@@ -204,24 +204,6 @@ def _passthrough_preprocess(
     return input_ids, embeds, updates if updates is not None else {}
 
 
-def _preprocess_live_audio(
-    model: Any,
-    req_id: Any,
-    input_ids: torch.Tensor,
-    input_embeds: torch.Tensor | None,
-    kwargs: dict[str, Any],
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
-    # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
-    embeds = input_embeds if input_embeds is not None else model.get_input_embeddings(input_ids)
-    live_state = model._live_encoder_state(req_id)
-    if live_state is not None:
-        kwargs[LIVE_ENCODER_KEY] = live_state
-    applied = apply_live_audio(model.thinker, input_ids, embeds, kwargs)
-    if applied is None:
-        return input_ids, embeds, {}
-    return input_ids, applied[0], applied[1]
-
-
 def _preprocess_duplex_append(
     model: Any,
     *,
@@ -326,11 +308,12 @@ def _preprocess_duplex_append(
             cached_pad = model.get_input_embeddings(pad_id).to(dtype=suffix_embeds.dtype)
         return cached_pad
 
-    start = duplex.get("open_input_start")
+    raw_start = duplex.get("open_input_start")
+    start = raw_start if isinstance(raw_start, int) and not isinstance(raw_start, bool) else None
     first_header = (
         seq == 1
         and state.window_enabled
-        and isinstance(start, int)
+        and start is not None
         and not duplex.get("stage0_window", {}).get("replay_cut")
     )
     header_padding = 0
@@ -364,7 +347,7 @@ def _preprocess_duplex_append(
         duplex,
         prompt,
         seq=seq,
-        start=start if isinstance(start, int) else None,
+        start=start,
         first_header=first_header,
         header_padding=header_padding,
         pad_embed_fn=pad_embed_fn,
@@ -865,7 +848,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             sampling_infos[str(req_id)] = kwargs
 
         if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
-            return _preprocess_live_audio(self, req_id, input_ids, input_embeds, kwargs)
+            # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
+            _, embeds, _ = _passthrough_preprocess(self, input_ids, input_embeds)
+            live_state = self._live_encoder_state(req_id)
+            if live_state is not None:
+                kwargs[LIVE_ENCODER_KEY] = live_state
+            applied = apply_live_audio(self.thinker, input_ids, embeds, kwargs)
+            return (input_ids, applied[0], applied[1]) if applied is not None else (input_ids, embeds, {})
 
         duplex = kwargs.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
