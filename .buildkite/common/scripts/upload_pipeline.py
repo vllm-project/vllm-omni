@@ -1066,6 +1066,14 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
         page += 1
 
 
+def _render_comment_ready_bootstrap(path: Path) -> str:
+    """A bare command supplies the Ready trigger without requiring a PR label."""
+    doc = yaml.safe_load(_load_bootstrap_steps(path))
+    keys = BOOTSTRAP_IMAGE_BUILD_KEYS | {"upload-ready-pipeline"}
+    doc["steps"] = [step for step in doc["steps"] if isinstance(step, dict) and step.get("key") in keys]
+    return yaml.safe_dump(doc, sort_keys=False, width=4096)
+
+
 def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> str:
     selectors = [part.strip() for part in selector.split(" | ")]
     if any(not part for part in selectors) or len(set(selectors)) != len(selectors):
@@ -1229,9 +1237,13 @@ def main() -> int:
                 rendered = _render_selected_comment_jobs(selector, path)
             else:
                 declared = _declared_ready_jobs(platform, payload, allowed_ids)
-                if declared is None:
-                    raise ValueError(f"/ci-{platform} requires a matching Ready declaration or explicit job names")
-                rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
+                if declared is not None:
+                    rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
+                elif resolve_ci_context_from_git().decision.is_run(platform, "l2"):
+                    rendered = _render_comment_ready_bootstrap(path)
+                else:
+                    _log(f"skip {platform} Ready for this PR diff")
+                    return 0
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
@@ -1260,8 +1272,11 @@ def main() -> int:
             _log(str(exc))
             return 1
     elif comment_event and platform_dir:
-        _log("comment builds must select jobs through the bootstrap pipeline")
-        return 1
+        ready = _comment_test_yaml(path, _get_bootstrap_platform(path), "ready")
+        if os.environ.get("BUILDKITE_STEP_KEY") != "upload-ready-pipeline" or path != ready:
+            _log("comment builds must select jobs through the bootstrap pipeline")
+            return 1
+        rendered = _render_pipeline(path)
     else:
         rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:

@@ -243,8 +243,54 @@ def test_comment_whole_tier_is_rejected(monkeypatch, bootstrap, selector):
     assert not uploads
 
 
-@pytest.mark.parametrize("pipeline", [CUDA_READY_YAML, NIGHTLY_YAML])
-def test_comment_cannot_upload_a_test_pipeline_directly(monkeypatch, pipeline):
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+def test_bare_comment_runs_filtered_ready_without_declarations(monkeypatch, bootstrap):
+    platform = bootstrap.parent.name
+    body = f"/ci-{platform}"
+    changed = ["tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py"]
+    monkeypatch.setattr(runtime_shard, "discover_test_files", lambda *args: [])
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body, changed_files=changed)
+    assert code == 0
+    (upload,) = uploads
+    steps = yaml.safe_load(upload)["steps"]
+    keys = {step["key"] for step in steps}
+    assert keys == {"upload-ready-pipeline"} | {
+        step["key"]
+        for step in yaml.safe_load(bootstrap.read_text())["steps"]
+        if step["key"] in upload_pipeline.BOOTSTRAP_IMAGE_BUILD_KEYS
+    }
+    assert all("if" not in step for step in steps)
+
+    ready = upload_pipeline._comment_test_yaml(bootstrap, platform, "ready")
+    monkeypatch.setenv("BUILDKITE_STEP_KEY", "upload-ready-pipeline")
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body, changed_files=changed, pipeline=ready)
+    assert code == 0
+    (upload,) = uploads
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
+    assert upload == upload_pipeline._render_pipeline(ready.resolve())
+    assert "Duplex" in upload
+    assert "Wan22" not in upload
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+def test_bare_comment_respects_ready_skip(monkeypatch, bootstrap):
+    code, uploads, _ = _comment_upload(
+        monkeypatch, bootstrap, f"/ci-{bootstrap.parent.name}", changed_files=["docs/a.md"]
+    )
+    assert code == 0
+    assert not uploads
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "step_key"),
+    [
+        (CUDA_READY_YAML, "upload-ci-pipeline"),
+        (NIGHTLY_YAML, "upload-ci-pipeline"),
+        (NIGHTLY_YAML, "upload-ready-pipeline"),
+    ],
+)
+def test_comment_cannot_upload_a_test_pipeline_directly(monkeypatch, pipeline, step_key):
+    monkeypatch.setenv("BUILDKITE_STEP_KEY", step_key)
     code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, "/ci-cuda nightly", pipeline=pipeline)
     assert code == 1
     assert not uploads
@@ -406,7 +452,10 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: None)
     monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: [])
 
-    rejected = mode == "invalid-job" or (mode == "old-head" and not label_event)
+    monkeypatch.setattr(
+        upload_pipeline, "resolve_ci_context_from_git", lambda: CiContext(resolve_ci_decision(None), None)
+    )
+    rejected = mode == "invalid-job"
     assert upload_pipeline.main() == int(rejected)
     if mode == "selected":
         (upload,) = uploads
@@ -420,8 +469,11 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         assert [step.get("key") or step["label"] for step in steps] == expected
     elif rejected:
         assert not uploads
-    else:
+    elif label_event:
         assert uploads == ["regular bootstrap"]
+    else:
+        (upload,) = uploads
+        assert "upload-ready-pipeline" in {step["key"] for step in yaml.safe_load(upload)["steps"]}
 
 
 @pytest.mark.parametrize(

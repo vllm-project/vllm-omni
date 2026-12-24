@@ -75,7 +75,10 @@ own platform and the PR head SHA. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`
 prefix. Slash commands naming one or more jobs run those jobs directly and skip
 the declaration lookup, even when a declaration exists. Without a matching
-declaration, the Ready label uses the normal changed-file filter and bare `/ci-cuda` and `/ci-npu` commands are rejected.
+declaration, bare `/ci-cuda` and `/ci-npu` commands apply the same platform skip
+rules and changed-file filtering as the Ready label. The command supplies the
+Ready trigger even if the PR has no `ready` label. This also applies when
+declarations are disabled or only match an earlier commit.
 A declaration with an invalid job selector fails the build. A new commit requires a declaration with its SHA.
 A build triggered by the Ready label combination reports the normal platform commit status,
 so the declared jobs are its merge gate. A slash comment build reports the
