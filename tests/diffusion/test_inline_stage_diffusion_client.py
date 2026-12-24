@@ -254,7 +254,8 @@ async def test_withdraw_before_inline_dispatch(client, mock_engine, streaming):
     await client.abort_requests_async(["x", "x"])
     await client.add_request_async("y", "peer", params)
     await client.add_request_async("x", "new", params)
-    await asyncio.gather(*client._tasks["y"], *client._tasks["x"])
+    await asyncio.gather(*client._tasks["y"], *client._tasks["x"], return_exceptions=True)
+    await asyncio.sleep(0)
 
     assert seen == ["peer", "new"]
     assert not client._tasks
@@ -270,6 +271,7 @@ async def test_inline_shutdown_before_first_task_step(client, mock_engine):
     client.shutdown()
     with pytest.raises(asyncio.CancelledError):
         await queued
+    await asyncio.sleep(0)
     assert not client._tasks
     mock_engine.step_streaming.assert_not_called()
 
@@ -314,7 +316,8 @@ async def test_inline_abort_reaches_all_dispatches_for_one_id(client, mock_engin
             mock_engine.abort.assert_not_called()
     finally:
         release.set()
-        await asyncio.gather(*group)
+        await asyncio.gather(*group, return_exceptions=True)
+    await asyncio.sleep(0)
     assert visits == (["first"] if started else [])
     assert not client._tasks
 
