@@ -59,7 +59,7 @@ import re
 import subprocess
 import sys
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 try:
@@ -220,8 +220,9 @@ def _render_bootstrap_pipeline(
     *,
     decision,
     path: Path,
+    changed_files: list[str] | None = None,
 ) -> str:
-    """Load bootstrap steps YAML and inject ``if`` expressions from skip-ci decision."""
+    """Filter bootstrap steps by changed paths and apply skip-ci conditions."""
     doc = yaml.safe_load(steps_yaml)
     if not isinstance(doc, dict):
         raise ValueError(f"invalid bootstrap steps YAML for {path}")
@@ -231,6 +232,7 @@ def _render_bootstrap_pipeline(
 
     platform = _get_bootstrap_platform(path)
     if_exprs = _compute_bootstrap_if_exprs(decision=decision, platform=platform)
+    steps = _process_test_steps(steps, changed_files, expand_mirror_hardwares=False)
     doc["steps"] = _apply_bootstrap_if(steps, if_exprs)
     return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
@@ -617,6 +619,8 @@ def _expand_mirror_hardwares(step: dict[str, Any]) -> dict[str, Any] | None:
 def _match_source_file(changed_files: list[str], prefixes: list[str]) -> bool:
     for path in changed_files:
         for prefix in prefixes:
+            if "*" in prefix and PurePosixPath(f"/{path}").match(f"/{prefix}"):
+                return True
             normalized = prefix.rstrip("/")
             if path == normalized or path.startswith(f"{normalized}/"):
                 return True
@@ -931,6 +935,7 @@ def _render_pipeline(
             continuation,
             decision=ctx.decision,
             path=path,
+            changed_files=ctx.changed_files,
         )
 
     text = path.read_text(encoding="utf-8")
