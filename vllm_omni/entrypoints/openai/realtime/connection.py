@@ -35,6 +35,8 @@ from vllm_omni.entrypoints.openai.realtime.turn.session import (
     merge_session_config,
 )
 from vllm_omni.entrypoints.openai.realtime.turn.transcription import TranscriptionMixin
+from vllm_omni.protocol.realtime import events
+from vllm_omni.protocol.realtime.commands import client_event_id
 from vllm_omni.tracing import SessionTrace, capture_trace_headers
 
 logger = init_logger(__name__)
@@ -84,8 +86,7 @@ def _client_event_id(text: str) -> str | None:
         return None
     if not isinstance(raw, dict):
         return None
-    event_id = raw.get("event_id")
-    return event_id if isinstance(event_id, str) else None
+    return client_event_id(raw)
 
 
 class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
@@ -359,9 +360,8 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
         if result.speech_started and self._speech_item_id is None:
             self._speech_item_id = _gen_id("item")
             await self._send_event(
-                types.InputAudioBufferSpeechStartedEvent(
+                events.SpeechStarted(
                     event_id=_gen_id("evt"),
-                    type="input_audio_buffer.speech_started",
                     audio_start_ms=result.audio_start_ms or 0,
                     item_id=self._speech_item_id,
                 )
@@ -379,9 +379,8 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
 
         item_id = self._speech_item_id or _gen_id("item")
         await self._send_event(
-            types.InputAudioBufferSpeechStoppedEvent(
+            events.SpeechStopped(
                 event_id=_gen_id("evt"),
-                type="input_audio_buffer.speech_stopped",
                 audio_end_ms=result.audio_end_ms or 0,
                 item_id=item_id,
             )
@@ -473,9 +472,8 @@ class TurnRealtimeConnection(ResponseMixin, TranscriptionMixin):
         self.session.input_audio_buffer.clear()
         self._reset_turn_detection()
         await self._send_event(
-            types.InputAudioBufferClearedEvent(
+            events.InputCleared(
                 event_id=_gen_id("evt"),
-                type="input_audio_buffer.cleared",
             )
         )
 

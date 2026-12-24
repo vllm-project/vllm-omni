@@ -35,6 +35,7 @@ from typing import cast
 import numpy as np
 
 from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
+from vllm_omni.protocol.realtime.commands import client_event_id
 from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     is_supported_realtime_input_format,
@@ -187,7 +188,7 @@ def decode_audio_append(
     Raises :class:`RealtimeProtocolError` for an unsupported format, undecodable
     audio or invalid camera frames.
     """
-    event_id = cast("str", event.get("event_id")) if isinstance(event.get("event_id"), str) else None
+    event_id = client_event_id(event)
     audio = event.get("audio") or event.get("delta")
     video_frames: tuple[str, ...] = ()
     raw_frames = event.get("video_frames")
