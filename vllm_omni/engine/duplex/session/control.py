@@ -34,7 +34,7 @@ from vllm_omni.engine.duplex.session.input_clock import check_input_clock_suppor
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallRejection, ToolCallState
-from vllm_omni.engine.duplex.turn_detection import (
+from vllm_omni.engine.realtime.turn_detection import (
     PendingTurnDetectionUpdate,
     SemanticVADUnavailableError,
     ServerVADUnavailableError,

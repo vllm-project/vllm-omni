@@ -8,8 +8,8 @@ from typing import Any
 from fastapi import WebSocket
 from vllm.utils import random_uuid
 
-from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
-from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
+from vllm_omni.engine.realtime.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
+from vllm_omni.entrypoints.serve.utils.realtime import wait_for_duplex_warmup
 
 
 async def reject_realtime_websocket(websocket: WebSocket, message: str) -> None:

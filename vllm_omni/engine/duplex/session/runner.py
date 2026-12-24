@@ -147,7 +147,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
     ToolCallState,
 )
 from vllm_omni.engine.duplex.session.tool_input import BufferedAudioItem, NativeToolInput
-from vllm_omni.engine.duplex.turn_detection import (
+from vllm_omni.engine.realtime.turn_detection import (
     TurnDetectionResult,
 )
 from vllm_omni.metrics.stats import StageRequestStats

@@ -41,7 +41,6 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.json_utils import json_loads
 from vllm_omni.engine.duplex.messages import DuplexSessionError
-from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni, DuplexSessionHandle
 from vllm_omni.entrypoints.openai.realtime.duplex.realtime_input import (
     RealtimeEnvelope,
@@ -63,6 +62,7 @@ from vllm_omni.entrypoints.openai.realtime.duplex.websocket import (
     attachment_callbacks,
     receive_text_with_timeout,
 )
+from vllm_omni.entrypoints.serve.utils.realtime import wait_for_duplex_warmup
 from vllm_omni.entrypoints.websocket import WebSocketTransport
 
 logger = init_logger(__name__)

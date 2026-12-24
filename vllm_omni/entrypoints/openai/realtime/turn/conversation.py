@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
     from vllm_omni.entrypoints.openai.realtime.turn.response import _ResolvedResponse
 
-from vllm_omni.engine.duplex.turn_detection import (
+from vllm_omni.engine.realtime.turn_detection import (
     SileroVADBackendProvider,
     SmartTurnBackendProvider,
     TurnDetector,
