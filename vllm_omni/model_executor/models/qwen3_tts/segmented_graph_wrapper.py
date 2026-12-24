@@ -10,6 +10,7 @@ reducing kernel launch overhead during inference.
 
 import bisect
 import os
+import weakref
 from collections import Counter
 
 import torch
@@ -35,6 +36,9 @@ class CUDAGraphDecoderWrapper:
     This wrapper captures the decoder forward pass for fixed input sizes
     and replays them during inference to reduce kernel launch overhead.
 
+    The decoder owns this wrapper, so the wrapper only holds a weak reference to
+    it: dropping the decoder frees the captured graphs without a GC pass.
+
     Usage:
         wrapper = CUDAGraphDecoderWrapper(decoder)
         wrapper.warmup(device)
@@ -58,7 +62,7 @@ class CUDAGraphDecoderWrapper:
         decode_chunk_size: int = 300,
         decode_left_context: int = 25,
     ):
-        self.decoder = decoder
+        self.decoder = weakref.proxy(decoder)
         if not capture_modes or set(capture_modes) - {"icl", "xvec"}:
             raise ValueError("capture_modes must contain icl and/or xvec")
         self.capture_modes = capture_modes

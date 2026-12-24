@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+import weakref
 from collections import OrderedDict, UserDict
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -27,16 +29,11 @@ from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediat
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("capture_sizes,expected", [(None, [1, 8]), ([2, 4, 16], [1, 2, 4, 8])])
-def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, capture_sizes, expected):
+def _patch_talker_init(mocker, capture_sizes=None):
+    """Stub what the talker constructor loads; return the predictor and a config."""
     from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
 
-    # Stop at the predictor boundary, before the constructor loads tokenizers.
-    class BucketsConfiguredError(Exception):
-        pass
-
     predictor = mocker.Mock()
-    predictor.configure_mtp_execution_buckets.side_effect = BucketsConfiguredError
     predictor_cls = mocker.patch.object(
         module, "Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM", return_value=predictor
     )
@@ -64,9 +61,50 @@ def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, captur
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         parallel_config=SimpleNamespace(),
     )
+    return predictor, config
+
+
+@pytest.mark.parametrize("capture_sizes,expected", [(None, [1, 8]), ([2, 4, 16], [1, 2, 4, 8])])
+def test_talker_initializes_predictor_buckets_without_cuda_graphs(mocker, capture_sizes, expected):
+    class BucketsConfiguredError(Exception):
+        pass
+
+    predictor, config = _patch_talker_init(mocker, capture_sizes)
+    predictor.configure_mtp_execution_buckets.side_effect = BucketsConfiguredError
     with pytest.raises(BucketsConfiguredError):
-        module.Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
+        Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
     predictor.configure_mtp_execution_buckets.assert_called_once_with(expected)
+
+
+def test_dropped_talker_is_freed_without_gc(mocker):
+    from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as module
+
+    predictor, config = _patch_talker_init(mocker)
+    for name in ("Qwen3TTSTokenizerV2Config", "Qwen3TTSTokenizerV2Encoder", "AutoFeatureExtractor"):
+        mocker.patch.object(module, name)
+    module.Qwen3TTSTokenizerV2Config.from_pretrained.return_value = SimpleNamespace(
+        encoder_config=None, encoder_valid_num_quantizers=16, encode_downsample_rate=1920
+    )
+    mocker.patch.object(Qwen3TTSTalkerForConditionalGeneration, "_load_custom_voice_profiles")
+    encode = mocker.patch.object(Qwen3TTSTalkerForConditionalGeneration, "_encode_ref_audio_batch")
+
+    talker = Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
+
+    builder = talker._prompt_builder
+    ids = torch.tensor([1])
+    assert builder._codec_embed(ids) is talker.model.embed_input_ids(ids)
+    assert builder._residual_code_embeddings() is predictor.get_input_embeddings.return_value
+    assert builder._encode_ref_audio_batch_fn(["wav"], 24000, device="cpu") is encode.return_value
+    encode.assert_called_once_with(["wav"], 24000, device="cpu")
+
+    ref = weakref.ref(talker)
+    gc.collect()
+    gc.disable()
+    try:
+        del talker, builder
+        assert ref() is None
+    finally:
+        gc.enable()
 
 
 def _make_minimal_talker(
@@ -718,14 +756,14 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
 
     normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
+    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)  # type: ignore[func-returns-value]
 
     ref_audio_ids = []
     builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
-        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
+        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]  # type: ignore[func-returns-value]
     )
     builder.extract_speaker_embedding = lambda wav, _sr: (
-        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)  # type: ignore[func-returns-value]
     )
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
@@ -778,7 +816,7 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     wav2 = np.arange(3072, dtype=np.float32)
     normalize_calls = []
     builder.normalize_ref_audio = lambda raw: (
-        normalize_calls.append(raw)
+        normalize_calls.append(raw)  # type: ignore[func-returns-value]
         or (
             wav1 if raw == "a.wav" else wav2,
             16000,
@@ -981,7 +1019,7 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
     )
     speaker_wav_ids = []
     builder.extract_speaker_embedding = lambda wav, _sr: (
-        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)  # type: ignore[func-returns-value]
     )
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
@@ -1132,7 +1170,8 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
     encoded = []
     builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
-        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
+        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long)  # type: ignore[func-returns-value]
+        for w in wavs
     ]
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
