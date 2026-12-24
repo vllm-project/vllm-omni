@@ -58,6 +58,13 @@ def _write(path: Path, value: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+# Judge frames are sent at source resolution unless bounded. Image tokens grow
+# with pixel count, so 4K frames overflow a 64K-token judge after ~10 frames
+# (#7375). 1920 keeps 1080p and smaller frames unchanged.
+DEFAULT_JUDGE_FRAME_MAX_SIDE = 1920
+_PR_SCORE_VERSION = 1
+
+
 def _text(items: list[dict[str, Any]]) -> str:
     return " ".join(str(item.get("sentence", item.get("text", ""))).strip() for item in items).strip()
 
@@ -88,6 +95,7 @@ def evaluate_sample(
     *,
     judge_fps: int = 2,
     judge_video_mode: str = "video_url",
+    judge_frame_max_side: int | None = DEFAULT_JUDGE_FRAME_MAX_SIDE,
     window_size: float = 10.0,
     allow_invalid_clock: bool = False,
 ) -> dict[str, Any]:
@@ -109,14 +117,24 @@ def evaluate_sample(
         except JudgeResponseError as exc:
             _trace({"raw_response": exc.raw_response, "finish_reason": exc.finish_reason, "error": str(exc)})
             raise
-        _trace({"raw_response": raw_response})
+        parse_error: str | None = None
+        parsed: dict[str, Any] | None = None
         try:
-            return parse_judge_json(raw_response, required=required)
-        except ValueError:
-            pass
-        # The judge can answer in prose instead of the required score JSON; echo
-        # the offending reply back once so only the format is corrected.
-        followup = (raw_response, _JUDGE_FORMAT_FOLLOWUP.format(fields=", ".join(required)))
+            parsed = parse_judge_json(raw_response, required=required)
+        except ValueError as exc:
+            parse_error = str(exc)
+        _trace({"raw_response": raw_response, "error": parse_error})
+        if parse_error is None:
+            assert parsed is not None
+            return parsed
+        # The judge can answer in prose instead of the required score JSON, or
+        # with a malformed value in a field that is present; echo the offending
+        # reply back once so only the format is corrected, naming what failed
+        # to parse so the retry can address it.
+        followup = (
+            raw_response,
+            _JUDGE_FORMAT_FOLLOWUP.format(fields=", ".join(required)) + f"\n{parse_error}",
+        )
         try:
             retry_response = call(followup=followup)
         except JudgeResponseError as exc:
@@ -152,6 +170,7 @@ def evaluate_sample(
         "response_meta": meta,
         "judge_model": getattr(judge, "model", None),
         "judge_video_mode": judge_video_mode,
+        "judge_frame_max_side": judge_frame_max_side,
     }
     if sample.family == "rtd":
         items = normalize_response_items(raw)
@@ -173,7 +192,7 @@ def evaluate_sample(
                     }
                 )
                 continue
-            frames = _extract_frames(video_path, _times(*window, fps=judge_fps))
+            frames = _extract_frames(video_path, _times(*window, fps=judge_fps), max_side=judge_frame_max_side)
             parsed = judge_result(
                 lambda **kw: judge.temporal(
                     build_temporal_prompt(*window, item["sentence"], sample.question_text), frames, **kw
@@ -194,7 +213,7 @@ def evaluate_sample(
             )
         content_frames = None
         if judge_video_mode == "frame-sample":
-            content_frames = _extract_frames(video_path, _content_frame_times(duration))
+            content_frames = _extract_frames(video_path, _content_frame_times(duration), max_side=judge_frame_max_side)
         content_prompt = build_content_prompt(
             _text(items), sample.question_text, _gt_references([sample.answer1, sample.answer2])
         )
@@ -210,7 +229,7 @@ def evaluate_sample(
             # whole video is passed through (video_url mode): the judge answers
             # HTTP 400 "Input length (83158) exceeds model's maximum context
             # length (65536)" (#9089).  Degrade that single content call to the
-            # bounded frame-sample path instead of failing the whole run.
+            # frame-sample path instead of failing the whole run.
             if judge_video_mode != "video_url" or not _is_judge_context_length_error(exc):
                 raise
             logger.warning(
@@ -218,7 +237,7 @@ def evaluate_sample(
                 "retrying the content prompt in frame-sample mode",
                 sample.id,
             )
-            content_frames = _extract_frames(video_path, _content_frame_times(duration))
+            content_frames = _extract_frames(video_path, _content_frame_times(duration), max_side=judge_frame_max_side)
             if not content_frames:
                 # Nothing to fall back to: keep the original judge error.
                 raise
@@ -241,37 +260,25 @@ def evaluate_sample(
         if sample.task_type is None:
             raise ValueError(f"missing proactive-reminder task type for split {sample.split!r}")
         task = sample.task_type
-        times = _reminder_times(sample)
-        chunks = normalize_response_chunks(raw)
-        # Chunks keep their own boundary whitespace; legacy sentence items are stripped.
-        separator = "" if has_response_chunks(raw) else " "
         event_rows = []
-        if task == "correction" or not times:
-            response = separator.join(chunk["text"] for chunk in chunks).strip()
-            parsed = judge_result(
-                lambda **kw: judge.chat(
-                    build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
-                ),
-                ("success_score",),
-            )
-            event_rows.append({"response_segment": response, **parsed})
-        else:
-            for start in times:
-                lo, hi = reminder_window(start, window_size)
-                response = separator.join(
-                    chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi
-                ).strip()
-                if not response:
-                    event_rows.append({"start_time": start, "response_segment": "", "success_score": 0})
-                else:
-                    parsed = judge_result(
-                        lambda **kw: judge.chat(
-                            build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
-                        ),
-                        ("success_score",),
-                    )
-                    event_rows.append({"start_time": start, "response_segment": response, **parsed})
+        for start, response in _pr_segments(sample, raw, window_size):
+            if response:
+                row = judge_result(
+                    lambda **kw: judge.chat(
+                        build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
+                    ),
+                    ("success_score",),
+                )
+            else:
+                row = {"success_score": 0}
+            row["response_segment"] = response
+            if start is None:
+                row.pop("start_time", None)
+            else:
+                row["start_time"] = start
+            event_rows.append(row)
         scores = [int(row.get("success_score", 0)) for row in event_rows]
+        result["pr_score_version"] = _PR_SCORE_VERSION
         result["pr"] = {
             "events": event_rows,
             "all_success": bool(scores) and all(score == 1 for score in scores),
@@ -305,12 +312,12 @@ def _is_judge_context_length_error(exc: BaseException) -> bool:
     return "input length" in text and "exceed" in text
 
 
-def _extract_frames(path: str | Path, timestamps: list[float]) -> list[bytes]:
+def _extract_frames(path: str | Path, timestamps: list[float], *, max_side: int | None = None) -> list[bytes]:
     """Extract only decodable JPEG frames; clips can end on non-keyframes."""
     frames = []
     for timestamp in timestamps:
         try:
-            frame = extract_jpeg(path, timestamp=timestamp)
+            frame = extract_jpeg(path, timestamp=timestamp, max_side=max_side)
         except (OSError, ValueError):
             continue
         if frame.startswith(b"\xff\xd8"):
@@ -319,7 +326,12 @@ def _extract_frames(path: str | Path, timestamps: list[float]) -> list[bytes]:
 
 
 def _content_frame_times(duration: float) -> list[float]:
-    """Sample the full video at approximately one frame every three seconds."""
+    """Sample the full video at approximately one frame every three seconds.
+
+    The count is not capped. The ``video_url`` overflow fallback sends this
+    whole list, so a long clip can exceed the judge context again. That second
+    error is not caught and fails the sample.
+    """
     if duration <= 0:
         return []
     times = []
@@ -327,11 +339,6 @@ def _content_frame_times(duration: float) -> list[float]:
     while timestamp < duration:
         times.append(min(timestamp, max(0.0, duration - 0.01)))
         timestamp += 3.0
-    # Qwen2.5-VL has a finite per-request image-token budget. Preserve
-    # coverage while bounding long clips to a safely portable frame count.
-    if len(times) > 16:
-        stride = (len(times) - 1) / 15
-        times = [times[round(i * stride)] for i in range(16)]
     return times
 
 
@@ -348,30 +355,87 @@ def _reminder_times(sample: DuplexSample) -> list[float]:
     return values
 
 
+def _pr_segments(sample: DuplexSample, raw: Any, window_size: float) -> list[tuple[float | None, str]]:
+    times = _reminder_times(sample)
+    chunks = normalize_response_chunks(raw)
+    separator = "" if has_response_chunks(raw) else " "
+    if sample.task_type == "correction" or not times:
+        return [(None, separator.join(chunk["text"] for chunk in chunks).strip())]
+    segments: list[tuple[float | None, str]] = []
+    for start in times:
+        lo, hi = reminder_window(start, window_size)
+        text = separator.join(chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi)
+        segments.append((start, text.strip()))
+    return segments
+
+
+def pr_score_needs_validation(score: dict[str, Any]) -> bool:
+    pr = score.get("pr", {})
+    if "events" not in pr:
+        return False
+    version = score.get("pr_score_version")
+    if version is None:
+        return True
+    if version != _PR_SCORE_VERSION:
+        raise ValueError(f"Unsupported PR score version {version!r}. Use a compatible evaluator or --overwrite.")
+    return any(
+        isinstance(segment := event.get("response_segment"), str)
+        and not segment.strip()
+        and event.get("success_score") == 1
+        for event in pr["events"]
+    )
+
+
+def reuse_pr_score_if_inputs_match(
+    sample: DuplexSample, response_path: Path, score_path: Path, cached: dict[str, Any], window_size: float
+) -> bool:
+    segments = _pr_segments(sample, _read(response_path), window_size)
+    events = cached["pr"]["events"]
+    if len(events) != len(segments):
+        return False
+    for event, (start, text) in zip(events, segments, strict=True):
+        if event.get("response_segment") != text or (not text and event.get("success_score") != 0):
+            return False
+        if event.get("start_time") != start or ("start_time" in event) != (start is not None):
+            return False
+    _write(score_path, {**cached, "pr_score_version": _PR_SCORE_VERSION})
+    return True
+
+
 def summarize_scores(score_root: str | Path) -> dict[str, Any]:
     rows = []
     for path in sorted(Path(score_root).rglob("*.json")):
         if not path.name.endswith("_summary.json"):
             row = _read(path)
+            if pr_score_needs_validation(row):
+                raise ValueError(f"{path} has unverified PR response segments. Rerun evaluate for this sample.")
             row.setdefault("split", path.parent.name)
             rows.append(row)
+    rtd_rows = [row for row in rows if "temporal" in row]
+    # Only RTD uses judge frames. Legacy RTD scores without the field used
+    # source resolution, the same as None.
+    frame_max_sides = {row.get("judge_frame_max_side") for row in rtd_rows}
+    if len(frame_max_sides) > 1:
+        raise ValueError(
+            f"{score_root} mixes judge_frame_max_side values {sorted(frame_max_sides, key=str)}; "
+            "rerun evaluate for all scored RTD samples with --overwrite and one value"
+        )
     rtd_temporal = [
         row["temporal"]["summary"] | {"content_score": row.get("content", {}).get("content_score", 0.0)}
-        for row in rows
-        if "temporal" in row
+        for row in rtd_rows
     ]
     pr = [{"task_type": row.get("task_type"), **row.get("pr", {})} for row in rows if "pr" in row]
     result = {"protocol_pin": PROTOCOL_PIN, "samples": len(rows)}
     if rtd_temporal:
+        result["judge_frame_max_side"] = frame_max_sides.pop()
         by_task: dict[str, list[dict[str, float]]] = {}
-        for row in rows:
-            if "temporal" in row:
-                by_task.setdefault(str(row.get("split", row.get("task_type", "unknown"))), []).append(
-                    {
-                        "content": float(row.get("content", {}).get("content_score", 0.0)),
-                        "temporal": float(row["temporal"]["summary"].get("avg_temporal_score", 0.0)),
-                    }
-                )
+        for row in rtd_rows:
+            by_task.setdefault(str(row.get("split", row.get("task_type", "unknown"))), []).append(
+                {
+                    "content": float(row.get("content", {}).get("content_score", 0.0)),
+                    "temporal": float(row["temporal"]["summary"].get("avg_temporal_score", 0.0)),
+                }
+            )
         result["rtd"] = {
             "mean_content_score": sum(item["content_score"] for item in rtd_temporal) / len(rtd_temporal),
             "mean_avg_temporal_score": sum(item["avg_temporal_score"] for item in rtd_temporal) / len(rtd_temporal),

@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unified OmniConnector and KV cache transfer management."""
 
 import enum
 import json
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import asdict, dataclass
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import torch
 from vllm.logger import init_logger
@@ -34,14 +35,19 @@ from .utils.kv_utils import (
     kv_zmq_port,
     merge_received_rank_shards,
     normalize_layer_kv,
+    per_sample_kv_count,
+    per_sample_kv_request_id,
     slice_layer_blocks,
     slice_received_rank_shard,
 )
 from .utils.serialization import OmniSerializer
 
+if TYPE_CHECKING:
+    from .connectors.base import OmniConnectorBase
+
 logger = init_logger(__name__)
 
-LayerKV = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+LayerKV: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
 class KVPrefetchConsumeError(RuntimeError):
@@ -290,7 +296,9 @@ class KVCacheTransferData:
         return layer_idx
 
     @staticmethod
-    def _populate_caches(header: dict[str, Any], get_tensor: callable) -> dict[str, Any]:
+    def _populate_caches(
+        header: dict[str, Any], get_tensor: Callable[[dict[str, Any]], torch.Tensor]
+    ) -> dict[str, Any]:
         """Shared deserialization loop for both CPU and GPU paths."""
         num_layers = header["nl"]
         key_cache: list[torch.Tensor | None] = [None] * num_layers
@@ -358,7 +366,7 @@ class OmniKVTransferManager:
 
     def __init__(self, config: OmniKVCacheConfig, *, async_prefetch: bool = False):
         self.config = config
-        self._connector = None
+        self._connector: OmniConnectorBase | Literal[False] | None = None
 
         # Pre-calculate send stages (from_stage, to_stage)
         self.send_stages = (
@@ -366,7 +374,7 @@ class OmniKVTransferManager:
         )
 
         # Pre-calculate receive stages (from_stage, to_stage)
-        recv_from = config.from_stage
+        recv_from: str | int | None = config.from_stage
         if config.engine_input_source:
             recv_from = config.engine_input_source[0]
         elif isinstance(config.stage_id, int):
@@ -412,7 +420,7 @@ class OmniKVTransferManager:
         )
 
         self._prefetch_futures: dict[str, Any] = {}
-        self._bg_copy_stream: current_omni_platform.Stream | None = None
+        self._bg_copy_stream: torch.Stream | None = None
 
         self._topo_config: _TransferTopoConfig | None = None
 
@@ -681,7 +689,7 @@ class OmniKVTransferManager:
         )
 
     def _resolve_sender_info(
-        self, sender_info: dict[str, Any], sender_stage_id: str | int | None = None
+        self, sender_info: dict[Any, Any] | None, sender_stage_id: str | int | None = None
     ) -> dict[str, Any] | None:
         if not sender_info:
             return None
@@ -1281,7 +1289,7 @@ class OmniKVTransferManager:
             logger.debug("Skip KV prefetch for %s: stub has no kv_sender_info", rid)
             return
         try:
-            self._prefetch_futures[rid] = self._prefetch_executor.submit(
+            self._prefetch_futures[rid] = cast(ThreadPoolExecutor, self._prefetch_executor).submit(
                 self._prefetch_payload, rid, sender_info, target_device
             )
         except Exception:
@@ -1298,12 +1306,11 @@ class OmniKVTransferManager:
         Raises on failure (payload may be consumed → no sync retry).
         """
         try:
-            on_device = target_device is not None and target_device.type != "cpu"
-            if on_device:
+            if target_device is not None and target_device.type != "cpu":
                 # bg thread doesn't inherit the main thread's current device.
                 torch.accelerator.set_device_index(target_device.index)
                 if self._bg_copy_stream is None:
-                    assert self._prefetch_executor._max_workers == 1
+                    assert cast(ThreadPoolExecutor, self._prefetch_executor)._max_workers == 1
                     self._bg_copy_stream = current_omni_platform.Stream()
                 with current_omni_platform.stream(self._bg_copy_stream):
                     data, size = self.receive_kv_cache_for_request(
@@ -1410,10 +1417,12 @@ class OmniKVTransferManager:
         target_device: torch.device | None = None,
         *,
         sender_info: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> tuple[dict[str, Any] | None, int]:
         """Receive KV cache for *request_id*; returns (data dict, size) or (None, 0).
 
         ``sender_info`` overrides instance ``_sender_base_*`` (per-call endpoint).
+        ``timeout`` overrides the configured ``recv_timeout`` for this call.
         """
         if not self.config.need_recv_cache:
             logger.debug("Skip receiving KV cache for %s (need_recv_cache=False)", request_id)
@@ -1433,7 +1442,7 @@ class OmniKVTransferManager:
             logger.info("Skip receiving KV cache for dummy warmup request")
             return None, 0
 
-        timeout = self.config.recv_timeout
+        timeout = self.config.recv_timeout if timeout is None else timeout
         start_time = time.time()
         poll_interval = 0.01
         max_poll_interval = 0.5
@@ -1523,16 +1532,17 @@ class OmniKVTransferManager:
                     ordered_payloads = [received_payloads[key][0] for key, _ in recv_key_pairs]
                     total_size = sum(received_payloads[key][1] for key, _ in recv_key_pairs)
 
+                    payload: dict[str, Any] | None
                     if len(ordered_payloads) == 1:
-                        data = ordered_payloads[0]
+                        payload = ordered_payloads[0]
                     else:
-                        data = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
-                    data = slice_received_rank_shard(data, topo, slicer=self.kv_payload_slicer)
+                        payload = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
+                    payload = slice_received_rank_shard(payload, topo, slicer=self.kv_payload_slicer)
 
                     needs_clone = bool(deferred_memory)
                     try:
-                        if isinstance(data, dict) and "layer_blocks" in data:
-                            layer_blocks = data["layer_blocks"]
+                        if isinstance(payload, dict) and "layer_blocks" in payload:
+                            layer_blocks = payload["layer_blocks"]
                             cache_lists = [
                                 layer_blocks.get("key_cache", []),
                                 layer_blocks.get("value_cache", []),
@@ -1559,7 +1569,7 @@ class OmniKVTransferManager:
                         elapsed,
                         link_ms,
                     )
-                    return data, total_size
+                    return payload, total_size
 
                 if time.time() - start_time > timeout:
                     logger.error(f"Timeout waiting for KV cache for request {request_id} after {timeout}s")
@@ -1655,7 +1665,12 @@ class OmniKVTransferManager:
         Returns:
             True if primary KV cache was received successfully.
         """
-        primary_ok = self.receive_kv_cache(req, target_device)
+        # An n > 1 source request sends one primary KV per sample; CFG companions stay shared.
+        num_samples = per_sample_kv_count(getattr(req, "sampling_params", None))
+        if num_samples > 1:
+            primary_ok = self._receive_sample_kv_caches(req, num_samples, target_device)
+        else:
+            primary_ok = self.receive_kv_cache(req, target_device)
 
         cfg_ids = getattr(getattr(req, "sampling_params", None), "cfg_kv_request_ids", None)
         if cfg_ids and cfg_kv_collect_func:
@@ -1676,6 +1691,45 @@ class OmniKVTransferManager:
 
         return primary_ok
 
+    def _receive_sample_kv_caches(self, req: Any, num_samples: int, target_device: torch.device | None) -> bool:
+        """Receive the KV of each sample of an ``n > 1`` source request.
+
+        ``past_key_values`` and ``kv_metadata`` become lists in sample order.
+        """
+        kv_sender_info = getattr(req, "kv_sender_info", None)
+        if kv_sender_info:
+            self.update_sender_info(kv_sender_info, sender_stage_id=self.recv_stages[0])
+        request_id = self._resolve_request_id(req)
+        if not request_id:
+            logger.warning("Request has no ID, cannot receive KV cache")
+            return False
+        caches: list[Any] = []
+        metadata: list[Any] = []
+        missing: list[int] = []
+        # Receive every sample even after a miss, so no sender keeps a sample's KV waiting, but within one
+        # shared deadline: missing samples cost one receive timeout, not one each.
+        deadline = time.time() + self.config.recv_timeout
+        for index in range(num_samples):
+            data, _ = self.receive_kv_cache_for_request(
+                per_sample_kv_request_id(request_id, index),
+                target_device,
+                timeout=max(0.0, deadline - time.time()),
+            )
+            if not data or "layer_blocks" not in data:
+                missing.append(index)
+                continue
+            caches.append(SimpleNamespace(**data["layer_blocks"]))
+            metadata.append(data.get("metadata"))
+        if missing:
+            logger.error("Missing KV cache for samples %s of request %s", missing, request_id)
+            return False
+        req.past_key_values = caches
+        req.kv_metadata = metadata
+        if getattr(req, "sampling_params", None) is not None:
+            req.sampling_params.past_key_values = caches
+            req.sampling_params.kv_metadata = metadata
+        return True
+
     def _extract_primary_kv_obj(self, kv_payload: dict[str, Any]) -> Any | None:
         """Return the primary KV object (``SimpleNamespace(key_cache, value_cache)``)."""
         for key in ("past_key_values", "sp.past_key_values"):
@@ -1694,7 +1748,7 @@ class OmniKVTransferManager:
         if primary is None:
             return None
 
-        key_cache = _move_to_device(getattr(primary, "key_cache", []) or [], device)
+        key_cache = cast(Iterable[object], _move_to_device(getattr(primary, "key_cache", []) or [], device))
         value_cache = _move_to_device(getattr(primary, "value_cache", []) or [], device)
         if not any(isinstance(t, torch.Tensor) for t in key_cache):
             return None

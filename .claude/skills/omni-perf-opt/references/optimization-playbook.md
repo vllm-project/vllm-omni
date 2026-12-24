@@ -24,11 +24,11 @@ Knobs (deploy YAML, per stage): `devices`, `gpu_memory_utilization`
 `tensor_parallel_size`, `kv_cache_memory_bytes`, `max_model_len`.
 
 - Start with the thinker alone on one GPU and talker plus code2wav on
-  another (`qwen3_omni_moe.yaml`, `minicpmo_4_5_2gpu.yaml`).
+  another (`qwen3_omni_moe.yaml`, `minicpmo_4_5_2device.yaml`).
 - Scale the talker with `num_replicas` before raising thinker batch limits;
   device count must equal replicas × per-replica world size
   (`minicpmo_4_5_{3,4}gpu_stage1_replicas.yaml`).
-- Single-GPU co-location is possible (`qwen3_omni_moe_mrv2_h200.yaml`:
+- Single-GPU co-location is possible (`qwen3_omni_moe_h200.yaml`:
   0.60 / 0.22 / 0.10) and should run under NVIDIA MPS.
 - Smaller cards: thinker TP and a lower `max_model_len`
   (`minicpmo_4_5_8x4090.yaml`).
@@ -98,16 +98,18 @@ Validate smoothness with `audio_continuity_ok_rate`, not mean RTF.
 
 ## Model runner V2
 
-Knob: `model_runner: v2` (top-level or per stage). Ready-made overlays:
-`qwen3_omni_moe_mrv2.yaml`, `qwen3_omni_moe_mrv2_h200.yaml`,
-`minicpmo_4_5_turn_mrv2.yaml` (+ `_h200`), `minicpmo_4_5_duplex_mrv2.yaml`.
+Model Runner V2 is the only LLM runner with vLLM 0.34.
+Qwen3-Omni's default `qwen3_omni_moe.yaml` includes streaming codec tuning.
+Workload-specific profiles include `qwen3_omni_moe_h200.yaml`
+and `minicpmo_4_5_turn.yaml`. MiniCPM-o duplex uses MRv2 for all stages
+through the default `minicpmo_4_5.yaml`.
 
-- CUDA only; overlays fall back to V1 on NPU, XPU, ROCm, and MUSA.
+- Validate model support on the target platform.
 - Gains come from keeping sampler and EOS state on device (no per-step D2H
   wait), native data plane hand-off, and FULL decode graphs.
 - Output is not bitwise identical to V1. MRv2 downstream stages support turn
   mode; duplex needs the dedicated overlay and separate measurement.
-- Enabling MRv2 for a new model is P2: it needs
+- Enabling native MRv2 transport for a new model is P2: it needs
   `supports_native_mrv2_data_plane=True` in the pipeline and a full parity
   pass. Duplex additionally needs `supports_duplex_mrv2=True` on downstream
   native-data-plane stages and separate duplex validation; declaring the flag
@@ -146,8 +148,7 @@ regression test `test_decode_replays_encoder_graph_in_capture_autocast`).
   is high but GPUs idle.
 - Connectors: `SharedMemoryConnector` on a single node; Mooncake, NIXL,
   Mori, and Yuanrong connectors for cross-device or cross-node transport
-  (`distributed/omni_connectors/factory.py`). `--shm-threshold-bytes`
-  (default 65536) sets the shared-memory threshold.
+  (`distributed/omni_connectors/factory.py`).
 - Payload size: hand only the hidden layers and keys the next stage reads;
   oversized payloads show up as connector `tx_time_ms` and orchestrator
   saturation.

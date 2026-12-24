@@ -15,6 +15,7 @@ from typing import Any
 from vllm.logger import init_logger
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_omni.core.sched.duplex_stage_work import set_request_perf_chunk
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.outputs import SchedulingMetadataUpdate
 
@@ -23,10 +24,20 @@ logger = init_logger(__name__)
 
 def uses_native_mrv2_data_plane(
     model_config: Any,
-    *,
-    use_v2_model_runner: bool,
 ) -> bool:
-    return bool(use_v2_model_runner and getattr(model_config, "supports_native_mrv2_data_plane", False))
+    if not getattr(model_config, "use_v2_model_runner", True):
+        return False
+    return bool(
+        getattr(model_config, "async_chunk", False) or getattr(model_config, "supports_native_mrv2_data_plane", False)
+    )
+
+
+def uses_native_resumable_speech(model_config: Any) -> bool:
+    return (
+        getattr(model_config, "async_chunk", False)
+        and getattr(model_config, "session_mode", "turn") == "turn"
+        and getattr(model_config, "supports_resumable_speech", False)
+    )
 
 
 def uses_full_payload_input_coordinator(model_config: Any) -> bool:
@@ -58,14 +69,26 @@ class OmniSchedulingCoordinator:
         scheduler_max_num_seqs: int = 0,
         stage_id: int = 0,
         async_chunk: bool = False,
+        active_stream_window: int = 0,
     ) -> None:
         self._stage_id = stage_id
         self._scheduler_max_num_seqs = scheduler_max_num_seqs
         self._async_chunk = async_chunk
+        if active_stream_window > 0:
+            self._active_window = (
+                min(active_stream_window, scheduler_max_num_seqs)
+                if scheduler_max_num_seqs > 0
+                else active_stream_window
+            )
+        else:
+            self._active_window = 0
+        self._active_streams: set[str] = set()
 
         self.finished_requests: set[str] = set()
         self.requests_with_ready_chunks: set[str] = set()
+        self.in_flight_pending_generation_req_ids: set[str] = set()
         self.input_terminal_req_ids: set[str] = set()
+        self.segment_finished_req_ids: set[str] = set()
         self._full_payload_input_received: set[str] = set()
 
         self._waiting_for_chunk_waiting: deque[Any] = deque()
@@ -89,9 +112,32 @@ class OmniSchedulingCoordinator:
         self._waiting_since: dict[str, float] = {}
 
     @property
+    def streams_chunks(self) -> bool:
+        """Whether this stage participates in streamed transport, including senders."""
+        return self._async_chunk
+
+    @property
+    def parked_running_requests(self) -> tuple[Request, ...]:
+        """Running requests that still occupy a slot while waiting for input."""
+        return tuple(self._waiting_for_chunk_running)
+
+    @property
     def receives_chunks(self) -> bool:
         """Whether this coordinator receives streamed input from upstream."""
         return self._stage_id > 0 and self._async_chunk
+
+    @property
+    def receives_full_payload(self) -> bool:
+        """Whether this coordinator waits for one complete upstream payload."""
+        return self._stage_id > 0 and not self._async_chunk
+
+    def is_held_by_active_window(self, request_id: str) -> bool:
+        """Whether ``request_id`` is currently parked outside a full active stream window."""
+        return (
+            self._active_window > 0
+            and len(self._active_streams) >= self._active_window
+            and request_id not in self._active_streams
+        )
 
     # ------------------------------------------------------------------ #
     #  Core scheduling methods
@@ -118,6 +164,12 @@ class OmniSchedulingCoordinator:
         self.finished_requests.update(chunk_finished_req_ids)
         self.pending_chunk_registrations = []
 
+        if self._active_window > 0:
+            for queue in (running_queue, waiting_queue):
+                for request in queue:
+                    if len(self._active_streams) >= self._active_window:
+                        break
+                    self._active_streams.add(request.request_id)
         self._process_chunk_queue(
             waiting_queue,
             self._waiting_for_chunk_waiting,
@@ -130,13 +182,14 @@ class OmniSchedulingCoordinator:
             RequestStatus.RUNNING,
             chunk_ready_req_ids,
         )
-        while len(running_queue) > self._scheduler_max_num_seqs:
-            request = running_queue.pop()
-            # Must reset status to WAITING so the scheduler treats it as
-            # schedulable work.  KV blocks are NOT freed here (unlike a
-            # real preemption), so PREEMPTED would be incorrect.
-            request.status = RequestStatus.WAITING
-            waiting_queue.prepend_requests([request])
+        if self._scheduler_max_num_seqs > 0:
+            while len(running_queue) > self._scheduler_max_num_seqs:
+                request = running_queue.pop()
+                # Must reset status to WAITING so the scheduler treats it as
+                # schedulable work.  KV blocks are NOT freed here (unlike a
+                # real preemption), so PREEMPTED would be incorrect.
+                request.status = RequestStatus.WAITING
+                waiting_queue.prepend_requests([request])
 
     def process_pending_full_payload_inputs(
         self,
@@ -191,6 +244,7 @@ class OmniSchedulingCoordinator:
                         request_id=request.request_id,
                         external_req_id=request.external_req_id,
                         payload_sender_info=request.payload_sender_info,
+                        client_index=int(getattr(request, "client_index", 0) or 0),
                     )
                 )
             elif request.status == RequestStatus.WAITING_FOR_INPUT:
@@ -205,6 +259,7 @@ class OmniSchedulingCoordinator:
                             request_id=request.request_id,
                             external_req_id=request.external_req_id,
                             payload_sender_info=request.payload_sender_info,
+                            client_index=int(getattr(request, "client_index", 0) or 0),
                         )
                     )
         if to_remove:
@@ -214,10 +269,13 @@ class OmniSchedulingCoordinator:
 
     def free_finished_request(self, request_id: str) -> None:
         """Prune all coordinator state owned by a freed request."""
+        self._active_streams.discard(request_id)
         self._full_payload_input_received.discard(request_id)
         self.finished_requests.discard(request_id)
         self.requests_with_ready_chunks.discard(request_id)
+        self.in_flight_pending_generation_req_ids.discard(request_id)
         self.input_terminal_req_ids.discard(request_id)
+        self.segment_finished_req_ids.discard(request_id)
         self._waiting_since.pop(request_id, None)
         for queue_attr in (
             "_waiting_for_chunk_waiting",
@@ -276,6 +334,7 @@ class OmniSchedulingCoordinator:
             setattr(self, queue_attr, remaining)
 
         for req_id in timed_out_ids:
+            self._active_streams.discard(req_id)
             self._waiting_since.pop(req_id, None)
             logger.warning(
                 "[Coordinator stage-%s] Request %s timed out waiting for input (waited > %.0fs)",
@@ -314,6 +373,8 @@ class OmniSchedulingCoordinator:
             request = requests.get(req_id)
             if request is None:
                 continue
+            if update.segment_finished:
+                self.segment_finished_req_ids.add(req_id)
             if update.input_terminal:
                 self.input_terminal_req_ids.add(req_id)
             self._apply_scheduling_update(request, update)
@@ -328,7 +389,8 @@ class OmniSchedulingCoordinator:
                     new_prompt = [0] * next_len
                     request.prompt_token_ids = new_prompt
                     request.num_prompt_tokens = next_len
-                    request._all_token_ids.clear()
+                    # TokenBuffer (array) has no .clear(); del-slice like the pin.
+                    del request._all_token_ids[:]
                     request._all_token_ids.extend(new_prompt)
                     request._output_token_ids.clear()
                     request.num_computed_tokens = 0
@@ -337,10 +399,12 @@ class OmniSchedulingCoordinator:
             prompt_token_ids = list(update.prompt_token_ids)
             request.prompt_token_ids = prompt_token_ids
             request.num_prompt_tokens = len(prompt_token_ids)
-            request._all_token_ids.clear()
+            # TokenBuffer (array) has no .clear(); del-slice like the pin.
+            del request._all_token_ids[:]
             request._all_token_ids.extend(prompt_token_ids)
             request._output_token_ids.clear()
             request.num_computed_tokens = 0
+        set_request_perf_chunk(request, update.duplex_perf_chunk)
 
     def postprocess_scheduler_output(
         self,
@@ -406,7 +470,11 @@ class OmniSchedulingCoordinator:
             request_can_run = self._request_can_run(request, chunk_ready_req_ids)
             move_to_waiting = False
 
-            if request.status != RequestStatus.WAITING_FOR_CHUNK:
+            if self._active_window > 0 and request.request_id not in self._active_streams:
+                if request.request_id in chunk_ready_req_ids:
+                    self.requests_with_ready_chunks.add(request.request_id)
+                move_to_waiting = True
+            elif request.status != RequestStatus.WAITING_FOR_CHUNK:
                 if request_can_run:
                     if request.request_id in chunk_ready_req_ids:
                         self.requests_with_ready_chunks.add(request.request_id)
@@ -420,6 +488,8 @@ class OmniSchedulingCoordinator:
                         OmniChunkRecvHandle(
                             request_id=request.request_id,
                             external_req_id=request.external_req_id,
+                            payload_sender_info=getattr(request, "payload_sender_info", None),
+                            client_index=int(getattr(request, "client_index", 0) or 0),
                         )
                     )
                     request.status = RequestStatus.WAITING_FOR_CHUNK
@@ -466,8 +536,13 @@ class OmniSchedulingCoordinator:
         chunk_ready_req_ids: set[str],
     ) -> bool:
         req_id = request.request_id
-        if req_id in self.finished_requests:
-            # Admit the final payload or terminal marker for cleanup.
+        if (
+            req_id in self.finished_requests
+            or req_id in self.segment_finished_req_ids
+            or req_id in self.in_flight_pending_generation_req_ids
+        ):
+            # Admit the final payload, terminal marker, or in-flight pending
+            # generation without registering another chunk receive.
             return True
 
         return req_id in chunk_ready_req_ids or req_id in self.requests_with_ready_chunks

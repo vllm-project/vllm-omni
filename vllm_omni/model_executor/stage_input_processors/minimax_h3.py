@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from vllm_omni.data_entry_keys import OmniPayloadStruct, to_dict, unflatten_payload
+from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -35,14 +36,51 @@ def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
     return diffusion_params[0]
 
 
-def prepare_encoder_prompt(
-    prompt: Any,
-    sampling_params_list: Sequence[Any],
-) -> Any:
+def _prepare_encoder_prompt(prompt: Any, sampling: Any) -> Any:
+    """Prepare the H3 encoder request.
+
+    TODO(encoder-stage, keep_steps): CodeVideoModel early-only video
+    conditioning needs a SECOND Qwen pass over the same prompt with the video
+    reference removed from the presentation (``qwen_videos=[]`` and
+    ``condition_labels`` without the ``("video", i)`` entries; prompt text
+    unchanged). The result must reach the diffusion stage as
+    ``MiniMaxH3EncoderConditioning.base_hidden_states`` /
+    ``base_token_tags`` -- the wire fields already exist in
+    ``conditioning.py`` and the diffusion stage already consumes them.
+
+    Implementation route: when ``sampling.extra_args["keep_steps"]`` is set
+    and the request is task ref2va with image + video references, issue one
+    additional encoder-stage request whose ``prepare_encoder_prompt`` output
+    omits the video from ``qwen_mm_data`` and ``condition_labels``, then merge
+    its hidden states/tags into the encoder output payload under the two
+    ``base_*`` keys before the payload is handed to the DiT stage.
+    Until this is wired, keep_steps requests that would switch are
+    rejected HERE, at intake, so split-stage clients get the 400 without
+    paying for the encoder stage; the ``keep_steps == num_inference_steps``
+    no-op passes through (the diffusion stage normalizes it away), matching
+    the combined deployment's contract. Intake only sees the requested (or
+    default) step count: on checkpoints that pin a distilled schedule the
+    effective count can be smaller, so a value the diffusion stage would
+    treat as a no-op may be conservatively rejected here. The diffusion
+    stage owns the authoritative validation either way (requested-step
+    consistency, range, and the pinned-schedule rejection). The
+    local-text-encoder path (tests/offline) already works end to end via
+    ``_prepare_local_conditioning``.
+    """
+    keep_steps = (getattr(sampling, "extra_args", None) or {}).get("keep_steps")
+    if keep_steps is not None:
+        num_steps = int(getattr(sampling, "num_inference_steps", None) or MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS)
+        if type(keep_steps) is not int or not 1 <= keep_steps <= num_steps:
+            raise OmniClientError(f"MiniMax H3 keep_steps must be an integer in [1, {num_steps}]")
+        if keep_steps != num_steps:
+            raise OmniClientError(
+                "MiniMax H3 keep_steps is not supported across a separate encoder stage yet; it requires "
+                "the diffusion stage's local text encoder (see the TODO in this file)"
+            )
     multi_modal_data = prompt.get("multi_modal_data") if isinstance(prompt, Mapping) else None
     if isinstance(multi_modal_data, Mapping) and multi_modal_data.get(MINIMAX_H3_TIMELINE_GUIDES_KEY) is not None:
         raise OmniClientError("MiniMax H3 timeline guides require the media encoder in the diffusion stage")
-    prepared = prepare_encoder_inputs(prompt, _diffusion_sampling_params(sampling_params_list))
+    prepared = prepare_encoder_inputs(prompt, sampling)
     if isinstance(prompt, str):
         prompt = {"prompt": prompt}
     text = prepared.prompt
@@ -75,6 +113,49 @@ def prepare_encoder_prompt(
     additional_information["meta"] = meta
     transformed["additional_information"] = additional_information
     return transformed
+
+
+def prepare_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    return _prepare_encoder_prompt(prompt, _diffusion_sampling_params(sampling_params_list))
+
+
+def prepare_standalone_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    # The stage-0-only topology has no diffusion stage: /v1/run builds this
+    # stage's params as SamplingParams, whose extra_args fix the canvas.
+    if len(sampling_params_list) != 1:
+        raise OmniClientError(
+            f"MiniMax H3 standalone encoding expects one stage parameter, got {len(sampling_params_list)}"
+        )
+    sampling = sampling_params_list[0]
+    # `/v1/run` submits stage 0 directly without applying the pipeline's
+    # sampling constraints, so caller overrides can reach here. The encoder
+    # must emit exactly one decode row: every eligible step appends a layout
+    # tensor, and the conditioning decoder accepts exactly one layout. Reject
+    # conflicting overrides here rather than letting extra rows concatenate.
+    max_tokens = getattr(sampling, "max_tokens", 1)
+    if max_tokens != 1:
+        raise OmniClientError(f"MiniMax H3 standalone encoding requires max_tokens=1, got {max_tokens}")
+    if getattr(sampling, "ignore_eos", False):
+        raise OmniClientError(
+            "MiniMax H3 standalone encoding does not support ignore_eos; the stage must emit exactly one step"
+        )
+    # The encoder already returns its prompt features as ``hidden_states.output``.
+    # ``extra_args.return_hidden_states`` enables the engine's second hidden-state
+    # export, which duplicates the same features and fails in MRv2 when the
+    # prompt spans more than one prefill chunk.
+    extra_args = getattr(sampling, "extra_args", None) or {}
+    if extra_args.get("return_hidden_states"):
+        raise OmniClientError(
+            "MiniMax H3 standalone encoding does not support extra_args.return_hidden_states; "
+            "the encoder already returns hidden_states.output"
+        )
+    return _prepare_encoder_prompt(prompt, sampling)
 
 
 def _original_prompt(prompt: Any) -> dict[str, Any]:

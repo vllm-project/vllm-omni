@@ -55,8 +55,8 @@ function mergeModelValues(models, currentValue) {
  * one whenever a fetch fails: the dropdown is a convenience, and a server that
  * is down (or not started yet) must never make the node unfillable. `url`
  * edits refetch (debounced), the refresh button refetches immediately, and the
- * button is `serialize = false` so workflows saved before it existed still
- * restore their widget values positionally.
+ * button stays last and is excluded from workflow and API serialization, so
+ * saved workflows restore their widget values positionally without a gap.
  */
 class ModelComboController {
     constructor(node) {
@@ -78,10 +78,10 @@ class ModelComboController {
 
         const refreshButton = this.node.addWidget("button", "↻ refresh models", null, () => this.refreshModels());
         refreshButton.serialize = false;
-        // addWidget appends; move the button right after the model widget.
-        const widgets = this.node.widgets;
-        widgets.splice(widgets.indexOf(this.modelWidget) + 1, 0, widgets.pop());
-        this.node.setSize([this.node.size[0], this.node.computeSize()[1]]);
+        refreshButton.options.serialize = false;
+        // Keep this non-serialized widget last: positional workflow serialization
+        // leaves a gap for skipped widgets between saved values.
+        this.node.setSize([this.node.size[0], Math.max(this.node.size[1], this.node.computeSize()[1])]);
 
         // Defer past onConfigure so a value restored from a saved workflow is
         // the one merged into the fetched list.
@@ -116,7 +116,7 @@ class ModelComboController {
         widgets.splice(widgets.indexOf(widget), 1);
         widgets.splice(index, 0, widget);
         this.modelWidget = widget;
-        this.node.setSize([this.node.size[0], this.node.computeSize()[1]]);
+        this.node.setSize([this.node.size[0], Math.max(this.node.size[1], this.node.computeSize()[1])]);
         this.node.graph?.setDirtyCanvas?.(true, true);
     }
 
@@ -162,6 +162,24 @@ function setupModelCombo(node) {
     new ModelComboController(node).attach();
 }
 
+/** Restore graphs saved with the non-serialized refresh button between values. */
+function restoreModelComboWidgetValues(node, info) {
+    const widgets = node.widgets.filter((widget) => widget.serialize !== false);
+    const modelIndex = widgets.findIndex((widget) => widget.name === "model");
+    const values = info?.widgets_values;
+    const named = info?.widgets_values_named;
+    if (!named || values?.length !== widgets.length + 1 || values[modelIndex + 1] !== null) {
+        return
+    }
+    // That frontend serialized a gap but restored values contiguously. Its
+    // named values retained the original values, including prompt and duration.
+    for (const widget of widgets) {
+        if (widget.name in named) {
+            widget.value = named[widget.name];
+        }
+    }
+}
+
 /**
  * Rewrite a pre-rename Generate Video graph in place.
  *
@@ -196,6 +214,29 @@ function migrateNumFramesToDuration(node, info) {
     duration.value = seconds;
 }
 
+function setupH3ModeWidgets(node) {
+    const longVideo = node.widgets.find((widget) => widget.name === "long_video");
+    const mode = node.widgets.find((widget) => widget.name === "long_video_mode");
+    const update = () => {
+        mode.hidden = !longVideo.value;
+        for (const widget of node.widgets) {
+            if (widget.name.startsWith("continuation_")) {
+                widget.hidden = !longVideo.value || mode.value !== "continuation";
+            }
+        }
+        node.setDirtyCanvas(true, true);
+    };
+    for (const widget of [longVideo, mode]) {
+        const callback = widget.callback;
+        widget.callback = function () {
+            callback?.apply(this, arguments);
+            update();
+        };
+    }
+    update();
+    return update;
+}
+
 const mark = new Image();
 let markReady = false;
 mark.addEventListener("load", () => {
@@ -218,6 +259,51 @@ app.registerExtension({
             nodeType.prototype.onNodeCreated = function () {
                 onNodeCreated?.apply(this, arguments);
                 setupModelCombo(this);
+            };
+            const onConfigure = nodeType.prototype.onConfigure;
+            nodeType.prototype.onConfigure = function (info) {
+                onConfigure?.apply(this, arguments);
+                restoreModelComboWidgetValues(this, info);
+            };
+        }
+
+        if (nodeData.name === "VLLMOmniRemoteLoRA") {
+            const onNodeCreated = nodeType.prototype.onNodeCreated;
+            const onConfigure = nodeType.prototype.onConfigure;
+            nodeType.prototype.onNodeCreated = function () {
+                onNodeCreated?.apply(this, arguments);
+                const scale = this.widgets.find(widget => widget.name === "scale");
+                const enabled = this.widgets.find(widget => widget.name === "enabled");
+                const scaleCallback = scale.callback;
+                const enabledCallback = enabled.callback;
+                scale.callback = function () {
+                    scaleCallback?.apply(this, arguments);
+                    enabled.value = scale.value > 0;
+                };
+                enabled.callback = function () {
+                    enabledCallback?.apply(this, arguments);
+                    scale.value = enabled.value ? (scale.value > 0 ? scale.value : 1) : 0;
+                };
+            };
+            nodeType.prototype.onConfigure = function () {
+                onConfigure?.apply(this, arguments);
+                const scale = this.widgets.find(widget => widget.name === "scale");
+                const enabled = this.widgets.find(widget => widget.name === "enabled");
+                enabled.value = scale.value > 0;
+            };
+        }
+
+        if (nodeData.name === "VLLMOmniMiniMaxH3Params") {
+            const onNodeCreated = nodeType.prototype.onNodeCreated;
+            const onConfigure = nodeType.prototype.onConfigure;
+            const updates = new WeakMap();
+            nodeType.prototype.onNodeCreated = function () {
+                onNodeCreated?.apply(this, arguments);
+                updates.set(this, setupH3ModeWidgets(this));
+            };
+            nodeType.prototype.onConfigure = function () {
+                onConfigure?.apply(this, arguments);
+                updates.get(this)?.();
             };
         }
 

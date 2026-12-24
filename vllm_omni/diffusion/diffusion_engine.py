@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import AsyncGeneratorType
@@ -35,10 +35,12 @@ from vllm_omni.diffusion.data import (
     DiffusionRequestAbortedError,
     OmniDiffusionConfig,
     uses_diffusers_adapter,
+    uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
 from vllm_omni.diffusion.interaction.types import MAX_PENDING_INTERACTION_EVENTS, InteractionBoundaryContext
 from vllm_omni.diffusion.io_support import (
     get_dummy_run_num_frames,
@@ -47,11 +49,8 @@ from vllm_omni.diffusion.io_support import (
     supports_audio_output,
     supports_multimodal_input,
 )
-from vllm_omni.diffusion.offloader.config import (
-    OffloadStrategy,
-    any_selected_component_uses_allgather,
-    resolve_offload_strategy,
-)
+from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
+from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -63,19 +62,30 @@ from vllm_omni.diffusion.registry import (
     get_diffusion_post_process_func,
     get_diffusion_pre_process_func,
     get_diffusion_prefix_cache_func,
+    supports_mixfusion,
 )
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
+from vllm_omni.diffusion.request_streaming import RequestStreamState
 from vllm_omni.diffusion.sched import BaseScheduler, RequestScheduler, StepScheduler
-from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionRequestStatus, DiffusionSchedulerOutput
+from vllm_omni.diffusion.sched.interface import (
+    CachedRequestData,
+    DiffusionRequestStatus,
+    DiffusionSchedulerOutput,
+    SchedulerRequestState,
+)
+from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
+    resolve_pipeline_cls,
     supports_pre_tokenized_prompt_ids,
 )
 from vllm_omni.diffusion.utils.prompt_utils import pre_tokenized_prompt_keys
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
 from vllm_omni.errors import OmniClientError, client_error_from_metadata, is_client_error_status
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
+from vllm_omni.metrics.definitions import SCHEDULER_QUEUE_WAIT_MS
+from vllm_omni.metrics.execution import EXECUTION_METRICS_KEY, engine_runtime, execution_facts, num_tensor_frames
 from vllm_omni.metrics.utils import (
     diffusion_scheduler_waiting_metrics,
     extract_diffusion_denoise_ms,
@@ -83,6 +93,8 @@ from vllm_omni.metrics.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.outputs import OmniRequestOutput
 
 logger = init_logger(__name__)
@@ -177,12 +189,6 @@ def supports_request_cancellation(od_config: OmniDiffusionConfig) -> bool:
     return getattr(model_cls, "supports_request_cancellation", False) is True
 
 
-def _uses_dlo_dp_concurrency(od_config: OmniDiffusionConfig) -> bool:
-    parallel_config = getattr(od_config, "parallel_config", None)
-    dp_size = getattr(parallel_config, "data_parallel_size", 1)
-    return dp_size > 1 and any_selected_component_uses_allgather(od_config)
-
-
 def _move_tensor_tree_to_cpu(value: object) -> object:
     if isinstance(value, torch.Tensor):
         return value.cpu() if value.device.type != "cpu" else value
@@ -205,6 +211,7 @@ class _RpcTask:
     deadline: float | None
     unique_reply_rank: int | None
     future: concurrent.futures.Future = field(default_factory=concurrent.futures.Future)
+    interaction_state: SchedulerRequestState | None = None
 
 
 @dataclass
@@ -275,6 +282,7 @@ class DiffusionEngine:
     #: engine class itself, and ``od_config.diffusion_model_runner_cls``
     #: remains a pure explicit user override (never mutated by engines).
     default_diffusion_model_runner_cls: str | None = None
+    mixfusion_capability: MixFusionCapability
 
     # Class-level defaults so tests using object.__new__ (without __init__)
     # don't hit AttributeError when _busy_loop accesses them.
@@ -298,6 +306,10 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
+        if graph_profiles is not None:
+            # Reject an unusable profile before the workers load weights.
+            self._validate_denoise_graph_profiles(od_config, graph_profiles)
         # Whether admitted requests may carry OmniCustomPrompt.prompt_ids. Read
         # once from the pipeline class so admission does not touch the registry.
         self._supports_pre_tokenized_prompt_ids: bool | None = supports_pre_tokenized_prompt_ids(od_config)
@@ -311,6 +323,9 @@ class DiffusionEngine:
         self.execution_mode = self._resolve_execution_mode(od_config)
         self._init_executor(od_config)
         try:
+            from vllm_omni.diffusion.mixfusion.setup import initialize_mixfusion_admission
+
+            initialize_mixfusion_admission(self)
             profile_requests = self._prepare_diffusion_kv_profile_requests()
             kv_control_plane = initialize_diffusion_kv_control_plane(
                 self.executor,
@@ -337,6 +352,9 @@ class DiffusionEngine:
             self._init_runtime_state()
             self._init_execute_fn()
             self._log_execution_mode(od_config)
+            self._execution_runtime = (
+                engine_runtime(od_config) if getattr(od_config, "enable_execution_summary", False) is True else None
+            )
         except Exception:
             # close() cannot be used because runtime synchronization state may not exist yet.
             scheduler_to_close = getattr(self, "scheduler", None)
@@ -366,18 +384,50 @@ class DiffusionEngine:
         self._post_process_accepts_sampling_params = _func_accepts_parameter(self.post_process_func, "sampling_params")
 
     def _resolve_execution_mode(self, od_config: OmniDiffusionConfig) -> DiffusionExecutionMode:
+        if getattr(getattr(od_config, "parallel_config", None), "hsdp_data_parallel", False) and getattr(
+            od_config, "model_class_name", None
+        ) in {"MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline"}:
+            # H3 shares conditioning across WORLD and assumes one output owner.
+            raise ValueError(
+                "hsdp_data_parallel is unsupported for MiniMax-H3: "
+                "conditioning and output ownership are not request-local."
+            )
+        mixfusion_needs_steps = validate_mixfusion_config(od_config, supported=supports_mixfusion)
+
         self.step_execution = bool(getattr(od_config, "step_execution", False))
-        if od_config.streaming_output and not self.step_execution:
-            logger.warning("streaming_output=True requires step_execution=True; enabling step execution.")
+        if mixfusion_needs_steps and not self.step_execution:
+            logger.warning("enable_mixfusion=True requires step_execution=True; enabling step execution.")
             od_config.step_execution = True
             self.step_execution = True
+        if od_config.streaming_output and not self.step_execution:
+            if supports_step_execution(resolve_pipeline_cls(od_config)):
+                logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
+                od_config.step_execution = True
+                self.step_execution = True
+            else:
+                # Request-only pipelines keep Request execution. Intermediate
+                # CHUNK_READY media requires the pipeline to bind the request
+                # chunk emitter (CausVid today); otherwise the client only sees
+                # a single final result.
+                logger.warning_once(
+                    "streaming_output=True on a request-only pipeline keeps Request "
+                    "execution. Intermediate CHUNK_READY media is emitted only when "
+                    "the pipeline binds the request chunk emitter (currently CausVid); "
+                    "other request pipelines still return a single final output."
+                )
 
         if self.step_execution:
+            if getattr(getattr(od_config, "parallel_config", None), "hsdp_data_parallel", False):
+                raise ValueError("hsdp_data_parallel currently supports request execution only, not step execution")
             self.supports_request_batch = False
             return DiffusionExecutionMode.STEP_BATCH
 
         self.supports_request_batch = supports_request_batch(od_config)
-        if not self.supports_request_batch and _max_num_seqs(od_config) > 1 and not _uses_dlo_dp_concurrency(od_config):
+        if (
+            not self.supports_request_batch
+            and _max_num_seqs(od_config) > 1
+            and not uses_rank_local_dp_concurrency(od_config)
+        ):
             raise ValueError(
                 f"{getattr(od_config, 'model_class_name', None)!r} does not support request-level batching. "
                 "Use max_num_seqs=1 for serial request execution, or choose a pipeline with "
@@ -388,6 +438,8 @@ class DiffusionEngine:
     def _init_executor(self, od_config: OmniDiffusionConfig) -> None:
         executor_class = DiffusionExecutor.get_class(od_config)
         self.executor = executor_class(od_config)
+        if od_config.streaming_output and not self.step_execution:
+            self.executor.register_chunk_ready_handler(self._on_request_chunk_ready)
 
     def _init_scheduler(
         self,
@@ -417,17 +469,21 @@ class DiffusionEngine:
             )
 
     def _init_runtime_state(self) -> None:
-        # DP multi-concurrency: allow batching dp_size requests so each
-        # worker processes a different request in parallel.  Only enabled
-        # for distributed layerwise offload (which shards weights and
-        # needs all ranks active simultaneously).  Ordinary DP with a
-        # non-batch pipeline should not schedule multiple requests.
+        # Rank-local DP concurrency: allow batching dp_size compatible
+        # requests so each worker processes a different request while all
+        # ranks follow the same sharded-weight collective schedule.
         dp_size = getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1)
-        if _uses_dlo_dp_concurrency(self.od_config):
+        if uses_rank_local_dp_concurrency(self.od_config):
             self.scheduler.max_num_running_reqs = dp_size
             self.dp_concurrent = True
+            mode = (
+                "HSDP rank-local requests"
+                if getattr(getattr(self.od_config, "parallel_config", None), "hsdp_data_parallel", False)
+                else "distributed layerwise offload"
+            )
             logger.info(
-                "dp_concurrent: max_num_running_reqs=%d, batch_wait=%sms",
+                "Rank-local DP concurrency enabled (%s): max_num_running_reqs=%d, batch_wait=%sms",
+                mode,
                 dp_size,
                 self.od_config.request_batch_max_wait_ms,
             )
@@ -453,14 +509,22 @@ class DiffusionEngine:
         self._closed = False
         self._shutting_down = False
         self._shutdown_complete = False
+        self._failed = False
+        self._close_waiting = False
         self.abort_queue: queue.Queue[str] = queue.Queue()
-        self._request_cancellations = (
-            RequestCancellationRegistry() if supports_request_cancellation(self.od_config) else None
-        )
+        self._request_cancellations = None
+        if supports_request_cancellation(self.od_config):
+            create_registry = getattr(self.executor, "create_cancellation_registry", None)
+            if callable(create_registry):
+                # Ray (and any multi-host executor) must not use POSIX SHM names.
+                self._request_cancellations = create_registry()
+            else:
+                self._request_cancellations = RequestCancellationRegistry()
         self._rpc_queue: queue.Queue[_RpcTask] = queue.Queue()
         # pause_scheduler(mode="keep"): no new batch is scheduled while set.
         self._scheduling_paused = False
         self._streaming_playback = {}
+        self._request_chunk_states: dict[str, RequestStreamState] = {}
         # Copied onto the existing output metrics payload so queue monitoring
         # reuses the normal diffusion result path without additional IPC.
         self._scheduler_num_waiting_reqs = 0
@@ -481,14 +545,14 @@ class DiffusionEngine:
 
     async def _check_and_start_background_loop(self):
         if self._closed:
-            raise RuntimeError("DiffusionEngine is closed.")
+            raise self._closed_error()
         if self._loop_started:
             return
 
         async with self._init_lock:
             # double check, in case of lock queue issue
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
             if self._loop_started:
                 return
 
@@ -514,6 +578,8 @@ class DiffusionEngine:
         exec_start_time = time.perf_counter()
         request_id = self._add_prepared_request(request)
         generator = self.get_output_stream(request_id)
+        log_execution = getattr(getattr(self, "od_config", None), "enable_execution_summary", False) is True
+        num_streamed_frames = 0
         async for output in generator:
             output_ready_wait_time = output.output_ready_wait_time
             # The stream now materializes async outputs before yielding. Keep
@@ -527,7 +593,16 @@ class DiffusionEngine:
                 # Preserve the latest scheduler snapshot across terminal
                 # abort/error paths, which do not produce formatted outputs.
                 setattr(exc, "diffusion_metrics", scheduler_metrics)
+                try:
+                    await generator.aclose()
+                except Exception as close_error:
+                    raise exc from close_error
                 raise
+            execution = None
+            if log_execution:
+                execution, num_streamed_frames = self._execution_facts(
+                    request, output, formatted_outputs, num_streamed_frames
+                )
             postprocess_time = time.perf_counter() - postprocess_start_time
             step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
             logger.debug(
@@ -541,7 +616,7 @@ class DiffusionEngine:
                 step_total_ms,
             )
             for request_output in formatted_outputs:
-                metrics_update = {
+                metrics_update: dict[str, float | dict[str, Any]] = {
                     "preprocess_time_ms": preprocess_time * 1000,
                     "diffusion_engine_exec_time_ms": exec_total_time * 1000,
                     "output_ready_wait_time_ms": output_ready_wait_time * 1000,
@@ -549,7 +624,7 @@ class DiffusionEngine:
                     **scheduler_metrics,
                 }
                 if request.scheduler_queue_wait_ms is not None:
-                    metrics_update["scheduler_queue_wait_ms"] = request.scheduler_queue_wait_ms
+                    metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
                 vae_decode_ms = extract_diffusion_vae_decode_ms(output)
                 if vae_decode_ms is not None:
                     metrics_update["vae_decode_time_ms"] = vae_decode_ms
@@ -559,8 +634,29 @@ class DiffusionEngine:
                 kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
                 if kv_recv_ms > 0:
                     metrics_update["kv_recv_time_ms"] = kv_recv_ms
+                if execution is not None:
+                    metrics_update[EXECUTION_METRICS_KEY] = execution
                 request_output.metrics.update(metrics_update)
             yield formatted_outputs
+
+    def _execution_facts(
+        self,
+        request: OmniDiffusionRequest,
+        output: DiffusionOutput,
+        formatted_outputs: list[OmniRequestOutput],
+        num_streamed_frames: int,
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Execution summary facts of the final output; never fails the request."""
+        try:
+            if not output.finished:
+                return None, num_streamed_frames + num_tensor_frames(output)
+            clip_frames = num_streamed_frames + num_tensor_frames(output) if num_streamed_frames else None
+            runtime = getattr(self, "_execution_runtime", None)
+            facts = execution_facts(request, output, formatted_outputs, self.od_config, runtime, clip_frames)
+            return facts, num_streamed_frames
+        except Exception:
+            logger.warning("Failed to build the execution summary for %s", request.request_id, exc_info=True)
+            return None, num_streamed_frames
 
     async def step(self, request: OmniDiffusionRequest) -> list[OmniRequestOutput]:
         """Deprecated compatibility wrapper over ``step_streaming()``.
@@ -612,10 +708,12 @@ class DiffusionEngine:
                 custom_output=custom_output,
             )
 
+        from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
         if output.media is not None:
             if output.output is not None:
                 raise ValueError("DiffusionOutput cannot contain both media and legacy output")
-            model_level = resolve_offload_strategy(self.od_config) is OffloadStrategy.MODEL_LEVEL
+            model_level = execution_offload_facts(self.od_config).whole_component_offload
             media = output.media.to_cpu() if model_level else output.media
             output_data = media.video.tensor
             outputs = finalize_diffusion_media(media, sampling_params=request.sampling_params)
@@ -628,7 +726,7 @@ class DiffusionEngine:
             # post-processing to avoid device OOM — model weights may still
             # reside on the device and leave no headroom for intermediates.
             output_data = output.output
-            if resolve_offload_strategy(self.od_config) is OffloadStrategy.MODEL_LEVEL:
+            if execution_offload_facts(self.od_config).whole_component_offload:
                 output_data = _move_tensor_tree_to_cpu(output_data)
 
             if self.post_process_func is not None:
@@ -708,6 +806,7 @@ class DiffusionEngine:
                     continue
 
                 try:
+                    self._drain_abort_queue()
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)
@@ -737,14 +836,18 @@ class DiffusionEngine:
                 self._emit_finished_outputs(finished_ids, None)
                 continue
 
+            failed_forward = False
             try:
                 self._prepare_kv_for_forward(sched_output)
-                runner_output: BaseRunnerOutput = (
-                    self.execute_fn(sched_output)
-                    if sched_output.scheduled_request_ids
-                    else BatchRunnerOutput.from_list([])
-                )
-                self._poll_native_kv()
+                if sched_output.scheduled_request_ids:
+                    try:
+                        runner_output: BaseRunnerOutput = self.execute_fn(sched_output)
+                    finally:
+                        failed_forward = self._uni_executor_unavailable()
+                else:
+                    runner_output = BatchRunnerOutput.from_list([])
+                if not failed_forward:
+                    self._poll_native_kv()
                 worker_execution_completed = True
             except Exception as exc:
                 # Shutdown can interrupt an in-flight executor call. Exit through
@@ -767,10 +870,24 @@ class DiffusionEngine:
                     ]
                 )
 
+            if failed_forward:
+                failures = {
+                    rid: entry.result
+                    for rid in sched_output.scheduled_request_ids
+                    if (entry := runner_output.get_request_output(rid)) is not None
+                    and entry.result is not None
+                    and entry.result.error is not None
+                }
+                self._fail_engine(EngineDeadError(), failed_outputs=failures)
+                break
+
             self._process_aborts_queue()
-            self._process_rpc_queue()
             try:
-                finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
+                # The runner may already have retired terminal state. Publish
+                # that transition before delivering controls queued during execution.
+                with self._cv:
+                    finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
+                self._process_rpc_queue()
                 self._emit_outputs(
                     finished_req_ids,
                     sched_output.scheduled_request_ids,
@@ -896,6 +1013,9 @@ class DiffusionEngine:
     def release_streaming_output(self, request_id: str, chunk_index: int) -> None:
         """Release the single output credit only after its downstream consumer resumes."""
         with self._cv:
+            chunk_state = self._request_chunk_states.get(request_id)
+            if chunk_state is not None:
+                chunk_state.release_chunk(chunk_index)
             state = (self._streaming_playback or {}).get(request_id)
             if state is None or state.outstanding_chunk != chunk_index:
                 return
@@ -907,6 +1027,120 @@ class DiffusionEngine:
             elif state.idle_since is not None:
                 state.idle_since = time.monotonic()
             self._cv.notify_all()
+
+    def _ensure_request_stream_admitable(self, request_id: str) -> None:
+        """Caller holds ``_cv``. Block ID reuse until the prior stream is popped."""
+        if not getattr(self.od_config, "streaming_output", False) or getattr(self, "step_execution", False):
+            return
+        existing = getattr(self, "_request_chunk_states", {}).get(request_id)
+        if existing is None:
+            return
+        raise ValueError(
+            f"Refusing to re-admit request_id={request_id!r}: previous request "
+            f"stream is not retired (cancelled={existing.cancelled}, "
+            f"terminal_emitted={existing.terminal_emitted}). Wait until the "
+            "in-flight execution finishes and stream state is popped."
+        )
+
+    def _init_request_stream(self, request: OmniDiffusionRequest, request_id: str) -> None:
+        """Initialize request-mode output state while holding ``_cv``.
+
+        An unretired stream (including a cancelled abort tombstone) must not be
+        overwritten: a late CHUNK_READY from the previous forward could otherwise
+        bind into the new admission. Retirement is the ``pop`` in
+        ``_emit_finished_request`` after the previous execution completes.
+        """
+        if not getattr(self.od_config, "streaming_output", False) or getattr(self, "step_execution", False):
+            return
+        # Admission already ran ``_ensure_request_stream_admitable`` under the
+        # same ``_cv`` before ``scheduler.add_request``; do not re-check here
+        # (a raise would leave a scheduler-only request behind).
+        sampling = request.sampling_params
+        self._request_chunk_states[request_id] = RequestStreamState(
+            max_output_bytes=int(sampling.streaming_max_output_bytes),
+            output_ack=bool(sampling.streaming_output_ack),
+        )
+
+    def _cancel_request_chunk_states_locked(self, request_ids: Iterable[str] | None = None) -> None:
+        """Caller holds ``_cv``. Late CHUNK_READY messages are dropped, not delivered."""
+        states = self._request_chunk_states
+        selected = states.values() if request_ids is None else (states.get(request_id) for request_id in request_ids)
+        for state in selected:
+            if state is None:
+                continue
+            state.cancelled = True
+
+    def _on_request_chunk_ready(
+        self,
+        request_id: str,
+        chunk_index: int,
+        output: DiffusionOutput | None,
+        error: str | None,
+    ) -> None:
+        """Deliver one in-order chunk. Does not update the request scheduler."""
+        async_output_id = output.async_output_id if output is not None else None
+        with self._cv:
+            state = self._request_chunk_states.get(request_id)
+            decision, payload = (
+                ("drop", None)
+                if state is None
+                else state.accept_chunk(request_id, chunk_index, output, error, async_output_id)
+            )
+            stream = self._out_streams.get(request_id)
+        if decision == "drop":
+            if async_output_id is not None:
+                self.executor.drop_output(async_output_id)
+            return
+        if decision == "fail":
+            logger.warning("%s", payload)
+            if async_output_id is not None:
+                self.executor.drop_output(async_output_id)
+            self._put_stream_output(stream, DiffusionOutput(finished=True, error=str(payload)))
+            # Stop the in-flight forward and retire scheduler state; late packs
+            # keep reclaiming via cancelled stream state.
+            self.abort(request_id)
+            return
+        assert isinstance(payload, DiffusionOutput)
+        self._put_stream_output(stream, payload)
+
+    def _materialize_async_diffusion_output(self, out: DiffusionOutput) -> DiffusionOutput:
+        """Resolve ``async_output_id`` so packing errors are visible before finals."""
+        async_output_id = out.async_output_id
+        if async_output_id is None:
+            return out
+        if out.error or out.aborted:
+            self.executor.drop_output(async_output_id)
+            return out
+        try:
+            fut = self.executor.wait_output_ready(async_output_id)
+            return fut.result(timeout=_async_output_timeout())
+        except Exception as exc:
+            try:
+                self.executor.drop_output(async_output_id)
+            except Exception:
+                logger.exception("drop_output after async final failure for %s", async_output_id)
+            return DiffusionOutput(finished=True, error=f"async final output failed: {exc}")
+
+    def _finish_request_stream(
+        self,
+        state: RequestStreamState | None,
+        out: DiffusionOutput,
+    ) -> DiffusionOutput | None:
+        """Do not resend a full video after chunks, and do not turn a partial failure into success.
+
+        Returns None when a terminal chunk-stream result was already queued.
+        When chunks were streamed, resolve any final ``async_output_id`` first so
+        packing failures keep error semantics before suppressing duplicate media.
+        """
+        if state is None:
+            return out
+        if state.terminal_emitted:
+            if out.async_output_id is not None:
+                self.executor.drop_output(out.async_output_id)
+            return None
+        if state.next_chunk_index > 0 and out.async_output_id is not None:
+            out = self._materialize_async_diffusion_output(out)
+        return state.finish(out)
 
     def _expire_streaming_idle(self) -> None:
         with self._cv:
@@ -980,10 +1214,15 @@ class DiffusionEngine:
             try:
                 self._run_rpc_task(task)
             finally:
-                if task.method == "submit_interaction" and len(task.args) >= 2:
-                    interaction = task.args[1]
-                    if isinstance(interaction, dict) and isinstance(interaction.get("event_id"), str):
-                        self.track_streaming_interaction(task.args[0], interaction["event_id"], pending=False)
+                if task.method == "submit_interaction":
+                    request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
+                    interaction = task.args[1] if len(task.args) >= 2 else (task.kwargs or {}).get("interaction")
+                    if (
+                        isinstance(interaction, dict)
+                        and isinstance(interaction.get("event_id"), str)
+                        and self.scheduler.get_request_state(request_id) is task.interaction_state
+                    ):
+                        self.track_streaming_interaction(request_id, interaction["event_id"], pending=False)
 
             if task.method == "pause_scheduler":
                 # A dequeued pause ends this drain whatever became of it, so
@@ -1001,12 +1240,19 @@ class DiffusionEngine:
         if task.deadline is not None:
             remaining = task.deadline - time.monotonic()
             if remaining <= 0:
-                if not fut.done():
-                    fut.set_exception(TimeoutError(f"RPC call to {task.method} timed out before execution."))
+                try_set_exception(fut, TimeoutError(f"RPC call to {task.method} timed out before execution."))
                 return
 
         result: object = None
         try:
+            state = task.interaction_state
+            if state is not None and (
+                state.is_finished() or self.scheduler.get_request_state(state.request_id) is not state
+            ):
+                # Accepted controls expire with their request, even if the ID
+                # has since been reused. No worker state remains to update.
+                try_set_result(fut, None)
+                return
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
             elif task.method == "resume_scheduler":
@@ -1020,20 +1266,16 @@ class DiffusionEngine:
                     unique_reply_rank=task.unique_reply_rank,
                 )
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
-            # The future may have been cancelled (e.g. by a sync timeout
-            # or asyncio cancellation) while the executor call was
-            # running. Setting state on a cancelled/done future raises
-            # InvalidStateError, which would kill the busy loop.
-            if not fut.done():
-                fut.set_exception(exc)
+            try_set_exception(fut, exc)
+            if isinstance(exc, Exception) and self._uni_executor_unavailable():
+                self._fail_engine(exc)
         else:
             if task.method == "submit_interaction":
                 request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                 with self._cv:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
-            if not fut.done():
-                fut.set_result(result)
+            try_set_result(fut, result)
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -1041,8 +1283,7 @@ class DiffusionEngine:
                 task = self._rpc_queue.get_nowait()
             except queue.Empty:
                 return
-            if not task.future.done():
-                task.future.set_exception(exc)
+            try_set_exception(task.future, exc)
 
     def _check_pause_request(self, kwargs: dict | None) -> None:
         mode = (kwargs or {}).get("mode")
@@ -1139,10 +1380,22 @@ class DiffusionEngine:
         if output is not None:
             self._prepare_kv_for_forward(output)
 
-    def _fail_engine(self, exc: Exception) -> None:
+    def _uni_executor_unavailable(self) -> bool:
+        return isinstance(getattr(self, "executor", None), UniProcDiffusionExecutor) and self.executor.is_dead
+
+    def _closed_error(self) -> Exception:
+        if getattr(self, "_failed", False):
+            return EngineDeadError()
+        return RuntimeError("DiffusionEngine is closed.")
+
+    def _fail_engine(self, exc: Exception, *, failed_outputs: dict[str, DiffusionOutput] | None = None) -> None:
+        """Stop the engine, preserving the executing requests' own terminal errors."""
         with self._cv:
             if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
                 return
+            if failed_outputs is not None and getattr(self, "_close_waiting", False):
+                return
+            self._failed = True
             # Mark shutdown before invoking any component callbacks.  A
             # failing shutdown can re-enter this method from another error
             # path, and repeating executor.shutdown() is unsafe.
@@ -1152,12 +1405,18 @@ class DiffusionEngine:
                 self._request_cancellations.cancel_all()
             if self.stop_event is not None:
                 self.stop_event.set()
-            streams = list(self._out_streams.values())
+            self._cancel_request_chunk_states_locked()
+            if self._streaming_playback is not None:
+                self._streaming_playback.clear()
+            while not self.abort_queue.empty():
+                self.abort_queue.get_nowait()
+            streams = list(self._out_streams.items())
             self._cv.notify_all()
 
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
-        for stream in streams:
-            self._put_queue_output(stream, DiffusionOutput.from_exception(exc))
+        for request_id, stream in streams:
+            output = failed_outputs.get(request_id) if failed_outputs is not None else None
+            self._put_queue_output(stream, output if output is not None else DiffusionOutput.from_exception(exc))
         self._fail_pending_rpcs(exc)
         # If Worker shutdown fails, retain the Scheduler reservations. A
         # remote producer may still be writing into those allocations.
@@ -1222,7 +1481,13 @@ class DiffusionEngine:
         # the busy loop removes request state, so it cannot change in between.
         with self._cv:
             stream = self._out_streams.get(request_id)
-        out = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+            # Detach output state before finalization permits request-id reuse.
+            # Waiting on final packing must never pop a newly admitted stream.
+            chunk_state = self._request_chunk_states.pop(request_id, None)
+        finished = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+        out = self._finish_request_stream(chunk_state, finished)
+        if out is None:
+            return
         self._put_stream_output(stream, out)
 
     def _emit_outputs(
@@ -1332,8 +1597,11 @@ class DiffusionEngine:
         Returns:
             The ``DiffusionEngine`` (sub)class to instantiate.
         """
-        backend = getattr(config, "engine_backend", "default") or "default"
+        return DiffusionEngine._resolve_engine_backend(getattr(config, "engine_backend", "default"))
 
+    @staticmethod
+    def _resolve_engine_backend(backend: str | type | None) -> type[DiffusionEngine]:
+        backend = backend or "default"
         if isinstance(backend, type):
             if not issubclass(backend, DiffusionEngine):
                 raise TypeError(f"engine_backend must be a DiffusionEngine subclass. Got {backend}.")
@@ -1351,6 +1619,28 @@ class DiffusionEngine:
                 raise TypeError(f"engine_backend must resolve to a DiffusionEngine subclass. Got {engine_class}.")
             return engine_class
         raise ValueError(f"Unknown engine_backend: {backend!r}")
+
+    @staticmethod
+    def resolve_model_runner_class(
+        *, engine_backend: str | type | None, diffusion_model_runner_cls: str | None
+    ) -> type[DiffusionModelRunner]:
+        """Select the runner from the explicit override, engine default, or platform."""
+        from vllm_omni.platforms import current_omni_platform
+
+        # Guard against non-string values such as unconfigured test mocks.
+        if isinstance(diffusion_model_runner_cls, str) and diffusion_model_runner_cls:
+            return resolve_obj_by_qualname(diffusion_model_runner_cls)
+
+        try:
+            engine_class = DiffusionEngine._resolve_engine_backend(engine_backend)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            logger.warning("engine_backend resolution failed; using platform diffusion runner", exc_info=True)
+        else:
+            engine_runner = engine_class.default_diffusion_model_runner_cls
+            if isinstance(engine_runner, str) and engine_runner:
+                return resolve_obj_by_qualname(engine_runner)
+
+        return resolve_obj_by_qualname(current_omni_platform.get_diffusion_model_runner_cls())
 
     @staticmethod
     def make_engine(
@@ -1385,6 +1675,9 @@ class DiffusionEngine:
         pre_process_func = getattr(self, "pre_process_func", None)
         if pre_process_func is not None:
             request = pre_process_func(request)
+        from vllm_omni.diffusion.mixfusion.setup import prepare_mixfusion_admission
+
+        prepare_mixfusion_admission(self, request)
         self._validate_diffusion_kv_profile_limits(request)
         # Gate cache-input preparation itself: disabled caching must not inspect
         # tensors / RNG state or copy token IDs just to discard their hashes.
@@ -1457,7 +1750,10 @@ class DiffusionEngine:
                 raise ValueError("playback feedback requires step execution, streaming_output=True and max_num_seqs=1")
         with self._cv:
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
+            # Check before scheduler admission so a refused stream cannot leave a
+            # scheduler-only request behind.
+            self._ensure_request_stream_admitable(request.request_id)
             queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
             if self._request_cancellations is not None:
                 request.cancellation_signal = self._request_cancellations.create(request.request_id)
@@ -1477,6 +1773,7 @@ class DiffusionEngine:
                     output_ack=request.sampling_params.streaming_output_ack,
                 )
             self._out_streams[request_id] = queue
+            self._init_request_stream(request, request_id)
             self._cv.notify_all()
 
         return request_id
@@ -1542,12 +1839,22 @@ class DiffusionEngine:
                             describe(async_output_id) if describe else "unavailable",
                         )
                         raise
+                output._wait_device_ready()
                 finished = output.finished
                 yield output
                 with self._cv:
                     playback = (self._streaming_playback or {}).get(request_id)
                     auto_release = playback is not None and not playback.output_ack
                 if auto_release and output.streaming_metrics:
+                    self.release_streaming_output(request_id, output.chunk_index)
+                chunk_state = self._request_chunk_states.get(request_id)
+                if (
+                    chunk_state is not None
+                    and not chunk_state.output_ack
+                    and not output.finished
+                    and not output.request_started
+                    and output.async_output_id is not None
+                ):
                     self.release_streaming_output(request_id, output.chunk_index)
                 if output.finished:
                     break
@@ -1594,7 +1901,7 @@ class DiffusionEngine:
         request = self._prepare_request_for_admission(request)
         with self._rpc_lock:
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
             target_request_id = self.scheduler.add_request(request)
 
             # keep scheduling and executing until the target request is finished
@@ -1608,7 +1915,8 @@ class DiffusionEngine:
                 if sched_output.is_empty:
                     state = self.scheduler.get_request_state(target_request_id)
                     if target_request_id in sched_output.finished_req_ids and state is not None and state.is_finished():
-                        self._remove_diffusion_kv_requests([target_request_id])
+                        if not self._uni_executor_unavailable():
+                            self._remove_diffusion_kv_requests([target_request_id])
                         return self._finalize_finished_request(target_request_id)
                     if not self.scheduler.has_requests():
                         raise RuntimeError("Diffusion scheduler has no runnable requests.")
@@ -1624,7 +1932,8 @@ class DiffusionEngine:
                         if sched_output.scheduled_request_ids
                         else BatchRunnerOutput.from_list([])
                     )
-                    self._poll_native_kv()
+                    if not self._uni_executor_unavailable():
+                        self._poll_native_kv()
                 except EngineDeadError:
                     raise
                 except Exception as exc:
@@ -1650,7 +1959,8 @@ class DiffusionEngine:
                 ):
                     raise ValueError("Sync func should receive one result at one time")
                 if target_request_id in finished_req_ids:
-                    self._remove_diffusion_kv_requests([target_request_id])
+                    if not self._uni_executor_unavailable():
+                        self._remove_diffusion_kv_requests([target_request_id])
                     req_output = runner_output.get_request_output(target_request_id)
                     output = self._finalize_finished_request(
                         target_request_id,
@@ -1707,11 +2017,80 @@ class DiffusionEngine:
 
     def run_startup_warmup(self) -> None:
         try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
+            ran_warmup = self._dummy_run()
+            additional_config = getattr(self.od_config, "additional_config", None) or {}
+            graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
+            if graph_profiles is not None:
+                self._warmup_denoise_graph_profiles(graph_profiles)
+                ran_warmup = True
+
+            profiles = additional_config.get("helios_vae_warmup_profiles")
+            if profiles is not None and not (
+                isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+            ):
+                self.collective_rpc(method="run_helios_vae_warmup")
+                ran_warmup = True
+
+            if ran_warmup:
+                self.collective_rpc(method="synchronize_device")
+        except Exception:
+            logger.exception("Diffusion startup warmup failed")
             self.close()
             raise
+
+    @staticmethod
+    def _validate_denoise_graph_profiles(
+        od_config: OmniDiffusionConfig, profiles: object
+    ) -> list[tuple[int, int, str]]:
+        """Return ``(height, width, prompt)`` per startup graph profile, or raise ``ValueError``."""
+        if not od_config.diffusion_use_graph or od_config.enforce_eager:
+            raise ValueError("diffusion_graph_warmup_profiles requires diffusion_use_graph and non-eager execution")
+        if od_config.diffusion_graph_release_after_denoise:
+            raise ValueError("diffusion_graph_warmup_profiles cannot retain graphs when release_after_denoise is set")
+        if not pipeline_supports(od_config, "supports_graph_warmup_profiles"):
+            raise ValueError("The selected pipeline does not support diffusion graph warmup profiles")
+        if not isinstance(profiles, list) or not 1 <= len(profiles) <= 2:
+            raise ValueError("diffusion_graph_warmup_profiles must contain one or two profiles")
+        validated = []
+        for profile in profiles:
+            if not isinstance(profile, dict) or set(profile) - {"height", "width", "prompt"}:
+                raise ValueError("Each graph warmup profile accepts only height, width, and prompt")
+            height, width = profile.get("height"), profile.get("width")
+            prompt = profile.get("prompt", "a photo")
+            if (
+                not isinstance(height, int)
+                or isinstance(height, bool)
+                or height <= 0
+                or not isinstance(width, int)
+                or isinstance(width, bool)
+                or width <= 0
+                or not isinstance(prompt, str)
+            ):
+                raise ValueError("Graph warmup requires positive integer height/width and a string prompt")
+            validated.append((height, width, prompt))
+        return validated
+
+    def _warmup_denoise_graph_profiles(self, profiles: object) -> None:
+        """Run representative text-only requests before serving to capture graphs."""
+        validated = self._validate_denoise_graph_profiles(self.od_config, profiles)
+        for index, (height, width, prompt) in enumerate(validated):
+            request = OmniDiffusionRequest(
+                prompt=OmniTextPrompt(prompt=prompt),
+                request_id=f"{DUMMY_DIFFUSION_REQUEST_ID}/graph-warmup-{index}",
+                sampling_params=OmniDiffusionSamplingParams(
+                    height=height,
+                    width=width,
+                    num_inference_steps=2,
+                    seed=0,
+                ),
+            )
+            logger.info("Warming denoise graph profile %d: %dx%d", index, height, width)
+            output = self.add_req_and_wait_for_response(request)
+            if output.error:
+                raise RuntimeError(f"Denoise graph warmup failed: {output.error}")
+            statuses = self.collective_rpc(method="get_denoise_graph_warmup_status")
+            if not statuses or not all(statuses):
+                raise RuntimeError(f"Denoise graph warmup did not leave a graph on every rank: {statuses}")
 
     def _make_dummy_request(
         self,
@@ -1753,6 +2132,11 @@ class DiffusionEngine:
                 guidance_scale=guidance_scale,
                 num_outputs_per_prompt=1,
                 extra_args={"cfg_text_scale": 1.0, "cfg_img_scale": 1.0},
+                # Warm up the base attention only. Service step ranges are sized for real requests, not for the
+                # fixed short warm-up sequence, and a service sigma window that covers the first step's sigma
+                # would select its profile on the warm-up step.
+                attention_schedule=(),
+                attention_sigma_schedule=(),
             ),
         )
 
@@ -1806,10 +2190,11 @@ class DiffusionEngine:
             max(kv_request.seq_len for kv_request in kv_requests),
             max(kv_request.target_len for kv_request in kv_requests),
         )
-        dlo_dp_request_mode = self.execution_mode is DiffusionExecutionMode.REQUEST_BATCH and _uses_dlo_dp_concurrency(
-            self.od_config
+        rank_local_dp_request_mode = (
+            self.execution_mode is DiffusionExecutionMode.REQUEST_BATCH
+            and uses_rank_local_dp_concurrency(self.od_config)
         )
-        profile_batch_size = 1 if dlo_dp_request_mode else _max_num_seqs(self.od_config)
+        profile_batch_size = 1 if rank_local_dp_request_mode else _max_num_seqs(self.od_config)
         profile_requests: list[OmniDiffusionRequest] = []
         for index in range(profile_batch_size):
             profile_request = copy.copy(request)
@@ -1823,8 +2208,28 @@ class DiffusionEngine:
             profile_requests.append(profile_request)
         return profile_requests
 
-    def _dummy_run(self):
-        """A dummy run to warm up the model."""
+    def warmup_attention_strategy(self, requests):
+        """Warm every layout using representative requests before admitting traffic.
+
+        Warmup covers the supplied request shapes and every reachable layout.
+        Call while no other generation requests are being submitted.
+        """
+        self.collective_rpc(method="attention_strategy_warmup", args=(True,))
+        try:
+            for request in requests:
+                output = self.add_req_and_wait_for_response(request)
+                if output.error:
+                    raise RuntimeError(f"Attention strategy warmup failed: {output.error}")
+        finally:
+            unavailable = self._uni_executor_unavailable()
+            status = None if unavailable else self.collective_rpc(method="attention_strategy_warmup", args=(False,))
+        if unavailable:
+            raise EngineDeadError()
+        logger.info("Attention strategy warmup evidence: %s", status)
+        return status
+
+    def _dummy_run(self) -> bool:
+        """Run the generic warmup and report whether a request was submitted."""
         req = self._make_dummy_request(
             height=512,
             width=512,
@@ -1837,11 +2242,15 @@ class DiffusionEngine:
         )
         if req is None:
             logger.info("Skipping dummy warmup run (num_frames=0)")
-            return
+            return False
         logger.info("dummy run to warm up the model")
-        output = self.add_req_and_wait_for_response(req)
-        if output.error:
-            raise RuntimeError(f"Dummy run failed: {output.error}")
+        if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
+            self.warmup_attention_strategy([req])
+        else:
+            output = self.add_req_and_wait_for_response(req)
+            if output.error:
+                raise RuntimeError(f"Dummy run failed: {output.error}")
+        return True
 
     def _submit_rpc(
         self,
@@ -1874,6 +2283,14 @@ class DiffusionEngine:
             if method == "track_streaming_interaction":
                 task.future.set_result(self.track_streaming_interaction(*args, **(kwargs or {})))
                 return task
+            if self._closed:
+                raise self._closed_error()
+            if method == "submit_interaction":
+                request_id = args[0] if args else (kwargs or {})["request_id"]
+                task.interaction_state = self.scheduler.get_request_state(request_id)
+                if task.interaction_state is None:
+                    task.future.set_exception(ValueError(f"No active request state for interaction: {request_id!r}"))
+                    return task
             if method == "pause_scheduler":
                 self._check_pause_request(kwargs)
                 self._scheduling_paused = True
@@ -1919,14 +2336,16 @@ class DiffusionEngine:
                 # between the outer check and acquiring the lock, in which
                 # case we should use the queued path for proper ordering.
                 if not self._loop_started:
-                    if method in ("pause_scheduler", "resume_scheduler"):
-                        return self._run_engine_control(method, timeout, kwargs)
                     if method == "update_streaming_playback":
                         return self.update_streaming_playback(*args, **(kwargs or {}))
                     if method == "release_streaming_output":
                         return self.release_streaming_output(*args, **(kwargs or {}))
                     if method == "track_streaming_interaction":
                         return self.track_streaming_interaction(*args, **(kwargs or {}))
+                    if self._closed:
+                        raise self._closed_error()
+                    if method in ("pause_scheduler", "resume_scheduler"):
+                        return self._run_engine_control(method, timeout, kwargs)
                     return self.executor.collective_rpc(
                         method=method,
                         timeout=timeout,
@@ -1994,6 +2413,11 @@ class DiffusionEngine:
             return
         self._put_queue_output(queue, output)
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Return whether executor and scheduler cleanup has finished."""
+        return self._shutdown_complete
+
     def close(self) -> None:
         pending_streams: list[asyncio.Queue[DiffusionOutput]] = []
         abandoned_ids: set[str] = set()
@@ -2010,6 +2434,8 @@ class DiffusionEngine:
                 self._out_streams.clear()
                 if self._streaming_playback is not None:
                     self._streaming_playback.clear()
+                self._cancel_request_chunk_states_locked()
+                self._request_chunk_states.clear()
                 # Registered streams retain ownership of queued outputs until
                 # their consumers finish draining or close their generators.
                 live_streams = set(pending_streams)
@@ -2040,7 +2466,13 @@ class DiffusionEngine:
         worker_thread = self.worker_thread
         if worker_thread is not None:
             if worker_thread.is_alive():
-                worker_thread.join(timeout=10)
+                with self._cv:
+                    self._close_waiting = True
+                try:
+                    worker_thread.join(timeout=10)
+                finally:
+                    with self._cv:
+                        self._close_waiting = False
             if worker_thread.is_alive():
                 # Keep cancellation names available: an in-flight worker may
                 # not have attached its readers yet. A later close releases
@@ -2054,18 +2486,30 @@ class DiffusionEngine:
         else:
             self._loop_started = False
 
-        if getattr(self.scheduler, "_native_prefetch_enabled", False):
-            # No new schedules after the busy loop exits. Finish outstanding
-            # writes before shutting down consumers and releasing reservations.
-            self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
-            self.executor.shutdown()
-            self.scheduler.close()
-        else:
-            self.scheduler.close()
-            self.executor.shutdown()
-        if self._request_cancellations is not None:
-            self._request_cancellations.close()
-        self._shutdown_complete = True
+        with self._cv:
+            if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
+                return
+            self._shutting_down = True
+
+        try:
+            if getattr(self.scheduler, "_native_prefetch_enabled", False):
+                # No new schedules after the busy loop exits. Finish outstanding
+                # writes before shutting down consumers and releasing reservations.
+                if not self._uni_executor_unavailable():
+                    self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
+                self.executor.shutdown()
+                self.scheduler.close()
+            else:
+                self.scheduler.close()
+                self.executor.shutdown()
+            if self._request_cancellations is not None:
+                self._request_cancellations.close()
+        except BaseException:
+            with self._cv:
+                self._shutting_down = False
+            raise
+        with self._cv:
+            self._shutdown_complete = True
 
     def abort(self, request_id: str | Iterable[str]) -> None:
         request_ids = [request_id] if isinstance(request_id, str) else list(request_id)
@@ -2104,8 +2548,10 @@ class DiffusionEngine:
         request_ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
         request_ids = list(dict.fromkeys(request_ids))
 
+        # Drop late chunks before any further executor wait so a chunk that
+        # arrives during KV drain is not delivered as success.
+        self._cancel_request_chunk_states_locked(request_ids)
         self._poll_native_kv(drain_request_ids=request_ids)
-
         for request_id in request_ids:
             if self._streaming_playback is not None:
                 self._streaming_playback.pop(request_id, None)

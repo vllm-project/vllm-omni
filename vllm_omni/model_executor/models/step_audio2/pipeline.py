@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Step-Audio2 pipeline topologies (frozen)."""
+
+from dataclasses import replace
 
 from vllm_omni.config.stage_config import (
     PipelineConfig,
@@ -24,6 +26,7 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
             stage_id=0,
             model_stage="step_audio2_thinker",
             execution_type=StageExecutionType.LLM_AR,
+            supports_native_mrv2_data_plane=True,
             input_sources=(),
             final_output=True,
             final_output_type="text",
@@ -38,6 +41,7 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
             stage_id=1,
             model_stage="token2wav",
             execution_type=StageExecutionType.LLM_GENERATION,
+            supports_native_mrv2_data_plane=True,
             input_sources=(0,),
             final_output=True,
             final_output_type="audio",
@@ -46,6 +50,18 @@ STEP_AUDIO2_PIPELINE = PipelineConfig(
             sync_process_input_func=f"{_PROC}.thinker2token2wav",
             sampling_constraints={"detokenize": False},
         ),
+    ),
+)
+
+
+_thinker, _token2wav = STEP_AUDIO2_PIPELINE.stages
+STEP_AUDIO2_THINK_PIPELINE = replace(
+    STEP_AUDIO2_PIPELINE,
+    model_type="step_audio_2_think",
+    hf_architectures=(),
+    stages=(
+        replace(_thinker, sampling_constraints={**_thinker.sampling_constraints, "stop_token_ids": [151665]}),
+        _token2wav,
     ),
 )
 

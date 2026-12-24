@@ -4,12 +4,39 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from pydantic import ValidationError
 
+from vllm_omni.quantization import factory as quantization_factory
 from vllm_omni.quantization.factory import build_quant_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_humming_stubs_are_scoped_to_registry_resolution(monkeypatch) -> None:
+    stub_names = (
+        "humming",
+        "humming.config",
+        "humming.dtypes",
+        "humming.layer",
+        "humming.schema",
+        "humming.utils",
+        "humming.utils.weight",
+    )
+    for name in stub_names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def resolve(method: str):
+        assert method == "fp8"
+        assert all(name in sys.modules for name in stub_names)
+        return quantization_factory.QuantizationConfig
+
+    monkeypatch.setattr(quantization_factory, "_get_vllm_quantization_config", resolve)
+
+    assert quantization_factory._get_quantization_config("fp8") is quantization_factory.QuantizationConfig
+    assert all(name not in sys.modules for name in stub_names)
 
 
 def _online_classes():
@@ -68,13 +95,34 @@ def test_online_ignore_patterns_skip_layer_quantization() -> None:
     assert config.resolve_quant_method_cls(type(layer), "transformer.blocks.0.attn.to_q") is not None
 
 
-def test_online_targets() -> None:
+@pytest.mark.parametrize("explicit_method", [False, True])
+def test_online_targets(explicit_method: bool) -> None:
     OnlineQuantizationConfig = _online_classes()
     targets = {"blocks.*.attn.*": "fp8_per_channel"}
-    config = build_quant_config({"method": "online", "targets": targets})
+    config = build_quant_config({"method": "online", "targets": targets} if explicit_method else {"targets": targets})
     assert isinstance(config, OnlineQuantizationConfig)
     assert config.args.targets == targets
     assert config.args.linear is None and config.args.moe is None
+
+
+@pytest.mark.parametrize("spec", [{"moe": {"weight": "mxfp8"}, "linear": None}, {"moe": "mxfp8"}])
+def test_online_moe_weight_with_unquantized_linear(spec) -> None:
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
+    config = build_quant_config(spec)
+    assert isinstance(config, _online_classes())
+    assert config.args.linear is None
+    assert config.args.moe.weight == kMxfp8Static
+
+
+@pytest.mark.parametrize("moe", [{"method": "mxfp8"}, "mxfp8"])
+def test_per_component_quantization_preserves_moe_component(moe: dict[str, str] | str) -> None:
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+    config = build_quant_config({"moe": moe, "linear": None})
+    assert isinstance(config, ComponentQuantizationConfig)
+    assert config.resolve("moe").get_name() == "mxfp8"
+    assert config.resolve("linear") is None
 
 
 def test_online_rejects_unknown_keys() -> None:

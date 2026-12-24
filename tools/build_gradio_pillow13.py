@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Build the pinned Gradio 6.31 Pillow 13 source backport with Python 3.11-3.13."""
+"""Build the pinned Gradio 6.31 Pillow 13 source backport with Python 3.11-3.14."""
 
 import argparse
 import hashlib
@@ -29,8 +29,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     output = parser.parse_args().output_dir.resolve()
-    if not (3, 11) <= sys.version_info[:2] <= (3, 13):
-        raise RuntimeError("Python 3.11-3.13 required")
+    if not (3, 11) <= sys.version_info[:2] <= (3, 14):
+        raise RuntimeError("Python 3.11-3.14 required")
     manifest = json.loads((INPUTS / "manifest.json").read_text())
     for name, expected in manifest["local_inputs"].items():
         checked(INPUTS / name, expected)

@@ -1,0 +1,30 @@
+pipeline: magenta_realtime_3
+session_mode: duplex
+async_chunk: false
+duplex_session:
+  max_sessions: 4
+  warmup_frames: 4
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+    max_num_batched_tokens: 64
+    max_model_len: 90112
+    skip_tokenizer_init: true
+    gpu_memory_utilization: 0.70
+    dtype: float32
+    devices: "0"
+    enforce_eager: false
+    compilation_config:
+      mode: 0
+      cudagraph_mode: NONE
+    async_scheduling: false
+    enable_prefix_caching: false
+    additional_config:
+      ar_default_generation_min_batch_size: 4
+      generation_max_wait_ms: 4
+      generation_always_wait_target_batch: true
+    hf_overrides:
+      mrt3_graph_sizes: [1, 2, 3, 4]
+    default_sampling_params:
+      max_tokens: 1
