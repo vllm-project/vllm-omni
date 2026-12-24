@@ -1,22 +1,96 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Per-request mutable state for step-wise diffusion execution."""
+"""Worker lifecycle helpers and per-request state for diffusion execution."""
 
 from __future__ import annotations
 
+import functools
+import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_omni.diffusion.vae_tile_runtime import VaeTileRuntime
+
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionScheduleTrace, AttentionSigmaSchedule
+    from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCacheStats
     from vllm_omni.diffusion.data import DiffusionOutput
     from vllm_omni.diffusion.interaction.types import (
+        InteractionBoundaryContext,
         InteractionChunkMetadata,
         InteractionSession,
     )
+    from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniPromptType
+
+
+def _vae_tile_drain_hooks(worker: DiffusionWorker) -> tuple[Callable[[float | None], None], ...]:
+    return (
+        lambda timeout: worker._drain_vae_tile_outputs(timeout),
+        lambda timeout: worker.synchronize_device(timeout=timeout),
+    )
+
+
+def _vae_tile_runtime_of(worker: DiffusionWorker) -> VaeTileRuntime:
+    """Lazily create the per-worker VAE tile runtime.
+
+    Kept lazy and ``__dict__`` based so workers built without ``__init__``
+    (tests, wrappers) behave exactly as before when no runner is registered.
+    """
+    state = vars(worker)
+    runtime = state.get("_vae_tile_runtime")
+    if runtime is None:
+        runtime = VaeTileRuntime()
+        for hook in _vae_tile_drain_hooks(worker):
+            runtime.add_drain_hook(hook)
+        state["_vae_tile_runtime"] = runtime
+    return runtime
+
+
+def _close_vae_tile_runtime(worker: DiffusionWorker) -> None:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    if runtime is None:
+        return
+    if runtime.mutation_open and getattr(worker, "_weight_update_active", False):
+        worker.abort_weight_update()
+    runtime.close()
+    del vars(worker)["_vae_tile_runtime"]
+    vars(worker).pop("_vae_tile_restore_pending", None)
+    vars(worker).pop("_vae_tile_sleeping_pools", None)
+
+
+def _resume_vae_tiles(worker: DiffusionWorker) -> None:
+    if worker._vae_tile_sleeping_pools or not worker._vae_tile_restore_pending:
+        return
+    from vllm_omni.diffusion.vae_tile_serving import reprepare_vae_tile_runners
+
+    worker._vae_tile_restore_pending = False
+    reprepare_vae_tile_runners(worker)
+
+
+def _vae_tile_submission(worker: DiffusionWorker) -> AbstractContextManager:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    return runtime.submission() if runtime is not None else nullcontext()
+
+
+def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(self: DiffusionWorker, *args: Any, **kwargs: Any) -> Any:
+        with _vae_tile_submission(self):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _vae_tile_mutation(worker: DiffusionWorker, reason: str) -> AbstractContextManager:
+    runtime = vars(worker).get("_vae_tile_runtime")
+    return runtime.weight_mutation(reason) if runtime is not None and runtime.has_runners else nullcontext()
 
 
 def clear_pipeline_stage_durations(pipeline: Any) -> None:
@@ -60,7 +134,7 @@ class StepRequestState:
 
     Owned by Runner and passed through all step-execution stages:
     ``prepare_encode()`` initializes/updates fields, ``denoise_step()`` and
-    ``step_scheduler()`` mutate per-step fields, and ``post_decode()``
+    (when needed) ``step_scheduler()`` mutate per-step fields, and ``post_decode()``
     consumes final latents. This state object is also the cache unit for
     future continuous batching.
 
@@ -85,6 +159,14 @@ class StepRequestState:
     # request state is removed before this Worker state is built.
     prepared_layout: Any | None = None
     external_req_id: str | None = None
+    # Admission metadata retained once per request for execution validation.
+    mixfusion_info: MixFusionRequestInfo | None = None
+    # Attention step ranges and sigma windows resolved against the service
+    # default when the request reaches the runner; later steps reuse them.
+    attention_schedule: AttentionSchedule = ()
+    attention_sigma_schedule: AttentionSigmaSchedule = ()
+    attention_schedule_trace: AttentionScheduleTrace | None = None
+    prompt_embed_cache_stats: PromptEmbedCacheStats | None = None
 
     # ── Encoded prompts (set once by prepare_encode) ──
     prompt_embeds: torch.Tensor | None = None
@@ -98,16 +180,19 @@ class StepRequestState:
     # ── Timestep schedule (set once by prepare_encode) ──
     timesteps: torch.Tensor | list[torch.Tensor] | None = None
     step_index: int = 0
+    num_completed_steps: int = 0
 
     # ── Optional chunked streaming progress ──
     chunk_index: int = 0
     step_in_chunk: int = 0
-    total_chunks: int = 1
+    total_chunks: int | None = 1
     chunk_num_steps: int | None = None
 
     # ── Optional interaction information in streaming output mode ──
     interaction_sessions: dict[str, InteractionSession] = field(default_factory=dict)  # Modality -> transition progress
     interaction_chunk_metadata: InteractionChunkMetadata | None = None  # Acknowledging completion of each interaction
+    pending_chunk_boundary: bool = False
+    interaction_boundary: InteractionBoundaryContext | None = None
 
     # ── Per-request scheduler instance (set once by prepare_encode) ──
     scheduler: Any | None = None
@@ -171,6 +256,8 @@ class StepRequestState:
 
     @property
     def request_denoise_completed(self) -> bool:
+        if self.total_chunks is None:
+            return False
         if self.chunk_num_steps is None:
             return self.denoise_completed
         return self.chunk_index >= self.total_chunks
@@ -180,6 +267,21 @@ class BaseRunnerOutput(ABC):
     @abstractmethod
     def get_request_output(self, request_id: str) -> RunnerOutput | None:
         pass
+
+
+@dataclass(frozen=True)
+class StepWait:
+    """Suspend an admitted request until an interaction or a host deadline.
+
+    ``None`` waits indefinitely. The scheduler starts a finite timeout when
+    it receives this output; workers never make independent clock decisions.
+    """
+
+    timeout_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds is not None and (not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
+            raise ValueError("StepWait timeout_seconds must be finite and positive, or None")
 
 
 @dataclass
@@ -196,6 +298,9 @@ class RunnerOutput(BaseRunnerOutput):
     finished: bool = False
     result: DiffusionOutput | None = None
     async_output_id: str | None = None
+    wait_for_interaction: StepWait | None = None
+    streaming_media_duration: float = 0.0
+    streaming_next_media_duration: float = 0.0
 
     def get_request_output(self, request_id: str) -> RunnerOutput | None:
         return self if self.request_id == request_id else None

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any, ClassVar
 
 import torch
@@ -107,6 +108,11 @@ class MingImageDiffusionPipeline(ZImagePipeline):
     _encoder_modules: ClassVar[list[str]] = ["conditioning"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
+    @property
+    def do_classifier_free_guidance(self) -> bool:
+        # The vendor Ming-Image pipeline only enables CFG above 1.0
+        return self._guidance_scale > 1
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         nn.Module.__init__(self)
@@ -190,6 +196,7 @@ class MingImageDiffusionPipeline(ZImagePipeline):
         self.image_processor = VaeImageProcessor(
             vae_scale_factor=self.vae_scale_factor * 2,
             do_convert_rgb=False,
+            resample="bilinear",
         )
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
@@ -314,18 +321,10 @@ class MingImageDiffusionPipeline(ZImagePipeline):
 
         height = int(extra_args.get("height") or sampling.height or 1024)
         width = int(extra_args.get("width") or sampling.width or 1024)
-        steps = int(extra_args.get("steps") or sampling.num_inference_steps or self.default_num_inference_steps)
-        cfg = float(
-            extra_args["cfg"]
-            if extra_args.get("cfg") is not None
-            else sampling.guidance_scale
-            if sampling.guidance_scale is not None
-            else self.default_guidance_scale
-        )
+        steps = int(sampling.num_inference_steps or self.default_num_inference_steps)
+        cfg = float(sampling.guidance_scale if sampling.guidance_scale is not None else self.default_guidance_scale)
         seed = extra_args.get("seed", sampling.seed)
-        generator = (
-            torch.Generator(device=self.device).manual_seed(int(seed)) if seed is not None else sampling.generator
-        )
+        generator = torch.Generator(device="cpu").manual_seed(int(seed)) if seed is not None else sampling.generator
 
         ref_latent = self._encode_reference(reference, height, width)
         positive = [item for item in cap_feats]
@@ -333,7 +332,7 @@ class MingImageDiffusionPipeline(ZImagePipeline):
         self._pending_prompt_embeds = positive
         self._pending_negative_prompt_embeds = negative
 
-        apply_cfg = cfg > 0
+        apply_cfg = cfg > 1
         context_direct = (
             torch.cat([direct_condition, torch.zeros_like(direct_condition)], dim=0) if apply_cfg else direct_condition
         )
@@ -368,7 +367,7 @@ class MingImageDiffusionPipeline(ZImagePipeline):
             image = self._decode_latent_frames(latent_output.output)
             return DiffusionOutput(
                 output=image,
-                stage_durations=latent_output.stage_durations,
+                stage_durations=self.stage_durations if hasattr(self, "_stage_durations") else None,
             )
         finally:
             set_forward_context_ref_latent(None)
@@ -392,8 +391,10 @@ class MingImageDiffusionPipeline(ZImagePipeline):
         )
 
     def _decode_latent_frames(self, latents: torch.Tensor) -> torch.Tensor:
-        latents = self._flatten_latent_frames(latents).to(self.vae.dtype).unsqueeze(2)
-        latents = (latents / self.vae.config.scaling_factor) + self.vae.config.shift_factor
+        prep_guard = getattr(self.vae, "spatial_decode_preparation_guard", None)
+        with prep_guard("Ming-Image latent preparation") if prep_guard is not None else nullcontext():
+            latents = self._flatten_latent_frames(latents).to(self.vae.dtype).unsqueeze(2)
+            latents = (latents / self.vae.config.scaling_factor) + self.vae.config.shift_factor
         image = self.vae.decode(latents, return_dict=False)[0]
         if image.ndim == 5:
             if image.shape[2] != 1:

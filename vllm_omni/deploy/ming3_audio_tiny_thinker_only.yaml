@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Ming-3.0-audio-tiny thinker-only: ASR / Speech QA with text output.
+pipeline: bailing_moe_v3_audio_thinker_only
+async_chunk: true
+trust_remote_code: false
+distributed_executor_backend: mp
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+
+stages:
+  - stage_id: 0
+    limit_mm_per_prompt:
+      audio: 20
+    devices: "0"
+    tensor_parallel_size: 1
+    # Also disable alternate all-reduce backends via the environment to align the metrics.
+    disable_custom_all_reduce: true
+    max_num_seqs: 32
+    max_model_len: 131072
+    max_num_batched_tokens: 32768
+    gpu_memory_utilization: 0.92
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: true
+    enable_chunked_prefill: true
+    additional_config:
+      ming3_audio_encoder_graph:
+        num_streams: 4
+        max_clips_per_group: 8
+        max_aux_graph_mel_frames: 1000
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 96, 128, 192, 256, 384,
+        512, 640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096]
+    default_sampling_params:
+      temperature: 0.6
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      detokenize: true
+      ignore_eos: false
+
+# Native CUDA Bailing/KDA kernels are required.
+platforms: {}

@@ -24,22 +24,18 @@ models = ["Qwen/Qwen2.5-Omni-7B"]
 _CI_DEPLOY = get_deploy_config_path("ci/qwen2_5_omni.yaml")
 
 
-def get_cuda_graph_config():
-    return modify_stage_config(
-        _CI_DEPLOY,
-        updates={
-            "stages": {
-                0: {"enforce_eager": True},
-                1: {"enforce_eager": True},
-            },
-        },
-    )
+# The bundled deploy YAML runs the talker with CUDA graphs on CUDA and keeps
+# eager on ROCm, on the NPU talker and on XPU through its ``platforms:``
+# section, so every platform resolves the same deploy YAML; the 8192-token
+# profiling step below is CUDA's one delta.
 
-
-if current_omni_platform.is_rocm() or current_omni_platform.is_xpu() or current_omni_platform.is_npu():
-    stage_config = _CI_DEPLOY
-else:
-    stage_config = get_cuda_graph_config()
+# The default 16384-token profiling step leaves the Thinker too little KV cache on 22 GiB L4 cards; no request
+# in this file exceeds 8192 tokens, so the smaller step does not chunk any. Other platforms keep the shared config.
+stage_config = (
+    modify_stage_config(_CI_DEPLOY, updates={"stages": {0: {"max_num_batched_tokens": 8192}}})
+    if current_omni_platform.is_cuda()
+    else _CI_DEPLOY
+)
 
 # Create parameter combinations for model and stage config
 # Qwen2.5-Omni with TP=3 needs longer init timeout
@@ -56,7 +52,7 @@ def get_question(prompt_type="mix"):
 
 @pytest.mark.slow
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 3})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_mix_to_audio(omni_runner, offline_client) -> None:
     """
@@ -87,7 +83,7 @@ def test_mix_to_audio(omni_runner, offline_client) -> None:
 
 @pytest.mark.slow
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 3})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_text_to_text(omni_runner, offline_client) -> None:
     """

@@ -3,6 +3,7 @@
 """Regression tests for MiniMax H3's disaggregated encoder contract."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -44,9 +45,33 @@ from vllm_omni.model_executor.stage_input_processors.minimax_h3 import (
     encoder2diffusion,
     encoder2diffusion_full_payload,
     prepare_encoder_prompt,
+    prepare_standalone_encoder_prompt,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_standalone_encoder_invalid_stage_count_is_client_error(count):
+    with pytest.raises(OmniClientError, match=f"expects one stage parameter, got {count}") as exc_info:
+        prepare_standalone_encoder_prompt({}, [{} for _ in range(count)])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"max_tokens": 2}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 2, "ignore_eos": True}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 1, "ignore_eos": True}, "does not support ignore_eos"),
+    ],
+)
+def test_standalone_encoder_rejects_multi_step_overrides(overrides, message):
+    """The one-step encoder contract must survive caller overrides on /v1/run."""
+    sampling = SimpleNamespace(extra_args={"task": "t2va"}, **overrides)
+    with pytest.raises(OmniClientError, match=message) as exc_info:
+        prepare_standalone_encoder_prompt("a prompt", [sampling])
+    assert exc_info.value.status_code == 400
 
 
 class _SegmentTokenizer:
@@ -166,6 +191,36 @@ def test_prepare_ref2va_keeps_original_text_and_exact_condition_order():
     assert len(media.audios) == 1
 
 
+@pytest.mark.parametrize(
+    ("image_size", "output_size"),
+    [
+        ((1344, 768), (448, 256)),
+        ((1344, 768), (1344, 768)),
+        ((640, 384), (1344, 768)),
+    ],
+)
+def test_ref2va_reference_sizing_is_shared_by_qwen_and_vae(image_size, output_size):
+    from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
+
+    images = [Image.new("RGB", image_size, color=color) for color in ("red", "green", "blue", "white")]
+    prompt = {"prompt": "Use all four references.", "multi_modal_data": {"image": images}}
+    sampling = OmniDiffusionSamplingParams(height=output_size[1], width=output_size[0], extra_args={"task": "ref2va"})
+
+    local = prepare_encoder_inputs(prompt, sampling)
+    transformed = prepare_encoder_prompt(prompt, [sampling])
+    media = MiniMaxH3Encoder._media_input(transformed["additional_information"])
+    qwen_images = transformed["multi_modal_data"]["image"]
+    assert len(qwen_images) == len(media.images) == 4
+    assert (media.width, media.height) == output_size
+    for index, qwen_image in enumerate(qwen_images):
+        assert qwen_image.size == image_size
+        np.testing.assert_array_equal(np.asarray(qwen_image), media.images[index].numpy())
+        np.testing.assert_array_equal(np.asarray(qwen_image), np.asarray(local.images[index]))
+        torch.testing.assert_close(media.images[index], local.media.images[index])
+    assert [image.size for image in images] == [image_size] * 4
+
+
 def _mock_ref2va_video_with_audio(monkeypatch, *, duration_seconds: float) -> None:
     from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
 
@@ -241,6 +296,59 @@ def test_prepare_ref2va_uses_separate_embedded_and_standalone_audio_budgets(monk
         assert len(media.video_audios) == 1 and len(media.audios) == 1
         assert media.video_audios[0][0].shape[-1] == 8 * sample_rate
         assert media.audios[0][0].shape[-1] == 8 * sample_rate
+
+
+@pytest.mark.parametrize(
+    ("audio_mode", "order", "labels"),
+    [
+        ("native", None, [("image", 1), ("image", 2), ("audio", 1), ("video", 1), ("audio", 2)]),
+        (
+            "native",
+            ["audio", "video", "image", "image"],
+            [("audio", 1), ("audio", 2), ("video", 1), ("image", 1), ("image", 2)],
+        ),
+        ("lock_source", ["audio", "video", "image", "image"], [("audio", 1), ("video", 1), ("image", 1), ("image", 2)]),
+    ],
+)
+def test_prepare_ref2va_packs_references_in_request_order(monkeypatch, audio_mode, order, labels):
+    from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
+
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    multi_modal_data = {
+        "image": [Image.new("RGB", (256, 256), "red"), Image.new("RGB", (256, 256), "green")],
+        "video": "original.mp4",
+        "audio": (torch.full((8 * 16_000,), 0.5), 16_000),
+    }
+    if order is not None:
+        multi_modal_data["reference_order"] = order
+    sampling = OmniDiffusionSamplingParams(
+        height=256, width=448, num_frames=240, extra_args={"task": "ref2va", "audio_mode": audio_mode}
+    )
+
+    transformed = prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
+
+    assert transformed["mm_processor_kwargs"][MINIMAX_H3_CONDITION_LABELS_KEY] == labels
+    info = deserialize_additional_information(serialize_additional_information(transformed["additional_information"]))
+    media = MiniMaxH3Encoder._media_input(info)
+    expected = [
+        kind for kind in order or ("image", "image", "video", "audio") if audio_mode == "native" or kind != "audio"
+    ]
+    assert list(media.reference_order) == expected
+    assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
+
+
+@pytest.mark.parametrize("order", [["video"], "videoimage", ["video", 1], ["image", "video", "video"], [], False, ""])
+def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch, order):
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    multi_modal_data = {
+        "image": [Image.new("RGB", (256, 256), "red")],
+        "video": "original.mp4",
+        "reference_order": order,
+    }
+    sampling = OmniDiffusionSamplingParams(height=256, width=448, num_frames=240, extra_args={"task": "ref2va"})
+
+    with pytest.raises(OmniClientError, match="reference_order"):
+        prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
 
 
 def _encoder_output() -> dict:
@@ -581,7 +689,7 @@ def test_full_payload_hook_skips_only_absent_output():
     ],
 )
 def test_encoder_handoff_rejects_invalid_full_payload(case, message, via_connector):
-    payload = _full_encoder_output()
+    payload: Any = _full_encoder_output()
     layout = payload["kv_metadata"][MINIMAX_H3_ENCODER_LAYOUT_KEY]
     if case == "not_mapping":
         payload = []
@@ -621,7 +729,7 @@ def test_encoder_handoff_cleans_media_without_mutating_prompt_or_stripping_outpu
     incoming = _full_encoder_output()
     retained_hidden = torch.ones(1)
     media = torch.zeros(2)
-    prompt = {
+    prompt: dict[str, Any] = {
         "prompt": "hello",
         "negative_prompt": "blur",
         "multi_modal_data": {"image": object(), "audio": object(), "video": object()},

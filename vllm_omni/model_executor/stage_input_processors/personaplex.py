@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Talker -> Code2Wav input processors for PersonaPlex.
 
 The talker (stage 0) emits, per frame, the ``dep_q`` depformer audio codes under
@@ -187,6 +187,12 @@ def talker2code2wav_async_chunk(
     audio = _codes_from(getattr(request, "additional_information", None))
     if audio is None:
         audio = _codes_from(multimodal_output)
+    # MRv2 supplies token-major placeholders before post-sample fills live rows.
+    # Inspect their validity only here, after the runner's async host copy.
+    meta = multimodal_output.get("meta", {}) if isinstance(multimodal_output, dict) else {}
+    valid = meta.get("codec_frame_valid") if isinstance(meta, dict) else None
+    if isinstance(valid, torch.Tensor) and (valid.numel() == 0 or not bool(valid.reshape(-1)[-1])):
+        audio = None
     if isinstance(audio, torch.Tensor) and audio.numel() > 0:
         a = audio if audio.ndim == 2 else audio.reshape(1, -1)
         frames.append(a[-1].to(torch.long).cpu())  # latest frame's codes
@@ -207,11 +213,6 @@ def talker2code2wav_async_chunk(
     # N + 1 raw depformer rows.
     available_frames = max(0, len(frames) - 1)
     if available_frames < target_frames and not finished:
-        # Each full-duplex input frame is a resumable stage-0 segment. Returning
-        # None would make the generic chunk adapter synthesize a
-        # segment-finished marker, wake Code2Wav with its one-token placeholder,
-        # and discard the buffered de-delay tail. Explicitly keep this transport
-        # chunk non-terminal until enough successor frames exist.
         pending = torch.tensor(False, dtype=torch.bool)
         return OmniPayloadStruct(
             meta=MetaStruct(
