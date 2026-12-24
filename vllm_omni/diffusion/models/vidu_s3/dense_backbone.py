@@ -60,6 +60,10 @@ class ViduS3DenseBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        reuse_avatar_history: bool = False,
+        reuse_avatar_caption: bool = False,
+        pack_avatar_history: bool = False,
+        tiled_avatar_rope: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -69,6 +73,9 @@ class ViduS3DenseBackbone(nn.Module):
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         self.task, self.gemm_backend = task, gemm_backend
+        self.reuse_avatar_history = reuse_avatar_history and avatar
+        self.reuse_avatar_caption = reuse_avatar_caption and avatar
+        self.pack_avatar_history = pack_avatar_history and avatar
         self.device = resolve_gpu_device(device)
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
@@ -151,6 +158,7 @@ class ViduS3DenseBackbone(nn.Module):
                     cp_group=cp_group,
                     tp_group=tp_group,
                     reference_embeddings=reference_embeddings,
+                    tiled_avatar_rope=tiled_avatar_rope and avatar,
                 )
                 for i in range(depth)
             )
@@ -262,7 +270,8 @@ class ViduS3DenseBackbone(nn.Module):
         )
 
         caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
+        reuse_caption = self.reuse_avatar_caption and not prefill and request.prompt is None
+        caption_tokens = None if reuse_caption else self.c_embed(split_sequence(caption, self.cp_group))
         audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
         reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
         conditions, new_audio = [], []
@@ -278,9 +287,26 @@ class ViduS3DenseBackbone(nn.Module):
                 ref_rope,
                 reference_ids,
                 caption_counts,
+                self.caption_kv[i] if reuse_caption else None,
             )
             conditions.append(condition)
             new_audio.append(raw_audio)
+
+        # The retained history and its positions are constant for all denoise
+        # steps in this window, including the clean sink write.
+        prepared_history = None
+        if self.pack_avatar_history and cache:
+            prepared_history = [
+                block.self_attention.prepare_video_context(
+                    [part.video[i] for part in cache], history_rope, conditions[i], video_rope.cos.shape[0]
+                )
+                for i, block in enumerate(self.vidu_blocks)
+            ]
+        elif self.reuse_avatar_history and cache:
+            prepared_history = [
+                block.self_attention.prepare_video_history([part.video[i] for part in cache], history_rope)
+                for i, block in enumerate(self.vidu_blocks)
+            ]
 
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
@@ -307,16 +333,22 @@ class ViduS3DenseBackbone(nn.Module):
                     video_rope,
                     history_rope,
                     write=not in_sink and step == 1,
+                    prepared_history=prepared_history,
                 )
                 video = video + velocity * (s - t)
             video = video.to(self.dtype)
             if in_sink:
-                _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+                _, new_video = self(
+                    video, 0, conditions, cache, video_rope, history_rope, write=True,
+                    prepared_history=prepared_history,
+                )
 
         cache = (*cache, ChunkKV(new_video, new_audio))
         if len(cache) > self.sink_chunks + self.window_chunks:
             cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
         self.cache, self.chunk_index = cache, chunk + 1
+        if self.reuse_avatar_caption and not reuse_caption:
+            self.caption_kv = tuple(condition.caption for condition in conditions)
         self.grid, self.prompt, self.generator = grid, caption, generator
         video = gather_sequence(
             video,
@@ -431,6 +463,7 @@ class ViduS3DenseBackbone(nn.Module):
         history_rope,
         *,
         write: bool,
+        prepared_history: list[KV] | None = None,
     ):
         video = self.patch_embed(video)
         saved = []
@@ -440,7 +473,7 @@ class ViduS3DenseBackbone(nn.Module):
                 video,
                 step,
                 condition,
-                [part.video[i] for part in cache],
+                prepared_history[i] if prepared_history is not None else [part.video[i] for part in cache],
                 video_rope,
                 history_rope,
             )
@@ -491,6 +524,7 @@ class ViduS3DenseBackbone(nn.Module):
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
+        self.caption_kv: tuple[KV, ...] = ()
         self.chunk_index = 0
         self.grid = self.prompt = self.generator = None
 
@@ -555,6 +589,12 @@ class Conditions(NamedTuple):
     caption: KV
 
 
+class PackedVideoContext(NamedTuple):
+    key: Tensor
+    value: Tensor
+    current: slice
+
+
 class EditingConditions(NamedTuple):
     reference: KV
     caption: KV
@@ -589,10 +629,12 @@ class DenseAttention(nn.Module):
         dtype: torch.dtype,
         cp_group=None,
         reference_embeddings: int = 0,
+        tiled_avatar_rope: bool = False,
     ):
         super().__init__()
         self.heads, self.head_dim = heads, hidden // heads
         self.cp_group = cp_group
+        self.tiled_avatar_rope = tiled_avatar_rope
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         linear = Int8Linear if quantized else nn.Linear
@@ -631,6 +673,18 @@ class DenseAttention(nn.Module):
         out = vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return out.transpose(1, 2)
 
+    def rotate_avatar_video(self, value: Tensor, phases: RotaryPhases) -> Tensor:
+        if (
+            self.tiled_avatar_rope and ascend_fast_mode(value.device) and value.dtype == torch.bfloat16
+            and phases.widths == (32, 48, 48) and value.size(-1) == 128 and value.stride(-1) == 1
+            and phases.cos.size(0) == value.size(0) and value.size(0) > 0
+        ):
+            from vllm_omni.platforms.npu.models.vidu_s3_rotary import video_rotary_bf16
+
+            out = video_rotary_bf16(value.transpose(0, 1).unsqueeze(0), phases.cos, phases.sin)
+            return out[0].transpose(0, 1)
+        return apply_rotary(value, phases)
+
     def prepare_conditions(
         self,
         caption,
@@ -642,15 +696,20 @@ class DenseAttention(nn.Module):
         ref_rope,
         reference_ids,
         caption_counts,
+        caption_kv: KV | None,
     ):
         shape = (self.heads, 3, self.head_dim)
-        cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
-        cq, ck, cv = cqkv.unbind(-2)
-        cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
         caption_out = None
-        if self.c_proj is not None:
-            out = self.attend(cq[None], ck[None], cv[None])[0]
-            caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
+        if caption_kv is None:
+            cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
+            cq, ck, cv = cqkv.unbind(-2)
+            ck, cv = self.c_k_layernorm(ck), cv.contiguous()
+            if self.c_proj is not None:
+                cq = self.c_q_layernorm(cq)
+                out = self.attend(cq[None], ck[None], cv[None])[0]
+                caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
+            caption_kv = KV(ck, cv)
+        ck, cv = caption_kv
 
         audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
         aqkv = sequence_to_heads(self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group)
@@ -672,8 +731,8 @@ class DenseAttention(nn.Module):
             ref_counts = sequence_counts(ref_rope.cos.shape[0], self.cp_group)
             rqkv = sequence_to_heads(self.x_qkv(reference).unflatten(-1, shape), ref_counts, self.cp_group)
             rq, rk, rv = rqkv.unbind(-2)
-            rq = apply_rotary(self.q_layernorm(rq), ref_rope)
-            rk, rv = apply_rotary(self.k_layernorm(rk), ref_rope), rv.contiguous()
+            rq = self.rotate_avatar_video(self.q_layernorm(rq), ref_rope)
+            rk, rv = self.rotate_avatar_video(self.k_layernorm(rk), ref_rope), rv.contiguous()
             if self.r_embed is not None:
                 identity = self.r_embed(reference_ids).unsqueeze(1)
                 rq, rk = rq + identity, rk + identity
@@ -684,31 +743,56 @@ class DenseAttention(nn.Module):
             caption_out,
             audio_out,
             reference_out,
-            Conditions(ref_kv, audio_kv, KV(ck, cv)),
+            Conditions(ref_kv, audio_kv, caption_kv),
             raw_audio,
         )
 
-    def forward(self, video, conditions: Conditions, history: list[KV], video_rope, history_rope):
+    def prepare_video_history(self, history: list[KV], history_rope) -> KV:
+        key, value = (torch.cat(parts) for parts in zip(*history))
+        key = self.rotate_avatar_video(key, history_rope)
+        if self.r_embed is not None:
+            key = key + self.r_embed.weight[0]
+        return KV(key, value)
+
+    def prepare_video_context(self, history: list[KV], history_rope, conditions: Conditions, tokens: int):
+        past = self.prepare_video_history(history, history_rope)
+        # Reserve a slot for the current video. The other tokens are invariant
+        # across the denoise steps and can stay in the kernel's BNSD layout.
+        prefix = [past] if conditions.reference is None else [conditions.reference, past]
+        start = sum(part.key.shape[0] for part in prefix)
+        slot = past.key.new_empty((1, self.local_heads, tokens, self.head_dim))
+        suffix = [conditions.audio, conditions.caption]
+
+        def pack(field):
+            before = [getattr(part, field).transpose(0, 1).unsqueeze(0) for part in prefix]
+            after = [getattr(part, field).transpose(0, 1).unsqueeze(0) for part in suffix]
+            return torch.cat((*before, slot, *after), dim=-2)
+
+        return PackedVideoContext(pack("key"), pack("value"), slice(start, start + tokens))
+
+    def forward(self, video, conditions: Conditions, history: list[KV] | KV | PackedVideoContext, video_rope, history_rope):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
         q, k, v = self.q_layernorm(q), self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
+        q, k = self.rotate_avatar_video(q, video_rope), self.rotate_avatar_video(k, video_rope)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
         if identity is not None:
             q, k = q + identity, k + identity
+        if isinstance(history, PackedVideoContext):
+            history.key[:, :, history.current].copy_(k.transpose(0, 1))
+            history.value[:, :, history.current].copy_(v.transpose(0, 1))
+            out = vidu_attention(q.transpose(0, 1).unsqueeze(0), history.key, history.value)[0].transpose(0, 1)
+            return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
         keys, values = [], []
         if conditions.reference is not None:
             keys.append(conditions.reference.key)
             values.append(conditions.reference.value)
         if history:
-            hk, hv = (torch.cat(parts) for parts in zip(*history))
-            hk = apply_rotary(hk, history_rope)
-            if identity is not None:
-                hk = hk + identity
-            keys.append(hk)
-            values.append(hv)
+            past = history if isinstance(history, KV) else self.prepare_video_history(history, history_rope)
+            keys.append(past.key)
+            values.append(past.value)
         keys.extend((k, conditions.audio.key, conditions.caption.key))
         values.extend((v, conditions.audio.value, conditions.caption.value))
         out = self.attend(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
@@ -794,6 +878,7 @@ class DenseBlock(ViduS3BackboneBlock):
         cp_group=None,
         tp_group=None,
         reference_embeddings: int = 0,
+        tiled_avatar_rope: bool = False,
     ):
         super().__init__()
         self.avatar = avatar
@@ -806,6 +891,7 @@ class DenseBlock(ViduS3BackboneBlock):
             dtype=dtype,
             cp_group=cp_group,
             reference_embeddings=reference_embeddings,
+            tiled_avatar_rope=tiled_avatar_rope,
         )
         self.x_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         if avatar:
@@ -848,6 +934,7 @@ class DenseBlock(ViduS3BackboneBlock):
         ref_rope,
         reference_ids,
         caption_counts,
+        caption_kv: KV | None,
     ):
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
@@ -856,7 +943,7 @@ class DenseBlock(ViduS3BackboneBlock):
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             reference_input = self.norm(reference) * rs
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm(caption) * cs,
+            self.norm(caption) * cs if caption is not None else None,
             self.norm(audio) * audio_attn_scale,
             reference_input,
             history,
@@ -865,8 +952,9 @@ class DenseBlock(ViduS3BackboneBlock):
             ref_rope,
             reference_ids,
             caption_counts,
+            caption_kv,
         )
-        if self.c_mlp is not None:
+        if self.c_mlp is not None and caption is not None:
             caption = caption + self.norm(cx) * cg
             caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
         audio = audio + self.norm(ax) * ag

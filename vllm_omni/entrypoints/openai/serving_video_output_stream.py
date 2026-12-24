@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
@@ -274,6 +275,8 @@ class OmniStreamingVideoOutputHandler:
                 async def send_chunk() -> None:
                     async with send_lock:
                         metadata["transport_chunk_index"] = chunks_sent
+                        if "debug_stream_clock" in metadata:
+                            metadata["debug_stream_clock"]["send_start"] = time.monotonic()
                         await websocket.send_json(metadata)
                         await websocket.send_bytes(chunk)
 
@@ -1025,7 +1028,16 @@ class OmniStreamingVideoOutputHandler:
         # Encoding must not block playback feedback, interactions, or stop.
         # One worker also serializes close behind an encode that is still
         # running when its asyncio waiter is cancelled.
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-stream-encoder")
+        def bind_encoder() -> None:
+            # One complete SMT pair per worker on the first measured Pro NUMA node.
+            cores = {20,21,42,43,64,65,86,87}
+            if not cores.issubset(os.sched_getaffinity(0)):
+                raise RuntimeError("Measured Pro encoder CPUs are unavailable")
+            os.sched_setaffinity(0, cores)
+            print("VIDU_PRO_ENCODER_CPUS", sorted(os.sched_getaffinity(0)), flush=True)
+
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-stream-encoder",
+                                      initializer=bind_encoder if os.getenv("VIDU_PRO_ENCODER_CORES") == "1" else None)
         loop = asyncio.get_running_loop()
         close_future: Future[bytes] | None = None
 
@@ -1036,16 +1048,32 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        emitted_media = False
+        trace_clock = os.environ.get("VIDU_PRO_STREAM_CLOCK") == "1"
+
+        def encode(result: OmniRequestOutput, ingress: float) -> list[tuple[bytes, dict[str, Any]]]:
+            start = time.monotonic() if trace_clock else 0.0
+            chunks = list(self._encode_generation_result(result, request_id, encoder))
+            if trace_clock:
+                end = time.monotonic()
+                for _, metadata in chunks:
+                    metadata["debug_stream_clock"] = {"ingress": ingress, "mux_start": start, "mux_end": end}
+            return chunks
+
         try:
             async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
                 if result.error:
                     raise RuntimeError(str(result.error))
-                encoded_chunks = await loop.run_in_executor(
-                    executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
-                )
+                # Request-mode streaming emits a media-free terminal after
+                # the last data chunk. Let the encoder flush its own trailer.
+                if emitted_media and result.finished and not result.images and result.multimodal_output.get("video") is None:
+                    continue
+                ingress = time.monotonic() if trace_clock else 0.0
+                encoded_chunks = await loop.run_in_executor(executor, encode, result, ingress)
                 for chunk, metadata in encoded_chunks:
                     if max_output_bytes is not None and len(chunk) > max_output_bytes:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
+                    emitted_media = True
                     yield (chunk, metadata)
 
             close_future = executor.submit(close_encoder)

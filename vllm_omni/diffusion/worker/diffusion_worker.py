@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -579,6 +580,24 @@ class DiffusionWorker:
         world_size = self.od_config.num_gpus
         assert world_size is not None, "num_gpus must be resolved before worker initialization"
         rank = self.rank
+
+        if os.getenv("VIDU_PRO_LOCAL_CPU_SET") == "1":
+            # Layout measured on the dedicated Pro eight-card host: devices
+            # 0..3 and 4..7 respectively attach to the two 90-CPU nodes.
+            assert world_size == 8 and 0 <= self.local_rank < 8
+            base = 90 * (self.local_rank // 4)
+            local = sorted(os.sched_getaffinity(0).intersection(range(base, base + 90)))
+            slot = self.local_rank % 4
+            cores = local[len(local)*slot//4:len(local)*(slot+1)//4]
+            if os.getenv("VIDU_PRO_ENCODER_CORES") == "1":
+                cores = [cpu for cpu in cores if cpu not in (20,21,42,43,64,65,86,87)]
+            assert cores, "No permitted CPUs in this worker's measured NUMA domain"
+            for tid in os.listdir("/proc/self/task"):
+                try:
+                    os.sched_setaffinity(int(tid), cores)
+                except ProcessLookupError:
+                    pass
+            print("VIDU_PRO_WORKER_CPUS", self.local_rank, sorted(os.sched_getaffinity(0)), flush=True)
 
         # Set environment variables for local distributed initialization.
         if self.distributed_init_method is None:
@@ -2014,18 +2033,25 @@ class WorkerProc:
             transport_options["enable_registered_shm"] = True
         output_queue = self._async_output_queue
         assert output_queue is not None, "Async output queue not initialized"
+        trace_clock = os.environ.get("VIDU_PRO_STREAM_CLOCK") == "1"
+        clocks: dict[str, list[float]] = {}
         while True:
             item = output_queue.get()
             if item is None:
                 break
             job = _coerce_async_output_job(item)
             try:
+                trace_chunk = trace_clock and job.kind == AsyncOutputKind.CHUNK_READY
+                if trace_chunk:
+                    worker_dequeue = monotonic()
                 # Cross-stream ordering: wait for default stream to finish
                 # writing the output tensors before the side stream reads.
                 if job.gpu_event is not None:
                     d2h_stream.wait_event(job.gpu_event)
                 pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
+                if trace_chunk:
+                    worker_packed = monotonic()
                 if (
                     job.output is not None
                     and hasattr(job.output, "async_output_id")
@@ -2034,6 +2060,15 @@ class WorkerProc:
                     job.output.async_output_id = job.async_output_id
 
                 self._enqueue_result(self._async_output_message(job))
+                if trace_chunk:
+                    clocks.setdefault("worker_dequeue", []).append(worker_dequeue)
+                    clocks.setdefault("worker_packed", []).append(worker_packed)
+                    clocks.setdefault("worker_mq_sent", []).append(monotonic())
+                    if job.chunk_index is not None and job.output.total_chunks == job.chunk_index + 1:
+                        for name, values in clocks.items():
+                            stamps = ",".join(f"{stamp:.9f}" for stamp in values)
+                            print(f"Vidu Pro stream clock {name} {stamps}", flush=True)
+                        clocks.clear()
             except Exception:
                 logger.exception(
                     "Async output packing failed for id '%s'; sending error",

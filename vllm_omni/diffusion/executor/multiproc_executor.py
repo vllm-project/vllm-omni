@@ -933,6 +933,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if result_mq is None:
             return
 
+        trace_clock = os.environ.get("VIDU_PRO_STREAM_CLOCK") == "1"
+        clocks: dict[str, list[float]] = {}
         while not self._pump_stop.is_set():
             try:
                 msg = result_mq.dequeue(timeout=1.0)
@@ -974,7 +976,17 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     else:
                         try_set_result(fut, msg)
             elif msg.kind == AsyncOutputKind.CHUNK_READY:
+                if trace_clock:
+                    received = time.monotonic()
                 self._deliver_chunk_ready(msg)
+                if trace_clock and msg.output is not None:
+                    clocks.setdefault("pump_mq_received", []).append(received)
+                    clocks.setdefault("pump_delivered", []).append(time.monotonic())
+                    if msg.chunk_index is not None and msg.output.total_chunks == msg.chunk_index + 1:
+                        for name, values in clocks.items():
+                            stamps = ",".join(f"{stamp:.9f}" for stamp in values)
+                            print(f"Vidu Pro stream clock {name} {stamps}", flush=True)
+                        clocks.clear()
             elif msg.kind == AsyncOutputKind.OUTPUT_READY:
                 batch_id = msg.async_output_id
                 with self._futures_lock:

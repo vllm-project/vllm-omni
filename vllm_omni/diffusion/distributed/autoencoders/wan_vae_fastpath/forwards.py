@@ -99,6 +99,7 @@ class FastPathConfig:
     channels_first_tail: bool = False
     fuse_conv_residual: bool = False
     channels_first_activations: bool = False
+    ascend_norm_epilogue: bool = False
 
     @property
     def channels_last_activations(self) -> bool:
@@ -186,8 +187,17 @@ def rms_norm_fastpath(
         if out is not None:
             return out
     # A fast-path binding: its output must be bitwise ``off``, which for most families means the reduction over
-    # an fp32 copy (probed); for a family whose reference reads the low-precision tensor it means that instead.
+# a fp32 copy (probed); for a family whose reference reads the low-precision tensor it means that instead.
     probe_reduction = cfg.probe_norm_reduction if cfg is not None else True
+    if (
+        cfg is not None and cfg.ascend_norm_epilogue and x.device.type == "npu"
+        and not silu and bias is None and not torch.compiler.is_compiling()
+    ):
+        from vllm_omni.platforms.npu.models.vidu_s3_vae import rms_norm_epilogue
+
+        out = rms_norm_epilogue(x, gamma, norm.scale, probe_reduction=probe_reduction)
+        if out is not None:
+            return out
     return shared_rms_norm_fastpath(norm, x, silu=silu, bias=bias, probe_reduction=probe_reduction)
 
 
@@ -1372,8 +1382,13 @@ def decoder_forward(
     chunk_kwargs = {} if cfg is not None and not cfg.up_blocks_take_first_chunk else {"first_chunk": first_chunk}
     last_up_block = len(self.up_blocks) - 1
     for index, up_block in enumerate(self.up_blocks):
-        if index == last_up_block and cfg is not None and cfg.channels_first_tail:
-            x = x.contiguous()
+        if index == last_up_block:
+            tail_trim = getattr(self, "_vidu_spatial_tail_trim", None)
+            if tail_trim is not None:
+                left, right = tail_trim
+                x = x.narrow(-2, left, x.size(-2) - left - right).contiguous()
+            if cfg is not None and cfg.channels_first_tail:
+                x = x.contiguous()
         x = up_block(x, feat_cache=feat_cache, feat_idx=feat_idx, **chunk_kwargs)
 
     x = _norm_act(self.norm_out, self.nonlinearity, x)

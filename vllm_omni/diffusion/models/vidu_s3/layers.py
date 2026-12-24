@@ -205,24 +205,46 @@ class Int8Linear(nn.Module):
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
         self.group_size = group_size
         self.register_buffer("_native_weight_scale", None, persistent=False)
+        self.register_buffer("_predequant_weight", None, persistent=False)
+        self.experimental_native_int8 = False
+        self.experimental_transposed_int8 = False
+        self.experimental_predequant = False
+
+    @torch.no_grad()
+    def prepare_predequant_weight(self) -> None:
+        """Materialize the BF16 weights used internally by the native INT8 path."""
+        scales = self.weight_scale.bfloat16().unsqueeze(-1)
+        self._predequant_weight = (
+            self.weight.unflatten(1, (-1, self.group_size)).bfloat16() * scales
+        ).flatten(1).contiguous()
 
     def forward(self, x: Tensor) -> Tensor:
         from .kernels.gemm import int8_linear
 
         if (
-            ascend_fast_mode(x.device)
+            (ascend_fast_mode(x.device) or (self.experimental_native_int8 and x.device.type == "npu"))
             and x.dtype in (torch.bfloat16, torch.float32)
             and x.numel()
             and self.group_size in (64, 128)
             and self.weight.shape[0] % 32 == 0
         ):
-            from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
+            if self.experimental_predequant:
+                assert self._predequant_weight is not None
+                flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
+                out = torch.nn.functional.linear(flat, self._predequant_weight)
+                out = out.reshape(*x.shape[:-1], self.weight.shape[0]).to(x.dtype)
+            else:
+                from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
 
-            if self._native_weight_scale is None:
-                # Keep the logical checkpoint shape while storing [K, N] contiguously.
-                self.weight = self.weight.T.contiguous().T
-                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
-            out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
+                if self._native_weight_scale is None:
+                    if self.experimental_transposed_int8:
+                        # Ascend expects the strides of the scale and weight to agree.
+                        self._native_weight_scale = self.weight_scale.bfloat16().contiguous().T
+                    else:
+                        # Keep the logical checkpoint shape while storing [K, N] contiguously.
+                        self.weight = self.weight.T.contiguous().T
+                        self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
+                out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
             out = int8_linear(x, weight, self.weight_scale)
@@ -253,14 +275,29 @@ class W4A8Linear(nn.Module):
         self.register_buffer("group_scale", torch.empty(out_features, padded // 16, dtype=torch.uint8))
         self.register_buffer("channel_scale", torch.empty(out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
+        self.register_buffer("unit_scale", None, persistent=False)
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
+
+    @torch.no_grad()
+    def prepare_npu_dense_matmul(self) -> None:
+        from vllm_omni.platforms.npu.models.vidu_s3 import prepare_w4a8_dense_matmul
+
+        if self.weight.device.type != "npu" or self.weight.dtype != torch.uint8:
+            raise ValueError("Exact dense prepacking requires original unsigned weights on Ascend")
+        self.weight = prepare_w4a8_dense_matmul(self.weight, self.group_scale)
+        self.group_scale = None
+        self.unit_scale = torch.ones_like(self.channel_scale)
 
     def forward(self, x: Tensor) -> Tensor:
         from .kernels.gemm import w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype == torch.int32:
+        if self.unit_scale is not None:
+            from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_dense_cached
+
+            out = w4a8_dense_cached(x, self.weight, self.channel_scale, self.inv_smooth, self.unit_scale)
+        elif self.weight.dtype == torch.int32:
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
 
             out_channels = self.group_scale.shape[-2]
@@ -291,12 +328,31 @@ class GroupedW4A8Linear(nn.Module):
         )
         self.register_buffer("channel_scale", torch.empty(num_experts, out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32))
+        self.fused_npu_quantization = False
+        self.share_input_quant = False
+
+    @torch.no_grad()
+    def prepare_npu_expert_matmul(self) -> None:
+        from vllm_omni.platforms.npu.models.vidu_s3 import prepare_w4a8_expert_matmul
+
+        if self.weight.device.type != "npu" or self.weight.dtype != torch.uint8:
+            raise ValueError("Exact expert prepacking requires the original unsigned packed weights on Ascend")
+        self.weight = prepare_w4a8_expert_matmul(self.weight, self.group_scale)
+        self.group_scale = None
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
         from .kernels.moe_gemm import grouped_w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        if self.group_scale is None:
+            from vllm_omni.platforms.npu.models.vidu_s3 import grouped_w4a8_cached
+
+            return grouped_w4a8_cached(
+                x, self.weight, self.channel_scale, self.inv_smooth, routing,
+                gather=gather, fused=self.fused_npu_quantization,
+                share_input_quant=self.share_input_quant,
+            )
         if self.weight.dtype == torch.int32:
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
 

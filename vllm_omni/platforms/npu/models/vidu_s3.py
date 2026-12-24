@@ -7,10 +7,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -53,10 +54,12 @@ def fused_swiglu(projected: Tensor) -> Tensor:
     return torch_npu.npu_swiglu(projected, dim=-1)
 
 
-def refiner_rms_norm(values: Tensor) -> Tensor:
+def refiner_rms_norm(values: Tensor, weight: Tensor | None = None) -> Tensor:
     import torch_npu
 
-    return torch_npu.npu_rms_norm(values.contiguous(), values.new_ones(values.shape[-1]), epsilon=1e-6)[0]
+    if weight is None:
+        weight = values.new_ones(values.shape[-1])
+    return torch_npu.npu_rms_norm(values.contiguous(), weight.contiguous(), epsilon=1e-6)[0]
 
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
@@ -264,6 +267,74 @@ def dispatch_expert_routes(
     )
 
 
+def dispatch_topk_routes(indices: Tensor, num_experts: int) -> ExpertRouting:
+    """Route in-range TopK indices with the vendor's prefix and reverse map."""
+    import torch_npu
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+
+    tokens, topk = indices.shape
+    indices = indices.int().contiguous()
+    # Routing uses only the indices; the BF16 payload is ignored.
+    dummy = torch.empty((tokens, 16), device=indices.device, dtype=torch.bfloat16)
+    _, reverse, offsets, _ = torch_npu.npu_moe_init_routing_v2(
+        dummy, indices, expert_num=num_experts, active_num=tokens * topk,
+        expert_tokens_num_flag=True, expert_tokens_num_type=0,
+        active_expert_range=[0, num_experts], quant_mode=-1, row_idx_type=0,
+    )
+    if os.environ.get("VIDU_PRO_FUSED_ROUTE_MAP") == "1":
+        from .vidu_s3_w4a8 import invert_routes
+
+        token_indices, expert_indices = invert_routes(indices, reverse)
+    else:
+        dest = reverse.long()
+        routes = torch.arange(tokens * topk, device=indices.device, dtype=torch.int32)
+        token_indices = torch.empty_like(reverse).scatter_(0, dest, routes // topk)
+        expert_indices = torch.empty_like(reverse).scatter_(0, dest, indices.flatten())
+    # Cached grouped matmul consumes row prefixes and doesn't tile per expert.
+    return ExpertRouting(token_indices, expert_indices, reverse.view_as(indices), F.pad(offsets, (1, 0)), offsets[:0])
+
+
+class NativeExpertCounts(NamedTuple):
+    token_indices: Tensor
+    expert_indices: Tensor
+    reverse_indices: Tensor
+    group_counts: Tensor
+    tile_offsets: Tensor
+
+    @property
+    def row_offsets(self):
+        return F.pad(self.group_counts.cumsum(0), (1, 0))
+
+
+def dispatch_packed_fc1_routes(
+    indices: Tensor, num_experts: int, packed: tuple[Tensor, Tensor],
+) -> tuple[ExpertRouting, tuple[Tensor, Tensor]]:
+    """Move already quantized rows in the same sort that produces the TopK map."""
+    import torch_npu
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+
+    from .vidu_s3_w4a8 import route_fc1_metadata
+
+    quant, scales = packed
+    indices = indices.int().contiguous()
+    native_counts = os.getenv("VIDU_PRO_NATIVE_EXPERT_COUNTS") == "1"
+    routed, reverse, offsets, _ = torch_npu.npu_moe_init_routing_v2(
+        quant, indices, expert_num=num_experts, active_num=indices.numel(),
+        expert_tokens_num_flag=True, expert_tokens_num_type=int(native_counts),
+        active_expert_range=[0, num_experts], quant_mode=-1, row_idx_type=0,
+    )
+    experts, routed_scales = route_fc1_metadata(indices, reverse, scales)
+    if native_counts:
+        return (NativeExpertCounts(reverse[:0], experts, reverse.view_as(indices), offsets.long(), offsets[:0]),
+                (routed, routed_scales))
+    return (
+        ExpertRouting(reverse[:0], experts, reverse.view_as(indices), F.pad(offsets, (1, 0)), offsets[:0]),
+        (routed, routed_scales),
+    )
+
+
 def _expert_row_batches(row_offsets: list[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
     """Bound each batch to eight experts and 4096 padded rows.
 
@@ -315,6 +386,223 @@ def grouped_w4a8_into(
         )
         for index, (_, lo, hi) in enumerate(batch):
             output[lo:hi] = results[index, : hi - lo]
+
+
+def prepare_w4a8_expert_matmul(weight: Tensor, group_scale: Tensor) -> Tensor:
+    """Expand W4/G16 to its exact signed INT8 coefficients once, in [E,K,N] order."""
+    experts, channels, half_k = weight.shape
+    transposed = os.environ.get("VIDU_PRO_TRANSPOSED_EXPERTS") == "1"
+    shape = (experts, channels, 2 * half_k) if transposed else (experts, 2 * half_k, channels)
+    expanded = weight.new_empty(shape, dtype=torch.int8)
+    # Bound the temporary unpack buffers instead of expanding a whole TP shard at once.
+    for start in range(0, experts, 8):
+        end = min(start + 8, experts)
+        unpacked = _unpack_w4a8_weights(weight[start:end], group_scale[start:end], 2 * half_k)
+        expanded[start:end].copy_(unpacked if transposed else unpacked.transpose(1, 2))
+    # The same logical [E,K,N] tensor selects GMM's transposed-weight path.
+    if transposed and shape == (256, 512, 4096) and os.environ.get("VIDU_PRO_NZ_FC1") == "1":
+        import torch_npu
+
+        previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
+        try:
+            torch.npu.config.allow_internal_format = True
+            expanded = torch_npu.npu_format_cast(expanded, 29)
+        finally:
+            torch.npu.config.allow_internal_format = previous
+    return expanded.transpose(1, 2) if transposed else expanded
+
+
+def prepare_w4a8_dense_matmul(weight: Tensor, group_scale: Tensor) -> Tensor:
+    return _unpack_w4a8_weights(weight, group_scale, weight.shape[-1] * 2)
+
+
+def w4a8_dense_cached(
+    x: Tensor, weight: Tensor, channels: Tensor, smooth: Tensor, unit_scale: Tensor,
+) -> Tensor:
+    from .vidu_s3_w4a8 import pack_rows
+
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    if flat.shape[0] == 0:
+        return x.new_empty((*x.shape[:-1], weight.shape[0]))
+    quant, scale = pack_rows(flat, smooth)
+    out = w4a8_dense_from_packed(quant, scale, weight, channels, unit_scale, x.dtype)
+    return out.reshape(*x.shape[:-1], weight.shape[0])
+
+
+def w4a8_dense_from_packed(
+    quant: Tensor, scale: Tensor, weight: Tensor, channels: Tensor, unit_scale: Tensor, dtype: torch.dtype,
+) -> Tensor:
+    import torch_npu
+
+    from .vidu_s3_w4a8 import scale_rows
+
+    dot = torch_npu.npu_quant_matmul(quant, weight.t(), unit_scale, output_dtype=torch.int32)
+    return scale_rows(dot, scale, channels, dtype)
+
+
+def grouped_w4a8_cached(
+    x: Tensor,
+    weight: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+    routing: ExpertRouting,
+    *,
+    gather: bool,
+    fused: bool = False,
+    combine_weights: Tensor | None = None,
+    share_input_quant: bool = False,
+    all_routes_valid: bool = False,
+    packed_input: tuple[Tensor, Tensor] | None = None,
+    routed_input: tuple[Tensor, Tensor] | None = None,
+    fc2_combine_stream: torch.npu.Stream | None = None,
+    fc2_reduce: tuple[torch.npu.Stream, torch.distributed.ProcessGroup] | None = None,
+    return_planes: bool = False,
+    tile_mark=None,
+    token_ids=None,
+) -> Tensor:
+    """Preserve W4A8 quantization, INT32 dot products, and the two FP32 scale multiplications."""
+    import torch_npu
+
+    rows = routing.expert_indices.numel()
+    if rows == 0:
+        return x.new_empty((0, channel_scale.shape[-1]))
+    if routed_input is not None:
+        quantized, row_scale = routed_input
+    elif fused:
+        from .vidu_s3_w4a8 import pack_rows
+
+        if share_input_quant and gather:
+            token_quantized, token_scale = pack_rows(x, inv_smooth[:1]) if packed_input is None else packed_input
+            selected = routing.token_indices.long()
+            quantized = token_quantized.index_select(0, selected)
+            row_scale = token_scale.index_select(0, selected)
+        else:
+            quantized, row_scale = pack_rows(
+                x, inv_smooth, expert=routing.expert_indices, token=routing.token_indices if gather else None,
+            )
+    else:
+        selected = x.index_select(0, routing.token_indices.long()) if gather else x
+        experts = routing.expert_indices.long()
+        values = selected.float() * inv_smooth.index_select(0, experts)[:, : x.shape[-1]]
+        row_scale = values.abs().amax(dim=-1, keepdim=True).clamp_min_(1.0e-8) * (1.0 / 127.0)
+        quantized = _quantize_int8(values, row_scale)
+        if quantized.shape[-1] != weight.shape[1]:
+            quantized = F.pad(quantized, (0, weight.shape[1] - quantized.shape[-1]))
+    direct_counts = isinstance(routing, NativeExpertCounts) and fc2_combine_stream is not None
+    group_ends = routing.group_counts if direct_counts else routing.row_offsets[1:].long()
+    if fc2_combine_stream is not None:
+        if gather or not all_routes_valid or combine_weights is None or combine_weights.size(-1) != 8:
+            raise ValueError("Tiled FC2 requires complete native Top8 routes")
+        from .vidu_s3_w4a8 import combine_fc2_columns
+
+        main = torch.npu.current_stream(x.device)
+        column_weights = weight if isinstance(weight, tuple) else weight.unbind(0)
+        factors = combine_weights.contiguous()
+        split_tail = len(column_weights) == 5
+        side = fc2_combine_stream if len(factors) >= 512 else main
+        if fc2_reduce is None:
+            out = x.new_empty((len(factors), 4096))
+        else:
+            reduce_stream, group = fc2_reduce
+            size = torch.distributed.get_world_size(group)
+            direct_sum = os.environ.get("VIDU_PRO_DIRECT_FC2_SUM") == "1"
+            exchange = ((direct_sum or os.environ.get("VIDU_PRO_EXCHANGE_FC2_SUM") == "1") and size == 4
+                        and len(factors) == 3096 and len(column_weights) == 4 and not return_planes
+                        and x.dtype == torch.bfloat16)
+            pending = []
+            outputs = []
+            joined = x.new_empty((774,4096)) if exchange and direct_sum else None
+            pair_reduce = (os.environ.get("VIDU_PRO_PAIR_FC2_REDUCE") == "1" and not exchange
+                           and len(factors) == 3096 and len(column_weights) == 4 and not return_planes)
+            planes = x.new_empty((4, len(factors)//size, 1024)) if return_planes and len(column_weights) == 4 else None
+        # Keep the main stream's allocations alive until it has enqueued
+        # the join. Their reuse on that stream is then ordered behind the
+        # side stream, without one allocator event per tile.
+        inflight = []
+        if tile_mark:
+            observer = torch.npu.Stream(device=x.device)
+            tile_mark("tile_begin")
+        # Each tile has the full reduction dimension, so its INT32 dot
+        # products and all eight scale/round/add operations are unchanged.
+        column_offset = 0
+        for i, cols in enumerate(column_weights):
+            if tile_mark: tile_mark(f"tile_d{i}s")
+            dot = torch_npu.npu_grouped_matmul(
+                [quantized], [cols.transpose(1, 2)], group_list=group_ends,
+                group_type=0, group_list_type=int(direct_counts), split_item=3, output_dtype=torch.int32,
+            )[0]
+            if tile_mark: tile_mark(f"tile_d{i}e")
+            if side is not main:
+                side.wait_stream(main)
+                inflight.append(dot)
+            paired = fc2_reduce is not None and not split_tail and (dot.shape[1] == 512 or pair_reduce)
+            if fc2_reduce is None:
+                tile = out
+            elif not paired or i % 2 == 0:
+                tile = x.new_empty((len(factors), dot.shape[1] * (2 if paired else 1)))
+            with torch.npu.stream(side):
+                if tile_mark: tile_mark(f"tile_c{i}s")
+                combine_fc2_columns(
+                    dot, row_scale, channel_scale, routing.expert_indices, routing.reverse_indices,
+                    factors, tile, column_offset,
+                    tile_offset=(i % 2) * dot.shape[1] if paired else None,
+                    token_ids=token_ids,
+                )
+                if tile_mark: tile_mark(f"tile_c{i}e")
+            column_offset += dot.shape[1]
+            if fc2_reduce is not None and (not paired or i % 2):
+                output = (torch.empty_like(tile) if exchange else
+                          planes[i] if planes is not None else x.new_empty((len(factors) // size, tile.shape[1])))
+                reduce_stream.wait_stream(side)
+                with torch.npu.stream(reduce_stream):
+                    if exchange:
+                        work = torch.distributed.all_to_all_single(output, tile, group=group, async_op=True)
+                        if joined is not None:
+                            from .vidu_s3_w4a8 import write_tp4_column
+                            work.wait()
+                            write_tp4_column(output, joined, i)
+                        else:
+                            pending.append(work)
+                    else:
+                        pending.append(torch.distributed.reduce_scatter_tensor(output, tile, group=group, async_op=True))
+                if tile_mark and not exchange:
+                    with torch.npu.stream(observer):
+                        pending[-1].wait()
+                        tile_mark(f"tile_r{i}e")
+                inflight.append(tile)
+                outputs.append(output)
+        if fc2_reduce is not None:
+            # Waiting on HCCL also orders each preceding combine and the
+            # corresponding dot before the allocator can reuse the buffers.
+            for work in pending:
+                work.wait()
+            if tile_mark: tile_mark("tile_join")
+            if joined is not None:
+                main.wait_stream(reduce_stream)
+                return joined
+            if exchange:
+                from .vidu_s3_w4a8 import join_tp4_columns
+                return join_tp4_columns(outputs)
+            return planes if planes is not None else torch.cat(outputs, dim=1)
+        if side is not main:
+            main.wait_stream(side)
+        return out
+    dot = torch_npu.npu_grouped_matmul(
+        [quantized], [weight], group_list=group_ends,
+        group_type=0, group_list_type=0, split_item=3, output_dtype=torch.int32,
+    )[0]
+    if combine_weights is not None:
+        from .vidu_s3_w4a8 import scale_combine
+
+        return scale_combine(
+            dot, row_scale, channel_scale, routing.expert_indices, routing.reverse_indices, combine_weights,
+            all_routes_valid=all_routes_valid,
+        )
+    if fused:
+        from .vidu_s3_w4a8 import scale_rows
+
+        return scale_rows(dot, row_scale, channel_scale, x.dtype, expert=routing.expert_indices)
+    return dot.float().mul_(row_scale).mul_(channel_scale.index_select(0, experts)).to(x.dtype)
 
 
 def shuffle_weighted_sum(

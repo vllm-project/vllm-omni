@@ -153,6 +153,9 @@ to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
 Expose two 910B4 devices. One runs video generation and the other runs
 T5Gemma and DAC audio conditioning.
 
+For the Avatar Mini benchmark runner and opt-in 910B2C experiments, see
+[the Avatar Mini example](../../examples/offline_inference/vidu_s3/avatar_mini/README.md).
+
 For Pro, expose four 910B4 devices and keep TP4. To enable the native G16
 backbone, prepare its cache once from the local, indexed Avatar Pro
 checkpoint. Run from the repository root with Python and NumPy.
@@ -177,3 +180,13 @@ audio, and prompt. Set `num_frames=241`, `seed=42`, and
 `backbone_resolution="512"`. Time `omni.generate` after engine startup and
 validate the completed MP4 with both commands above. The resulting
 768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.
+
+## Avatar Pro TP4/CP4 on 910B2C
+
+The staged W4A8 profile places the Pro MoE backbone on four cards and the
+refiner and LightVAE on four other cards. See the
+[offline benchmark](../../examples/offline_inference/vidu_s3/avatar_pro/README.md)
+and [WebSocket example](../../examples/online_serving/vidu_s3/avatar_pro/README.md).
+The 721-frame validation uses strict HCCL determinism and compares the MP4
+prefix and full MP4 against the staged Pro control. This profile is distinct
+from the 910B4 native G16 cache path above.
