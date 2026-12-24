@@ -14,6 +14,11 @@ from tests.e2e.accuracy.helpers import assert_video_pixel_close
 from tests.helpers.clean import cleanup_test_environment
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.parallel_state import (
+    destroy_distributed_env,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import MODEL_ID
@@ -22,6 +27,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.local_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "H200"}, num_cards=1)]
 
@@ -39,6 +45,13 @@ REFERENCE_FILES = (
 )
 
 
+def sdpa_refiner_attention(q, k, v, attn_mask):
+    mask = attn_mask.bool()
+    q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None, None, :])
+    return out.transpose(1, 2).masked_fill(~mask[:, :, None, None], 0).flatten(2)
+
+
 @pytest.fixture(scope="module")
 def model_cleanup():
     cleanup_test_environment()
@@ -50,7 +63,22 @@ def model_cleanup():
 
 
 @pytest.fixture(scope="module")
-def pipelines(model_cleanup):
+def single_rank_parallel(tmp_path_factory):
+    init_distributed_environment(
+        world_size=1,
+        rank=0,
+        local_rank=0,
+        distributed_init_method=f"file://{tmp_path_factory.mktemp('hy_nomas_dist') / 'store'}",
+    )
+    try:
+        initialize_model_parallel()
+        yield
+    finally:
+        destroy_distributed_env()
+
+
+@pytest.fixture(scope="module")
+def pipelines(model_cleanup, single_rank_parallel):
     from configs import config as reference_config
     from hydra import compose, initialize_config_dir
     from hymm.pipeline.causal_ar import CPTCausalInferencePipeline
@@ -129,6 +157,10 @@ def test_reference_decoded_video(pipelines, monkeypatch, scenario, offload, step
 
     monkeypatch.setattr(reference, "_decode_latents", record_reference)
     monkeypatch.setattr(candidate, "post_decode", record_candidate)
+    if current_omni_platform.is_rocm():
+        from hymm.models.text_encoder import token_refiner
+
+        monkeypatch.setattr(token_refiner, "attention", sdpa_refiner_attention)
     # pytest has imported vLLM; restore the SDPA backends used by a standalone reference process.
     with sdpa_kernel(
         [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]

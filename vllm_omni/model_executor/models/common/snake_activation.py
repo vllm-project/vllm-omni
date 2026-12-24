@@ -54,21 +54,27 @@ class SnakeBeta(nn.Module):
             stride_c,
             t_len,
             block_t: tl.constexpr,
+            packed_channels: tl.constexpr = 0,
         ):
             """Fused SnakeBeta using precomputed exp(α) and 1/(exp(β)+ε)."""
-            bid = tl.program_id(0)
-            cid = tl.program_id(1)
-            t_off = tl.program_id(2) * block_t + tl.arange(0, block_t)
-            mask = t_off < t_len
-
-            x = tl.load(x_ptr + bid * stride_b + cid * stride_c + t_off, mask=mask, other=0.0)
+            if packed_channels:
+                offset = tl.program_id(0) * block_t + tl.arange(0, block_t)
+                mask = offset < t_len
+                cid = offset % packed_channels
+            else:
+                bid = tl.program_id(0)
+                cid = tl.program_id(1)
+                t_off = tl.program_id(2) * block_t + tl.arange(0, block_t)
+                mask = t_off < t_len
+                offset = bid * stride_b + cid * stride_c + t_off
+            x = tl.load(x_ptr + offset, mask=mask, other=0.0)
             ea = tl.load(exp_alpha_ptr + cid)
             ib = tl.load(inv_beta_ptr + cid)
             x_float = x.to(tl.float32)
             sin_val = tl.sin(x_float * ea)
             result = x + (ib * sin_val * sin_val).to(x.dtype)
 
-            tl.store(out_ptr + bid * stride_b + cid * stride_c + t_off, result, mask=mask)
+            tl.store(out_ptr + offset, result, mask=mask)
 
         SnakeBeta._triton_kernel = _kernel
         return True
@@ -77,6 +83,7 @@ class SnakeBeta(nn.Module):
         super().__init__()
         self.in_features = in_features
         self.alpha_logscale = alpha_logscale
+        self.preserve_channels_last = False
 
         if alpha_logscale:
             self.alpha = Parameter(torch.zeros(in_features) * alpha)
@@ -129,8 +136,14 @@ class SnakeBeta(nn.Module):
         if not self._cached:
             self.precompute_exp_cache()
 
-        x = x.contiguous()
         B, C, T = x.shape
+        if self.preserve_channels_last and not x.is_contiguous() and x.transpose(1, 2).is_contiguous():
+            out = torch.empty_like(x)
+            self._triton_kernel[(triton.cdiv(x.numel(), 256),)](
+                x, self._exp_alpha, self._inv_beta, out, x.stride(0), 1, x.numel(), 256, packed_channels=C
+            )
+            return out
+        x = x.contiguous()
         out = torch.empty_like(x)
         block_t = min(triton.next_power_of_2(T), self._TRITON_MAX_BLOCK_T)
         self._triton_kernel[(B, C, triton.cdiv(T, block_t))](

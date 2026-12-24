@@ -73,7 +73,7 @@ def verify_environment(python: Path, requirements: Path) -> dict[str, str]:
     )
     actual = json.loads(result.stdout)
     if actual != expected:
-        raise RegressionError("Evaluator environment differs from requirements/video-quality.txt")
+        raise RegressionError(f"Evaluator environment differs from {requirements}")
     return actual
 
 
@@ -159,6 +159,30 @@ def verify_evaluator_source(repository: Path, revision: str) -> None:
         raise RegressionError("Evaluator checkout has tracked or untracked changes")
 
 
+_ROCM_STACK_PREFIXES = ("HIP_", "HSA_", "MIOPEN_", "ROCM_", "ROCBLAS_", "HIPBLASLT_", "PYTORCH_ROCM_")
+_DEVICE_VISIBILITY = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+
+
+def _host_rocm_settings() -> tuple[str, ...]:
+    """Variables that configure the inference image's ROCm, not the evaluator's.
+
+    The evaluator interpreter carries its own ROCm runtime with its Torch wheel. The
+    host's library paths, toolchain paths and runtime tuning (for example forced
+    device kernel arguments or disabled MIOpen solvers) crash or disable it, so they
+    are dropped for the worker. Device visibility is kept. CUDA hosts are unchanged.
+    """
+    import torch
+
+    if not torch.version.hip:
+        return ()
+    return tuple(
+        name
+        for name in os.environ
+        if name in ("LD_LIBRARY_PATH", "PYTHONPATH")
+        or (name.startswith(_ROCM_STACK_PREFIXES) and name not in _DEVICE_VISIBILITY)
+    )
+
+
 @contextmanager
 def _evaluator_environment(root: Path):
     values = {
@@ -167,8 +191,11 @@ def _evaluator_environment(root: Path):
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
     }
-    previous = {name: os.environ.get(name) for name in values}
+    removed = _host_rocm_settings()
+    previous = {name: os.environ.get(name) for name in (*values, *removed)}
     os.environ.update(values)
+    for name in removed:
+        os.environ.pop(name, None)
     try:
         yield
     finally:

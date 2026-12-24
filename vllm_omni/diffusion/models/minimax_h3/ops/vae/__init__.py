@@ -19,6 +19,7 @@ from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.platforms.npu import is_a5
 
 from .dispatch import QKNormRopeOp, resolve_h3_vae_operators
+from .encoder import install_h3_vae_encoder_fusion
 from .qk_norm_rope import try_prepare_eagle_qkv, try_rms_norm_npu, try_rotary_npu
 
 logger = init_logger(__name__)
@@ -376,4 +377,4 @@ def _install_npu_operators(decoder: nn.Module) -> bool:
     return True
 
 
-__all__ = ["install_h3_vae_optimizations"]
+__all__ = ["install_h3_vae_encoder_fusion", "install_h3_vae_optimizations"]

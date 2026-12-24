@@ -54,8 +54,5 @@ class AuraQwen3_5ProcessingInfo(Qwen3_5ProcessingInfo):
 )
 class AuraQwen3_5ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     # Stage1 AURA → TTS only needs finished text / token ids.
-    # Hybrid GDN + attention has more than one KV group, so the omni
-    # single-group output cache does not apply. Hits reuse vLLM's own KV
-    # and, with mamba_cache_mode=align, the recurrent state.
     requires_full_prefix_cached_hidden_states = False
     uses_native_kv_cache_only = True
