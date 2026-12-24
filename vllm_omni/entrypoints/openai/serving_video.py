@@ -45,6 +45,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     _encode_video_bytes,
     _PlanarFrameConverter,
     encode_video_base64,
+    normalize_video_outputs,
 )
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
@@ -128,9 +129,6 @@ def _explicit_video_fields(request: VideoGenerationRequest) -> dict[str, Any]:
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    import numpy as np
-    import torch
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.model_executor.models.minimax_h3.continuation_request import LatentCacheRetention
@@ -1026,50 +1024,17 @@ class OmniOpenAIServingVideo:
             )
         return result
 
-    @staticmethod
-    def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
-        if videos is None:
-            return []
-        if getattr(videos, "ndim", None) == 5:
-            batched = cast("torch.Tensor | np.ndarray", videos)
-            return [batched[i] for i in range(batched.shape[0])]
-        if isinstance(videos, list):
-            if not videos:
-                return []
-            first = videos[0]
-            if hasattr(first, "ndim") and first.ndim == 5:
-                flattened: list[DiffusionPayloadValue] = []
-                for item in videos:
-                    if hasattr(item, "ndim") and item.ndim == 5:
-                        flattened.extend([item[i] for i in range(item.shape[0])])
-                    else:
-                        flattened.append(item)
-                return flattened
-            if isinstance(first, list):
-                return videos
-            if hasattr(first, "ndim") and first.ndim == 3:
-                return [videos]
-            if isinstance(first, Image.Image):
-                return [videos]
-            return videos
-        return [videos]
-
     def _extract_video_outputs(self, result: object) -> list[DiffusionPayloadValue]:
-        videos = None
         custom_output = getattr(result, "custom_output", None)
         if isinstance(custom_output, Mapping) and "video_frames" in custom_output:
             videos = custom_output["video_frames"]
-            has_custom_video = True
+        elif images := getattr(result, "images", None):
+            videos = images
         else:
-            has_custom_video = False
-        if not has_custom_video and hasattr(result, "images") and result.images:
-            videos = result.images
-        if videos is None and not has_custom_video:
             multimodal_output = getattr(result, "multimodal_output", None)
-            if isinstance(multimodal_output, Mapping):
-                videos = multimodal_output.get("video")
+            videos = multimodal_output.get("video") if isinstance(multimodal_output, Mapping) else None
 
-        normalized = self._normalize_video_outputs(videos)
+        normalized = normalize_video_outputs(videos)
         if not normalized:
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
