@@ -165,10 +165,7 @@ def _max_num_seqs(od_config: OmniDiffusionConfig) -> int:
 
 
 def supports_request_cancellation(od_config: OmniDiffusionConfig) -> bool:
-    """Whether full-forward execution checks cooperative cancellation boundaries."""
-    # Step execution has no cancellation scope; it uses scheduler aborts.
-    if getattr(od_config, "step_execution", False):
-        return False
+    """Whether the local pipeline checks cooperative cancellation boundaries."""
     model_cls = resolve_custom_pipeline_cls(getattr(od_config, "custom_pipeline_args", None))
     if model_cls is None:
         name = (
@@ -1461,7 +1458,10 @@ class DiffusionEngine:
             if self._closed:
                 raise RuntimeError("DiffusionEngine is closed.")
             queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
-            if self._request_cancellations is not None:
+            if self._request_cancellations is not None and not (
+                getattr(self, "step_execution", False) and getattr(request, "use_step_execution", True)
+            ):
+                # Stepwise execution has no cancellation scope; keep signals for full-forward requests.
                 request.cancellation_signal = self._request_cancellations.create(request.request_id)
             try:
                 request_id = self.scheduler.add_request(request)

@@ -18,17 +18,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("step_execution", [False, True])
-def test_cooperative_cancellation_is_full_forward_only(step_execution):
-    config = OmniDiffusionConfig(model="test", model_class_name="MOSSImagePipeline", step_execution=step_execution)
-    assert supports_request_cancellation(config) is (not step_execution)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_ids", [("cancelled",), ("cancelled", "live")])
-async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_ids):
-    model = pipeline()
-
+def _make_step_engine(monkeypatch, model) -> DiffusionEngine:
     def init_cpu(worker):
         worker.device = torch.device("cpu")
         worker.vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
@@ -39,9 +29,15 @@ async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_id
 
     monkeypatch.setattr(DiffusionWorker, "init_device", init_cpu)
     monkeypatch.setattr(DiffusionWorker, "load_model", load_pipeline)
-    for method in ("is_available", "max_memory_reserved", "max_memory_allocated"):
-        monkeypatch.setattr(current_omni_platform, method, lambda: 0)
-    engine = DiffusionEngine(
+    for method in (
+        "is_available",
+        "max_memory_reserved",
+        "max_memory_allocated",
+        "reset_peak_memory_stats",
+        "synchronize",
+    ):
+        monkeypatch.setattr(current_omni_platform, method, lambda *args, **kwargs: 0, raising=False)
+    return DiffusionEngine(
         OmniDiffusionConfig(
             model="test",
             model_class_name="MOSSImagePipeline",
@@ -50,6 +46,19 @@ async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_id
             max_num_seqs=2,
         )
     )
+
+
+@pytest.mark.parametrize("step_execution", [False, True])
+def test_supports_request_cancellation_is_pipeline_scoped(step_execution):
+    config = OmniDiffusionConfig(model="test", model_class_name="MOSSImagePipeline", step_execution=step_execution)
+    assert supports_request_cancellation(config) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_ids", [("cancelled",), ("cancelled", "live")])
+async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_ids):
+    model = pipeline()
+    engine = _make_step_engine(monkeypatch, model)
     batches = []
     denoise_step = model.denoise_step
 
@@ -65,7 +74,7 @@ async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_id
         return [output async for output in engine.get_output_stream(request_id)]
 
     try:
-        assert engine._request_cancellations is None
+        assert engine._request_cancellations is not None
         for request_id in ("cancelled", "live"):
             params = sampling()
             params.num_inference_steps = 2
@@ -83,6 +92,66 @@ async def test_step_execution_uses_scheduler_cancellation(monkeypatch, cancel_id
         else:
             assert live[0].output is not None
             assert batches == [["cancelled", "live"], ["live"]]
+    finally:
+        engine.close()
+
+
+@pytest.mark.asyncio
+async def test_step_engine_cancels_non_step_fallback_request(monkeypatch):
+    model = pipeline()
+    engine = _make_step_engine(monkeypatch, model)
+    forward_steps = 0
+    decode_calls = 0
+    original_step = model.scheduler_step_maybe_with_cfg
+    original_decode = model._vae_decode
+
+    def step(*args, **kwargs):
+        nonlocal forward_steps
+        result = original_step(*args, **kwargs)
+        if kwargs.get("per_request_scheduler") is None:
+            forward_steps += 1
+            if forward_steps == 1:
+                engine.abort("fallback")
+        return result
+
+    def decode(*args, **kwargs):
+        nonlocal decode_calls
+        decode_calls += 1
+        return original_decode(*args, **kwargs)
+
+    monkeypatch.setattr(model, "scheduler_step_maybe_with_cfg", step)
+    monkeypatch.setattr(model, "_vae_decode", decode)
+
+    async def collect(request_id):
+        return [output async for output in engine.get_output_stream(request_id)]
+
+    try:
+        assert engine._request_cancellations is not None
+        fallback_params = sampling()
+        fallback_params.num_inference_steps = 2
+        fallback_req = request(fallback_params, "fallback")
+        fallback_req.use_step_execution = False
+
+        step_params = sampling()
+        step_params.num_inference_steps = 2
+        step_req = request(step_params, "step")
+
+        engine.add_request(fallback_req)
+        engine.add_request(step_req)
+        assert fallback_req.cancellation_signal is not None
+        assert step_req.cancellation_signal is None
+
+        await engine._check_and_start_background_loop()
+        fallback_out, step_out = await asyncio.wait_for(
+            asyncio.gather(collect("fallback"), collect("step")),
+            timeout=10,
+        )
+        assert len(fallback_out) == len(step_out) == 1
+        assert fallback_out[0].finished and fallback_out[0].aborted
+        assert forward_steps == 1
+        assert step_out[0].finished and not step_out[0].aborted
+        assert step_out[0].error is None and step_out[0].output is not None
+        assert decode_calls == 1
     finally:
         engine.close()
 
