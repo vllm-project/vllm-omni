@@ -3289,6 +3289,9 @@ class MiniMaxH3Pipeline(
         branch = inputs["branch"]
         transformer = self._transformer_for_task(task)
         if wave is not None:
+            base = inputs["base_branch"]
+            if branch.text_len == 0 or (base is not None and base.text_len == 0):
+                raise OmniClientError("MiniMax H3 DLO requires at least one text token to run the token refiner")
             wave.check(
                 "denoise preparation",
                 transformer is self.transformer,
