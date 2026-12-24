@@ -106,7 +106,6 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64_with_compression,
     validate_layered_layers,
 )
-from vllm_omni.entrypoints.openai.lora import apply_lora
 from vllm_omni.entrypoints.openai.protocol import OmniChatCompletionStreamResponse
 from vllm_omni.entrypoints.openai.protocol.audio import (
     DEFAULT_AUDIO_FORMAT,
@@ -3433,22 +3432,48 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         gen_params: OmniDiffusionSamplingParams,
         tokenizer: Any = None,
     ) -> tuple[OmniTextPrompt, list[Any]]:
-        """Build the shared multistage generation prompt and stage params."""
+        """Build the shared multistage generation prompt and stage params.
+
+        ``gen_params`` carries request-scoped overrides parsed by
+        ``_prepare_diffusion_image_request`` (including resolved dimensions and
+        validated LoRA requests); optional ``None``-default overrides also fall
+        back to ``extra_body`` for direct callers.
+        """
         stage_configs = getattr(engine, "stage_configs", None) or []
         default_params_list = get_default_sampling_params_list(engine)
 
         height = gen_params.height
         width = gen_params.width
         seed = gen_params.seed
-        generator_device = gen_params.generator_device
+        generator_device = (
+            gen_params.generator_device
+            if gen_params.generator_device is not None
+            else extra_body.get("generator_device")
+        )
         num_outputs_per_prompt = extra_body.get("num_outputs_per_prompt")
-        num_inference_steps = extra_body.get("num_inference_steps")
-        quality = extra_body.get("quality")
-        guidance_scale = extra_body.get("guidance_scale")
-        true_cfg_scale = extra_body.get("true_cfg_scale", extra_body.get("cfg_scale"))
+        num_inference_steps = (
+            gen_params.num_inference_steps
+            if gen_params.num_inference_steps is not None
+            else extra_body.get("num_inference_steps")
+        )
+        quality = gen_params.quality if gen_params.quality is not None else extra_body.get("quality")
+        guidance_scale = (
+            gen_params.guidance_scale if gen_params.guidance_scale is not None else extra_body.get("guidance_scale")
+        )
+        true_cfg_scale = (
+            gen_params.true_cfg_scale
+            if gen_params.true_cfg_scale is not None
+            else extra_body.get("true_cfg_scale", extra_body.get("cfg_scale"))
+        )
         negative_prompt = extra_body.get("negative_prompt")
         num_frames = extra_body.get("num_frames")
-        guidance_scale_2 = extra_body.get("guidance_scale_2")
+        guidance_scale_2 = (
+            gen_params.guidance_scale_2
+            if gen_params.guidance_scale_2 is not None
+            else extra_body.get("guidance_scale_2")
+        )
+        strength = gen_params.strength if gen_params.strength is not None else extra_body.get("strength")
+        sigmas = gen_params.sigmas if gen_params.sigmas is not None else extra_body.get("sigmas")
         layers = extra_body.get("layers")
         resolution = extra_body.get("resolution")
         bot_task = extra_body.get("bot_task")
@@ -3667,7 +3692,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     guidance_scale=guidance_scale,
                     true_cfg_scale=true_cfg_scale,
                     num_frames=num_frames,
-                    strength=gen_params.strength,
+                    strength=strength,
+                    sigmas=copy.copy(sigmas) if sigmas is not None else None,
                     guidance_scale_2=guidance_scale_2,
                     layers=layers,
                     resolution=resolution,
@@ -3788,7 +3814,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             sigmas=extra_body.get("sigmas"),
         )
 
-        apply_lora(extra_body.get("lora"), gen_params)
+        lora_reqs, lora_scales = parse_lora_requests(extra_body.get("lora"))
+        if lora_reqs is not None and lora_scales is not None:
+            gen_params.lora_request = lora_reqs
+            gen_params.lora_scale = lora_scales
 
         gen_prompt: OmniTextPrompt = OmniTextPrompt(
             prompt=prompt,
@@ -4122,6 +4151,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             resolution = extra_body.get("resolution")
             try:
                 layers = validate_layered_layers(layers)
+                lora_reqs, lora_scales = parse_lora_requests(lora_body)
             except ValueError as exc:
                 return self._create_error_response(str(exc), status_code=400)
 
@@ -4195,15 +4225,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if resolution is not None:
                     gen_params.resolution = resolution
 
-                # Parse per-request LoRA.
-                if lora_body and isinstance(lora_body, (dict, list)):
-                    try:
-                        lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs and lora_scales is not None:
-                            gen_params.lora_request = lora_reqs
-                            gen_params.lora_scale = lora_scales
-                    except Exception as exc:  # pragma: no cover - safeguard
-                        logger.warning("Failed to parse LoRA request: %s", exc)
+                if lora_reqs is not None and lora_scales is not None:
+                    gen_params.lora_request = copy.deepcopy(lora_reqs)
+                    gen_params.lora_scale = copy.copy(lora_scales)
 
                 if reference_videos:
                     gen_params.extra_args["video_path"] = reference_videos[0]

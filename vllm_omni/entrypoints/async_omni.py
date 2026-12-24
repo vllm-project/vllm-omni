@@ -1872,14 +1872,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         return acks
 
     async def is_sleeping(self, stage_ids: list[int] | None = None) -> bool:
-        """Return whether all stages are sleeping, or with ``stage_ids``,
-        whether any of those stages is recorded as sleeping.
+        """Return whether any stage is sleeping, or with ``stage_ids``,
+        whether any of those validated stages is recorded as sleeping.
 
         TODO(AsyncOmni): query the orchestrator once all stage backends expose
         a real sleeping-state RPC. For now we track the requested state locally.
         """
         if stage_ids is not None:
-            return bool(self._sleeping_tags_for_stages(stage_ids))
+            ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+            return bool(self._sleeping_tags_for_stages(ar_stage_ids + diffusion_stage_ids))
         return bool(getattr(self, "_sleeping_tags", None))
 
     async def checkpoint_prepare(self, mode: PauseMode = "wait") -> NoReturn:

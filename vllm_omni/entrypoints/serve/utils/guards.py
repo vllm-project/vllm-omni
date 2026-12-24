@@ -7,7 +7,7 @@ from http import HTTPStatus
 from fastapi import HTTPException, Request
 
 
-def _reject_process_local_state_with_multiple_api_workers(raw_request: Request, operation: str) -> None:
+def reject_process_local_state_with_multiple_api_workers(raw_request: Request, operation: str) -> None:
     """Reject access to frontend state that is not shared across API workers."""
     api_server_count = getattr(raw_request.app.state, "api_server_count", None)
     if type(api_server_count) is not int or api_server_count < 1:
@@ -23,3 +23,6 @@ def _reject_process_local_state_with_multiple_api_workers(raw_request: Request, 
                 "the operation uses process-local frontend state"
             ),
         )
+
+
+_reject_process_local_state_with_multiple_api_workers = reject_process_local_state_with_multiple_api_workers

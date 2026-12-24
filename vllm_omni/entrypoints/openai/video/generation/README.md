@@ -17,6 +17,8 @@ See also `../README.md` and `../../README.md`.
 ## Put Here
 
 - Multipart form parsing for video generation requests.
+- `VideoGenerationRequest` sampling override and video-stage capability checks
+  (`sampling.py`, also reused by generated-video streaming output).
 - Async/sync video generation job helpers.
 - Video resource status, delete, retrieve, and download helpers.
 - The `api_router.py` for `/v1/videos*` once route bodies move out of
@@ -25,7 +27,7 @@ See also `../README.md` and `../../README.md`.
 ## Do Not Put Here
 
 - Live video-chat streaming input.
-- Generated video streaming-output sessions.
+- Generated video streaming-output session or transport logic.
 - Generic video encoding/decoding helpers used outside this resource family
   (keep those in `video_api_utils.py` until the P1.3 video family PR moves them).
 

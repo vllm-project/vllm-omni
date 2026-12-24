@@ -286,7 +286,12 @@ from vllm_omni.entrypoints.serve.utils.errors import (
     _create_engine_error_json_response,
     _register_omni_exception_handlers,
 )
-from vllm_omni.entrypoints.serve.utils.guards import _reject_process_local_state_with_multiple_api_workers
+from vllm_omni.entrypoints.serve.utils.guards import (
+    _reject_process_local_state_with_multiple_api_workers as _reject_process_local_state_with_multiple_api_workers,
+)
+from vllm_omni.entrypoints.serve.utils.guards import (
+    reject_process_local_state_with_multiple_api_workers,
+)
 from vllm_omni.entrypoints.serve.utils.routes import (
     _remove_route_from_router,
     remove_route_from_app,
@@ -1927,7 +1932,7 @@ async def _require_single_api_video_store(raw_request: Request) -> None:
     # VIDEO_STORE and VIDEO_TASKS are process-local, including reads and
     # cancellation. Keep this independent of the temporary diffusion launch
     # restriction: enabling multi-API diffusion alone cannot make jobs shared.
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Asynchronous video jobs")
+    reject_process_local_state_with_multiple_api_workers(raw_request, "Asynchronous video jobs")
 
 
 @router.post(

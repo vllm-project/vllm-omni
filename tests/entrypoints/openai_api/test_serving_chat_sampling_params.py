@@ -1295,3 +1295,57 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params.seed == default.seed
         assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
         assert stage_params is not default
+
+
+def test_diffusion_chat_lora_parsed_once_and_invalid_returns_400(mock_engine_client, mocker: MockerFixture) -> None:
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+
+    from vllm_omni.entrypoints.openai import utils
+
+    defaults = [OmniDiffusionSamplingParams(), OmniDiffusionSamplingParams()]
+    captured: list[OmniDiffusionSamplingParams] = []
+
+    async def generate(**kwargs):
+        captured.extend(kwargs["sampling_params_list"])
+        if False:
+            yield None
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    server._diffusion_engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion"), SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=defaults,
+        generate=generate,
+    )
+    server._extract_diffusion_prompt_and_media = mocker.Mock(return_value=("cat", [], [], []))
+    parse_spy = mocker.spy(utils, "parse_lora_request")
+
+    adapter = {"name": "adapter-a", "path": "/tmp/adapter-a", "scale": 0.4}
+    asyncio.run(
+        server._create_diffusion_chat_completion(
+            ChatCompletionRequest(model="test", messages=[]),
+            normalized_extra_args={},
+            diffusion_request_args={"lora": adapter},
+        )
+    )
+    parse_spy.assert_called_once_with(adapter)
+    assert len(captured) == 2
+    assert captured[0].lora_request.lora_name == "adapter-a"
+    assert captured[1].lora_request.lora_name == "adapter-a"
+    assert captured[0].lora_request is not captured[1].lora_request
+    assert captured[0].lora_scale == captured[1].lora_scale == 0.4
+    assert defaults[0].lora_request is None
+
+    invalid_response = asyncio.run(
+        server._create_diffusion_chat_completion(
+            ChatCompletionRequest(model="test", messages=[]),
+            normalized_extra_args={},
+            diffusion_request_args={"lora": {"name": "missing-path"}},
+        )
+    )
+    assert isinstance(invalid_response, ErrorResponse)
+    assert invalid_response.error.code == 400
+    assert "both name and path" in invalid_response.error.message
+
+    with pytest.raises(ValueError, match="both name and path"):
+        server._prepare_diffusion_image_request(prompt="cat", extra_body={"lora": {"name": "missing-path"}})

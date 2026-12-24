@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Sampling overrides and stage checks shared by video jobs and streaming output."""
 
+from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
@@ -33,7 +34,7 @@ def apply_video_sampling_overrides(request: VideoGenerationRequest, gen_params: 
         gen_params.extra_args["flow_shift"] = request.flow_shift
 
 
-def require_video_stages(stage_configs: list[Any] | None) -> list[Any]:
+def require_video_stages(stage_configs: Sequence[Any] | None) -> Sequence[Any]:
     """Return the video pipeline, including preparatory stages, or raise HTTP 503."""
     if not stage_configs:
         raise HTTPException(
