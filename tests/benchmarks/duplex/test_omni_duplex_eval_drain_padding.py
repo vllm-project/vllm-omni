@@ -68,6 +68,9 @@ class _RecordingClient:
         await asyncio.sleep(0.01)
         self.calls.append(("commit", None))
 
+    def receipt(self, end_us: int, decision: str) -> None:
+        self.events.add({"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": decision})
+
     async def append_silence(self, duration_ms: int) -> None:
         if self.fail_appends:
             raise ConnectionResetError("socket closed")
@@ -287,22 +290,23 @@ async def test_stalled_input_is_bounded_and_the_sample_still_lands(monkeypatch, 
     assert result.output.exists()  # the sample still lands its artifacts
 
 
+async def _wait_for_pads(client, count):
+    while len(client.calls) < count:
+        await asyncio.sleep(0.01)
+
+
 async def test_receipts_bound_silence_while_source_audio_is_queued():
     client = _RecordingClient()
     stop = asyncio.Event()
     task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=3))
     try:
-        await asyncio.sleep(0.15)
+        await asyncio.wait_for(_wait_for_pads(client, 2), timeout=1)
         assert len(client.calls) == 2
-        client.events.events.append(
-            {"type": "input_audio_buffer.unit_done", "audio_end_us": 60_000, "decision": "listen"}
-        )
+        client.receipt(60_000, "listen")
         await asyncio.sleep(0.1)
         assert len(client.calls) == 2
-        client.events.events.append(
-            {"type": "input_audio_buffer.unit_done", "audio_end_us": 79_937, "decision": "speak"}
-        )
-        await asyncio.sleep(0.15)
+        client.receipt(79_937, "speak")
+        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=1)
         assert len(client.calls) == 3
     finally:
         stop.set()
@@ -314,21 +318,15 @@ async def test_receipts_probe_after_dropped_overlap_and_partial_tail(monkeypatch
     client = _RecordingClient()
     stop = asyncio.Event()
     for end in (139_937, 159_937, 179_937):
-        client.events.events.append({"type": "input_audio_buffer.unit_done", "audio_end_us": end, "decision": "listen"})
+        client.receipt(end, "listen")
     task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=10))
 
-    async def wait_for_pads(count):
-        while len(client.calls) < count:
-            await asyncio.sleep(0.01)
-
     try:
-        await asyncio.wait_for(wait_for_pads(3), timeout=2)
+        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=2)
         monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 10)
         for count, end in enumerate((199_937, 219_937, 239_937, 259_937), start=4):
-            client.events.events.append(
-                {"type": "input_audio_buffer.unit_done", "audio_end_us": end, "decision": "speak"}
-            )
-            await asyncio.wait_for(wait_for_pads(count), timeout=1)
+            client.receipt(end, "speak")
+            await asyncio.wait_for(_wait_for_pads(client, count), timeout=1)
         await asyncio.sleep(0.1)
         assert len(client.calls) == 7
     finally:

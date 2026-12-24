@@ -863,11 +863,7 @@ def _has_pending_audio(stats: dict) -> bool:
 async def _collect_turn_stats(
     client, request_ids: set[str], *, wait_for_work: bool, request_deadline: float | None = None
 ) -> dict | None:
-    """Fetch final measurements without extending the response deadline.
-
-    A response may finish while input accepted during speech is still in
-    flight. Keep the last snapshot on timeout; never infer missing work.
-    """
+    """Keep the last available snapshot if queued audio outlives the stats budget."""
     deadline = time.monotonic() + (_QUEUED_AUDIO_STATS_TIMEOUT_S if wait_for_work else _SESSION_STATS_TIMEOUT_S)
     if request_deadline is not None:
         # Reserve the close handshake, cancellation join and forced transport close.
@@ -877,10 +873,11 @@ async def _collect_turn_stats(
     while (remaining := deadline - time.monotonic()) > 0:
         event_id = f"evt_{uuid4().hex}"
         request_ids.add(event_id)
+        send_timeout = min(remaining, _SESSION_STATS_TIMEOUT_S)
         try:
             result = await client.get_session_stats(
-                timeout_s=min(remaining, _SESSION_STATS_TIMEOUT_S) if snapshot is None else remaining,
-                send_timeout_s=min(remaining, _SESSION_STATS_TIMEOUT_S),
+                timeout_s=send_timeout if snapshot is None else remaining,
+                send_timeout_s=send_timeout,
                 event_id=event_id,
             )
         except (TimeoutError, ConnectionError) as exc:
@@ -899,17 +896,9 @@ async def _collect_turn_stats(
 async def _pad_silence_until_stopped(
     client, period_ms: int, stop: asyncio.Event, *, clip_units: int | None = None
 ) -> None:
-    """Keep appending silence so the server keeps stepping while the reply drains.
-
-    The step loop is driven by the frames the client appends, which stop at EOF.
-    The append goes through the client's own ``append_silence`` — the same event
-    shape streaming sends. The server acknowledges every padded unit with a
-    ``response.listen``; the drain deliberately counts only ``_DRAIN_ACTIVITY``
-    so those acknowledgements do not reset the quiet window (see
-    ``_DRAIN_ACTIVITY``). If drains start ending at ``_drain_timeout_s`` after
-    this padding, check what a padded unit produces server-side first.
-    """
+    """Drive the server after EOF. Listen acknowledgements do not reset the drain quiet window."""
     period_ms = max(20, int(period_ms or 0))
+    period_us = period_ms * 1000
     padded = 0
     last_completed_us = 0
     last_progress = time.monotonic()
@@ -917,7 +906,6 @@ async def _pad_silence_until_stopped(
     while not stop.is_set():
         try:
             if clip_units is not None:
-                period_us = period_ms * 1000
                 completed_us = next(
                     (
                         event["audio_end_us"]

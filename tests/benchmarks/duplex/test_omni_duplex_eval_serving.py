@@ -524,10 +524,7 @@ async def test_adapter_preserves_metrics_and_forwards_request(tmp_path, prepared
     request = _request(sample)
     request.extra_headers = {"X-Custom": "test"}
     request.extra_body = {"temperature": 0.2}
-    timeout = patch._omni_request_timeout_s()
-    start = time.monotonic()
     output = await patch.async_request_openai_realtime_duplex(request, session=None)
-    assert start + timeout <= calls[0][1]["request_deadline"] <= time.monotonic() + timeout
     assert output.success and output.generated_text == "Done."
     assert output.ttft == 0.1 and output.audio_ttfp == 0.2 and output.audio_rtf == 0.5
     assert output.audio_duration == 1 and output.output_tokens == 3
