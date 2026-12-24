@@ -12,6 +12,7 @@ serialised through the queue.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import suppress
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -30,6 +31,17 @@ from vllm_omni.diffusion.media import (
     VideoTensorSpec,
     VideoTransportConstraints,
     VideoValueRange,
+)
+from vllm_omni.diffusion.shm_ring import (
+    SHM_RING_IMAGE_KEY,
+    SlotHandle,
+    attach_shm_ring_lease,
+    is_uint8_hwc_image,
+    pack_uint8_to_ring,
+    release_ring_handle,
+    release_shm_ring_array,
+    try_pack_uint8_array_to_ring,
+    unpack_uint8_array_from_ring,
 )
 
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
@@ -194,7 +206,11 @@ def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) ->
 
 
 def _unlink_shm_handle(handle: dict[str, Any]) -> None:
-    """Best-effort removal of a shared-memory segment created during packing."""
+    """Best-effort removal of a shared-memory segment or ring slot created during packing."""
+    if handle.get(SHM_RING_IMAGE_KEY):
+        release_ring_handle(handle)
+        return
+
     from multiprocessing import shared_memory
 
     name = handle.get("name")
@@ -239,6 +255,36 @@ def _allocate_d2h_buffer(tensor: torch.Tensor) -> torch.Tensor:
         return torch.empty(tensor.shape, dtype=tensor.dtype)
 
 
+def _try_pack_uint8_tensor_to_ring(
+    tensor: torch.Tensor,
+    d2h_stream: torch.Stream | None = None,
+    created: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    if tensor.dtype != torch.uint8 or not is_uint8_hwc_image(tuple(tensor.shape), True):
+        return None
+
+    def _write(slot: SlotHandle) -> None:
+        source = tensor.detach()
+        if d2h_stream is not None and source.device.type != "cpu":
+            copied = False
+            try:
+                with d2h_stream:
+                    src = source.contiguous()
+                    copied = True
+                    torch.from_numpy(slot.view).copy_(src, non_blocking=True)
+            finally:
+                if copied:
+                    d2h_stream.synchronize()
+        else:
+            slot.copy_from_array(source.cpu().contiguous().numpy())
+
+    h, w, c = (int(dim) for dim in tensor.shape)
+    handle = pack_uint8_to_ring((h, w, c), int(tensor.nelement()) * int(tensor.element_size()), _write, is_torch=True)
+    if handle is not None and created is not None:
+        created.append(handle)
+    return handle
+
+
 def _tensor_to_shm(
     tensor: torch.Tensor,
     d2h_stream: torch.Stream | None = None,
@@ -257,6 +303,10 @@ def _tensor_to_shm(
     *d2h_stream* after all tensors are packed.
     """
     original_dtype = tensor.dtype
+    if not enable_registered_shm:
+        ring_handle = _try_pack_uint8_tensor_to_ring(tensor, d2h_stream=d2h_stream, created=created)
+        if ring_handle is not None:
+            return ring_handle
     if (
         d2h_stream is not None
         and enable_registered_shm
@@ -343,7 +393,12 @@ def _pack_tensor_if_large(
 
 
 def _ndarray_to_shm(array: np.ndarray, created: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Copy a contiguous NumPy array into POSIX shared memory."""
+    """Copy a contiguous NumPy array into POSIX shared memory (or SHM ring for uint8 HWC images)."""
+    ring_handle = try_pack_uint8_array_to_ring(array, is_torch=False)
+    if ring_handle is not None:
+        if created is not None:
+            created.append(ring_handle)
+        return ring_handle
     handle = _array_to_shm(array)
     handle["__ndarray_shm__"] = True
     if created is not None:
@@ -400,6 +455,11 @@ def _pack_value_if_large(
 
 def _unpack_if_shm_handle(val: object) -> object:
     """Reconstruct tensors from SHM handles, mirroring ``_pack_value_if_large``."""
+    if isinstance(val, dict) and val.get(SHM_RING_IMAGE_KEY):
+        arr = unpack_uint8_array_from_ring(val)
+        if val.get("is_torch"):
+            return attach_shm_ring_lease(torch.from_numpy(arr), arr)
+        return arr
     if isinstance(val, dict) and val.get("__tensor_shm__"):
         return _tensor_from_shm(val)
     if isinstance(val, dict) and val.get("__ndarray_shm__"):
@@ -665,8 +725,24 @@ def _unpack_diffusion_fields(output: DiffusionOutput) -> DiffusionOutput:
     return output
 
 
-def unpack_diffusion_output_shm(output: object) -> object:
-    """Reconstruct tensors from SHM handles in diffusion worker outputs."""
+def _release_ring_handles_in_value(val: object) -> None:
+    if isinstance(val, dict) and val.get(SHM_RING_IMAGE_KEY):
+        with suppress(Exception):
+            release_ring_handle(val)
+        return
+    if isinstance(val, (np.ndarray, torch.Tensor)):
+        with suppress(Exception):
+            release_shm_ring_array(val)
+        return
+    if isinstance(val, dict):
+        for value in val.values():
+            _release_ring_handles_in_value(value)
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            _release_ring_handles_in_value(item)
+
+
+def _unpack_output_shm(output: object) -> object:
     if isinstance(output, DiffusionOutput):
         return _unpack_diffusion_fields(output)
 
@@ -679,7 +755,7 @@ def unpack_diffusion_output_shm(output: object) -> object:
 
     if _is_rpc_result_envelope(output):
         result = output.get("result")
-        output["result"] = unpack_diffusion_output_shm(result)
+        output["result"] = _unpack_output_shm(result)
         return output
 
     result = getattr(output, "result", None)
@@ -689,5 +765,22 @@ def unpack_diffusion_output_shm(output: object) -> object:
     runner_outputs = getattr(output, "runner_outputs", None)
     if isinstance(runner_outputs, list):
         for runner_output in runner_outputs:
-            unpack_diffusion_output_shm(runner_output)
+            _unpack_output_shm(runner_output)
     return output
+
+
+def unpack_diffusion_output_shm(output: object) -> object:
+    """Reconstruct tensors from SHM handles in diffusion worker outputs."""
+    try:
+        return _unpack_output_shm(output)
+    except BaseException:
+        for item in _iter_diffusion_outputs(output):
+            for field in (
+                item.output,
+                item.media,
+                item.trajectory_latents,
+                item.trajectory_timesteps,
+                item.trajectory_log_probs,
+            ):
+                _release_ring_handles_in_value(field)
+        raise

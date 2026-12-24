@@ -21,8 +21,12 @@ LONGEVITY:
 See ``images/README.md`` (utils vs helpers, no overlap).
 """
 
+import asyncio
 import io
 import json
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from http import HTTPStatus
 from numbers import Integral
 from typing import Any
@@ -30,18 +34,30 @@ from typing import Any
 import numpy as np
 import pybase64 as base64
 from fastapi import HTTPException, Request, UploadFile
+from fastapi.responses import StreamingResponse
 from PIL import Image
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
+from vllm_omni.diffusion.shm_ring import release_shm_ring_array
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
+from vllm_omni.entrypoints.openai.image_api_utils import _png_compress_level, _png_pool
+from vllm_omni.entrypoints.openai.images.streaming_png import (
+    as_contiguous_hwc_uint8,
+    async_iter_png_b64_chunks,
+    is_uncompressed_png_eligible,
+    png_b64_encoded_size,
+)
 from vllm_omni.entrypoints.openai.media_input import (
     MAX_IMAGE_INPUT_BYTES,
     decode_base64_media,
     download_media_bytes,
 )
 from vllm_omni.entrypoints.openai.protocol.images import (
+    ImageData,
+    ImageGenerationResponse,
     ImageSegmentationInstance,
+    ResponseFormat,
     SegmentationMaskFormat,
     SegmentationRLE,
 )
@@ -133,35 +149,52 @@ def _update_if_not_none(object: Any, key: str, val: Any) -> None:
         setattr(object, key, val)
 
 
-def _normalize_image(image: Any) -> Any:
-    """Normalize a single image output to a PIL-compatible format."""
+def _normalize_image(image: Any, *, allow_uint8_array: bool = False) -> Any:
+    """Normalize a single image output to a PIL Image (or zero-copy uint8 HWC array when opted in)."""
     if isinstance(image, Image.Image):
         return image
     if not isinstance(image, np.ndarray):
         raise ValueError(f"Unsupported image type: {type(image)}")
     if not np.issubdtype(image.dtype, np.integer) and not np.issubdtype(image.dtype, np.floating):
         raise ValueError(f"Unsupported dtype: {image.dtype}")
-    if isinstance(image, np.ndarray):
-        while image.ndim > 3:
-            image = image[0]
-        if image.min() < 0:
-            if image.min() < -1.01 or image.max() > 1.01:
-                logger.warning(
-                    f"Image float range [{image.min():.2f}, {image.max():.2f}] outside expected [-1, 1]. "
-                    f"Clipping to [-1, 1] before normalization."
-                )
-            image = np.clip(image, -1.0, 1.0) * 0.5 + 0.5
-        elif image.max() > 1.01:
+    while image.ndim > 3:
+        image = image[0]
+    if image.dtype == np.uint8:
+        if allow_uint8_array and is_uncompressed_png_eligible(image):
+            return image
+        src = image[:, :, 0] if image.ndim == 3 and image.shape[2] == 1 else image
+        try:
+            return Image.fromarray(src).copy()
+        finally:
+            release_shm_ring_array(image)
+    if image.min() < 0:
+        if image.min() < -1.01 or image.max() > 1.01:
             logger.warning(
-                f"Image float range [{image.min():.2f}, {image.max():.2f}] outside expected [0, 1]. "
-                f"Clipping to [0, 1] before normalization."
+                f"Image float range [{image.min():.2f}, {image.max():.2f}] outside expected [-1, 1]. "
+                f"Clipping to [-1, 1] before normalization."
             )
-        image = (np.clip(image, 0.0, 1.0) * 255).astype(np.uint8)
-        image = Image.fromarray(image)
-    return image
+        image = np.clip(image, -1.0, 1.0) * 0.5 + 0.5
+    elif image.max() > 1.01:
+        logger.warning(
+            f"Image float range [{image.min():.2f}, {image.max():.2f}] outside expected [0, 1]. "
+            f"Clipping to [0, 1] before normalization."
+        )
+    image = (np.clip(image, 0.0, 1.0) * 255).astype(np.uint8)
+    if image.ndim == 3 and image.shape[2] == 1:
+        image = image[:, :, 0]
+    return Image.fromarray(image)
 
 
-def _extract_images_from_result(result: Any) -> list[Any]:
+def _ensure_pil_images(images: list[Any]) -> list[Image.Image]:
+    try:
+        return [_normalize_image(img) for img in images]
+    except BaseException:
+        for img in images:
+            release_shm_ring_array(img)
+        raise
+
+
+def _extract_images_from_result(result: Any, *, allow_uint8_array: bool = False) -> list[Any]:
     images = []
     if hasattr(result, "images") and result.images:
         images = result.images
@@ -177,15 +210,170 @@ def _extract_images_from_result(result: Any) -> list[Any]:
             flattened.extend(img)
         else:
             flattened.append(img)
-    return [_normalize_image(img) for img in flattened]
+    try:
+        return [_normalize_image(img, allow_uint8_array=allow_uint8_array) for img in flattened]
+    except BaseException:
+        for img in flattened:
+            release_shm_ring_array(img)
+        raise
 
 
 def _generated_size_str(images: list[Any], fallback: str | None) -> str | None:
     """``"WxH"`` of the first generated image, or ``fallback`` when it is unknown."""
-    size = getattr(images[0], "size", None) if images else None
+    if not images:
+        return fallback
+    first = images[0]
+    if isinstance(first, np.ndarray) and first.ndim in (2, 3):
+        return f"{int(first.shape[1])}x{int(first.shape[0])}"
+    size = getattr(first, "size", None)
     if isinstance(size, tuple) and len(size) == 2 and all(isinstance(value, Integral) for value in size):
         return f"{size[0]}x{size[1]}"
     return fallback
+
+
+def build_image_generation_json_parts(
+    *,
+    num_images: int,
+    created: int,
+    output_format: str | None = None,
+    size: str | None = None,
+    cot_output: str | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> list[bytes]:
+    """Split ``ImageGenerationResponse`` JSON around ``b64_json`` slots."""
+    token = uuid.uuid4().hex
+    sentinels = [f"__VLLM_OMNI_B64_{token}_{idx}__" for idx in range(num_images)]
+    response_kwargs: dict[str, Any] = {
+        "created": created,
+        "data": [ImageData(b64_json=sentinel, revised_prompt=None) for sentinel in sentinels],
+        "output_format": output_format,
+        "cot_output": cot_output,
+        "metrics": metrics,
+    }
+    if size is not None:
+        response_kwargs["size"] = size
+    serialized = json.dumps(
+        ImageGenerationResponse(**response_kwargs).model_dump(mode="json"),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    parts: list[bytes] = []
+    remainder = serialized
+    for sentinel in sentinels:
+        head, remainder = remainder.split(sentinel.encode("ascii"), 1)
+        parts.append(head)
+    parts.append(remainder)
+    return parts
+
+
+def _is_streaming_png_eligible(image: Any) -> bool:
+    return not (isinstance(image, Image.Image) and image.info) and is_uncompressed_png_eligible(image)
+
+
+class _RingReleasingStreamingResponse(StreamingResponse):
+    def __init__(self, content: Any, orig_images: list[Any], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._orig_images = orig_images
+
+    async def _cleanup(self) -> None:
+        aclose = getattr(self.body_iterator, "aclose", None)
+        try:
+            if callable(aclose):
+                task = asyncio.ensure_future(aclose())
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except BaseException:
+                        pass
+                task.result()
+        finally:
+            for orig in self._orig_images:
+                release_shm_ring_array(orig)
+
+    async def stream_response(self, send: Any) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            await self._cleanup()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._cleanup()
+
+
+def try_build_streaming_png_response(
+    *,
+    images: list[Any],
+    output_format: str,
+    output_compression: int,
+    response_format: ResponseFormat | str,
+    created: int,
+    size: str | None = None,
+    cot_output: str | None = None,
+    metrics: dict[str, Any] | None = None,
+    use_native: bool | None = None,
+) -> StreamingResponse | None:
+    """Build a chunked ``StreamingResponse`` for uncompressed PNG ``b64_json``, or ``None`` if ineligible."""
+    if (
+        not images
+        or str(getattr(response_format, "value", response_format)).lower() != ResponseFormat.B64_JSON.value
+        or output_format.lower() != "png"
+        or _png_compress_level(output_compression) != 0
+        or not all(_is_streaming_png_eligible(img) for img in images)
+    ):
+        return None
+
+    try:
+        prepared = [(*as_contiguous_hwc_uint8(img), img) for img in images]
+        json_parts = build_image_generation_json_parts(
+            num_images=len(prepared),
+            created=created,
+            output_format=output_format,
+            size=size,
+            cot_output=cot_output,
+            metrics=metrics,
+        )
+        total_bytes = sum(len(part) for part in json_parts) + sum(
+            png_b64_encoded_size(w, h, c) for _, h, w, c, _ in prepared
+        )
+        pool = _png_pool()
+    except BaseException:
+        for img in images:
+            release_shm_ring_array(img)
+        raise
+
+    async def _stream_body() -> AsyncIterator[bytes | memoryview]:
+        try:
+            for idx, (arr, _h, _w, _c, orig) in enumerate(prepared):
+                suffix = json_parts[idx + 1] if idx == len(prepared) - 1 else b""
+                try:
+                    async with aclosing(
+                        async_iter_png_b64_chunks(
+                            arr,
+                            prefix=json_parts[idx],
+                            suffix=suffix,
+                            use_native=use_native,
+                            pool=pool,
+                            copy_chunks=True,
+                        )
+                    ) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                finally:
+                    release_shm_ring_array(orig)
+        finally:
+            for _arr, _h, _w, _c, orig in prepared:
+                release_shm_ring_array(orig)
+
+    return _RingReleasingStreamingResponse(
+        _stream_body(),
+        [orig for _, _, _, _, orig in prepared],
+        media_type="application/json",
+        headers={"Content-Length": str(total_bytes)},
+    )
 
 
 async def _load_input_images(
