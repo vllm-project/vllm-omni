@@ -268,7 +268,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # Thinker reuses native KV only. The Talker reads reply rows, which a
         # new request's hit never covers, and llm2tts takes them from the row
         # ledger.
-        self.supports_mrv2_prefix_cache_outputs = caches_turn_outputs(vllm_config)
+        self.supports_prefix_cache_outputs = caches_turn_outputs(vllm_config)
         # The Thinker's row ledger needs real token identities even when
         # embeddings are supplied, including during CUDA graph capture/replay.
         self.requires_raw_input_tokens = self.model_stage == "llm"

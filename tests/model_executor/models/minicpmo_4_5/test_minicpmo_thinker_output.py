@@ -113,7 +113,7 @@ def test_mrv2_thinker_output_cache_requires_explicit_turn_mode(mocker, session):
     model = _model(mocker, session=session)
     runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
     runner._snapshot_prefix_cache_model_policy(model)
-    assert model.supports_mrv2_prefix_cache_outputs is (session == "turn")
+    assert model.supports_prefix_cache_outputs is (session == "turn")
     assert runner._omni_cache_policy.native_kv_cache_only is (session != "turn")
 
 
@@ -126,7 +126,7 @@ def test_mrv2_thinker_with_a_draft_reuses_native_kv_instead_of_being_refused(moc
     model = _model(mocker, speculative_config=speculative_config)
     runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
     runner._snapshot_prefix_cache_model_policy(model)
-    assert model.supports_mrv2_prefix_cache_outputs is not drafts
+    assert model.supports_prefix_cache_outputs is not drafts
     assert runner._omni_cache_policy.native_kv_cache_only is drafts
 
     def build(spec):
@@ -177,7 +177,7 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
     from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
     from tests.worker.test_omni_ar_model_runner import _async_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
-    from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
+    from vllm_omni.core.prefix_cache.group_view import BlockLedgerGroupView
     from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
     from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
@@ -195,7 +195,7 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
     runner.is_pooling_model = False
     runner.vllm_config = SimpleNamespace(model_config=SimpleNamespace(engine_output_type="latent"))
     runner._prefix_cache_adapter = PrefixCacheSchedulerAdapter(track_requests=True)
-    runner._prefix_cache_group_view = MRv2FullAttentionGroupView(runner._prefix_cache_adapter, 4)
+    runner._prefix_cache_group_view = BlockLedgerGroupView(runner._prefix_cache_adapter, 4)
     cache = OmniPrefixCacheManager(PrefixCacheConfig(num_blocks=16, block_size=4), eager=True)
     cache.register_policy(runner._omni_cache_policy)
     runner.omni_prefix_cache = cache
@@ -217,7 +217,7 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
             req_states=None,
             model_intermediate_buffer=None,
         )
-        rewrite = runner._prefix_cache_save_mrv2(batch, output.text_hidden_states, output.multimodal_outputs)
+        rewrite = runner._prefix_cache_save_outputs(batch, output.text_hidden_states, output.multimodal_outputs)
         return batch, output, rewrite
 
     try:

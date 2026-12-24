@@ -56,7 +56,7 @@ from vllm_omni.worker.model_states.intermediate_buffer import (
 )
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
-from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
+from vllm_omni.worker.prefix_cache import StageOutputPrefixCacheMixin
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 from vllm_omni.worker.sampling_utils import sanitize_sampling_params_min_tokens_stop_ids
 from vllm_omni.worker.warmup import is_warmup_request
@@ -108,7 +108,7 @@ def _supports_full_graph_aux_outputs(model: Any) -> bool:
     return _needs_capture_tensor_unwrap(model) and bool(getattr(model, "supports_mrv2_full_graph_aux_outputs", False))
 
 
-class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
+class OmniGPUModelRunner(StageOutputPrefixCacheMixin, GPUModelRunner):
     """Thin layer over v2 ``GPUModelRunner`` for Omni lifecycle hooks."""
 
     supports_mm_inputs: bool

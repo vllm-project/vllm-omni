@@ -354,7 +354,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.publishes_sampled_embeddings = self.is_staged_run and vllm_config.speculative_config is None
             # MRv2: every Thinker output row is on the token axis before
             # sampling, so prefix-cache hits can be merged from cached rows.
-            self.supports_mrv2_prefix_cache_outputs = True
+            self.supports_prefix_cache_outputs = True
             # Initialize thinker model (multimodal processing + text generation)
             # Create a new vllm_config with thinker_config as the hf_config
             thinker_vllm_config = vllm_config.with_hf_config(

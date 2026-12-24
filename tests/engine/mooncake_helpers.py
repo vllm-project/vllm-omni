@@ -40,13 +40,13 @@ class AuditedGPUARWorker(GPUARWorker):
     def init_device(self):
         import vllm_omni.model_executor.stage_input_processors.qwen3_omni as qwen_handoff
         from vllm_omni.distributed.kv_transfer.mooncake.connector import OmniMooncakeStoreConnector
-        from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
+        from vllm_omni.worker.prefix_cache import StageOutputPrefixCacheMixin
 
         directory = Path(os.environ[AUDIT_ENV])
         capture_step = OmniMooncakeStoreConnector.capture_step
         read_blocks = OmniMooncakeStoreConnector._read_hs_blocks
         merge_rows = qwen_handoff._merge_talker_prefill_rows
-        save_local = MRv2PrefixCacheMixin._prefix_cache_save_mrv2
+        save_local = StageOutputPrefixCacheMixin._prefix_cache_save_outputs
 
         def audited_read(connector, attempt, tokens):
             if (directory / FAIL_HS_READ).exists():
@@ -119,6 +119,6 @@ class AuditedGPUARWorker(GPUARWorker):
 
         OmniMooncakeStoreConnector.capture_step = audited_capture
         OmniMooncakeStoreConnector._read_hs_blocks = audited_read
-        setattr(MRv2PrefixCacheMixin, "_prefix_cache_save_mrv2", audited_local)
+        setattr(StageOutputPrefixCacheMixin, "_prefix_cache_save_outputs", audited_local)
         qwen_handoff._merge_talker_prefill_rows = audited_merge
         super().init_device()

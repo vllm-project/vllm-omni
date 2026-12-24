@@ -79,7 +79,11 @@ def test_cache_construction_registers_snapshot_policy_before_first_step(monkeypa
     _patch_pp(monkeypatch, is_last=True)
     r = _Runner()
     r._snapshot_prefix_cache_model_policy(
-        SimpleNamespace(requires_full_prefix_cached_hidden_states=True, deferred_prefix_cache_mm_keys=("k",))
+        SimpleNamespace(
+            supports_prefix_cache_outputs=True,
+            requires_full_prefix_cached_hidden_states=True,
+            deferred_prefix_cache_mm_keys=("k",),
+        )
     )
     r._build_omni_prefix_cache(_cfg())
     try:
@@ -92,7 +96,7 @@ def test_cache_construction_registers_snapshot_policy_before_first_step(monkeypa
 
 
 def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
-    """The default adapter and MRv2FullAttentionGroupView must work together."""
+    """The default adapter and BlockLedgerGroupView must work together."""
     import numpy as np
 
     _patch_pp(monkeypatch, is_last=True)
@@ -134,7 +138,7 @@ def test_decode_batching_requires_opt_in_and_plain_policy(monkeypatch, enabled, 
     _patch_pp(monkeypatch, is_last=True)
     runner = _Runner()
     runner._prefix_cache_coalesce_decode = enabled
-    runner._snapshot_prefix_cache_model_policy(SimpleNamespace(**model_attrs))
+    runner._snapshot_prefix_cache_model_policy(SimpleNamespace(supports_prefix_cache_outputs=True, **model_attrs))
     runner._build_omni_prefix_cache(_cfg())
     try:
         assert (runner._prefix_cache_decode_cfg is not None) == expected
@@ -146,7 +150,9 @@ def test_decode_batching_requires_opt_in_and_plain_policy(monkeypatch, enabled, 
 
 def test_default_policy_isolated_per_instance():
     a, b = _Runner(), _Runner()
-    a._snapshot_prefix_cache_model_policy(SimpleNamespace(requires_full_prefix_cached_hidden_states=False))
+    a._snapshot_prefix_cache_model_policy(
+        SimpleNamespace(supports_prefix_cache_outputs=True, requires_full_prefix_cached_hidden_states=False)
+    )
     assert a._omni_cache_policy.needs_full_hidden_states is False
     assert b._omni_cache_policy.needs_full_hidden_states is True  # class default untouched
     assert PrefixCacheRunnerMixin._omni_cache_policy.needs_full_hidden_states is True
@@ -510,7 +516,11 @@ def test_key_change_flushes_old_rows_before_parking_new_keys(decode_runners):
 
 def test_native_only_snapshot_is_explicit_and_immutable():
     a, b = _Runner(), _Runner()
-    model = SimpleNamespace(requires_full_prefix_cached_hidden_states=False, uses_native_kv_cache_only=True)
+    model = SimpleNamespace(
+        supports_prefix_cache_outputs=True,
+        requires_full_prefix_cached_hidden_states=False,
+        uses_native_kv_cache_only=True,
+    )
     a._snapshot_prefix_cache_model_policy(model)
     model.uses_native_kv_cache_only = False
     assert a._omni_cache_policy.native_kv_cache_only is True

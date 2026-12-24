@@ -24,7 +24,7 @@ from vllm_omni.core.prefix_cache.adapter import (
     PrefixCacheWrite,
     PrefixCacheWriteLayout,
 )
-from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
+from vllm_omni.core.prefix_cache.group_view import BlockLedgerGroupView
 from vllm_omni.core.prefix_cache.interface import (
     ModelCachePolicy,
     PrefixCacheConfig,
@@ -55,7 +55,7 @@ class PrefixCacheRunnerMixin:
     # attributes every step. The same object is registered on the manager.
     _omni_cache_policy: ModelCachePolicy = ModelCachePolicy()
     _prefix_cache_adapter: PrefixCacheSchedulerAdapter | None = None
-    _prefix_cache_group_view: MRv2FullAttentionGroupView | None = None
+    _prefix_cache_group_view: BlockLedgerGroupView | None = None
     _prefix_cache_step: PrefixCacheStep | None = None
     _prefix_cache_coalesce_decode = False
     _prefix_cache_coalesce_mm_only = False
@@ -68,7 +68,7 @@ class PrefixCacheRunnerMixin:
 
     def _snapshot_prefix_cache_model_policy(self, model) -> None:
         """Freeze the model's cache policy at load_model."""
-        self._omni_cache_policy = ModelCachePolicy.from_model(model)
+        self._omni_cache_policy = ModelCachePolicy.for_stage(model)
 
     def _model_mm_outputs_written_in_sample(self) -> bool:
         """True when the step snapshot cannot hold the model's mm outputs.
@@ -91,7 +91,7 @@ class PrefixCacheRunnerMixin:
         if not get_pp_group().is_last_rank:
             return
         adapter = PrefixCacheSchedulerAdapter(track_requests=True)
-        view = MRv2FullAttentionGroupView(adapter, cfg.block_size)
+        view = BlockLedgerGroupView(adapter, cfg.block_size)
         manager = OmniPrefixCacheManager(cfg)
         manager.register_policy(self._omni_cache_policy)
         self.omni_prefix_cache = manager

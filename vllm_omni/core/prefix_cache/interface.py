@@ -182,6 +182,16 @@ class ModelCachePolicy:
         return is_hidden_key(key) or key in self.deferred_keys
 
     @classmethod
+    def for_stage(cls, model: object) -> "ModelCachePolicy":
+        """Only stages with mergeable, token-aligned outputs can replay them."""
+        enabled = getattr(model, "supports_prefix_cache_outputs", None)
+        if enabled is None:
+            enabled = getattr(model, "supports_mrv2_prefix_cache_outputs", False)
+        if not enabled:
+            return cls(needs_full_hidden_states=False, native_kv_cache_only=True)
+        return cls.from_model(model)
+
+    @classmethod
     def from_model(cls, model: Any) -> "ModelCachePolicy":
         """Shim over legacy per-model attributes (deprecation window)."""
         deferred = frozenset(getattr(model, "deferred_prefix_cache_mm_keys", ()) or ())

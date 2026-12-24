@@ -418,7 +418,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # The raw forward cannot publish this state: make_omni_output()
             # above creates the current feedback frame.
             self.model_state.run_postprocess(text_hidden, input_batch, multimodal_outputs)
-        prefix_cache_rewrite = self._prefix_cache_save_mrv2(input_batch, text_hidden, multimodal_outputs)
+        prefix_cache_rewrite = self._prefix_cache_save_outputs(input_batch, text_hidden, multimodal_outputs)
         mooncake_rewrite = snapshot_mooncake_output(self, input_batch)
 
         uses_scheduler_speculative_payload = self._uses_scheduler_speculative_payload()
