@@ -29,7 +29,8 @@ def test_retention_selects_whole_packed_expert_buffers():
         offload.select_experts(tensors.items(), 32)
 
 
-def test_uploader_waits_before_reusing_pinned_slot(monkeypatch):
+@pytest.fixture
+def cpu_uploader(monkeypatch):
     events = []
 
     class Event:
@@ -51,7 +52,46 @@ def test_uploader_waits_before_reusing_pinned_slot(monkeypatch):
     monkeypatch.setattr(torch, "Event", Event)
     empty = torch.empty
     monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kwargs: empty(*args, **kwargs))
-    copy = offload._Upload(torch.device("cpu"))
+    return offload._Upload(torch.device("cpu")), events
+
+
+def test_uploader_waits_before_reusing_pinned_slot(cpu_uploader):
+    copy, events = cpu_uploader
     data = torch.arange(11, dtype=torch.float32)
     assert torch.equal(copy(data), data)
     assert events == ["record", "record", "wait", "record", "wait", "record"]
+
+
+def test_retain_uploaded_expert_rank_slice(tmp_path, cpu_uploader):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.pro_offload import OfflineStageCache
+    from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
+
+    def model():
+        root = layer = torch.nn.Module()
+        for key in "block.x_mlp.experts.linear_fc1".split("."):
+            child = torch.nn.Module()
+            layer.add_module(key, child)
+            layer = child
+        layer.tp_partition = "column"
+        layer.register_buffer("weight", torch.empty(4, 8, dtype=torch.uint8))
+        return root
+
+    name = "block.x_mlp.experts.linear_fc1.weight"
+    data = torch.arange(128, dtype=torch.uint8).view(4, 4, 8)
+    path = tmp_path / "expert.safetensors"
+    save_file({name: data}, path)
+    cache = OfflineStageCache()
+    first = model()
+    load_weights(first, path, tp_rank=2, tp_size=4, resident_buffers=cache.experts)
+    # Use the staged copy path on CPU, preserving the load -> upload -> retain order.
+    transfer, _ = cpu_uploader
+    first._apply(transfer)
+    cache.retain_experts(first)
+    saved = cache.experts[name]
+    assert saved.untyped_storage().nbytes() == data[2].nbytes
+    assert torch.equal(saved, data[2])
+    second = model()
+    load_weights(second, path, tp_rank=2, tp_size=4, resident_buffers=cache.experts)
+    assert second.get_buffer(name).data_ptr() == saved.data_ptr()

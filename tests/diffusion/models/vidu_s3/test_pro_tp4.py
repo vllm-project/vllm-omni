@@ -70,6 +70,14 @@ def _moe(rank, group, cpu_group):
         side = (audio.split(counts)[rank], counts, project) if overlap else None
         return split_experts(experts, group, x, weights, indices, cpu_group=cpu_group, audio=side)
 
+    def retry(overlap):
+        local, partial = run(overlap)
+        assert torch.equal(local, reference.chunk(4)[rank])
+        if overlap:
+            assert torch.equal(partial, audio + rank)
+        else:
+            assert partial is None
+
     def fail_padding(*args, **kwargs):
         raise torch.OutOfMemoryError("audio padding failed")
 
@@ -81,7 +89,7 @@ def _moe(rank, group, cpu_group):
             error, match="audio padding failed" if rank == 2 else "gather preparation failed on another"
         ):
             run(True)
-    dist.barrier(group=group)
+    retry(True)
 
     for overlap in (False, True):
         stages: list[tuple[int | str, str]] = [(1, "first MoE batch"), (2, "second MoE batch")]
@@ -91,14 +99,7 @@ def _moe(rank, group, cpu_group):
             message = "audio projection failed" if failure == "project" else "expert batch failed"
             with pytest.raises(error, match=message if rank == 2 else f"{stage} failed on another TP rank"):
                 run(overlap, failure)
-            dist.barrier(group=group)
-
-        local, partial = run(overlap)
-        assert torch.equal(local, reference.chunk(4)[rank])
-        if overlap:
-            assert torch.equal(partial, audio + rank)
-        else:
-            assert partial is None
+            retry(overlap)
 
 
 @torch.no_grad()
