@@ -7,7 +7,6 @@ and route bodies that have not yet moved to endpoint-owned modules."""
 
 import asyncio
 import copy
-import dataclasses
 import json
 import multiprocessing
 import multiprocessing.forkserver as forkserver
@@ -257,17 +256,37 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic import router as positronic_router
 from vllm_omni.entrypoints.serve import weight_transfer_api
-from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
-from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
-from vllm_omni.entrypoints.serve.profile.utils import (
-    _should_enable_profiler_endpoints,
-    raise_for_profile_rpc_failures,
-    resolve_profile_stage_ids,
+from vllm_omni.entrypoints.serve.omni_control.api_router import (
+    omni_sleep as omni_sleep,
 )
+from vllm_omni.entrypoints.serve.omni_control.api_router import (
+    omni_wakeup as omni_wakeup,
+)
+from vllm_omni.entrypoints.serve.omni_control.api_router import (
+    router as omni_control_router,
+)
+from vllm_omni.entrypoints.serve.omni_control.protocol import (
+    OmniSleepRequest as OmniSleepRequest,
+)
+from vllm_omni.entrypoints.serve.omni_control.protocol import (
+    OmniWakeupRequest as OmniWakeupRequest,
+)
+from vllm_omni.entrypoints.serve.profile.api_router import (
+    router as profiler_router,
+)
+from vllm_omni.entrypoints.serve.profile.api_router import (
+    start_profile as start_profile,
+)
+from vllm_omni.entrypoints.serve.profile.api_router import (
+    stop_profile as stop_profile,
+)
+from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest as ProfileRequest
+from vllm_omni.entrypoints.serve.profile.utils import _should_enable_profiler_endpoints
 from vllm_omni.entrypoints.serve.utils.errors import (
     _create_engine_error_json_response,
     _register_omni_exception_handlers,
 )
+from vllm_omni.entrypoints.serve.utils.guards import _reject_process_local_state_with_multiple_api_workers
 from vllm_omni.entrypoints.serve.utils.routes import (
     _remove_route_from_router,
     remove_route_from_app,
@@ -283,9 +302,6 @@ router = APIRouter()
 router.include_router(positronic_router)
 
 VIDEO_ABORT_TIMEOUT_S = ABORT_TIMEOUT_S
-
-profiler_router = APIRouter()
-
 
 # Server entry points
 
@@ -1907,24 +1923,6 @@ def _resolve_api_server_count(args: Namespace, client_config: OmniClientConfig |
     return actual
 
 
-def _reject_process_local_state_with_multiple_api_workers(raw_request: Request, operation: str) -> None:
-    """Reject access to frontend state that is not shared across API workers."""
-    api_server_count = getattr(raw_request.app.state, "api_server_count", None)
-    if type(api_server_count) is not int or api_server_count < 1:
-        raise HTTPException(
-            status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-            detail="API worker topology is not initialized.",
-        )
-    if api_server_count > 1:
-        raise HTTPException(
-            status_code=HTTPStatus.CONFLICT.value,
-            detail=(
-                f"{operation} is not supported with --api-server-count > 1 because "
-                "the operation uses process-local frontend state"
-            ),
-        )
-
-
 async def _require_single_api_video_store(raw_request: Request) -> None:
     # VIDEO_STORE and VIDEO_TASKS are process-local, including reads and
     # cancellation. Keep this independent of the temporary diffusion launch
@@ -2972,16 +2970,11 @@ async def edit_images(
             gen_params.width_not_provided = size_was_auto
             gen_params.height_not_provided = size_was_auto
 
-            # 3.4 Add optional parameters ONLY if provided
             _update_if_not_none(gen_params, "num_inference_steps", num_inference_steps)
             _update_if_not_none(gen_params, "guidance_scale", guidance_scale)
             _update_if_not_none(gen_params, "guidance_scale_2", guidance_scale_2)
             _update_if_not_none(gen_params, "strength", strength)
             _update_if_not_none(gen_params, "true_cfg_scale", true_cfg_scale)
-            # If seed is not provided, generate a random one to ensure
-            # a proper generator is initialized in the backend.
-            # This fixes issues where using the default global generator
-            # might produce blurry images in some environments.
             if seed is not None:
                 gen_params.seed = seed
             elif gen_params.seed is None:
@@ -3773,118 +3766,7 @@ async def download_video(video_id: str, variant: Literal["video", "lidar"] = "vi
     return FileResponse(path=file_handle.path, media_type=media_type, filename=file_name)
 
 
-@profiler_router.post("/start_profile")
-async def start_profile(raw_request: Request, request: ProfileRequest | None = None):
-    """Start profiling for the engine.
-
-    Args:
-        request: Optional request body with stages to profile.
-            - stages: List of stage IDs to profile. Defaults to configured stages.
-
-    Example:
-        POST /start_profile
-        {"stages": [0, 1]}  # Profile only stages 0 and 1
-    """
-    try:
-        engine_client = raw_request.app.state.engine_client
-        stages = resolve_profile_stage_ids(
-            getattr(engine_client, "stage_configs", None), request.stages if request else None
-        )
-        logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
-        # Forward only supplied per-session overrides. AsyncOmni.start_profile
-        # already accepts these; a stages-only body stays a stages-only call.
-        profile_kwargs: dict[str, Any] = {}
-        if request is not None:
-            if request.profile_prefix is not None:
-                profile_kwargs["profile_prefix"] = request.profile_prefix
-            if request.delay_iterations is not None:
-                profile_kwargs["delay_iterations"] = request.delay_iterations
-            if request.max_iterations is not None:
-                profile_kwargs["max_iterations"] = request.max_iterations
-            if request.profiler_kwargs is not None:
-                profile_kwargs["profiler_kwargs"] = request.profiler_kwargs
-        results = await engine_client.start_profile(stages=stages, **profile_kwargs)
-        raise_for_profile_rpc_failures(results)
-        logger.info("Profiler started.")
-        return JSONResponse(content={"status": "SUCCESS"})
-    except Exception as e:
-        logger.exception("Failed to start profiler: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to start profiler: {str(e)}"
-        )
-
-
-@profiler_router.post("/stop_profile")
-async def stop_profile(raw_request: Request, request: ProfileRequest | None = None):
-    """Stop profiling for the engine.
-
-    Args:
-        request: Optional request body with stages to stop profiling.
-            - stages: List of stage IDs to stop profiling. Defaults to configured stages.
-
-    Example:
-        POST /stop_profile
-        {"stages": [0, 1]}  # Stop profiling only stages 0 and 1
-    """
-    try:
-        engine_client = raw_request.app.state.engine_client
-        stages = resolve_profile_stage_ids(
-            getattr(engine_client, "stage_configs", None), request.stages if request else None
-        )
-        logger.info("Stopping profiler for stages: %s", stages if stages is not None else "all")
-        results = await engine_client.stop_profile(stages=stages)
-        raise_for_profile_rpc_failures(results)
-        logger.info("Profiler stopped.")
-        return JSONResponse(content={"status": "SUCCESS"})
-    except Exception as e:
-        logger.exception("Failed to stop profiler: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to stop profiler: {str(e)}"
-        )
-
-
-@router.post("/v1/omni/sleep")
-async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Sleep")
-    engine_client = raw_request.app.state.engine_client
-    if not hasattr(engine_client, "sleep"):
-        raise HTTPException(status_code=501, detail="Engine does not support sleep")
-    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
-        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
-    try:
-        acks = await engine_client.sleep(stage_ids=request.stage_ids, level=request.level)
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
-    except RuntimeError as e:
-        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to sleep: {e}") from e
-    return {
-        "status": "SUCCESS",
-        "acks": [dataclasses.asdict(a) if dataclasses.is_dataclass(a) and not isinstance(a, type) else a for a in acks],
-    }
-
-
-@router.post("/v1/omni/wakeup")
-async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
-    _reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
-    engine_client = raw_request.app.state.engine_client
-    if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
-        raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
-    if not hasattr(engine_client, "wake_up") or not hasattr(engine_client, "is_sleeping"):
-        raise HTTPException(status_code=501, detail="Engine does not support wake_up")
-    try:
-        if not await engine_client.is_sleeping(stage_ids=request.stage_ids):
-            return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
-        acks = await engine_client.wake_up(stage_ids=request.stage_ids)
-    except NotImplementedError:
-        raise
-    except ValueError as e:
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
-    except RuntimeError as e:
-        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to wake up: {e}") from e
-    return {
-        "status": "SUCCESS",
-        "acks": [dataclasses.asdict(a) if dataclasses.is_dataclass(a) and not isinstance(a, type) else a for a in acks],
-    }
+router.include_router(omni_control_router)
 
 
 if __name__ == "__main__":

@@ -306,11 +306,6 @@ def test_sleep_then_wakeup_roundtrip(sleep_capable_engine):
     sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
-# ---------------------------------------------------------------------------
-# Pure diffusion control routes
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def pure_diffusion_engine(mocker):
     engine = mocker.MagicMock()
