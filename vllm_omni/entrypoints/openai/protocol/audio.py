@@ -322,6 +322,10 @@ class OpenAICreateSpeechRequest(BaseModel):
             if number < 0 or (name == "repetition_penalty" and number == 0):
                 raise ValueError(message)
         top_k = values.get("top_k")
+        if isinstance(values.get("top_p"), bool):
+            raise ValueError("extra_params.top_p must be a finite number in (0, 1]")
+        if isinstance(top_k, bool):
+            raise ValueError("extra_params.top_k must be an integer")
         if isinstance(top_k, int) and not isinstance(top_k, bool) and not _INT64_MIN <= top_k <= _INT64_MAX:
             raise ValueError("extra_params.top_k must be a signed 64-bit integer")
         # Canonicalize both public spellings before adapter validation so a
