@@ -15,6 +15,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
 from vllm_omni.diffusion.hooks.base import HookRegistry
 from vllm_omni.diffusion.hooks.sequence_parallel import SequenceParallelSplitHook, apply_sequence_parallel
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion, pytest.mark.parallel]
 
@@ -90,7 +91,13 @@ def test_cosmos3_real_sp_hook_releases_full_embedding(parallel_state, sequence_l
 
 @pytest.mark.parametrize("clone_shard", [False, True])
 @pytest.mark.parametrize("world_size", [1, 4])
-def test_shard_storage_policy_is_opt_in_and_skips_single_rank(parallel_state, clone_shard, world_size):
+def test_shard_storage_policy_is_opt_in_and_skips_single_rank(parallel_state, monkeypatch, clone_shard, world_size):
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "supports_strided_sp_shards",
+        classmethod(lambda cls: True),
+        raising=False,
+    )
     parallel_state(size=world_size, rank=0)
     hook = SequenceParallelSplitHook({}, SequenceParallelConfig(ulysses_degree=4))
     tensor = torch.arange(128).reshape(1, 16, 8)
