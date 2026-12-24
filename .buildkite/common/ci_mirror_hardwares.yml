@@ -24,9 +24,6 @@
 #   a5_npu_2    — ascend-a5, resource_class npu-2
 #   310p_npu_1  — ascend-310p, resource_class npu-1
 #
-# B200 follows the ci-infra b200_plugin_template. The isolated pool requires
-# per-job volumes and a dedicated service account.
-#
 # The ``l4_*`` presets run on the EKS ``l4-k8s`` queue (agent-stack-k8s),
 # packed onto g6.12xlarge L4 nodes (``vllm.ci/gpu-pool=l4x4``). GPU / CPU /
 # memory / shm requests scale with card count (1 GPU = 10 CPU / 40Gi / 24Gi shm).
