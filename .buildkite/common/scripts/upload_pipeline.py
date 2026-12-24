@@ -996,17 +996,12 @@ def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
 
 
 def _ready_declaration(body: str, platform: str, head: str) -> str | None:
-    """Accept one declaration per line, ignoring comments that also contain prose."""
-    selector = None
-    for line in body.splitlines():
-        if not line.strip():
-            continue
+    """Return the last standalone declaration for this platform and PR head."""
+    for line in reversed(body.splitlines()):
         match = re.fullmatch(r"ci-(cuda|npu)[ \t]+([0-9a-fA-F]{40})[ \t]+(.+)", line.strip())
-        if not match:
-            return None
-        if match[1] == platform and match[2].lower() == head:
-            selector = match[3]
-    return selector
+        if match and match[1] == platform and match[2].lower() == head:
+            return match[3]
+    return None
 
 
 def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:

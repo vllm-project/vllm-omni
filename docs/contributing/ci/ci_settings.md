@@ -54,8 +54,10 @@ uploader itself requires a trusted bootstrap outside the PR.
 
 To choose the Ready tests for subsequent builds, post one declaration per line
 in the PR conversation. CUDA and NPU declarations can share a comment or use
-separate comments. Keep explanatory text in a separate comment. Use the full
-PR head SHA even when Buildkite checks out a temporary merge commit.
+separate comments. Review headings and explanations can appear on other lines.
+Only standalone declaration lines count. Inline mentions and Markdown blockquotes
+are ignored. If multiple lines match the same platform and commit, the last one
+wins. Use the full PR head SHA even when Buildkite checks out a temporary merge commit.
 
 ```text
 ci-cuda 0123456789abcdef0123456789abcdef01234567 Simple Test | Diffusion · Cache Test

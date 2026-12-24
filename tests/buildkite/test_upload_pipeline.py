@@ -375,7 +375,11 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     author = {"id": 101 if platform == "cuda" else 202}
     comments = [
         {"user": author, "body": f"ci-{platform} {selected_head} earlier-selection"},
-        {"user": author, "author_association": "NONE", "body": f"ci-{platform} {selected_head} {selectors}"},
+        {
+            "user": author,
+            "author_association": "NONE",
+            "body": f"Recommended CI\nci-{platform} {selected_head} {selectors}\nReview tier and CI rationale",
+        },
         {"user": author, "body": f"ci-{other_platform} {head} ignored"},
         {"user": author, "body": f"/ci-{platform} {head} ignored"},
         {"user": {"id": 303}, "author_association": "OWNER", "body": f"ci-{platform} {head} untrusted"},
@@ -437,12 +441,18 @@ def test_ready_declarations_share_one_comment_for_pr_head(monkeypatch, merge_che
         payload["pull_request"] = {"number": 123, "head": {"sha": head}}
     else:
         payload["issue"] = {"number": 123}
-    cuda = "Simple Test | Diffusion · Cache Test"
-    npu = "ready-platforms-test | ready-npu-ipc-weight-sharing"
+    cuda = "Simple Test | Omni · MiniCPM-o 4.5 Online Test"
+    npu = "Omni · MiniCPM-o 4.5 Test"
+    review = (
+        "Advisory score: 100/100\r\n\r\nReview Tier: T2 · Domain expert\r\n\r\nRecommended CI\r\n"
+        f"ci-cuda {head} earlier-selection\r\nci-cuda {head} {cuda}\r\nci-npu {head} {npu}\r\n"
+        "Review tier and CI rationale"
+    )
     comments = [
-        {"user": {"id": 101}, "body": f"ci-cuda {head} {cuda}\r\nci-npu {head} {npu}"},
+        {"user": {"id": 101}, "body": review},
         {"user": {"id": 101}, "body": f"ci-cuda {merge} wrong-commit"},
-        {"user": {"id": 101}, "body": f"Example:\nci-npu {head} ignored"},
+        {"user": {"id": 101}, "body": f"ci-npu {head[:7]} short-sha"},
+        {"user": {"id": 101}, "body": f"Example: ci-npu {head} inline\n> ci-cuda {head} quoted"},
         {"user": {"id": 303}, "body": f"ci-cuda {head} ignored\nci-npu {head} ignored"},
     ]
     monkeypatch.setattr(upload_pipeline, "urlopen", lambda request, timeout: StringIO(json.dumps(comments)))
