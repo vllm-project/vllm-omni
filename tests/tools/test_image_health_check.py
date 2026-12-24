@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Unit tests for tools/image_health_check.py.
+
+Fixture-based: fake site-packages trees are built in tmpdir and every
+subprocess call is injected, so the suite needs no NPU, no network and
+no vllm/vllm_omni install. Run with:
+
+    python3 -m pytest tests/tools/test_image_health_check.py -v
+"""
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "tools" / "image_health_check.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("image_health_check", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["image_health_check"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ihc = _load()
+
+
+def _sitepackages(tmp_path):
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    return sp
+
+
+def _finder_editable(sp, target):
+    """PEP 660 finder-style editable: pth does `import __editable___X_finder`."""
+    mod = "__editable___demo_1_0_finder"
+    (sp / ("__editable__.demo-1.0.pth")).write_text(
+        "import %s; %s.install()\n" % (mod, mod)
+    )
+    (sp / (mod + ".py")).write_text(
+        "MAPPING: dict[str, str] = {'demo': '%s'}\n" % target
+    )
+
+
+# ---- editable survival -------------------------------------------------------
+
+
+def test_editables_dangling_missing_fails(tmp_path):
+    sp = _sitepackages(tmp_path)
+    (sp / "__editable__.demo-1.0.pth").write_text("/nonexistent/demo-src\n")
+    r = ihc.check_editables(sp)
+    assert not r.ok and r.hard
+    assert "(missing)" in r.detail
+
+
+def test_editables_empty_dir_fails(tmp_path):
+    sp = _sitepackages(tmp_path)
+    target = tmp_path / "empty-src"
+    target.mkdir()
+    (sp / "__editable__.demo-1.0.pth").write_text(str(target) + "\n")
+    r = ihc.check_editables(sp)
+    assert not r.ok and r.hard
+    assert "(no .py files)" in r.detail
+
+
+def test_editables_relative_pth_resolves_against_site(tmp_path):
+    # Relative .pth entries are relative to site-packages, not the CWD.
+    sp = _sitepackages(tmp_path)
+    src = sp / "demo-src"
+    src.mkdir()
+    (src / "demo.py").write_text("X = 1\n")
+    (sp / "__editable__.demo-1.0.pth").write_text("demo-src\n")
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "1 editable target(s) alive" in r.detail
+
+
+def test_editables_finder_alive_passes(tmp_path):
+    # The vllm/vllm_ascend/vllm_omni editables in the real images are
+    # finder-style (PEP 660), not plain path lines.
+    sp = _sitepackages(tmp_path)
+    src = tmp_path / "demo-src"
+    src.mkdir()
+    (src / "demo.py").write_text("X = 1\n")
+    _finder_editable(sp, str(src))
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "1 editable target(s) alive" in r.detail
+
+
+def test_editables_finder_missing_fails(tmp_path):
+    sp = _sitepackages(tmp_path)
+    _finder_editable(sp, str(tmp_path / "src"))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "demo.py").write_text("X = 1\n")
+    (sp / "__editable___demo_1_0_finder.py").unlink()
+    r = ihc.check_editables(sp)
+    assert not r.ok and r.hard
+    assert "(finder module missing)" in r.detail
+
+
+def test_editables_wheel_install_ignored(tmp_path):
+    # Plain wheel install (archive_info, no dir_info): the wheel artifact is
+    # deleted after install by design and must not be flagged.
+    sp = _sitepackages(tmp_path)
+    di = sp / "pkg-2.0.dist-info"
+    di.mkdir()
+    (di / "direct_url.json").write_text(
+        '{"url": "file:///tmp/pkg-2.0-py3-none-any.whl", '
+        '"archive_info": {"hash": "sha256=abc"}}\n'
+    )
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "no editable installs found" in r.detail
+
+
+def test_editables_single_file_module_alive(tmp_path):
+    sp = _sitepackages(tmp_path)
+    mod = tmp_path / "solo.py"
+    mod.write_text("X = 1\n")
+    (sp / "__editable__.demo-1.0.pth").write_text(str(mod) + "\n")
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "1 editable target(s) alive" in r.detail
+
+
+def test_editables_single_file_non_py_fails(tmp_path):
+    sp = _sitepackages(tmp_path)
+    mod = tmp_path / "solo.txt"
+    mod.write_text("not python\n")
+    (sp / "__editable__.demo-1.0.pth").write_text(str(mod) + "\n")
+    r = ihc.check_editables(sp)
+    assert not r.ok and r.hard
+    assert "(not a .py file)" in r.detail
+
+
+def test_editables_alive_passes(tmp_path):
+    sp = _sitepackages(tmp_path)
+    t1 = tmp_path / "src1"
+    t1.mkdir()
+    (t1 / "a.py").write_text("X = 1\n")
+    (sp / "__editable__.demo-1.0.pth").write_text(str(t1) + "\n")
+    t2 = tmp_path / "sp ace"
+    t2.mkdir()
+    (t2 / "b.py").write_text("Y = 2\n")
+    di = sp / "other-2.0.dist-info"
+    di.mkdir()
+    (di / "direct_url.json").write_text(
+        '{"url": "file://%s", "dir_info": {"editable": true}}\n'
+        % str(t2).replace(" ", "%20")
+    )
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "2 editable target(s) alive" in r.detail
+
+
+def test_editables_none_passes(tmp_path):
+    sp = _sitepackages(tmp_path)
+    r = ihc.check_editables(sp)
+    assert r.ok and r.hard
+    assert "no editable installs found" in r.detail
+
+
+# ---- import smoke -------------------------------------------------------------
+
+
+def test_import_command_shape():
+    cmd = ihc.build_import_command()
+    assert cmd[0] == "bash"
+    body = cmd[2]
+    for module in ihc.ENTRY_MODULES:
+        assert module in body
+    assert "vllm_omni" in body
+    assert ihc.MARKER in body
+    assert "set_env.sh" in body
+
+
+def test_import_smoke_passes():
+    def runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=ihc.MARKER + "\n", stderr="")
+
+    r = ihc.run_import_smoke(runner=runner)
+    assert r.ok and r.hard
+    assert r.status == "PASS"
+
+
+def test_import_smoke_fails_with_tail():
+    def runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="",
+            stderr="ModuleNotFoundError: No module named 'vllm_ascend'\n",
+        )
+
+    r = ihc.run_import_smoke(runner=runner)
+    assert not r.ok and r.hard
+    assert "rc=1" in r.detail
+    assert "vllm_ascend" in r.detail
+
+
+# ---- main(): exit code + report text ------------------------------------------
+
+
+def test_main_green_exit0(tmp_path, monkeypatch, capsys):
+    sp = _sitepackages(tmp_path)
+    t = tmp_path / "src"
+    t.mkdir()
+    (t / "a.py").write_text("X = 1\n")
+    (sp / "__editable__.demo-1.0.pth").write_text(str(t) + "\n")
+    monkeypatch.setattr(ihc, "run_import_smoke",
+                       lambda **kw: ihc.CheckResult("import-smoke", True, True, "ok"))
+    rc = ihc.main(["--site-packages", str(sp)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "IMAGE_HEALTH_GATE: PASS" in out
+    assert "[PASS] editable-survival" in out
+
+
+def test_main_red_exit1(tmp_path, monkeypatch, capsys):
+    sp = _sitepackages(tmp_path)
+    (sp / "__editable__.demo-1.0.pth").write_text("/nonexistent/demo-src\n")
+    monkeypatch.setattr(ihc, "run_import_smoke",
+                       lambda **kw: ihc.CheckResult("import-smoke", True, True, "ok"))
+    rc = ihc.main(["--site-packages", str(sp)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "IMAGE_HEALTH_GATE: FAIL" in out
+    assert "[FAIL] editable-survival" in out
+
+
+def test_main_missing_site_fails(tmp_path, capsys):
+    rc = ihc.main(["--site-packages", str(tmp_path / "does-not-exist")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "does not exist" in out
+    assert "IMAGE_HEALTH_GATE: FAIL" in out
