@@ -395,6 +395,11 @@ def test_chunk_metrics_pool_sessions_into_flat_keys(capsys) -> None:
                 {"seq": 4, "in_engine_ms": 900.0, "queue_ms": 800.0},
             ],
         },
+        {
+            "units_expected": 1,
+            "sessions_failed": 1,
+            "chunk_metrics": [{"seq": 1, "in_engine_ms": 5000.0, "queue_ms": 4000.0}],
+        },
         {},
     ]
 

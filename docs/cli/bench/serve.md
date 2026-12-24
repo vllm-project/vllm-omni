@@ -816,9 +816,11 @@ OmniInteract, Omni-DuplexEval and the long-video dataset also read that snapshot
 `duplex_chunk_in_engine_ms` (a chunk's submission to its `done_ns`) and `duplex_chunk_queue_ms` (submission to its
 first stage span, which is the encoder dispatch when the encoder runs separately), as `num_/mean_/median_/p99_` keys.
 Submission is when the server takes the append off the session queue. In a session that reports `units_expected`
-(`unit_receipts` or `clock: input`, above) only the clip's units are pooled, as for `unit_lag_s`: the silence the client
-appends after the commit always queues behind the last clip unit, and `num_duplex_chunk_after_input` counts those
-chunks. Without `units_expected` they are pooled too and set the queue p99. Chunks without stage spans, and chunks of
+(`unit_receipts` or `clock: input`, above) only its first `units_expected` chunks, the clip's units, are pooled: the
+silence the client appends after the commit always queues behind the last clip unit, and `num_duplex_chunk_after_input`
+counts those chunks. A silence unit the server adds itself while an append is late takes a chunk number too and shifts
+that cut by one. Failed sessions with `units_expected` are left out. Without `units_expected` every chunk is pooled, and
+the silence sets the queue p99. The server keeps a session's last 256 turns, so a longer session reports only those. Chunks without stage spans, and chunks of
 turns that the final-turn and missing-stage rules of `duplex_busy_rtf` leave out, have no times;
 `num_duplex_chunk_untimed` counts them. Each session row lists all its chunks under `chunk_metrics`. For turn-commit
 plugins such as Qwen3-Omni a chunk is a whole turn. These keys show where a unit's time goes inside the server;

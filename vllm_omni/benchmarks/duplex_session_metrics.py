@@ -519,14 +519,16 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
 def duplex_chunk_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, float | int]:
     """Pool every session's ``chunk_metrics`` into flat chunk latency keys.
 
-    A session with ``units_expected`` contributes its input units only. The
-    silence units its client appends after the final commit reach the server a
-    few ms behind the last input unit and always queue; they are counted, not timed.
+    A session with ``units_expected`` contributes its first ``units_expected``
+    chunks, the input's units. The silence units its client appends after the
+    final commit reach the server a few ms behind the last input unit and
+    always queue; they are counted, not timed. Failed sessions are left out, as
+    from ``unit_lag_s``.
     """
     rows: list[Mapping[str, object]] = []
     after_input = 0
     for metric in session_metrics:
-        if not isinstance(chunks := metric.get("chunk_metrics"), list):
+        if not isinstance(chunks := metric.get("chunk_metrics"), list) or metric.get("sessions_failed") == 1:
             continue
         expected = metric.get("units_expected")
         for row in chunks:
