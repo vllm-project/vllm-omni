@@ -146,6 +146,118 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert cell["little_residual"] == pytest.approx(0)
 
 
+@pytest.mark.parametrize("timeout_only,turn_detection", [(False, "server_vad"), (True, "server_vad"), (True, "none")])
+def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch, tmp_path, timeout_only, turn_detection):
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import GenerateSampleResult
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+    from vllm_omni.clients.duplex import EventCollector
+
+    async def request_func(request_func_input, **kwargs):
+        scenario = request_func_input.prompt
+        if scenario == "timeout":
+            return patch.MixRequestFuncOutput(success=False, error="timeout")
+        collector = EventCollector()
+        collector.add({"type": "response.created", "response": {"id": scenario}}, received_at_s=10.0)
+        packets = 0 if scenario == "silent" else 1 if scenario == "single" else 2
+        for i in range(packets):
+            collector.add(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": scenario,
+                    "delta": base64.b64encode(bytes(24_000)).decode(),
+                },
+                received_at_s=11.0 + i * 0.25,
+            )
+        if scenario != "failed":
+            collector.add(
+                {"type": "response.done", "response": {"id": scenario, "status": "completed"}},
+                received_at_s=12.0,
+            )
+        bundle = collect_duplex_session_metrics(
+            collector,
+            stream_start=10.0,
+            session_id=scenario,
+            measure_real_time_factor=True,
+            real_time_factor_success=scenario != "failed",
+        )
+        output = patch.MixRequestFuncOutput(
+            success=scenario != "failed",
+            error="disconnected" if scenario == "failed" else "",
+            latency=2.0,
+            audio_duration=packets * 0.5,
+            duplex_request_metrics=bundle.request_metrics,
+            duplex_session_metrics=bundle.session_metrics,
+        )
+        output.duplex_eval_result = GenerateSampleResult(
+            output=tmp_path / "split" / f"{scenario}.json",
+            request_metrics=bundle.request_metrics,
+            session_metrics=bundle.session_metrics,
+        )
+        return output
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-qwen-rtf", request_func)
+    result = asyncio.run(
+        patch.benchmark(
+            task_type=TaskType.GENERATION,
+            endpoint_type="test-qwen-rtf",
+            api_url="http://unused/v1/realtime",
+            base_url="http://unused",
+            model_id="test-model",
+            model_name="test-model",
+            tokenizer=None,
+            input_requests=[
+                patch.OmniDuplexEvalSampleRequest(
+                    prompt=p, prompt_len=1, expected_output_len=1, response_root=tmp_path, turn_detection=turn_detection
+                )
+                for p in (("timeout",) if timeout_only else ("normal", "single", "silent", "failed", "timeout"))
+            ],
+            logprobs=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=0,
+            profile=False,
+            selected_percentile_metrics=["e2el"],
+            selected_percentiles=[50.0],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+        )
+    )
+    saved = json.loads(json.dumps(result, allow_nan=False))
+    report = json.loads((tmp_path / "duplex_metrics.json").read_text())
+    if timeout_only:
+        for export in (saved, report):
+            if turn_detection == "none":
+                assert "real_time_factor" not in export and "real_time_factor_coverage" not in export
+                continue
+            coverage = export["real_time_factor_coverage"]
+            assert coverage["sessions_attempted"] == 1
+            assert coverage["sessions_successful"] == coverage["measured"] == 0
+            assert export["real_time_factor"] == {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+        return
+    assert saved["completed"] == 3
+    assert saved["real_time_factor"] == {"count": 1, "p50": 0.5, "p90": 0.5, "p99": 0.5, "max": 0.5}
+    assert saved["real_time_factor_coverage"] == {
+        "sessions_attempted": 5,
+        "sessions_successful": 3,
+        "replies": 4,
+        "zero_pcm": 1,
+        "one_packet": 1,
+        "measured": 1,
+        "excluded_failed_session": 1,
+        "interrupted": 0,
+        "unfinished": 1,
+    }
+    assert report["real_time_factor_coverage"] == saved["real_time_factor_coverage"]
+    assert report["real_time_factor"] == saved["real_time_factor"]
+    assert not (tmp_path / "split" / "failed.json").exists()
+
+
 def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
     measured_end = dt.datetime(2026, 11, 12, 12, 0, 10)
 
@@ -309,7 +421,12 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             ttft=0.06,
             latency=1.0,
             duplex_request_metrics=request_metrics,
-            duplex_session_metrics={"ttft_ms": {"count": 2, "mean": 60.0, "p50": 50.0, "p99": 70.0}},
+            duplex_session_metrics={
+                "ttft_ms": {"count": 2, "mean": 60.0, "p50": 50.0, "p99": 70.0},
+                "units_expected": 3,
+                "units_missed": 2,
+                "unit_lags_s": [0.25, 1.25],
+            },
         )
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-duplex-result", request_func)
@@ -343,6 +460,11 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     saved_result = json.loads(json.dumps(result, allow_nan=False))
     assert saved_result["max_output_tokens_per_s"] is None
     assert saved_result["request_audio_metrics"] == [None]
+    assert saved_result["unit_lag_s"]["p90"] == pytest.approx(1.15)
+    assert saved_result["units_completed"] == 2
+    assert saved_result["units_on_time"] == 1
+    assert saved_result["sessions_failed"] == 0
+    assert saved_result["unit_miss_rate"] == pytest.approx(2 / 3)
     assert saved_result["num_duplex_client_ttfp_ms_samples"] == 2
     assert saved_result["mean_duplex_client_ttfp_ms"] == pytest.approx(600.0)
     assert saved_result["num_duplex_client_rtf_samples"] == 2

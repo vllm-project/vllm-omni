@@ -25,7 +25,10 @@ from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.config.watermarking import ALGORITHM_KEY, WatermarkConfig
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_full_payload_input_coordinator
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
@@ -295,9 +298,8 @@ class StagePool:
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
-        self._has_chunk_transfer_adapter = bool(
-            getattr(getattr(stage_vllm_config, "model_config", None), "async_chunk", False)
-        )
+        model_config = getattr(stage_vllm_config, "model_config", None)
+        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
@@ -2310,7 +2312,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not self._has_chunk_transfer_adapter:
+        if not request_ids or not self._has_native_mrv2_data_plane:
             return
         try:
             loop = asyncio.get_running_loop()

@@ -20,7 +20,8 @@ This method supports three modes:
 
 | Device | Online | Offline (Native) | Offline (AutoRound) |
 | -------- | -------- | ------------------ | --------------------- |
-| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107, 120) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell GPU (SM 121) | ⭕ | ❌ | ⭕ |
 | NVIDIA Ada/Hopper GPU (SM 89/90) | ❌ | ❌ | ⭕ |
 | NVIDIA Ampere GPU (SM 80/86) | ❌ | ❌ | ⭕ |
 | AMD ROCm | ⭕ | ⭕ | ⭕ |
@@ -32,8 +33,8 @@ Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this guide.
 **Note**: Intel XPU only supports AutoRound MXFP8 for offline mode. Use AutoRound quantized checkpoints or online mode for XPU.
 
 CUDA online mode reuses vLLM's MXFP8 online linear method and kernel selection.
-It requires a vLLM build with CUDA MXFP8 support and its FlashInfer CuTe-DSL
-dependencies. Other CUDA compute capabilities are rejected explicitly. This
+It requires a vLLM build with CUDA MXFP8 support and the relevant FlashInfer
+dependencies. SM12x uses the FlashInfer CUTLASS kernel. Other CUDA compute capabilities are rejected explicitly. This
 path handles diffusion linear layers; it does not add CUDA MXFP8 MoE support.
 Native serialized MXFP8 checkpoints are not supported on CUDA.
 
@@ -41,6 +42,19 @@ CUDA validation covers SM107 on Vera Rubin: BF16/FP16 input, 2D/3D and strided
 activations, bias, fused QKV/MLP loading, row-parallel weight loading, and an
 H3-Image SP4 serving run. SM100/SM103 are enabled through the upstream kernel
 path but were not included in that MXFP8 hardware validation.
+
+On an RTX 5090 (SM120), online MXFP8 was exercised with FLUX.3 Image Klein
+text-to-image generation at 512×512 and 16 steps. This is a functional
+validation, not a quality guarantee; validate output quality for your workload.
+Other diffusion models and SM121 have not been validated on SM12x.
+
+Online MXFP8 is not always faster. In the same FLUX.3 Image Klein eager
+workload, MXFP8 had lower latency than BF16 on RTX 5090 and RTX 6000D but
+higher latency on B100, B300A and GB200. In a separate matched B100 test,
+MXFP8 with CUDA graph replay was faster than BF16 for the tested workload
+(see [graph replay PR](https://github.com/vllm-project/vllm-omni/pull/12209)).
+Graph results for B300A and GB200 have not been established. Measure latency
+on your GPU before enabling it.
 
 ## Model Type Support
 
@@ -275,3 +289,11 @@ omni = Omni(model="<autoround-mxfp8-model>")
    `--output-dir`), regenerate it with the current script. The old script
    wrote a separate `quantization_config.json` that is not read by vLLM-Omni;
    the current script injects the config directly into `transformer/config.json`.
+
+## MiniMax H3 offline MX checkpoints
+
+On Ascend A5 (`Ascend950*`), MiniMax H3 overrides transformer weights with ModelSlim `W8A8_MXFP8` / `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries via `additional_config.offline_quantization` while keeping `model` at the original partition (`Omni(model="/path/to/FL2VA", trust_remote_code=True, quantization_config=None, additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"}})`):
+
+- Pass `path` or `components={"transformer": ...}` with transformer `quantization_config=None`; `execution_mode` defaults to `native_auto` (`native_mx` on A5 via `vllm_omni/quantization/npu_mx.py`; set `"dequantize"` explicitly on CPU without `torch_npu`). Per-layer precision follows `quant_model_description.json`; fused QKV projections share one scheme, identical `*.safetensors.index.json` aliases coexist, and conflicting maps fail.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale; `W4A4_MXFP4_DUALSCALE` is covered by unit tests while A5 E2E runs validate mixed `W4A4_MXFP4` + `W8A8_MXFP8`); unlike preprocessed FP8 checkpoints above, `native_mx` stages in BF16 and encodes once into MX groups of 32 at load time. Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`. Ascend A5 evidence is validated on `quay.io/ascend/vllm-omni:v0.35.0rc1-a5` (vLLM `0.35.0`, `torch_npu 2.13.0.post1`) and `quay.io/ascend/vllm-omni:v0.34.0-a5` (vLLM `0.34.0`, `torch_npu 2.10.0.post7`).

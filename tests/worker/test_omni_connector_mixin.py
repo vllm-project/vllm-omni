@@ -970,80 +970,6 @@ class TestCleanupFinishedRequest(unittest.TestCase):
 
         host.shutdown_omni_connectors()
 
-    def test_prune_inactive_requests_cleans_stale_state_but_keeps_active(self):
-        """Inactive request IDs should be pruned without touching active ones."""
-        host = self._make_host(stage_id=1)
-        active_req_id = "req-active"
-        stale_req_id = "req-stale"
-        stale_ext_id = "ext-stale"
-
-        host._request_ids_mapping[active_req_id] = "ext-active"
-        host._request_ids_mapping[stale_req_id] = stale_ext_id
-        host._put_req_chunk[stale_ext_id] = 2
-        host._get_req_chunk[stale_req_id] = 1
-        host._finished_load_reqs.add(stale_req_id)
-        host._chunk_ready_req_ids.update({active_req_id, stale_req_id})
-        host._chunk_finished_req_ids.add(stale_req_id)
-        host._chunk_stream_completed.add(stale_req_id)
-        host._stage_recv_req_ids.add(active_req_id)
-        host._send_side_request_payload[stale_ext_id] = {"stale": True}
-        host._code_prompt_token_ids[stale_ext_id] = [[1, 2, 3]]
-
-        pruned = host.prune_inactive_requests({active_req_id})
-
-        self.assertEqual(pruned, {stale_req_id})
-        self.assertIn(active_req_id, host._request_ids_mapping)
-        self.assertIn(active_req_id, host._chunk_ready_req_ids)
-        self.assertIn(active_req_id, host._stage_recv_req_ids)
-        self.assertNotIn(stale_req_id, host._request_ids_mapping)
-        self.assertNotIn(stale_ext_id, host._put_req_chunk)
-        self.assertNotIn(stale_req_id, host._get_req_chunk)
-        self.assertNotIn(stale_req_id, host._pending_load_reqs)
-        self.assertNotIn(stale_req_id, host._finished_load_reqs)
-        self.assertNotIn(stale_req_id, host._chunk_ready_req_ids)
-        self.assertNotIn(stale_req_id, host._chunk_finished_req_ids)
-        self.assertNotIn(stale_req_id, host._chunk_stream_completed)
-        self.assertNotIn(stale_req_id, host._stage_recv_req_ids)
-        self.assertNotIn(stale_ext_id, host._send_side_request_payload)
-        self.assertNotIn(stale_ext_id, host._code_prompt_token_ids)
-
-        host.shutdown_omni_connectors()
-
-    def test_prune_inactive_requests_keeps_recently_received_full_payload_state(self):
-        """Late bg-thread receives must survive until the scheduler catches up."""
-        host = self._make_host(stage_id=1)
-        req_id = "req-recv-race"
-        ext_id = "ext-recv-race"
-
-        host._request_ids_mapping[req_id] = ext_id
-        host._put_req_chunk[ext_id] = 1
-        host._local_stage_payload_cache[req_id] = {"engine_inputs": {"ids": [1, 2, 3]}}
-        host._local_request_metadata[req_id] = SchedulingMetadataUpdate(resize_prompt_to=3)
-        host._stage_recv_req_ids.add(req_id)
-
-        pruned = host.prune_inactive_requests(set())
-
-        self.assertEqual(pruned, set())
-        self.assertIn(req_id, host._request_ids_mapping)
-        self.assertIn(req_id, host._local_stage_payload_cache)
-        self.assertIn(req_id, host._local_request_metadata)
-        self.assertIn(req_id, host._stage_recv_req_ids)
-        self.assertIn(ext_id, host._put_req_chunk)
-
-        # Once the scheduler has consumed the wake-up and the request really
-        # disappears from all protected sets, prune should clean it up.
-        host._stage_recv_req_ids.clear()
-        host._local_stage_payload_cache.clear()
-        host._local_request_metadata.clear()
-
-        pruned = host.prune_inactive_requests(set())
-
-        self.assertEqual(pruned, {req_id})
-        self.assertNotIn(req_id, host._request_ids_mapping)
-        self.assertNotIn(ext_id, host._put_req_chunk)
-
-        host.shutdown_omni_connectors()
-
 
 class TestSendChunkCachesMapping(unittest.TestCase):
     """Test that send_chunk caches internal→external req ID mapping."""
@@ -1088,15 +1014,14 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
         host._stage_id = 0
         return host
 
-    def test_put_get_pop(self):
+    def test_pop_local_stage_payload(self):
         host = self._make_host()
         payload = {"engine_inputs": {"ids": [1, 2, 3]}}
-        host.put_local_stage_payload("r1", payload)
+        host._local_stage_payload_cache["r1"] = payload
 
-        self.assertEqual(host.get_local_stage_payload("r1"), payload)
         popped = host.pop_local_stage_payload("r1")
         self.assertEqual(popped, payload)
-        self.assertIsNone(host.get_local_stage_payload("r1"))
+        self.assertIsNone(host.pop_local_stage_payload("r1"))
         host.shutdown_omni_connectors()
 
     def test_recv_full_payload_inputs_populates_local_cache(self):
@@ -1110,7 +1035,7 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
             host._stage_recv_req_ids.add("r1")
 
         host.recv_full_payload_inputs(scheduler_output=None)
-        self.assertEqual(host.get_local_stage_payload("r1"), {"tok": [10]})
+        self.assertEqual(host._local_stage_payload_cache.get("r1"), {"tok": [10]})
         host.shutdown_omni_connectors()
 
     def test_rank0_only_polls_connector_for_tp_full_payload(self):
@@ -1132,10 +1057,10 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
         self.assertTrue(made_progress)
         host._omni_connector.get.assert_called_once_with("1", "2", "ext-r1_1_0")
         self.assertEqual(tp_group.broadcast_inputs, [])
-        self.assertEqual(host.get_local_stage_payload("r1"), payload)
+        self.assertEqual(host._local_stage_payload_cache.get("r1"), payload)
         self.assertIn("r1", host._full_payload_pending_broadcast_req_ids)
         self.assertNotIn("r1", host._stage_recv_req_ids)
-        self.assertIsNone(host.get_local_request_metadata("r1"))
+        self.assertIsNone(host._local_request_metadata.get("r1"))
         host.shutdown_omni_connectors()
 
     def test_tp_follower_skips_connector_poll_for_full_payload(self):
@@ -1169,8 +1094,8 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
             results = host.recv_full_payload_inputs(scheduler_output=None)
 
         self.assertEqual(results, {"r1": payload})
-        self.assertEqual(host.get_local_stage_payload("r1"), payload)
-        self.assertEqual(host.get_local_request_metadata("r1"), SchedulingMetadataUpdate(input_terminal=True))
+        self.assertEqual(host._local_stage_payload_cache.get("r1"), payload)
+        self.assertEqual(host._local_request_metadata.get("r1"), SchedulingMetadataUpdate(input_terminal=True))
         self.assertEqual(host._stage_recv_req_ids, {"r1"})
         self.assertNotIn("r1", host._pending_load_reqs)
         self.assertEqual(tp_group.broadcast_inputs, [None])
@@ -1241,7 +1166,7 @@ class TestCustomSchedulingMetadataAdapterResolution(unittest.TestCase):
 
         self.assertEqual(results, {"r1": payload})
         self.assertEqual(
-            host.get_local_request_metadata("r1"),
+            host._local_request_metadata.get("r1"),
             SchedulingMetadataUpdate(resize_prompt_to=7),
         )
         self.assertNotIn("r1", host._full_payload_pending_broadcast_req_ids)
@@ -1259,7 +1184,7 @@ class TestCustomSchedulingMetadataAdapterResolution(unittest.TestCase):
 
         self.assertIn("r1", host._full_payload_pending_broadcast_req_ids)
         self.assertNotIn("r1", host._stage_recv_req_ids)
-        self.assertIsNone(host.get_local_request_metadata("r1"))
+        self.assertIsNone(host._local_request_metadata.get("r1"))
 
         host._scheduling_metadata_adapter = resolve_scheduling_metadata_adapter(_EchoSchedulingMetadataAdapter())
         results = host.recv_full_payload_inputs(scheduler_output=None)
@@ -1267,7 +1192,7 @@ class TestCustomSchedulingMetadataAdapterResolution(unittest.TestCase):
         self.assertNotIn("r1", host._full_payload_pending_broadcast_req_ids)
         self.assertIn("r1", host._stage_recv_req_ids)
         self.assertEqual(
-            host.get_local_request_metadata("r1"),
+            host._local_request_metadata.get("r1"),
             SchedulingMetadataUpdate(resize_prompt_to=7),
         )
         host.shutdown_omni_connectors()
@@ -1284,7 +1209,7 @@ class TestCustomSchedulingMetadataAdapterResolution(unittest.TestCase):
 
         self.assertIn("r1", host._full_payload_pending_broadcast_req_ids)
         self.assertNotIn("r1", host._stage_recv_req_ids)
-        self.assertIsNone(host.get_local_request_metadata("r1"))
+        self.assertIsNone(host._local_request_metadata.get("r1"))
         host.shutdown_omni_connectors()
 
 
@@ -1318,7 +1243,7 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
 
         self.assertTrue(made_progress)
         host._omni_connector.get.assert_called_once_with("1", "2", "ext-r1_1_0")
-        self.assertEqual(host.get_local_stage_payload("r1"), payload)
+        self.assertEqual(host._local_stage_payload_cache.get("r1"), payload)
         self.assertIn("r1", host._finished_load_reqs)
         self.assertIn("r1", host._async_chunk_updated_req_ids)
         self.assertEqual(tp_group.broadcast_inputs, [])
@@ -1340,7 +1265,7 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
 
         self.assertTrue(made_progress)
         self.assertEqual(host._get_req_chunk["r1"], 1)
-        cached_payload = host.get_local_stage_payload("r1")
+        cached_payload = host._local_stage_payload_cache.get("r1")
         self.assertIsNotNone(cached_payload)
         self.assertTrue(torch.equal(cached_payload["codes"]["audio"], audio_codes))
         self.assertIn("r1", host._finished_load_reqs)
@@ -1379,7 +1304,7 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
 
         self.assertFalse(made_progress)
         host._omni_connector.get.assert_not_called()
-        self.assertIsNone(host.get_local_stage_payload("r1"))
+        self.assertIsNone(host._local_stage_payload_cache.get("r1"))
         self.assertEqual(tp_group.broadcast_inputs, [])
         host.shutdown_omni_connectors()
 
@@ -1408,64 +1333,10 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
             output.request_metadata,
             {"r1": SchedulingMetadataUpdate(prompt_token_ids=(10, 11))},
         )
-        self.assertEqual(host.get_local_stage_payload("r1"), payload)
+        self.assertEqual(host._local_stage_payload_cache.get("r1"), payload)
         self.assertNotIn("r1", host._pending_load_reqs)
         self.assertIn("r1", host._chunk_stream_completed)
         self.assertEqual(tp_group.broadcast_inputs, [None])
-        host.shutdown_omni_connectors()
-
-
-class TestKVTransferLifecycle(unittest.TestCase):
-    """Unit tests for KV transfer lifecycle methods."""
-
-    def _make_host(self) -> MixinHost:
-        host = MixinHost()
-        host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=0),
-        )
-        return host
-
-    def test_mark_drain_ack_complete(self):
-        host = self._make_host()
-        self.assertFalse(host.has_pending_kv_work())
-
-        host.mark_kv_transfer("r1", seq_len=100, block_ids=[0, 1, 2])
-        self.assertTrue(host.has_pending_kv_work())
-        self.assertTrue(host.is_kv_transfer_triggered("r1"))
-
-        # Drain moves pending → active
-        pending = host.drain_pending_kv_transfers()
-        self.assertEqual(pending, {"r1": {"seq_len": 100, "block_ids": [0, 1, 2]}})
-        self.assertIn("r1", host._kv_active_transfers)
-        self.assertTrue(host.has_pending_kv_work())
-
-        # Ack moves active → completed
-        host.ack_kv_transfers(["r1"])
-        self.assertNotIn("r1", host._kv_active_transfers)
-        self.assertIn("r1", host._kv_completed_transfers)
-
-        # Drain completed
-        completed = host.drain_completed_kv_transfers()
-        self.assertEqual(completed, {"r1"})
-        self.assertFalse(host.has_pending_kv_work())
-        host.shutdown_omni_connectors()
-
-    def test_mark_dedup(self):
-        host = self._make_host()
-        host.mark_kv_transfer("r1", seq_len=100, block_ids=[0])
-        host.mark_kv_transfer("r1", seq_len=200, block_ids=[0, 1])
-        # Second mark is a no-op
-        self.assertEqual(host._kv_pending_transfers["r1"]["seq_len"], 100)
-        host.shutdown_omni_connectors()
-
-    def test_cleanup_removes_kv_state(self):
-        host = self._make_host()
-        host.mark_kv_transfer("r1", seq_len=50, block_ids=[0])
-        host.drain_pending_kv_transfers()
-        host.cleanup_finished_request("r1")
-        self.assertFalse(host.is_kv_transfer_triggered("r1"))
-        self.assertNotIn("r1", host._kv_active_transfers)
-        self.assertFalse(host.has_pending_kv_work())
         host.shutdown_omni_connectors()
 
 
@@ -1690,7 +1561,7 @@ def test_cancelled_chunk_receive_does_not_recreate_delivery_state(mocker):
     host._omni_connector.get.side_effect = get
     try:
         assert not host._poll_single_request("r1")
-        assert host.get_local_stage_payload("r1") is None
+        assert host._local_stage_payload_cache.get("r1") is None
         assert "r1" not in host._get_req_chunk
         assert "r1" not in host._pending_load_reqs
         output = host.get_omni_connector_output()
@@ -1744,8 +1615,8 @@ class TestRankAwareKVRouting(unittest.TestCase):
         expected = ["req_0_0_1_1"]
         self.assertEqual(host.get_rank_aware_kv_send_keys("req", from_stage=0, to_stage=1), expected)
         self.assertEqual(host.get_rank_aware_kv_keys("req", from_stage=0, to_stage=1), expected)
-        self.assertEqual(host.get_kv_rank_mapping()["from_tp"], 2)
-        self.assertEqual(host.get_kv_rank_mapping()["to_tp"], 2)
+        self.assertEqual(host._from_tp, 2)
+        self.assertEqual(host._to_tp, 2)
         host.shutdown_omni_connectors()
 
     def test_send_keys_route_from_rank_gt_to_rank(self):

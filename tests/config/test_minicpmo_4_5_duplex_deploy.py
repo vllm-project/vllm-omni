@@ -56,6 +56,93 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        None,
+        {"additional_config": {"duplex_encoder_config": None}},
+        {"additional_config": {"minicpmo_duplex_split_prefill_decode": False}},
+        {"additional_config": {"minicpmo_duplex_early_cpu_preprocessing": False}},
+        {
+            "additional_config": {
+                "duplex_encoder_config": None,
+                "minicpmo_duplex_early_cpu_preprocessing": False,
+                "minicpmo_duplex_split_prefill_decode": False,
+            },
+        },
+        {"additional_config": {"duplex_encoder_endpoints": ["/tmp/encoder/e.sock"]}},
+        {"additional_config": {"duplex_encoder_config": {}}},
+        {"additional_config": {"duplex_encoder_config": {"max_num_seqs": 8, "gpu_memory_utilization": 0.15}}},
+    ],
+)
+def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.config.resolver import resolve_omni_config
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
+    model = "openbmb/MiniCPM-o-4_5"
+    config = resolve_omni_config(
+        model,
+        trust_remote_code=False,
+        deploy_config_path=str(get_deploy_config_path(_DEPLOY)),
+        cli_overrides=None,
+        stage_overrides={"0": override} if override is not None else None,
+        strategy_config_path=None,
+    )
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    thinker, talker, vocoder = (
+        build_engine_args_dict_from_omni_stage_config(config.stage_by_id(i), model) for i in range(3)
+    )
+    assert thinker["hf_overrides"] == {
+        "vision_cuda_graph": True,
+        "duplex_overlap_encoders": True,
+    }
+    expected = {
+        "minicpmo_duplex_early_cpu_preprocessing": True,
+        "minicpmo_duplex_split_prefill_decode": True,
+        **(override["additional_config"] if override is not None else {}),
+    }
+    if "duplex_encoder_endpoints" in expected:
+        assert "duplex_encoder_config" not in thinker["additional_config"]
+    else:
+        expected.setdefault(
+            "duplex_encoder_config",
+            {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
+        )
+    for key, value in expected.items():
+        assert thinker["additional_config"][key] == value
+        for stage in (talker, vocoder):
+            assert key not in (stage.get("additional_config") or {})
+
+
+@pytest.mark.parametrize("case", ["multi_gpu", "tp", "partial", "sage", "npu"])
+def test_single_gpu_cuda_defaults_exclude_other_deployments(monkeypatch, case):
+    pipeline = "sage_interaction" if case == "sage" else "minicpmo_4_5"
+    platform = "npu" if case == "npu" else "cuda"
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[pipeline], deploy_config_path=str(get_deploy_config_path(f"{pipeline}.yaml"))
+    )
+    if case == "multi_gpu":
+        config.stage_by_id(2).runtime_config.devices = "0,1"
+    if case == "tp":
+        config.stage_by_id(0).parallel_config.tensor_parallel_size = 2
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=case != "partial")
+    settings = config.stage_by_id(0).runtime_config.additional_config or {}
+    assert "duplex_encoder_config" not in settings
+    assert "minicpmo_duplex_early_cpu_preprocessing" not in settings
+    assert "minicpmo_duplex_split_prefill_decode" not in settings
+
+
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
 def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
@@ -235,6 +322,16 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
     config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES[pipeline], deploy_config_path=str(path))
     thinker = config.stage_by_id(0)
     assert thinker.model_config.hf_overrides == thinker_hf
+    if pipeline == "minicpmo_4_5":
+        scheduling = {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_max_wait_ms": 8,
+            "generation_always_wait_target_batch": True,
+            **scheduling,
+        }
+    else:
+        assert "ar_prefill_admission_high_load" not in config.stage_by_id(1).runtime_config.additional_config
+        assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in (config.stage_by_id(2).runtime_config.env or {})
     assert thinker.runtime_config.additional_config == scheduling
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
@@ -303,6 +400,26 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     assert structured.stage_by_id(2).model_config.enforce_eager is True
 
 
+@pytest.mark.parametrize(
+    "deploy_name",
+    [_DEPLOY, "minicpmo_4_5_turn.yaml", "minicpmo_4_5_2device.yaml", "minicpmo_4_5_2device_turn.yaml"],
+)
+def test_npu_deploy_disables_fused_batch_decode_by_default(monkeypatch, deploy_name) -> None:
+    _, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is False
+
+
+def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None:
+    profile = {
+        "base_config": get_deploy_config_path(_DEPLOY),
+        "platforms": {"npu": {"stages": [{"stage_id": 1, "additional_config": {"fused_batch_decode": True}}]}},
+    }
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
+
+
 def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu")
     thinker, talker, vocoder = stages
@@ -310,10 +427,22 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER
     assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
+    assert thinker.yaml_engine_args["additional_config"]["ngram_single_token_graphs"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
     assert vocoder.yaml_engine_args["async_scheduling"] is False
+
+
+def test_npu_deploy_can_disable_ngram_single_token_graphs(monkeypatch, tmp_path) -> None:
+    stage = {"stage_id": 0, "engine_extras": {"additional_config": {"ngram_single_token_graphs": False}}}
+    profile = {"base_config": get_deploy_config_path(_DEPLOY), "platforms": {"npu": {"stages": [stage]}}}
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    thinker = stages[0].yaml_engine_args
+    assert thinker["additional_config"]["ngram_single_token_graphs"] is False
+    assert thinker["speculative_config"]["method"] == "ngram"
 
 
 @pytest.mark.parametrize(
@@ -329,6 +458,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
+    speculation = thinker.yaml_engine_args["speculative_config"]
+    assert speculation["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert speculation["prompt_lookup_max"] == (4 if mode == "turn" else 1)
     if mode == "turn":
         assert thinker_options["per_request_rope"] is False
         assert talker.yaml_engine_args["additional_config"]["replica_routing_policy"] == "alternate"
@@ -345,6 +477,10 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 32]
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_n_timesteps"] == 5
+    assert extra["cfm_npu_float16"] is (mode == "turn")
+    assert extra.get("cfm_attention_copy_max_bytes", 0) == (64 * 2**20 if mode == "turn" else 0)
+    assert extra.get("flow_reference_max_codec_frames", 0) == (50 if mode == "turn" else 0)
+    assert extra.get("flow_cache_suffix_frames", 100) == (50 if mode == "turn" else 100)
     assert (extra["micro_batch_size"], extra["secondary_vocoder_micro_batch_size"]) == (8, 4)
     assert extra["secondary_vocoder_tight_memory"] is True
     assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (64, 512)
@@ -363,10 +499,14 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
-    assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+    assert extra["codec_chunk_frames"] == 32
     if mode == "turn":
-        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
-    assert {key: vocoder_options[key] for key in coalescing} == coalescing
+        assert vocoder_options == {"replica_routing_policy": "reference"}
+    else:
+        assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+        assert "code2wav_primary_weight" not in vocoder_options
+        assert "code2wav_secondary_max_inflight" not in vocoder_options
+        assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
 @pytest.mark.parametrize(
@@ -692,6 +832,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     monkeypatch, tmp_path, platform, deploy_name, cli_overrides, deployment, prepared
 ) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
     monkeypatch.setattr(

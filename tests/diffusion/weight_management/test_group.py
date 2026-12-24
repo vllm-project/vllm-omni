@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
-import torch
 import torch.distributed as dist
 
+from tests.diffusion.weight_management.fakes import make_startup_context
 from vllm_omni.diffusion.weight_management import group
 from vllm_omni.diffusion.weight_management.errors import (
     ConfigError,
@@ -22,7 +23,6 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     ParallelCoordinate,
     RankCoordinates,
     RankFingerprints,
-    StartupContext,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -40,23 +40,6 @@ def _coords(tp_size: int = 1, tp_rank: int = 0) -> RankCoordinates:
         pp=one,
         ep=None,
         fs=None,
-    )
-
-
-def _ctx(world_size: int = 1, stage_id: int = 0) -> StartupContext:
-    return StartupContext(
-        od_config=SimpleNamespace(stage_id=stage_id),  # type: ignore[arg-type]
-        vllm_config=object(),  # type: ignore[arg-type]
-        device=torch.device("cpu"),
-        rank=0,
-        local_rank=0,
-        world_size=world_size,
-        load_format="default",
-        custom_pipeline_name=None,
-        memory_pools=object(),  # type: ignore[arg-type]
-        policy=None,
-        compile_enabled=False,
-        faults=None,
     )
 
 
@@ -81,6 +64,15 @@ def test_world_size_one_skips_distributed_and_rejects_allgather(monkeypatch):
     payload = group.Point1Payload(fp, frozenset(), frozenset())
     with pytest.raises(GroupConfirmationError, match="at least 2 ranks"):
         group.create_allgather_groups((fp,), (payload,), backend="gloo")
+
+
+def test_confirmation_uses_existing_rendezvous_keys():
+    store = dist.HashStore()
+    store.add("weight-stack/round/ready", 1)
+    channel = group.GroupConfirmation(world_size=2, cpu_group=SimpleNamespace(get_group_store=lambda: store))
+    assert channel._confirm("round", time.monotonic() + 2)
+    assert store.check(["weight-stack/round"])
+    assert store.get("weight-stack/round") == b"commit"
 
 
 def test_exchange_point_mismatch_peer_failure_and_transport_passthrough(monkeypatch):
@@ -127,7 +119,7 @@ def test_exchange_point_mismatch_peer_failure_and_transport_passthrough(monkeypa
 def test_assemble_topology_adopts_rank0_and_checks_propagated_id():
     p0 = group.Point0Payload("rec0", _coords(), ("a" * 32, False))
     p1 = group.Point0Payload("rec1", _coords(), ("b" * 32, False))
-    topo = group.assemble_topology((p0, p1), _ctx(world_size=2, stage_id=3))
+    topo = group.assemble_topology((p0, p1), make_startup_context(world_size=2, stage_id=3))
     assert topo.deployment_id == "a" * 32
     assert topo.deployment_scoped is False
     assert topo.stage_id == 3
@@ -135,11 +127,11 @@ def test_assemble_topology_adopts_rank0_and_checks_propagated_id():
 
     p0_scoped = group.Point0Payload("rec0", _coords(), ("a" * 32, True))
     p1_same = group.Point0Payload("rec1", _coords(), ("a" * 32, True))
-    assert group.assemble_topology((p0_scoped, p1_same), _ctx(world_size=2)).deployment_scoped is True
+    assert group.assemble_topology((p0_scoped, p1_same), make_startup_context(world_size=2)).deployment_scoped is True
 
     p1_diff = group.Point0Payload("rec1", _coords(), ("c" * 32, True))
     with pytest.raises(GroupConfirmationError, match="deployment_id"):
-        group.assemble_topology((p0, p1_diff), _ctx(world_size=2))
+        group.assemble_topology((p0, p1_diff), make_startup_context(world_size=2))
 
 
 def test_unmatched_policy_keys_uses_intersection():
@@ -287,7 +279,6 @@ def test_indeterminate_final_barrier_disables_confirmation(monkeypatch):
 @pytest.mark.parametrize("stall", ["add", "get", "compare_set"])
 def test_confirmation_bounds_store_calls(monkeypatch, stall):
     import threading
-    import time
 
     release = threading.Event()
     entered = threading.Event()
