@@ -222,7 +222,9 @@ class SessionPerfLedger:
         found = self._chunk(*chunk)
         self._speak_open[key] = None if found is None else found[1].submitted_ns
         if len(self._speak_open) > self.max_turns:
-            del self._speak_open[next(iter(self._speak_open))]
+            unheld = next((held for held in self._speak_open if held != key and held not in self._turns), None)
+            if unheld is not None:
+                del self._speak_open[unheld]
 
     def bind_response(self, *, epoch: int, turn_id: int, response_id: str) -> None:
         turn = self._turn(epoch, turn_id)
@@ -311,6 +313,7 @@ class SessionPerfLedger:
         if victim is None:
             victim = next(iter(self._turns.values()))
         del self._turns[victim.key]
+        self._speak_open.pop(victim.key, None)
         for chunk_seq in victim.chunks:
             if self._chunk_turns.get((victim.epoch, chunk_seq)) == victim.key:
                 del self._chunk_turns[(victim.epoch, chunk_seq)]

@@ -354,6 +354,31 @@ def test_speak_open_chunks_are_bounded_like_turns() -> None:
     assert list(ledger._speak_open) == [(0, 4), (0, 5)]
 
 
+def test_a_retained_turn_keeps_its_speak_open_when_a_newer_finished_turn_is_evicted() -> None:
+    ledger, clock = _ledger(max_turns=2)
+    for seq, turn_id in ((1, 0), (2, 1)):
+        _open(ledger, seq=seq, turn_id=turn_id, at=seq * 1000 * MS)
+        ledger.record_speak_open(epoch=0, turn_id=turn_id, chunk=(0, seq))
+    ledger.bind_response(epoch=0, turn_id=0, response_id="resp-1")
+    _handle(ledger, clock, (0, 1), at=2100 * MS)
+    _handle(ledger, clock, (0, 2), at=2200 * MS)
+    ledger.close_turns(epoch=0, up_to_turn_id=1)
+    _open(ledger, seq=3, turn_id=2, at=3000 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=2, chunk=(0, 3))
+    turns = ledger.snapshot()["turns"]
+    assert [(turn["turn_id"], turn["speak_open_ns"]) for turn in turns] == [(0, 1000 * MS), (2, 3000 * MS)]
+    assert list(ledger._speak_open) == [(0, 0), (0, 2)]
+
+
+def test_speak_opens_of_turns_not_held_yet_stay_bounded_without_dropping_a_held_one() -> None:
+    ledger, _ = _ledger(max_turns=1)
+    _open(ledger, seq=1, turn_id=0, at=1000 * MS)
+    ledger.record_speak_open(epoch=0, turn_id=0, chunk=(0, 1))
+    for turn_id in range(1, 5):
+        ledger.record_speak_open(epoch=0, turn_id=turn_id, chunk=(0, 1))
+    assert list(ledger._speak_open) == [(0, 0), (0, 4)]
+
+
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:
     ledger, clock = _ledger(max_turns=2)
     _open(ledger, seq=1, turn_id=0)
