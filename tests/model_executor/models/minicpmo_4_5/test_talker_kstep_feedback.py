@@ -1552,10 +1552,13 @@ def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):
     assert [row[0] for row in refreshes] == [bank.entries["b"].slot]
 
 
-def test_cuda_kstep_parameters_reuse_staging_and_refresh_changes(monkeypatch):
+def test_cuda_kstep_parameters_refresh_changed_columns_and_preserve_workspace():
     model, states, prepare = _cuda_prepare_stub()
     workspace = prepare()
-    pointers = {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
+    pointers = workspace.storage_key()
+    version = workspace.stop_mask._version
+    prepare()
+    assert workspace.stop_mask._version == version
     states["a"]["codec_temperature"] = 0.0
     states["a"]["codec_top_k"] = 7
     prepare()
@@ -1568,7 +1571,7 @@ def test_cuda_kstep_parameters_reuse_staging_and_refresh_changes(monkeypatch):
     prepare(("b", "a"))
     assert not workspace.stop_mask[0].any()
     assert workspace.stop_mask[1].nonzero().flatten().tolist() == [7]
-    assert pointers == {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
+    assert pointers == workspace.storage_key()
 
 
 def test_cuda_kstep_cleanup_drops_request_bank_and_rng_binding():

@@ -10,12 +10,14 @@ vLLM-Omni's ``SiluAndMul`` instead.
 
 The fusion takes the fastest exact implementation that applies:
 
-1. A Triton kernel for PixelUMM's BF16 CUDA Q/K shape (128-wide heads, any
-   batch), reading heads in place from the stacked QKV projection. It
-   reproduces ATen's reduction order, so no FP32 squares are materialized.
+1. A Triton kernel for PixelUMM's BF16 CUDA/ROCm Q/K shape (128-wide heads,
+   any batch), reading heads in place from the stacked QKV projection. It
+   reproduces ATen's reduction order and ``rsqrt`` rounding on each platform
+   (ROCm adds neighbouring elements and rounds ``rsqrt`` correctly), so no FP32
+   squares are materialized.
 2. ``torch.compile`` with ``emulate_precision_casts`` for other widths, dtypes,
-   strides and accelerators. Mean squares stay in ATen to keep its summation
-   order, at the cost of one extra FP32 pass.
+   strides and accelerators. Mean squares and their ``rsqrt`` stay in ATen to
+   keep its summation order and rounding, at the cost of one extra FP32 pass.
 3. ``None`` on CPU, under autograd or inside an outer compile; callers then run
    the eager math.
 
@@ -48,6 +50,16 @@ def apply_mrope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, sections)
 if HAS_TRITON:
 
     @triton.jit
+    def _adjacent_pair_sum64(v, rows_per_block: tl.constexpr):
+        """Sum a [rows, 64] block as ATen's ROCm reduction does: neighbours (2i, 2i+1), level by level."""
+        v = tl.sum(tl.reshape(v, (rows_per_block, 32, 2)), 2)
+        v = tl.sum(tl.reshape(v, (rows_per_block, 16, 2)), 2)
+        v = tl.sum(tl.reshape(v, (rows_per_block, 8, 2)), 2)
+        v = tl.sum(tl.reshape(v, (rows_per_block, 4, 2)), 2)
+        v = tl.sum(tl.reshape(v, (rows_per_block, 2, 2)), 2)
+        return tl.sum(v, 1)
+
+    @triton.jit
     def _split_norm_rope(
         x_ptr,
         wt_ptr,
@@ -61,21 +73,38 @@ if HAS_TRITON:
         heads: tl.constexpr,
         eps: tl.constexpr,
         rows_per_block: tl.constexpr,
+        rocm_order: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64) * rows_per_block + tl.arange(0, rows_per_block)
-        lane = tl.arange(0, 32)
         mask = row[:, None] < rows
         # Input rows may be heads of a stacked QKV projection; the output is contiguous.
         token_index = row // heads
         head_index = row % heads
         base = token_index[:, None] * token_stride + head_index[:, None] * 128
         out_base = row[:, None] * 128
-        t0 = tl.load(x_ptr + base + lane[None, :], mask, 0).to(tl.float32)
-        t1 = tl.load(x_ptr + base + lane[None, :] + 32, mask, 0).to(tl.float32)
-        h0 = tl.load(x_ptr + base + lane[None, :] + 64, mask, 0).to(tl.float32)
-        h1 = tl.load(x_ptr + base + lane[None, :] + 96, mask, 0).to(tl.float32)
-        inv_t = tldevice.rsqrt(tl.sum(t0 * t0 + t1 * t1, 1) * (1.0 / 64) + eps)
-        inv_hw = tldevice.rsqrt(tl.sum(h0 * h0 + h1 * h1, 1) * (1.0 / 64) + eps)
+        if rocm_order:
+            lane = tl.arange(0, 64)
+            t = tl.load(x_ptr + base + lane[None, :], mask, 0).to(tl.float32)
+            h = tl.load(x_ptr + base + lane[None, :] + 64, mask, 0).to(tl.float32)
+            sum_t = _adjacent_pair_sum64(t * t, rows_per_block)
+            sum_hw = _adjacent_pair_sum64(h * h, rows_per_block)
+        else:
+            lane = tl.arange(0, 32)
+            t0 = tl.load(x_ptr + base + lane[None, :], mask, 0).to(tl.float32)
+            t1 = tl.load(x_ptr + base + lane[None, :] + 32, mask, 0).to(tl.float32)
+            h0 = tl.load(x_ptr + base + lane[None, :] + 64, mask, 0).to(tl.float32)
+            h1 = tl.load(x_ptr + base + lane[None, :] + 96, mask, 0).to(tl.float32)
+            sum_t = tl.sum(t0 * t0 + t1 * t1, 1)
+            sum_hw = tl.sum(h0 * h0 + h1 * h1, 1)
+        mean_t = sum_t * (1.0 / 64) + eps
+        mean_hw = sum_hw * (1.0 / 64) + eps
+        if rocm_order:
+            # ATen's ROCm rsqrt is correctly rounded; the FP32 hardware rsqrt is not.
+            inv_t = tldevice.rsqrt(mean_t.to(tl.float64)).to(tl.float32)
+            inv_hw = tldevice.rsqrt(mean_hw.to(tl.float64)).to(tl.float32)
+        else:
+            inv_t = tldevice.rsqrt(mean_t)
+            inv_hw = tldevice.rsqrt(mean_hw)
         col = tl.arange(0, 128)
         # Pair within T(64), H(32), W(32), rather than across the whole head.
         half = tl.where(col < 64, 32, 16)
@@ -107,7 +136,7 @@ def _fusable(x: torch.Tensor) -> bool:
 
 
 def _triton_device(x: torch.Tensor) -> bool:
-    return HAS_TRITON and current_platform.is_cuda() and x.device.type == "cuda"
+    return HAS_TRITON and current_platform.is_cuda_alike() and x.device.type == "cuda"
 
 
 def _compile_exact(fn):
@@ -119,10 +148,10 @@ def _square(x):
     return x.float().pow(2)
 
 
-def _qk_norm_mrope(x, mean_t, mean_hw, eps, weight_t, weight_hw, cos, sin, sections):
+def _qk_norm_mrope(x, inv_t, inv_hw, weight_t, weight_hw, cos, sin, sections):
     temporal, spatial = x.float().chunk(2, dim=-1)
-    temporal = weight_t * (temporal * torch.rsqrt(mean_t + eps))
-    spatial = weight_hw * (spatial * torch.rsqrt(mean_hw + eps))
+    temporal = weight_t * (temporal * inv_t)
+    spatial = weight_hw * (spatial * inv_hw)
     normalized = torch.cat((temporal, spatial), dim=-1)
     return apply_mrope(normalized, cos, sin, sections).to(x.dtype)
 
@@ -183,6 +212,7 @@ def split_norm_rope(
                 heads,
                 eps,
                 rows_per_block=4,
+                rocm_order=current_platform.is_rocm(),
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -194,9 +224,10 @@ def split_norm_rope(
     for first in range(0, tokens, chunk):
         last = first + chunk
         part = x[:, first:last]
-        mean_t = _mean_square(part[..., :half])
-        mean_hw = _mean_square(part[..., half:])
+        # rsqrt stays in ATen too: Inductor's FP32 rsqrt is not ROCm ATen's correctly rounded one.
+        inv_t = torch.rsqrt(_mean_square(part[..., :half]) + eps)
+        inv_hw = torch.rsqrt(_mean_square(part[..., half:]) + eps)
         out[:, first:last] = _compiled("qk")(
-            part, mean_t, mean_hw, eps, weight_t, weight_hw, cos[:, first:last], sin[:, first:last], sections
+            part, inv_t, inv_hw, weight_t, weight_hw, cos[:, first:last], sin[:, first:last], sections
         )
     return out

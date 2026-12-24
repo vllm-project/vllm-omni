@@ -32,9 +32,9 @@ class _RoutingTestFinalNorm(torch.nn.Module):
         return hidden_states + residual
 
 
-@pytest.mark.parametrize("token_ids", [[4, 4], [9, 4], [3, 4], [1, 1]])
+@pytest.mark.parametrize("token_ids", [[4, 4], [9, 4], [3, 4], [1, 1], [4, 1, 9, 3, 4]])
 @torch.inference_mode()
-def test_uniform_audio_routing_avoids_layer_indexing_without_rerouting_text(token_ids):
+def test_reuse_routing_indices_across_layers(token_ids):
     """Pure audio skips boolean indexing; BOS and mixed spans keep their experts."""
     model = object.__new__(HiggsAudioV2TalkerForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -59,16 +59,20 @@ def test_uniform_audio_routing_avoids_layer_indexing_without_rerouting_text(toke
     positions = torch.arange(len(token_ids))
     embeddings = torch.arange(len(token_ids) * 4, dtype=torch.float32).reshape(-1, 4)
     mask = model.audio_token_mask(input_ids)
-    expected = embeddings
-    residual = None
+    expected = embeddings.clone()
     for layer in model.layers:
-        expected, residual = layer(positions, expected, residual, audio_token_mask=mask)
-    expected = model.norm(expected, residual)
+        for selected, pre, post, mlp in (
+            (~mask, layer.input_layernorm, layer.post_attention_layernorm, layer.mlp),
+            (mask, layer.audio_input_layernorm, layer.audio_post_attention_layernorm, layer.audio_mlp),
+        ):
+            rows = expected[selected]
+            rows = rows + pre(rows)
+            expected[selected] = rows + mlp(post(rows))
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         actual = model(input_ids, positions, inputs_embeds=embeddings)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    if all(token in (4, 9) for token in token_ids):
-        assert not any(event.key == "aten::nonzero" for event in profile.key_averages())
+    nonzero_calls = sum(event.count for event in profile.key_averages() if event.key == "aten::nonzero")
+    assert nonzero_calls <= (0 if mask.all() else 2)
 
 
 @dataclass

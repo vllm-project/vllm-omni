@@ -57,9 +57,7 @@ _DENSE_SERVER = OmniServerParams(
     ],
 )
 
-CUDA_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
-# Expansion stays on ROCm MI325. Do not reuse the CUDA-only marks above.
-EXPANSION_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
+SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 
 
 def _dense_server_cases(marks):
@@ -68,7 +66,7 @@ def _dense_server_cases(marks):
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _dense_server_cases(CUDA_SINGLE_CARD_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_text_to_image_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     openai_client.send_images_generations_http_request(
         {
@@ -92,7 +90,7 @@ def test_text_to_image_001(omni_server: OmniServer, openai_client: OpenAIClientH
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _dense_server_cases(CUDA_SINGLE_CARD_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_video_generation_modes_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     request_config = {
         "model": omni_server.model,
@@ -130,7 +128,7 @@ def test_video_generation_modes_001(omni_server: OmniServer, openai_client: Open
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _dense_server_cases(EXPANSION_SINGLE_CARD_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_cfg_off(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     request_config = {
         "model": omni_server.model,
@@ -152,7 +150,7 @@ def test_cfg_off(omni_server: OmniServer, openai_client: OpenAIClientHandler) ->
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _dense_server_cases(EXPANSION_SINGLE_CARD_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_batch_cfg_extra_params(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     request_config = {
         "model": omni_server.model,

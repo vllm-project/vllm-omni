@@ -507,6 +507,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         self._tts_pad_embed_buffer = tts_pad_embed
         self._encode_ref_audio_batch_fn = encode_ref_audio_batch
         self._speaker_cache = speaker_cache
+        self.speaker_generation = object()
         self._embedding_dtype = torch.bfloat16
 
         self._text_tokenizer: Any | None = None
@@ -530,6 +531,19 @@ class Qwen3TTSPromptEmbedsBuilder:
         # Bounded LRU; caller-supplied orig_sr can otherwise grow this without limit.
         self._resampler_cache: OrderedDict[tuple[int, int], AudioResampler] = OrderedDict()
         self._resampler_cache_max = 16
+
+    def clear_weight_caches(self) -> None:
+        self.speaker_generation = object()
+        self._projected_text_table = None
+        self._projected_token_cache.clear()
+        self._ref_audio_artifact_cache.clear()
+        self._custom_voice_prompt_cache.clear()
+        self._speaker_embed_cache.clear()
+        self._batched_text_embeds.clear()
+        self.__dict__.pop("_codec_embed_cache", None)
+        self.__dict__.pop("_cv_fast_keys", None)
+        self.__dict__.pop("_prompt_rows_index", None)
+        self.__dict__.pop("_prompt_rows", None)
 
     # -------------------- device / buffer helpers --------------------
 
@@ -766,6 +780,11 @@ class Qwen3TTSPromptEmbedsBuilder:
         """
         if isinstance(ref_audio, str):
             return self.load_audio_to_np(ref_audio)
+        return self.decode_inline_ref_audio(ref_audio)
+
+    @staticmethod
+    def decode_inline_ref_audio(ref_audio: object) -> tuple[np.ndarray, int]:
+        """The non-path part of :meth:`normalize_ref_audio`: no I/O or model state, so stage 0 runs it too."""
 
         def _is_sr(x: object) -> bool:
             try:
@@ -1026,7 +1045,10 @@ class Qwen3TTSPromptEmbedsBuilder:
             fmin=0,
             fmax=12000,
         ).transpose(1, 2)
-        spk = self._speaker_encoder(mels.to(device=dev, dtype=dtype))[0]
+        mels_dev = mels.to(device=dev, dtype=dtype)
+        runner = getattr(self, "speaker_graph_runner", None)
+        spk_out = runner.maybe_encode(mels_dev) if runner is not None else None
+        spk = spk_out[0] if spk_out is not None else self._speaker_encoder(mels_dev)[0]
         return spk.to(dtype=dtype)
 
     def encode_ref_audio_batch(
@@ -1424,8 +1446,8 @@ class Qwen3TTSPromptEmbedsBuilder:
         instruct_embed = None
         if isinstance(instruct, str) and instruct.strip():
             tok = self.get_text_tokenizer()
-            instruct_ids = tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"].to(
-                device=input_ids.device
+            instruct_ids = to_device_nonblocking(
+                tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"], dev
             )
             instruct_embed = text_projection(text_embedding(instruct_ids))
 
@@ -1604,7 +1626,10 @@ class Qwen3TTSPromptEmbedsBuilder:
                         created_at=_voice_created_at,
                     )
                     _cached = self._speaker_cache.get(_speaker_cache_key)
-                    if _cached is not None:
+                    if (
+                        _cached is not None
+                        and _cached.get("generation", self.speaker_generation) is self.speaker_generation
+                    ):
                         ref_code_cached = _cached.get("ref_code")
                         ref_spk_embed_cached = _cached.get("ref_spk_embedding")
                         if isinstance(ref_code_cached, torch.Tensor):
@@ -1699,6 +1724,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 self._speaker_cache.put(
                     _speaker_cache_key,
                     {
+                        "generation": self.speaker_generation,
                         "ref_code": ref_code_prompt.detach().cpu()
                         if isinstance(ref_code_prompt, torch.Tensor)
                         else None,

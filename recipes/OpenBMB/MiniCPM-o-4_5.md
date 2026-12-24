@@ -10,7 +10,7 @@
 - Task: Omni multimodal chat — accepts text / image / audio / video input;
   emits text and 24 kHz mono speech in the same response
 - Mode: Online full-duplex serving over the OpenAI Realtime protocol
-  (`/v1/realtime?duplex=1`, alias `/v1/duplex`), the OpenAI-compatible
+  (`/v1/realtime?duplex=1`), the OpenAI-compatible
   `/v1/chat/completions` API (plus Gradio demo) on the same server, and
   offline turn-based inference via `Omni.generate`. Besides those the server
   exposes only `/v1/models` and `/health`; the other turn-based HTTP routes

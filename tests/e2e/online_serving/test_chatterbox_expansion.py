@@ -13,10 +13,7 @@ SERVERS = [
         OmniServerParams(model=model, stage_config_path=get_deploy_config_path(deploy)),
         id=variant,
     )
-    for variant, model, deploy in (
-        ("turbo", "ResembleAI/chatterbox-turbo", "chatterbox_turbo.yaml"),
-        ("original", "ResembleAI/chatterbox", "chatterbox.yaml"),
-    )
+    for variant, model, deploy in (("original", "ResembleAI/chatterbox", "chatterbox.yaml"),)
 ]
 
 

@@ -161,6 +161,20 @@ def test_dummy_sampler_run_uses_stateless_prompt_logits(monkeypatch) -> None:
     runner.sampler.apply_staged_writes.assert_called_once_with()
 
 
+def test_kstep_sampler_warmup_uses_model_vocabulary_and_device(monkeypatch):
+    runner = _make_runner()
+    runner._kstep_frames = 25
+    runner.device = torch.device("cuda", 0)
+    runner.dtype = torch.bfloat16
+    runner.max_num_reqs = 64
+    runner.vocab_size = 6562
+    warmup = MagicMock()
+    runner.model = SimpleNamespace(warmup_kstep_sampling_kernels=warmup)
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert runner._dummy_sampler_run(None) is None
+    warmup.assert_called_once_with(runner.device, dtype=runner.dtype, frames=25, max_rows=16, vocab_size=6562)
+
+
 def test_dummy_sampler_run_without_stateless_hook_keeps_upstream_path() -> None:
     runner = _make_runner()
     runner._kstep_frames = 0
