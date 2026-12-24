@@ -234,9 +234,9 @@ def test_comment_tier_rejects_unsupported(monkeypatch, capsys, bootstrap, body):
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
 @pytest.mark.parametrize(
-    "selector", ["ready", "merge", "merge-test", "nightly", "nightly-test", "weekly", "weekly-test"]
+    "selector", ["ready-test", "merge", "merge-test", "nightly", "nightly-test", "weekly", "weekly-test"]
 )
-def test_comment_whole_tier_is_rejected(monkeypatch, bootstrap, selector):
+def test_comment_unsupported_tier_is_rejected(monkeypatch, bootstrap, selector):
     platform = "npu" if bootstrap == NPU_BOOTSTRAP_STEPS else "cuda"
     code, uploads, _ = _comment_upload(monkeypatch, bootstrap, f"/ci-{platform} {selector}")
     assert code == 1
@@ -244,9 +244,10 @@ def test_comment_whole_tier_is_rejected(monkeypatch, bootstrap, selector):
 
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
-def test_bare_comment_runs_filtered_ready_without_declarations(monkeypatch, bootstrap):
+@pytest.mark.parametrize("suffix", ["", " ready"])
+def test_ready_comment_runs_filtered_ready_without_declarations(monkeypatch, bootstrap, suffix):
     platform = bootstrap.parent.name
-    body = f"/ci-{platform}"
+    body = f"/ci-{platform}{suffix}"
     changed = ["tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py"]
     monkeypatch.setattr(runtime_shard, "discover_test_files", lambda *args: [])
     code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body, changed_files=changed)
@@ -273,9 +274,10 @@ def test_bare_comment_runs_filtered_ready_without_declarations(monkeypatch, boot
 
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
-def test_bare_comment_respects_ready_skip(monkeypatch, bootstrap):
+@pytest.mark.parametrize("suffix", ["", " ready"])
+def test_ready_comment_respects_ready_skip(monkeypatch, bootstrap, suffix):
     code, uploads, _ = _comment_upload(
-        monkeypatch, bootstrap, f"/ci-{bootstrap.parent.name}", changed_files=["docs/a.md"]
+        monkeypatch, bootstrap, f"/ci-{bootstrap.parent.name}{suffix}", changed_files=["docs/a.md"]
     )
     assert code == 0
     assert not uploads
@@ -371,7 +373,7 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
         for bootstrap, triggers, cases in [
             (
                 CUDA_BOOTSTRAP_STEPS,
-                ["ready", "npu-test", "cuda-test", "/ci-cuda"],
+                ["ready", "npu-test", "cuda-test", "/ci-cuda", "/ci-cuda ready"],
                 [
                     ("selected", "Simple Test | ready/Diffusion · Cache Test"),
                     ("old-head", "Simple Test"),
@@ -383,7 +385,7 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
             ),
             (
                 NPU_BOOTSTRAP_STEPS,
-                ["ready", "npu-test", "cuda-test", "/ci-npu"],
+                ["ready", "npu-test", "cuda-test", "/ci-npu", "/ci-npu ready"],
                 [
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
@@ -499,7 +501,7 @@ def test_explicit_comment_skips_declaration_lookup(monkeypatch, bootstrap, body,
     assert [job.get("key") or job["label"].removesuffix(" · Shard %N/%t") for job in jobs] == expected
 
 
-@pytest.mark.parametrize("trigger", ["ready", "/ci-cuda"])
+@pytest.mark.parametrize("trigger", ["ready", "/ci-cuda", "/ci-cuda ready"])
 @pytest.mark.parametrize("outcome", ["success", "timeout", "unavailable", "forbidden"])
 def test_ready_declaration_pagination_and_retries(monkeypatch, trigger, outcome):
     head = "a" * 40

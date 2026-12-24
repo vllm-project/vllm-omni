@@ -992,8 +992,10 @@ def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
     match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
     if payload.get("action") != "created" or not match:
         raise ValueError(f"expected a new PR comment of the form {command} <step key|exact YAML label>")
-    if match[1] in {"ready", "merge", "merge-test", "nightly", "nightly-test", "weekly", "weekly-test"}:
-        raise ValueError("whole-tier comments are not supported")
+    if match[1] == "ready":
+        return ""
+    if match[1] in {"merge", "merge-test", "nightly", "nightly-test", "weekly", "weekly-test"}:
+        raise ValueError("only Ready supports a tier command")
     return match[1]
 
 
@@ -1067,7 +1069,7 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
 
 
 def _render_comment_ready_bootstrap(path: Path) -> str:
-    """A bare command supplies the Ready trigger without requiring a PR label."""
+    """A Ready command supplies the trigger without requiring a PR label."""
     doc = yaml.safe_load(_load_bootstrap_steps(path))
     keys = BOOTSTRAP_IMAGE_BUILD_KEYS | {"upload-ready-pipeline"}
     doc["steps"] = [step for step in doc["steps"] if isinstance(step, dict) and step.get("key") in keys]

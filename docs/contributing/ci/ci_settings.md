@@ -7,10 +7,11 @@ For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_o
 ## Run CUDA or NPU CI from a PR comment
 
 In the PR conversation, a commenter trusted by Buildkite can request one or more jobs
-on one line. Matching is case-sensitive. Whole-tier comments such as
-`/ci-cuda ready`, `/ci-cuda merge`, `/ci-cuda nightly`, `/ci-cuda weekly`, and
-`/ci-npu nightly` are rejected, including their `-test` aliases. Explicit job
-selections bypass changed-file filtering.
+on one line. Matching is case-sensitive. `/ci-cuda ready` and `/ci-npu ready` are
+aliases for `/ci-cuda` and `/ci-npu`, respectively. Both forms use the same Ready
+declaration lookup and changed-file filtering. Other whole-tier commands
+(`merge`, `nightly`, `weekly` and their `-test` aliases) are rejected.
+Explicit job selections bypass changed-file filtering.
 Retry/rebuild of an earlier Buildkite build is not supported from comments.
 
 ### Selected jobs
@@ -75,7 +76,7 @@ own platform and the PR head SHA. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`
 prefix. Slash commands naming one or more jobs run those jobs directly and skip
 the declaration lookup, even when a declaration exists. Without a matching
-declaration, bare `/ci-cuda` and `/ci-npu` commands apply the same platform skip
+declaration, both forms of the Ready command apply the same platform skip
 rules and changed-file filtering as the Ready label. The command supplies the
 Ready trigger even if the PR has no `ready` label. This also applies when
 declarations are disabled or only match an earlier commit.
