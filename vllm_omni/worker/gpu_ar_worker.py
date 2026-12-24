@@ -20,9 +20,9 @@ from vllm_omni.worker.base import OmniGPUWorkerBase
 from vllm_omni.worker.memory_utils import request_memory_tolerant
 from vllm_omni.worker.mixins import OmniWorkerMixin
 from vllm_omni.worker.moe_prefill_warmup import warm_up_moe_prefill_kernels
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 from vllm_omni.worker.sampler_warmup import register_top_k_top_p_warmup
 from vllm_omni.worker.triton_attention_warmup import warm_up_triton_attention_prefill
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 logger = init_logger(__name__)
 
@@ -47,7 +47,7 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             )
         super().extend_kv_cache(num_blocks)
         if mooncake and self.model_runner.omni_prefix_cache is not None:
-            from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+            from vllm_omni.worker.mooncake_capture import bind_mooncake_prefix_cache
 
             bind_mooncake_prefix_cache(self.model_runner)
 
@@ -137,15 +137,16 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
                 # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
                 # here so the attribute always exists when the cache is enabled.
                 self.init_free_memory = current_platform.free_device_memory(self.device)
-            self.requested_memory = sharing_memory_request(
+            requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",
                 rank=self.rank,
                 kv_cache_bytes=self.cache_config.kv_cache_memory_bytes,
                 free_bytes=init_snapshot.free_memory,
             )
-            if self.requested_memory is None:
-                self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            if requested_memory is None:
+                requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            self.requested_memory = requested_memory
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))
         else:

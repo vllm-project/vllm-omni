@@ -229,8 +229,27 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
 
 
+@pytest.mark.parametrize("first_finished", [False, True])
+def test_kstep_finished_rows_decline_batch_without_writing(first_finished):
+    from tests.model_executor.models.minicpmo_4_5.test_talker_kstep_feedback import _make_talker
+
+    model = _make_talker(k_step_frames=2, scripted_samples=[]).to("npu")
+    model._request_audio_states = {
+        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([3], device="npu")},
+        "b": {"finished": True},
+    }
+    target = torch.ones(4, 4, device="npu")
+    infos = [{"req_id": "a"}, {"req_id": "b"}]
+    assert not model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1)
+    torch.testing.assert_close(target, torch.ones_like(target))
+
+
+@pytest.mark.parametrize(
+    ("mode", "route", "capacity"),
+    [("turn", None, 128), ("duplex", "alternate", 128), ("turn", "alternate", 256), ("turn", "half", 256)],
+)
 @pytest.mark.parametrize("matches", [False, True])
-def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
+def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, mode, route, capacity):
     graph = Mock(spec=["layer_names", "kv", "bind", "run", "snapshot_kv", "restore_kv", "qualified"])
     graph.layer_names = ("layer",)
     graph.kv = [torch.zeros(2, 1)]
@@ -250,8 +269,11 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     monkeypatch.setattr(talker_fused_decode, "check_shadow", shadow_check)
     commit = Mock(return_value="optimized")
     monkeypatch.setattr(talker_fused_decode, "commit", commit)
-    batch = Mock(spec=["num_reqs"], num_reqs=1)
+    runner.model_config.session_mode = mode
+    runner.vllm_config.additional_config = {"replica_routing_policy": route}
+    batch = Mock(spec=["num_reqs", "seq_lens_np"], num_reqs=1, seq_lens_np=np.array([64]))
     assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
+    assert runner._talker_fused_graphs == {capacity: graph}
     shadow_check.assert_called_once()
     commit.assert_not_called()
     assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == (
@@ -489,6 +511,9 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
         (2, 512, None, "turn", None),
         (8, 256, None, "turn", None),
         (12, 256, "alternate", "turn", None),
+        (9, 256, "alternate", "turn", None),
+        (10, 256, "half", "turn", None),
+        (15, 256, "alternate", "turn", "kv"),
         (13, 256, "alternate", "turn", None),
         (14, 256, None, "turn", None),
         (14, 256, "half", "duplex", None),
@@ -525,7 +550,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if rows == 12 or (13 <= rows <= 14 and (replica_route, session_mode) != ("alternate", "turn")):
+    if 8 < rows < 16 and (replica_route not in ("alternate", "half") or session_mode != "turn"):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
     if rows > 8 and wide_capacity == 256:

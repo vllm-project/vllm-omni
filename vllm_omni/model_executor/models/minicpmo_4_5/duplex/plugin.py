@@ -21,7 +21,7 @@ from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -50,7 +50,7 @@ from vllm_omni.engine.duplex.plugin import (
     reject_changed_runtime_value,
     reject_private_runtime_keys,
 )
-from vllm_omni.model_executor.common.duplex.payload import payload_audio
+from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload, payload_audio
 from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
 from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerce_int
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
@@ -420,6 +420,10 @@ def build_duplex_data_plane_prompt(
         # force_listen. A session that did not ask for them samples exactly
         # as before: neutral values never touch the payload.
         payload = {**payload, "listen_prob_scale": listen_scale, "listen_top_k": listen_top_k}
+    fields: dict[str, object] = {"scheduler_token_id": token_id}
+    window = runtime_config.get("duplex_window_config")
+    if isinstance(window, dict) and window.get("basic_dual_span"):
+        fields["span_observation"] = _span_observation(payload)
     return build_duplex_append_prompt(
         request_id=request_id,
         fence=fence,
@@ -430,8 +434,40 @@ def build_duplex_data_plane_prompt(
         payload=payload,
         final=final,
         prompt_token_ids=[token_id] * token_budget,
-        model_fields={"scheduler_token_id": token_id},
+        model_fields=fields,
     )
+
+
+def _span_observation(payload: object) -> tuple[bytes, float]:
+    from io import BytesIO
+
+    from PIL import Image
+
+    frame = b""
+    if frames := _duplex_frames(payload):
+        try:
+            with open_image(BytesIO(b64decode(frames[0], validate=True))) as image:
+                image.draft("RGB", (16, 16))
+                frame = image.convert("RGB").resize((16, 16), Image.Resampling.BOX).tobytes()
+        except (BinasciiError, ValueError, OSError, Image.DecompressionBombError):
+            pass
+    if payload_audio(payload) is None:
+        return frame, 0.0
+    try:
+        pcm = decode_pcm_f32le_payload(payload, sample_rate_hz=MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ)
+    except ValueError:
+        return frame, 0.0
+    samples = np.frombuffer(pcm, dtype="<f4")
+    window_samples = MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ // 50
+    count = len(samples) // window_samples
+    if not count:
+        return frame, 0.0
+    windows = np.clip(samples[: count * window_samples], -1.0, 1.0).reshape(-1, window_samples)
+    envelope = np.mean(windows * windows, axis=1)
+    energy = float(np.max(envelope))
+    if not math.isfinite(energy) or energy <= 0:
+        return frame, 0.0
+    return frame, energy
 
 
 # ---- engine policy helpers: listen decision ----
@@ -769,14 +805,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
     plugin_id = "minicpmo45"
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
-    #: Input-clocked sessions: a unit is one 1 s chunk Stage 0 decides;
-    #: ``unit_output_complete`` below finds where Code2Wav's audio for a
-    #: speaking unit ends. Audio only: a committed turn with video frames is
-    #: split into separate VISION units (``prepare_commit_prefix``), which
-    #: the clock does not account for when the commit is deferred behind a
-    #: response.
     supports_input_clock = True
-    input_clock_input_modalities = frozenset({"audio"})
+    input_clock_input_modalities = frozenset({"audio", "video"})
     silence_continuation_samples = 16000
 
     def interruption_payload(self) -> dict[str, object] | None:
@@ -860,7 +890,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 payload = {**payload, "text_before_unit": True}
             text_ids = await asyncio.to_thread(tokenizer.encode, text, add_special_tokens=False)
             payload = {**payload, "text_token_ids": text_ids}
-        return self.plan_append(
+        plan = partial(
+            self.plan_append,
             request_id=request_id,
             fence=fence,
             session_config=session_config,
@@ -871,6 +902,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             final=final,
             sampling_params=sampling_params,
         )
+
+        window = runtime_config.get("duplex_window_config")
+        if isinstance(window, dict) and window.get("basic_dual_span"):
+            return await asyncio.to_thread(plan)
+        return plan()
 
     def plan_append(
         self,
@@ -1067,17 +1103,47 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         extra = dict(thinker.runtime_config.additional_config or {})
         extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
         device = (thinker.runtime_config.devices or "").strip()
+        full_pipeline = (
+            self._pipeline_config is not None
+            and self._pipeline_config.model_type == "minicpmo_4_5"
+            and local_full_pipeline
+            and len(stages) == 3
+            and {stage.model_stage for stage in stages} == {"llm", "tts", "code2wav"}
+        )
+        if current_omni_platform.is_cuda():
+            # Resolve after stage overrides. Code2Wav replicas can share the Thinker's GPU.
+            if (
+                full_pipeline
+                and device.isdecimal()
+                and thinker.runtime_config.num_replicas == 1
+                and all(
+                    stage.parallel_config.tensor_parallel_size == 1
+                    and stage.parallel_config.pipeline_parallel_size == 1
+                    and stage.parallel_config.data_parallel_size == 1
+                    and all(part.strip() == device for part in (stage.runtime_config.devices or "").split(","))
+                    for stage in stages
+                )
+            ):
+                extra.setdefault("minicpmo_duplex_early_cpu_preprocessing", True)
+                extra.setdefault("minicpmo_duplex_split_prefill_decode", True)
+                if extra.get("duplex_encoder_endpoints") is None:
+                    extra.setdefault(
+                        "duplex_encoder_config",
+                        {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
+                    )
+                logger.info(
+                    "MiniCPM-o CUDA duplex: early CPU preprocessing=%s, P/D rotation=%s, managed encoder=%s",
+                    extra["minicpmo_duplex_early_cpu_preprocessing"],
+                    extra["minicpmo_duplex_split_prefill_decode"],
+                    extra.get("duplex_encoder_config") is not None,
+                )
+            thinker.runtime_config.additional_config = extra or None
+            return
         if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
             reason = "disabled in the Thinker additional_config"
         elif not current_omni_platform.is_npu():
             reason = "requires Ascend"
-        elif (
-            self._pipeline_config is None
-            or self._pipeline_config.model_type != "minicpmo_4_5"
-            or not local_full_pipeline
-            or len(stages) != 3
-            or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
-        ):
+        elif not full_pipeline:
             reason = "requires all three local stages"
         elif not device.isdecimal() or any(
             stage.runtime_config.num_replicas != 1
@@ -1288,6 +1354,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def _pop_window_config(extra_body: dict[str, object]) -> MiniCPMO45DuplexWindowConfig | None:
         names = (
             "sliding_window_mode",
+            "basic_dual_span",
             "basic_window_high_tokens",
             "basic_window_low_tokens",
             "context_previous_max_tokens",
