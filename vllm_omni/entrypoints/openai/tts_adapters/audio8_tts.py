@@ -42,20 +42,9 @@ class Audio8TTSAdapter(ARTTSAdapter):
         self._cached_tokenizer: Any = None
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
-        server = self.ctx.server
-        err = server._apply_uploaded_speaker(request)
+        err = self._validate_voice_clone_input(request)
         if err:
             return err
-        if not request.input or not request.input.strip():
-            return "Input text cannot be empty"
-
-        if request.ref_audio is not None:
-            fmt_err = server._validate_ref_audio_format(request.ref_audio)
-            if fmt_err:
-                return fmt_err
-            if not request.ref_text or not request.ref_text.strip():
-                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
-
         return self._validate_max_new_tokens(request)
 
     def apply_sampling_overrides(

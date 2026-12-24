@@ -53,13 +53,14 @@ from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
+from vllm_omni.entrypoints.openai.lora import apply_lora
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.generation.sampling import apply_video_sampling_overrides, require_video_stages
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
@@ -1274,24 +1275,7 @@ class OmniStreamingVideoOutputHandler:
             gen_params.fps = vp.fps
             gen_params.frame_rate = float(vp.fps)
 
-        provided_fields = request.model_fields_set
-        if "num_inference_steps" in provided_fields and request.num_inference_steps is not None:
-            gen_params.num_inference_steps = request.num_inference_steps
-        if "quality" in provided_fields:
-            gen_params.quality = request.quality
-        if "guidance_scale" in provided_fields and request.guidance_scale is not None:
-            gen_params.guidance_scale = request.guidance_scale
-        if "guidance_scale_2" in provided_fields and request.guidance_scale_2 is not None:
-            gen_params.guidance_scale_2 = request.guidance_scale_2
-        if "true_cfg_scale" in provided_fields and request.true_cfg_scale is not None:
-            gen_params.true_cfg_scale = request.true_cfg_scale
-        if "seed" in provided_fields and request.seed is not None:
-            gen_params.seed = request.seed
-        if "boundary_ratio" in provided_fields and request.boundary_ratio is not None:
-            gen_params.boundary_ratio = request.boundary_ratio
-        if "flow_shift" in provided_fields and request.flow_shift is not None:
-            gen_params.extra_args["flow_shift"] = request.flow_shift
-
+        apply_video_sampling_overrides(request, gen_params)
         if request.extra_params is not None:
             if not isinstance(request.extra_params, dict):
                 raise HTTPException(
@@ -1309,7 +1293,7 @@ class OmniStreamingVideoOutputHandler:
             gen_params.extra_args.update(request.extra_params)
             gen_params.extra_args.pop("latent_cache_key", None)
 
-        self._apply_lora(request.lora, gen_params)
+        apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp
 
     def _validate_reference_limits(self, request: VideoGenerationRequest) -> int:
@@ -1385,23 +1369,6 @@ class OmniStreamingVideoOutputHandler:
             )
         return media_data
 
-    @staticmethod
-    def _apply_lora(lora_body: Any, gen_params: OmniDiffusionSamplingParams) -> None:
-        try:
-            lora_requests, lora_scales = parse_lora_requests(lora_body)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST.value,
-                detail=str(e),
-            ) from e
-
-        if not lora_requests:
-            return
-
-        assert lora_scales is not None
-        gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
-
     async def _iter_generation_outputs(
         self,
         prompt: OmniTextPrompt,
@@ -1409,19 +1376,7 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         progress: _SessionProgress,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
-        stage_configs = self._stage_configs or self._engine_client.stage_configs
-        if not stage_configs:
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="Stage configs not found. Start server with an omni diffusion model.",
-            )
-
-        if not is_video_generation_pipeline(stage_configs):
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="No final video output stage found in video generation pipeline.",
-            )
-
+        stage_configs = require_video_stages(self._stage_configs or getattr(self._engine_client, "stage_configs", None))
         sampling_params_list = build_stage_sampling_params_list(
             list(stage_configs),
             get_default_sampling_params_list(self._engine_client),

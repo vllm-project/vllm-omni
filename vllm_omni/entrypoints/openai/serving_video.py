@@ -24,6 +24,7 @@ from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.diffusion.model_metadata import DiffusionModelMetadata, get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.media_utils import count_mp4_frames, normalize_preencode_batch_frames
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
+from vllm_omni.entrypoints.openai.lora import apply_lora
 from vllm_omni.entrypoints.openai.protocol.videos import (
     DEFAULT_FPS,
     VideoAction,
@@ -37,7 +38,8 @@ from vllm_omni.entrypoints.openai.stage_params import (
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.utils import get_stage_type, is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.utils import get_stage_type
+from vllm_omni.entrypoints.openai.video.generation.sampling import apply_video_sampling_overrides, require_video_stages
 from vllm_omni.entrypoints.openai.video_api_utils import (
     _encode_video_bytes,
     _PlanarFrameConverter,
@@ -608,28 +610,12 @@ class OmniOpenAIServingVideo:
         if "frame_interpolation_model_path" in provided_fields:
             gen_params.frame_interpolation_model_path = request.frame_interpolation_model_path
 
-        if "num_inference_steps" in provided_fields and request.num_inference_steps is not None:
-            gen_params.num_inference_steps = request.num_inference_steps
-        if "quality" in provided_fields:
-            gen_params.quality = request.quality
-        if "guidance_scale" in provided_fields and request.guidance_scale is not None:
-            gen_params.guidance_scale = request.guidance_scale
-        if "guidance_scale_2" in provided_fields and request.guidance_scale_2 is not None:
-            gen_params.guidance_scale_2 = request.guidance_scale_2
-        if "true_cfg_scale" in provided_fields and request.true_cfg_scale is not None:
-            gen_params.true_cfg_scale = request.true_cfg_scale
-        if "seed" in provided_fields and request.seed is not None:
-            gen_params.seed = request.seed
-        if "boundary_ratio" in provided_fields and request.boundary_ratio is not None:
-            gen_params.boundary_ratio = request.boundary_ratio
-
+        apply_video_sampling_overrides(request, gen_params)
         logger.info(
             "Boundary ratio parse: request=%s gen_params=%s",
             request.boundary_ratio,
             gen_params.boundary_ratio,
         )
-        if "flow_shift" in provided_fields and request.flow_shift is not None:
-            gen_params.extra_args["flow_shift"] = request.flow_shift
         if "generate_sound" in provided_fields:
             gen_params.extra_args["generate_sound"] = request.generate_sound
         if "sound_duration" in provided_fields and request.sound_duration is not None:
@@ -717,7 +703,7 @@ class OmniOpenAIServingVideo:
                 except ValueError as exc:
                     raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
 
-        self._apply_lora(request.lora, gen_params)
+        apply_lora(request.lora, gen_params)
 
         logger.info(
             "Video sampling params: steps=%s guidance=%s guidance_2=%s seed=%s",
@@ -932,22 +918,6 @@ class OmniOpenAIServingVideo:
             return False
         return "num_frames" in video_params.model_fields_set and video_params.num_frames is not None
 
-    @staticmethod
-    def _apply_lora(lora_body: Any, gen_params: OmniDiffusionSamplingParams) -> None:
-        try:
-            lora_requests, lora_scales = parse_lora_requests(lora_body)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST.value,
-                detail=str(e),
-            ) from e
-
-        if not lora_requests:
-            return
-
-        gen_params.lora_request = lora_requests
-        gen_params.lora_scale = cast("float | list[float]", lora_scales)
-
     async def _run_generation(
         self,
         prompt: OmniTextPrompt,
@@ -956,23 +926,7 @@ class OmniOpenAIServingVideo:
         *,
         on_started: Callable[[], Awaitable[None]] | None = None,
     ) -> object:
-        stage_configs = self._stage_configs or getattr(self._engine_client, "stage_configs", None)
-
-        if not stage_configs:
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="Stage configs not found. Start server with an omni diffusion model.",
-            )
-
-        # Video pipelines may use preparatory AR stages (for example, a
-        # vLLM-hosted text encoder) before the diffusion stage.
-        if not is_video_generation_pipeline(stage_configs):
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="No final video output stage found in video generation pipeline.",
-            )
-
-        # Common generation logic for both paths
+        stage_configs = require_video_stages(self._stage_configs or getattr(self._engine_client, "stage_configs", None))
         engine_client = cast(AsyncOmni, self._engine_client)
         gen_params.emit_request_lifecycle = on_started is not None
         sampling_params_list = build_stage_sampling_params_list(

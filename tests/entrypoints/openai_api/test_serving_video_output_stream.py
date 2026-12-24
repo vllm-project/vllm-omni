@@ -1734,6 +1734,19 @@ class TestStreamingVideoOutputExtraParams:
         assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
         assert "preencode_mp4" in excinfo.value.detail
 
+    async def test_explicit_video_overrides_and_lora_stack(self):
+        request = VideoGenerationRequest(
+            prompt="p",
+            seed=0,
+            guidance_scale=0.0,
+            flow_shift=1.0,
+            lora=[{"name": "a", "path": "/a"}, {"name": "b", "path": "/b", "scale": 0.25}],
+        )
+        _, params, _ = await self._handler()._build_prompt_and_sampling_params(request)
+        assert (params.seed, params.guidance_scale, params.extra_args["flow_shift"]) == (0, 0.0, 1.0)
+        assert [item.lora_name for item in params.lora_request] == ["a", "b"]
+        assert params.lora_scale == [1.0, 0.25]
+
     async def test_other_extra_params_still_reach_the_engine(self):
         request = VideoGenerationRequest(prompt="p", extra_params={"flow_shift": 3.0})
 

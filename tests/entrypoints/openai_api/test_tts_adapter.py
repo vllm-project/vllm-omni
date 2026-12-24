@@ -115,6 +115,22 @@ EXPECTED_MODEL_TYPES = {
 }
 
 
+@pytest.mark.parametrize("name", ["audio8_tts", "fish_tts", "fish_omni_tts"])
+def test_voice_cloning_requires_transcript_after_speaker_resolution(name, mocker):
+    def resolve_speaker(request):
+        request.ref_audio = "data:audio/wav;base64,UklGRg=="
+
+    server = SimpleNamespace(
+        _apply_uploaded_speaker=resolve_speaker, _validate_ref_audio_format=mocker.Mock(return_value=None)
+    )
+    adapter = resolve_adapter(name)(SpeechServingContext(server=server))
+    request = OpenAICreateSpeechRequest(input="Speak", voice="uploaded")
+    assert "ref_text" in adapter.validate(request)
+    server._validate_ref_audio_format.assert_called_once_with(request.ref_audio)
+    request.ref_text = "Reference"
+    assert adapter.validate(request) is None
+
+
 def test_all_model_types_registered():
     assert EXPECTED_MODEL_TYPES <= all_tts_model_types()
 
