@@ -117,9 +117,9 @@ def _get_function_source(source: str, class_name: str | None, func_name: str) ->
                     return result
             pending.extend(base.id for base in node.bases if isinstance(base, ast.Name))
     else:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
-                result = ast.get_source_segment(source, node)
+        for candidate in ast.walk(tree):
+            if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)) and candidate.name == func_name:
+                result = ast.get_source_segment(source, candidate)
                 assert result is not None, f"{func_name} source not found"
                 return result
     raise AssertionError(f"Function {class_name + '.' if class_name else ''}{func_name} not found in source")
