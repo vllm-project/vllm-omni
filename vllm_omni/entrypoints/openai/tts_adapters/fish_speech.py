@@ -48,9 +48,9 @@ class FishSpeechAdapter(ARTTSAdapter):
         if self._tokenizer is None:
             from transformers import AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                self.ctx.engine_client.model_config.model, trust_remote_code=True
-            )
+            engine_client = self.ctx.engine_client
+            assert engine_client is not None, "fish_speech serving needs an AR engine client"
+            self._tokenizer = AutoTokenizer.from_pretrained(engine_client.model_config.model, trust_remote_code=True)
         return self._tokenizer
 
     def _estimate_prompt_len(self, text: str, ref_text: str, ref_audio: object) -> int:
@@ -124,20 +124,9 @@ class FishSpeechAdapter(ARTTSAdapter):
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate Fish Speech request parameters. Returns error message or None."""
-        server = self.ctx.server
-        err = server._apply_uploaded_speaker(request)
+        err = self._validate_voice_clone_input(request)
         if err:
             return err
-        if not request.input or not request.input.strip():
-            return "Input text cannot be empty"
-
-        if request.ref_audio is not None:
-            fmt_err = server._validate_ref_audio_format(request.ref_audio)
-            if fmt_err:
-                return fmt_err
-            if not request.ref_text or not request.ref_text.strip():
-                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
-
         return self._validate_max_new_tokens(request)
 
     async def build(

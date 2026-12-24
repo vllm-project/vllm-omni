@@ -135,24 +135,15 @@ class FishOmniAdapter(ARTTSAdapter):
 
             if parse_reference_top_p(request.extra_params["fish_omni_reference_top_p"]) is None:
                 return "fish_omni_reference_top_p must be a number in (0, 1]"
-        server = self.ctx.server
         if request.ref_audio_codes is not None:
             if request.voice:
                 return "'ref_audio_codes' and an uploaded 'voice' are mutually exclusive"
             err = self._reference_codes_error(request.ref_audio_codes)
             if err:
                 return err
-        err = server._apply_uploaded_speaker(request)
+        err = self._validate_voice_clone_input(request)
         if err:
             return err
-        if not request.input or not request.input.strip():
-            return "Input text cannot be empty"
-        if request.ref_audio is not None:
-            fmt_err = server._validate_ref_audio_format(request.ref_audio)
-            if fmt_err:
-                return fmt_err
-            if not request.ref_text or not request.ref_text.strip():
-                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
         err = self._epsilon_cutoff_error(request)
         if err:
             return err
