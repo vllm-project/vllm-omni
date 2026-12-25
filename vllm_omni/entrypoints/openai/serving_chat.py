@@ -688,6 +688,75 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return metrics
         return None
 
+    @staticmethod
+    def _non_negative_int(value: object) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    def _select_thinker_stage_metrics(self, metrics: object) -> Mapping[object, object] | None:
+        """Select the comprehension/text stage entry from a stage_metrics snapshot."""
+        if not isinstance(metrics, Mapping):
+            return None
+        stage_metrics = metrics.get("stage_metrics")
+        if not isinstance(stage_metrics, Mapping) or not stage_metrics:
+            return None
+
+        stage_configs = getattr(self.engine_client, "stage_configs", None)
+        if isinstance(stage_configs, Sequence) and not isinstance(stage_configs, (str, bytes)):
+            comp_idx = self._find_comprehension_stage_index(stage_configs)
+            if comp_idx is not None:
+                entry = stage_metrics.get(str(comp_idx))
+                if entry is None:
+                    entry = stage_metrics.get(comp_idx)
+                return entry if isinstance(entry, Mapping) else None
+
+        best_text_entry: Mapping[object, object] | None = None
+        best_text_stage_id: int | None = None
+        for raw_key, entry in stage_metrics.items():
+            if not isinstance(entry, Mapping) or entry.get("final_output_type") != "text":
+                continue
+            stage_id = self._non_negative_int(entry.get("stage_id"))
+            if stage_id is None and isinstance(raw_key, str) and raw_key.isdigit():
+                stage_id = int(raw_key)
+            elif stage_id is None:
+                stage_id = self._non_negative_int(raw_key)
+            if best_text_entry is None or (
+                stage_id is not None and (best_text_stage_id is None or stage_id < best_text_stage_id)
+            ):
+                best_text_entry = entry
+                best_text_stage_id = stage_id
+        if best_text_entry is not None:
+            return best_text_entry
+
+        fallback_entry = stage_metrics.get("0")
+        if fallback_entry is None:
+            fallback_entry = stage_metrics.get(0)
+        return fallback_entry if isinstance(fallback_entry, Mapping) else None
+
+    def _extract_thinker_stage_fallback(self, metrics: object) -> tuple[int | None, int | None, str | None]:
+        """Extract thinker (prompt_tokens, completion_tokens, finish_reason) from stage_metrics."""
+        entry = self._select_thinker_stage_metrics(metrics)
+        if entry is None:
+            return None, None, None
+        prompt_tokens = self._non_negative_int(entry.get(_metric_defs.NUM_TOKENS_IN))
+        completion_tokens = self._non_negative_int(entry.get(_metric_defs.NUM_TOKENS_OUT))
+        raw_finish_reason = entry.get("finish_reason")
+        finish_reason = raw_finish_reason if isinstance(raw_finish_reason, str) and raw_finish_reason else None
+        return prompt_tokens, completion_tokens, finish_reason
+
+    @staticmethod
+    def _resolve_audio_fallback_finish_reason(
+        current_reason: str | None,
+        stage_finish_reason: str | None,
+    ) -> str | None:
+        """Resolve an audio choice's finish_reason using the thinker stage fallback."""
+        if stage_finish_reason is None:
+            return current_reason
+        if stage_finish_reason == "length" or current_reason in (None, "stop"):
+            return stage_finish_reason
+        return current_reason
+
     async def create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -1861,6 +1930,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         include_usage, include_continuous_usage = should_include_usage(stream_options, self.enable_force_include_usage)
 
         last_metrics: dict[str, Any] | None = None
+        saw_text_output = False
+        saw_audio_output = False
+        stage_prompt_tokens: int | None = None
+        stage_completion_tokens: int | None = None
+        stage_finish_reason: str | None = None
         # Hold a strong reference to the audio request state so the
         # streaming-finalize hook below survives the inner generator's
         # _log_summary_and_cleanup, which pops request_states[request_id]
@@ -1874,6 +1948,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     logger.warning(f"final output type: {final_output_type} is not needed by the request")
                     continue
 
+                if final_output_type == "text":
+                    saw_text_output = True
+                elif final_output_type == "audio":
+                    saw_audio_output = True
+
                 # Track which modalities have actually appeared in the stream.
                 # This is used to determine when all *produced* modalities have
                 # finished, which may be a subset of request.modalities when the
@@ -1883,6 +1962,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                 if omni_res.metrics:
                     last_metrics = omni_res.metrics
+                    if not saw_text_output:
+                        prompt_tokens, completion_tokens, finish_reason = self._extract_thinker_stage_fallback(
+                            omni_res.metrics
+                        )
+                        if prompt_tokens is not None:
+                            stage_prompt_tokens = prompt_tokens
+                        if completion_tokens is not None:
+                            stage_completion_tokens = completion_tokens
+                        if finish_reason is not None:
+                            stage_finish_reason = finish_reason
 
                 # Initialize role before conditional blocks to avoid UnboundLocalError
                 # when handling audio/image responses
@@ -2585,6 +2674,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 "stop",
                             ):
                                 choice.finish_reason = "tool_calls"
+                            elif not saw_text_output:
+                                choice.finish_reason = self._resolve_audio_fallback_finish_reason(
+                                    choice.finish_reason, stage_finish_reason
+                                )
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
                     if req_state is not None and req_state.request_arrival_ts > 0 and chunk_bytes > 0:
@@ -2601,10 +2694,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         modality=final_output_type,
                         metrics=self._filter_stage_metrics_detail(omni_res.metrics, request),
                     )
+                    chunk_prompt_tokens = num_prompt_tokens if saw_text_output else (stage_prompt_tokens or 0)
                     chunk.usage = UsageInfo(
-                        prompt_tokens=num_prompt_tokens,
+                        prompt_tokens=chunk_prompt_tokens,
                         completion_tokens=0,
-                        total_tokens=num_prompt_tokens,
+                        total_tokens=chunk_prompt_tokens,
                     )
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {data}\n\n"
@@ -2663,12 +2757,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             # never produced), emit a final stop chunk for that choice.
             for i in range(num_choices):
                 if modality_finished[i] and not stop_reason_emitted[i]:
+                    if text_finish_reason[i] in ("length", "tool_calls"):
+                        fallback_reason = text_finish_reason[i]
+                    elif saw_audio_output and not saw_text_output and stage_finish_reason is not None:
+                        fallback_reason = stage_finish_reason
+                    else:
+                        fallback_reason = "stop"
                     stop_choice = ChatCompletionResponseStreamChoice(
                         index=i,
                         delta=DeltaMessage(),
-                        finish_reason=(
-                            text_finish_reason[i] if text_finish_reason[i] in ("length", "tool_calls") else "stop"
-                        ),
+                        finish_reason=fallback_reason,
                     )
                     stop_chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
@@ -2697,14 +2795,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     sample_rate=(req_state_audio_ref.audio_sample_rate or _metric_defs.DEFAULT_AUDIO_SAMPLE_RATE),
                 )
 
+            final_prompt_tokens = num_prompt_tokens
+            final_completion_tokens = sum(previous_num_tokens)
+            if saw_audio_output and not saw_text_output:
+                if stage_prompt_tokens is not None:
+                    final_prompt_tokens = stage_prompt_tokens
+                if stage_completion_tokens is not None:
+                    final_completion_tokens = stage_completion_tokens
+
             # once the final token is handled, if stream_options.include_usage
             # is sent, send the usage
             if include_usage:
-                completion_tokens = sum(previous_num_tokens)
                 final_usage = UsageInfo(
-                    prompt_tokens=num_prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=num_prompt_tokens + completion_tokens,
+                    prompt_tokens=final_prompt_tokens,
+                    completion_tokens=final_completion_tokens,
+                    total_tokens=final_prompt_tokens + final_completion_tokens,
                 )
                 final_usage.prompt_tokens_details = _make_prompt_tokens_details(
                     self.enable_prompt_tokens_details,
@@ -2726,11 +2831,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 yield f"data: {final_usage_data}\n\n"
 
             # report to FastAPI middleware aggregate usage across all choices
-            num_completion_tokens = sum(previous_num_tokens)
             request_metadata.final_usage_info = UsageInfo(
-                prompt_tokens=num_prompt_tokens,
-                completion_tokens=num_completion_tokens,
-                total_tokens=num_prompt_tokens + num_completion_tokens,
+                prompt_tokens=final_prompt_tokens,
+                completion_tokens=final_completion_tokens,
+                total_tokens=final_prompt_tokens + final_completion_tokens,
             )
 
             # Log complete streaming response if output logging is enabled
@@ -2807,6 +2911,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         prompt_token_ids = None
         kv_transfer_params = None
         response_metrics: dict[str, Any] | None = None
+        saw_text_output = False
+        stage_prompt_tokens: int | None = None
+        stage_completion_tokens: int | None = None
+        stage_finish_reason: str | None = None
 
         # For text+audio requests the audio final output shares output
         # indexes with the text final output. Collect audio choices and
@@ -2831,6 +2939,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 continue
 
             if omni_outputs.final_output_type == "text":
+                saw_text_output = True
                 if omni_outputs.stage_id is not None or omni_outputs.outputs:
                     (
                         choices_data,
@@ -2887,6 +2996,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 continue
             if omni_outputs.metrics:
                 response_metrics = dict(omni_outputs.metrics)
+                if not saw_text_output:
+                    prompt_tokens, completion_tokens, finish_reason = self._extract_thinker_stage_fallback(
+                        omni_outputs.metrics
+                    )
+                    if prompt_tokens is not None:
+                        stage_prompt_tokens = prompt_tokens
+                    if completion_tokens is not None:
+                        stage_completion_tokens = completion_tokens
+                    if finish_reason is not None:
+                        stage_finish_reason = finish_reason
             if omni_outputs.final_output_type == "image":
                 # Expose diffusion profiler metrics on the top-level response for benchmarks / clients.
                 if response_metrics is None:
@@ -2904,6 +3023,26 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
             choices = self._merge_audio_choices(choices, pending_audio_choices)
+            if not saw_text_output:
+                if stage_prompt_tokens is not None or stage_completion_tokens is not None:
+                    prompt_tokens = stage_prompt_tokens or 0
+                    completion_tokens = stage_completion_tokens or 0
+                    usage = UsageInfo(
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=prompt_tokens + completion_tokens,
+                    )
+                    usage.prompt_tokens_details = _make_prompt_tokens_details(
+                        self.enable_prompt_tokens_details,
+                        None,
+                        None,
+                        mm_token_counts,
+                    )
+                if stage_finish_reason is not None:
+                    for choice in choices:
+                        choice.finish_reason = self._resolve_audio_fallback_finish_reason(
+                            choice.finish_reason, stage_finish_reason
+                        )
 
         response_metrics = self._filter_stage_metrics_detail(response_metrics, request)
 
