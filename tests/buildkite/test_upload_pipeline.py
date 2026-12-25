@@ -527,6 +527,32 @@ def test_explicit_missing_job_fails_without_fallback(monkeypatch, bootstrap, mul
     assert "PR step matches 'missing-job'" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+@pytest.mark.parametrize("missing_first", [True, False])
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [
+        ("merge/Distributed Test", "must belong to the ready CI tier"),
+        ("nightly/job", "must belong to the ready CI tier"),
+        ("ambiguous", "multiple .* PR steps match"),
+    ],
+)
+def test_missing_declaration_job_cannot_mask_invalid_selector(
+    tmp_path, monkeypatch, bootstrap, missing_first, invalid, error
+):
+    platform = bootstrap.parent.name
+    ready = tmp_path / "ready.yml"
+    group = {"group": "Ready", "steps": [{"label": "ambiguous"}, {"label": "ambiguous"}]}
+    if platform == "cuda":
+        group["depends_on"] = "upload-ready-pipeline"
+    ready.write_text(yaml.safe_dump({"steps": [group]}), encoding="utf-8")
+    monkeypatch.setattr(upload_pipeline, "_comment_test_yaml", lambda *args: ready)
+
+    selector = f"missing-job | {invalid}" if missing_first else f"{invalid} | missing-job"
+    with pytest.raises(ValueError, match=error):
+        upload_pipeline._render_declared_ready_jobs(selector, bootstrap)
+
+
 @pytest.mark.parametrize("trigger", ["ready", "/ci-cuda", "/ci-cuda ready"])
 @pytest.mark.parametrize("source", ["comments", "reviews"])
 @pytest.mark.parametrize("outcome", ["success", "timeout", "unavailable", "forbidden"])

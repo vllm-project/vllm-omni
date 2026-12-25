@@ -963,8 +963,11 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+_COMMENT_TIERS = ("ready", "merge", "nightly", "weekly")
+
+
 def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
-    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    return ("ready", "nightly") if platform == "npu" else _COMMENT_TIERS
 
 
 def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
@@ -1114,8 +1117,25 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     if any(not part for part in selectors) or len(set(selectors)) != len(selectors):
         raise ValueError("select distinct, non-empty job names separated by ' | '")
 
-    # Resolve every selector before rendering can write shard files.
-    resolved = [_resolve_comment_job(part, bootstrap_path, required_tier=required_tier) for part in selectors]
+    if required_tier is not None:
+        for part in selectors:
+            prefix, separator, _ = part.partition("/")
+            if separator and prefix in _COMMENT_TIERS and prefix != required_tier:
+                raise ValueError(f"job {part!r} must belong to the {required_tier} CI tier")
+
+    # A stale name must not hide a later ambiguous match or leave partial shard files.
+    resolved = []
+    missing = None
+    for part in selectors:
+        try:
+            resolved.append(_resolve_comment_job(part, bootstrap_path, required_tier=required_tier))
+        except _MissingJobError as exc:
+            if required_tier is None:
+                raise
+            missing = missing or exc
+    if missing is not None:
+        raise missing
+
     rendered = [_render_comment_job(bootstrap_path, *job) for job in resolved]
     if len(rendered) == 1:
         return yaml.safe_dump(rendered[0], sort_keys=False, width=4096)
@@ -1152,15 +1172,11 @@ def _resolve_comment_job(
     selector: str, bootstrap_path: Path, *, required_tier: str | None = None
 ) -> tuple[str, dict[str, Any], Path, dict[str, Any]]:
     platform = _get_bootstrap_platform(bootstrap_path)
-    tiers = _comment_platform_tiers(platform)
+    tiers = (required_tier,) if required_tier is not None else _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
     if separator and prefix in tiers:
-        if required_tier is not None and prefix != required_tier:
-            raise ValueError(f"job {selector!r} must belong to the {required_tier} CI tier")
         tiers = (prefix,)
         selector = name
-    if required_tier is not None:
-        tiers = (required_tier,)
 
     matches = []
     for tier in tiers:
