@@ -7,6 +7,7 @@ import torch
 from vllm_omni.outputs.mm_outputs import MultimodalPayload
 from vllm_omni.outputs.multimodal_accumulation import (
     drain_delta_payload,
+    drain_segment_latent_ledger,
     is_non_final_delta_audio_chunk,
     replace_nemotron_snapshot_keys,
     replace_snapshot_keys,
@@ -154,3 +155,51 @@ def test_meta_finished_consolidates_to_latest_flag_without_cat():
     payload.consolidate_tensors(OutputModality.TEXT)
 
     assert bool(payload["meta.finished"].reshape(())) is True
+
+
+def test_drain_segment_latent_ledger_drops_ledger_tensors_and_keeps_metadata():
+    payload = MultimodalPayload.from_dict(
+        {
+            "latent": torch.ones(4, 8),
+            "latent_input_ids": torch.arange(4).reshape(-1, 1),
+            "latent_positions": torch.arange(4).reshape(-1, 1),
+            "duplex_prompt_token_ids": [10, 11, 12],
+            "duplex_text_input": False,
+            "meta.listen_token_id": torch.tensor([151705]),
+        }
+    )
+    assert payload is not None
+
+    drain_segment_latent_ledger(payload)
+
+    assert "latent" not in payload
+    assert "latent_input_ids" not in payload
+    assert "latent_positions" not in payload
+    assert payload["duplex_prompt_token_ids"] == [10, 11, 12]
+    assert payload["duplex_text_input"] is False
+    assert payload["meta.listen_token_id"].tolist() == [151705]
+
+
+def test_drain_segment_latent_ledger_preserves_non_ledger_latents():
+    payload = MultimodalPayload.from_dict({"latent": torch.ones(3, 8)})
+    assert payload is not None
+
+    drain_segment_latent_ledger(payload)
+
+    assert "latent" in payload
+    assert payload["latent"].shape == (3, 8)
+
+
+def test_replace_snapshot_keys_replaces_meta_token_ids_without_draining():
+    accumulated = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
+    incoming = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
+    assert accumulated is not None
+    assert incoming is not None
+
+    replace_snapshot_keys(accumulated, incoming)
+    merged = accumulated.merged_with(incoming)
+
+    assert isinstance(merged["meta.listen_token_id"], torch.Tensor)
+    assert merged["meta.listen_token_id"].tolist() == [151705]
+    drain_delta_payload(merged)
+    assert merged["meta.listen_token_id"].tolist() == [151705]

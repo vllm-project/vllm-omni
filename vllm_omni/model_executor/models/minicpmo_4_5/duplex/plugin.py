@@ -31,7 +31,7 @@ from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import (
@@ -841,14 +841,20 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         defaults: tuple[object, ...],
     ) -> tuple[object, ...]:
         configured: list[object] = []
+        last_stage = len(defaults) - 1
         for stage_id, default in enumerate(defaults):
             max_tokens = _coerce_int(_stage_config_value(runtime_config, "duplex_stage_max_tokens", stage_id))
             raw_overrides = _stage_config_value(runtime_config, "duplex_stage_sampling_params", stage_id)
             overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
-            if not isinstance(default, SamplingParams) or (not overrides and (max_tokens is None or max_tokens <= 0)):
+            stream_delta = stage_id in (0, last_stage)
+            if not isinstance(default, SamplingParams) or (
+                not stream_delta and not overrides and (max_tokens is None or max_tokens <= 0)
+            ):
                 configured.append(default)
                 continue
             params = default.clone()
+            if stream_delta:
+                params.output_kind = RequestOutputKind.DELTA
             if max_tokens is not None and max_tokens > 0:
                 params.max_tokens = max_tokens
             for name, value in overrides.items():
