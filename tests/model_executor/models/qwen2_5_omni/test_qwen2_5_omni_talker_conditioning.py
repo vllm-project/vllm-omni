@@ -24,9 +24,9 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2 import staged_writes
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker import staged_writes
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -247,9 +247,13 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
         cudagraph_mode=CUDAGraphMode.FULL,
         _capture_descs={CUDAGraphMode.FULL: [small, large]},
         max_num_reqs=4,
+        dp_size=1,
         is_first_pp_rank=True,
         is_last_pp_rank=True,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(supports_multimodal_inputs=False, enable_prompt_embeds=False),
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        ),
         hidden_states=None,
         aux_hidden_states=[],
         graphs={},
@@ -257,8 +261,8 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
 
     def cpu_capture(self, create_forward_fn, progress_bar_desc):
         for desc in (small, large):
-            for warmup in (True, False):
-                create_forward_fn(desc, warmup)(CUDAGraphMode.NONE)
+            create_forward_fn(desc)(CUDAGraphMode.NONE)
+            create_forward_fn(desc)(CUDAGraphMode.FULL)
             self.graphs[desc] = SimpleNamespace(replay=lambda: self.hidden_states.add_(10))
 
     monkeypatch.setattr(cudagraph_utils.CudaGraphManager, "capture", cpu_capture)

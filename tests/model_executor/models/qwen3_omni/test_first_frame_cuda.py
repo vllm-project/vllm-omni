@@ -58,6 +58,9 @@ def test_first_frame_reload_replaces_captured_snake_buffers():
         def precompute_snake_caches(self):
             self.snake.precompute_exp_cache()
 
+        def enable_time_major_conv(self):
+            pass
+
     codec = Decoder().to("cuda")
     decoder = Qwen3OmniFirstFrameDecoder(codec, sample_rate=24000)
     codes = torch.ones((1, 1), dtype=torch.long, device="cuda")

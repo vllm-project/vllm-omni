@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from types import SimpleNamespace
 
+import pybase64 as base64
 import pytest
 from PIL import Image
 from vllm.sampling_params import SamplingParams
@@ -21,6 +23,61 @@ def serving_chat():
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     return object.__new__(OmniOpenAIServingChat)
+
+
+def test_edit_references_accept_pil_and_base64_in_order(serving_chat):
+    serving_chat._diffusion_engine = SimpleNamespace(stage_configs=[None, None])
+    source = Image.new("RGB", (3, 2), color="red")
+    source.info["dpi"] = (72, 72)
+    encoded = BytesIO()
+    Image.new("L", (2, 1), 123).save(encoded, format="PNG")
+    _, prompt, _, images = serving_chat._prepare_diffusion_image_request(
+        prompt="edit",
+        reference_images=[source, "invalid base64", base64.b64encode(encoded.getvalue()).decode()],
+    )
+    source.close()
+    assert prompt["multi_modal_data"]["image"] == images
+    assert [(im.mode, im.size, im.getpixel((0, 0))) for im in images] == [
+        ("RGB", (3, 2), (255, 0, 0)),
+        ("L", (2, 1), 123),
+    ]
+    assert images[0].format == "PNG" and images[0].info == {}
+
+
+def test_static_webp_edit_reference_skips_png_save(serving_chat, monkeypatch):
+    pytest.importorskip("PIL._webp")
+    with BytesIO() as upload:
+        Image.new("RGB", (3, 2), (34, 56, 78)).save(upload, format="WEBP", lossless=True)
+        upload.seek(0)
+        with Image.open(upload) as source:
+            with BytesIO() as expected_png:
+                source.save(expected_png, format="PNG")
+                expected_png.seek(0)
+                with Image.open(expected_png) as expected:
+                    expected_pixels = expected.tobytes()
+                    expected_info = expected.info.copy()
+
+            def unexpected_save(*args, **kwargs):
+                pytest.fail("A plain WebP edit reference should pass directly to the engine")
+
+            monkeypatch.setattr(Image.Image, "save", unexpected_save)
+            frame = serving_chat._snapshot_edit_reference(source)
+
+    assert frame.format == "PNG"
+    assert frame.info == expected_info
+    assert frame.tobytes() == expected_pixels
+
+
+def test_edit_reference_preserves_palette_transparency(serving_chat):
+    source = Image.new("P", (2, 1))
+    source.putpalette([255, 0, 0, 0, 0, 255])
+    source.putdata([0, 1])
+    source.info["transparency"] = 0
+    frame = serving_chat._snapshot_edit_reference(source)
+    source.close()
+    assert frame.mode == "P"
+    assert frame.info["transparency"] == 0
+    assert frame.convert("RGBA").tobytes() == bytes((255, 0, 0, 0, 0, 0, 255, 255))
 
 
 def test_build_multistage_generation_inputs_applies_stage_specific_overrides(serving_chat):

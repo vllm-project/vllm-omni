@@ -1183,6 +1183,43 @@ def test_realtime_duplex_demo_resolves_transcript_labels_for_requested_turns():
     assert demo._turn_transcripts("first", turns=4) == ["first", "继续", "再说一次", "turn-4"]
 
 
+def test_realtime_duplex_demo_reports_playback_progress_before_done():
+    demo = _load_demo_module()
+    state = demo.DemoState()
+    stop = asyncio.Event()
+    progress = []
+
+    class FakeWebSocket:
+        # A later response can have a smaller cursor than the previous one.
+        chunks = iter([("first", 400), ("first", 900), ("second", 300)])
+
+        async def recv(self):
+            chunk = next(self.chunks, None)
+            if chunk is None:
+                stop.set()
+                return demo.json.dumps({"type": "response.done", "response": {"id": "second"}})
+            response_id, sent_ms = chunk
+            return demo.json.dumps(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": response_id,
+                    "delta": "YQ==",
+                    "metadata": {"playback": {"sent_ms": sent_ms}},
+                }
+            )
+
+        async def send(self, payload):
+            ack = demo.json.loads(payload)
+            assert not state.response_done(ack["response_id"])
+            assert ack["type"] == "playback.ack"
+            assert ack["item_id"] == f"item_{ack['response_id']}"
+            assert ack["committed_ms"] == 0
+            progress.append((ack["response_id"], ack["played_ms"]))
+
+    asyncio.run(demo._reader(FakeWebSocket(), state, stop))
+    assert progress == [("first", 400), ("first", 900), ("second", 300)]
+
+
 def test_realtime_duplex_demo_reads_response_playback_cursor():
     demo = _load_demo_module()
     state = demo.DemoState()

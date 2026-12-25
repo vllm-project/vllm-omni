@@ -71,7 +71,9 @@ class SageInteractionDataPlane(MiniCPMO45DataPlaneSession):
                 mm_output = dict(raw_mm)
 
         if mm_output.get("duplex_native_decision") == "delegate":
-            output_turn_id = output_turn_id_from_metadata(mm_output)
+            output_turn_id = (
+                ctx.model_turn_id if ctx.model_turn_id is not None else output_turn_id_from_metadata(mm_output)
+            )
             output_epoch = output_epoch_from_metadata(mm_output)
             expected_turn_id = ctx.active_response_turn_id
             stale_turn = (
@@ -86,13 +88,15 @@ class SageInteractionDataPlane(MiniCPMO45DataPlaneSession):
             if request_id is not None:
                 self._backend_ready[request_id] = True
 
-            raw_delegate_text = mm_output.get("delegate_text")
-            if not isinstance(raw_delegate_text, str) or not raw_delegate_text:
-                outputs = getattr(output, "outputs", None)
-                completion = outputs[0] if isinstance(outputs, list) and outputs else None
-                raw_delegate_text = getattr(completion, "text", "") if completion is not None else ""
-
-            query = extract_delegate_query(str(raw_delegate_text or ""))
+            if "delegate_query" in mm_output:
+                query = mm_output["delegate_query"]
+            else:
+                raw_delegate_text = mm_output.get("delegate_text")
+                if not isinstance(raw_delegate_text, str) or not raw_delegate_text:
+                    outputs = getattr(output, "outputs", None)
+                    completion = outputs[0] if isinstance(outputs, list) and outputs else None
+                    raw_delegate_text = getattr(completion, "text", "") if completion is not None else ""
+                query = extract_delegate_query(str(raw_delegate_text or ""))
             stage_metrics = _output_stage_metrics(output)
             if query:
                 result = _runtime_result(

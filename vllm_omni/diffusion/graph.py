@@ -73,6 +73,13 @@ def invalidate_denoise_graphs(reason: str) -> None:
             runner.clear()
 
 
+def release_pipeline_denoise_graphs(pipeline: object) -> None:
+    """Release only the denoise graphs owned by this quiescent pipeline."""
+    runner = getattr(pipeline, "_denoise_graph_runner", None)
+    if isinstance(runner, GraphedForward):
+        runner.release_captured_graphs()
+
+
 def release_denoise_graphs_after_denoise(od_config: Any, runner: GraphedForward | None) -> None:
     """Free ``runner``'s graph pools before decode if ``diffusion_graph_release_after_denoise`` is set.
 
@@ -111,7 +118,8 @@ def _step_dependent_attention(od_config: Any) -> str | None:
     from vllm_omni.diffusion.data import AttentionSpec
 
     kv_cache_dtype = od_config.diffusion_kv_cache_dtype
-    if kv_cache_dtype not in (None, "auto", "float") and od_config.diffusion_kv_cache_skip_step_indices:
+    skip_steps = od_config.diffusion_kv_cache_skip_step_indices
+    if kv_cache_dtype not in (None, "auto", "float") and skip_steps:
         return "diffusion_kv_cache_skip_steps makes KV quantization depend on the step index"
     # Checked even with an empty default: requests can bring their own ranges.
     if od_config.diffusion_attention_schedule is not None:
@@ -120,7 +128,12 @@ def _step_dependent_attention(od_config: Any) -> str | None:
     if attention_config is not None:
         specs = [attention_config.default, *attention_config.per_role.values()]
         for spec in specs:
-            skip_softmax = spec.skip_softmax if isinstance(spec, AttentionSpec) else None
+            if not isinstance(spec, AttentionSpec):
+                continue
+            quant = spec.quant
+            if quant is not None and quant.precision is not None and skip_steps:
+                return "diffusion_kv_cache_skip_steps makes quant.precision depend on the step index"
+            skip_softmax = spec.skip_softmax
             if skip_softmax is not None and skip_softmax.disabled_until_timestep > 0:
                 return "TRTLLM_ATTN skip_softmax.disabled_until_timestep makes attention depend on the timestep"
     return None

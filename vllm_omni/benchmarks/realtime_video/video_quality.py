@@ -131,6 +131,12 @@ try:
         spec.loader.exec_module(encoder_adapter)
         background_stats = encoder_adapter.install_vbench_background_inference()
     if manifest["suite"] == "wbench":
+        import torch
+        if torch.version.hip:
+            # ROCm memory-efficient SDPA returns NaN for HPSv3's bf16 Qwen2-VL;
+            # the math kernel is finite.
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_flash_sdp(False)
         if "hpsv3_quality" in manifest["dimensions"]:
             # RAFT adds core/ (which contains datasets.py) to sys.path.
             # Resolve the Hugging Face package before that native side effect.

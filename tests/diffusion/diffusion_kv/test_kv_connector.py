@@ -159,7 +159,9 @@ def test_commit_aligns_cfg_transport_pages_without_extending_computed_prefix() -
     )
     manager = SimpleNamespace(
         get_blocks=lambda _request_id: KVCacheBlocks(([0, 1, 2, 3],)),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]),
+        # The pin's KVCacheGroup (eff4de9be3) carries block_size directly;
+        # the previous pin nested it under kv_cache_spec.
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=4)]),
     )
     connector = mock.Mock()
 
@@ -216,7 +218,9 @@ def cfg_registration():
     )
     manager = SimpleNamespace(
         get_blocks=lambda _: KVCacheBlocks(([0, 1],)),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]),
+        # The pin's KVCacheGroup (eff4de9be3) carries block_size directly;
+        # the previous pin nested it under kv_cache_spec.
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=4)]),
     )
     return requests, manager
 

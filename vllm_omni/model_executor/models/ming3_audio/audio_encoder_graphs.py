@@ -21,9 +21,11 @@ from vllm_omni.model_executor.models.common.ming.audio_lengths import conv_outpu
 
 # Mel frames (10 ms each) of the captured encoder passes.
 _MEL_BUCKETS = (100, 200, 300, 400, 500, 600, 800, 1000, 1200, 1500, 1800, 2100, 2400, 2700, 3000)
+# Default per-clip limit for auxiliary CUDA graphs (about 10 seconds).
+_DEFAULT_MAX_AUX_GRAPH_MEL_FRAMES = 1000
 
 
-class Ming3AudioEncoderGraphs:
+class _AudioEncoderGraphLane:
     """Replay the encoder and projector of one single-chunk clip from a graph."""
 
     def __init__(self, encoder, projector, *, max_frames: int, normalize: bool):
@@ -98,9 +100,8 @@ class Ming3AudioEncoderGraphs:
         self._cu_seqlens[1].fill_(lengths[1])
 
     @torch.inference_mode()
-    def capture(self) -> None:
+    def _capture_lane(self, stream: torch.cuda.Stream) -> None:
         pool = torch.cuda.graph_pool_handle()
-        stream = torch.cuda.Stream(self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             # Largest first so smaller buckets reuse its pool blocks.
@@ -120,8 +121,99 @@ class Ming3AudioEncoderGraphs:
         bucket = next((b for b in self.buckets if b >= frames), None)
         if bucket is None:
             return None
+        return self._replay(features, bucket)
+
+    def _replay(self, features: torch.Tensor, bucket: int) -> torch.Tensor:
+        frames = features.shape[0]
         self._stage(frames)
         self._mel[:frames].copy_(features)
         self._mel[frames:bucket].zero_()
         self.graphs[bucket].replay()
         return self._outputs[bucket][: self.lengths(frames)[-1]].clone()
+
+
+class Ming3AudioEncoderGraphs(_AudioEncoderGraphLane):
+    """Overlap independent short clips without changing their encoder graph shapes."""
+
+    def __init__(
+        self,
+        encoder,
+        projector,
+        *,
+        max_frames: int,
+        normalize: bool,
+        num_streams: int = 1,
+        max_clips_per_group: int = 8,
+        max_aux_graph_mel_frames: int = _DEFAULT_MAX_AUX_GRAPH_MEL_FRAMES,
+    ):
+        if type(max_clips_per_group) is not int or max_clips_per_group < 1:
+            raise ValueError(
+                f"ming3_audio_encoder_graph.max_clips_per_group must be a positive integer, got {max_clips_per_group!r}"
+            )
+        if type(num_streams) is not int or not 1 <= num_streams <= max_clips_per_group:
+            raise ValueError(
+                "ming3_audio_encoder_graph.num_streams must be an integer from 1 to max_clips_per_group "
+                f"({max_clips_per_group}), got {num_streams!r}"
+            )
+        if type(max_aux_graph_mel_frames) is not int or max_aux_graph_mel_frames not in _MEL_BUCKETS:
+            raise ValueError(
+                f"ming3_audio_encoder_graph.max_aux_graph_mel_frames must be one of {_MEL_BUCKETS}, "
+                f"got {max_aux_graph_mel_frames!r}"
+            )
+        super().__init__(encoder, projector, max_frames=max_frames, normalize=normalize)
+        self.num_streams = num_streams
+        self.max_clips_per_group = max_clips_per_group
+        self.max_batch_frames = 0
+        if num_streams > 1:
+            self.max_batch_frames = max((b for b in self.buckets if b <= max_aux_graph_mel_frames), default=0)
+        self._projector = projector
+        self._aux_lanes: list[tuple[_AudioEncoderGraphLane, torch.cuda.Stream]] = []
+
+    @torch.inference_mode()
+    def capture(self) -> None:
+        self._capture_lane(torch.cuda.Stream(self.device))
+        # Bound the extra graph pools to the short-clip buckets. The model
+        # weights are read-only and shared; each stream owns all mutable state.
+        if not self.max_batch_frames:
+            return
+        # The caller's current stream replays the primary graph.
+        for _ in range(self.num_streams - 1):
+            lane = _AudioEncoderGraphLane(
+                self.encoder, self._projector, max_frames=self.max_batch_frames, normalize=self.normalize
+            )
+            stream = torch.cuda.Stream(self.device)
+            lane._capture_lane(stream)
+            self._aux_lanes.append((lane, stream))
+
+    def encode_batch(self, features: list[torch.Tensor]) -> tuple[torch.Tensor, ...] | None:
+        """Replay independent clips concurrently and return compact outputs in input order."""
+        if not 2 <= len(features) <= self.max_clips_per_group or not self._aux_lanes:
+            return None
+        if any(not 0 < clip.shape[0] <= self.max_batch_frames for clip in features):
+            return None
+        current = torch.cuda.current_stream(self.device)
+        aux = self._aux_lanes[: len(features) - 1]
+        for _, stream in aux:
+            stream.wait_stream(current)
+        lanes = [(self, current), *aux]
+        # Assign larger buckets first to avoid a tail of long clips on one stream.
+        buckets = [next(b for b in self.buckets if b >= clip.shape[0]) for clip in features]
+        loads = [0] * len(lanes)
+        outputs = {}
+        try:
+            for idx in sorted(range(len(features)), key=buckets.__getitem__, reverse=True):
+                slot = min(range(len(lanes)), key=loads.__getitem__)
+                lane, stream = lanes[slot]
+                clip = features[idx]
+                with torch.cuda.stream(stream):
+                    if slot and clip.is_cuda:
+                        clip.record_stream(stream)
+                    result = lane._replay(clip, buckets[idx])
+                    if slot:
+                        result.record_stream(current)
+                    outputs[idx] = result
+                loads[slot] += buckets[idx]
+        finally:
+            for _, stream in aux:
+                current.wait_stream(stream)
+        return tuple(outputs[i] for i in range(len(features)))

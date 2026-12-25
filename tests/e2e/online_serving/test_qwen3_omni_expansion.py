@@ -8,6 +8,7 @@ import os
 
 import pytest
 
+from tests.helpers.backend_logs import assert_mm_encoder_backend
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
@@ -60,11 +61,10 @@ def get_batch_token_config(default_path):
     )
 
 
-# CI deploy YAML (single file; xpu deltas applied via ``platforms:`` section).
-# The overlay explicitly sets ``async_chunk: False``, so ``default`` tests the
-# sync path and ``async_chunk`` tests the streaming path with a longer thinker
-# output — two distinct scenarios, kept as separate parametrizations.
-default_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+# 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
+# Remove once both modes reliably start at 64K on two H100s with the default batch budget.
+default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
     pytest.param(
@@ -93,7 +93,7 @@ reduced_token_params = [
     pytest.param(
         OmniServerParams(
             model=model,
-            stage_config_path=get_batch_token_config(default_path),
+            stage_config_path=get_batch_token_config(base_path),
             use_stage_cli=True,
             server_args=["--async-chunk"],
         ),
@@ -159,9 +159,7 @@ def test_text_to_text_audio_001(omni_server, online_client) -> None:
         # Each parameter starts its own stage-CLI server. Check this instance's
         # stage-0 selection before teardown truncates its logs for display.
         thinker_log = omni_server.read_stage_logs().get(0, "")
-        assert "Using AttentionBackendEnum.ROCM_AITER_FA for MMEncoderAttention." in thinker_log, (
-            "Stage 0 did not select ROCM_AITER_FA for MMEncoderAttention"
-        )
+        assert_mm_encoder_backend(thinker_log, "ROCM_AITER_FA", ("thinker.audio_tower.", "thinker.visual."))
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)

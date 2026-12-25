@@ -17,7 +17,7 @@ list of supported architectures across all modalities, see
 | AuK | `tencent/AuK`, `tencent/AuK-Flash` (assembled with `tools/prepare_auk_checkpoint.py`) | 2 (thinker encoder + DiT) | ✓ | — | instruction-driven editing, enhancement, separation; no example script (use `vllm_omni.model_extras.auk`) | 24 kHz |
 | Audio8 TTS Preview | `Audio8/Audio8-TTS-Preview-0.6b` | dual-AR | ✓ | ✓ | 11 languages | 44.1 kHz |
 | Breeze-TTS-2 | `BreezeBlue/Breeze-TTS-2` | 2 (talker + codec) | ✓ | ✓ (async chunk) | voice design / voice direction (`--instruction`) | 24 kHz |
-| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; Original CFG / exaggeration | 24 kHz |
+| Chatterbox Original | `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; CFG / exaggeration | 24 kHz |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | 2 (talker + code2wav) | ✓ | ✓ | — | 24 kHz |
 | Confucius4-TTS | `netease-youdao/Confucius4-TTS` | 2 (talker + S2A diffusion/BigVGAN) | ✓ (required) | — | 14 languages (`--lang`) | 22.05 kHz |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ | — | 44.1 kHz |
@@ -26,6 +26,7 @@ list of supported architectures across all modalities, see
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | 2 (AR + audio VAE) | ✓ | ✓ | style / IP / dialect / TTA / podcast | 44.1 kHz |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | single (talker only) | — (caption-controlled) | — | style / IP / basic captions | 44.1 kHz |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | single (AR + codec) | ✓ (required) | ✓ | voice_clone, continuation | 48 kHz |
+| Miso TTS | `MisoLabs/MisoTTS` | 2 (talker + Mimi) | — (speaker id) | ✓ | multi-speaker ids | 24 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design, language hint | 24 kHz |
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | 2 (talker + code2wav) | ✓ (Base) | ✓ | 3 task variants | 24 kHz |
 | VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | requires the retired V1 runner | 24 kHz |
@@ -36,7 +37,7 @@ list of supported architectures across all modalities, see
 
 For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
 
-## Chatterbox Turbo and Original
+## Chatterbox Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
 reference recording. No reference transcript is needed. Install the conditioning
@@ -512,6 +513,34 @@ python examples/offline_inference/text_to_speech/moss_tts_nano/end2end.py \
 - Default `--max-new-frames 375` ≈ 14 s of audio; raise for longer outputs.
 - `--ref-text` is rejected in `voice_clone` mode and required only with `--mode continuation`.
 - Run `--help` for the full sampling-knob surface (`--audio-temperature`, `--audio-top-k`, `--audio-top-p`, `--text-temperature`).
+
+---
+
+## Miso TTS
+
+8B Llama 3.2 backbone + 300M codebook decoder (talker stage), then Mimi codec decode (stage 1) at 24 kHz with ``async_chunk`` streaming like Qwen3-TTS.
+
+### Prerequisites
+
+```bash
+uv pip install -e ".[miso_tts]"
+```
+
+### Quick start
+
+```bash
+python examples/offline_inference/text_to_speech/miso_tts/end2end.py \
+    --text "I'm just honestly not that into him, you know?" \
+    --speaker 0 \
+    --output miso_out.wav
+```
+
+### Notes
+
+- Deploy config: `vllm_omni/deploy/miso_tts.yaml` is loaded by default (sets `hf_overrides` when the HF repo lacks `config.json`); pass `--deploy-config` to override.
+- Default `--max-generation-frames 125` ≈ 10 s of audio (80 ms per frame).
+- Online serving: pass OpenAI `voice` as the speaker id string (`"0"`, `"1"`).
+- Optional multi-turn context can be supplied offline via `additional_information["context"]` (list of `{text, speaker, audio}`).
 
 ---
 

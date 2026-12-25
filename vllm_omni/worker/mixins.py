@@ -19,6 +19,12 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
+    def reset_weights(self) -> None:
+        invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
+        if callable(invalidate):
+            invalidate()
+        super().reset_weights()  # type: ignore[misc]
+
     def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
         model = self.model_runner.get_model()
@@ -59,11 +65,3 @@ class OmniWorkerMixin:
             from vllm_omni.diffusion.diffusion_kv.kv_connector import install_mooncake_cfg_fanout
 
             install_mooncake_cfg_fanout(get_kv_transfer_group())
-
-
-def maybe_unpad_input_ids(model, input_ids, num_tokens_unpadded):
-    """Trim cudagraph-bucket padding for models that split a flat ``input_ids``
-    by per-request ``seq_token_counts``. See #6712."""
-    if input_ids is not None and getattr(model, "requires_exact_input_shape", False):
-        return input_ids[:num_tokens_unpadded]
-    return input_ids

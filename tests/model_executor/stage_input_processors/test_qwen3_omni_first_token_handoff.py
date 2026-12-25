@@ -24,10 +24,14 @@ EOS = 151645
 
 
 class _Manager:
+    connector: SimpleNamespace | None = None
+    model_config: SimpleNamespace | None = None
+
     def __init__(self) -> None:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
         self.request_payload: dict[str, dict] = {}
         self._pending_streaming_prefills: dict[str, dict] = {}
+        self.vllm_config = SimpleNamespace(weight_transfer_config=None, lora_config=None)
         self.config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 im_start_token_id=151644,
@@ -132,6 +136,53 @@ def test_chunked_prefill_uses_sample_of_final_chunk_only():
     assert early == [11, 12] and chunks == 2
 
 
+@pytest.mark.parametrize("ids,tagged", [([12], True), ([11], False), ([], False), ([11, 12], False)])
+def test_plain_sample_cache_id_agrees_with_published_row(ids, tagged):
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+    request = _request([11, 12], history=False)
+    request.sampled_token_ids = ids
+    chunk = manager.process(_output([11], sampled=_embed(12)), request)
+    assert torch.equal(chunk.embed.decode, _embed(12))
+    assert (chunk.embed.decode_projection_keys is not None) == tagged
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("transfer", [None, {"backend": "nccl"}], ids=["stage-local", "weight-transfer"])
+def test_stage_zero_weight_update_changes_projection_for_same_token(transfer):
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from tests.model_executor.models.qwen3_omni.test_qwen3_omni_talker_frames import _talker
+
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.vllm_config.weight_transfer_config = transfer
+    thinker = torch.nn.Embedding(16, HIDDEN)
+    talker = _talker()
+    talker.talker.text_projection = torch.nn.Linear(HIDDEN, 1, bias=False)
+    talker.talker.text_projection.weight.fill_(1)
+    talker._projected_text = {}
+    talker._text_cache_hits = talker._text_cache_misses = talker._text_cache_bytes = 0
+    talker._text_cache_max_bytes = 1024
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    for weight in (1.0, 1.0, 3.0):
+        reload_weights(config, thinker, [("weight", torch.full_like(thinker.weight, weight))], None, False)
+        request = _request([11, 12], history=False)
+        request.sampled_token_ids = [12]
+        embedding = thinker(torch.tensor([12]))
+        chunk = manager.process(_output([11], sampled=embedding), request)
+        payload = {
+            "embed": {"decode": chunk.embed.decode, "decode_projection_keys": chunk.embed.decode_projection_keys}
+        }
+        actual = talker._thinker_decode_to_talker_decode(payload, embedding.device, {})
+        torch.testing.assert_close(actual, talker.talker.text_projection(embedding))
+    assert talker._text_cache_hits == (1 if transfer is None else 0)
+    assert talker._text_cache_misses == (2 if transfer is None else 0)
+
+
 def test_terminal_first_token_keeps_captured_stream():
     manager = _Manager()
     assert manager.process(_output(PROMPT, sampled=_embed(EOS)), _request([EOS])) is None
@@ -195,8 +246,24 @@ def test_captured_tool_step_still_forwards_the_preceding_token():
 
 
 @pytest.mark.parametrize("publish", [True, False])
+def test_native_tool_only_turn_skips_talker_prefill_until_terminal(publish):
+    manager = _Manager()
+    manager.model_config = SimpleNamespace(supports_native_mrv2_data_plane=True)
+    tokens = [TOOL_CALL_START_TOKEN_ID, 99, EOS]
+    rows, chunks, _ = _run_turn(tokens, publish=publish, prefill_chunks=(5, 3), manager=manager)
+    assert rows == [] and chunks == 0
+    assert "r" not in manager.request_payload
+    terminal = manager.process({}, _request(tokens), is_finished=True)
+    assert terminal.embed is None and terminal.meta.finished and terminal.meta.skip_generation
+    full = q3.thinker2talker_full_payload(manager, {}, _request(tokens))
+    assert full == q3.to_dict(terminal)
+
+
+@pytest.mark.parametrize("publish", [True, False])
 def test_one_preface_token_is_kept_when_chunk_zero_samples_the_marker(publish):
-    rows, _chunks, manager = _run_turn([11, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=publish)
+    manager = _Manager()
+    manager.model_config = SimpleNamespace(supports_native_mrv2_data_plane=True)
+    rows, _chunks, manager = _run_turn([11, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=publish, manager=manager)
     assert rows == [11]
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
 
@@ -269,17 +336,29 @@ def test_cleanup_lets_the_same_external_id_speak_again():
         _OmniConnectorPayloadTransportMixin,
     )
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import _OmniConnectorRuntimeMixin
-    from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+
+    def _make_runtime(payloads: dict, put_req_chunk: dict | None = None):
+        return SimpleNamespace(
+            _lock=threading.Lock(),
+            _pending_full_payload_send={},
+            _drop_full_payload_token_end=lambda _req_id: None,
+            _cleanup_recv_delivery_state=lambda _req_id: None,
+            _request_ids_mapping={},
+            _pending_save_counts={},
+            _deferred_send_cleanup=set(),
+            _put_req_chunk={} if put_req_chunk is None else put_req_chunk,
+            _send_side_request_payload=payloads,
+            _code_prompt_token_ids={},
+            _qwen3_tts_emitted_frames={},
+            _cached_ic={},
+            _ramp_chunk_count={},
+            _adaptive_states={},
+        )
 
     _rows, _chunks, manager = _run_turn([11, 12, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=True)
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
     retained = {"ext": {q3._TOOL_SPEECH_CUT: True}}
-    runtime = SimpleNamespace(
-        _qwen3_tts_emitted_frames={},
-        _send_side_request_payload=retained,
-        _cached_ic={},
-    )
-    _OmniConnectorRuntimeMixin._drop_send_side_payload_state(runtime, "ext", None)
+    _OmniConnectorRuntimeMixin.cleanup_finished_request(_make_runtime(retained), "ext")
     assert "ext" not in retained
     deferred = {"ext": {q3._TOOL_SPEECH_CUT: True}}
     transport = SimpleNamespace(
@@ -296,17 +375,9 @@ def test_cleanup_lets_the_same_external_id_speak_again():
     )
     _OmniConnectorPayloadTransportMixin._decrement_pending_save_count(transport, "ext")
     assert "ext" not in deferred
-    sender = SimpleNamespace(
-        put_req_chunk=manager.put_req_chunk,
-        request_payload=manager.request_payload,
-        code_prompt_token_ids={},
-        requests_num_chunks_sent={},
-        _segment_generation={},
-        ramp_chunk_count={},
-        _adaptive_states={},
-        _pending_streaming_prefills=manager._pending_streaming_prefills,
+    _OmniConnectorRuntimeMixin.cleanup_finished_request(
+        _make_runtime(manager.request_payload, manager.put_req_chunk), "r"
     )
-    OmniChunkTransferAdapter._clear_sender_state_locked(sender, "r")
     assert "r" not in manager.request_payload
     rows, _chunks, manager = _run_turn([11, 12, EOS], publish=True, manager=manager)
     assert rows == [11, 12]

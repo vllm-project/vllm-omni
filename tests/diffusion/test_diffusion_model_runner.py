@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
+import multiprocessing
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,11 +12,13 @@ import torch
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.cache.prompt_embed_cache import install_prompt_embed_cache
 from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
     AttentionSpec,
     DiffusionOutput,
+    OmniDiffusionConfig,
     VideoOutputTransportConfig,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -31,16 +34,205 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
+from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.diffusion]
+
+
+def _shm_runner(scope, runner_stage=1, **connector_options):
+    from vllm.config import VllmConfig
+
+    return DiffusionModelRunner(
+        Mock(spec=VllmConfig),
+        OmniDiffusionConfig(
+            stage_id=runner_stage,
+            omni_kv_config={
+                "stage_id": runner_stage,
+                "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope, **connector_options},
+            },
+        ),
+        torch.device("cpu"),
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("stage_id", [1, 2])
+@pytest.mark.parametrize(
+    "local_rank,sp_rank,visible_at_startup",
+    [(0, None, True), (1, None, False), (0, 0, True), (0, 1, False)],
+)
+def test_synchronous_diffusion_shm_startup_by_rank(
+    tmp_path, monkeypatch, stage_id, local_rank, sp_rank, visible_at_startup
+):
+    monkeypatch.setattr(
+        "vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", lambda: local_rank
+    )
+    if sp_rank is not None:
+        group = SimpleNamespace(world_size=2, rank_in_group=sp_rank)
+        monkeypatch.setattr("vllm_omni.diffusion.distributed.parallel_state.get_sp_group", lambda: group)
+
+    scope = str(tmp_path)
+    key = f"{tmp_path.name}-conditioning"
+    sender = SharedMemoryConnector({"stage_id": stage_id - 1, "wakeup_scope": scope})
+    runner = _shm_runner(scope, stage_id)
+    manager = runner.kv_transfer_manager
+    assert manager is not None
+    from_stage, to_stage = str(stage_id - 1), str(stage_id)
+    try:
+        if not visible_at_startup:
+            assert not sender.put(from_stage, to_stage, key, {"conditioning": 1})[0]
+            assert manager.connector is not None
+        assert sender.put(from_stage, to_stage, key, {"conditioning": 1})[0]
+        assert manager.connector.get(from_stage, to_stage, key)[0] == {"conditioning": 1}
+    finally:
+        manager.close()
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("nested_id, expected_id", [(None, 1), (0, 0), (2, 2)])
+def test_synchronous_diffusion_shm_runner_stage_fallback(tmp_path, nested_id, expected_id):
+    from vllm.config import VllmConfig
+
+    scope = str(tmp_path)
+    config = OmniDiffusionConfig(
+        stage_id=1,
+        omni_kv_config={"connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope}},
+    )
+    if nested_id is not None:
+        config.omni_kv_config["stage_id"] = nested_id
+
+    runner = DiffusionModelRunner(Mock(spec=VllmConfig), config, torch.device("cpu"))
+    manager = runner.kv_transfer_manager
+    assert manager is not None
+    src, dst = ("0" if expected_id else "1"), str(expected_id)
+    sender = SharedMemoryConnector({"stage_id": int(src), "wakeup_scope": scope})
+    key = f"{tmp_path.name}-first"
+    try:
+        assert sender.put(src, dst, key, {"conditioning": 1})[0]
+        assert manager.connector.get(src, dst, key)[0] == {"conditioning": 1}
+        assert manager.config.stage_id == expected_id
+        if nested_id is None:
+            assert manager.recv_stages == ("0", "1")
+        assert config.omni_kv_config.get("stage_id") == nested_id
+    finally:
+        manager.close()
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure", ["factory", "visibility"])
+def test_synchronous_diffusion_shm_startup_failure(tmp_path, monkeypatch, failure):
+    from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+
+    if failure == "factory":
+        monkeypatch.setattr(OmniConnectorFactory, "create_connector", Mock(side_effect=OSError("unavailable")))
+    else:
+        invalid_dir = tmp_path / "not-a-directory"
+        invalid_dir.touch()
+        monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(invalid_dir))
+
+    with pytest.raises(RuntimeError, match="SharedMemoryConnector.*stage 1"):
+        _shm_runner(str(tmp_path))
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_synchronous_diffusion_shm_native_kv_worker_shutdown(tmp_path):
+    from vllm.config import KVTransferConfig, VllmConfig
+
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    scope = str(tmp_path)
+    config = OmniDiffusionConfig(
+        stage_id=1,
+        diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER,
+        diffusion_kv_max_rows_per_request=1,
+        kv_transfer_config=KVTransferConfig(engine_id="dit", kv_connector="MooncakeConnector", kv_role="kv_consumer"),
+        omni_kv_config={
+            "stage_id": 1,
+            "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope},
+        },
+    )
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    runner = worker.model_runner = DiffusionModelRunner(Mock(spec=VllmConfig), config, torch.device("cpu"))
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    key = f"{tmp_path.name}-native-kv"
+    try:
+        try:
+            assert runner.kv_transfer_manager is None
+            assert sender.put("0", "1", key, {"conditioning": 1})[0]
+            assert runner._kv_transfer_manager.connector.get("0", "1", key)[0] == {"conditioning": 1}
+        finally:
+            worker._shutdown_services(owns_parallel=False)
+        assert not sender.put("0", "1", f"{key}-closed", {"conditioning": 2})[0]
+    finally:
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_synchronous_diffusion_shm_explicit_stage_id(tmp_path):
+    scope = str(tmp_path)
+    manager = _shm_runner(scope, stage_id=2).kv_transfer_manager
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    key = f"{tmp_path.name}-conditioning"
+    try:
+        assert not sender.put("0", "1", key, {"conditioning": 1})[0]
+        assert sender.put("0", "2", key, {"conditioning": 2})[0]
+        assert manager.connector.get("0", "2", key)[0] == {"conditioning": 2}
+    finally:
+        manager.close()
+        sender.close()
+
+
+def _shm_receiver(scope, key, pipe):
+    manager = _shm_runner(scope).kv_transfer_manager
+    try:
+        pipe.send("ready")
+        assert pipe.poll(30) and pipe.recv() == "sent"
+        assert manager.connector.get("0", "1", key)[0] == {"conditioning": 1}
+    finally:
+        manager.close()
+        pipe.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_synchronous_diffusion_shm_process_lifecycle(tmp_path):
+    scope = str(tmp_path)
+    key = f"{tmp_path.name}-conditioning"
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    receiver = ctx.Process(target=_shm_receiver, args=(scope, key, child))
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    receiver.start()
+    child.close()
+    try:
+        assert parent.poll(120) and parent.recv() == "ready"
+        assert sender.put("0", "1", key, {"conditioning": 1})[0]
+        parent.send("sent")
+        receiver.join(30)
+        assert receiver.exitcode == 0
+        assert not sender.put("0", "1", key, {"conditioning": 2})[0]
+    finally:
+        parent.close()
+        if receiver.is_alive():
+            receiver.kill()
+            receiver.join(10)
+        sender.close()
 
 
 @contextmanager
@@ -148,8 +340,24 @@ class _FinalOnlyStepPipeline:
         return DiffusionOutput(output=state.latents.clone())
 
 
-class _CompileTrackingModel:
+class _CachedPromptPipeline(_FinalOnlyStepPipeline):
+    supports_request_batch = True
+
+    def encode_prompt(self, prompt):
+        return torch.zeros(1, 1, 1)
+
+    def forward(self, batch):
+        return [DiffusionOutput(output=self.encode_prompt(prompt)) for prompt in batch.prompts]
+
+    def prepare_encode(self, state):
+        super().prepare_encode(state)
+        state.prompt_embeds = self.encode_prompt(state.prompt)
+        return state
+
+
+class _CompileTrackingModel(torch.nn.Module):
     def __init__(self):
+        super().__init__()
         self.compile_calls = []
 
     def compile(self, *args, **kwargs):
@@ -368,6 +576,116 @@ def test_request_batch_binds_whether_its_requests_sent_their_schedule(explicit, 
     schedule, from_request = runner.pipeline.bound
     assert schedule == runner.od_config.diffusion_attention_schedule.default
     assert from_request is explicit
+
+
+class _ProgressBarPipeline(ProgressBarMixin):
+    """Runs a 3-of-4 step denoising loop for every request in the batch."""
+
+    supports_request_batch = True
+
+    def forward(self, batch):
+        self.set_progress_bar_config(disable=True)
+        with self.progress_bar(total=4) as bar:
+            for _ in range(3):
+                bar.update()
+        return [DiffusionOutput(output=prompt) for prompt in batch.prompts]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("requested_steps", [4, None])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_request_forward_attaches_counted_denoise_steps(enabled, requested_steps, monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = enabled
+    runner.pipeline = _ProgressBarPipeline()
+    request = _make_request()
+    request.sampling_params.num_inference_steps = requested_steps
+    monkeypatch.setattr(model_runner_module, "set_forward_context", lambda **kwargs: real_set_forward_context())
+
+    result = runner._execute_request_list(
+        [request],
+        od_config=runner.od_config,
+        allow_single_output=True,
+        require_request_batch_support=False,
+        record_name="test_denoise_progress",
+        record_output_peak_memory=False,
+    )
+
+    output = result.get_request_output(request.request_id).result
+    assert output.num_completed_steps == (3 if enabled else None)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("stepwise", [False, True])
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_execution_summary_counts_prompt_cache_calls_per_request(stepwise, cache_enabled, monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = True
+    runner.od_config.step_execution = stepwise
+    runner.pipeline = _CachedPromptPipeline()
+    if cache_enabled:
+        runner.prompt_embed_cache = install_prompt_embed_cache(runner.pipeline)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_reserved", lambda: 0)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_allocated", lambda: 0)
+
+    prompts = ["same prompt"] * 3 + [{"prompt": "same prompt", "image": torch.zeros(1)}]
+    expected_calls = ("misses", "hits", "hits", "bypassed")
+    outputs = []
+    for index, prompt in enumerate(prompts):
+        request = _make_request()
+        request.request_id = f"cache-{index}"
+        request.prompt = prompt
+        request.sampling_params.num_inference_steps = 1
+        if stepwise:
+            schedule = DiffusionSchedulerOutput(
+                step_id=index,
+                scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+                scheduled_cached_reqs=CachedRequestData.make_empty(),
+                finished_req_ids=set(),
+                num_running_reqs=1,
+                num_waiting_reqs=0,
+            )
+            outputs.append(runner.execute_stepwise(schedule).get_request_output(request.request_id).result)
+        else:
+            outputs.append(runner.execute_model(request))
+
+    for output, expected_call in zip(outputs, expected_calls, strict=True):
+        assert output.execution_runtime["prompt_embed_cache"] is cache_enabled
+        assert output.execution_runtime["prompt_embed_cache_stats"] == {
+            call: int(cache_enabled and call == expected_call) for call in ("hits", "misses", "bypassed")
+        }
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_execution_summary_does_not_assign_unattributed_batch_cache_calls(monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = True
+    runner.pipeline = _CachedPromptPipeline()
+    runner.prompt_embed_cache = install_prompt_embed_cache(runner.pipeline)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    requests = [_make_request(), _make_request()]
+    requests[1].request_id = "second"
+
+    batch = runner._execute_request_list(
+        requests,
+        od_config=runner.od_config,
+        allow_single_output=False,
+        require_request_batch_support=True,
+        record_name="test_prompt_cache_stats",
+        record_output_peak_memory=False,
+    )
+
+    for request in requests:
+        output = batch.get_request_output(request.request_id).result
+        assert output.execution_runtime["prompt_embed_cache"] is True
+        assert output.execution_runtime["prompt_embed_cache_stats"] is None
+    assert runner.prompt_embed_cache.stats()["hits"] == 1
+    assert runner.prompt_embed_cache.stats()["misses"] == 1
 
 
 def _make_compile_runner(
@@ -758,6 +1076,36 @@ def test_compile_transformer_scopes_inductor_cudagraphs_to_graph_layers(monkeypa
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_compile_transformer_merges_model_inductor_options(monkeypatch):
+    model = SimpleNamespace(
+        enable_cuda_graph_decode=True,
+        inductor_compile_options={"emulate_precision_casts": True, "triton.cudagraphs": True},
+    )
+    runner = _make_compile_runner(model)
+    compile_calls = []
+
+    def _regionally_compile(target, *args, **kwargs):
+        compile_calls.append(kwargs)
+        return target
+
+    monkeypatch.setattr(model_runner_module, "regionally_compile", _regionally_compile)
+
+    DiffusionModelRunner._compile_transformer(runner, "transformer")
+
+    assert compile_calls == [
+        {
+            "dynamic": True,
+            "options": {
+                "triton.cudagraphs": False,
+                "triton.cudagraph_trees": False,
+                "emulate_precision_casts": True,
+            },
+        }
+    ]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_compile_transformer_uses_regional_dynamic_false_config(monkeypatch):
     model = _CompileTrackingModel()
     runner = _make_compile_runner(model, compile_dynamic=False)
@@ -842,6 +1190,48 @@ def test_compile_pipeline_transformers_compiles_declared_targets_without_logging
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("granularity", ["full", "regional"])
+def test_compile_strategy_respects_granularity(monkeypatch, granularity):
+    from vllm_omni.diffusion.attention.strategy import AttentionStrategyRunner, ForwardStrategyPlan
+
+    class StrategyTrackingModel(_CompileTrackingModel):
+        _repeated_blocks = ["Linear"]
+
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Linear(2, 2)
+            self._attention_strategy_runner = AttentionStrategyRunner(
+                self, ForwardStrategyPlan(("dense", "sparse"), None, ())
+            )
+
+        def forward_with_attention_layout(self, *args, **kwargs):
+            return None
+
+    model = StrategyTrackingModel()
+    runner = _make_compile_runner(model, compile_granularity=granularity, compile_dynamic=False)
+    compile_calls = []
+
+    def compile_forward(forward, **options):
+        compile_calls.append(options)
+        return forward
+
+    monkeypatch.setattr(torch, "compile", compile_forward)
+    DiffusionModelRunner._compile_transformer(runner, "transformer")
+    assert model._attention_strategy_runner.compiled
+    assert compile_calls == [
+        {
+            "backend": "inductor",
+            "dynamic": False,
+            "fullgraph": False,
+            "recompile_limit": 8,
+            "isolate_recompiles": True,
+        }
+    ] * (2 if granularity == "full" else 1)
+    assert model.compile_calls == []
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_compile_transformer_falls_back_after_synchronous_setup_failure(monkeypatch):
     model = _CompileTrackingModel()
     runner = _make_compile_runner(model)
@@ -863,7 +1253,8 @@ def test_compile_transformer_falls_back_after_synchronous_setup_failure(monkeypa
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
+@pytest.mark.parametrize("summary_enabled", [False, True])
+def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch, summary_enabled):
     """Step streaming returns empty step results until a chunk decode boundary."""
     chunks = [
         DiffusionOutput(output="chunk-0", finished=False, chunk_index=0, total_chunks=2),
@@ -873,6 +1264,7 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     runner.pipeline = _ChunkStepPipeline(chunks)
     runner.od_config.streaming_output = True
     runner.od_config.step_execution = True
+    runner.od_config.enable_execution_summary = summary_enabled
     req = _make_request()
     req.request_id = "req"
     req.external_req_id = "external-req"
@@ -907,12 +1299,14 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     second = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert second.get_request_output("req").result == chunks[0]
     assert second.get_request_output("req").finished is False
+    assert chunks[0].num_completed_steps == (2 if summary_enabled else None)
     assert sent == []
 
     DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     fourth = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert fourth.get_request_output("req").result == chunks[1]
     assert fourth.get_request_output("req").finished is True
+    assert chunks[1].num_completed_steps == (4 if summary_enabled else None)
     assert sent == [("external-req", [chunks[1]])]
 
 
@@ -991,7 +1385,7 @@ def test_execute_stepwise_streaming_decodes_final_only_pipeline(monkeypatch):
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 def test_execute_model_skips_cache_summary_without_active_cache_backend(monkeypatch):
     """Guard cache diagnostics with runtime backend state to avoid stale-config crashes."""
     runner = _make_runner(cache_backend=None, cache_backend_name="cache_dit")
@@ -1016,7 +1410,7 @@ def test_execute_model_skips_cache_summary_without_active_cache_backend(monkeypa
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 def test_execute_model_emits_cache_summary_with_active_cache_dit_backend(monkeypatch):
     cache_backend = _EnabledCacheBackend()
     runner = _make_runner(cache_backend=cache_backend, cache_backend_name="cache_dit")
@@ -1042,7 +1436,7 @@ def test_execute_model_emits_cache_summary_with_active_cache_dit_backend(monkeyp
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("cache_dit_enabled", [False, True])
 def test_execute_model_cache_summary_follows_pipeline_owned_cache_dit_state(monkeypatch, cache_dit_enabled):
     runner = _make_runner(cache_backend=None, cache_backend_name="cache_dit")

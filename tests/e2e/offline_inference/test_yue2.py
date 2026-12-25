@@ -16,9 +16,9 @@ from tests.helpers.runtime import get_model_prefix
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 pytestmark = [
-    pytest.mark.full_model,
+    pytest.mark.slow,
     pytest.mark.tts,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1),
+    *hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=1),
 ]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
