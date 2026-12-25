@@ -517,6 +517,16 @@ def load_minimax_h3_native_adapter(
             targets[name] = (module.input_size, output_sizes)
 
     grouped: dict[str, dict[str, torch.Tensor]] = {}
+    curve_grouped: dict[str, dict[str, torch.Tensor]] = {}
+
+    def _strip(name: str) -> str:
+        for prefix in ("base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."):
+            name = name.removeprefix(prefix)
+        return name
+
+    def _is_curve_name(name: str) -> bool:
+        return name.endswith(".adaln_proj.linear") or name.startswith("norm_out.linear")
+
     with safe_open(path, framework="pt", device="cpu") as checkpoint:
         keys = list(checkpoint.keys())
         if not any(_NATIVE_LORA_KEY.fullmatch(key) for key in keys):
@@ -524,15 +534,28 @@ def load_minimax_h3_native_adapter(
         if unsupported_offload_mode is not None:
             raise ValueError(f"MiniMax-H3 native LoRA does not support {unsupported_offload_mode}")
         for key in keys:
+            if key.endswith(".diff_b"):
+                base = _strip(key[: -len(".diff_b")])
+                if _is_curve_name(base):
+                    parts = curve_grouped.setdefault(base, {})
+                    if "diff_b" in parts:
+                        raise ValueError(f"Duplicate H3 LoRA weight: {key}")
+                    parts["diff_b"] = checkpoint.get_tensor(key)
+                    continue
+                raise ValueError(f"Unsupported H3 LoRA tensor: {key}")
             match = _NATIVE_LORA_KEY.fullmatch(key)
             if match is None:
                 raise ValueError(f"Unsupported H3 LoRA tensor: {key}")
-            name = match["module"]
-            for prefix in ("base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."):
-                name = name.removeprefix(prefix)
+            name = _strip(match["module"])
+            kind = {"lora_A": "A", "lora_down": "A", "lora_B": "B", "lora_up": "B", "alpha": "alpha"}[match["kind"]]
+            if _is_curve_name(name):
+                parts = curve_grouped.setdefault(name, {})
+                if kind in parts:
+                    raise ValueError(f"Duplicate H3 LoRA weight: {key}")
+                parts[kind] = checkpoint.get_tensor(key)
+                continue
             if name not in targets:
                 raise ValueError(f"H3 LoRA target does not exist in the model: {key}")
-            kind = {"lora_A": "A", "lora_down": "A", "lora_B": "B", "lora_up": "B", "alpha": "alpha"}[match["kind"]]
             parts = grouped.setdefault(name, {})
             if kind in parts:
                 raise ValueError(f"Duplicate H3 LoRA weight: {key}")
@@ -571,6 +594,41 @@ def load_minimax_h3_native_adapter(
                 lora_b=[part.contiguous() for part in b.split(output_sizes, dim=0)],
                 scaling=[alpha / rank] * len(output_sizes),
             )
+    if curve_grouped and not loras:
+        raise ValueError(
+            "H3 curve-native-only adapters are not supported: "
+            f"{path.name} has no standard linear LoRA targets"
+        )
     rank = max(weights.rank for weights in loras.values())
     helper = PEFTHelper.from_dict({"r": rank, "lora_alpha": rank, "target_modules": list(loras)})
-    return LoRAModel(lora_request.lora_int_id, rank, loras), helper
+    lora_model = LoRAModel(lora_request.lora_int_id, rank, loras)
+    if curve_grouped:
+        payload: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float]] = {}
+        for name, parts in curve_grouped.items():
+            if "A" not in parts or "B" not in parts:
+                raise ValueError(f"H3 curve LoRA requires both A and B weights for {name}")
+            a, b = parts["A"].float(), parts["B"].float()
+            if a.ndim != 2 or b.ndim != 2 or a.shape[0] < 1 or a.shape[0] != b.shape[1]:
+                raise ValueError(
+                    f"H3 curve LoRA shape mismatch for {name}: A={tuple(a.shape)}, B={tuple(b.shape)}"
+                )
+            if a.shape[1] == 2688:
+                raise ValueError(
+                    f"{name}: 2688-dim Turbo-Fusion curve LoRA needs an egrid; "
+                    "not supported through the request path"
+                )
+            if a.shape[1] != 8:
+                raise ValueError(
+                    f"H3 curve LoRA expects an 8-dim curve input for {name}: A={tuple(a.shape)}"
+                )
+            curve_rank = int(a.shape[0])
+            alpha = curve_rank if "alpha" not in parts else float(parts["alpha"].reshape(-1)[0])
+            diff_b = None if "diff_b" not in parts else parts["diff_b"].float().reshape(-1)
+            if diff_b is not None and diff_b.shape[0] != b.shape[0]:
+                raise ValueError(
+                    f"H3 curve diff_b shape mismatch for {name}: {tuple(diff_b.shape)} vs out={b.shape[0]}"
+                )
+            payload[name] = (a, b, diff_b, float(alpha) / float(curve_rank))
+        # Sidecar consumed by the weight-side bank (lora_fold_int8.py).
+        lora_model.h3_curve_native = payload  # type: ignore[attr-defined]
+    return lora_model, helper

@@ -120,6 +120,24 @@ _BYTE_VIEW_ALLGATHER_DTYPES = frozenset(
     {torch.float8_e8m0fnu, torch.float4_e2m1fn_x2, torch.int8, torch.uint8}
 )
 
+# Map id(parameter-placeholder) -> full host view metadata for rank-local DLO
+# (dp_size == 1). LoRA folding reads/writes through these views because DLO
+# replaces every streamed block parameter with a zero-element placeholder
+# after copying its host master into hook.cpu_shards.
+_DLO_HOST_TARGET_REGISTRY: dict[int, tuple] = {}
+
+
+def lookup_dlo_host_view(target: torch.Tensor) -> torch.Tensor | None:
+    """Return the full host-master view backing a cleared DLO parameter."""
+    record = _DLO_HOST_TARGET_REGISTRY.get(id(target))
+    if record is None:
+        return None
+    hook, dtype, offset, numel, shape, stride = record
+    flat = hook.cpu_shards.get(dtype)
+    if flat is None:
+        return None
+    return torch.as_strided(flat[offset : offset + numel], size=shape, stride=stride)
+
 
 def _all_gather_shard(
     output: torch.Tensor,
@@ -439,6 +457,21 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             else:
                 shard_numel = self.cpu_shards[dtype].numel()
                 self._ag_output_sizes[dtype] = shard_numel * self.dp_size
+
+        # Register host-master views before the parameters are cleared to
+        # placeholders. Only rank-local (dp_size == 1) hooks keep the full
+        # flattened block tensor in cpu_shards, so only they can expose a
+        # direct tensor view for request-time LoRA folding.
+        if not self.rank_local_mmap and self.dp_size <= 1:
+            for target, dtype, offset, numel, shape, stride in self._cached_repoint:
+                _DLO_HOST_TARGET_REGISTRY[id(target)] = (
+                    self,
+                    dtype,
+                    offset,
+                    numel,
+                    shape,
+                    stride,
+                )
 
         # Commit the storage mutation only after every allocation and metadata
         # calculation above has succeeded. Until here, hook setup is retryable.
