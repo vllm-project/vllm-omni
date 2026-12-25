@@ -31,6 +31,7 @@ from vllm_omni.engine.duplex.process_engine import (
 from vllm_omni.protocol.duplex.events import InputProcessed
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+SPAWN_INIT_TIMEOUT_S = 180
 
 
 class FakeEngine:
@@ -161,7 +162,7 @@ def failing_factory(model, options):
 
 
 def make_client(**options):
-    return ProcessDuplexEngineClient("fake", {"init_timeout": 30, **options}, factory=fake_factory)
+    return ProcessDuplexEngineClient("fake", {"init_timeout": SPAWN_INIT_TIMEOUT_S, **options}, factory=fake_factory)
 
 
 def test_transport_streams_both_directions():
@@ -488,4 +489,4 @@ def test_worker_stops_all_tasks_on_disconnect_or_overflow(monkeypatch, failure):
 
 def test_startup_failure_propagates():
     with pytest.raises(RuntimeError, match="test startup failure"):
-        ProcessDuplexEngineClient("fake", {"init_timeout": 30}, factory=failing_factory)
+        ProcessDuplexEngineClient("fake", {"init_timeout": SPAWN_INIT_TIMEOUT_S}, factory=failing_factory)

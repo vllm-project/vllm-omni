@@ -94,17 +94,94 @@ def _set_onnx_cfg_batch_dynamic(model):
     return model
 
 
-def _dynamic_batch_onnx_bytes(onnx_path: str) -> bytes:
+def _use_bf16_attention(model) -> int:
+    """Rewrite private FP32 score paths in the autocast estimator, preserving FP16 boundaries."""
+    from collections import Counter
+
+    import onnx
+
+    graph = model.graph
+    producers = {name: node for node in graph.node for name in node.output}
+    uses = Counter(name for node in graph.node for name in node.input)
+    uses.update(value.name for value in graph.output)
+
+    def source(name, op):
+        node = producers.get(name)
+        if node is not None and not node.domain and node.op_type == op and uses[name] == 1:
+            return node
+        return None
+
+    def cast(name, dtype):
+        node = source(name, "Cast")
+        if node is not None:
+            return next((a for a in node.attribute if a.name == "to" and a.i == dtype), None)
+        return None
+
+    nodes = []
+    changed = set()
+    count = 0
+    for node in graph.node:
+        nodes.append(node)
+        if node.domain or node.op_type != "MatMul":
+            continue
+        prob, value = node.input
+        downcast = cast(prob, onnx.TensorProto.FLOAT16)
+        if downcast is None:
+            continue
+        softmax = source(producers[prob].input[0], "Softmax")
+        if softmax is None:
+            continue
+        add = source(softmax.input[0], "Add")
+        if add is None:
+            continue
+        scores = source(add.input[0], "MatMul")
+        if scores is None:
+            continue
+        inputs = [*scores.input, add.input[1]]
+        upcasts = [cast(name, onnx.TensorProto.FLOAT) for name in inputs]
+        if any(attr is None for attr in upcasts):
+            continue
+        if source(producers[inputs[2]].input[0], "Where") is None:
+            continue
+
+        for attr in [*upcasts, downcast]:
+            attr.i = onnx.TensorProto.BFLOAT16
+        changed.update([*inputs, scores.output[0], add.output[0], softmax.output[0], prob])
+        output = node.output[0]
+        v_bf16, out_bf16 = value + "_bf16", output + "_bf16"
+        nodes.pop()
+        nodes.append(onnx.helper.make_node("Cast", [value], [v_bf16], to=onnx.TensorProto.BFLOAT16))
+        node.input[1] = v_bf16
+        node.output[0] = out_bf16
+        nodes.append(node)
+        nodes.append(onnx.helper.make_node("Cast", [out_bf16], [output], to=onnx.TensorProto.FLOAT16))
+        count += 1
+
+    if not count:
+        raise ValueError("No compatible mixed-precision CosyVoice3 attention found")
+    for info in graph.value_info:
+        if info.name in changed:
+            info.type.tensor_type.elem_type = onnx.TensorProto.BFLOAT16
+    del graph.node[:]
+    graph.node.extend(nodes)
+    onnx.checker.check_model(model)
+    return count
+
+
+def _estimator_onnx_bytes(onnx_path: str, *, dynamic_batch: bool, bf16_attention: bool) -> bytes:
+    if not dynamic_batch and not bf16_attention:
+        with open(onnx_path, "rb") as f:
+            return f.read()
     try:
         import onnx
     except ImportError as exc:  # pragma: no cover - packaging error on CUDA installs
-        raise RuntimeError(
-            "Dynamic CosyVoice3 TensorRT batching requires the 'onnx' package; "
-            "install the CUDA requirements before enabling COSYVOICE3_BATCH_FLOW"
-        ) from exc
+        raise RuntimeError("CosyVoice3 TensorRT graph rewrites require the 'onnx' package") from exc
 
     model = onnx.load(onnx_path)
-    _set_onnx_cfg_batch_dynamic(model)
+    if dynamic_batch:
+        _set_onnx_cfg_batch_dynamic(model)
+    if bf16_attention:
+        logger.info("Rewrote %d CosyVoice3 attention blocks to BF16", _use_bf16_attention(model))
     return model.SerializeToString()
 
 
@@ -164,6 +241,7 @@ def _convert_onnx_to_trt(
     strongly_typed: bool,
     *,
     max_cfg_batch: int | None = None,
+    bf16_attention: bool = False,
 ) -> None:
     import tensorrt as trt
 
@@ -185,11 +263,7 @@ def _convert_onnx_to_trt(
     else:
         network = builder.create_network(0)
     parser = trt.OnnxParser(network, trt_logger)
-    if dynamic_batch:
-        model_bytes = _dynamic_batch_onnx_bytes(onnx_path)
-    else:
-        with open(onnx_path, "rb") as f:
-            model_bytes = f.read()
+    model_bytes = _estimator_onnx_bytes(onnx_path, dynamic_batch=dynamic_batch, bf16_attention=bf16_attention)
     if not parser.parse(model_bytes):
         errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise ValueError(f"Failed to parse {onnx_path}: {errs}")
@@ -448,6 +522,7 @@ def build_flow_estimator_trt(
     device: str | torch.device,
     *,
     max_cfg_batch: int | None = None,
+    bf16_attention: bool = False,
 ) -> TrtContextWrapper:
     """Build/load the flow-estimator TRT engine and return a context-pool wrapper.
 
@@ -466,21 +541,35 @@ def build_flow_estimator_trt(
         prefix = f"flow_estimator_dynamic_v{_DYNAMIC_BATCH_PLAN_VERSION}_b{max_cfg_batch}_t{_BATCH_MAX_T}"
     else:
         prefix = "flow_estimator"
-    plan_path = _resolve_plan_path(onnx_path, prefix=prefix)
 
-    if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
-        _convert_onnx_to_trt(
-            onnx_path,
-            plan_path,
-            strongly_typed=strongly_typed,
-            max_cfg_batch=max_cfg_batch if dynamic_batch else None,
-        )
+    def load_engine(use_bf16: bool):
+        cache_prefix = f"{prefix}_bf16_attn_v1" if use_bf16 else prefix
+        plan_path = _resolve_plan_path(onnx_path, prefix=cache_prefix)
+        if not os.path.exists(plan_path) or os.path.getsize(plan_path) == 0:
+            _convert_onnx_to_trt(
+                onnx_path,
+                plan_path,
+                strongly_typed=strongly_typed,
+                max_cfg_batch=max_cfg_batch if dynamic_batch else None,
+                bf16_attention=use_bf16,
+            )
+        runtime = trt.Runtime(_trt_logger())
+        with open(plan_path, "rb") as f:
+            engine = runtime.deserialize_cuda_engine(f.read())
+        if engine is None:
+            raise RuntimeError(f"Failed to deserialize flow-estimator TensorRT engine {plan_path}")
+        return engine, plan_path
 
-    runtime = trt.Runtime(_trt_logger())
-    with open(plan_path, "rb") as f:
-        engine = runtime.deserialize_cuda_engine(f.read())
-    if engine is None:
-        raise RuntimeError(f"Failed to deserialize flow-estimator TensorRT engine {plan_path}")
+    if bf16_attention and (not strongly_typed or torch.cuda.get_device_capability(device) < (8, 0)):
+        logger.warning("CosyVoice3 BF16 attention requires an FP16 ONNX and SM80 or newer; using default TensorRT")
+        bf16_attention = False
+    try:
+        engine, plan_path = load_engine(bf16_attention)
+    except Exception as exc:
+        if not bf16_attention:
+            raise
+        logger.warning("CosyVoice3 BF16 attention unavailable (%s); retrying default TensorRT", exc)
+        engine, plan_path = load_engine(False)
 
     if dynamic_batch:
         logger.info(

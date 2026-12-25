@@ -4,15 +4,24 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_marks, hardware_test
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1), pytest.mark.diffusion]
 
 _HEAD_DIM = 128
 _ROTARY_DIM = 96
 _EPS = 1e-5
+
+
+@pytest.fixture
+def enable_fused_dispatch(monkeypatch):
+    if current_platform.is_rocm():
+        from vllm_omni.diffusion.layers import fused_qk_norm_rope as ops
+
+        monkeypatch.setattr(ops, "_on_rocm_rdna4", lambda: True)
 
 
 def _reference(q, k, q_weight, k_weight, rope_table):
@@ -37,6 +46,8 @@ def _reference(q, k, q_weight, k_weight, rope_table):
     return apply(q), apply(k)
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("seq_len", [1, 257, 1024])
@@ -110,6 +121,8 @@ def _boogu_inputs(strided: bool):
     return q, k, q_weight, k_weight, rope_table
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("strided", [False, True])
@@ -132,6 +145,7 @@ def test_fused_qk_norm_rope_interleaved(strided):
         torch.testing.assert_close(actual[1], expected[1], atol=0.0625, rtol=0.02)
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 def test_fused_qk_norm_rope_half_split_general_dim():
@@ -156,6 +170,10 @@ def test_fused_qk_norm_rope_half_split_general_dim():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuda_rms_norm reproduces vllm's CUDA rms_norm kernel bit-for-bit and is gated to CUDA builds only",
+)
 @pytest.mark.parametrize("eps", [1e-6, 1e-5])
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
 def test_fused_qk_norm_rope_cuda_rms_norm_is_bitwise(eps, table_dtype):
@@ -180,6 +198,10 @@ def test_fused_qk_norm_rope_cuda_rms_norm_is_bitwise(eps, table_dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="cuda_rms_norm reproduces vllm's CUDA rms_norm kernel bit-for-bit and is gated to CUDA builds only",
+)
 @pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
 def test_fused_joint_qkv_norm_rope_cuda_rms_norm_is_bitwise(table_dtype):
     """Joint op with ``cuda_rms_norm``: per-stream vLLM CUDA RMSNorm, cat,
@@ -211,6 +233,45 @@ def test_fused_joint_qkv_norm_rope_cuda_rms_norm_is_bitwise(table_dtype):
     assert torch.equal(actual[2], torch.cat((v0, v1), dim=1))
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+def test_cuda_rms_norm_requires_cuda(monkeypatch):
+    """``cuda_rms_norm`` reproduces vLLM's CUDA RMSNorm reduction bit-for-bit and
+    is only validated against CUDA; forcing ``current_platform.is_cuda()`` to
+    ``False`` (the RDNA4/gfx12 Triton path included) must reject it instead of
+    silently running the CUDA-matching reduction on an unverified platform."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as ops
+
+    monkeypatch.setattr(ops, "current_platform", SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: True))
+    # Keep the base availability gate satisfied (as on real RDNA4) so the
+    # assertions below isolate cuda_rms_norm's own is_cuda() requirement,
+    # independent of which platform exercises this test.
+    monkeypatch.setattr(ops, "_on_rocm_rdna4", lambda: True)
+
+    cos = torch.randn(17, 64, device="cuda")
+    sin = torch.randn(17, 64, device="cuda")
+    assert ops.pack_qk_norm_rope_table(cos, sin, 1, dtype=torch.bfloat16, cuda_rms_norm=True) is None
+    assert ops.pack_qk_norm_rope_table(cos, sin, 1, dtype=torch.bfloat16, cuda_rms_norm=False) is not None
+
+    q = torch.randn(17, 7, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(17, 3, 128, device="cuda", dtype=torch.bfloat16)
+    q_weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    k_weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    table = torch.cat((cos, sin), dim=-1)
+    with pytest.raises(ValueError, match="cuda_rms_norm"):
+        ops.fused_qk_norm_rope(q, k, q_weight, k_weight, table, _EPS, interleaved=True, cuda_rms_norm=True)
+
+    batch, txt_len, img_len = 1, 5, 12
+    (q0, k0, v0, q1, k1, v1), (q0_w, k0_w, q1_w, k1_w), rope_table = _flux2_inputs(batch, txt_len, img_len)
+    with pytest.raises(ValueError, match="cuda_rms_norm"):
+        ops.fused_joint_qkv_norm_rope(
+            q0, k0, v0, q1, k1, v1, q0_w, k0_w, q1_w, k1_w, rope_table, _EPS, cuda_rms_norm=True
+        )
+
+
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 def test_fused_qk_norm_rope_min_tokens_resolution(monkeypatch):
     """The op-level token-gate override: unset or blank -> caller's default; a
     non-negative integer string overrides it (``0`` = always fuse); anything
@@ -259,6 +320,8 @@ def _flux2_inputs(batch: int, txt_len: int, img_len: int, heads: int = 48, strid
     return (q0, k0, v0, q1, k1, v1), weights, rope_table
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("batch,txt_len,img_len", [(1, 512, 4096), (2, 77, 1030), (1, 0, 64), (3, 5, 0)])
@@ -314,15 +377,20 @@ def test_fused_joint_qkv_norm_rope_matches_single_stream_op(batch, txt_len, img_
         assert all(t.is_contiguous() for t in actual)
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
-def test_fused_joint_qkv_norm_rope_matches_eager_reference():
+@pytest.mark.parametrize("table_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("txt_len,img_len", [(64, 300), (77, 257)])
+def test_fused_joint_qkv_norm_rope_matches_eager_reference(table_dtype, strided, txt_len, img_len):
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
         _eager_joint_qkv_norm_rope,
         _launch_fused_joint_qkv_norm_rope,
     )
 
-    streams, weights, rope_table = _flux2_inputs(2, 64, 300, heads=6)
+    streams, weights, rope_table = _flux2_inputs(2, txt_len, img_len, heads=6, strided=strided)
+    rope_table = rope_table.to(table_dtype)
     expected = _eager_joint_qkv_norm_rope(*streams, *weights, rope_table, _EPS, _FLUX2_HEAD_DIM, _FLUX2_HEAD_DIM)
     actual = _launch_fused_joint_qkv_norm_rope(*streams, *weights, rope_table, _EPS)
     torch.testing.assert_close(actual[0], expected[0], atol=0.0625, rtol=0.02)
@@ -361,7 +429,12 @@ def test_fused_joint_qkv_norm_rope_matches_flux2_eager_chain(cuda_rms_norm):
         rope = RotaryEmbedding(is_neox_style=False)
 
         # The production provider of the eager chain; the CUDA-matching mode reproduces it.
-        assert ir.ops.rms_norm.dispatch(q1, norm_q.weight, 1e-6, None).provider == "vllm_c"
+        # ROCm dispatches rms_norm to the native provider instead.
+        provider = ir.ops.rms_norm.dispatch(q1, norm_q.weight, 1e-6, None).provider
+        if current_omni_platform.is_cuda():
+            assert provider == "vllm_c"
+        if cuda_rms_norm and not current_platform.is_cuda():
+            pytest.skip("cuda_rms_norm is gated to CUDA builds only")
         exp_q = torch.cat([norm_added_q(q0), norm_q(q1)], dim=1)
         exp_k = torch.cat([norm_added_k(k0), norm_k(k1)], dim=1)
         exp_v = torch.cat([v0, v1], dim=1)
@@ -393,6 +466,7 @@ def test_fused_joint_qkv_norm_rope_matches_flux2_eager_chain(cuda_rms_norm):
     assert torch.equal(act_v, exp_v)
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 def test_fused_joint_qkv_norm_rope_rejects_bad_shapes():
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_joint_qkv_norm_rope
 
@@ -408,6 +482,8 @@ def test_fused_joint_qkv_norm_rope_rejects_bad_shapes():
         fused_joint_qkv_norm_rope(q0[0], q0, q0, q1, q1, q1, w, w, w, w, table, 1e-6)
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 def test_pack_qk_norm_rope_table_skips_when_fused_path_unavailable():
     """No table (and no allocation) on devices/dtypes the fused kernel cannot
     serve: CPU tensors, non-bf16 activations, unsupported geometry."""
@@ -426,6 +502,7 @@ def test_pack_qk_norm_rope_table_skips_when_fused_path_unavailable():
         assert pack_qk_norm_rope_table(cos, sin, 1, dtype=torch.float32, activation_dtype=torch.bfloat16) is not None
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 def test_pack_qk_norm_rope_table_skips_under_sequence_parallel(monkeypatch):
     """Under SP (``sequence_parallel_size > 1``) no table is packed: RoPE is
     applied per stream/shard and the consumer keeps its eager chain."""
@@ -443,12 +520,17 @@ def test_pack_qk_norm_rope_table_skips_under_sequence_parallel(monkeypatch):
         )
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
-@pytest.mark.parametrize("cuda_rms_norm", [False, True])
+@pytest.mark.parametrize(
+    "cuda_rms_norm", [pytest.param(False, marks=hardware_marks(res={"rocm": "MI325"}, num_cards=1)), True]
+)
 def test_fused_ops_bitwise_under_torch_compile_and_cuda_graph(cuda_rms_norm):
     """Both custom ops under ``torch.compile(fullgraph=True)`` and under CUDA
     graph capture/replay produce exactly the eager op's outputs."""
+    if cuda_rms_norm and not current_platform.is_cuda():
+        pytest.skip("cuda_rms_norm is gated to CUDA builds only")
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_joint_qkv_norm_rope, fused_qk_norm_rope
 
     torch.manual_seed(3)
@@ -503,6 +585,7 @@ def test_fused_ops_bitwise_under_torch_compile_and_cuda_graph(cuda_rms_norm):
         check(static_out, expected)
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 def test_pack_qk_norm_rope_table_identity_rows(monkeypatch):
     """``identity_rows`` appends ``cos = 1, sin = 0`` rows after the rotated
     rows (per batch element)."""
@@ -519,6 +602,8 @@ def test_pack_qk_norm_rope_table_identity_rows(monkeypatch):
     assert torch.equal(per_batch[0, 5:, 4:], torch.zeros(3, 4, dtype=torch.bfloat16))
 
 
+@pytest.mark.usefixtures("enable_fused_dispatch")
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_fused_qk_norm_rope_large_storage_offsets(interleaved):
@@ -536,6 +621,7 @@ def test_fused_qk_norm_rope_large_storage_offsets(interleaved):
         torch.testing.assert_close(value, torch.ones_like(value))
 
 
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
 @pytest.mark.parametrize("large_stream", [0, 1])
 def test_fused_joint_qkv_norm_rope_large_storage_offsets(large_stream):

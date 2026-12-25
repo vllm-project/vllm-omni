@@ -388,21 +388,24 @@ def apply_rotary_pos_emb(t, freqs, scale=1):
 
     # cast to float32 if necessary for numerical stability
     dtype = reduce(torch.promote_types, (t.dtype, freqs.dtype, torch.float32))
-    rot_dim, seq_len = freqs.shape[-1], t.shape[-2]
+    seq_len = t.shape[-2]
     freqs, t = freqs.to(dtype), t.to(dtype)
     freqs = freqs[-seq_len:, :]
 
     if t.ndim == 4 and freqs.ndim == 3:
         freqs = rearrange(freqs, "b n d -> b 1 n d")
 
-    # partial rotary embeddings, Wang et al. GPT-J
-    t, t_unrotated = t[..., :rot_dim], t[..., rot_dim:]
+    return _apply_partial_rope(t, freqs.cos(), freqs.sin(), scale=scale).to(out_dtype)
 
-    t = (t * freqs.cos() * scale) + (rotate_half(t) * freqs.sin() * scale)
 
-    t, t_unrotated = t.to(out_dtype), t_unrotated.to(out_dtype)
-
-    return torch.cat((t, t_unrotated), dim=-1)
+def _apply_partial_rope(t, cos, sin, *, scale=None):
+    rot_dim = cos.shape[-1]
+    rotated, passthrough = t[..., :rot_dim], t[..., rot_dim:]
+    real = rotated * cos
+    imag = rotate_half(rotated) * sin
+    if scale is not None:
+        real, imag = real * scale, imag * scale
+    return torch.cat((real + imag, passthrough), dim=-1)
 
 
 # norms
@@ -483,6 +486,17 @@ class LayerNorm(nn.Module):
             return output.to(x.dtype)
 
 
+@torch.library.custom_op("vllm_omni::stable_audio_3_rms_norm", mutates_args=())
+def _stable_audio_3_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Keep the native reduction order when Inductor compiles a DiT block."""
+    return F.rms_norm(x, (x.shape[-1],), weight, eps).contiguous()
+
+
+@_stable_audio_3_rms_norm.register_fake
+def _stable_audio_3_rms_norm_fake(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim, fix_scale=False, force_fp32=False, eps=1e-5):
         super().__init__()
@@ -497,6 +511,10 @@ class RMSNorm(nn.Module):
         self.force_fp32 = force_fp32
 
     def forward(self, x):
+        if torch.compiler.is_compiling() and x.is_cuda and not torch.is_grad_enabled():
+            inputs = x.float() if self.force_fp32 else x
+            weight = self.gamma.float() if self.force_fp32 else self.gamma
+            return _stable_audio_3_rms_norm(inputs, weight, self.eps).to(x.dtype)
         if not self.force_fp32:
             return F.rms_norm(x, x.shape[-1:], weight=self.gamma, eps=self.eps)
         else:
@@ -838,6 +856,7 @@ class Attention(nn.Module):
         flash_attn_sliding_window=None,
         padding_mask=None,
         varlen_metadata=None,
+        self_attn_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         h, kv_h, has_context = self.num_heads, self.kv_heads, context is not None
 
@@ -879,7 +898,10 @@ class Attention(nn.Module):
             # q = self.q_norm(q)
             # k = self.k_norm(k)
 
-        if rotary_pos_emb is not None:
+        if self_attn_rope is not None and not has_context and rotary_pos_emb_k is None:
+            q = _apply_partial_rope(q.float(), *self_attn_rope).to(v.dtype)
+            k = _apply_partial_rope(k.float(), *self_attn_rope).to(v.dtype)
+        elif rotary_pos_emb is not None:
             freqs, _ = rotary_pos_emb
             q = q.to(torch.float32)
             k = k.to(torch.float32)
@@ -1150,6 +1172,7 @@ class TransformerBlock(nn.Module):
         cross_attention_flash_sliding_window=None,
         padding_mask=None,
         varlen_metadata=None,
+        self_attn_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         if rotary_pos_emb is None and self.add_rope:
             rotary_pos_emb = self.rope.forward_from_seq_len(x.shape[-2])
@@ -1166,6 +1189,7 @@ class TransformerBlock(nn.Module):
             x = self.self_attn(
                 x,
                 rotary_pos_emb=rotary_pos_emb,
+                self_attn_rope=self_attn_rope,
                 flex_attention_block_mask=self_attention_block_mask,
                 flex_attention_score_mod=self_attention_score_mod,
                 flash_attn_sliding_window=self_attention_flash_sliding_window,
@@ -1219,6 +1243,7 @@ class TransformerBlock(nn.Module):
                 self.self_attn(
                     self.pre_norm(x),
                     rotary_pos_emb=rotary_pos_emb,
+                    self_attn_rope=self_attn_rope,
                     flex_attention_block_mask=self_attention_block_mask,
                     flex_attention_score_mod=self_attention_score_mod,
                     flash_attn_sliding_window=self_attention_flash_sliding_window,
@@ -1385,8 +1410,13 @@ class ContinuousTransformer(nn.Module):
             memory_tokens = self.memory_tokens.expand(batch, -1, -1)
             x = torch.cat((memory_tokens, x), dim=1)
 
+        self_attn_rope = None
         if self.rotary_pos_emb is not None:
             rotary_pos_emb = self.rotary_pos_emb.forward_from_seq_len(x.shape[1])
+            # Only share 2-D tables; other frequency shapes keep the legacy path.
+            if not torch.is_grad_enabled() and rotary_pos_emb[0].ndim == 2:
+                freqs = rotary_pos_emb[0].float()
+                self_attn_rope = (freqs.cos(), freqs.sin())
         else:
             rotary_pos_emb = None
 
@@ -1422,12 +1452,15 @@ class ContinuousTransformer(nn.Module):
             if flash_attn_varlen_func is not None and index_first_axis is not None:
                 varlen_metadata = precompute_varlen_metadata(extended_padding_mask)
 
+        use_checkpointing = use_checkpointing and torch.is_grad_enabled()
+
         # Iterate over the transformer layers
         for layer_ix, layer in enumerate(self.layers):
             layer_kwargs = {
                 "context": context,
                 "rotary_pos_emb": rotary_pos_emb,
                 "cross_attn_rotary_pos_emb": cross_attn_rotary_pos_emb,
+                "self_attn_rope": self_attn_rope,
                 "global_cond": global_cond,
                 "local_add_cond": local_add_cond,
                 "modular_local_cond": modular_local_cond,
@@ -1468,6 +1501,8 @@ class ContinuousTransformer(nn.Module):
 
 
 class DiffusionTransformer(nn.Module):
+    inductor_compile_options: ClassVar[dict[str, bool]] = {"emulate_precision_casts": True}
+
     def __init__(
         self,
         io_channels=32,

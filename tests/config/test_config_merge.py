@@ -39,6 +39,29 @@ def test_legacy_talker_tuning_keys_round_trip_as_canonical_names(model):
     assert all(getattr(config, name) is False for name in canonical)
 
 
+@pytest.mark.parametrize("platform", ["cuda", "rocm", "musa"])
+def test_stage_defaults_yield_to_explicit_device_and_engine_args(tmp_path, platform):
+    root = tmp_path / "base.yaml"
+    root.write_text(
+        "stages:\n"
+        "  - stage_id: 0\n"
+        '    devices: {default: "1", cuda: "0"}\n'
+        "    compilation_config: {default: null, cuda: {prefill_cudagraph_capture_token_sizes: [1, 2]}}\n"
+    )
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        "base_config: base.yaml\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        '    devices: "2"\n'
+        "    engine_args:\n"
+        "      compilation_config: {cudagraph_mode: NONE}\n"
+    )
+    stage = _apply_platform_overrides(load_deploy_config(overlay), platform).stages[0]
+    assert stage.devices == "2"
+    assert stage.compilation_config == {"cudagraph_mode": "NONE"}
+
+
 def test_selected_fields_merge_recursively_without_mutating_inputs():
     base = {"section": {"nested": {"a": 1, "b": 2}}, "replace": {"old": 1}}
     overlay = {"section": {"nested": {"b": 0}}, "replace": {"new": 2}}

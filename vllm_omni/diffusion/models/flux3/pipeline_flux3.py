@@ -36,11 +36,12 @@ from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, set_separate_cfg
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.flux3.flux3_conditioning import (
     pack_i2i_image_condition,
@@ -373,6 +374,7 @@ class Flux3Pipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
     support_image_input = True
+    supports_graph_warmup_profiles: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -501,6 +503,23 @@ class Flux3Pipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
         )
+        self._denoise_graph_runner = build_denoise_graph_runner(
+            od_config,
+            self._denoise_graph_forward,
+            "FLUX.3 DiT",
+            refusal=None if self._flow_map else "only flow-map FLUX.3 is supported",
+        )
+        if od_config.additional_config.get("diffusion_graph_warmup_profiles") and self._denoise_graph_runner is None:
+            raise ValueError("FLUX.3 graph warmup requires an enabled flow-map denoise graph runner")
+
+    def release_captured_graphs(self) -> None:
+        """Release graphs before sleep discards the model allocations they reference."""
+        runner = getattr(self, "_denoise_graph_runner", None)
+        if runner is not None:
+            runner.clear()
+
+    def _denoise_graph_forward(self, **kwargs: Any) -> torch.Tensor:
+        return self.transformer(**kwargs)["x_image"]
 
     def _flux3_lora_weights_mapper(self) -> Any | None:
         """Return the first available Flux3 transformer LoRA key mapper."""
@@ -664,10 +683,11 @@ class Flux3Pipeline(
         # Cache-DiT's two-stream wrapper has no per-sample attention lengths, so it keeps
         # two B=1 forwards for unequal lengths.
         cache_dit = getattr(self.transformer, "_is_cached", False)
-        pad_cfg_text = self.batch_cfg and text_len_neg != text_len_pos and not cache_dit
+        pad_cfg_text = self.batch_cfg and latents.shape[0] == 1 and text_len_neg != text_len_pos and not cache_dit
         batch_cfg = self.batch_cfg and (text_len_neg == text_len_pos or pad_cfg_text)
 
         use_cfg = guidance_scale != 1.0
+        set_separate_cfg(self.transformer, use_cfg and not batch_cfg)
 
         # Precompute text and positional encodings that are constant across all denoising steps.
         # ids_by_mod collects all latent positional ID tensors (fixed geometry, never change).
@@ -807,12 +827,19 @@ class Flux3Pipeline(
         """Run single-branch Euler sampling with the target time embedded by the DiT."""
         ctx, ctx_ids, vector, timesteps_ctx = text
         compute_dtype = self.od_config.dtype
+        # Image-conditioned requests and raw LoRA adapters stay eager.
+        runner = (
+            getattr(self, "_denoise_graph_runner", None)
+            if not cond_kwargs and not getattr(self, "_raw_lora_adapter_ids", set())
+            else None
+        )
+        predict = runner if runner is not None else self.predict_noise
         with self.progress_bar(total=len(timesteps) - 1) as pbar:
             for t_curr, t_next in zip(timesteps[:-1], timesteps[1:], strict=True):
                 x_in = latents.to(compute_dtype)
                 ts = t_curr.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[:2])
                 ts_ref = t_next.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[0])
-                prediction = self.predict_noise(
+                prediction = predict(
                     x_image=x_in,
                     x_image_ids=latent_ids,
                     x_image_timesteps=ts,
@@ -825,6 +852,7 @@ class Flux3Pipeline(
                 )
                 latents = latents + (t_next - t_curr) * prediction
                 pbar.update()
+        release_denoise_graphs_after_denoise(self.od_config, getattr(self, "_denoise_graph_runner", None))
         return latents
 
     def generate(
@@ -839,6 +867,7 @@ class Flux3Pipeline(
         negative_prompt: str,
         flow_shift: float,
         image: torch.Tensor | list[torch.Tensor] | None,
+        num_outputs: int = 1,
         device: torch.device | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run generation with optional image conditioning; returns raw image tensors.
@@ -876,13 +905,32 @@ class Flux3Pipeline(
                 image_rope_scale=self._image_rope_scale,
             )
             img_cond_kwargs = dict(x_image_cond=xc, x_image_cond_ids=xc_ids, x_image_cond_timesteps=xc_ts)
-        x, x_ids, orig_ids = sample_image_latents(
-            height=height,
-            width=width,
-            seed=seed,
-            device=device,
-            image_rope_scale=self._image_rope_scale,
-        )
+        samples = [
+            sample_image_latents(
+                height=height,
+                width=width,
+                seed=seed if index == 0 else (seed + index) % (1 << 64),
+                device=device,
+                image_rope_scale=self._image_rope_scale,
+            )
+            for index in range(num_outputs)
+        ]
+        if num_outputs == 1:
+            x, x_ids, orig_ids = samples[0]
+        else:
+            x, x_ids, orig_ids = (torch.cat(parts, dim=0) for parts in zip(*samples, strict=True))
+        if num_outputs > 1:
+
+            def repeat_branch(branch: _TextBranch) -> _TextBranch:
+                return tuple(t.repeat(num_outputs, *([1] * (t.ndim - 1))) for t in branch)
+
+            if self._flow_map:
+                text_conditioning = repeat_branch(text_conditioning)
+            else:
+                text_conditioning = tuple(repeat_branch(branch) for branch in text_conditioning)
+            img_cond_kwargs = {
+                key: value.repeat(num_outputs, *([1] * (value.ndim - 1))) for key, value in img_cond_kwargs.items()
+            }
         if self._flow_map:
             final = self._diffuse_flow_map(
                 x,
@@ -901,8 +949,8 @@ class Flux3Pipeline(
                 cond_kwargs=img_cond_kwargs,
             )
         vae_dtype = next(self.vae._model.parameters()).dtype
-        grid = scatter_ids(final.to(vae_dtype), orig_ids)[0]
-        decoded["image"] = self._decode_image(grid)
+        grids = scatter_ids(final.to(vae_dtype), orig_ids)
+        decoded["image"] = self._decode_image(grids[0] if len(grids) == 1 else torch.cat(grids, dim=0))
         return decoded
 
     def forward(
@@ -946,8 +994,8 @@ class Flux3Pipeline(
         height = sp.height or height or default_height
         width = sp.width or width or default_width
         num_outputs = int(getattr(sp, "num_outputs_per_prompt", 1) or 1)
-        if num_outputs > 1:
-            raise ValueError(f"Flux3 generates one image per request; got num_outputs_per_prompt={num_outputs}")
+        if num_outputs < 1:
+            raise ValueError(f"num_outputs_per_prompt must be positive; got {num_outputs}")
         align = self.image_vae_scale_factor * 2
         if height % align or width % align:
             raise ValueError(f"Flux3 requires height and width to be multiples of {align}, got {height}x{width}")
@@ -973,6 +1021,8 @@ class Flux3Pipeline(
         if seed is None:
             gen = sp.generator or generator
             if isinstance(gen, (list, tuple)):
+                if len(gen) > 1:
+                    raise ValueError("Flux3 does not support multiple generators; use a seed for batched outputs")
                 gen = gen[0] if gen else None
             seed = gen.initial_seed() if isinstance(gen, torch.Generator) else 0
 
@@ -982,6 +1032,7 @@ class Flux3Pipeline(
             prompt=prompt,
             height=height,
             width=width,
+            num_outputs=num_outputs,
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
             seed=int(seed),
