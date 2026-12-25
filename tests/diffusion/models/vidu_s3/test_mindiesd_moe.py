@@ -148,23 +148,31 @@ def test_projection_policy_is_independent_of_placement(monkeypatch, parallel_mod
     from vllm_omni.diffusion.models.vidu_s3 import layers
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
-    config = DiffusionMXFP8Config(ignored_layers=["block.experts.linear_fc1", "block.experts.linear_fc2"])
-    projections = layers.ViduProjections(config=config, prefix="block")
-    model = moe_backbone.MoE(
-        8,
-        8,
-        16,
-        2,
-        object(),
-        quantized=False,
-        parallel_mode=parallel_mode,
-        moe_backend="fused",
-        projections=projections,
-    )
-    assert isinstance(model.experts.linear_fc1, layers.GroupedBF16Linear)
-    linear = Mock()
+    config = DiffusionMXFP8Config(ignored_layers=["block.x_mlp.experts.linear_fc1", "block.x_mlp.experts.linear_fc2"])
+    linear = Mock(side_effect=lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(layers, "ViduOnlineLinear", linear)
-    for name in ("self_attention", "c_mlp"):
-        projections.child(name).linear("proj", torch.nn.Linear, 8, 8, dtype=torch.bfloat16)
-        assert linear.call_args.kwargs["quant_config"] is config
-        assert linear.call_args.kwargs["prefix"] == f"block.{name}.proj"
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(moe_backbone, "Attention", Mock())
+    block = moe_backbone.MoEBlock(
+        32,
+        4,
+        ffn=64,
+        condition_ffn=64,
+        num_experts=8,
+        expert_hidden_size=16,
+        top_k=2,
+        reference_embeddings=2,
+        avatar=True,
+        first=False,
+        last=False,
+        tp_group=object(),
+        quantized=False,
+        moe_parallel_mode=parallel_mode,
+        moe_backend="fused",
+        projections=layers.ViduProjections(config=config, prefix="block"),
+    )
+    assert isinstance(block.x_mlp.experts.linear_fc1, layers.GroupedBF16Linear)
+    assert isinstance(block.x_mlp.experts.linear_fc2, layers.GroupedBF16Linear)
+    configs = {call.kwargs["prefix"]: call.kwargs["quant_config"] for call in linear.call_args_list}
+    for name in ("self_attention.x_qkv", "self_attention.c_proj", "c_mlp.linear_fc1", "a_mlp.linear_fc2"):
+        assert configs[f"block.{name}"] is config
