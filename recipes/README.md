@@ -90,6 +90,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`GensPI/Vidu-S3-B200.md`](./GensPI/Vidu-S3-B200.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 1x NVIDIA B200 180 GiB (Mini) / 4x NVIDIA B200 (Mini CP4, Pro TP4) |
 | [`GensPI/Vidu-S3-H200.md`](./GensPI/Vidu-S3-H200.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA H200 |
 | [`GensPI/Vidu-S3-NPU-950DT.md`](./GensPI/Vidu-S3-NPU-950DT.md) | WebSocket streaming for Avatar and Editing, Mini INT8 and Pro W4A8 | 1x Ascend 950DT (Mini) / 4x Ascend 950DT (Pro TP4) |
+| [`GensPI/Vidu-S3-RTX-4090.md`](./GensPI/Vidu-S3-RTX-4090.md) | Offline Avatar and Editing, Mini INT8 (TE on CPU vs `cuda:1`) | 1x or 2x RTX 4090 24GB (SM89) |
 | [`GensPI/Vidu-S3-RTX-5090.md`](./GensPI/Vidu-S3-RTX-5090.md) | Offline Avatar (audio-driven talking head) and Editing (reference-guided video editing), Mini INT8 and Pro W4A8 | 1x RTX 5090 32GB (Mini) / 2x or 4x RTX 5090 (Mini CP, Pro TP4) |
 | [`GensPI/Vidu-S3-RTX-PRO-6000.md`](./GensPI/Vidu-S3-RTX-PRO-6000.md) | Offline Avatar and Editing, Mini INT8 | 1x RTX PRO 6000 Blackwell Server Edition 96GB |
 | [`Gradium/Phonon-31M-EN-RTX3090.md`](./Gradium/Phonon-31M-EN-RTX3090.md) | English default-voice streaming TTS, B=1, TP=1 | 1x RTX 3090 24GB |
