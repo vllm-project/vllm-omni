@@ -218,6 +218,89 @@ def test_transformer_cp_padding_keeps_token_wise():
     assert seen[0][1] == (8, 6 * 16)
 
 
+def _cp_parallel_config(ulysses_degree=2):
+    """Minimal CP config: group is None, padding arithmetic uses ulysses_degree."""
+
+    class _CP:
+        pass
+
+    _CP.ulysses_degree = ulysses_degree
+
+    class _Mesh:
+        def get_group(self):
+            return None
+
+    _CP._ulysses_mesh = _Mesh()
+
+    class _PC:
+        context_parallel_config = _CP()
+
+    return _PC()
+
+
+def test_transformer_cp_zero_padding_keeps_row_broadcast():
+    """CP enabled + joint_seq_len divisible by ulysses_degree -> padding_size == 0.
+
+    The zero-padding case takes the row-broadcast branch (temb6 (B, 1, 6D)) while
+    still carrying packed_indices / parallel_config, unlike the padding case above.
+    """
+    model = _tiny_transformer()
+    seen = _capture_block_temb6(model)
+    model._parallel_config = _cp_parallel_config()
+
+    # n_video=4, text_len=4 -> joint_seq_len=8, divisible by ulysses_degree=2 -> no padding.
+    h, t, e, m = _inputs(text_len=4)
+
+    with torch.no_grad():
+        out = model(h, t, e, encoder_attention_mask=m, return_dict=False)[0]
+
+    assert out.shape == h.shape
+    assert torch.isfinite(out).all()
+    assert seen[0][1] == (1, 1, 6 * 16)
+
+
+def test_transformer_cp_zero_padding_row_broadcast_runs_packed_attention(monkeypatch):
+    """Real block + packed Ulysses attention branch with row-broadcast temb6.
+
+    A single-rank stand-in for the all-to-all / varlen-attention calls keeps this
+    runnable on CPU while still exercising the block and attention shape checks
+    under use_packed_attention + row broadcast.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.lingbot_video import lingbot_video_transformer as module
+
+    model = _tiny_transformer()
+    model._parallel_config = _cp_parallel_config()
+
+    monkeypatch.setattr(module, "dist", SimpleNamespace(get_world_size=lambda group=None: 1))
+    monkeypatch.setattr(module, "_all_to_all_split_cat", lambda x, scatter_dim, gather_dim, group: x)
+    calls = []
+
+    def fake_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False):
+        calls.append(int(cu_seqlens_q[-1]))
+        out = torch.empty_like(q)
+        for i in range(cu_seqlens_q.numel() - 1):
+            qs, qe = int(cu_seqlens_q[i]), int(cu_seqlens_q[i + 1])
+            ks, ke = int(cu_seqlens_k[i]), int(cu_seqlens_k[i + 1])
+            out[qs:qe] = torch.nn.functional.scaled_dot_product_attention(
+                q[qs:qe].transpose(0, 1).unsqueeze(0),
+                k[ks:ke].transpose(0, 1).unsqueeze(0),
+                v[ks:ke].transpose(0, 1).unsqueeze(0),
+            ).squeeze(0).transpose(0, 1)
+        return out
+
+    monkeypatch.setattr(module, "flash_attn_varlen_func_v3", fake_varlen)
+
+    h, t, e, m = _inputs(text_len=4)
+    with torch.no_grad():
+        out = model(h, t, e, encoder_attention_mask=m, return_dict=False)[0]
+
+    assert calls, "packed attention path was not reached"
+    assert out.shape == h.shape
+    assert torch.isfinite(out).all()
+
+
 @pytest.mark.parametrize("use_mask", [True, False])
 def test_transformer_end_to_end_row_broadcast_matches_token_wise(use_mask):
     torch.manual_seed(1234)
