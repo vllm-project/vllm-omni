@@ -201,6 +201,8 @@ def _eagle_op(name: str) -> Callable | None:
     """Use only pre-registered ops. CANN can freeze its vendor paths before the first forward."""
     from inspect import signature
 
+    if not is_a5():
+        return None
     native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
     if native is None:
         return None
@@ -241,7 +243,7 @@ def _eagle_op(name: str) -> Callable | None:
 def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None) -> bool:
     cos, sin, widths = phases
     return (
-        is_a5(x.device)
+        x.device.type == "npu"
         and x.dtype == torch.bfloat16
         and x.shape[-1] == 128
         and 1 <= x.shape[1] <= 128

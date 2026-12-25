@@ -33,9 +33,9 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
         if request.param == "a5":
-            from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
+            from vllm_omni.platforms import current_omni_platform
 
-            prepare_pro_rope()
+            current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
 
         return device
     if not torch.cuda.is_available():
@@ -1078,7 +1078,9 @@ def test_vidu_pro_single_fallback_and_rounding(device, monkeypatch) -> None:
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("op_name", ["eagle_norm_rope", "eagle_split_norm_rope_concat_v2"])
-@pytest.mark.parametrize("reason", ["missing_wrapper", "missing_plugin", "legacy_wrapper", "legacy_plugin", "current"])
+@pytest.mark.parametrize(
+    "reason", ["non_a5", "missing_wrapper", "missing_plugin", "legacy_wrapper", "legacy_plugin", "current"]
+)
 def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
     import sys
     from types import SimpleNamespace
@@ -1092,6 +1094,7 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
     def legacy(*, rotary_dim, rope_fused, norm_bf16_gain=False, k_cache_mode=None, rope_sections=None):
         raise AssertionError("legacy operator should not run")
 
+    monkeypatch.setattr(vidu_s3, "is_a5", lambda: reason != "non_a5")
     wrapper = legacy if reason == "legacy_wrapper" else current
     ops = SimpleNamespace() if reason == "missing_wrapper" else SimpleNamespace(**{op_name: wrapper})
 
@@ -1129,23 +1132,22 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
     assert broken.call_count == 2
 
 
-@pytest.mark.cpu
-def test_vidu_pro_eagle_guards(monkeypatch) -> None:
+@_shared_devices
+def test_vidu_pro_eagle_guards(monkeypatch, device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    packed = torch.empty(3, 8, 3, 128, dtype=torch.bfloat16)
-    weight = torch.ones(128, dtype=torch.bfloat16)
-    phases = RotaryPhases(torch.ones(3, 64), torch.zeros(3, 64), (32, 48, 48))
+    packed = torch.empty(3, 8, 3, 128, dtype=torch.bfloat16, device=device)
+    weight = torch.ones(128, dtype=torch.bfloat16, device=device)
+    phases = RotaryPhases(torch.ones(3, 64, device=device), torch.zeros(3, 64, device=device), (32, 48, 48))
 
     def unexpected(name):
         raise AssertionError(f"unsupported input should not reach {name}")
 
     monkeypatch.setattr(vidu_s3, "_eagle_op", unexpected)
-    monkeypatch.setattr(vidu_s3, "is_a5", lambda _: False)
-    assert vidu_s3.try_eagle_norm_rope(packed[:, :, 1], weight, phases, fused=False) is None
-    assert vidu_s3.try_eagle_qkv(packed, weight, weight, phases, fused=False, k_output="none") is None
-    monkeypatch.setattr(vidu_s3, "is_a5", lambda _: True)
+    if device.type != "npu":
+        assert vidu_s3.try_eagle_norm_rope(packed[:, :, 1], weight, phases, fused=False) is None
+        assert vidu_s3.try_eagle_qkv(packed, weight, weight, phases, fused=False, k_output="none") is None
     assert vidu_s3.try_eagle_norm_rope(packed[:, ::2, 1], weight, phases, fused=False) is None
     assert vidu_s3.try_eagle_qkv(packed.float(), weight, weight, phases, fused=False, k_output="none") is None
     empty = RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)

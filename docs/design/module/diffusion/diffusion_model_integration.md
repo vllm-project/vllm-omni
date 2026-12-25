@@ -165,8 +165,11 @@ requests and AR outputs without a completed CoT retain their template path.
 ## Vidu-S3 Pro RoPE on Ascend
 
 On Ascend 950, the Avatar and Editing backbones use MindIE-SD Eagle V2
-for compatible BF16 QKV projections. The Pro module imports MindIE-SD on
-A5 to register its vendor paths. Launchers that initialize CANN before
+for compatible BF16 QKV projections. When imported, the Pro backbone calls
+`prepare_diffusion_op_runtime("vidu_s3_pro_rope")`. The NPU platform loads
+MindIE-SD on A5 to register its vendor paths. The adapter caches the device
+and API checks per operator, and validates each input's shape, dtype and
+layout at dispatch. Launchers that initialize CANN before
 importing the model should load MindIE-SD before NPU setup. If CANN
 cannot find an Eagle tiling function, Pro falls back for that operator.
 Both the Python wrapper and the native operator must accept section

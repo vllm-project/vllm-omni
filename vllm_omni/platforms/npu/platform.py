@@ -409,12 +409,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
-        if op_name != "fused_moe":
-            return
+        if op_name == "vidu_s3_pro_rope":
+            from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
 
-        from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
+            prepare_pro_rope()
+        elif op_name == "fused_moe":
+            from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
 
-        prepare_fused_moe_runtime()
+            prepare_fused_moe_runtime()
 
     @classmethod
     def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:

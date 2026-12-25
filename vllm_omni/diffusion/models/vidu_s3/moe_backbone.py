@@ -47,10 +47,7 @@ from .utils import (
 )
 from .weights import load_weights, resolve_checkpoint
 
-if current_omni_platform.is_npu():
-    from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
-
-    prepare_pro_rope()
+current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
 
 
 class EditingWindow(NamedTuple):
