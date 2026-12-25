@@ -112,7 +112,7 @@ def test_venus_zero_frame_speech_flush_reaches_generation_receiver():
 
     from tests.worker.test_omni_connector_mixin import MixinHost, MockConnector, _make_model_config, _make_request
     from vllm_omni.data_entry_keys import to_dict
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(
@@ -767,7 +767,7 @@ def test_cancel_drops_epoch_state_and_stale_request_cannot_publish() -> None:
 @pytest.mark.parametrize("aborted", [False, True])
 def test_mrv2_abort_terminal_drops_pending_codec_frames(aborted: bool) -> None:
     """The MRv2 snapshot has no scheduler status; its abort mark must behave like V1's FINISHED_ABORTED."""
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(request_id="native", external_req_id="native", prompt_token_ids=[0] * 3)
@@ -786,7 +786,7 @@ def test_mrv2_abort_terminal_drops_pending_codec_frames(aborted: bool) -> None:
 
 @pytest.mark.parametrize("turn_end", [False, True])
 def test_mrv2_sampled_codec_eos_flushes_resumable_segment(turn_end: bool) -> None:
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     state = _NativeRequestState(
         request_id="native",
@@ -806,7 +806,7 @@ def test_mrv2_sampled_codec_eos_flushes_resumable_segment(turn_end: bool) -> Non
 
 
 def test_old_sampled_eos_cannot_close_the_next_turn():
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(
@@ -872,7 +872,7 @@ def test_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: bool)
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
         _OmniConnectorPayloadTransportMixin as OmniConnectorPayloadTransport,
     )
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     state = _NativeRequestState(
         request_id="native",
