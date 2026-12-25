@@ -176,6 +176,22 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
     assert seen_batches == []
     for work in (trailing_a, trailing_b):
         assert work.result.done() and work.result.result() == (False, "Encoder server shutting down")
+    late_work = EncoderWork("dense", [])
+    server.inbox.put(late_work)
+    assert late_work.result.done() and late_work.result.result() == (False, "Encoder server shutting down")
+
+    # Active idle connections are woken and shut down cleanly when server.run() exits.
+    tmp_path.chmod(0o700)
+    sock_path = tmp_path / "e5.sock"
+    with EncoderServer(sock_path, tmp_path, engine) as server, ExitStack() as stack:
+        runner = Thread(target=server.run, daemon=True)
+        runner.start()
+        channel, _ = connect_encoder(str(sock_path), engine.vllm_config.model_config, stack)
+        server.inbox.put(None)
+        runner.join(timeout=5)
+        assert not runner.is_alive()
+        with pytest.raises((EOFError, OSError)):
+            channel.exchange(("dense", []))
 
 
 def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, monkeypatch):

@@ -190,24 +190,31 @@ class ExternalEncoderModelState(OmniModelState):
         if client is None:
             super().execute_mm_encoder(scheduled_encoder_inputs)
             return
+        cached = set(self.encoder_cache.encoder_outputs)
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
         if not mm_kwargs:
             return
-        hash_to_tokens: dict[str, int] = {}
+        mm_tokens: list[int] = []
         for req_id, indices in scheduled_encoder_inputs.items():
             features = self.encoder_cache.mm_features[req_id]
             for index in indices:
                 feature = features[index]
-                hash_to_tokens[feature.identifier] = feature.mm_position.get_num_embeds()
+                if feature.data is None or feature.identifier in cached:
+                    continue
+                if feature.modality == "prompt_embeds":
+                    cached.add(feature.identifier)
+                    continue
+                mm_tokens.append(feature.mm_position.get_num_embeds())
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         ordered_hashes = [mm_hashes[i] for i in order]
+        ordered_tokens = [mm_tokens[i] for i in order]
         offset = 0
         with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
             for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
                 [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
             ):
                 batch_hashes = ordered_hashes[offset : offset + num_items]
-                rows = [hash_to_tokens[key] for key in batch_hashes]
+                rows = ordered_tokens[offset : offset + num_items]
                 batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=sum(rows))
                 validate_mm_embeddings(batch_outputs, rows)
                 owned_outputs = [detach_shared_storage(tensor) for tensor in batch_outputs]

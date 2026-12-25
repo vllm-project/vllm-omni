@@ -531,6 +531,20 @@ def test_prefetch_release_request_features_drops_prefix_covered_and_unblocks_rea
         release.set()
         prefetcher._executor.submit(lambda: None).result(timeout=5)
         assert encoded == [1.0]
+
+        # A repeated hash appearing both inside and after the cached prefix stays owned until both are covered.
+        started.clear()
+        release.clear()
+        rep_prefix = _mm_feature("dup", length=4, value=1.0)
+        rep_suffix = _mm_feature("dup", length=4, value=1.0)
+        rep_suffix.mm_position = PlaceholderRange(offset=8, length=4)
+        req_dup = _request("dup_req", rep_prefix, rep_suffix)
+        prefetcher.prefetch_request(req_dup)
+        assert started.wait(timeout=5)
+        prefetcher.release_request_features("dup_req", req_dup.mm_features, num_computed_tokens=4)
+        assert "dup" in prefetcher._entries and not prefetcher.is_request_ready(req_dup)
+        prefetcher.release_request_features("dup_req", req_dup.mm_features, num_computed_tokens=12)
+        assert "dup" not in prefetcher._entries and prefetcher.is_request_ready(req_dup)
     finally:
         release.set()
         prefetcher.close()

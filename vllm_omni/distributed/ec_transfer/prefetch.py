@@ -293,11 +293,17 @@ class ExternalMMFeaturePrefetcher:
         """Drop *request_id*'s ownership of features covered by computed/cached prefix tokens."""
         if num_computed_tokens <= 0 or not mm_features:
             return
-        covered = [
+        uncovered = {
+            feature.identifier
+            for feature in mm_features
+            if feature.mm_position.offset + feature.mm_position.length > num_computed_tokens
+        }
+        covered = {
             feature.identifier
             for feature in mm_features
             if feature.mm_position.offset + feature.mm_position.length <= num_computed_tokens
-        ]
+            and feature.identifier not in uncovered
+        }
         if not covered:
             return
         with self._lock:

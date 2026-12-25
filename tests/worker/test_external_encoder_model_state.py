@@ -386,3 +386,25 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
     assert reasons == {"mixed": "bad i1"}
     assert set(cache.encoder_outputs) == {"a1", "i2"}
     assert state._missing_cache_keys == {"i1"}
+
+
+def test_stateless_sync_aligns_token_counts_per_emitted_feature_with_reused_uuid(state):
+    cache = state.encoder_cache
+    first = replace(_image("reused"), mm_position=PlaceholderRange(offset=0, length=4))
+    second_shared_none = replace(_image("reused"), data=None, mm_position=PlaceholderRange(offset=0, length=8))
+    cache.add_request("r1", [first])
+    cache.add_request("r2", [second_shared_none])
+
+    calls = []
+    client = Mock(prefetcher=None)
+
+    def fake_encode(modality, kwargs, *, num_tokens=None):
+        calls.append((modality, num_tokens))
+        return [torch.ones(num_tokens, 2)]
+
+    client.encode_mm_inputs.side_effect = fake_encode
+    state._external_encoder_client = client
+
+    state.execute_mm_encoder({"r1": [0], "r2": [0]})
+    assert calls == [("image", 4)]
+    assert cache.encoder_outputs["reused"].shape == (4, 2)

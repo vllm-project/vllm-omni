@@ -14,7 +14,7 @@ import contextlib
 import math
 import os
 import signal
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import msgspec
@@ -231,10 +231,16 @@ class StageEngineCoreProc(EngineCoreProc):
                 self._send_input_stream_error(request, str(exc))
                 return
 
-        super().add_request(request, request_wave)
+        try:
+            super().add_request(request, request_wave)
+        except Exception:
+            self._release_request_prefetch(request.request_id)
+            raise
         is_finished = getattr(request, "is_finished", None)
         finished = bool(callable(is_finished) and is_finished())
-        if finished:
+        scheduler_requests = getattr(self.scheduler, "requests", None)
+        admitted = not isinstance(scheduler_requests, Mapping) or request.request_id in scheduler_requests
+        if finished or not admitted:
             self._release_request_prefetch(request.request_id)
         elif stream is not None:
             self.scheduler.register_input_stream(request.request_id, stream)

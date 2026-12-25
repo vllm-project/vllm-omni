@@ -99,6 +99,10 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
             self.param = torch.nn.Parameter(torch.ones(1))
 
         def embed_multimodal(self, **inputs):
+            if "empty_none" in inputs:
+                return None
+            if "bare_2d" in inputs:
+                return inputs["bare_2d"] + 1.0
             if "pixel_values" in inputs:
                 assert inputs["image_grid_thw"].device.type == "cpu"
                 n = int(inputs["image_grid_thw"].shape[0])
@@ -148,9 +152,25 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
             )
             assert len(aud_out) == 1 and aud_out[0].shape == (3, 4)
             torch.testing.assert_close(aud_out[0], torch.full((3, 4), 10.0))
-            assert seen_rows == [4, 1]
+            assert client.embed_multimodal(empty_none=torch.zeros(1)) == ()
+            bare = client.embed_multimodal(bare_2d=torch.ones(2, 4))
+            assert len(bare) == 1 and bare[0].shape == (2, 4)
+            torch.testing.assert_close(bare[0], torch.full((2, 4), 2.0))
+            assert seen_rows == [4, 1, 1, 1]
         finally:
             client.close()
+
+        vc_bad_prefetch = SimpleNamespace(
+            model_config=mc,
+            device_config=SimpleNamespace(device=torch.device("cpu")),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            additional_config={
+                "duplex_encoder_endpoints": [str(sock_path)],
+                "duplex_encoder_prefetch": "false",
+            },
+        )
+        with pytest.raises(ValueError, match="duplex_encoder_prefetch must be a boolean"):
+            StatelessEncoderClient(vc_bad_prefetch, spec, device="cpu")
 
 
 def test_prepare_and_unpack_dict_ipc_explicit_and_auto():

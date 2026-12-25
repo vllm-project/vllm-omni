@@ -179,7 +179,10 @@ class StatelessEncoderClient:
             extra, "duplex_encoder_defer_seconds", _DEFAULT_DEFER_SECONDS, allow_zero=True
         )
         tp_group = resolve_tp_group(vllm_config)
-        enable_prefetch = tp_group is None and bool(extra.get("duplex_encoder_prefetch", True))
+        raw_prefetch = extra.get("duplex_encoder_prefetch", True)
+        if not isinstance(raw_prefetch, bool):
+            raise ValueError("duplex_encoder_prefetch must be a boolean")
+        enable_prefetch = tp_group is None and raw_prefetch
         self.prefetcher: ExternalMMFeaturePrefetcher | None = None
         client = EncoderClient(
             vllm_config.model_config,
@@ -300,8 +303,10 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
                 else:
                     inputs[key] = tree_map_only(torch.Tensor, _to_device, value)
             outputs = target_cls.embed_multimodal(self, **inputs)
-            if isinstance(outputs, torch.Tensor) and outputs.ndim == 3:
-                return outputs.unbind(0)
+            if outputs is None:
+                return ()
+            if isinstance(outputs, torch.Tensor):
+                return outputs.unbind(0) if outputs.ndim == 3 else (outputs,)
             return outputs
 
         def load_weights(self, weights):

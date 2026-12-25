@@ -340,6 +340,75 @@ def test_cuda_ipc_buffer_switches_active_device_for_alloc_open_and_release(monke
     assert seen == [("cudaMalloc", 1), ("cudaGetLastError", 1), ("cudaFree", 1)]
 
 
+def test_ipc_slot_open_and_accept_switch_active_device_for_events(monkeypatch):
+    from vllm_omni.distributed.ec_transfer import transport as enc
+
+    active: list[int] = []
+    seen: list[tuple[str, int | None]] = []
+
+    @contextmanager
+    def fake_device_index(idx):
+        active.append(idx)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    @contextmanager
+    def fake_buffer(device, *, handle=None, size_bytes=IPC_BUFFER_BYTES):
+        yield torch.empty(size_bytes, dtype=torch.uint8), handle or b"mem-handle"
+
+    class FakeEvent:
+        def __init__(self, *, interprocess=False):
+            seen.append(("Event", active[-1] if active else None))
+
+        def ipc_handle(self):
+            seen.append(("ipc_handle", active[-1] if active else None))
+            return b"ev-handle"
+
+        @classmethod
+        def from_ipc_handle(cls, device, handle):
+            seen.append(("from_ipc_handle", active[-1] if active else None))
+            return cls.__new__(cls)
+
+    def fake_stream(*, device):
+        seen.append(("Stream", active[-1] if active else None))
+        return MagicMock()
+
+    def exchange(message):
+        seen.append(("exchange", active[-1] if active else None))
+        return b"peer-ev"
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "device_index", fake_device_index)
+    monkeypatch.setattr(enc, "cuda_ipc_buffer", fake_buffer)
+    monkeypatch.setattr(torch, "get_device_module", lambda _dev: SimpleNamespace(Event=FakeEvent))
+    monkeypatch.setattr(torch, "Stream", fake_stream)
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: orig_empty(*a, dtype=kw.get("dtype")))
+
+    with ExitStack() as resources:
+        slot = IpcSlot.open(resources, torch.device("cuda:1"), exchange, buffer_bytes=16)
+        assert slot is not None
+    assert seen == [
+        ("Event", 1),
+        ("ipc_handle", 1),
+        ("exchange", None),
+        ("from_ipc_handle", 1),
+        ("Stream", 1),
+    ]
+
+    seen.clear()
+    with ExitStack() as resources:
+        accepted, reply = IpcSlot.accept(resources, torch.device("cuda:1"), (b"mem", b"cli-ev", 16))
+        assert accepted is not None and reply == b"ev-handle"
+    assert seen == [
+        ("from_ipc_handle", 1),
+        ("Event", 1),
+        ("ipc_handle", 1),
+    ]
+
+
 def test_create_device_executor_binds_cuda_device_index(monkeypatch):
     bound: list[int] = []
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)

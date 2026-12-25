@@ -14,7 +14,7 @@ import socketserver
 import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic_ns
@@ -323,6 +323,35 @@ class EncoderConnection(socketserver.BaseRequestHandler):
             resources.close()
 
 
+class _WorkInbox(queue.Queue["EncoderWork | None"]):
+    """Unbounded work queue that fails late submissions once closed during shutdown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._close_lock = threading.Lock()
+        self._closed = False
+
+    def put(self, item: EncoderWork | None, block: bool = True, timeout: float | None = None) -> None:
+        with self._close_lock:
+            if self._closed:
+                if item is not None:
+                    EncoderServer._fail_pending_works((item,))
+                return
+            super().put(item, block=block, timeout=timeout)
+
+    def close_and_drain(self) -> list[EncoderWork]:
+        with self._close_lock:
+            self._closed = True
+            leftover: list[EncoderWork] = []
+            while True:
+                try:
+                    item = self.get_nowait()
+                except queue.Empty:
+                    return leftover
+                if item is not None:
+                    leftover.append(item)
+
+
 class EncoderServer(socketserver.ThreadingUnixStreamServer):
     """Serve ordered encoder RPCs over a Unix socket and step a V1 ``EngineCore``."""
 
@@ -336,7 +365,10 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         *,
         ipc: bool = False,
     ):
-        self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
+        self.inbox: _WorkInbox = _WorkInbox()
+        self._state_lock = threading.Lock()
+        self._stopping = False
+        self._active_sockets: set[socket.socket] = set()
         self.directory = Path(directory)
         self.engine = engine
         self.model = engine.model_executor.driver_worker.worker.get_model()
@@ -353,6 +385,18 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         revision = resolve_encoder_revision(mc.revision)
         self.info = (mc.model, revision, str(mc.dtype), str(directory), capabilities)
         super().__init__(str(path), EncoderConnection)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        with self._state_lock:
+            if self._stopping:
+                self.shutdown_request(request)
+                return
+            self._active_sockets.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._state_lock:
+                self._active_sockets.discard(request)
 
     def _watch_owner(self, owner: socket.socket) -> None:
         try:
@@ -401,15 +445,13 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         finally:
             self.shutdown()
             thread.join()
-            leftover: list[EncoderWork] = []
-            while True:
-                try:
-                    item = self.inbox.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not None:
-                    leftover.append(item)
-            self._fail_pending_works(leftover)
+            with self._state_lock:
+                self._stopping = True
+                active = list(self._active_sockets)
+            self._fail_pending_works(self.inbox.close_and_drain())
+            for conn in active:
+                with suppress(OSError):
+                    conn.shutdown(socket.SHUT_RDWR)
 
 
 def _set_death_signal(sig: int) -> None:

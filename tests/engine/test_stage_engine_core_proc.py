@@ -427,3 +427,30 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     ext_client.finish_requests.reset_mock()
     proc2._send_input_stream_error(SimpleNamespace(request_id="bad", client_index=0), "invalid stream")
     ext_client.finish_requests.assert_called_once_with({"bad"})
+
+
+@pytest.mark.parametrize("outcome", ["admitted", "dropped", "raises"])
+def test_add_request_releases_prefetch_when_not_admitted_or_raises(mocker, outcome):
+    engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    engine._input_stream_factory = None
+    engine._finish_request_prefetch = mocker.Mock()
+    engine.scheduler = SimpleNamespace(requests={})
+    request = SimpleNamespace(request_id="req-1", is_finished=lambda: False)
+
+    def fake_add(req, _wave=0):
+        if outcome == "raises":
+            raise ValueError("invalid prompt")
+        if outcome == "admitted":
+            engine.scheduler.requests[req.request_id] = req
+
+    with patch.object(EngineCoreProc, "add_request", side_effect=fake_add):
+        if outcome == "raises":
+            with pytest.raises(ValueError, match="invalid prompt"):
+                engine.add_request(request)
+        else:
+            engine.add_request(request)
+
+    if outcome == "admitted":
+        engine._finish_request_prefetch.assert_not_called()
+    else:
+        engine._finish_request_prefetch.assert_called_once_with({"req-1"})

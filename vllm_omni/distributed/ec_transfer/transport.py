@@ -363,22 +363,25 @@ class IpcSlot:
 
     @classmethod
     def open(cls, resources: ExitStack, device: torch.device, exchange, *, buffer_bytes: int = IPC_BUFFER_BYTES):
+        dev = torch.device(device)
         local = resources.enter_context(ExitStack())
-        buffer, handle = local.enter_context(cuda_ipc_buffer(device, size_bytes=buffer_bytes))
+        buffer, handle = local.enter_context(cuda_ipc_buffer(dev, size_bytes=buffer_bytes))
         if buffer is not None:
-            events = torch.get_device_module(device).Event
+            events = torch.get_device_module(dev).Event
             try:
-                sent = events(interprocess=True)
-                token = sent.ipc_handle()
+                with _cuda_device_context(dev):
+                    sent = events(interprocess=True)
+                    token = sent.ipc_handle()
             except RuntimeError as exc:
                 logger.warning("CUDA IPC events unavailable, using EC: %s", exc)
             else:
                 peer = exchange(("open_ipc", (handle, token, buffer_bytes)))
                 if peer is not None:
-                    received = events.from_ipc_handle(device, peer)
-                    stream = torch.Stream(device=device)
+                    with _cuda_device_context(dev):
+                        received = events.from_ipc_handle(dev, peer)
+                        stream = torch.Stream(device=dev)
                     host_stage = None
-                    if device.type == "cuda":
+                    if dev.type == "cuda":
                         try:
                             host_stage = torch.empty(buffer_bytes, dtype=torch.uint8, pin_memory=True)
                         except RuntimeError:
@@ -390,16 +393,18 @@ class IpcSlot:
 
     @classmethod
     def accept(cls, resources: ExitStack, device, payload):
+        dev = torch.device(device)
         handle, token, *rest = payload
         buffer_bytes = rest[0] if rest else IPC_BUFFER_BYTES
         local = resources.enter_context(ExitStack())
-        buffer, _ = local.enter_context(cuda_ipc_buffer(device, handle=handle, size_bytes=buffer_bytes))
+        buffer, _ = local.enter_context(cuda_ipc_buffer(dev, handle=handle, size_bytes=buffer_bytes))
         if buffer is not None:
-            events = torch.get_device_module(device).Event
+            events = torch.get_device_module(dev).Event
             try:
-                received = events.from_ipc_handle(device, token)
-                sent = events(interprocess=True)
-                reply = sent.ipc_handle()
+                with _cuda_device_context(dev):
+                    received = events.from_ipc_handle(dev, token)
+                    sent = events(interprocess=True)
+                    reply = sent.ipc_handle()
             except RuntimeError as exc:
                 logger.warning("Could not import CUDA IPC events, using EC: %s", exc)
             else:
