@@ -42,7 +42,6 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
-from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.transformers_utils.configs.higgs_stt_3 import (
     HiggsAudio3Config,
     HiggsAudioEncoderConfig,
@@ -564,23 +563,21 @@ class HiggsAudio3Model(nn.Module, SupportsMultiModal, SupportsPP):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> OmniOutput:
+    ) -> torch.Tensor | IntermediateTensors:
         # The V1 model runner merges audio embeddings into ``inputs_embeds``
         # via ``embed_multimodal`` + ``embed_input_ids`` before calling forward.
+        del kwargs
         if intermediate_tensors is not None:
             inputs_embeds = None
 
-        hidden_states = self.language_model(
+        return self.language_model(
             input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
-        return OmniOutput(text_hidden_states=hidden_states, multimodal_outputs={})
 
-    def compute_logits(self, hidden_states: torch.Tensor | OmniOutput) -> torch.Tensor | None:
-        if isinstance(hidden_states, OmniOutput):
-            hidden_states = hidden_states.text_hidden_states
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
