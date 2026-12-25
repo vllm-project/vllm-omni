@@ -99,7 +99,7 @@ In CUDA Ready, CUDA Merge, and NPU Ready, new pytest targets in the
 `E2E Test` group must use
 model-specific paths for Qwen3-Omni, Qwen3-TTS Base or CustomVoice,
 Hunyuan-Image, MiniMax-H3-Image, MiniMax-H3, Qwen-Image-2.1, Wan 2.2,
-LingBot-World, or MiniCPM. This also applies to explicit paths passed to
+LingBot-World, MiniCPM, or Nemotron VoiceChat. This also applies to explicit paths passed to
 `run_cov_split.sh`. Existing targets are compared with the Git baseline.
 
 `check-mark` requires each test item to select at most one of L4 and H100.
