@@ -323,6 +323,22 @@ def _run_indexes_seeing(stage: list[tuple[str, str]], arg: str) -> list[int]:
     return seen
 
 
+@pytest.mark.parametrize(
+    "filename,stage",
+    [("Dockerfile.other", "runtime"), ("Dockerfile.sglang-diffusion", "${SGLANG_IMAGE}")],
+)
+def test_comparison_runtime_includes_cuda_compat(filename, stage):
+    standard = (ROOT / "docker/Dockerfile.ci").read_text().splitlines()
+    source = next(line for line in standard if line.endswith(" AS cuda-compat"))
+    copies = [line for line in standard if line.startswith("COPY --from=cuda-compat ")]
+    assert any(line.endswith(" /opt/vllm-omni-cuda-compat/") for line in copies)
+    recipe = (ROOT / "docker" / filename).read_text()
+    assert source in recipe.splitlines()
+    runtime = _stages(recipe)[stage]
+    for line in copies:
+        assert ("COPY", line.removeprefix("COPY ")) in runtime
+
+
 def test_weekly_pins_are_declared_at_first_use():
     other = (ROOT / "docker/Dockerfile.other").read_text()
     stages = _stages(other)
@@ -341,10 +357,9 @@ def test_weekly_pins_are_declared_at_first_use():
     assert _run_indexes_seeing(deps, "UCX_COMMIT") == [ucx, checkout, audit, install]
     assert _run_indexes_seeing(deps, "SGLANG_BASE_IMAGE") == [audit, install]
     assert not any(op == "ARG" and body.startswith("VLLM_") for op, body in deps)
-    assert any(
-        op == "ARG" and body == "VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-        for op, body in client_deps
-    )
+    standard = (ROOT / "docker/Dockerfile.ci").read_text().splitlines()
+    pin = next(line for line in standard if line.startswith("ARG VLLM_PRECOMPILED_WHEEL_COMMIT="))
+    assert ("ARG", pin.removeprefix("ARG ")) in client_deps
     client = next(i for i, (op, body) in enumerate(client_deps) if op == "RUN" and "vllm==${VLLM_VERSION}" in body)
     evidence = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "emit_comparison_evidence.py" in body)
     assert ("COPY", ". .") not in client_deps

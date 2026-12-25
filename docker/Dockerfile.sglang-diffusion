@@ -7,6 +7,9 @@
 # sglang[diffusion]. Do not reinstall sglang and do not pip-install sglang-omni.
 # docker/Dockerfile.other stays on the SGLang-Omni 0.5.23 comparison image.
 ARG SGLANG_IMAGE=lmsysorg/sglang:v1.0.0@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
+
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
+
 FROM ${SGLANG_IMAGE}
 
 # Fail the build if this is not SGLang 1.0.0, if sglang-omni leaked in,
@@ -62,4 +65,9 @@ RUN VLLM_OMNI_TARGET_DEVICE=cuda VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
 # GPU jobs repeat this check; a missing extra must not reach a GPU worker.
 RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \
     "${VLLM_OMNI_VENV}/bin/python" .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client
+
+# setup_cuda_compat.sh selects these libraries by host driver version.
+COPY --from=cuda-compat /usr/local/cuda-13.2/compat/ /opt/vllm-omni-cuda-compat/
+COPY --from=cuda-compat /usr/share/doc/cuda-compat-13-2/ /usr/share/doc/cuda-compat-13-2/
+
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

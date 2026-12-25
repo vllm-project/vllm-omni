@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # Resolve these from the same weekly SGLang-Omni checkout before building.
 ARG SGLANG_BASE_IMAGE
+
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
+
 FROM ${SGLANG_BASE_IMAGE} AS comparison-deps
 
 ARG APP_DIR=/opt/vllm-omni
@@ -121,6 +124,10 @@ RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -c \
 ARG SGLANG_VERSION
 ARG SGLANG_OMNI_COMMIT
 RUN /opt/sglang/bin/python3 docker/scripts/emit_comparison_evidence.py
+
+# setup_cuda_compat.sh selects these libraries by host driver version.
+COPY --from=cuda-compat /usr/local/cuda-13.2/compat/ /opt/vllm-omni-cuda-compat/
+COPY --from=cuda-compat /usr/share/doc/cuda-compat-13-2/ /usr/share/doc/cuda-compat-13-2/
 
 # pytest and the common benchmark client use vLLM; only the server uses SGLang.
 ENV PATH=${VLLM_OMNI_VENV}/bin:${PATH}
