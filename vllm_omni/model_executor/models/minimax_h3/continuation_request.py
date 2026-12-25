@@ -8,6 +8,10 @@ overlap is hidden: every frame-addressed input of the request -- timeline
 guides, FL2VA keyframes, latent-edit masks and media, driving audio -- refers
 to the returned clip, whose frame 0 is the first new frame. These helpers map
 those output coordinates onto the window the model samples.
+
+A request naming ``extra_args["continue_into"]`` regenerates the clip that
+video continued and ends with its hidden overlap. Both ids take the same
+``continue_overlap_frames`` and resolve through ``resolve_continuation_request``.
 """
 
 from __future__ import annotations
@@ -56,6 +60,12 @@ class LatentCacheRetention:
 
 
 def resolve_continuation_request(extra: Mapping[str, Any], key: str = CONTINUE_FROM) -> ContinuationRequest | None:
+    """The ``extra[key]`` id (``continue_from`` or ``continue_into``) and overlap, or ``None`` without one.
+
+    Raises:
+        OmniClientError: the id is not a non-empty string, or
+            ``continue_overlap_frames`` is off the 17n+5 grid.
+    """
     source = extra.get(key)
     if source is None:
         return None

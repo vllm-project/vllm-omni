@@ -11,6 +11,16 @@ Everything else in that request -- references, timeline guides, latent edits,
 driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
+A request naming a key in ``extra_args["continue_into"]``, with or without
+``continue_from``, ends on that clip's hidden head: its last
+``continue_overlap_frames`` frames are guided, held and finally replaced by the
+clip's first latents, so that clip still continues it.
+
+:class:`LatentClipCache` holds the :class:`CachedClip` entries;
+:func:`plan_latent_continuation` returns the :class:`LatentContinuation` around
+the :class:`LatentPrefix`, and :func:`plan_latent_suffix` the
+:class:`LatentSuffix`, that a request samples against.
+
 Every DiT rank runs the same forward on identical inputs, so each rank stores
 an identical copy and nothing is broadcast.
 """
@@ -250,6 +260,18 @@ def plan_latent_suffix(
     latent_h: int,
     latent_w: int,
 ) -> LatentSuffix:
+    """Take the next clip's hidden overlap as the tail a ``continue_into`` window must end with.
+
+    The window spans global frames ``[start_frame, start_frame + num_frames)``
+    and starts with ``head_frames`` hidden frames (0 for a chain's first clip).
+    Returns the first ``request.overlap_frames`` frames of ``clip``'s latents.
+
+    Raises:
+        OmniClientError: no new frames between the two overlaps, the window minus
+            the overlap is not a multiple of 3 frames, or ``clip`` has another
+            canvas or overlap or does not start where the window's last overlap
+            starts.
+    """
     overlap = request.overlap_frames
     tail_start = start_frame + num_frames - overlap
     if num_frames - overlap <= head_frames:

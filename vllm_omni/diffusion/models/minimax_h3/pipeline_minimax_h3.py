@@ -562,6 +562,7 @@ def _device_prefix(continuation: LatentContinuation, device: torch.device) -> La
 
 
 def _device_suffix(suffix: LatentSuffix, device: torch.device) -> LatentSuffix:
+    """``suffix`` with its video and audio latents on ``device``."""
     return replace(suffix, video=suffix.video.to(device=device), audio=suffix.audio.to(device=device))
 
 
@@ -4424,6 +4425,15 @@ class MiniMaxH3Pipeline(
         sampling: Any,
         control_media: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Validate one request against this server and build its denoise context from its encoder conditioning.
+
+        The request's adapter heads are bound only once every check has passed; an Open-H3-Regenerate request
+        returns the context of :meth:`_prepare_regenerate_inputs` instead.
+
+        Raises:
+            OmniClientError, InvalidAttentionScheduleError, ValueError: a request this server cannot serve, or
+                invalid values or combinations.
+        """
         # Adapter heads are bound once this request has passed every check below. Until then the
         # DiT projects with its own, so a rejected request or one that takes the Regenerate path
         # never leaves or inherits another request's heads.
@@ -4838,6 +4848,7 @@ class MiniMaxH3Pipeline(
         ref_blocks = list(conditioning.ref_blocks) or None
         keyframe_frame_indices = list(conditioning.keyframe_frame_indices) or None
         guide_blocks = None
+        frame_offset = latent_continuation.prefix.overlap_frames if latent_continuation is not None else 0
         if conditioning.guide_blocks or latent_continuation is not None or latent_suffix is not None:
             # Continuation, latent-mask editing and audio_mode=lock_source are
             # rejected by prepare_encoder_inputs before any guide is decoded;
@@ -4861,11 +4872,11 @@ class MiniMaxH3Pipeline(
                     visual_shapes,
                     audio_condition,
                     audio_lengths,
-                    frame_offset=latent_continuation.prefix.overlap_frames if latent_continuation is not None else 0,
+                    frame_offset=frame_offset,
                 )
             )
             if latent_suffix is not None:
-                check_suffix_guides(guide_blocks, conditioning.num_frames, latent_suffix)
+                check_suffix_guides(guide_blocks, conditioning.num_frames, latent_suffix, frame_offset=frame_offset)
         num_outputs = _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt)
         cache_key = extra.get(LATENT_CACHE_KEY)
         self._bind_adapter_heads(turbo_spec)
@@ -5185,6 +5196,17 @@ class MiniMaxH3Pipeline(
         conditioning: MiniMaxH3EncoderConditioning,
         latent_continuation: LatentContinuation | None,
     ) -> LatentSuffix | None:
+        """Plan the ``continue_into`` tail of this request's window, or ``None`` without ``request``.
+
+        The next clip is looked up as a ``continue_from`` source is: every DiT
+        rank must hold it or reload it from ``latent_cache_dir``. The window
+        starts at ``latent_continuation``'s prefix, or at frame 0 for a chain's
+        first clip.
+
+        Raises:
+            OmniClientError: a DiT rank lacks the clip, or ``plan_latent_suffix``
+                refuses it.
+        """
         if request is None:
             return None
         clip = self._shared_cached_clip(request.source)
@@ -5330,6 +5352,18 @@ class MiniMaxH3Pipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Denoise and cache the batch's single request, then decode it or hand its latents to the decoder stage.
+
+        Open-H3-Regenerate requests start from their encoded draft; requests
+        with in-request windows, a ``continue_from`` prefix or a
+        ``continue_into`` suffix are sampled by :func:`diffuse_continuation`,
+        others by :meth:`diffuse`. The first output's latents are cached under
+        ``latent_cache_key`` before any upscale.
+
+        Raises:
+            OmniClientError, ValueError: more than one prompt, or a request the
+                pipeline refuses.
+        """
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
@@ -5479,7 +5513,7 @@ class MiniMaxH3Pipeline(
         video_latent: torch.Tensor,
         audio_latent: torch.Tensor,
     ) -> None:
-        """Keep a finished clip's base-canvas latents for later continue_from requests."""
+        """Keep a finished clip's base-canvas latents for later continue_from and continue_into requests."""
         continuation = context.get("latent_continuation")
         self._latent_clip_cache.put(
             context["latent_cache_key"],

@@ -534,12 +534,14 @@ async def _run_video_generation_job(
 
 
 def _hold_continue_into_source(video_id: str, request: VideoGenerationRequest) -> None:
+    """Record the ``continue_into`` id of job ``video_id``; the sweep keeps it while the job is queued or running."""
     source = (request.extra_params or {}).get(CONTINUE_INTO)
     if isinstance(source, str):
         _CONTINUE_INTO_SOURCES[video_id] = source
 
 
 def _release_continue_into_source(video_id: str) -> None:
+    """Forget the ``continue_into`` id of job ``video_id``; a no-op for a job without one."""
     _CONTINUE_INTO_SOURCES.pop(video_id, None)
 
 
@@ -661,6 +663,16 @@ async def validate_latent_continuation_source(
 
 
 async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
+    """Refuse ``source`` as ``extra_params[key]`` unless it names a completed job this server can continue.
+
+    Checks only; ``_renew_latent_sources`` renews ``<id>.done`` once every
+    source of the request has passed.
+
+    Raises:
+        HTTPException: 400 when the model has no latent continuation, ``source``
+            is not a non-empty string, or the job is unknown, expired or has not
+            completed.
+    """
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
@@ -676,6 +688,7 @@ async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, sour
 
 
 def _unavailable_latent_source(key: str, source: str) -> HTTPException:
+    """The 400 for an ``extra_params[key]`` id that is unknown, expired or has not completed."""
     return HTTPException(
         status_code=HTTPStatus.BAD_REQUEST.value,
         detail=f"{key} video {source!r} is unknown, expired or has not completed.",
@@ -683,6 +696,11 @@ def _unavailable_latent_source(key: str, source: str) -> HTTPException:
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
+    """Whether ``source`` is a completed job and, with ``latent_cache_dir``, its unexpired files exist.
+
+    With ``latent_cache_dir`` a job the store no longer holds, such as one from
+    before a restart, counts by its files alone. Renews nothing.
+    """
     job = await VIDEO_STORE.get(source)
     if job is not None and job.status != VideoGenerationStatus.COMPLETED:
         return False
@@ -692,6 +710,10 @@ async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str)
 
 
 def _latent_source_marker(handler: OmniOpenAIServingVideo, source: str) -> Path | None:
+    """The ``<id>.done`` of ``source`` while its ``.pt`` and ``.done`` exist and its TTL has not passed, else ``None``.
+
+    Runs on the latent-file thread and changes no file.
+    """
     directory, ttl = handler.latent_cache_dir, handler.latent_cache_retention.ttl
     clip, done = (persisted_clip_path(directory, source, suffix) for suffix in (".pt", LATENT_SOURCE_DONE))
     if clip is None or done is None or not clip.is_file() or not done.is_file():
@@ -706,6 +728,13 @@ def _latent_source_marker(handler: OmniOpenAIServingVideo, source: str) -> Path 
 
 
 def _renew_latent_sources(handler: OmniOpenAIServingVideo, sources: list[str]) -> str | None:
+    """Touch the ``<id>.done`` of every source once all are live; return the first refused id, else ``None``.
+
+    Runs on the latent-file thread, and touches nothing when
+    ``latent_cache_ttl`` is ``0`` or ``null``. A source refused by the check
+    renews none; one whose marker is removed before its renewal is returned
+    after the earlier markers were touched.
+    """
     markers = []
     for source in sources:
         if (done := _latent_source_marker(handler, source)) is None:
@@ -831,6 +860,7 @@ def _sweep_latent_files(handler: OmniOpenAIServingVideo, live: set[str]) -> None
 
 
 async def _sweep_latent_sources(handler: OmniOpenAIServingVideo) -> None:
+    """Sweep ``latent_cache_dir``, keeping the files of live jobs and of the clips they continue from or into."""
     jobs = await VIDEO_STORE.list_values()
     live = {job.id for job in jobs if job.status in _LIVE_JOB_STATUSES}
     live |= {job.remixed_from_video_id for job in jobs if job.id in live and job.remixed_from_video_id}

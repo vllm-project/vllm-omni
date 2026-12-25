@@ -2,6 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Bounded H3 windows with synchronized latent-tail guides and global AV RoPE positions.
 
+:func:`diffuse_continuation` samples a request as the :class:`ContinuationWindow`
+list of :func:`plan_continuation_windows`, with :func:`window_args` building each
+window's denoise arguments. A :class:`LatentPrefix` puts an earlier clip's tail
+ahead of the first window; a :class:`LatentSuffix` holds the last window's final
+frames to a later clip's head. :func:`pin_args` builds the x0 pins that hold
+either edge.
+
 The guide/discard/append algorithm follows ComfyUI-Minimax-H3-Continuation:
 https://github.com/ttulttul/ComfyUI-Minimax-H3-Continuation
 """
@@ -77,6 +84,15 @@ class LatentPrefix:
 
 @dataclass(frozen=True)
 class LatentSuffix:
+    """The next clip's hidden overlap that a ``continue_into`` window must end with.
+
+    ``video`` is ``[1, C, _video_t(overlap_frames), H, W]`` and ``audio`` is
+    ``[2, C, overlap audio latents]``: the first ``overlap_frames`` frames of the
+    clip that continued the replaced one. They ride as an AV timeline guide at
+    window frame ``num_frames - overlap_frames`` and replace the window's last
+    latents after sampling.
+    """
+
     video: torch.Tensor
     audio: torch.Tensor
     overlap_frames: int
@@ -107,6 +123,13 @@ CONTINUATION_PINS = ("none", "video", "all")
 
 
 def resolve_continuation_pin(extra: Mapping[str, Any], *, continuation: tuple[int, int] | None) -> str:
+    """Return ``extra["continuation_pin"]`` (``"none"`` when omitted) once it is valid for the request.
+
+    Raises:
+        OmniClientError: an unknown value; a pin without
+            ``long_video_mode=continuation``, ``continue_from`` or
+            ``continue_into``; or ``all`` with ``audio_mode=lock_source``.
+    """
     pin = extra.get("continuation_pin", "none")
     if pin not in CONTINUATION_PINS:
         raise OmniClientError(f"MiniMax H3 continuation_pin must be one of {', '.join(CONTINUATION_PINS)}")
@@ -244,6 +267,12 @@ def _x0_pin(stream: str, clean_rows: torch.Tensor, pinned: torch.Tensor) -> dict
 def _pinned(
     length: int, dim: int, head: torch.Tensor | None, tail: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Place ``head`` and ``tail`` at the two ends of ``length`` steps along ``dim``, with zeros between.
+
+    At least one of them is given, the other dimensions are taken from it, and
+    their lengths along ``dim`` sum to at most ``length``. Returns the clean
+    tensor and the boolean ``[length]`` mask of the steps they cover.
+    """
     edge = head if head is not None else tail
     lead = 0 if head is None else head.shape[dim]
     trail = 0 if tail is None else tail.shape[dim]
@@ -261,6 +290,16 @@ def pin_args(
     video_next: torch.Tensor | None = None,
     audio_next: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
+    """x0-pin arguments that hold a window's first and last latents to clean rows at every step.
+
+    ``video_tail``/``audio_tail`` (the preceding clip's tail) are held at the
+    window's start and ``video_next``/``audio_next`` (the next clip's head, for
+    ``continue_into``) at its end. Video is ``[1, C, T, H, W]`` and audio
+    ``[2, C, T]``; ``args`` gives the window's ``latent_t`` and ``audio_t``.
+    Returns ``<stream>_edit_clean_rows``, ``<stream>_edit_mask_rows`` and
+    ``<stream>_edit_restore_mask_rows`` for each stream with a held part, ``{}``
+    when none is.
+    """
     pins: dict[str, torch.Tensor] = {}
     if video_tail is not None or video_next is not None:
         video, pinned = _pinned(args["latent_t"], 2, video_tail, video_next)
@@ -277,17 +316,32 @@ def pin_args(
     return pins
 
 
-def check_suffix_guides(guide_blocks: Sequence[Mapping[str, Any]], num_frames: int, suffix: LatentSuffix) -> None:
+def check_suffix_guides(
+    guide_blocks: Sequence[Mapping[str, Any]], num_frames: int, suffix: LatentSuffix, *, frame_offset: int
+) -> None:
+    """Refuse FL2VA keyframes and timeline guides that reach the frames ``suffix`` replaces.
+
+    ``guide_blocks`` are the request's merged guide blocks in window frames: its
+    timeline guides and, for FL2VA, its keyframes, the ``image`` blocks without
+    ``latent_t``. ``frame_offset`` is the window's hidden head overlap; the error
+    counts frames from the first new frame, as the request does.
+
+    Raises:
+        OmniClientError: a block's frames or audio end after window frame
+            ``num_frames - suffix.overlap_frames``.
+    """
     held = num_frames - suffix.overlap_frames
     for block in guide_blocks:
         start = int(block["frame_index"])
         latent_t = 0 if block["kind"] == "audio" else int(block.get("latent_t", 1))
         frames = latent_t if latent_t < 2 else (latent_t - 2) // 5 * 17 + 5
         if start + frames > held or 5 * start + 3 * int(block.get("ref_audio_t", 0)) > 5 * held:
+            keyframe = block["kind"] == "image" and "latent_t" not in block
+            found = "an FL2VA keyframe" if keyframe else f"a timeline guide of kind {block['kind']!r}"
             raise OmniClientError(
-                f"MiniMax H3 continue_into takes the last {suffix.overlap_frames} frames of the {num_frames}-frame "
-                f"window from the next video, so FL2VA keyframes and timeline guides must end before window frame "
-                f"{held}; got guide kind {block['kind']!r} at window frame {start}"
+                f"MiniMax H3 continue_into takes the last {suffix.overlap_frames} frames of this clip from the next "
+                f"video, so FL2VA keyframes and timeline guides must end before frame {held - frame_offset} "
+                f"(frame 0 is the first new frame); got {found} at frame {start - frame_offset}"
             )
 
 
@@ -322,7 +376,14 @@ def window_args(
     pin: str = "none",
     suffix: LatentSuffix | None = None,
 ) -> dict[str, Any]:
-    """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
+    """Denoise arguments for one window: global AV clock, window lengths and any tail guide.
+
+    ``video_tail``/``audio_tail`` guide the window's first frames; with
+    ``pin`` set, the window's video rows there are held to them, and its audio
+    rows too with ``pin="all"``. A ``suffix`` adds an AV timeline guide on the
+    window's last ``suffix.overlap_frames`` frames and always holds the video
+    rows there to it, and the audio rows too with ``pin="all"``.
+    """
     frames = window.end - window.start
     if suffix is not None:
         guide = latent_guide_args(kwargs, suffix.video, suffix.audio, timeline_guide=True)
@@ -382,6 +443,10 @@ def diffuse_continuation(
     instead of a Ref2VA ``latent_guide`` reference. The request's own keyframe
     conditions belong to its first window and are dropped from the later ones,
     and per-window text keeps each window's own text origin.
+
+    A ``suffix`` (``continue_into``) makes the last window end with the next
+    clip's head: ``window_args`` guides and holds it there, and it replaces the
+    last latents of the result.
     """
     origin = prefix.start_frame if prefix is not None else 0
     windows = plan_continuation_windows(

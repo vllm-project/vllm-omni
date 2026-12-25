@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""``continue_into``: regenerating one clip of a ``continue_from`` chain in place."""
+
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -392,7 +394,7 @@ def _guided(task, keyframes=(), guides=()):
     "task,keyframes,guides,source,frame",
     [
         ("fl2va", (0, -1), (), None, 123),
-        ("fl2va", (-1,), (), "h0", 123),
+        ("fl2va", (-1,), (), "h0", 101),
         ("t2va", (), ({**IMAGE_GUIDE, "frame_index": 102},), None, 102),
         ("t2va", (), ({**CLIP_GUIDE, "frame_index": 81},), None, 81),
         ("t2va", (), ({"kind": "audio", "frame_index": 60, "ref_audio_t": 71},), None, 60),
@@ -403,8 +405,9 @@ def test_keyframes_and_guides_inside_the_held_tail_are_client_errors(task, keyfr
     extra = {"latent_cache_key": "bad", "continue_into": "h1"}
     if source is not None:
         extra.update(continue_from=source, continue_into="h2")
-    kind = guides[0]["kind"] if guides else "image"
-    match = f"must end before window frame 102; got guide kind {kind!r} at window frame {frame}"
+    found = f"a timeline guide of kind {guides[0]['kind']!r}" if guides else "an FL2VA keyframe"
+    held = 102 if source is None else 80
+    match = f"must end before frame {held} (frame 0 is the first new frame); got {found} at frame {frame}"
     with pytest.raises(OmniClientError, match=re.escape(match)):
         _run(pipeline, _guided(task, keyframes, guides), extra)
     assert len(calls) == 3 and pipeline._latent_clip_cache.get("bad") is None

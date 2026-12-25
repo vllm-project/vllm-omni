@@ -1251,7 +1251,13 @@ class OmniStreamingVideoOutputHandler:
         self,
         request: VideoGenerationRequest,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
-        """Build text-only diffusion inputs for the streaming endpoint."""
+        """Build text-only diffusion inputs for the streaming endpoint.
+
+        Raises:
+            HTTPException: 400 for references this model cannot take or decode, an invalid ``lora``, or when
+                ``extra_params`` is not an object or sets ``preencode_mp4``, ``continue_from`` or
+                ``continue_into``, none of which streaming sessions support.
+        """
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
         if request.negative_prompt is not None:
             prompt["negative_prompt"] = request.negative_prompt

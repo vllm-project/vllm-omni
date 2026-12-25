@@ -534,10 +534,10 @@ first=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
   -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' | jq -r .id)
 # ...poll until completed...
-curl -s http://localhost:8091/v1/videos \
+second=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
   -F 'num_frames=124' \
-  -F "extra_params={\"continue_from\":\"$first\"}"
+  -F "extra_params={\"continue_from\":\"$first\"}" | jq -r .id)
 ```
 
 - The tail rides as a frame-0 timeline guide. The FL2VA checkpoint (T2VA and
@@ -594,14 +594,28 @@ curl -s http://localhost:8091/v1/videos \
   samples one window in request execution and cannot be combined with
   `long_video_mode=continuation`, step execution, control, `keep_steps`,
   `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
-  `--kv-isolate`. Its tail guide has the limits of a timeline guide: it needs
-  `quality=lossless` and base H3 weights or FastH3 Omni, and cache
-  acceleration and an active LoRA under startup-merge refuse it. With
-  `continue_return_overlap`, the clip also starts with its hidden overlap, so
-  it returns both overlaps. Holding both ends does not make the new frames
+  `--kv-isolate`. Its tail guide has the sampling limits of a timeline guide:
+  it needs `quality=lossless` and base H3 weights or FastH3 Omni, and cache
+  acceleration and an active LoRA under startup-merge refuse it. Latent upscale
+  is accepted; as with `continue_from`, the clip is cached before the upscale.
+  With `continue_return_overlap`, the clip also starts with its hidden overlap,
+  so it returns both overlaps. Holding both ends does not make the new frames
   continuous with the held tail: a clip regenerated with another prompt, or
   with some few-step adapters even with the same prompt, can change abruptly
-  where the held tail starts.
+  where the held tail starts. Once the second request above has completed, the
+  request below regenerates the first clip with another seed, and the second
+  clip stays a valid continuation of the new one. The second clip itself cannot
+  be regenerated: its window minus the overlap is 119 frames, so request
+  `num_frames=102` for a clip you may regenerate.
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
+    -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' \
+    -F 'seed=7' -F 'quality=lossless' \
+    -F "extra_params={\"continue_into\":\"$second\"}"
+  ```
+
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -631,7 +645,8 @@ curl -s http://localhost:8091/v1/videos \
   `<id>.done` exists and returns 404 otherwise. An id is accepted as
   `continue_from` or `continue_into` only while both files exist, before and
   after a restart. The `/v1/realtime/video` WebSocket endpoint rejects
-  both, since it does not run these checks. The API server and every DiT rank must see the same
+  both, since it does not run these checks. The API server and every DiT
+  rank must see the same
   directory. When storage expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`)
   deletes a video, both files go with it. The server refuses to start with
   `latent_cache_dir` under rank-local data parallelism
