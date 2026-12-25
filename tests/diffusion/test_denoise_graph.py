@@ -508,3 +508,15 @@ def test_warn_if_denoise_graph_unsupported(monkeypatch, use_graph, has_runner, w
     graph_mod.warn_if_denoise_graph_unsupported(SimpleNamespace(diffusion_use_graph=use_graph), pipeline)
 
     assert bool(warnings) is warns
+
+
+def test_graph_inventory_honors_instance_release_shadow(platform):
+    class ReleasedPipeline(_OwnerPipeline):
+        def release_captured_graphs(self):
+            return None
+
+    pipeline = ReleasedPipeline()
+    pipeline.release_captured_graphs = None
+    assert not graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)["has_release_hook"]
+    del pipeline.release_captured_graphs
+    assert graph_mod.inspect_diffusion_graph_state(pipeline, rank=0)["has_release_hook"]
