@@ -5,6 +5,7 @@
 import random
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -190,7 +191,7 @@ def test_thinker_cached_shape_captures_on_demand(monkeypatch):
         _thinker_prefill_single_rank=lambda: True,
     )
     batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
-    inputs = {"model_intermediate_buffer": [{}]}
+    inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{}]}
     monkeypatch.setattr(
         prefill_graph,
         "get_forward_context",
@@ -248,7 +249,7 @@ def test_thinker_cached_capture_falls_back_for_every_tp_rank(monkeypatch, free_b
         )
         runners.append(runner)
     batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
-    inputs = {"model_intermediate_buffer": [{}]}
+    inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{}]}
     monkeypatch.setattr(
         prefill_graph,
         "get_forward_context",
@@ -284,7 +285,7 @@ def test_failed_thinker_cached_length_falls_back_until_graph_state_resets(monkey
         block_tables=table,
         slot_mapping=torch.arange(first_size),
     )
-    current = {"cache": None}
+    current: dict[str, Any] = {"cache": None}
 
     def configure(size):
         meta.num_actual_tokens = size
