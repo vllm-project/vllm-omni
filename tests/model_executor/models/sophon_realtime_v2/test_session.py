@@ -227,3 +227,148 @@ def test_a_clear_after_the_last_append_leaves_no_turn() -> None:
     events = asyncio.run(run())
     assert of(events, "response.created") == []
     assert brain.conversations == []
+
+
+WEATHER = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}
+
+
+class ToolBrain(FakeBrain):
+    """The thinker calls get_weather before anything is said, and answers from its result."""
+
+    def __init__(self) -> None:
+        super().__init__("It's sunny in Melbourne.")
+
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens):
+        if not rounds:
+            yield Piece(text="Need live data.</think>")
+            yield Piece(
+                text="<tool_call>\n<function=get_weather>\n<parameter=city>\nMelbourne\n</parameter>\n</function>\n</tool_call>"
+            )
+        else:
+            yield Piece(text="It is sunny.</think>It is sunny.")
+
+    async def write(self, conversation, reasoning, said, max_tokens):
+        await asyncio.sleep(0.05)
+        if "called get_weather" in reasoning and "sunny" not in said:
+            yield Piece(text="It's sunny in Melbourne.")
+        yield Piece(is_end=True)
+
+
+async def until(events: list[dict], kind: str, count: int = 1, seconds: float = 5.0) -> list[dict]:
+    async def wait() -> None:
+        while len(of(events, kind)) < count:
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(wait(), seconds)
+    return of(events, kind)
+
+
+def test_a_call_closes_its_response_before_the_client_answers_it() -> None:
+    async def run():
+        events: list[dict] = []
+        session = make_session(ToolBrain(), events)
+        session.configure(tools=[WEATHER])
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        # A client that waits for response.done before it submits the result.
+        call = (await until(events, "response.function_call_arguments.done"))[0]
+        first = (await until(events, "response.done"))[0]["response"]
+        await session.answer_call(call["call_id"], "sunny, 24 degrees")
+        done = await until(events, "response.done", 2)
+        await session.close()
+        return events, call, first, done[1]["response"]
+
+    events, call, first, answer = asyncio.run(run())
+    assert first["id"] == call["response_id"] and first["status_details"]["reason"] == "function_call"
+    # The answer is a new response.
+    assert answer["id"] != first["id"] and answer["status"] == "completed"
+    assert [event["response"]["id"] for event in of(events, "response.created")] == [first["id"], answer["id"]]
+
+
+class BrokenTalker(FakeBrain):
+    """The talker fails before the first audio of the reply's first clause, which is long enough to be waited for."""
+
+    def __init__(self) -> None:
+        super().__init__("Certainly I can tell you that story. It is about the sea and the ships that sail on it.")
+        self.said = 0
+
+    async def say(self, text, voice, language):
+        self.said += 1
+        raise RuntimeError("the talker failed")
+        yield np.zeros(0, np.float32)
+
+
+def test_a_failing_talker_ends_the_reply_as_failed() -> None:
+    async def run():
+        events: list[dict] = []
+        session = make_session(BrokenTalker(), events)
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        done = await until(events, "response.done")
+        await session.close()
+        return done
+
+    done = asyncio.run(run())
+    # No external cancel was needed: the reply ended by itself, once.
+    assert len(done) == 1 and done[0]["response"]["status"] == "failed"
+
+
+def test_response_cancel_stops_only_the_response_it_names() -> None:
+    async def run():
+        events: list[dict] = []
+        brain = FakeBrain("Let me tell you a long story about the sea.", said_seconds=6.0)
+        session = make_session(brain, events)
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(1.0)]))
+        reply_id = (await until(events, "response.created"))[0]["response"]["id"]
+        # A late cancel for a response that is no longer active is refused, and the reply goes on.
+        with pytest.raises(ValueError):
+            await session.cancel("resp-of-an-earlier-reply")
+        assert not of(events, "response.done")
+        await session.cancel(reply_id)
+        reply = (await until(events, "response.done"))[0]["response"]
+        # A verbatim text is a response too: its id cancels it.
+        await session.say("Submit the form now? Please confirm or cancel.")
+        say_id = (await until(events, "response.created", 2))[1]["response"]["id"]
+        await asyncio.sleep(0.2)
+        await session.cancel(say_id)
+        say = (await until(events, "response.done", 2))[1]["response"]
+        await session.close()
+        return reply_id, reply, say_id, say
+
+    reply_id, reply, say_id, say = asyncio.run(run())
+    assert reply["id"] == reply_id and reply["status"] == "cancelled"
+    assert reply["status_details"]["reason"] == "client_cancelled"
+    assert say["id"] == say_id and say["status"] == "cancelled"
+    assert say["status_details"]["reason"] == "client_cancelled"
+
+
+class CountingBrain(FakeBrain):
+    def __init__(self, reply: str) -> None:
+        super().__init__(reply)
+        self.said = 0
+
+    async def say(self, text, voice, language):
+        self.said += 1
+        yield np.full(2400, 0.1, np.float32)
+
+
+def test_a_text_only_session_says_nothing() -> None:
+    async def run():
+        events: list[dict] = []
+        brain = CountingBrain("Hello there, nice to meet you.")
+        session = make_session(brain, events)
+        session.configure(output_modalities=["text"])
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        await until(events, "response.done")
+        await session.say("One more thing.")
+        done = await until(events, "response.done", 2)
+        await session.close()
+        return events, brain, done
+
+    events, brain, done = asyncio.run(run())
+    assert brain.said == 0
+    assert not of(events, "response.output_audio.delta") and not of(events, "response.output_audio.done")
+    assert of(events, "response.output_text.done")[0]["text"] == "Hello there, nice to meet you."
+    assert [event["response"]["status"] for event in done] == ["completed", "completed"]

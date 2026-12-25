@@ -244,9 +244,18 @@ class Voice:
                 self.task = asyncio.create_task(self.run())
         self.open_text = ""
 
+    def check(self) -> None:
+        """Raise the talker worker's failure: once it has failed, nothing more will be said."""
+        task = self.task
+        if task is not None and task.done() and not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                raise error
+
     def ahead(self) -> float:
         """Seconds of speech still to be heard, of the segments given to the talker: what was sent and not played yet,
-        plus what is not said yet."""
+        plus what is not said yet. Raises the talker's failure, so a wait on the speech ends with it."""
+        self.check()
         now = self.clock()
         played_out = max(0.0, (self.playback_end or now) - now)
         in_progress = max(0.0, speech_seconds(self.saying) - self.said_s)
@@ -285,8 +294,7 @@ class Voice:
         while self.queued or self.saying:
             if self.task is None or self.task.done():
                 # The talker worker is gone: nothing more will be said.
-                if self.task is not None and not self.task.cancelled() and self.task.exception() is not None:
-                    raise self.task.exception()
+                self.check()
                 break
             await asyncio.sleep(0.02)
         while self.playback_end is not None and self.playback_end - self.clock() > 0.05:
@@ -304,6 +312,13 @@ class Voice:
         if self.task is not None and not self.task.done():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+
+
+class SilentVoice(Voice):
+    """The voice of a text-only session: the reply is written, and nothing is said."""
+
+    def flush(self) -> None:
+        self.open_text = ""
 
 
 @dataclass(kw_only=True)
@@ -465,6 +480,20 @@ class Reply:
     def is_held(self, text: str) -> bool:
         """A clause said only once the thought is complete: a conclusion, or with tools a result claim."""
         return is_conclusion(text) or bool(self.tools and RESULT_CLAIM.search(text))
+
+    async def close_response_for_call(self) -> None:
+        """A call has gone to the client: what the response has said plays out and the response ends, so a client
+        that waits for response.done before it answers the call is not kept waiting. What is said after the call
+        goes in a new response."""
+        try:
+            await self.voice.drain()
+        except Exception:  # noqa: BLE001
+            # The talker failed: the reply's own loop reports it.
+            pass
+        if self.split is not None:
+            await self.split()
+        self.result.is_started = False
+        self.is_after_split = True
 
     async def wait_for_decision(self, calls_seen: int) -> int:
         """With tools, after the opening: while it plays, the thinker decides. A call closes the response; the answer

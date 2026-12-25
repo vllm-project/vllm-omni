@@ -97,6 +97,16 @@ def spoken_text(text: str) -> str:
     return TOOL_CALL.sub("", text.rsplit(THINK_END, 1)[-1]).strip()
 
 
+def written_text(completion: Any) -> str:
+    """The whole reply the thinker wrote. A streamed reply arrives in deltas, and its last one may be empty or
+    only punctuation: the text so far (cumulative_text) is the reply, the delta is not."""
+    whole = getattr(completion, "cumulative_text", None)
+    if isinstance(whole, str) and whole:
+        return whole
+    else:
+        return str(getattr(completion, "text", "") or "")
+
+
 @lru_cache(maxsize=2)
 def package_talker(root: str) -> tuple[TalkerPrompts, str]:
     """The talker prompts of a package and its default voice."""
@@ -121,7 +131,7 @@ def thinker2talker(source_outputs: list[Any], prompt: Any = None, requires_multi
     inputs = []
     for output in source_outputs:
         completions = getattr(output, "outputs", None) or ()
-        text = spoken_text(str(getattr(completions[0], "text", "") or "")) if completions else ""
+        text = spoken_text(written_text(completions[0])) if completions else ""
         if text:
             talker_prompt = prompts(text, voice, language_of(text, "en"))
             inputs.append(OmniTokensPrompt(**talker_prompt))

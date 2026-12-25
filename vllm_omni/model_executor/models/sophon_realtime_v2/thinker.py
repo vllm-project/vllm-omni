@@ -36,7 +36,10 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.audio_encoder import (
     Qwen3ASREncoderConfig,
     _get_feat_extract_output_lengths,
 )
-from vllm_omni.model_executor.models.sophon_realtime_v2.audio_processing import DuplexJevProcessor
+from vllm_omni.model_executor.models.sophon_realtime_v2.audio_processing import (
+    DuplexJevProcessor,
+    audio_token_count,
+)
 
 AUDIO_TOKEN = "<|audio|>"
 AUDIO_KEYS = ("audio_features", "audio_embeds", "audio_lens", "audio_token_len", "audio_num_chunks")
@@ -81,8 +84,9 @@ def audio_processor(model: str, stack_factor: int, full_length: bool, align: boo
     )
 
 
-def tokens_per_chunk(stack_factor: int) -> int:
-    return -(-CHUNK_S * 100 // (8 * stack_factor))
+def tokens_per_chunk(stack_factor: int, full_length: bool = True) -> int:
+    """The audio tokens of one 30 s chunk, as the audio processor counts them."""
+    return audio_token_count(CHUNK_S * 100, stack_factor, 8, full_length)
 
 
 class DuplexJevAudioTower(Qwen3ASREncoder):
@@ -133,7 +137,10 @@ class DuplexJevVision35ProcessingInfo(Q35.Qwen3_5ProcessingInfo):
 
     def get_mm_max_tokens_per_item(self, seq_len: int, mm_counts: Mapping[str, int]) -> Mapping[str, int]:
         tokens = dict(super().get_mm_max_tokens_per_item(seq_len, mm_counts))
-        tokens["audio"] = MAX_AUDIO_CHUNKS * tokens_per_chunk(int(self.get_audio_config().stack_factor))
+        config = self.get_audio_config()
+        tokens["audio"] = MAX_AUDIO_CHUNKS * tokens_per_chunk(
+            int(config.stack_factor), bool(getattr(config, "audio_full_length", True))
+        )
         return tokens
 
 

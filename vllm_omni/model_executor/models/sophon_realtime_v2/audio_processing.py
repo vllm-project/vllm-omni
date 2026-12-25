@@ -16,6 +16,19 @@ import transformers
 HOP = 160
 
 
+def audio_token_count(mel_frames: int, stack_factor: int, encoder_ds_factor: int = 8, full_length: bool = True) -> int:
+    """The audio tokens a clip of this many mel frames becomes. The processor and the thinker's token budget both
+    count with this, so the budget always fits what the processor writes."""
+    if full_length and encoder_ds_factor == 8:
+        from vllm_omni.model_executor.models.sophon_realtime_v2.audio_encoder import (
+            _get_feat_extract_output_lengths,
+        )
+
+        return -(-int(_get_feat_extract_output_lengths(int(mel_frames))) // stack_factor)
+    else:
+        return -(-int(mel_frames) // (encoder_ds_factor * stack_factor))
+
+
 class DuplexJevProcessor:
     def __init__(
         self,
@@ -111,17 +124,13 @@ class DuplexJevProcessor:
                 )
             )
             is_cont = data.pop("audio_is_continuation")
-            data["audio_token_len"] = torch.ceil(data["audio_lens"] / (self.encoder_ds_factor * self.stack_factor)).to(
-                torch.int
+            data["audio_token_len"] = torch.as_tensor(
+                [
+                    audio_token_count(int(frames), self.stack_factor, self.encoder_ds_factor, self.full_length)
+                    for frames in data["audio_lens"]
+                ],
+                dtype=torch.int,
             )
-            if self.full_length and self.encoder_ds_factor == 8:
-                from vllm_omni.model_executor.models.sophon_realtime_v2.audio_encoder import (
-                    _get_feat_extract_output_lengths,
-                )
-
-                data["audio_token_len"] = torch.ceil(
-                    _get_feat_extract_output_lengths(data["audio_lens"]).float() / self.stack_factor
-                ).to(torch.int)
         if text is not None:
             parts = self.tokenizer(text.split(self.audio_placeholder), add_special_tokens=False)["input_ids"]
             rep = self.vocab[self.audio_token_replacement]

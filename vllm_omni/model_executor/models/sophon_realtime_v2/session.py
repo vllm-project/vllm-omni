@@ -33,6 +33,7 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.reply import (
     CJK,
     Reply,
     ReplyResult,
+    SilentVoice,
     Voice,
     language_of,
     sentences,
@@ -107,6 +108,7 @@ class SophonV2Session:
         self.voice = options.voice
         # Text deltas name the reply text output_text, or output_audio_transcript for an audio-only session
         self.text_name = "output_text"
+        self.is_text_only = False
         self.policy = TurnPolicy(options.turn_config())
         self.history: list[Exchange] = []
         self.last_said = ""
@@ -128,6 +130,9 @@ class SophonV2Session:
         self.say_lock = asyncio.Lock()
         self.say_generation = 0
         self.saying: asyncio.Task[None] | None = None
+        # The response of the verbatim text being said, and why it was stopped
+        self.say_response: str | None = None
+        self.say_why = "barge_in"
         # When the audio sent so far ends at the listener
         self.audio_end = 0.0
         # Close does not wait for the reply tasks to notice; once closed, nothing starts.
@@ -152,6 +157,8 @@ class SophonV2Session:
             self.tools = [dict(tool) for tool in tools]
         if output_modalities is not None:
             self.text_name = "output_text" if "text" in output_modalities else "output_audio_transcript"
+            # A session that asks for text alone gets no speech: nothing is synthesised and no audio event is sent.
+            self.is_text_only = bool(output_modalities) and "audio" not in output_modalities
         self.engine = engine_options(engine, self.engine)
         self.policy.c.fallback = float(self.engine.get("fallback", self.options.fallback))
         self.policy.c.vad_k = float(self.engine.get("vad_k", self.policy.c.vad_k))
@@ -395,6 +402,8 @@ class SophonV2Session:
         async def split() -> None:
             """A call closes the response; the answer comes as a new one."""
             nonlocal response
+            if not response.is_started:
+                return
             await finish("completed", "function_call")
             self.replies += 1
             response = Response(f"resp-{self.session_id}-{self.replies}", text_start=len(reply.result.said))
@@ -427,6 +436,8 @@ class SophonV2Session:
                     "arguments": json.dumps(arguments, ensure_ascii=False),
                 }
             )
+            # The call closes its response before the client's result is waited for.
+            await reply.close_response_for_call()
             try:
                 return await asyncio.wait_for(asyncio.shield(future), reply_options.tool_wait)
             except asyncio.TimeoutError:
@@ -434,7 +445,7 @@ class SophonV2Session:
             finally:
                 self.calls.pop(call_id, None)
 
-        voice = Voice(self.brain, self.voice, self.options.language, audio)
+        voice = self.voice_class()(self.brain, self.voice, self.options.language, audio)
         reply_options = replace(
             self.options.reply_options(),
             tool_wait=float(self.engine.get("twait", TOOL_WAIT_S)),
@@ -461,7 +472,8 @@ class SophonV2Session:
             await reply.run()
         except asyncio.CancelledError:
             status, reason = "cancelled", str(record.get("why") or "cancelled")
-        except (RuntimeError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001
+            # Whatever failed (the thinker, the speaker or the talker), the response gets its terminal event.
             logger.warning("%s: reply %d failed: %r", self.session_id, self.replies, error)
             status, reason = "failed", "error"
         finally:
@@ -506,9 +518,14 @@ class SophonV2Session:
         if not self.is_closed and text.strip():
             self.spawn(self.say_verbatim(text.strip(), self.say_generation))
 
-    def stop_saying(self) -> None:
-        """The user speaks: the verbatim text being said stops, and those queued are dropped."""
+    def voice_class(self) -> type[Voice]:
+        return SilentVoice if self.is_text_only else Voice
+
+    def stop_saying(self, why: str = "barge_in") -> None:
+        """The user speaks, or the client cancels: the verbatim text being said stops, and those queued are
+        dropped."""
         self.say_generation += 1
+        self.say_why = why
         if self.saying is not None and not self.saying.done():
             self.saying.cancel()
 
@@ -531,20 +548,27 @@ class SophonV2Session:
                 self.audio_end = max(self.audio_end, voice.playback_end or 0.0)
                 await self.audio_delta(response, samples)
 
-            voice = Voice(self.brain, self.voice, language_of(text, self.options.language), audio)
+            voice = self.voice_class()(self.brain, self.voice, language_of(text, self.options.language), audio)
             await self.response_created(response)
             await self.text_delta(response, text)
             status, reason = "completed", "stop"
             self.saying = asyncio.current_task()
+            self.say_response = response.response_id
+            self.say_why = "barge_in"
             try:
                 for sentence in sentences(text):
                     voice.add(sentence, is_first=True)
                 await voice.finish()
             except asyncio.CancelledError:
-                status, reason = "cancelled", "barge_in"
+                status, reason = "cancelled", self.say_why
+                await voice.cancel()
+            except Exception as error:  # noqa: BLE001
+                logger.warning("%s: a say failed: %r", self.session_id, error)
+                status, reason = "failed", "error"
                 await voice.cancel()
             finally:
                 self.saying = None
+                self.say_response = None
             if self.is_closed:
                 return
             await self.response_done(response, text, status, reason)
@@ -562,9 +586,26 @@ class SophonV2Session:
         task = record.get("task")
         return isinstance(task, asyncio.Task) and not task.done()
 
-    async def cancel(self) -> None:
-        for action in self.policy.cancel("client_cancelled"):
-            await self.carry_out([action])
+    def reply_response(self) -> str | None:
+        """The response of the reply that is running, if any."""
+        record = self.policy.reply
+        task = record.get("task") if record is not None else None
+        if record is not None and isinstance(task, asyncio.Task) and not task.done():
+            return str(record.get("response_id") or "") or None
+        else:
+            return None
+
+    async def cancel(self, response_id: str | None = None) -> None:
+        """response.cancel: without an id, whatever is active stops (a reply, a verbatim text); with one, only the
+        response it names, and an id that names no active response is the client's mistake."""
+        reply_id, say_id = self.reply_response(), self.say_response
+        if response_id is not None and response_id not in (reply_id, say_id):
+            raise ValueError(f"response.cancel: {response_id!r} is not an active response")
+        if say_id is not None and response_id in (None, say_id):
+            self.stop_saying("client_cancelled")
+        if response_id is None or response_id == reply_id:
+            for action in self.policy.cancel("client_cancelled"):
+                await self.carry_out([action])
 
     async def clear(self) -> None:
         """input_audio_buffer.clear: the audio not yet in a taken turn is discarded (the part of a frame not yet

@@ -185,7 +185,8 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         elif kind == "session.say":
             await self.session.say(str(event.get("text") or ""))
         elif kind == "response.cancel":
-            await self.session.cancel()
+            response_id = event.get("response_id")
+            await self.session.cancel(response_id if isinstance(response_id, str) and response_id else None)
         elif kind in ("input_audio_buffer.commit", "response.create"):
             # The session takes the turn itself; a commit or a response request changes nothing.
             pass
