@@ -2,9 +2,10 @@
 
 ## Overview
 
-Int8 quantization provides W8A8 diffusion transformer paths for CUDA, ROCm and
-Ascend NPU. It can quantize BF16/FP16 weights at load time, or load serialized
-Int8 checkpoints that already contain quantized weights and scales.
+Int8 quantization provides W8A8 diffusion transformer paths for CUDA, ROCm,
+Intel XPU and Ascend NPU. It can quantize BF16/FP16 weights at load time, or
+load serialized Int8 checkpoints that already contain quantized weights and
+scales.
 
 Only online activation scaling is currently supported.
 
@@ -16,7 +17,7 @@ Only online activation scaling is currently supported.
 | NVIDIA Ada/Hopper GPU (SM 89+) | ✅                                                |
 | NVIDIA Ampere GPU (SM 80+)     | ✅                                                |
 | AMD ROCm                       | Kernel dispatch enabled; model validation pending |
-| Intel XPU                      | ⭕                                                |
+| Intel XPU                      | Online W8A8 enabled; slow on vLLM 0.35, see below |
 | Ascend NPU                     | ✅                                                |
 
 Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this
@@ -31,6 +32,15 @@ Use tensor parallel size 1 while validating ROCm INT8. The separate
 [row-parallel weight-scale follow-up](https://github.com/vllm-project/vllm-omni/pull/6585)
 is not addressed by enabling the backend; TP1/TP2 equivalence and model output
 quality still require their own validation.
+
+Intel XPU also uses vLLM's INT8 kernel selection, which picks the Triton INT8
+kernel. Online quantization is validated on Arc Pro B70; serialized Int8
+checkpoints take the same kernel but are not yet validated on XPU. On vLLM 0.35
+that kernel is slow on Intel GPUs: Z-Image-Turbo (1024x1024, 9 steps) takes
+77.6 s per image with INT8 versus 8.6 s with BF16, while the device memory peak
+drops from 24.5 GiB to 15.9 GiB. The speed-up is tracked in
+[vllm-project/vllm#64244](https://github.com/vllm-project/vllm/pull/64244).
+Use tensor parallel size 1.
 
 ## Model Type Support
 
