@@ -38,6 +38,7 @@ from .ops import install_h3_vae_encoder_fusion, install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
+from .vae_tile_balance import install_video_tile_balance, video_encode_tile_balance_context
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -412,7 +413,11 @@ class _VideoVAEPartProxy(nn.Module):
 
 
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
-    """Adapter around the checkpoint's native parallel-tiled video VAE."""
+    """Adapter around the checkpoint's native parallel-tiled video VAE.
+
+    On NPU, a positive encode_tile_balance_max_tasks controls the cross-clip
+    scheduling window for reference-video encoding. None uses native scheduling.
+    """
 
     decode_dtype: torch.dtype = torch.float16
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
@@ -437,6 +442,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
         build_fp32: bool = False,
+        encode_tile_balance_max_tasks: int | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -602,6 +608,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # current decode (or None): the equal-shape gather checks local tiles
         # against this prediction, not merely against each other.
         self._tile_gather_expected_hw: tuple[int, int] | None = None
+        install_video_tile_balance(self, encode_tile_balance_max_tasks)
         if self._tile_gather_reuse_enabled():
             self._install_persistent_tile_gather()
 
@@ -1339,7 +1346,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     frames = [prepared]
                 elif isinstance(frames, torch.Tensor):
                     frames = frames.cpu().numpy()
-                with self._fast_encode_options(parameter.device):
+                with self._fast_encode_options(parameter.device), video_encode_tile_balance_context():
                     latent = self.model.encode_videos(
                         frames,
                         use_fp16_latent=True,
