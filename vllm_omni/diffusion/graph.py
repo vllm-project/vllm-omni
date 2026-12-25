@@ -28,10 +28,14 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from inspect import getattr_static
+from itertools import count
+from types import BuiltinMethodType, FunctionType, MethodType
+from typing import Any, Literal, NamedTuple, TypedDict, cast
 
 import torch
 import torch.nn as nn
+from torch.utils.weak import WeakIdKeyDictionary
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
@@ -55,9 +59,170 @@ class _StepForward(nn.Module):
     def __init__(self, fn: Callable[..., Any]) -> None:
         super().__init__()
         self._fn = fn
+        self.revision = 0
 
     def forward(self, **kwargs: Any) -> Any:
         return self._fn(**kwargs)
+
+    def rebind(self, runner: GraphedForward, fn: MethodType) -> None:
+        """Replace only this adapter's saved method after full retirement."""
+        if runner.module is not self or type(self._fn) is not MethodType or fn.__self__ is not self._fn.__self__:
+            raise ValueError("Expected a method on the original pipeline")
+        runner.arm_fresh_capture()
+        self._fn = fn
+        self.revision += 1
+
+
+class DenoiseGraphRevision(NamedTuple):
+    """Worker-local identity of a retained step and its graph resource generation."""
+
+    owner_id: int
+    pool_epoch: int
+    binding: int
+
+
+_OWNER_IDS = WeakIdKeyDictionary()
+_OWNER_SEQUENCE = count(1)
+
+
+class GraphOwnerState(TypedDict):
+    """One live wrapper with an opaque ID local to this worker process."""
+
+    owner_id: int
+    path: str
+    kind: str
+    enabled: bool
+    num_graphs: int
+
+
+class DiffusionGraphState(TypedDict):
+    """Rank-local inventory, not a replay witness or permission to release graphs."""
+
+    rank: int
+    coverage: Literal["declared", "unknown", "incomplete"]
+    owners: list[GraphOwnerState]
+    idle: list[str]
+    unresolved: list[str]
+    has_release_hook: bool
+
+
+def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> DiffusionGraphState:
+    """Inspect live graph slots without calling hooks or retaining graph objects.
+
+    Only the concrete pipeline can declare its complete set of owner paths.
+    Resolve declarations before scanning so a child registered under two names
+    keeps its declared path even if named_modules() yields the other name.
+    """
+    paths = vars(type(pipeline)).get("diffusion_graph_owner_paths")
+    if paths is not None and (not isinstance(paths, tuple) or not all(isinstance(p, str) and p for p in paths)):
+        raise TypeError("diffusion_graph_owner_paths must be a tuple of non-empty paths")
+    modules = {id(module): (prefix, module) for prefix, module in pipeline.named_modules()}
+    declared = set(paths or ())
+    idle: list[str] = []
+    unresolved: list[str] = []
+    slots: dict[int, tuple[str, GraphedForward]] = {}
+    for path in sorted(declared):
+        *parents, attr = path.split(".")
+        parent: nn.Module | None = pipeline
+        for name in parents:
+            if parent is None:
+                break
+            parent = parent._modules.get(name)
+        if parent is None or attr not in vars(parent):
+            unresolved.append(path)
+            continue
+        value = vars(parent)[attr]
+        if value is None:
+            idle.append(path)
+        elif issubclass(type(value), GraphedForward):
+            slots.setdefault(id(value), (path, value))
+        else:
+            unresolved.append(path)
+
+    for prefix, module in modules.values():
+        for attr, value in vars(module).items():
+            if issubclass(type(value), GraphedForward):
+                slots.setdefault(id(value), (f"{prefix}.{attr}" if prefix else attr, value))
+
+    owners: list[GraphOwnerState] = []
+    for path, runner in slots.values():
+        module = runner.module
+        target = cast(_StepForward, module)._fn if issubclass(type(module), _StepForward) else module
+        if type(target) is not FunctionType:
+            bound = target.__self__ if type(target) in (MethodType, BuiltinMethodType) else target
+            if id(bound) not in modules:
+                unresolved.append(path)
+                continue
+        if paths is not None and path not in declared:
+            unresolved.append(path)
+        owners.append(
+            GraphOwnerState(
+                owner_id=_OWNER_IDS.setdefault(runner, next(_OWNER_SEQUENCE)),
+                path=path,
+                kind=runner.graph_kind,
+                enabled=runner.enabled,
+                num_graphs=runner.num_graphs,
+            )
+        )
+    release = getattr_static(pipeline, "release_captured_graphs", None)
+    if issubclass(type(release), (staticmethod, classmethod)):
+        release = release.__func__
+    return DiffusionGraphState(
+        rank=rank,
+        coverage="incomplete" if unresolved else "unknown" if paths is None else "declared",
+        owners=owners,
+        idle=idle,
+        unresolved=sorted(unresolved),
+        has_release_hook=callable(release),
+    )
+
+
+def _denoise_binding(pipeline: nn.Module) -> tuple[GraphedForward, _StepForward, DenoiseGraphRevision]:
+    state = inspect_diffusion_graph_state(pipeline, rank=0)
+    if state["coverage"] != "declared" or state["idle"] or len(state["owners"]) != 1:
+        raise ValueError("Expected one declared, live denoise graph owner")
+    (owner,) = state["owners"]
+    if owner["path"] != "_denoise_graph_runner":
+        raise ValueError("Unsupported denoise graph slot")
+    runner: GraphedForward = vars(pipeline)[owner["path"]]
+    step = runner.module
+    if runner not in _RUNNERS or runner.group is not None or type(step) is not _StepForward:
+        raise ValueError("Expected a single-rank builder-owned denoise graph")
+    if type(step._fn) is not MethodType or step._fn.__self__ is not pipeline:
+        raise ValueError("Expected a local pipeline method")
+    if not runner.enabled or current_omni_platform.is_graph_capturing():
+        raise RuntimeError("Cannot rebind a disabled runner or during graph capture")
+    return runner, step, DenoiseGraphRevision(owner["owner_id"], runner.pool_epoch, step.revision)
+
+
+def denoise_graph_revision(pipeline: nn.Module) -> DenoiseGraphRevision:
+    """Read the current generation for a single-rank, standard denoise step."""
+    return _denoise_binding(pipeline)[2]
+
+
+def rebind_denoise_graph(
+    pipeline: nn.Module,
+    *,
+    expected: DenoiseGraphRevision,
+    replacement: MethodType,
+    synchronize: Callable[[], None],
+) -> DenoiseGraphRevision:
+    """Rebind under the coordinator's exclusive, drained worker gate. This does not run a request."""
+    runner, step, revision = _denoise_binding(pipeline)
+    if revision != expected:
+        raise RuntimeError("Stale denoise graph revision")
+    if type(replacement) is not MethodType or replacement.__self__ is not pipeline:
+        raise ValueError("Expected a replacement method on the same pipeline")
+    previous = step._fn
+    if replacement.__func__ is cast(MethodType, previous).__func__:
+        return revision
+    synchronize()
+    active, adapter, current = _denoise_binding(pipeline)
+    if active is not runner or adapter is not step or current != revision or step._fn is not previous:
+        raise RuntimeError("Denoise graph changed during synchronization")
+    runner.release_captured_graphs()
+    step.rebind(runner, replacement)
+    return DenoiseGraphRevision(revision.owner_id, runner.pool_epoch, step.revision)
 
 
 def invalidate_denoise_graphs(reason: str) -> None:
@@ -71,6 +236,13 @@ def invalidate_denoise_graphs(reason: str) -> None:
         if runner.num_graphs:
             logger.debug("%s: dropping %d captured denoise graph(s) (%s)", runner.name, runner.num_graphs, reason)
             runner.clear()
+
+
+def release_pipeline_denoise_graphs(pipeline: object) -> None:
+    """Release only the denoise graphs owned by this quiescent pipeline."""
+    runner = getattr(pipeline, "_denoise_graph_runner", None)
+    if isinstance(runner, GraphedForward):
+        runner.release_captured_graphs()
 
 
 def release_denoise_graphs_after_denoise(od_config: Any, runner: GraphedForward | None) -> None:
