@@ -230,6 +230,11 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         finally:
             self._omni_kstep_dummy_profile = was_profile
 
+    def _thinker_prefill_single_rank(self) -> bool:
+        """Startup qualification and lazy cached capture share this eligibility check."""
+        parallel = self.vllm_config.parallel_config
+        return parallel.world_size == 1 and parallel.data_parallel_size == 1
+
     def capture_model(self, *, profile_only: bool = False) -> int:
         result = super().capture_model(profile_only=profile_only)
         config = self.vllm_config
@@ -240,8 +245,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             or self.model_config.enforce_eager
             or not config.cache_config.enable_prefix_caching
             or self.lora_config is not None
-            or config.parallel_config.world_size != 1
-            or config.parallel_config.data_parallel_size != 1
+            or not self._thinker_prefill_single_rank()
             or config.speculative_config is None
             or config.speculative_config.method != "ngram"
             or config.speculative_config.num_speculative_tokens != 15

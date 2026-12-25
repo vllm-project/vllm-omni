@@ -271,6 +271,15 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     size = batch.num_tokens
     bucket = None if thinker else talker_prefill_bucket(size)
     cached = thinker and size in CACHED_QUERY_LENGTHS
+    # A failed cached size stays on the ordinary path until the graph state resets.
+    if cached and getattr(runner, "_exact_prefill_graphs", None) is not None:
+        failed = getattr(runner, "_exact_prefill_failed", None)
+        if isinstance(failed, set) and size in failed:
+            return None
+    # Startup qualification requires one rank. Lazy cached capture must not let
+    # ranks diverge on a rank-local memory check before any collective runs.
+    if cached and not runner._thinker_prefill_single_rank():
+        return None
     supported = (cached or size in THINKER_PREFILL_LENGTHS) if thinker else bucket is not None
     if batch.num_reqs != 1 or not supported:
         return None
@@ -311,6 +320,13 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     return _replay(runner, model_inputs, metadata, size, thinker, bucket)
 
 
+def _failed_cached_sizes(runner):
+    failed = getattr(runner, "_exact_prefill_failed", None)
+    if not isinstance(failed, set):
+        failed = runner._exact_prefill_failed = set()
+    return failed
+
+
 def _replay(runner, model_inputs, metadata, size, thinker, bucket):
     context = get_forward_context()
     qualified = size in getattr(runner, "_exact_prefill_passed", ())
@@ -338,6 +354,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         graphs = runner._exact_prefill_graphs = {}
         runner._exact_prefill_passed = set()
         runner._disabled_prefill_buckets = set()
+        runner._exact_prefill_failed = set()
     try:
         graph_size = size if bucket is None else bucket
         graph = graphs.get(graph_size)
@@ -367,6 +384,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         if thinker and size in CACHED_QUERY_LENGTHS:
             graphs.pop(size, None)
             runner._exact_prefill_passed.discard(size)
+            _failed_cached_sizes(runner).add(size)
         elif bucket is None:
             runner._exact_prefill_disabled = True
         else:
@@ -412,6 +430,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
     else:
         if thinker and size in CACHED_QUERY_LENGTHS:
             graphs.pop(size, None)
+            _failed_cached_sizes(runner).add(size)
         elif bucket is None:
             runner._exact_prefill_disabled = True
         else:
@@ -509,6 +528,7 @@ def capture_thinker_prefills(runner):
                 runner._exact_prefill_disabled = True
                 getattr(runner, "_exact_prefill_graphs", {}).clear()
                 getattr(runner, "_exact_prefill_passed", set()).clear()
+                getattr(runner, "_exact_prefill_failed", set()).clear()
                 logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
                 return
             if size not in getattr(runner, "_exact_prefill_passed", ()):
