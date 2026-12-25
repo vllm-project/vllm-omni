@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
+from PIL import Image
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
@@ -110,7 +111,13 @@ def _make_connection(
     hf_config: Any = None,
 ) -> tuple[OpenAIFullDuplexConnection, _FakeRenderer]:
     renderer = _FakeRenderer()
-    model_config = SimpleNamespace(max_model_len=max_model_len, multimodal_config=None, hf_config=hf_config)
+    model_config = SimpleNamespace(
+        max_model_len=max_model_len,
+        multimodal_config=None,
+        hf_config=hf_config,
+        allowed_local_media_path="",
+        allowed_media_domains=None,
+    )
 
     async def preprocess_chat(request: Any, messages: list[dict[str, Any]], **kwargs: Any):
         tok_params = request.build_tok_params(model_config)
@@ -2007,3 +2014,180 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+def _http_image_event(*urls: str) -> types.ConversationItemCreateEvent:
+    return types.ConversationItemCreateEvent.model_validate(
+        {
+            "type": "conversation.item.create",
+            "event_id": "add-camera",
+            "item": {
+                "id": "camera",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": url, "detail": "low"} for url in urls],
+            },
+        }
+    )
+
+
+@pytest.fixture
+def http_images(monkeypatch):
+    buffer = io.BytesIO()
+    Image.new("RGB", (32, 32)).save(buffer, format="PNG")
+    data = buffer.getvalue()
+    requests = []
+
+    async def get_bytes(url: str, **kwargs) -> bytes:
+        requests.append(url)
+        if "corrupt" in url:
+            return b"not an image"
+        if "unavailable" in url:
+            raise TimeoutError("upstream timed out")
+        return data
+
+    monkeypatch.setattr("vllm.connections.global_http_connection.async_get_bytes", get_bytes)
+    return data, requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_url", "error_type"),
+    [
+        ("http://allowed.invalid/corrupt", "invalid_request_error"),
+        ("https://blocked.invalid/camera", "invalid_request_error"),
+        ("https://allowed.invalid/unavailable", "server_error"),
+    ],
+)
+async def test_http_image_failure_keeps_previous_turns_usable(http_images, bad_url, error_type) -> None:
+    _, requests = http_images
+    ws = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=ws, max_model_len=1000)
+    connection.engine.model_config.allowed_media_domains = ["allowed.invalid"]
+    previous = _message_item("previous")
+    connection.session.insert_item(previous)
+    event = _http_image_event("https://allowed.invalid/good", bad_url)
+
+    await connection._dispatch_event(event)
+
+    assert connection.session.items == [previous]
+    assert not connection.session.item_image_urls
+    (error,) = _websocket_events(ws)
+    assert error["type"] == "error"
+    assert error["error"]["type"] == error_type
+    assert error["error"]["event_id"] == "add-camera"
+    assert bad_url not in error["error"]["message"]
+    if "blocked" in bad_url:
+        assert requests == ["https://allowed.invalid/good"]
+    for text in ("hello", "again"):
+        await connection._handle_item_create(
+            types.ConversationItemCreateEvent(type="conversation.item.create", item=_message_item(text))
+        )
+        assert len(await _create_response(connection)) == 1
+        assert _prompt_texts(renderer.conversations[-1])[-1] == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["remove", "replace"])
+async def test_http_image_snapshot_is_private_and_follows_item_lifetime(http_images, monkeypatch, action) -> None:
+    data, requests = http_images
+    ws = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=ws)
+    url = "https://example.invalid/camera.png"
+    event = _http_image_event(url)
+    session = connection.session
+    with monkeypatch.context() as patch:
+        budget = session._history_size([event.item]) + 64
+        patch.setattr("vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", budget)
+        await connection._dispatch_event(event)
+        assert _websocket_events(ws)[-1]["type"] == "error"
+        assert not session.items
+        assert not session.item_image_urls
+
+    requests.clear()
+    await connection._dispatch_event(event)
+    assert _websocket_events(ws)[-1]["item"]["content"][0]["image_url"] == url
+    for _ in range(2):
+        await connection._build_full_prompt()
+        image = renderer.conversations[-1][-1]["content"][0]["image_url"]
+        assert image["detail"] == "low"
+        assert base64.b64decode(image["url"].split(",", 1)[1]) == data
+    assert requests == [url]
+
+    explicit_input = event.item.model_copy()
+    await connection._build_full_prompt(items=[explicit_input])
+    assert renderer.conversations[-1][-1]["content"][0]["image_url"]["url"] == url
+    if action == "remove":
+        session.remove_item("camera")
+    else:
+        session.replace_item(_message_item("camera"))
+    assert not session.item_image_urls
+
+
+@pytest.mark.asyncio
+async def test_http_image_repeat_counts_each_decode_but_downloads_once(http_images, monkeypatch) -> None:
+    _, requests = http_images
+    ws = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=ws)
+    url = "https://example.invalid/repeated.png"
+    event = _http_image_event(url, url)
+
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "6144")
+    await connection._dispatch_event(event)
+    (error,) = _websocket_events(ws)
+    assert error["error"]["type"] == "invalid_request_error"
+    assert "item.content[1]" in error["error"]["message"]
+    assert not connection.session.items
+    assert not connection.session.item_image_urls
+    assert requests == [url]
+
+    requests.clear()
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "8192")
+    await connection._dispatch_event(event)
+    assert connection.session.items == [event.item]
+    assert len(connection.session.item_image_urls["camera"]) == 1
+    assert requests == [url]
+
+
+@pytest.mark.asyncio
+async def test_http_image_connector_without_original_bytes_preserves_url(monkeypatch) -> None:
+    connection, renderer = _make_connection(websocket=_FakeWebSocket())
+    url = "https://example.invalid/camera.png"
+    fetched = []
+
+    async def fetch_image_async(source):
+        fetched.append(source)
+        return Image.new("RGB", (16, 16))
+
+    connector = SimpleNamespace(fetch_image_async=fetch_image_async)
+    monkeypatch.setattr("vllm.multimodal.media.MEDIA_CONNECTOR_REGISTRY.load", lambda *args, **kwargs: connector)
+    await connection._dispatch_event(_http_image_event(url))
+    await connection._build_full_prompt()
+    assert fetched == [url]
+    assert not connection.session.item_image_urls
+    assert renderer.conversations[-1][-1]["content"][0]["image_url"]["url"] == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_id", "previous_id", "message"),
+    [("camera", None, "already exists"), ("other", "missing", "previous_item_id")],
+)
+async def test_http_image_invalid_insertion_does_not_fetch(
+    http_images, existing_id: str, previous_id: str | None, message: str
+) -> None:
+    _, requests = http_images
+    ws = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=ws)
+    previous = _message_item(existing_id)
+    connection.session.insert_item(previous)
+    event = _http_image_event("https://example.invalid/unavailable")
+    event.previous_item_id = previous_id
+
+    await connection._dispatch_event(event)
+
+    assert not requests
+    assert connection.session.items == [previous]
+    (error,) = _websocket_events(ws)
+    assert error["error"]["type"] == "invalid_request_error"
+    assert message in error["error"]["message"]

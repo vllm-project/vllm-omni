@@ -99,6 +99,7 @@ class AudioFullDuplexSessionState:
     model_context_first_item_id: str | None = None
     model_context_cursor_at_end: bool = False
 
+    item_image_urls: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
     item_duration_ms: dict[str, float] = field(default_factory=dict)
     item_token_ids: dict[str, list[int]] = field(default_factory=dict)
     item_in_progress: dict[str, bool] = field(default_factory=dict)
@@ -157,8 +158,13 @@ class AudioFullDuplexSessionState:
         )
         return len(serialized.encode("utf-8"))
 
-    def _ensure_history_capacity(self, items: list[types.ConversationItem]) -> None:
-        if self._history_size(items) > MAX_HISTORY_BYTES:
+    def _ensure_history_capacity(
+        self, items: list[types.ConversationItem], *, exclude_id: str | None = None, extra_bytes: int = 0
+    ) -> None:
+        image_bytes = sum(
+            len(url) for key, images in self.item_image_urls.items() if key != exclude_id for url in images.values()
+        )
+        if self._history_size(items) + image_bytes + extra_bytes > MAX_HISTORY_BYTES:
             raise HistoryLimitError(f"Conversation history exceeds the {MAX_HISTORY_BYTES} byte limit")
 
     def _model_context_start_index(self) -> int:
@@ -176,12 +182,22 @@ class AudioFullDuplexSessionState:
         self.model_context_first_item_id = items[0].id if items else None
         self.model_context_cursor_at_end = not items
 
-    def insert_item(self, item: Any, previous_item_id: str | None = None) -> int:
-        if item.id is not None:
-            existing_idx = self.find_item_index(item.id)
-            if existing_idx is not None:
-                raise ValueError(f"Item '{item.id}' already exists")
+    def item_insert_position(self, item_id: str | None, previous_item_id: str | None) -> int:
+        if item_id is not None and self.find_item_index(item_id) is not None:
+            raise ValueError(f"Item '{item_id}' already exists")
+        if previous_item_id is None:
+            return len(self.items)
+        if previous_item_id == "root":
+            return 0
+        idx = self.find_item_index(previous_item_id)
+        if idx is None:
+            raise ValueError(f"previous_item_id '{previous_item_id}' not found")
+        return idx + 1
 
+    def insert_item(
+        self, item: Any, previous_item_id: str | None = None, *, image_urls: dict[str, str] | None = None
+    ) -> int:
+        pos = self.item_insert_position(item.id, previous_item_id)
         if item.id is None:
             item.id = _gen_id("item")
         if item.object is None:
@@ -189,20 +205,12 @@ class AudioFullDuplexSessionState:
         if item.status is None:
             item.status = "completed"
 
-        if previous_item_id is None:
-            pos = len(self.items)
-        elif previous_item_id == "root":
-            pos = 0
-        else:
-            idx = self.find_item_index(previous_item_id)
-            if idx is None:
-                raise ValueError(f"previous_item_id '{previous_item_id}' not found")
-            pos = idx + 1
-
         candidate = [*self.items]
         candidate.insert(pos, item)
-        self._ensure_history_capacity(candidate)
+        self._ensure_history_capacity(candidate, extra_bytes=sum(len(url) for url in (image_urls or {}).values()))
         self.items.insert(pos, item)
+        if image_urls:
+            self.item_image_urls[item.id] = image_urls
         # A past-the-end cursor only advances for an item appended after it.
         # Inserting before the end leaves the cursor past every included item.
         if self.model_context_cursor_at_end and pos == len(self.items) - 1:
@@ -224,11 +232,13 @@ class AudioFullDuplexSessionState:
             item.status = "completed"
         candidate = [*self.items]
         candidate[idx] = item
-        self._ensure_history_capacity(candidate)
+        self._ensure_history_capacity(candidate, exclude_id=item.id)
         self.items[idx] = item
+        self.item_image_urls.pop(item.id, None)
         return idx
 
     def _clear_item_metadata(self, item_id: str) -> None:
+        self.item_image_urls.pop(item_id, None)
         self.item_duration_ms.pop(item_id, None)
         self.item_token_ids.pop(item_id, None)
         self.item_in_progress.pop(item_id, None)
@@ -246,6 +256,6 @@ class AudioFullDuplexSessionState:
             else:
                 self.model_context_first_item_id = None
                 self.model_context_cursor_at_end = True
-        if item.id:
+        if item.id is not None:
             self._clear_item_metadata(item.id)
         return item
