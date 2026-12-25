@@ -35,6 +35,9 @@ and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
 parameter registration and module transfer hooks. Registered parameters retain
 their identity, ties and attributes on the meta device. Buffers remain real.
 Constructors can still allocate temporary tensors before registration.
+The unified loader rejects vLLM `SharedWeightParameter` before registration,
+including on meta. Its separately stored partitions are invisible to the
+catalog and writer. Use the legacy backend for models requiring this container.
 Nested constructors must reuse the outer context. Enter after worker creation.
 Do not hold a context across fork. On platforms with `os.register_at_fork`,
 the child restores inherited hooks and starts without an active context or
@@ -49,6 +52,11 @@ at phase boundaries to catch reads even when a constructor swallowed the
 original exception. `close()` restores hooks, releases the context and returns
 up to 64 recent blocked reads (API, caller location, thread ID and status).
 Allowed calls are not logged. Cleanup preserves the original exception.
+
+An import can bind a reader during module creation and change it during
+execution. The guard tracks the final reader, preserves unrelated assignments
+and deletions, and hands off execution to the active guard if a new startup
+begins while the module is being created.
 
 Outside a context the guard does not restrict reads. Inside it, the guarded
 APIs and their module-level aliases include the following.

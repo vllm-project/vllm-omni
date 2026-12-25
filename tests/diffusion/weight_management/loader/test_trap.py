@@ -549,7 +549,61 @@ def test_retained_readers_follow_the_live_trap_and_its_trust(tmp_path):
                     second.check_violations()
 
 
-@pytest.mark.parametrize("pause", ["find", "create", "exec", "exec_restart", "exec_twice"])
+@pytest.mark.parametrize("final", ["reader", "original", "other", "deleted", "after_import"])
+def test_import_preserves_final_binding(monkeypatch, final):
+    name = "trap_rebound_import"
+    original = safetensors.torch.load_file
+
+    class Loader(importlib.abc.Loader):
+        def create_module(self, spec):
+            module = ModuleType(spec.name)
+            vars(module)["read"] = torch.load
+            return module
+
+        def exec_module(self, module):
+            if final == "deleted":
+                del module.read
+            elif final == "other":
+                module.read = len
+            elif final != "after_import":
+                module.read = original if final == "original" else safetensors.torch.load_file
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == name:
+                return importlib.machinery.ModuleSpec(name, Loader())
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    try:
+        with StructureContext():
+            module = importlib.import_module(name)
+            if final == "after_import":
+                vars(module)["read"] = safetensors.torch.load_file
+            if final in ("reader", "original", "after_import"):
+                with pytest.raises(ConstructionError):
+                    module.read("no-checkpoint")
+        if final == "deleted":
+            assert "read" not in vars(module)
+        else:
+            assert module.read is (len if final == "other" else original)
+    finally:
+        sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        "find",
+        "find_restart",
+        "create",
+        "create_restart",
+        "create_default_restart",
+        "exec",
+        "exec_restart",
+        "exec_twice",
+    ],
+)
 def test_close_during_background_import(monkeypatch, pause):
     started, resume = Event(), Event()
     captured, finish = Event(), Event()
@@ -557,16 +611,16 @@ def test_close_during_background_import(monkeypatch, pause):
 
     class Loader(importlib.abc.Loader):
         def create_module(self, spec):
-            if pause == "create":
+            if pause.startswith("create"):
                 module = ModuleType(spec.name)
                 vars(module)["read"] = torch.load
                 started.set()
                 assert resume.wait(10)
-                return module
+                return None if pause == "create_default_restart" else module
             return None
 
         def exec_module(self, module):
-            if pause != "create":
+            if pause not in ("create", "create_restart"):
                 module.read = torch.load
             saved = module.read
             if pause.startswith("exec"):
@@ -583,7 +637,7 @@ def test_close_during_background_import(monkeypatch, pause):
     class Finder(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
             if fullname == name:
-                if pause == "find":
+                if pause.startswith("find"):
                     started.set()
                     assert resume.wait(10)
                 return importlib.machinery.ModuleSpec(name, loader)
@@ -602,7 +656,7 @@ def test_close_during_background_import(monkeypatch, pause):
                     assert captured.wait(10)
                 finish.set()
                 module = future.result(timeout=10)
-            elif pause == "exec_restart":
+            elif pause.endswith("_restart"):
                 with StructureContext():
                     resume.set()
                     module = future.result(timeout=10)

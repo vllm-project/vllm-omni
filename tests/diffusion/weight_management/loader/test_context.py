@@ -135,6 +135,24 @@ def test_saved_module_methods_follow_current_construction_phase():
             allocate(device="cpu")
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_shared_weight_container_rejected_before_registration(monkeypatch, device):
+    from vllm.model_executor import parameter
+
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    with torch.device(device):
+        weight = parameter.SharedWeightParameter(weight_loader=lambda *args: None)
+    module = nn.Module()
+    with pytest.raises(ConstructionError, match="SharedWeightParameter.*legacy"):
+        with StructureContext():
+            module.register_parameter("weight", weight)
+    assert "weight" not in module._parameters
+    assert weight.device.type == device
+    module.register_parameter("weight", weight)
+    assert module.weight is weight
+
+
 def test_registration_composes_with_vllm_meta_construction():
     from vllm.model_executor.models.transformers.utils import init_on_device_without_buffers
 

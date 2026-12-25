@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import torch
 from torch import nn
+from vllm.model_executor.parameter import SharedWeightParameter
 
 from ..errors import ConstructionError, LifecycleError
 from .trap import ReadTrap, Violation, reset_after_fork
@@ -33,6 +34,11 @@ def current_context() -> StructureContext | None:
 
 def swap_meta_parameter(parameter: nn.Parameter, dtype: torch.dtype | None = None) -> None:
     """Make parameter meta with the requested dtype, preserving identity and attrs."""
+    if isinstance(parameter, SharedWeightParameter):
+        raise ConstructionError(
+            "SharedWeightParameter partitions cannot be tracked as a single registered tensor",
+            fix="use --weight-backend legacy",
+        )
     if parameter.is_meta and (dtype is None or parameter.dtype == dtype):
         return
     tensor = torch.empty_like(parameter, device="meta", dtype=dtype or parameter.dtype)

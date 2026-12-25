@@ -70,6 +70,24 @@ class Violation:
     blocked: bool = True
 
 
+@dataclass(frozen=True)
+class _Patch:
+    """An attribute can be restored only while its installed binding is still present."""
+
+    owner: object
+    original: object
+    installed: object
+
+
+def _unwrap_reader(readers: _ReaderMap, value: object) -> object:
+    """Unwrap only functions and bound methods belonging to the given guard."""
+    func = value.__func__ if type(value) is MethodType else value
+    pair = readers.get(id(func))
+    if pair is None or func is not pair[1]:
+        return value
+    return MethodType(pair[0], value.__self__) if type(value) is MethodType else pair[0]
+
+
 def _has_real_tensor(value: object) -> bool:
     """Recognize real tensors in state-dictionary values and extra-state containers."""
     if isinstance(value, torch.Tensor):
@@ -89,17 +107,21 @@ class ReadTrap:
         self._operation = operation
         self._constructing = constructing
         self._local = local()
-        self._patches: dict[tuple[int, str], tuple[object, object]] = {}
+        self._patches: dict[tuple[int, str], _Patch] = {}
         self._functions: _ReaderMap = {}
         self.violations: deque[Violation] = deque(maxlen=64)
-        self._finder = _ImportFinder(self)
+        self._finder = _ImportFinder()
 
     def _patch(self, owner: object, name: str, replacement: object, *, restore: object = _ABSENT) -> None:
-        """Replace an owner attribute once; restore overrides a late proxy alias's original binding."""
+        """Keep the restore target paired with the wrapper still installed on this attribute."""
         key = (id(owner), name)
-        if key not in self._patches:
-            original = vars(owner).get(name, _ABSENT) if restore is _ABSENT else restore
-            self._patches[key] = owner, original
+        current = vars(owner).get(name, _ABSENT)
+        previous = self._patches.get(key)
+        if previous is not None and current is previous.installed:
+            return
+        original = current if restore is _ABSENT else restore
+        self._patches[key] = _Patch(owner, original, replacement)
+        if current is not replacement:
             setattr(owner, name, replacement)
 
     def _guard(self, original: Callable[..., Any], name: str) -> Callable[..., Any]:
@@ -175,7 +197,10 @@ class ReadTrap:
                 seen.add(cls)
                 if imported is None:
                     candidates.extend(type.__subclasses__(cls))
-                if (id(cls), method_name) in self._patches or (cls is not root and method_name not in vars(cls)):
+                if cls is not root and method_name not in vars(cls):
+                    continue
+                previous = self._patches.get((id(cls), method_name))
+                if previous is not None and vars(cls).get(method_name) is previous.installed:
                     continue
                 descriptor = inspect.getattr_static(cls, method_name, None)
                 if isinstance(descriptor, classmethod):
@@ -240,13 +265,15 @@ class ReadTrap:
         active_error = sys.exc_info()[0] is not None
         error: BaseException | None = None
         for key in reversed(tuple(self._patches)):
-            owner, original = self._patches[key]
+            patch = self._patches[key]
             name = key[1]
             try:
-                if original is _ABSENT:
-                    delattr(owner, name)
-                else:
-                    setattr(owner, name, original)
+                current = vars(patch.owner).get(name, _ABSENT)
+                original = patch.original if current is patch.installed else _unwrap_reader(self._functions, current)
+                if original is _ABSENT and current is not _ABSENT:
+                    delattr(patch.owner, name)
+                elif original is not current:
+                    setattr(patch.owner, name, original)
             except BaseException as exc:
                 if error is None:
                     error = exc
@@ -353,7 +380,7 @@ class _ImportLoader:
             module = method(spec)
             return module
         finally:
-            self._finish(module)
+            self._finish(module, spec)
 
     def exec_module(self, module: ModuleType) -> None:
         """Track loader restoration, execute upstream code, and guard completed globals."""
@@ -366,10 +393,12 @@ class _ImportLoader:
         finally:
             self._finish(module)
 
-    def _finish(self, module: ModuleType | None) -> None:
+    def _finish(self, module: ModuleType | None, spec: Any = None) -> None:
         """Reconcile a module after either loader callback, even if its spec was restored."""
         with _PATCH_LOCK:
             _IN_FLIGHT.discard(self)
+            if spec is not None and _ACTIVE is not None and spec.loader is self._loader:
+                _ACTIVE._patch(spec, "loader", self)
             if module is None:
                 self.retired.clear()
                 return
@@ -382,10 +411,8 @@ class _ImportLoader:
     def _restore_aliases(self, module: ModuleType) -> None:
         """Undo only retired wrappers, preserving bindings installed by a newer trap."""
         for name, value in tuple(vars(module).items()):
-            func = value.__func__ if type(value) is MethodType else value
-            pair = self.retired.get(id(func))
-            if pair is not None and func is pair[1]:
-                original = pair[0] if func is value else MethodType(pair[0], value.__self__)
+            original = _unwrap_reader(self.retired, value)
+            if original is not value:
                 setattr(module, name, original)
         self.retired.clear()
 
@@ -393,9 +420,8 @@ class _ImportLoader:
 class _ImportFinder:
     """Wrap existing finders without recursively invoking the active meta path."""
 
-    def __init__(self, trap: ReadTrap) -> None:
-        """Create a finder owned and removed by one trap."""
-        self._trap = trap
+    def __init__(self) -> None:
+        """Track nested finder calls on the importing thread."""
         self._local = local()
 
     def find_spec(self, fullname: str, path: Any = None, target: ModuleType | None = None) -> Any:
@@ -414,7 +440,7 @@ class _ImportFinder:
             if spec is not None:
                 if spec.loader is not None and hasattr(spec.loader, "exec_module"):
                     with _PATCH_LOCK:
-                        if _ACTIVE is self._trap:
-                            self._trap._patch(spec, "loader", _ImportLoader(spec.loader))
+                        if _ACTIVE is not None and not isinstance(spec.loader, _ImportLoader):
+                            _ACTIVE._patch(spec, "loader", _ImportLoader(spec.loader))
                 return spec
         return None
