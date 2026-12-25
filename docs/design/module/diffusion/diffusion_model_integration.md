@@ -165,7 +165,11 @@ requests and AR outputs without a completed CoT retain their template path.
 ## Vidu-S3 Pro RoPE on Ascend
 
 On Ascend 950, the Avatar and Editing backbones use MindIE-SD Eagle V2
-for compatible BF16 QKV projections. Both the Python wrapper and the native
+for compatible BF16 QKV projections. The default Ascend attention backend
+imports MindIE-SD before CANN reads the custom operator paths. Without a
+registered Eagle operator, Pro keeps the existing rotary path. Standalone
+kernel callers should import MindIE-SD before running NPU operations.
+Both the Python wrapper and the native
 operator must accept section widths through `rotary_dim`. Older builds with
 `rope_sections` fall back to the model implementation because their RMSNorm
 rounding can differ. Run `test_vidu_pro_eagle_v2_matches_reference` on the

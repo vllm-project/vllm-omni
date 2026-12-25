@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from importlib.util import find_spec
 from itertools import accumulate
 
 import pytest
@@ -32,6 +33,9 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
+        if request.param == "a5" and find_spec("mindiesd") is not None:
+            import mindiesd  # noqa: F401
+
         return device
     if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
@@ -1082,7 +1086,14 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
 
     wrapper = legacy if reason == "legacy_wrapper" else current
     ops = SimpleNamespace() if reason == "missing_wrapper" else SimpleNamespace(**{op_name: wrapper})
-    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_ops=ops))
+
+    class Unregistered:
+        @property
+        def fused_ops(self):
+            raise AssertionError("must not load MindIE-SD after CANN initialization")
+
+    package = Unregistered() if reason == "missing_plugin" else SimpleNamespace(fused_ops=ops)
+    monkeypatch.setitem(sys.modules, "mindiesd", package)
     names = ["rotary_dim", "rope_fused", "norm_bf16_gain", "k_cache_mode"]
     if reason == "legacy_plugin":
         names.append("rope_sections")

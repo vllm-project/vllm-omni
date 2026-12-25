@@ -191,16 +191,18 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
 
 @lru_cache(maxsize=2)
 def _eagle_op(name: str) -> Callable | None:
-    """Check both bindings. Earlier rope_sections builds round Pro RMSNorm differently."""
+    """Use only pre-registered ops. CANN can freeze its vendor paths before the first forward."""
     from inspect import signature
 
+    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
+    if native is None:
+        return None
     try:
         from mindiesd import fused_ops
     except ImportError:
         return None
     op = getattr(fused_ops, name, None)
-    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
-    if op is None or native is None:
+    if op is None:
         return None
     required = {"rotary_dim", "rope_fused"}
     if name == "eagle_split_norm_rope_concat_v2":
