@@ -50,7 +50,7 @@ const created = (id) => agent.handle({ type: 'response.created', response: { id 
 const done = () => agent.handle({ type: 'response.done', response: { status: 'completed' } });
 
 function call(square, id = `call_${++calls}`, response_id = undefined) {
-  const point = { x: (square.x * 1000) / WIDTH, y: (square.y * 1000) / HEIGHT };
+  const point = { coordinate: [(square.x * 1000) / WIDTH, (square.y * 1000) / HEIGHT] };
   const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(point) };
   agent.handle({ type: 'response.output_item.done', response_id, item });
 }
@@ -388,27 +388,32 @@ test('squares moved during the last idle answer are shown before the loop waits'
 });
 
 test('only complete points inside the screen are accepted', () => {
-  for (const good of ['{"x": 500, "y": 1000}', '{"x": [500, 1000]}']) {
-    assert.deepEqual(parsePoint(good), { x: WIDTH / 2, y: HEIGHT }, good);
-  }
+  assert.deepEqual(parsePoint('{"coordinate": [500, 1000]}'), { x: WIDTH / 2, y: HEIGHT });
   for (const bad of [
     '',
     '{',
     'null',
-    '{"x": 5}',
-    '{"x": "5", "y": 5}',
-    '{"x": 5, "y": 1001}',
-    '{"x": -1, "y": 5}',
-    '{"x": [5]}',
-    '{"x": [5, 1001]}',
-    '{"x": [5, 6, 7]}',
-    '{"x": [5, 6], "y": 7}',
-    '{"x": [5, 6], "y": null}',
-    '{"x": [5], "y": [6]}',
-    '{"x": [], "y": [5, 6]}',
+    '{"x": 5, "y": 6}',
+    '{"coordinate": 5}',
+    '{"coordinate": "56"}',
+    '{"coordinate": [5]}',
+    '{"coordinate": [5, 6, 7]}',
+    '{"coordinate": ["5", 6]}',
+    '{"coordinate": [5, null]}',
+    '{"coordinate": [5, 1001]}',
+    '{"coordinate": [-1, 5]}',
   ]) {
     assert.equal(parsePoint(bad), null, bad);
   }
+});
+
+test('a click that cannot be read keeps what the model sent in the trace', () => {
+  speak();
+  created();
+  const item = { type: 'function_call', name: 'click', call_id: 'unread', arguments: '{"x": 5, "y": 6}' };
+  agent.handle({ type: 'response.output_item.done', item });
+  const { outcome, wrote } = notes.find((row) => row.call_id === 'unread');
+  assert.deepEqual([outcome, wrote, outputs()], ['invalid', item.arguments, ['Not applied: click needs coordinate as [x, y], two numbers from 0 to 1000.']]);
 });
 
 test('a click while the squares move hits nothing', () => {
