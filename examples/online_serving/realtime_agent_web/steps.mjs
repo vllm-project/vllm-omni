@@ -206,14 +206,14 @@ export class Steps {
 
   #report(plan, step, outcome, { input, target = null } = {}) {
     const report = { plan: plan.name, step, outcome };
-    const from = { call_id: step.call_id, screenshot: plan.screenshot };
+    const from = { call_id: step.call_id, layout: plan.seen, screenshot: plan.screenshot };
     if (step.name === 'wait') {
       const ok = outcome === 'ok';
       this.note('wait', ok ? from : { outcome, ...from });
       return this.onStep({ ...report, output: ok ? 'ok' : 'Not applied: the steps before this were not finished.' });
     }
     const action = this.#actionOf(step);
-    this.note(action ? step.name : 'click', { by: 'model', outcome, [this.task.target]: target, ...input, layout: plan.seen, ...from });
+    this.note(action ? step.name : 'click', { by: 'model', outcome, [this.task.target]: target, ...input, ...from });
     if (outcome === 'hit') this.done.push(target);
     const output = resultOf(outcome, this, action);
     if (this.task.plans) this.#follow(plan, outcome);

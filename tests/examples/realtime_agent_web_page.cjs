@@ -7,7 +7,7 @@ const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { chromium } = require('playwright');
 
-const APP = path.resolve(__dirname, '../../apps/vlive/web');
+const APP = path.resolve(__dirname, '../../examples/online_serving/realtime_agent_web');
 let browser, server, origin;
 
 before(async () => {
@@ -184,6 +184,24 @@ test('a click by the user moves the squares and shows them to the model', { time
   assert.equal(fake.closed, true);
 });
 
+test('a click before the session opens does not cost the model its first picture', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false, silent: true, clock: false });
+  const { page } = fake;
+  await page.waitForFunction(() => window.socket?.readyState === WebSocket.OPEN);
+  const screenshots = () => fake.types.filter((type) => type === 'conversation.item.create').length;
+  const blue = await findBlue(page, await page.evaluate(() => document.getElementById('screen').toDataURL('image/png')));
+  const box = await page.locator('#screen').boundingBox();
+  await page.mouse.click(box.x + (box.width * blue.x) / 1000, box.y + (box.height * blue.y) / 1000);
+  await log(page, 'You clicked the blue square').waitFor();
+  await page.waitForFunction(() => document.getElementById('marker').hidden);
+  await page.waitForTimeout(100);
+  assert.equal(screenshots(), 0);
+  fake.socket.send(JSON.stringify({ type: 'session.created', session: { capabilities: { tool_mode: 'declared', supports_image_input: true } } }));
+  await page.getByText('Listening').waitFor();
+  await page.waitForTimeout(100);
+  assert.equal(screenshots(), 1);
+});
+
 test('a new session starts clean and ignores the one before', { timeout: 30_000 }, async (t) => {
   const fake = await open(t, { speech: false });
   const { page } = fake;
@@ -289,6 +307,21 @@ test('without an answer about the kind of request the page still clicks, and a w
     assert.equal(await log(fake.page, 'could not ask what kind of request that was: the server answered 500').count(), request ? 1 : 0);
     assert.equal(fake.sockets.length, 1);
   }
+});
+
+test('with the help turned off the page asks nothing and opens no new conversation', { timeout: 30_000 }, async (t) => {
+  const { page, questions, sockets } = await open(t, { misses: [2, 3], waits: [5], request: { kind: 'no_end' } });
+  await page.getByText('Listening').waitFor();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.getByLabel('Help the model').uncheck();
+  questions.length = sockets.length = 0;
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByRole('status').filter({ hasText: 'Waiting for you to speak' }).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await log(page, 'clicked the blue square').count(), 2);
+  assert.deepEqual([questions.length, sockets.length], [0, 1]);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  assert.equal((await savedTrace(page)).find(({ kind }) => kind === 'session_ready').help, false);
 });
 
 test('an answer about an older recording, or after Stop, is dropped', { timeout: 30_000 }, async (t) => {
@@ -440,7 +473,7 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
   const { page } = fake;
   await page.getByText('Listening').waitFor();
   await page.getByRole('button', { name: 'Stop' }).click();
-  const { form } = await import('../../apps/vlive/web/form.mjs');
+  const { form } = await import('../../examples/online_serving/realtime_agent_web/form.mjs');
   const { random } = Math;
   t.after(() => (Math.random = random));
   Math.random = () => 0;

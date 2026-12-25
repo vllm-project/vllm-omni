@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
-import { Agent } from '../../apps/vlive/web/agent.mjs';
-import { form, SETTLE_MS } from '../../apps/vlive/web/form.mjs';
-import { HEIGHT, WIDTH } from '../../apps/vlive/web/screen.mjs';
-import { parseText } from '../../apps/vlive/web/steps.mjs';
+import { Agent } from '../../examples/online_serving/realtime_agent_web/agent.mjs';
+import { form, SETTLE_MS } from '../../examples/online_serving/realtime_agent_web/form.mjs';
+import { qwen3Omni } from '../../examples/online_serving/realtime_agent_web/qwen3_omni.mjs';
+import { HEIGHT, WIDTH } from '../../examples/online_serving/realtime_agent_web/screen.mjs';
+import { parseText } from '../../examples/online_serving/realtime_agent_web/steps.mjs';
 
 let screen, agent, sent, notes, calls;
 
@@ -16,6 +17,7 @@ beforeEach(() => {
   [sent, notes, calls] = [[], [], 0];
   screen = new form.Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
+    model: qwen3Omni,
     screen,
     task: form,
     send: (event) => sent.push(event),
@@ -544,4 +546,31 @@ test('the questions change places between forms and every box is on the screen',
     for (const { x, y, width } of boxes) assert.ok(x >= 0 && x + width <= WIDTH && y >= 0 && y + 46 <= HEIGHT);
   }
   assert.equal(orders.size, 6);
+});
+
+test('every step of a plan names its tool call and the screenshot the plan was made from', () => {
+  answer(() => {
+    fill('Name', 'Ada');
+    call('wait', {});
+  });
+  const seen = notes.find((row) => row.kind === 'response_started').screenshot;
+  const rows = notes.filter((row) => row.call_id);
+  assert.ok(notes.some((row) => row.kind === 'screenshot' && row.id === seen));
+  assert.deepEqual(rows.map((row) => [row.kind, row.call_id]), [['click', 'call_1'], ['type_text', 'call_2'], ['wait', 'call_3']]);
+  assert.ok(rows.every((row) => row.screenshot === seen));
+});
+
+test('a step left over from the answer before does not count as a step of the new answer', () => {
+  for (const { item } of sent.filter((event) => event.item?.type === 'message')) agent.handle({ type: 'conversation.item.created', item });
+  agent.handle({ type: 'response.created' });
+  fill('Name', 'Ada');
+  agent.handle({ type: 'response.created' });
+  assert.deepEqual(actions(), ['hit', 'replaced']);
+  settle();
+  const asked = requests();
+  agent.handle({ type: 'response.done', response: { status: 'completed' } });
+  mock.timers.tick(0);
+  assert.equal(requests(), asked);
+  mock.timers.tick(1000);
+  assert.equal(requests(), asked + 1);
 });
