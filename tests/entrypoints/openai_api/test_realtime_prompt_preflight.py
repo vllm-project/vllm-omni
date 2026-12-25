@@ -1064,6 +1064,91 @@ async def test_session_update_keeps_voice_when_update_omits_it() -> None:
     assert engine_input["additional_information"]["speaker"] == ["vivian"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_modalities", "expected"),
+    [(None, ["audio"]), ([], ["audio"]), (["text"], ["text"])],
+)
+async def test_session_update_normalizes_output_modalities(
+    output_modalities: list[str] | None,
+    expected: list[str],
+) -> None:
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket)
+    update = types.SessionUpdateEvent(
+        event_id="evt_modalities",
+        type="session.update",
+        session=types.RealtimeSessionCreateRequest.model_validate(
+            {"type": "realtime", "output_modalities": output_modalities}
+        ),
+    )
+
+    await connection._handle_session_update(update)
+
+    updated_session = [
+        event["session"] for event in _websocket_events(websocket) if event["type"] == "session.updated"
+    ][-1]
+    assert updated_session["output_modalities"] == expected
+    assert connection.session.config.output_modalities == expected
+    assert connection._resolve_response(None).modalities == expected
+
+
+def test_resolve_response_defaults_non_iterable_output_modalities() -> None:
+    connection, _ = _make_connection()
+    connection.session.config.output_modalities = None
+
+    assert connection._resolve_response(None).modalities == ["audio"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_modalities", "response_modalities", "expected"),
+    [
+        (["audio"], [], ["audio"]),
+        (["text"], [], ["text"]),
+        (["audio"], ["text"], ["text"]),
+    ],
+)
+async def test_response_create_ignores_empty_output_modalities_override(
+    session_modalities: list[str],
+    response_modalities: list[str],
+    expected: list[str],
+) -> None:
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket)
+    connection.session.config.output_modalities = session_modalities
+    captured: list[Any] = []
+
+    async def truncate(response: Any) -> list[Any]:
+        return []
+
+    async def build_prompt(**kwargs: Any) -> dict[str, Any]:
+        return {"prompt_token_ids": []}
+
+    async def run_response(response_id: str, response: Any, engine_input: dict[str, Any]) -> None:
+        captured.append(response)
+
+    connection._truncate_prompt_items = truncate
+    connection._build_full_prompt = build_prompt
+    connection._run_response = run_response
+
+    await connection._handle_response_create(
+        types.ResponseCreateEvent.model_validate(
+            {
+                "type": "response.create",
+                "event_id": "evt_resp",
+                "response": {"output_modalities": response_modalities},
+            }
+        )
+    )
+    if connection._response_task is not None:
+        await connection._response_task
+
+    created = next(event for event in _websocket_events(websocket) if event["type"] == "response.created")
+    assert created["response"]["output_modalities"] == expected
+    assert captured[0].modalities == expected
+
+
 def test_resolve_response_honors_response_level_voice() -> None:
     connection, _ = _make_connection(hf_config=_SPEAKER_HF_CONFIG)
     connection.session.config.audio.output.voice = "vivian"
