@@ -67,6 +67,8 @@ function resultOf(outcome, { task, screen }, action, clicked) {
       return screen.message || task.nothingHit;
     case 'stale':
       return `Not applied: the screen changed before this ${action === ACTIONS.type_text ? 'text' : 'click'}.`;
+    case 'replaced':
+      return 'Not applied: a newer answer has started.';
     case 'speaking':
       return 'Not applied: the user is speaking.';
     case 'finished':
@@ -141,6 +143,8 @@ export class Agent {
   #replay = null;
   #admitted = { layout: null };
   #seen = { layout: null };
+  #response;
+  #responses = new Map();
 
   constructor({ model, screen, task = squares, send, screenshot, note, end, restart, help = true }) {
     Object.assign(this, { model, screen, task, send, screenshot, note, end, restart });
@@ -188,7 +192,7 @@ export class Agent {
 
   handle(event) {
     if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-      this.#call(event.item);
+      this.#call(event.item, event.response_id);
     } else if (this.active) {
       this.#follow(event);
     }
@@ -231,6 +235,8 @@ export class Agent {
         this.#planned = 0;
         this.#cut = this.task.plans && this.#speaking ? 'spoken' : null;
         this.#seen = this.#admitted;
+        this.#response = event.response?.id;
+        this.#responses.set(this.#response, this.#admitted.screenshot);
         this.note('response_started', { ...this.#seen });
         break;
       case 'response.output_item.done':
@@ -250,9 +256,10 @@ export class Agent {
     }
   }
 
-  #call(item) {
+  #call(item, response = this.#response) {
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
+    if (response !== this.#response) return this.#replaced(item, this.#responses.get(response));
     if (!this.task.plans) return this.#apply(item);
     this.#plan.push(item);
     this.#runPlan();
@@ -325,6 +332,13 @@ export class Agent {
   get #handedBack() {
     if (this.#cut) return this.#cut === 'handed_back';
     return this.#planned > 1 && this.screen.turn !== 'model';
+  }
+
+  /** A call of an earlier response that arrives after the next one has started. */
+  #replaced(item, screenshot) {
+    const kind = ['wait', ...this.task.actions].includes(item.name) ? item.name : 'click';
+    this.note(kind, { by: 'model', outcome: 'replaced', call_id: item.call_id, layout: null, screenshot });
+    this.#answer(item, resultOf('replaced', this));
   }
 
   #answer(item, output) {

@@ -21,6 +21,7 @@ const SERVER_BUSY = 'The server is busy with another session. Close that one, or
 const TASKS = { squares, form };
 const NOUNS = { click: 'click', type_text: 'text' };
 const OUTCOMES = {
+  replaced: ({ kind }) => `${NOUNS[kind]} not applied, a newer answer had started`,
   speaking: ({ kind }) => `${NOUNS[kind]} not applied, you were speaking`,
   finished: ({ kind }) => `${NOUNS[kind]} not applied, your request was finished`,
   waiting: ({ kind }) => `${NOUNS[kind]} not applied, the model had chosen to wait`,
