@@ -630,3 +630,206 @@ async def test_reattached_address_requires_a_fresh_up_observation(monkeypatch):
         except asyncio.CancelledError:
             pass
         await controller.drain_tasks(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_reregistration_same_stage_and_input_replaces_client_and_clears_affinity():
+    """Same stage/input with new output_addr and no intermediate DOWN snapshot replaces the client."""
+    from vllm_omni.distributed.omni_coordinator import (
+        OmniCoordinator,
+        ReplicaEvent,
+        RoundRobinBalancer,
+    )
+
+    class EndpointClient:
+        def __init__(self, input_addr: str, output_addr: str) -> None:
+            self.client_addresses = {
+                "input_address": input_addr,
+                "output_address": output_addr,
+            }
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    input_addr = "tcp://127.0.0.1:20001"
+    old_output = "tcp://127.0.0.1:20002"
+    new_output = "tcp://127.0.0.1:29999"
+    current_output = [old_output]
+    created_clients: list[EndpointClient] = []
+    removed_replicas: list[tuple[int, int]] = []
+    cleaned_requests: list[list[str]] = []
+
+    def _factory(_stage_id: int, _replica_id: int) -> EndpointClient:
+        client = EndpointClient(input_addr, current_output[0])
+        created_clients.append(client)
+        return client
+
+    async def _cleanup(request_ids: list[str]) -> None:
+        cleaned_requests.append(list(request_ids))
+
+    coord = OmniCoordinator(
+        router_zmq_addr="tcp://127.0.0.1:*",
+        pub_zmq_addr="tcp://127.0.0.1:*",
+        heartbeat_timeout=60.0,
+    )
+    pool = StagePool(0, [])
+    output_queue: asyncio.Queue = asyncio.Queue()
+    controller = MembershipController(
+        stage_pools=[pool],
+        coordinator_pub_address=coord.pub_zmq_addr,
+        load_balancer_factory=RoundRobinBalancer,
+        remote_replica_factory=_factory,
+    )
+    controller.WATCH_INTERVAL_S = 0.01
+    controller.install_membership_handlers(
+        output_queue=output_queue,
+        cleanup_callback=_cleanup,
+        replica_removed_callback=lambda sid, rid: removed_replicas.append((sid, rid)),
+    )
+
+    watcher = controller.start()
+    try:
+        # 1. Initial UP registration on real OmniCoordinator -> real OmniCoordClientForHub.
+        coord._handle_event(
+            ReplicaEvent(
+                input_addr=input_addr,
+                output_addr=old_output,
+                stage_id=0,
+                event_type="update",
+                status=ReplicaStatus.UP,
+                queue_length=0,
+            )
+        )
+        await _wait_until(
+            lambda: any(
+                r.input_addr == input_addr and r.output_addr == old_output
+                for r in controller._hub.get_replica_list().replicas
+            ),
+            timeout=3.0,
+        )
+        await controller.handle_register(0, 0)
+        await controller.drain_tasks(timeout=2.0)
+
+        first_rid = await pool.pick("req-old")
+        assert first_rid == 0
+        assert pool.clients[0] is created_clients[0]
+        assert pool._affinity.get("req-old") == input_addr
+
+        # 2. Replica restarts with same stage/input and a new output_addr, with NO intermediate DOWN snapshot.
+        current_output[0] = new_output
+        coord._handle_event(
+            ReplicaEvent(
+                input_addr=input_addr,
+                output_addr=new_output,
+                stage_id=0,
+                event_type="update",
+                status=ReplicaStatus.UP,
+                queue_length=0,
+            )
+        )
+
+        # 3. Watcher must retire old client, clean old affinity, and attach the new client.
+        await _wait_until(
+            lambda: (
+                len(created_clients) == 2
+                and created_clients[0].shutdown_calls == 1
+                and pool.clients[0] is created_clients[1]
+            ),
+            timeout=3.0,
+        )
+        assert "req-old" not in pool._affinity
+        assert cleaned_requests == [["req-old"]]
+        assert removed_replicas == [(0, 0)]
+        assert not output_queue.empty()
+
+        # 4. Next request must route through the new client.
+        next_rid = await pool.pick("req-next")
+        assert next_rid == 0
+        assert pool.clients[0] is created_clients[1]
+        assert pool.clients[0].client_addresses["output_address"] == new_output
+    finally:
+        controller.shutdown()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+        await controller.drain_tasks(timeout=2.0)
+        coord.close()
+
+
+@pytest.mark.asyncio
+async def test_handle_register_retires_stale_attached_client_on_output_addr_change(monkeypatch):
+    """Direct handle_register must retire an attached replica whose output_addr changed on the hub."""
+    from vllm_omni.distributed.omni_coordinator import RoundRobinBalancer
+
+    class EndpointClient:
+        def __init__(self, input_addr: str, output_addr: str) -> None:
+            self.client_addresses = {
+                "input_address": input_addr,
+                "output_address": output_addr,
+            }
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    input_addr = "tcp://127.0.0.1:21001"
+    old_output = "tcp://127.0.0.1:21002"
+    new_output = "tcp://127.0.0.1:28888"
+
+    class EndpointHub:
+        def __init__(self) -> None:
+            self.output_addr = old_output
+
+        def get_replica_list(self):
+            return _snapshot(
+                SimpleNamespace(
+                    stage_id=0,
+                    input_addr=input_addr,
+                    output_addr=self.output_addr,
+                    status=ReplicaStatus.UP,
+                    queue_length=0,
+                )
+            )
+
+        def get_replicas_for_stage(self, stage_id: int):
+            return _snapshot(*[r for r in self.get_replica_list().replicas if r.stage_id == stage_id])
+
+        def close(self) -> None:
+            pass
+
+    hub = EndpointHub()
+    pool = StagePool(0, [])
+    pool.attach_load_balancer(RoundRobinBalancer())
+    created: list[EndpointClient] = []
+
+    def _factory(_stage_id: int, _replica_id: int) -> EndpointClient:
+        client = EndpointClient(input_addr, hub.output_addr)
+        created.append(client)
+        return client
+
+    controller = _controller(monkeypatch, pool, hub, remote_replica_factory=_factory)
+    pool.attach_load_balancer(RoundRobinBalancer())
+
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+    assert await pool.pick("req-old") == 0
+    assert pool._affinity.get("req-old") == input_addr
+
+    # Hub now advertises the replacement output_addr with no intermediate DOWN snapshot.
+    hub.output_addr = new_output
+    # Before replacement completes, StagePool must refuse to serve through the stale client.
+    assert pool._serviceable_replica_id_for_addr(input_addr) is None
+    assert pool._collect_serviceable_replicas() == []
+
+    # Direct handle_register retires the old client, drops stale affinity, and attaches the new client.
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=1)
+
+    assert len(created) == 2
+    assert created[0].shutdown_calls == 1
+    assert "req-old" not in pool._affinity
+    assert await pool.pick("req-next") == 0
+    assert pool.clients[0] is created[1]
+    assert pool.clients[0].client_addresses["output_address"] == new_output

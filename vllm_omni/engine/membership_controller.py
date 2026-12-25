@@ -54,6 +54,7 @@ class MembershipController:
         self._attaching_remote_replicas: set[tuple[int, int]] = set()
         self._attached_remote_replicas: set[tuple[int, int]] = set()
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
+        self._replacing_remote_replicas: set[tuple[int, str]] = set()
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
         self._up_generation_by_input_addr: dict[tuple[int, str], int] = {}
@@ -88,12 +89,41 @@ class MembershipController:
 
         key = (stage_id, replica_id)
         if key in self._attached_remote_replicas:
-            logger.info(
-                "[MembershipController] ignoring register for attached replica stage=%d replica=%d",
-                stage_id,
-                replica_id,
+            attached_addr = next(
+                (addr for addr, attached_key in self._remote_replica_keys_by_input_addr.items() if attached_key == key),
+                None,
             )
-            return
+            if attached_addr is not None and self._is_attached_client_stale(
+                stage_id, attached_addr, self._hub_output_addr(stage_id, attached_addr)
+            ):
+                addr_key = (stage_id, attached_addr)
+                if addr_key in self._replacing_remote_replicas:
+                    return
+                logger.info(
+                    "[MembershipController] retiring stale attached replica before re-register "
+                    "stage=%d replica=%d addr=%s",
+                    stage_id,
+                    replica_id,
+                    attached_addr,
+                )
+                self._replacing_remote_replicas.add(addr_key)
+                try:
+                    await self.handle_unregister(stage_id, attached_addr)
+                finally:
+                    self._replacing_remote_replicas.discard(addr_key)
+                if (
+                    self._shutdown_event.is_set()
+                    or key in self._attached_remote_replicas
+                    or key in self._attaching_remote_replicas
+                ):
+                    return
+            else:
+                logger.info(
+                    "[MembershipController] ignoring register for attached replica stage=%d replica=%d",
+                    stage_id,
+                    replica_id,
+                )
+                return
         if key in self._attaching_remote_replicas:
             logger.info(
                 "[MembershipController] ignoring register while attach is in flight stage=%d replica=%d",
@@ -171,9 +201,45 @@ class MembershipController:
 
         task.add_done_callback(_on_done)
 
+    def _hub_output_addr(self, stage_id: int, input_addr: str) -> str | None:
+        hub = self._hub
+        if hub is None:
+            return None
+        snap = hub.get_replica_list()
+        for rep in snap.replicas:
+            if rep.stage_id == stage_id and rep.input_addr == input_addr and rep.status == ReplicaStatus.UP:
+                out_addr = getattr(rep, "output_addr", None)
+                if isinstance(out_addr, str) and out_addr:
+                    return out_addr
+        return None
+
+    def _is_attached_client_stale(self, stage_id: int, input_addr: str, hub_output_addr: str | None) -> bool:
+        if not hub_output_addr:
+            return False
+        pool = self._pool_for_stage_id(stage_id)
+        if pool is None:
+            return False
+        client = pool.get_client_by_addr(input_addr)
+        if client is None:
+            return False
+        attached_output = StagePool._client_output_addr(client)
+        return bool(attached_output and attached_output != hub_output_addr)
+
+    async def _replace_replica(self, stage_id: int, input_addr: str, replica_id: int) -> None:
+        addr_key = (stage_id, input_addr)
+        if addr_key in self._replacing_remote_replicas:
+            return
+        self._replacing_remote_replicas.add(addr_key)
+        try:
+            await self.handle_unregister(stage_id, input_addr)
+            await self.handle_register(stage_id, replica_id)
+        finally:
+            self._replacing_remote_replicas.discard(addr_key)
+
     async def _watch_replica_list(self) -> None:
-        """Convert hub replica disappearances into unregister actions."""
+        """Convert hub replica disappearances and endpoint changes into actions."""
         last_up: set[tuple[int, str]] = set()
+        last_up_output_addrs: dict[tuple[int, str], str] = {}
         while not self._shutdown_event.is_set():
             try:
                 hub = self._hub
@@ -181,12 +247,28 @@ class MembershipController:
                     return
                 snap = hub.get_replica_list()
                 self._watch_generation += 1
-                current = {(rep.stage_id, rep.input_addr) for rep in snap.replicas if rep.status == ReplicaStatus.UP}
-                attached = {
-                    (stage_id, input_addr)
-                    for input_addr, (stage_id, _replica_id) in self._remote_replica_keys_by_input_addr.items()
+                current_output_addrs: dict[tuple[int, str], str] = {}
+                for rep in snap.replicas:
+                    if rep.status == ReplicaStatus.UP:
+                        out_addr = getattr(rep, "output_addr", "")
+                        current_output_addrs[(rep.stage_id, rep.input_addr)] = (
+                            out_addr if isinstance(out_addr, str) else ""
+                        )
+                current = set(current_output_addrs)
+                attached_by_addr = {
+                    (stage_id, input_addr): replica_id
+                    for input_addr, (stage_id, replica_id) in self._remote_replica_keys_by_input_addr.items()
                 }
-                self._observed_up_attached_addrs.update(attached & current)
+                attached = set(attached_by_addr)
+                stale_attached: list[tuple[int, str, int]] = []
+                for addr_key, replica_id in attached_by_addr.items():
+                    if addr_key not in current_output_addrs:
+                        continue
+                    stage_id, input_addr = addr_key
+                    if self._is_attached_client_stale(stage_id, input_addr, current_output_addrs[addr_key]):
+                        stale_attached.append((stage_id, input_addr, replica_id))
+                stale_attached_addrs = {(stage_id, input_addr) for stage_id, input_addr, _ in stale_attached}
+                self._observed_up_attached_addrs.update((attached & current) - stale_attached_addrs)
                 attaching_stages = {stage_id for stage_id, _replica_id in self._attaching_remote_replicas}
                 for addr_key in current:
                     if addr_key[0] in attaching_stages:
@@ -196,13 +278,30 @@ class MembershipController:
                 # controller-attached client is eligible only after this
                 # attachment has been observed UP at least once.
                 untracked_disappeared = (last_up - current) - attached
+                untracked_replaced = {
+                    addr_key
+                    for addr_key in (last_up & current) - attached
+                    if last_up_output_addrs.get(addr_key)
+                    and current_output_addrs.get(addr_key)
+                    and last_up_output_addrs[addr_key] != current_output_addrs[addr_key]
+                }
                 confirmed_attached_disappeared = self._observed_up_attached_addrs - current
-                for stage_id, addr in untracked_disappeared | confirmed_attached_disappeared:
+                for stage_id, addr in untracked_disappeared | untracked_replaced | confirmed_attached_disappeared:
                     self._spawn_task(
                         self.handle_unregister(stage_id, addr),
                         label=f"unregister-s{stage_id}",
                     )
+                for stage_id, addr, replica_id in stale_attached:
+                    if (stage_id, addr) not in self._replacing_remote_replicas and (
+                        stage_id,
+                        replica_id,
+                    ) not in self._attaching_remote_replicas:
+                        self._spawn_task(
+                            self._replace_replica(stage_id, addr, replica_id),
+                            label=f"replace-s{stage_id}-r{replica_id}",
+                        )
                 last_up = current
+                last_up_output_addrs = current_output_addrs
             except asyncio.CancelledError:
                 raise
             except Exception:
