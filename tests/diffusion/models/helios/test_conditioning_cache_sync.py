@@ -138,6 +138,7 @@ def _fake_pipeline_state():
         num_inference_steps=1,
         guidance_scale_provided=False,
         guidance_scale=5.0,
+        guidance_scale_2=None,
         generator=None,
         seed=0,
         num_outputs_per_prompt=1,
