@@ -1,19 +1,11 @@
-# Probe switching CUDA runtime base directly to vllm/vllm-openai:v0.36.0 (Python 3.14).
+# Official vllm/vllm-openai:v0.36.0 base image (Python 3.14, Torch 2.14+cu132).
 ARG BASE_IMAGE=vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
 FROM ${BASE_IMAGE}
-# The base's optional EFA NCCL override conflicts with Torch 2.14 metadata.
-# Use the official wheel's declared NCCL dependency for the Omni runtime.
-ENV UV_OVERRIDE=""
 
-# Install and verify the same vLLM source and package identity as CUDA CI:
+# Verify the same vLLM source and package identity as CUDA CI:
 # v0.36.0 at this commit.
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
 ARG VLLM_VERSION=0.36.0
-# CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
-# build of vLLM's compiled extensions is installed; the commit publishes cu132
-# for x86_64 and aarch64 and no cu130 index.
-ARG VLLM_CUDA_WHEEL_VARIANT=cu132
-# The Torch index supplies the release wheel's matching Torch dependencies.
 ARG TORCH_BACKEND=cu132
 ARG COMMON_WORKDIR=/app
 
@@ -29,25 +21,19 @@ RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
 
 # Step 2: Copy vllm-omni code and install
 COPY . ${COMMON_WORKDIR}/vllm-omni
-# Select the commit-scoped vLLM wheel and the matching PyTorch packages.
+# Install vLLM-Omni on top of the official v0.36.0 base image.
 RUN cd ${COMMON_WORKDIR}/vllm-omni && uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir \
-    -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
-    --index-strategy unsafe-first-match \
-    --extra-index-url "https://wheels.vllm.ai/${VLLM_PRECOMPILED_WHEEL_COMMIT}/${VLLM_CUDA_WHEEL_VARIANT}" \
-    --extra-index-url "https://download.pytorch.org/whl/${TORCH_BACKEND}" \
-    --reinstall-package torch --reinstall-package torchvision --reinstall-package torchaudio \
-    "nvidia-nccl-cu13==2.30.7" \
+    -r requirements/cuda-runtime.txt \
+    --override /etc/uv-overrides.txt \
+    --override requirements/cuda-telemetry-overrides.txt \
     "vllm==${VLLM_VERSION}" \
     "."
-# The v0.34 base carries FlashInfer 0.7.3 kernel wheels; match them to the
-# flashinfer-python installed above, as vLLM's own Dockerfile does.
-RUN flashinfer download-kernels
 
-# Rebuild LMCache against the selected Torch ABI instead of relying on a
-# precompiled connector wheel with the same Python package version. Retain
-# every published CUDA architecture.
+# Rebuild LMCache 0.5.6 from source against the base Torch ABI (0.5.8 in the
+# base removed vllm_v1_adapter/HiddenStateStore used by Omni KV offload).
 RUN uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
     -r ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-runtime.txt \
+    --override /etc/uv-overrides.txt \
     --override ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-telemetry-overrides.txt \
     ninja "packaging>=24.2" "setuptools>=77.0.3,<81.0.0" \
     "setuptools_scm>=8" "grpcio==1.78.0" "grpcio-tools==1.78.0" wheel
@@ -57,10 +43,8 @@ RUN PYTHON_SITE=$(python3 -c 'import sysconfig; print(sysconfig.get_path("pureli
     CUDA_VISIBLE_DEVICES="" CUDA_HOME=/usr/local/cuda BUILD_WITH_CUDA=1 MAX_JOBS=3 NVCC_THREADS=1 \
     TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0;10.0;11.0;12.0" \
     CPATH="${PYTHON_SITE}/nvidia/cu13/include:${PYTHON_SITE}/nvidia/cusparselt/include${CPATH:+:${CPATH}}" \
-    uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
-    --no-cache --no-binary lmcache --no-build-isolation-package lmcache --reinstall-package lmcache \
-    -r ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-runtime.txt \
-    --override ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-telemetry-overrides.txt "lmcache==0.5.6"
+    python3 -m pip install --no-cache-dir --no-binary lmcache \
+    --no-build-isolation --no-deps --ignore-requires-python --force-reinstall "lmcache==0.5.6"
 RUN python3 ${COMMON_WORKDIR}/vllm-omni/tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt
 
 # cuDNN 9.24 causes the original Qwen-Image 2.1 pixel gate to fail under

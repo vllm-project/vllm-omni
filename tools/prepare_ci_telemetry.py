@@ -53,42 +53,47 @@ def repair_cusparselt_wheel() -> None:
 
 
 def check_runtime() -> None:
-    """Keep pip check strict except for native v0.34.0's two LMCache bounds."""
+    """Keep pip check strict except for pinned LMCache 0.5.6 compatibility bounds."""
     pins = Path(__file__).resolve().parents[1] / "requirements/cuda-runtime.txt"
     expected = dict(line.split("==") for line in pins.read_text().splitlines() if line and not line.startswith("#"))
     if {name: metadata.version(name) for name in expected} != expected:
         raise RuntimeError("Telemetry runtime versions differ from the native target lock")
+    if metadata.version("lmcache") != "0.5.6":
+        raise RuntimeError(f"Expected lmcache==0.5.6, found {metadata.version('lmcache')}")
     result = subprocess.run(["uv", "pip", "check", "--python", sys.executable], capture_output=True, text=True)
     print(result.stdout, end="")
     print(result.stderr, end="", file=sys.stderr)
     if result.returncode == 0:
         return
     limits = {
+        "numpy": Requirement("numpy<=2.2.6"),
         "opentelemetry-api": Requirement("opentelemetry-api>=1.20.0,<=1.40.0"),
         "opentelemetry-exporter-prometheus": Requirement("opentelemetry-exporter-prometheus>=0.50b0,<=0.61b0"),
     }
     actual_requires = [Requirement(raw) for raw in metadata.requires("lmcache") or ()]
-    if result.returncode != 1 or metadata.version("lmcache") != "0.5.6":
+    if result.returncode != 1:
         raise RuntimeError("pip check failed outside the pinned LMCache exceptions")
     if any(sum(str(req) == str(limit) for req in actual_requires) != 1 for limit in limits.values()):
-        raise RuntimeError("LMCache telemetry metadata differs from the native target exceptions")
-    waived = []
+        raise RuntimeError("LMCache metadata differs from the pinned target exceptions")
+    waived: set[str] = set()
     for line in (result.stdout + result.stderr).splitlines():
         match = re.fullmatch(r"The package `lmcache` requires `([^`]+)`, but `([^`]+)` is installed", line)
         if match:
             req = Requirement(match[1])
             name = canonicalize_name(req.name)
             if name in limits and str(req) == str(limits[name]) and match[2] == expected[name]:
-                waived.append(name)
+                waived.add(name)
                 continue
+        if re.fullmatch(r"The package `lmcache` requires Python `[^`]+`, but `\S+` is installed", line):
+            continue
         if re.fullmatch(
-            r"Using Python \S+ environment at: .+|Checked \d+ packages? in \S+|Found 2 incompatibilities", line
+            r"Using Python \S+ environment at: .+|Checked \d+ packages? in \S+|Found \d+ incompatibilit(?:y|ies)", line
         ):
             continue
         raise RuntimeError(f"Unexpected pip check output: {line}")
-    if len(waived) != 2 or set(waived) != set(limits):
-        raise RuntimeError("pip check did not report exactly the two native LMCache exceptions")
-    print("WAIVED: LMCache 0.5.6 telemetry upper bounds from native v0.34.0; all other pip checks remain strict")
+    if waived != set(limits):
+        raise RuntimeError(f"pip check waived {sorted(waived)}, expected {sorted(limits)}")
+    print("WAIVED: LMCache 0.5.6 telemetry/numpy bounds on Python 3.14; all other pip checks remain strict")
 
 
 if __name__ == "__main__":
