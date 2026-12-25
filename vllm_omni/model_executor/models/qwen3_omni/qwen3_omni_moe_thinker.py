@@ -168,8 +168,8 @@ def _ensure_thinker_architecture(config: PretrainedConfig) -> None:
         config.architectures = [_THINKER_ARCHITECTURE]
 
 
-# Eager ViT attention runs one temporal chunk at a time. Frames do not attend
-# to each other, so this matches a single full-video forward. 8192 patches keeps
+# Eager video attention runs one temporal chunk at a time. Frames do not attend
+# to each other, so this matches a single full-video forward. 8192 patches keep
 # the FlashAttention workspace inside the activation headroom left after KV cache
 # (a 60x22x40 video is 52800 patches and does not).
 _MAX_EAGER_VISION_TOKENS = 8192
@@ -272,7 +272,12 @@ class Qwen3Omni_VisionTransformer(_Qwen3Omni_VisionTransformer):
         return chunks
 
     def forward(
-        self, x: torch.Tensor, grid_thw, *, encoder_metadata: dict[str, torch.Tensor] | None = None
+        self,
+        x: torch.Tensor,
+        grid_thw,
+        *,
+        is_image: bool = False,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         # CUDA-graph replay passes metadata for one captured budget. Chunk only
         # the eager path, whose videos are not bounded by that budget.
@@ -284,7 +289,9 @@ class Qwen3Omni_VisionTransformer(_Qwen3Omni_VisionTransformer):
         covered = sum(count for _, count, _, _, _ in chunks)
         if covered != x.shape[0]:
             raise RuntimeError(f"vision grid covers {covered} patches, input has {x.shape[0]}")
-        if len(chunks) <= 1:
+        # cu_seqlens keeps each image independent in a packed forward. A
+        # single-frame video can have the same grid, so use the input modality.
+        if len(chunks) <= 1 or (is_image and covered <= _MAX_EAGER_VISION_TOKENS):
             return self.forward_with_encoder_metadata(x, self.prepare_encoder_metadata(grid_thw))
         outputs = []
         for offset, count, frames, height, width in chunks:
@@ -1175,6 +1182,11 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
 
 
 class Qwen3OmniMoeConditionalGenerationMixin(Qwen2_5OmniConditionalGenerationMixin):
+    def _encode_image_pixels(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor | list[list[int]]
+    ) -> torch.Tensor:
+        return self.visual(pixel_values, grid_thw=grid_thw, is_image=True)
+
     def _process_audio_input(
         self,
         audio_input: Qwen2_5OmniAudioFeatureInputs,

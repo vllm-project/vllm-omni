@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import nn
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
@@ -303,6 +304,43 @@ class _Rotary:
     def get_cos_sin(self, size):
         angles = torch.arange(int(size)).float()[:, None] * torch.tensor([1.0, 0.5])
         return angles.cos(), angles.sin()
+
+
+@pytest.mark.parametrize("budget, expected_rows", [(24, [20]), (20, [20]), (19, [8, 12])])
+def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, expected_rows):
+    model = _thinker()
+    manager = _cpu_manager(model)
+    model.vllm_config = get_current_vllm_config()
+    model.visual.blocks = nn.ModuleList([_FrameMixingBlock(), _FrameMixingBlock()])
+    monkeypatch.setattr(thinker_module, "_MAX_EAGER_VISION_TOKENS", budget)
+    inputs = _images([[1, 2, 4], [1, 6, 2]])
+    pixels, grid = inputs["pixel_values"], inputs["image_grid_thw"]
+    reference = [model.visual(part, row[None]) for part, row in zip(pixels.split([8, 12]), grid, strict=True)]
+    rows = []
+    model.visual.patch_embed.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[0]))
+
+    outputs = model.embed_multimodal(**inputs)
+    assert rows == expected_rows
+    for actual, expected in zip(outputs, reference, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+    # Five merged tokens miss the largest captured budget of four.
+    rows.clear()
+    outputs = manager.execute(inputs)
+    assert manager.graph_misses == 2
+    assert rows == expected_rows[::-1]  # The manager sorts by descending token count.
+    for actual, expected in zip(outputs, reference, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_eager_single_frame_videos_stay_separate():
+    model = _thinker()
+    model.vllm_config = get_current_vllm_config()
+    inputs = _images([[1, 2, 4], [1, 6, 2]])
+    rows = []
+    model.visual.patch_embed.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[0]))
+    model.embed_multimodal(pixel_values_videos=inputs["pixel_values"], video_grid_thw=inputs["image_grid_thw"])
+    assert rows == [8, 12]
 
 
 def test_chunked_eager_video_matches_one_forward(monkeypatch):
