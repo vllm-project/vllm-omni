@@ -219,6 +219,10 @@ class Qwen3OmniMoeForConditionalGeneration(
     )
     packed_modules_mapping = Qwen3OmniMoeThinkerForConditionalGeneration.packed_modules_mapping
 
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        return Qwen3OmniMoeThinkerForConditionalGeneration.get_placeholder_str(modality, i)
+
     def merged_lora_spec(self):
         """Expose merged-LoRA capability derived from upstream SupportsLoRA declarations."""
         from vllm_omni.lora.capability import merged_lora_spec_from_ar_model
