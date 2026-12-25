@@ -37,6 +37,24 @@ class GuardrailViolationError(OmniClientError):
     """Raised when a model guardrail rejects request content."""
 
 
+class WeightUpdateConflictError(OmniClientError):
+    """The request conflicts with another weight update session."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            status_code=HTTPStatus.CONFLICT.value,
+            error_type="WeightUpdateConflictError",
+        )
+
+
+class WeightUpdateUnavailableError(RuntimeError):
+    """The rollout cannot safely serve or publish weights."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE.value
+    error_type = "WeightUpdateUnavailableError"
+
+
 def client_error_metadata(exc: BaseException) -> tuple[int | None, str | None]:
     if isinstance(exc, OmniClientError):
         return exc.status_code, exc.error_type

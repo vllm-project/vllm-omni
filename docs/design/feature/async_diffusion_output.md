@@ -22,7 +22,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 ### HunyuanImage-3.0 (TP4)
 
 | Resolution | Async Off (QPS) | Async On (QPS) | Change |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1024×1024 | 0.4773 | 0.4802 | +0.60% |
 | 768×768 | 0.8370 | 0.8533 | +1.95% |
 
@@ -32,7 +32,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 
 ### Execution Timeline
 
-```
+```text
 Before (synchronous D2H):
 [forward req1] [D2H+SHM pack req1] [forward req2] [D2H+SHM pack req2]
                                  ^^^^^^^^^^^^^^^^ GPU bubble
@@ -45,7 +45,7 @@ After (async D2H):
 
 ### Data Flow
 
-```
+```text
                     ┌─────────────────────────────────────────────────────┐
                     │                 Worker Process                      │
                     │                                                    │
@@ -141,6 +141,13 @@ When `execute_model_batch` returns a `COMPUTE_DONE` with a single `async_output_
 4. **Storage-Aware IPC Packing**:
    `pack_diffusion_output_shm()` evaluates `max(view_bytes, storage_bytes)` against `_SHM_TENSOR_THRESHOLD` (1 MB) to ensure that per-request slices sharing a large batch storage are moved to POSIX shared memory rather than serialized through pickle over the MessageQueue inline buffer.
 
+5. **Streaming RGB chunks**:
+   Step workers and the request-mode `CHUNK_READY` thread can prepare one fresh shared-memory segment ahead of the next large THWC `uint8` RGB NumPy array in a legacy output. The sender still copies the pixels before publishing the handle. The receiver unlinks the name and keeps the mapping alive through the last array or tensor view. The worker never overwrites a published segment.
+
+   On Linux, fresh allocations (including fallback writes) and speculative allocations reserve backing space with `posix_fallocate` before touching pages. Mapping a full tmpfs can succeed and then raise `SIGBUS` on first write. Failed speculative reservations are discarded. If a fresh reservation fails with `ENOSPC`, the synchronous worker propagates the error to the RPC handler before copying. The caller receives a small error reply. Enqueuing the original video batch would risk another write to the same full tmpfs through the result queue's shared-memory ring.
+
+   Borrowing requires at least four times the current array size free in `/dev/shm` after packing. This snapshot controls borrowing and prefetch only. Concurrent workers can exhaust that space. Each worker prepares at most one more segment for a non-final chunk on Linux. A larger chunk needs a fresh reservation. For a smaller chunk the sender truncates the unpublished file to the payload size after its last write, so a short tail cannot pin the whole previous reservation. Stream completion, request drain, step cancellation and shutdown discard unused reservations. A cleanup-only scheduler step can return an empty batch without another RGB payload, so the worker also discards the reservation on that path. The worker records ownership before submitting the preparation and keeps the future reachable through an interrupted wait. If starting the helper fails, the worker cancels unclaimed work or waits for an already running preparation, releases its result and disables further prefetch. Slow readers retain one mapping per borrowed chunk until their last view is released. Typed media and device tensors keep their existing copy and unpack semantics.
+
 ## Model Coverage
 
 ### Currently Supported (request-mode, `step_execution=False`)
@@ -150,7 +157,7 @@ All models running in request-mode (`step_execution=False`, the default) automat
 **Verified models**:
 
 | Model | Type | `supports_request_batch` |
-|---|---|---|
+| --- | --- | --- |
 | **HunyuanImage-3.0** | Image | `False` |
 | **Qwen-Image** | Image | `True` |
 | **LTX-2.3** | Video / Audio | `False` |
@@ -217,7 +224,7 @@ client streaming) needs no extra flag: it is enabled when `step_execution=False`
 (default).
 
 | `step_execution` | Mode | Async Output | Pump Thread | Worker BG Thread |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `False` (default) | request-mode | ✅ enabled | ✅ started | ✅ started |
 | `True` | step-mode | ❌ disabled | ❌ not started | ❌ not started |
 

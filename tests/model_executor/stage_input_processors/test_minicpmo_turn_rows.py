@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from tests.model_executor.stage_input_processors.test_minicpmo_4_5_omni import _output
-from tests.worker_v2.test_omni_ar_model_runner import _async_output
+from tests.worker.test_omni_ar_model_runner import _async_output
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import unpack_handoff_tensor
 from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import llm2tts
 from vllm_omni.outputs.mm_outputs import MultimodalPayload

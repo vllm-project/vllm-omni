@@ -178,7 +178,7 @@ def test_whole_sequence_v2_does_not_use_v1_graph_api(mocker):
 @torch.no_grad()
 def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(gpu_stream_output, channels, graph):
     from vllm_omni.outputs import OmniModelRunnerOutput
-    from vllm_omni.worker_v2.omni_generation_model_runner import (
+    from vllm_omni.worker.omni_generation_model_runner import (
         OmniGenerationAsyncOutput,
         OmniGenerationModelRunner,
         _contains_cuda_tensor,
@@ -244,7 +244,7 @@ def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(gpu_st
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.no_grad()
 def test_owned_input_copy_clamps_entire_ragged_batch():
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
     decoder = make_decoder(device="cuda", channels=2)
     codes = torch.tensor([-1, 1024, 1, -10, 2, 1025, 5000, -2], device="cuda")
@@ -254,7 +254,7 @@ def test_owned_input_copy_clamps_entire_ragged_batch():
         seq_token_counts=[6, 0, 2],
     )
     codes.fill_(-100)
-    cpu = _async_copy_mm(output.multimodal_outputs, 0, pin_memory=True)
+    cpu = _async_copy_mm(output.multimodal_outputs, pin_memory=True)
     torch.accelerator.synchronize()
     expected = torch.tensor([[0.0, 1025.0, 2049.0], [0.0, 2050.0, 4098.0]])
     torch.testing.assert_close(cpu["model_outputs"][0], expected, rtol=0, atol=0)
@@ -304,7 +304,7 @@ def test_mixed_terminal_reset_does_not_reset_live_slot():
 @pytest.mark.parametrize("explicit_copy_stream", [False, True])
 @torch.no_grad()
 def test_output_copy_waits_for_private_codec_stream(explicit_copy_stream):
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
     decoder = make_decoder(device="cuda", channels=1)
     decoder._codec_stream = torch.cuda.Stream()
@@ -323,7 +323,7 @@ def test_output_copy_waits_for_private_codec_stream(explicit_copy_stream):
     # No explicit consumer wait here: the shared copier must honor readiness.
     copy_stream = torch.cuda.Stream()
     with torch.cuda.stream(copy_stream):
-        cpu = _async_copy_mm(payload, 0, copy_stream=copy_stream if explicit_copy_stream else None, pin_memory=True)
+        cpu = _async_copy_mm(payload, copy_stream=copy_stream if explicit_copy_stream else None, pin_memory=True)
     decoder.on_requests_finished(["live"])
     copy_stream.synchronize()
     torch.testing.assert_close(cpu["model_outputs"][0], torch.tensor([2.0, 4.0, 6.0]), rtol=0, atol=0)

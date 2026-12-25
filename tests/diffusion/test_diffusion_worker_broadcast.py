@@ -208,7 +208,7 @@ def test_rank_status_rpc_logs_client_errors_without_traceback(monkeypatch, clien
     worker_proc = WorkerProc.__new__(WorkerProc)
     worker_proc.gpu_id = 0
     worker_proc.result_mq = object()
-    worker_proc.worker = Mock()
+    worker_proc.worker = Mock(rank_vote_methods=())
     worker_proc.worker.execute_method.side_effect = exc
     worker_proc._gather_rpc_rank_statuses = Mock(side_effect=lambda status: [status])
     logger = Mock()
