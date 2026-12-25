@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
 import { Agent, errorOf, parsePoint } from '../../examples/online_serving/realtime_agent_web/agent.mjs';
+import { qwen3Omni } from '../../examples/online_serving/realtime_agent_web/qwen3_omni.mjs';
 import { parseRequest, requestQuestion } from '../../examples/online_serving/realtime_agent_web/request.mjs';
 import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../examples/online_serving/realtime_agent_web/screen.mjs';
 
@@ -15,6 +16,7 @@ beforeEach(() => {
   [sent, notes, ended, calls, restarts] = [[], [], [], 0, 0];
   screen = new Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
+    model: qwen3Omni,
     screen,
     send: (event) => sent.push(event),
     screenshot: () => 'data:image/jpeg;base64,',

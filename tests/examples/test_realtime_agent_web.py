@@ -32,13 +32,13 @@ def test_realtime_agent_web_agent():
 
 
 def test_realtime_agent_web_session_update_is_a_valid_duplex_session():
-    module = (TESTS.parents[1] / "examples/online_serving/realtime_agent_web/agent.mjs").as_uri()
-    script = f"import({json.dumps(module)}).then((m) => console.log(JSON.stringify(m.sessionUpdate('qwen', 16000))))"
+    module = (TESTS.parents[1] / "examples/online_serving/realtime_agent_web/qwen3_omni.mjs").as_uri()
+    script = f"import({json.dumps(module)}).then((m) => console.log(JSON.stringify(m.qwen3Omni.session('qwen', 16000))))"
     result = subprocess.run([_node(), "-e", script], check=True, capture_output=True, text=True, timeout=10)
-    message = json.loads(result.stdout)
-    command = translate_realtime_command(message)
+    session = json.loads(result.stdout)
+    command = translate_realtime_command({"type": "session.update", "session": session})
     config = DuplexSessionConfig.from_realtime(command.patch)
-    assert command.patch == message["session"]
+    assert command.patch == session
     assert config.modalities == ["text"]
     assert config.overlap_policy == "barge_in_on_speech"
     assert config.extra_body["auto_response"] is False

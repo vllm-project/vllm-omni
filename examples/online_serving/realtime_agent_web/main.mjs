@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { Agent, errorOf, sessionUpdate } from './agent.mjs';
-import { parseRequest, requestQuestion } from './request.mjs';
+import { Agent, errorOf } from './agent.mjs';
+import { qwen3Omni } from './qwen3_omni.mjs';
 import { HEIGHT, Screen, WIDTH } from './screen.mjs';
 
 const SAMPLE_RATE = 16_000;
@@ -120,11 +120,13 @@ class Session {
   #burst = 0;
   #question = null;
 
-  constructor(model, help) {
+  constructor(setup, model, help) {
+    this.setup = setup;
     this.model = model;
     this.help = help;
     this.ready = false;
     this.agent = new Agent({
+      model: setup,
       screen,
       help,
       note: (kind, fields) => {
@@ -175,6 +177,7 @@ class Session {
   }
 
   async #askKind(said) {
+    const { Help } = this.setup;
     this.#question?.abort();
     const question = (this.#question = new AbortController());
     const asked = performance.now();
@@ -183,11 +186,11 @@ class Session {
       const response = await fetch(new URL('/v1/chat/completions', this.#url.href.replace(/^ws/, 'http')), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestQuestion(this.model, said, SAMPLE_RATE)),
+        body: JSON.stringify(Help.question(this.model, said, SAMPLE_RATE)),
         signal: AbortSignal.any([question.signal, AbortSignal.timeout(QUESTION_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`the server answered ${response.status}`);
-      answer = parseRequest((await response.json()).choices?.[0]?.message?.content);
+      answer = Help.answer((await response.json()).choices?.[0]?.message?.content);
     } catch (error) {
       answer = { kind: 'unclear', error: error.message };
     }
@@ -240,7 +243,8 @@ class Session {
     this.#url = url;
     const socket = new WebSocket(url);
     this.#socket = socket;
-    socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE)));
+    const opening = { type: 'session.update', session: this.setup.session(this.model, SAMPLE_RATE) };
+    socket.onopen = () => socket.send(JSON.stringify(opening));
     const refused = `${url.host} did not open a session.`;
     setTimeout(() => socket === this.#socket && !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
     socket.onclose = () => socket === this.#socket && this.end(this.ready ? 'The server closed the connection.' : refused);
@@ -262,10 +266,8 @@ class Session {
 
   #begin(capabilities) {
     if (this.#ended) return;
-    if (capabilities.tool_mode !== 'declared' || !capabilities.supports_image_input) {
-      this.end('This model cannot take both screenshots and a click tool.');
-      return;
-    }
+    const refusal = this.setup.refuses(capabilities);
+    if (refusal) return this.end(refusal);
     this.ready = true;
     note('session_ready', { model: this.model, help: this.help });
     if (this.#waiting) this.agent.restarted(() => this.#replay());
@@ -316,7 +318,7 @@ byId('controls').addEventListener('submit', (event) => {
   changedAt = null;
   byId('marker').hidden = true;
   byId('log').replaceChildren();
-  session = new Session(byId('model').value.trim(), byId('help').checked);
+  session = new Session(qwen3Omni, byId('model').value.trim(), byId('help').checked);
   showRunning(true);
   session.open(byId('server').value.trim());
 });

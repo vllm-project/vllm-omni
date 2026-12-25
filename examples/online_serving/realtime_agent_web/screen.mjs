@@ -67,3 +67,8 @@ export class Screen {
     this.squares = squares;
   }
 }
+
+export const count = (clicked, colour) => clicked.filter((hit) => hit === colour).length;
+export const total = (clicked) => `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
+export const colours = (clicked) =>
+  [...new Set(clicked)].map((colour) => `${count(clicked, colour)} ${colour}`).join(', ');

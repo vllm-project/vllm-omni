@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { HEIGHT, WIDTH } from './screen.mjs';
+import { colours, HEIGHT, total, WIDTH } from './screen.mjs';
 
 const RANGE = 1000;
 const REPROMPT_MS = 1000;
 const AFTER_SPEECH_MS = 2000;
 const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
-const ONE_COLOUR = 0.9;
-const A_FEW = 5;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
   input_backpressure: SESSION_FULL,
@@ -18,7 +16,7 @@ const FATAL_ERRORS = {
 };
 
 const COORDINATES = `x and y run from 0 to ${RANGE}, from the top left corner of the screen.`;
-const INSTRUCTIONS =
+export const INSTRUCTIONS =
   'You operate a computer screen for the user. You see the screen as images and you hear the user. ' +
   'When the user asks for a square, click the centre of that square. The squares move after a click. ' +
   'When they have moved, click the requested square at its new place without waiting to be asked again. ' +
@@ -44,6 +42,8 @@ const WAIT_TOOL = {
   parameters: { type: 'object', properties: {} },
 };
 
+export const TOOLS = [CLICK_TOOL, WAIT_TOOL];
+
 const RESULTS = {
   empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
   stale: 'Not applied: the screen changed before this click.',
@@ -53,41 +53,9 @@ const RESULTS = {
   invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
 };
 
-const count = (clicked, colour) => clicked.filter((hit) => hit === colour).length;
-const squares = (clicked) => `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
-const colours = (clicked) => [...new Set(clicked)].map((colour) => `${count(clicked, colour)} ${colour}`).join(', ');
-
-function hitResult(clicked) {
-  return (
-    `You clicked the ${clicked.at(-1)} square. ` +
-    `Since the user last spoke you have clicked ${squares(clicked)}: ${colours(clicked)}.`
-  );
-}
-
-function goOn(clicked) {
-  return (
-    'This conversation goes on from an earlier one. I said the first request you hear before, and since then ' +
-    `you have clicked ${squares(clicked)} for it: ${colours(clicked)}. That request still stands, so go on with it.`
-  );
-}
-
-export function sessionUpdate(model, sampleRate) {
-  return {
-    type: 'session.update',
-    session: {
-      model,
-      modalities: ['text'],
-      instructions: INSTRUCTIONS,
-      tools: [CLICK_TOOL, WAIT_TOOL],
-      temperature: 0,
-      input_audio_format: 'pcm16',
-      sample_rate_hz: sampleRate,
-      turn_detection: { type: 'server_vad' },
-      overlap_policy: 'barge_in_on_speech',
-      extra_body: { auto_response: false },
-    },
-  };
-}
+const hitResult = (clicked) =>
+  `You clicked the ${clicked.at(-1)} square. ` +
+  `Since the user last spoke you have clicked ${total(clicked)}: ${colours(clicked)}.`;
 
 export function errorOf(event) {
   if (typeof event.error === 'string') return { code: event.code, message: event.error };
@@ -107,6 +75,7 @@ export function parsePoint(text) {
   return { x: (pair[0] * WIDTH) / RANGE, y: (pair[1] * HEIGHT) / RANGE };
 }
 
+/** The loop between the user, the screen and a model. `model` says how one model wants its session and its screenshots. */
 export class Agent {
   #timer = null;
   #screenshots = new Map();
@@ -119,20 +88,18 @@ export class Agent {
   #waited = false;
   #fruitless = 0;
   #shownLayout = null;
-  #last = null;
-  #hits = 0;
   #clicked = [];
-  #request = null;
-  #goesOn = false;
+  #help;
+  #opening = null;
   #replayedMs = 0;
   #replayed = false;
-  #restart = false;
   #replay = null;
-  #admittedLayout = null;
-  #responseLayout = null;
+  #admitted = null;
+  #seen = null;
 
-  constructor({ screen, send, screenshot, note, end, restart, help = true }) {
-    Object.assign(this, { screen, send, screenshot, note, end, restart, help });
+  constructor({ model, screen, send, screenshot, note, end, restart, help = true }) {
+    Object.assign(this, { model, screen, send, screenshot, note, end, restart });
+    this.#help = help ? new model.Help() : null;
     this.active = true;
   }
 
@@ -150,7 +117,7 @@ export class Agent {
     this.#replay = null;
     this.#busy = false;
     this.#calls.clear();
-    this.#show(this.#goesOn ? goOn(this.#clicked) : null);
+    this.#show(this.#opening);
     this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
@@ -162,7 +129,7 @@ export class Agent {
   }
 
   understood(request) {
-    this.#request = request;
+    this.#help?.understood(request);
   }
 
   screenMoved() {
@@ -183,11 +150,11 @@ export class Agent {
   #follow(event) {
     switch (event.type) {
       case 'conversation.item.created':
-        this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
+        this.#admitted = this.#screenshots.get(event.item?.id) ?? this.#admitted;
         break;
       case 'input_audio_buffer.speech_started':
         this.#speaking = true;
-        this.#responseLayout = null;
+        this.#seen = null;
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
@@ -195,16 +162,11 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
-        this.#responseLayout = null;
-        if (!this.#replayed) {
-          this.#clicked = [];
-          this.#request = null;
-          this.#hits = 0;
-        }
+        this.#seen = null;
+        if (!this.#replayed) this.#clicked = [];
+        this.#help?.heard({ replayed: this.#replayed });
         this.#waited = false;
         this.#fruitless = 0;
-        this.#restart = false;
-        this.#last = null;
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
         this.#askIn(AFTER_SPEECH_MS);
         break;
@@ -214,8 +176,8 @@ export class Agent {
         this.#askWhenMoved = false;
         this.#busy = true;
         this.#called = false;
-        this.#responseLayout = this.#admittedLayout;
-        this.note('response_started', { layout: this.#responseLayout });
+        this.#seen = this.#admitted;
+        this.note('response_started', { ...this.#seen });
         break;
       case 'response.output_item.done':
         for (const { text, transcript } of event.item?.content ?? []) {
@@ -238,7 +200,7 @@ export class Agent {
     this.#calls.add(item.call_id);
     if (item.name === 'wait') {
       this.#waited = true;
-      this.note('wait');
+      this.note('wait', { call_id: item.call_id, ...this.#seen });
       this.#answer(item, 'ok');
       return;
     }
@@ -248,22 +210,20 @@ export class Agent {
     let colour = null;
     if (!this.active) outcome = 'after_stop';
     else if (this.#speaking) outcome = 'speaking';
-    else if (this.#finished()) outcome = 'finished';
+    else if (this.#help?.finished(this.#clicked)) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
     else if (!point) outcome = 'invalid';
-    else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
+    else if (this.#seen?.layout !== this.screen.layout) outcome = 'stale';
     else {
       colour = this.screen.click(point.x, point.y);
       outcome = colour ? 'hit' : 'empty';
     }
-    this.note('click', { by: 'model', outcome, colour, ...point, layout: this.#responseLayout });
+    this.note('click', { by: 'model', outcome, colour, ...point, call_id: item.call_id, ...this.#seen });
     if (outcome === 'hit') {
       this.#fruitless = 0;
-      this.#hits += 1;
       this.#clicked.push(colour);
     } else if (!['stale', 'speaking'].includes(outcome)) this.#fruitless += 1;
-    if (this.help && outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
-    this.#last = item.arguments;
+    this.#help?.called(outcome, item.arguments);
     this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
   }
 
@@ -285,16 +245,13 @@ export class Agent {
     this.#asked = false;
     this.#busy = false;
     if (!this.#called) this.#fruitless += 1;
-    const goesOn = this.#waited && this.#stillStands();
-    if (this.#speaking) this.#refresh();
-    else if (this.#finished()) this.#pause();
-    else if (goesOn || (this.#restart && !this.#waited)) {
-      this.#goesOn = goesOn;
-      this.#restart = false;
+    if (this.#speaking) return this.#refresh();
+    if (this.#help?.finished(this.#clicked)) return this.#pause();
+    const restart = this.#help?.startsOver({ waited: this.#waited, clicked: this.#clicked });
+    if (restart) {
+      this.#opening = restart.text;
       this.#waited = false;
-      this.#hits = 0;
-      this.#last = null;
-      this.note('restart', { after: goesOn ? 'wait' : 'miss' });
+      this.note('restart', { after: restart.after });
       clearTimeout(this.#timer);
       this.#askWhenMoved = false;
       this.#busy = true;
@@ -305,16 +262,6 @@ export class Agent {
       this.#refresh();
       this.#askIn(REPROMPT_MS);
     }
-  }
-
-  #finished() {
-    const { kind, times = A_FEW } = this.#request ?? {};
-    return kind === 'stop' || (['number', 'a_few'].includes(kind) && this.#clicked.length >= times);
-  }
-
-  #stillStands() {
-    const same = Math.max(...this.#clicked.map((colour) => count(this.#clicked, colour)));
-    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length >= ONE_COLOUR;
   }
 
   #pause() {
@@ -330,8 +277,8 @@ export class Agent {
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
-    if (this.#finished()) return this.#pause();
-    this.#show();
+    if (this.#help?.finished(this.#clicked)) return this.#pause();
+    this.#refresh({ asking: true });
     this.#asked = true;
     this.#called = false;
     this.send({ type: 'response.create' });
@@ -343,27 +290,18 @@ export class Agent {
     }, UNANSWERED_MS);
   }
 
-  #refresh() {
+  #refresh({ asking = false } = {}) {
     const idle = !this.#asked && !this.#busy && !this.screen.moving;
-    if (idle && this.#shownLayout !== this.screen.layout) this.#show();
+    const changed = this.#shownLayout !== this.screen.layout;
+    if (this.model.wantsScreenshot({ asking, idle, changed })) this.#show();
   }
 
   #show(text = null) {
     const id = `screen_${this.#screenshots.size + 1}`;
-    this.#shownLayout = this.screen.layout;
-    this.#screenshots.set(id, this.#shownLayout);
-    this.send({
-      type: 'conversation.item.create',
-      item: {
-        id,
-        type: 'message',
-        role: 'user',
-        content: [
-          { type: 'input_image', image_url: this.screenshot() },
-          ...(text ? [{ type: 'input_text', text }] : []),
-        ],
-      },
-    });
-    this.note('screenshot', { id, layout: this.screen.layout });
+    const { layout } = this.screen;
+    this.#shownLayout = layout;
+    this.#screenshots.set(id, { layout, screenshot: id });
+    this.send(this.model.screenshot(id, this.screenshot(), text));
+    this.note('screenshot', { id, layout });
   }
 }
