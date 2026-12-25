@@ -247,7 +247,7 @@ class DuplexDSparkVerifier:
         offsets = b.cu_num_logits_np
         widths = offsets[1:] - offsets[:-1] - 1
         base = copy(b)
-        base.num_scheduled_tokens = b.num_scheduled_tokens - widths
+        base.num_scheduled_tokens = b.num_scheduled_tokens[: b.num_reqs] - widths
         active = [
             r
             for r in rows
@@ -292,7 +292,13 @@ class DuplexDSparkVerifier:
                 counts[i] = depth + 1
                 meta.output_token_ids[local[i]].append(token)
                 policy._histories[r.request_id][1].append(token)
-                if token not in stops and depth < widths[i] and proposed[pos + 1] == token:
+                # Completing prefill rows can have padded logit slots, never real drafts.
+                if (
+                    not b.is_prefilling_np[i]
+                    and token not in stops
+                    and depth < widths[i]
+                    and proposed[pos + 1] == token
+                ):
                     onward.append(r)
             active = onward
         counts, rejected = get_num_sampled_and_rejected(

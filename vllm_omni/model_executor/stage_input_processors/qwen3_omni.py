@@ -710,7 +710,9 @@ def thinker2talker_async_chunk(
             thinker_emb = thinker_emb[: len(expected)]
         else:
             stream = transfer_manager.request_payload.get(request_id)
-            if chunk_id == 1 and isinstance(stream, dict) and stream.pop(_SAMPLED_TEXT_STREAM, False):
+            # Only the first decode repeats the seed. Keep the sampled-stream
+            # marker so a later recompute emits its sample, not replayed rows.
+            if chunk_id == 1 and isinstance(stream, dict) and stream.get(_SAMPLED_TEXT_STREAM):
                 committed_ids = committed_ids[1:]
                 thinker_emb = thinker_emb[1:]
             # The scheduler or native worker ledger can end a verifier span

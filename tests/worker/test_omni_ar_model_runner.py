@@ -136,11 +136,13 @@ def test_pending_metadata_only_flushes_after_a_real_successful_forward(monkeypat
         return output
 
     monkeypatch.setattr(OmniGPUModelRunner, "execute_model", forward)
+    runner._pending_duplex_draft = (object(),) * 5
     if step == "failed":
         with pytest.raises(RuntimeError, match="forward failed"):
             runner.execute_model(SimpleNamespace())
     else:
         assert runner.execute_model(SimpleNamespace(), dummy_run=step == "dummy") is output
+    assert runner._pending_duplex_draft is None
     if step == "no_hook":
         flush.assert_not_called()
     else:
@@ -386,11 +388,13 @@ def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, 
 
 
 @pytest.mark.parametrize("needs_history", [False, True])
-@pytest.mark.parametrize("include_hidden", [None, False, True])
+@pytest.mark.parametrize(
+    ("include_hidden", "async_scheduling"), [(None, False), (False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("engine_output_type", ["text", "latent"])
 @pytest.mark.cpu
 def test_last_pp_rank_orchestration_and_kv_resolver(
-    monkeypatch, needs_history, include_hidden, engine_output_type
+    monkeypatch, needs_history, include_hidden, async_scheduling, engine_output_type
 ) -> None:
     # Native prompt-logprob preparation otherwise pins memory using CUDA.
     monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
@@ -481,6 +485,7 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     events = []
     if draft_phase:
         runner.model.early_duplex_sample = True
+        runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
         runner.num_speculative_steps = 4
         runner.vllm_config.parallel_config = SimpleNamespace(data_parallel_size=1)
         input_batch.is_prefilling_np = np.array([draft_phase == "prefill"])
@@ -496,7 +501,11 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     if draft_phase:
         events.append("return")
         runner.take_draft_token_ids()
-        assert events == (["return", "draft", "read"] if draft_phase == "prefill" else ["draft", "return", "read"])
+        assert events == (
+            ["return", "draft", "read"]
+            if draft_phase == "prefill" and not async_scheduling
+            else ["draft", "return", "read"]
+        )
         runner.take_draft_token_ids()
         assert events.count("draft") == 1
     assert runner._pending_duplex_draft is None

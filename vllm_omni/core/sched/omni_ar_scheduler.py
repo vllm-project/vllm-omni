@@ -875,8 +875,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     @staticmethod
     def _uses_native_duplex_sampler(request: Request) -> bool:
-        if request.resumable:
-            return True
         payload = getattr(request, "additional_information", None)
         if isinstance(payload, AdditionalInformationPayload):
             entry = payload.entries.get("duplex")
@@ -891,6 +889,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             request is None
             or request.is_finished()
             or request.is_prefill_chunk
+            or request.resumable
             or self._uses_native_duplex_sampler(request)
             or request.sampling_params is None
             or request.sampling_params.sampling_type != SamplingType.GREEDY
@@ -912,21 +911,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         A buffer must be empty or contain exactly num_spec_tokens drafts.
         Clear inconsistent buffers together so the next decode has uniform spans."""
-        config = getattr(self, "vllm_config", None)
-        if self._uses_duplex_verifier() and getattr(
-            getattr(config, "scheduler_config", None), "async_scheduling", True
-        ):
-            filtered = []
-            for request_id, tokens in zip(draft_token_ids.req_ids, draft_token_ids.draft_token_ids):
-                request = self.requests.get(request_id)
-                payload = getattr(request, "additional_information", None)
-                info = deserialize_additional_information(payload) if payload is not None else {}
-                duplex = info.get("duplex")
-                native_duplex = info.get("native_duplex") or (
-                    isinstance(duplex, dict) and duplex.get("data_plane") is True
-                )
-                filtered.append([] if native_duplex else tokens)
-            draft_token_ids = DraftTokenIds(draft_token_ids.req_ids, filtered)
         if getattr(self, "_scheduler_ngram", None) is not None:
             draft_token_ids = DraftTokenIds(
                 draft_token_ids.req_ids,
@@ -1105,8 +1089,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Native duplex needs one logit row per request. On the MRv2
             # scheduler Ngram path, also keep non-greedy requests on the
             # ordinary sampler when they share a step with greedy requests.
-            if self._uses_native_duplex_sampler(request) or (
-                scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY
+            if (
+                request.resumable
+                or self._uses_native_duplex_sampler(request)
+                or (scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY)
             ):
                 draft_limit = 0
                 break

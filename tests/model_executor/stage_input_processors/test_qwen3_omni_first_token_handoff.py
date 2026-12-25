@@ -388,7 +388,14 @@ def test_duplex_verification_skips_only_the_already_published_seed():
     manager = _Manager()
     assert manager.process(_output(PROMPT, sampled=_embed(11)), _request([11])) is not None
     tokens = [11]
-    for span, delta in [([11, 11, 12], [11, 12]), ([13, 14], [13, 14])]:
+    for span, delta in [([11, 11, 12], [11, 12]), ([14, 15], [14, 15])]:
+        # Partial recompute before and after the first verifier span.
+        replay = _output(PROMPT, sampled=_embed(0)[:0])
+        assert manager.process(replay, _request(tokens, history=False)) is None
+        if len(tokens) > 1:
+            tokens.append(13)
+            resumed = manager.process(_output(PROMPT, sampled=_embed(13)), _request(tokens, history=False))
+            assert torch.equal(resumed.embed.decode, _embed(13))
         tokens.extend(delta)
         output = _output(span)
         output.update(meta={"decode_span": True, "committed_token_count": len(span)}, ids={"output": span})

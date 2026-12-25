@@ -254,9 +254,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
                     "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
                 )
+        dedicated = additional_config.get("duplex_dedicated_preparation", False)
+        if not isinstance(dedicated, bool):
+            raise ValueError("duplex_dedicated_preparation must be a boolean")
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
-            dedicated = additional_config.get("duplex_dedicated_preparation") is True
             if has_colocated_npu_duplex_placement(additional_config) or (
                 dedicated and getattr(vllm_config.model_config, "use_v2_model_runner", False)
             ):
@@ -1304,9 +1306,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
             verifier_cls = RejectionSampler
+            if spec.method == "dspark" and self.vllm_config.scheduler_config.async_scheduling:
+                raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
             if current_omni_platform.is_npu() and spec.method == "dspark":
-                if self.vllm_config.scheduler_config.async_scheduling:
-                    raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
                 from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import MiniCPMONPUDSparkRejectionSampler
 
                 verifier_cls = MiniCPMONPUDSparkRejectionSampler

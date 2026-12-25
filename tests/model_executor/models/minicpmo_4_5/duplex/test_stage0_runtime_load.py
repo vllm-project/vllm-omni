@@ -92,4 +92,7 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
     )
     model = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     assert model._colocated_npu_duplex is enabled
+    config.additional_config = {"duplex_dedicated_preparation": 1}
+    with pytest.raises(ValueError, match="duplex_dedicated_preparation"):
+        MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     assert (getattr(model, "early_input_prefetch", None) is helper.prefetch_vision_cpu) is enabled

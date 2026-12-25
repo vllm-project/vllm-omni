@@ -697,7 +697,8 @@ def test_consumed_input_span_rejects_wrong_token_identity():
         thinker2talker_async_chunk(manager, payload, request, new_token_ids=[12])
 
 
-def test_ngram_gpu_ragged_turn_delivers_every_committed_token():
+@pytest.mark.parametrize("recompute", [False, True])
+def test_ngram_gpu_ragged_turn_delivers_every_committed_token(recompute):
     """Draft-free spans with ragged acceptance reach the Talker in order (#5348)."""
     manager = SimpleNamespace(
         put_req_chunk={"r1": 0},
@@ -719,12 +720,21 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token():
         ((16, 95, 96, 97), [17]),
         ((17, 18, 98, 99), [18, 19]),
     ]
+    if recompute:
+        # Replay the prompt before the first decode, then preempt again
+        # after the seed has been consumed. Only the resumed sample is new.
+        steps[2:3] = [((1, 2, 3, 11, 12, 13), [14]), ((14, 15, 94, 95), [15, 16])]
+        steps.insert(1, ((1, 2), []))
     history, position, spoken = [], 0, []
+    finishes = []
     for i, (inputs, delta) in enumerate(steps):
+        if recompute and inputs[0] == 1:
+            position = 0
         history.extend(delta)
         finished = i == len(steps) - 1
         mm = finalize_speculative_payload(
             _prepare(
+                early_sample=recompute,
                 inputs=inputs,
                 samples=(tuple(delta + [-1] * (4 - len(delta))),),
                 positions=tuple(range(position, position + len(inputs))),
@@ -747,10 +757,12 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token():
             num_computed_tokens=position + len(inputs),
         )
         chunk = thinker2talker_async_chunk(manager, payload, request, is_finished=finished, new_token_ids=delta)
-        position += len(inputs) if i == 0 else len(delta)
+        position = 3 + len(history) - 1
         if chunk is None:
-            assert i == 0
+            assert not delta or (i == 0 and not recompute)
             continue
+        if chunk.meta.finished:
+            finishes.append(i)
         manager.put_req_chunk["r1"] += 1
         if chunk.embed.prefill is not None:
             spoken.extend(chunk.embed.prefill[3:].flatten().tolist())
@@ -758,7 +770,8 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token():
             spoken.extend(chunk.embed.decode.flatten().tolist())
     # The final sampled token never enters the Talker prompt.
     assert spoken == [token * 10 for token in history[:-1]]
-    assert manager.put_req_chunk["r1"] == 4
+    assert finishes == [len(steps) - 1]
+    assert manager.put_req_chunk["r1"] == (6 if recompute else 4)
 
 
 @pytest.mark.parametrize("sample", [11, -1])
@@ -770,4 +783,4 @@ def test_duplex_prefill_keeps_prompt_and_only_publishes_valid_sample(sample):
     if sample >= 0:
         assert result["embed.sampled"].tolist() == [[11]]
     else:
-        assert "embed.sampled" not in result
+        assert result["embed.sampled"].shape == (0, 1)

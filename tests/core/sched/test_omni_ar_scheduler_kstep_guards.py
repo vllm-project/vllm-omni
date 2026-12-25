@@ -101,7 +101,7 @@ def test_dspark_mixed_step_drops_drafts_before_booking(monkeypatch, native_first
     order = ["native", "chat"] if native_first else ["chat", "native"]
     scheduler.requests = {
         rid: SimpleNamespace(
-            resumable=False,
+            resumable=rid == "chat",  # Resumable chat still uses the ordinary sampler.
             additional_information=serialize_additional_information(
                 {"duplex": {"data_plane": (rid if mixed else draft_owner) == "native"}}
             ),

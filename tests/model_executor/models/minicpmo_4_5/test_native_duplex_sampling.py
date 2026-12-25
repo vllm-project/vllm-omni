@@ -853,7 +853,9 @@ def test_early_listen_leaves_the_reference_rng_for_the_next_stochastic_step(seed
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
 
 
-@pytest.mark.parametrize("case", ["accept", "reject", "stop", "capture", "decline", "partial_prefill", "mixed_chat"])
+@pytest.mark.parametrize(
+    "case", ["accept", "reject", "stop", "capture", "decline", "partial_prefill", "padded_prefill", "mixed_chat"]
+)
 def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, case):
     import numpy as np
     from vllm.v1.worker.cpu.input_batch import get_num_sampled_and_rejected
@@ -898,6 +900,19 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
     if case == "stop":
         logits[1, CHUNK_EOS] = 100
     verifier = sampling.DuplexDSparkVerifier(policy, None, 2)
+    if case == "padded_prefill":
+        # Stale draft slots may even match the sampled token by chance.
+        expected = target(logits[:1].clone(), batch(0, [])).sampled_token_ids.item()
+        padded = batch(0, [expected, expected])
+        padded.num_scheduled_tokens = np.array([3, 0])
+        padded.is_prefilling_np = [True]
+        padded.num_computed_prefill_tokens_np = [0]
+        padded.prefill_len_np = [1]
+        output = verifier(logits, padded)
+        assert output.sampled_token_ids.tolist() == [[expected, -1, -1]]
+        assert output.num_sampled.item() == 1
+        assert output.num_rejected.item() == 2
+        return
     if case == "mixed_chat":
         from unittest.mock import Mock
 

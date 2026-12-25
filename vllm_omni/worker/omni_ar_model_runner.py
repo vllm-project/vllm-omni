@@ -310,6 +310,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self._pending_duplex_draft = None
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -690,6 +691,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if draft_inputs is not None:
             if (
                 getattr(self.model, "early_duplex_sample", False) is True
+                and not self.vllm_config.scheduler_config.async_scheduling
                 and self.vllm_config.kv_transfer_config is None
                 and self.vllm_config.parallel_config.data_parallel_size == 1
                 and input_batch.is_prefilling_np.any()

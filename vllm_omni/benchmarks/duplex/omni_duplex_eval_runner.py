@@ -912,6 +912,7 @@ async def _pad_silence_until_stopped(
                         for event in reversed(client.events.events)
                         if event.get("type") == "input_audio_buffer.unit_done"
                         and isinstance(event.get("audio_end_us"), int)
+                        and not isinstance(event["audio_end_us"], bool)
                     ),
                     0,
                 )
@@ -923,8 +924,11 @@ async def _pad_silence_until_stopped(
                 if padded >= 2 and completed_units < clip_units + padded - 1:
                     probe_advanced = probe_after_us is not None and completed_us > probe_after_us
                     if not probe_advanced and now - last_progress < _RECEIPT_STALL_S:
-                        await asyncio.sleep(0.05)
-                        continue
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=0.05)
+                        except TimeoutError:
+                            continue
+                        return
                     if probe_after_us is None:
                         logger.warning(
                             "Duplex drain stalled at %d us of receipts after %d sent periods; probing with silence",

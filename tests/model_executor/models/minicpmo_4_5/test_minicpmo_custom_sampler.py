@@ -97,6 +97,10 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
         verifier = verifier.ordinary
     assert verifier == ((expected, base_sampler, spec, device) if expected is not None else None)
     assert rejection_sampler.gather_draft_sampled is original_gather
+    if spec_method == "dspark":
+        model.vllm_config.scheduler_config.async_scheduling = True
+        with pytest.raises(ValueError, match="synchronous Thinker"):
+            omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
 
 
 def test_native_dspark_verifier_masks_only_prefill_placeholders(monkeypatch):

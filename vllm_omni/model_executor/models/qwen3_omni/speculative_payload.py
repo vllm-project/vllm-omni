@@ -117,8 +117,10 @@ def finalize_speculative_payload(multimodal_outputs: dict | None) -> dict | None
     payloads: list[dict | None] = [None] * num_reqs
     for idx, start, end, is_decode in zip(stage["indices"], stage["offsets"], stage["offsets"][1:], decode_rows):
         if not is_decode:
-            if stage.get("early_sample") and 0 <= ids[start].item() < stage["vocab_size"]:
-                payloads[idx] = {"embed.sampled": embeddings[start : start + 1]}
+            if stage.get("early_sample"):
+                # Partial recomputes replay input rows without a new sample.
+                count = int(0 <= ids[start].item() < stage["vocab_size"])
+                payloads[idx] = {"embed.sampled": embeddings[start : start + count]}
             continue
         tokens = ids[start:end]
         valid = (tokens >= 0) & (tokens < stage["vocab_size"])
