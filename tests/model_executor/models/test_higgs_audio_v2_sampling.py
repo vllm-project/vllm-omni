@@ -442,3 +442,61 @@ def test_audio_decode_graph_reuses_capture_storage_after_compaction(mocker):
     batch.num_reqs = 1
     state.stage_decode_feedback(batch)
     assert captured.tolist() == [[5, 6], [0, 0], [0, 0], [0, 0]]
+
+
+@pytest.mark.parametrize("has_history", [False, True])
+def test_audio_decode_runner_dispatch_and_feedback(mocker, has_history):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+
+    state = object.__new__(HiggsAudioV2ModelState)
+    state.model = mocker.Mock(config=_Config())
+    state.model._audio_state = {"a": {"audio_out_ids": torch.tensor([[5], [6]])}} if has_history else {}
+    state.model.embed_audio_codes = lambda codes: codes.T.float()
+    captured = state._audio_buffer = torch.zeros(1, 2)
+    batch = mocker.Mock(
+        has_prefill=False,
+        req_ids=["a"],
+        idx_mapping_np=np.array([0]),
+        num_reqs=1,
+        num_tokens=1,
+        num_tokens_after_padding=1,
+    )
+    runner = mocker.MagicMock(is_encoder_decoder=False, lora_config=None, _exclude_full_graph=False, _kstep_frames=0)
+    runner.model_state.can_replay_decode = state.can_replay_decode
+    runner.model_state.stage_decode_feedback = state.stage_decode_feedback
+    runner.req_states.last_sampled_tokens = torch.tensor([[4]])
+    runner.gather_batch_req_state.return_value = (batch, 1)
+    runner._adjust_dispatch_token_count.return_value = (1, 1)
+    scheduled = SchedulerOutput.make_empty()
+    scheduled.num_scheduled_tokens = {"a": 1}
+    scheduled.total_num_scheduled_tokens = 1
+
+    class StopStepError(Exception):
+        pass
+
+    def dispatch(*, use_eager, **kwargs):
+        assert use_eager is not has_history
+        if use_eager:
+            raise StopStepError
+        return BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1), None
+
+    runner._dispatch_batch_descriptor.side_effect = dispatch
+    runner.prepare_inputs.return_value = batch
+    runner.prepare_attn.return_value = ({}, {})
+    runner._prepare_mm_inputs.return_value = (None, None, None)
+    runner.model_state.prepare_inputs.return_value = {}
+    runner._full_graph_step_output.return_value = None
+    mocker.patch("vllm_omni.worker.omni_model_runner.build_slot_mappings_by_layer", return_value={})
+
+    def replay(desc):
+        assert captured.tolist() == [[5, 6]]
+        raise StopStepError
+
+    runner.cudagraph_manager.run_fullgraph.side_effect = replay
+    with pytest.raises(StopStepError):
+        OmniGPUModelRunner.execute_model(runner, scheduled)
+    assert runner.cudagraph_manager.run_fullgraph.call_count == int(has_history)

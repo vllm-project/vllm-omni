@@ -536,7 +536,17 @@ compilation_config:
   cudagraph_num_of_warmups: 1
 ```
 
-Pass the copy with `--deploy-config`. Use a backend that supports full decode
+Save the edited copy as `higgs_audio_v2_graph.yaml`. The launch script above
+always uses the original YAML, so start the server directly with the copy.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VLLM_USE_DEEP_GEMM=0 VLLM_MOE_USE_DEEP_GEMM=0 \
+  vllm-omni serve bosonai/higgs-audio-v2-generation-3B-base \
+  --deploy-config ./higgs_audio_v2_graph.yaml \
+  --host 0.0.0.0 --port 8094 --trust-remote-code --omni
+```
+
+Use a backend that supports full decode
 graphs on your GPU. Capturing more batch sizes trades startup time and GPU
 memory for coverage. The talker stages the last codec frame for each request
 before replay. Prefill, mixed batches and requests without audio feedback
