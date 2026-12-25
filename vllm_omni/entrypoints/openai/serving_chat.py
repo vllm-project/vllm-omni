@@ -14,6 +14,7 @@ from io import BytesIO
 from typing import Any, Final, cast
 
 import jinja2
+import regex as re
 import torch
 from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
@@ -178,6 +179,8 @@ from vllm_omni.utils.speakers import (
 )
 
 logger = init_logger(__name__)
+
+_IMAGE_DATA_URL_PREFIX = re.compile(r"data:image/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}[;,]", re.ASCII | re.IGNORECASE)
 
 
 async def _identity_async(value: Any) -> Any:
@@ -4687,10 +4690,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         elif item.get("type") == "image_url" or (preserve_image_positions and "image_url" in item):
                             image_url = item.get("image_url")
                             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-                            if isinstance(url, str) and url.startswith("data:image") and "," in url:
+                            if preserve_image_positions:
+                                payload = ""
+                                if isinstance(url, str) and _IMAGE_DATA_URL_PREFIX.match(url):
+                                    payload = url.partition(",")[2]
+                                images.append(payload)
+                            elif isinstance(url, str) and url.startswith("data:image") and "," in url:
                                 images.append(url.partition(",")[2])
-                            elif preserve_image_positions:
-                                images.append("")
                         elif item.get("type") == "video_url":
                             url = item.get("video_url", {}).get("url", "")
                             if isinstance(url, str) and url:

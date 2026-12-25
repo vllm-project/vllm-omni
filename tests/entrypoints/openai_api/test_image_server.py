@@ -1851,8 +1851,8 @@ def _chat_image(url: str) -> dict:
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-def _chat_png(color: str) -> dict:
-    return _chat_image("data:image/png;base64," + encode_image_base64(Image.new("RGB", (2, 2), color)))
+def _chat_png(color: str, *, media_type: str = "image/png") -> dict:
+    return _chat_image(f"data:{media_type};base64," + encode_image_base64(Image.new("RGB", (2, 2), color)))
 
 
 def _post_diffusion_chat(client, messages, *, stream=False):
@@ -1881,6 +1881,25 @@ def test_diffusion_chat_rejects_invalid_reference_by_position(diffusion_chat_cli
     assert response.status_code == 400
     assert "reference image 2" in response.json()["error"]["message"]
     assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("media_type", ["imagex/png", "image", "image/", "image/ ", "image//png"])
+def test_diffusion_chat_rejects_malformed_image_media_type(diffusion_chat_client, media_type):
+    content = [_chat_png("red"), _chat_png("green", media_type=media_type), _chat_png("blue")]
+    response = _post_diffusion_chat(diffusion_chat_client, [{"role": "user", "content": content}])
+
+    assert response.status_code == 400
+    assert "reference image 2" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+def test_diffusion_chat_accepts_mixed_case_image_media_type(diffusion_chat_client):
+    content = [_chat_png("red", media_type="Image/PNG")]
+    response = _post_diffusion_chat(diffusion_chat_client, [{"role": "user", "content": content}])
+
+    assert response.status_code == 200
+    prompt = diffusion_chat_client.app.state.engine_client.captured_prompt
+    assert prompt["multi_modal_data"]["image"].getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_diffusion_chat_rejects_invalid_image_without_falling_back_to_text(diffusion_chat_client):
