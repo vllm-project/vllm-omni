@@ -213,6 +213,35 @@ def test_full_payload_prefers_terminal_codes_unless_cache_is_longer(final_rows: 
     assert tm.code_prompt_token_ids[rid] == []
 
 
+@pytest.mark.parametrize(
+    ("terminal", "use_cache"),
+    [
+        pytest.param([_FRAME[:-1], _FRAME[:-1]], True, id="wrong-width"),
+        pytest.param([_FRAME, [0] * _Q], True, id="zero-shorter"),
+        pytest.param([_FRAME, [0] * _Q, _FRAME[::-1]], False, id="zero-equal"),
+        pytest.param([_FRAME, [-1, *_FRAME[1:]]], True, id="negative-shorter"),
+        pytest.param([_FRAME, [-1, *_FRAME[1:]], _FRAME[::-1]], False, id="negative-equal"),
+    ],
+)
+def test_full_payload_filters_terminal_rows_before_comparing_with_cache(
+    terminal: list[list[int]], use_cache: bool
+) -> None:
+    tm = _tm()
+    rid = "miso-filter"
+    cached = torch.arange(2 * _Q).reshape(2, _Q) + 100
+    tm.code_prompt_token_ids[rid] = cached.tolist()
+
+    payload = talker2mimi_full_payload(
+        tm, {"codes.audio": torch.tensor(terminal)}, _req(rid, finished=True), is_finished=True
+    )
+
+    assert payload is not None
+    expected = cached if use_cache else torch.tensor([_FRAME, _FRAME[::-1]])
+    assert torch.equal(payload.codes.audio, expected.T.contiguous().flatten())
+    assert payload.meta.finished.item()
+    assert tm.code_prompt_token_ids[rid] == []
+
+
 def test_full_payload_reads_nested_frames_on_finish() -> None:
     tm = _tm()
     rid = "req-no-async-nested"
