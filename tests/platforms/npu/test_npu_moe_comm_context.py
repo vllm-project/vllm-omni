@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 pytest.importorskip("vllm_ascend")
 
@@ -74,3 +75,41 @@ def test_diffusion_moe_falls_back_only_for_missing_mc2_mask(monkeypatch, device,
 
     assert ctx.additional_kwargs["moe_comm_type"] is MoECommType[expected]
     assert ctx.additional_kwargs["mc2_mask"] is mask
+
+
+@pytest.mark.parametrize("with_dp", [False, True])
+def test_diffusion_moe_publishes_padding_bounds_once_per_forward(monkeypatch, with_dp):
+    from vllm_omni.platforms.npu.layers.moe import fused_moe
+
+    ctx = SimpleNamespace(additional_kwargs={"max_tokens_across_pcp": None, "max_tokens_across_dp": 0})
+    pcp = SimpleNamespace(world_size=4, cpu_group=object())
+    monkeypatch.setattr(fused_moe._vllm_fc, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(fused_moe.vllm_parallel_state, "_PCP", pcp)
+    monkeypatch.setattr(fused_moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    gathered = []
+
+    def gather(output, count, group):
+        assert group is pcp.cpu_group
+        gathered.append(count)
+        output[:] = [count, count + 1, count, count]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+
+    # Prompt tokens disappear after the first denoising step.
+    for step, tokens in enumerate((11, 7), start=1):
+        fused_moe.reset_fused_moe_forward_context()
+        assert ctx.additional_kwargs.get("max_tokens_across_pcp") is None
+        if with_dp:
+            ctx.dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([tokens, tokens + 2]))
+            assert ctx.additional_kwargs.get("max_tokens_across_dp") == (0 if step == 1 else None)
+        hidden_states = torch.empty(tokens, 8)
+        for _ in range(2):
+            fused_moe._set_max_tokens(ctx, hidden_states)
+        count = (tokens + 2) * 2 if with_dp else tokens
+        assert len(gathered) == step
+        assert gathered[-1] == count
+        assert ctx.max_tokens_across_pcp == ctx.additional_kwargs["max_tokens_across_pcp"] == count + 1
+        if with_dp:
+            assert ctx.max_tokens_across_dp == ctx.additional_kwargs["max_tokens_across_dp"] == tokens + 2
+        else:
+            assert ctx.additional_kwargs["max_tokens_across_dp"] == 0

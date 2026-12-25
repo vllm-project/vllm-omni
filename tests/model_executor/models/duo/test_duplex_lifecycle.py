@@ -150,7 +150,7 @@ def test_mrv2_binds_computed_input_rows_before_buffer_reuse(monkeypatch):
     import torch
 
     from vllm_omni.model_executor.models.duo.model_state import DuoIntentModelState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     state = object.__new__(DuoIntentModelState)
     state.model = SimpleNamespace()
@@ -254,7 +254,7 @@ def test_av_format_rejected_at_model_boundary(overrides):
         plugin.runtime_config_for_update(config, {})
 
 
-@pytest.mark.parametrize("fmt", ["g711_ulaw", "g711_alaw"])
+@pytest.mark.parametrize("fmt", ["g711_ulaw", "g711_alaw", {"type": "audio/pcm", "rate": 24000}])
 @pytest.mark.parametrize("nested_pcm", [False, True])
 @pytest.mark.parametrize("update", [False, True])
 def test_top_level_av_format_rejected_before_format_mapping(fmt, nested_pcm, update):
@@ -269,7 +269,7 @@ def test_top_level_av_format_rejected_before_format_mapping(fmt, nested_pcm, upd
     else:
         config = DuplexSessionConfig.from_realtime(payload)
     assert config.response_format == "pcm"
-    with pytest.raises(DuplexRuntimeConfigError, match="pcm16"):
+    with pytest.raises(DuplexRuntimeConfigError, match="requires"):
         plugin.runtime_config_for_update(config, {})
 
 

@@ -36,8 +36,8 @@ from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_local_depth impo
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.worker.first_audio_sender import supports_in_process_first_audio
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
-from vllm_omni.worker_v2.first_audio_sender import supports_in_process_first_audio
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata

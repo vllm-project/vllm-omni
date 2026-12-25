@@ -17,7 +17,7 @@ class DiffusionModelMetadata:
     # persisted upload through ``extra_args[control_type]["control_path"]``.
     supported_control_upload_types: tuple[str, ...] = ()
     attention_mask_free: bool = False
-    default_attention_backends: tuple[tuple[int | None, str], ...] = ()
+    default_attention_backends: tuple[tuple[int | str | None, str], ...] = ()
     final_output_type: str | None = None
     # Additional generation outputs for the default topology (e.g. Cosmos3
     # can return images even though its default output is video).
@@ -53,9 +53,10 @@ class DiffusionModelMetadata:
     # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
     uses_model_fps_for_video_duration: bool = False
     native_transformer_config_path: str | None = None
+    image_only_references: bool = False
 
-    def default_attention_backend(self, capability_major: int | None) -> str | None:
-        """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
+    def default_attention_backend(self, capability_major: int | str | None) -> str | None:
+        """This model's default attention backend for a CUDA ``capability_major``, platform name, or ``None``."""
         mapping = dict(self.default_attention_backends)
         if capability_major is not None and capability_major in mapping:
             return mapping[capability_major]
@@ -83,7 +84,7 @@ FLUX3_MAX_INPUT_IMAGES = 10
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
-        default_attention_backends=((None, "TORCH_SDPA"),),
+        default_attention_backends=(("npu", "FLASH_ATTN"), (None, "TORCH_SDPA")),
     ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
@@ -182,6 +183,15 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         attention_mask_free=True,
     ),
+    # TaoMate-R1 streams MiniMax-H3 Ref2VA from ordered image references
+    # (<Picture i>); MAX_IMAGE_REFERENCES in taomate_r1/conditioning.py.
+    "TaoMateR1Pipeline": DiffusionModelMetadata(
+        image_only_references=True,
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=9,
+        final_output_type="video",
+        attention_mask_free=True,
+    ),
     "InvokerRenderPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
@@ -251,6 +261,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         additional_output_types=("image",),
     ),
+    "ABotWorldCausalPipeline": DiffusionModelMetadata(final_output_type="video"),
     # World requires causal multi-frame blocks and does not support Video's T2I mode.
     "LingBotWorldCausalDMDPipeline": DiffusionModelMetadata(final_output_type="video"),
     "LongCatVideoAvatarPipeline": DiffusionModelMetadata(final_output_type="video"),

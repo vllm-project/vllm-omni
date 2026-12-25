@@ -16,6 +16,7 @@ import pytest
 from tests.engine.duplex.test_session_runner import (
     LISTEN_TOKEN_ID,
     _fake_encode_audio,
+    _is_silence_unit,
     append_audio,
     close_harness,
     listen_output,
@@ -426,3 +427,103 @@ async def test_without_the_clock_video_frames_are_accepted_as_before() -> None:
         assert "error" not in types(events)
     finally:
         await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("packets", "ends"),
+    [
+        ([8000], [500_000]),
+        ([16_000, 8000], [1_000_000, 1_500_000]),
+        ([4000] * 10, [1_000_000, 2_000_000, 2_500_000]),
+        ([16_001], [1_000_000, 1_000_062]),
+        ([16_000, 15_999], [1_000_000, 1_999_937]),
+    ],
+)
+async def test_wall_clock_receipts_preserve_commit_and_partial_audio(packets, ends):
+    h = await open_harness(extra_body={"unit_receipts": True})
+    try:
+        assert not h.runner.input_clocked
+        assert h.runner._silence_continuation_enabled()
+        for samples in packets:
+            await h.run(append_audio(samples=samples))
+        assert len(h.port.submissions) == len(ends) - 1
+        await h.run(commands.Commit())
+        assert len(h.port.submissions) == len(ends)
+        for end_us in ends:
+            events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+            assert types(events) == ["response.listen", "input_audio_buffer.unit_done"]
+            receipt = events[-1].to_realtime()
+            assert receipt["decision"] == "listen"
+            assert receipt["audio_end_us"] == end_us
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_receipts_keep_continuation_out_of_client_time():
+    h = await open_harness(extra_body={"unit_receipts": True}, stage_count=3)
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+        talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
+        h.deliver(talker, stage_id=1, segment_finished=True)
+        events = await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="hi", tts_is_last_chunk=True, finished=True), stage_id=2
+        )
+        assert types(events)[-1] == "input_audio_buffer.unit_done"
+        assert events[-1].decision == "speak"
+        assert events[-1].audio_end_us == 1_000_000
+        assert len(h.port.submissions) == 2
+        assert h.runner.model_state.continuation_units == 1
+        await h.run(append_audio())
+        for submission in h.port.submissions[1:]:
+            events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+            if _is_silence_unit(submission):
+                assert "input_audio_buffer.unit_done" not in types(events)
+            else:
+                assert events[-1].audio_end_us == 2_000_000
+                break
+        else:
+            pytest.fail("the second client append was never submitted")
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_unit_receipts_do_not_change_wall_clock_submissions_or_events():
+    async def replay(extra_body):
+        h = await open_harness(extra_body=extra_body, stage_count=3, seed=42)
+        try:
+            await h.run(append_audio(samples=8000))
+            await h.run(commands.Commit())
+            request_id = h.stage0_request_id()
+            h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+            talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
+            h.deliver(talker, stage_id=1, segment_finished=True)
+            await h.deliver_and_settle(
+                tts_output(request_id, samples=24000, text="hi", tts_is_last_chunk=True, finished=True), stage_id=2
+            )
+            assert len(h.port.submissions) == 2 and _is_silence_unit(h.port.submissions[1])
+            await h.run(commands.CancelResponse())
+            assert h.port.aborts == [[request_id]]
+            submissions = []
+            for item in h.port.submissions:
+                unit = item.prompt["model_intermediate_buffer"]["duplex"]
+                submissions.append(
+                    (
+                        item.context.stage_id,
+                        item.already_submitted,
+                        unit["seq"],
+                        unit["final"],
+                        unit["payload"]["audio"],
+                    )
+                )
+            ordinary = [e for e in types(h.events) if e != "input_audio_buffer.unit_done"]
+            assert types(h.events).count("input_audio_buffer.unit_done") == int(bool(extra_body))
+            return submissions, ordinary
+        finally:
+            await close_harness(h)
+
+    assert await replay({}) == await replay({"unit_receipts": True})

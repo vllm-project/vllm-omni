@@ -133,8 +133,11 @@ class DuoDuplexPlugin(DuplexModelPlugin):
         if requested_format is not None:
             from vllm_omni.protocol.realtime.formats import parse_realtime_audio_format
 
-            if parse_realtime_audio_format(requested_format)[0] != "pcm16":
+            fmt, rate = parse_realtime_audio_format(requested_format)
+            if fmt != "pcm16":
                 raise DuplexRuntimeConfigError("Realization synchronized AV requires pcm16 at native speed")
+            if rate not in (None, 32000):
+                raise DuplexRuntimeConfigError("Realization AV requires audio.output.format audio/pcm at rate 32000")
         audio = (config.extra_body or {}).get("realtime_audio", {})
         if audio:
             from vllm_omni.protocol.realtime.formats import parse_realtime_audio_format
