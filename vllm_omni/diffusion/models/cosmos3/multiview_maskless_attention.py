@@ -206,13 +206,16 @@ def _nfa_batch_enabled() -> bool:
 def _nfa_fia_enabled() -> bool:
     """Use the inference-specialized fused attention for passes without laser segments.
 
-    ``npu_fused_infer_attention_score`` (TND) measures ~1.43x faster than the
-    batched ``npu_fusion_attention`` on non-laser pass geometry with bitwise-identical
-    output and LSE (std 0 vs the ~0.012 zero-bias noise of TND ``npu_fusion_attention``).
-    Passes carrying laser-eligible segments keep the LASER/BSND path: the LASER
-    kernel is faster than FIA on the big square windows that dominate the und pass.
+    ``npu_fused_infer_attention_score`` (TND, with softmax_lse_flag) measures
+    ~1.43x faster than batched ``npu_fusion_attention`` on non-laser pass
+    geometry: LSE matches the reference (bias ~0) and output stays within bf16
+    tolerance (~5e-4 max). On 7-view 480p/61f/12-step 2-card SP=2 this reduces
+    E2E from 238.7 s to 223.6 s (-6.3%, 17.25 -> 15.58 s/it steady), with
+    unchanged rowStruct quality. Passes carrying laser-eligible segments keep
+    the LASER/BSND path because LASER is faster on the big square windows.
+    Set COSMOS3_NFA_FIA=0 to restore the batched BSND path.
     """
-    return os.environ.get("COSMOS3_NFA_FIA", "0") != "0"
+    return os.environ.get("COSMOS3_NFA_FIA", "1") != "0"
 
 
 def _make_npu_pass_kernel() -> PassKernel:
@@ -263,8 +266,8 @@ def _make_npu_pass_kernel() -> PassKernel:
         )
         if _nfa_fia_enabled() and not has_laser:
             # Inference-specialized fused attention, one packed TND call: rows are
-            # already in pass order so out/lse land in place; output and LSE are
-            # bitwise-identical to the BSND path on this geometry.
+            # already in pass order so out/lse land in place; LSE matches the
+            # BSND path and output stays within bf16 rounding tolerance.
             fia_out, fia_lse = torch_npu.npu_fused_infer_attention_score(
                 q,
                 k,
