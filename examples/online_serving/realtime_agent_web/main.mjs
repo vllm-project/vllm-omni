@@ -25,7 +25,7 @@ const OUTCOMES = {
   speaking: () => 'click not applied, you were speaking',
   finished: () => 'click not applied, your request was finished',
   waiting: () => 'click not applied, the model had chosen to wait',
-  invalid: () => 'click not applied, no valid x and y',
+  invalid: () => 'click not applied, no valid point',
   after_stop: () => 'click not applied, the session had stopped',
 };
 

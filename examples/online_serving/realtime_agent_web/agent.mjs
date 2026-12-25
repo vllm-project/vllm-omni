@@ -27,11 +27,11 @@ export const INSTRUCTIONS =
 const CLICK_TOOL = {
   type: 'function',
   name: 'click',
-  description: `Click the screen at x, y. ${COORDINATES}`,
+  description: `Click the screen at one point, [x, y]. ${COORDINATES}`,
   parameters: {
     type: 'object',
-    properties: { x: { type: 'integer' }, y: { type: 'integer' } },
-    required: ['x', 'y'],
+    properties: { coordinate: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 } },
+    required: ['coordinate'],
   },
 };
 
@@ -51,7 +51,7 @@ const RESULTS = {
   speaking: 'Not applied: the user is speaking.',
   finished: 'Not applied: the request of the user is finished.',
   waiting: 'Not applied: you called wait.',
-  invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
+  invalid: `Not applied: click needs coordinate as [x, y], two numbers from 0 to ${RANGE}.`,
 };
 
 const hitResult = (clicked) =>
@@ -71,8 +71,8 @@ export function parsePoint(text) {
     return null;
   }
   const valid = (value) => Number.isFinite(value) && value >= 0 && value <= RANGE;
-  const pair = Array.isArray(point?.x) && !('y' in point) ? point.x : [point?.x, point?.y];
-  if (pair.length !== 2 || !pair.every(valid)) return null;
+  const pair = point?.coordinate;
+  if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(valid)) return null;
   return { x: (pair[0] * WIDTH) / RANGE, y: (pair[1] * HEIGHT) / RANGE };
 }
 
@@ -224,7 +224,8 @@ export class Agent {
       colour = this.screen.click(point.x, point.y);
       outcome = colour ? 'hit' : 'empty';
     }
-    this.note('click', { by: 'model', outcome, colour, ...point, call_id: item.call_id, ...this.#seen });
+    const wrote = outcome === 'invalid' ? { wrote: item.arguments } : null;
+    this.note('click', { by: 'model', outcome, colour, ...point, ...wrote, call_id: item.call_id, ...this.#seen });
     if (outcome === 'hit') {
       this.#fruitless = 0;
       this.#clicked.push(colour);
