@@ -5330,6 +5330,42 @@ def test_a_request_refused_for_one_latent_source_renews_neither(test_client, moc
     assert all(time.time() - (latents / f"{job}.done").stat().st_mtime < 5 for job in sources)
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_a_model_without_latent_continuation_leaves_continuation_clock_alone(
+    test_client, mocker: MockerFixture, endpoint
+):
+    _mock_encode_video_bytes(mocker)
+    data = {"prompt": "A lighthouse at dusk.", "extra_params": json.dumps({"continuation_clock": "chain"})}
+    assert test_client.post(endpoint, data=data).status_code == 200
+
+
+@pytest.mark.parametrize("clock", ["chain", None, "Window"])
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_an_invalid_continuation_clock_is_refused_before_its_sources_are_renewed(
+    test_client, mocker: MockerFixture, tmp_path, endpoint, clock
+):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents, latent_cache_ttl=60)
+    sources = []
+    for _ in range(2):
+        job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+        _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+        (latents / f"{job}.pt").write_bytes(b"latents")
+        _age(latents / f"{job}.done", 50)
+        sources.append(job)
+    aged = {job: (latents / f"{job}.done").stat().st_mtime for job in sources}
+    held = dict(video_generation_helpers._CONTINUE_INTO_SOURCES)
+    extra = {"continue_from": sources[0], "continue_into": sources[1], "continuation_clock": clock}
+    response = test_client.post(endpoint, data={"prompt": "Continue.", "extra_params": json.dumps(extra)})
+    assert response.status_code == 400
+    assert "MiniMax H3 continuation_clock must be one of global, window" in response.text
+    assert {job: (latents / f"{job}.done").stat().st_mtime for job in sources} == aged
+    assert video_generation_helpers._CONTINUE_INTO_SOURCES == held
+
+
 def test_a_continue_into_source_is_held_from_acceptance_until_the_job_ends(
     test_client, mocker: MockerFixture, monkeypatch, tmp_path
 ):

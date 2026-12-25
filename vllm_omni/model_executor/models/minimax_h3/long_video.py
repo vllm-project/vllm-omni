@@ -32,14 +32,19 @@ CONTINUATION_CLOCK = "continuation_clock"
 CONTINUATION_CLOCKS = ("global", "window")
 
 
-def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> Literal["global", "window"]:
+def check_continuation_clock(extra: Mapping[str, Any]) -> Literal["global", "window"]:
     clock = extra.get(CONTINUATION_CLOCK, "global")
     if clock not in CONTINUATION_CLOCKS:
         raise OmniClientError(f"MiniMax H3 continuation_clock must be one of {', '.join(CONTINUATION_CLOCKS)}")
+    return clock
+
+
+def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> Literal["global", "window"]:
+    clock = check_continuation_clock(extra)
     if clock == "window" and resolve_long_video_mode(extra, task) == "continuation":
         raise OmniClientError(
             "MiniMax H3 continuation_clock=window cannot be combined with long_video_mode=continuation "
-            "(in-request windows)"
+            "(in-request windows, the Ref2VA default for long_video=true)"
         )
     return clock
 

@@ -624,10 +624,12 @@ second=$(curl -s http://localhost:8091/v1/videos \
   guide and the cached chain timeline stay the same. The offset moves the
   target, every audio row, video references, latent guides and frame-indexed
   guides together, so the two clocks differ only in the target's RoPE distance
-  to the text and to static image references. `window` cannot be combined
-  with `long_video_mode=continuation`. A request without `continue_from`
-  already starts at time zero, so there the two clocks give the same
-  positions.
+  to the text and to static image references. `POST /v1/videos` and
+  `POST /v1/videos/sync` refuse any other value with 400. `window` cannot be
+  combined with `long_video_mode=continuation`, the Ref2VA default with
+  `long_video=true`; the worker refuses that with 400. A request without
+  `continue_from` already starts at time zero, so there the two clocks give
+  the same positions.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -670,7 +672,8 @@ second=$(curl -s http://localhost:8091/v1/videos \
       long after its last use, which is its completion or the last request that
       named it as `continue_from` or `continue_into` (accepting such a request
       touches `<id>.done`; a request the API server refuses because one of
-      its ids is unknown, expired or not completed touches neither). An
+      its ids is unknown, expired or not completed, or because its
+      `continuation_clock` is not `global` or `window`, touches neither). An
       expired id is refused as `continue_from` or
       `continue_into` with 400 (`... is unknown, expired or has not
       completed.`) from its deadline on; the video itself stays until `DELETE`

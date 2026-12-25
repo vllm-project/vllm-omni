@@ -94,6 +94,11 @@ def test_invalid_continuation_clocks(extra, match):
         resolve_continuation_clock(extra, "t2va")
 
 
+def test_window_refusal_names_the_ref2va_long_video_default():
+    with pytest.raises(OmniClientError, match="the Ref2VA default for long_video=true"):
+        resolve_continuation_clock({"continuation_clock": "window", "continue_from": "a", "long_video": True}, "ref2va")
+
+
 @pytest.mark.parametrize(
     "task,media,options,match",
     [
