@@ -286,7 +286,12 @@ MINIMAX_H3_FP32_PARAM_NAMES = frozenset(
     }
 )
 MINIMAX_H3_FP32_BUFFER_NAMES = frozenset(
-    {"rope.inv_freq", "final_layer.video_out.coefficients", "final_layer.audio_out.coefficients"}
+    {
+        "rope.inv_freq",
+        "final_layer.video_out.coefficients",
+        "final_layer.audio_out.coefficients",
+        "time_embedder.adaln_t_table",
+    }
 )
 _LOCAL_SP_PREPARE_HOOK = "sp_input---local_sp_prepare"
 
@@ -486,6 +491,43 @@ class MiniMaxH3TimeEmbedder(nn.Module):
         return out
 
 
+class MiniMaxH3CurveTimeEmbedder(nn.Module):
+    """1025-point FP32 timestep curve used by pruned curve-AdaLN checkpoints.
+
+    The curve checkpoint has no 2688-dim time embedder. It interpolates a
+    shared ``[table_size, table_dim]`` table at ``t = 1 - sigma`` and feeds the
+    resulting table_dim-wide row directly to every block's FP32 AdaLN
+    projection.
+    """
+
+    def __init__(
+        self,
+        arch: MiniMaxH3DiTArchConfig,
+        *,
+        prefix: str = "time_embedder",
+    ) -> None:
+        super().__init__()
+        del prefix
+        self.table_size = int(arch.adaln_table_size)
+        self.table_dim = int(arch.adaln_table_dim)
+        if self.table_size < 2 or self.table_dim <= 0:
+            raise ValueError("curve AdaLN requires a table with >=2 rows and positive width")
+        self.register_buffer(
+            "adaln_t_table",
+            torch.empty(self.table_size, self.table_dim, dtype=_FP32_DTYPE),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        table = self.adaln_t_table
+        position = t.float().clamp(0.0, 1.0) * (table.shape[0] - 1)
+        lower = position.floor().long().clamp(max=table.shape[0] - 2)
+        return torch.lerp(
+            table[lower],
+            table[lower + 1],
+            (position - lower).to(table.dtype).unsqueeze(1),
+        )
+
+
 def _sdpa_varlen_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -641,7 +683,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.final_adaln_out_features,
-            quant_config,
+            None if getattr(arch, "adaln_curve", False) else quant_config,
             expand_ratio=2,
             modality_num=1,
             prefix=f"{prefix}.adaln_proj",
@@ -759,6 +801,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         x: torch.Tensor,
         *,
         t_emb: torch.Tensor,
+        timesteps: torch.Tensor | None = None,
         inverse_indices: torch.Tensor,
         pdd_step: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -767,7 +810,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         Apply single-modality shift/scale AdaLN to the final normalized
         activations, cast to fp32, then apply both output heads to all rows.
         """
-        shift, scale = self.adaln_proj(t_emb)
+        shift, scale = self.adaln_proj(t_emb, timesteps=timesteps)
         h = self.norm(x)
         h = indexed_scale_shift_(h, shift, scale, inverse_indices)
         # Preserve full precision through both final output projections.
@@ -1041,6 +1084,13 @@ class MiniMaxH3DiTModel(nn.Module):
             logger.info("MiniMax H3 online AdaLN enabled: projection weights omitted and streamed from checkpoint")
         else:
             offload_adaln = default_offload_adaln if raw_offload_adaln is _unset else raw_offload_adaln
+        if getattr(arch, "adaln_curve", False):
+            # The curve table row is tiny; keep the cache/offload paths off so
+            # the FP32 curve projection is always evaluated directly.
+            enabled = False
+            cache_active = False
+            online_adaln = False
+            offload_adaln = False
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
@@ -1139,9 +1189,10 @@ class MiniMaxH3DiTModel(nn.Module):
             quant_config=quant_config,
             prefix="condition_proj",
         )
-        self.time_embedder = MiniMaxH3TimeEmbedder(
-            arch,
-            prefix="time_embedder",
+        self.time_embedder = (
+            MiniMaxH3CurveTimeEmbedder(arch, prefix="time_embedder")
+            if getattr(arch, "adaln_curve", False)
+            else MiniMaxH3TimeEmbedder(arch, prefix="time_embedder")
         )
         self.rope = MiniMaxH3Rope(arch.rope_inv_freq_len)
         self.token_refiner = MiniMaxH3TokenRefiner(
@@ -1379,7 +1430,16 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         strict_offline = getattr(self, "_strict_offline_loading", False)
+        curve_checkpoint = bool(getattr(self.arch, "adaln_curve", False))
         for name, loaded_weight in weights:
+            if name.endswith(".comfy_quant"):
+                # Quantization metadata, not a parameter. The serialized INT8
+                # method reads it during config discovery instead.
+                continue
+            if name == "adaln_t_table":
+                # The pruned checkpoint stores the curve at the top level; the
+                # module owns it as time_embedder.adaln_t_table.
+                name = "time_embedder.adaln_t_table"
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
             ):
@@ -1447,7 +1507,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.
-                if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
+                # Pruned Comfy checkpoints already store contiguous
+                # [all Q, all K, all V]; reordering them would scramble rows.
+                if curve_checkpoint:
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     loaded_weight = _reorder_grouped_qkv_to_qkv(
@@ -1485,7 +1549,12 @@ class MiniMaxH3DiTModel(nn.Module):
                 ).T.contiguous()
                 weight_loader(param, loaded_weight)
             elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")):
-                if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
+                if curve_checkpoint:
+                    # The pruned checkpoint already stores [gate, up] in one
+                    # tensor, and an int8 weight_scale is [2*FFN, 1]. Load the
+                    # full tensor; the fused ColumnParallelLinear owns it.
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     if loaded_weight.shape[0] % 2:
@@ -2009,6 +2078,7 @@ class MiniMaxH3DiTModel(nn.Module):
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
         inverse_indices = inverse_indices.to(device)
 
+        raw_timesteps = unique_timesteps.view(-1).to(device)
         hidden = decoder_input
         cu_seqlens = cu_seqlens.to(device)
         block_rope = rope_table
@@ -2136,6 +2206,7 @@ class MiniMaxH3DiTModel(nn.Module):
             hidden = block(
                 hidden,
                 t_emb=t_emb,
+                timesteps=raw_timesteps,
                 combined_indices=block_combined,
                 rope_table=block_rope,
                 cu_seqlens=cu_seqlens,
@@ -2168,6 +2239,7 @@ class MiniMaxH3DiTModel(nn.Module):
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
+                timesteps=raw_timesteps,
                 inverse_indices=final_inverse_indices,
                 pdd_step=pdd_step,
             )
@@ -2185,6 +2257,7 @@ class MiniMaxH3DiTModel(nn.Module):
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
+                timesteps=raw_timesteps,
                 inverse_indices=local_inverse_indices,
                 pdd_step=pdd_step,
             )
@@ -2206,6 +2279,7 @@ class MiniMaxH3DiTModel(nn.Module):
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
+                timesteps=raw_timesteps,
                 inverse_indices=local_inverse_indices,
                 pdd_step=pdd_step,
             )

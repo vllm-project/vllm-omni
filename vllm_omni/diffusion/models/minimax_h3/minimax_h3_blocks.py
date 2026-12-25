@@ -157,6 +157,12 @@ class MiniMaxH3DiTArchConfig:
     timestep_input_dim: int = 256
     time_embed_hidden_size: int = 5376
     time_embed_dim: int = 2688
+    # Pruned curve checkpoints replace the dense time embedder and its
+    # 2688->out projection with a shared [table_size, table_dim] FP32 curve
+    # and a small per-block table_dim->out projection.
+    adaln_curve: bool = False
+    adaln_table_size: int = 1025
+    adaln_table_dim: int = 8
     adaln_out_features: int = 18 * 5376
     final_adaln_out_features: int = 2 * 5376
     rope_inv_freq_len: int = 16
@@ -187,6 +193,11 @@ class MiniMaxH3DiTArchConfig:
         if "patch_size" in values:
             values["patch_size"] = tuple(values["patch_size"])
         arch = cls(**values)
+        if arch.adaln_curve:
+            if arch.adaln_table_size < 2:
+                raise ValueError(f"adaln_table_size must be >= 2 for a curve checkpoint, got {arch.adaln_table_size}")
+            if arch.adaln_table_dim <= 0:
+                raise ValueError(f"adaln_table_dim must be positive for a curve checkpoint, got {arch.adaln_table_dim}")
         if type(arch.audio_enabled) is not bool:
             raise ValueError(f"audio_enabled must be a bool, got {arch.audio_enabled!r}")
         if not arch.audio_enabled and arch.pdd_steps is not None:
@@ -768,13 +779,38 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
+        self._curve_mode = bool(getattr(arch, "adaln_curve", False))
+        if self._curve_mode and (quant_config is not None or self._online_checkpoint or self._offload_weights):
+            raise ValueError("curve AdaLN expects unquantized F16/FP32 weights without AdaLN offload")
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
+        self._apply_silu = not self._curve_mode
+        # Optional curve AdaLN LoRA attachments. Buffers (not plain attributes)
+        # so .to(device) moves them with the model.
+        self.register_buffer("_curve_lora_a", None, persistent=False)
+        self.register_buffer("_curve_lora_b", None, persistent=False)
+        self.register_buffer("_curve_lora_egrid", None, persistent=False)
+        self._curve_lora_scale: float = 0.0
+        self.register_buffer("_curve_native_a", None, persistent=False)
+        self.register_buffer("_curve_native_b", None, persistent=False)
+        self.register_buffer("_curve_native_diff_b", None, persistent=False)
+        self._curve_native_scale: float = 0.0
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
-        if self._online_checkpoint:
+        if self._curve_mode:
+            # The pruned checkpoint stores an FP32 [out, table_dim] weight and
+            # evaluates the small projection in FP32; it has no dense time
+            # embedder and no TP sharding need for this matrix.
+            self._offload_weights = False
+            self.linear = nn.Linear(
+                arch.adaln_table_dim,
+                out_features,
+                bias=True,
+                dtype=torch.float32,
+            )
+        elif self._online_checkpoint:
             # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
             self.linear = None
         else:
@@ -790,6 +826,117 @@ class MiniMaxH3AdalnProj(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.linear",
                 )
+
+    def set_curve_lora(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        egrid: torch.Tensor,
+        scale: float = 1.0,
+    ) -> None:
+        """Attach a pruned-base AdaLN LoRA (A [r,2688], B [out,r], egrid [G,2688])."""
+        if a.ndim != 2 or b.ndim != 2 or egrid.ndim != 2:
+            raise ValueError("curve LoRA A/B/egrid must be 2-D")
+        if a.shape[1] != egrid.shape[1] or b.shape[0] != self.linear.out_features:
+            raise ValueError(
+                f"curve LoRA shape mismatch: A{tuple(a.shape)} B{tuple(b.shape)} "
+                f"egrid{tuple(egrid.shape)} out={self.linear.out_features}"
+            )
+        if a.shape[0] != b.shape[1]:
+            raise ValueError(f"curve LoRA rank mismatch: A{tuple(a.shape)} B{tuple(b.shape)}")
+        device = self.linear.weight.device
+        self._curve_lora_a = a.to(device=device, non_blocking=True)
+        self._curve_lora_b = b.to(device=device, non_blocking=True)
+        self._curve_lora_egrid = egrid.to(device=device, non_blocking=True)
+        self._curve_lora_scale = float(scale)
+        if self._adaln_cache is not None:
+            self._adaln_cache.clear()
+
+    def set_curve_lora_native(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        diff_b: torch.Tensor | None = None,
+        scale: float = 1.0,
+    ) -> None:
+        """Attach a curve-native AdaLN LoRA (A [r,table_dim], B [out,r], diff_b [out]).
+
+        ``diff_b`` is the bias delta (bias_eff = bias + diff_b).
+        """
+        if a.ndim != 2 or b.ndim != 2:
+            raise ValueError("curve-native LoRA A/B must be 2-D")
+        if a.shape[1] != self.linear.in_features or b.shape[0] != self.linear.out_features:
+            raise ValueError(
+                f"curve-native LoRA shape mismatch: A{tuple(a.shape)} B{tuple(b.shape)} "
+                f"in={self.linear.in_features} out={self.linear.out_features}"
+            )
+        if a.shape[0] != b.shape[1]:
+            raise ValueError(f"curve-native LoRA rank mismatch: A{tuple(a.shape)} B{tuple(b.shape)}")
+        if diff_b is not None:
+            diff_b = diff_b.reshape(-1)
+            if diff_b.shape[0] != self.linear.out_features:
+                raise ValueError(
+                    f"curve-native diff_b shape mismatch: {tuple(diff_b.shape)} vs out={self.linear.out_features}"
+                )
+        device = self.linear.weight.device
+        self._curve_native_a = a.to(device=device, non_blocking=True)
+        self._curve_native_b = b.to(device=device, non_blocking=True)
+        self._curve_native_diff_b = (
+            None if diff_b is None else diff_b.to(device=device, non_blocking=True)
+        )
+        self._curve_native_scale = float(scale)
+        if self._adaln_cache is not None:
+            self._adaln_cache.clear()
+
+    def _curve_native_delta(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            self._curve_native_a is None
+            or self._curve_native_b is None
+            or self._curve_native_scale == 0.0
+        ):
+            return None
+        a = self._curve_native_a
+        b = self._curve_native_b
+        if a.device != x.device:
+            a = a.to(x.device)
+            b = b.to(x.device)
+            self._curve_native_a = a
+            self._curve_native_b = b
+        low = torch.nn.functional.linear(x.to(a.dtype), a)
+        delta = torch.nn.functional.linear(low, b)
+        if self._curve_native_diff_b is not None:
+            diff_b = self._curve_native_diff_b
+            if diff_b.device != delta.device:
+                diff_b = diff_b.to(delta.device)
+                self._curve_native_diff_b = diff_b
+            delta = delta + diff_b.to(delta.dtype)
+        return delta * self._curve_native_scale
+
+    def _curve_lora_delta(self, timesteps: torch.Tensor) -> torch.Tensor | None:
+        if (
+            self._curve_lora_a is None
+            or self._curve_lora_b is None
+            or self._curve_lora_egrid is None
+            or self._curve_lora_scale == 0.0
+        ):
+            return None
+        table = self._curve_lora_egrid
+        if table.device != timesteps.device:
+            table = table.to(timesteps.device)
+            self._curve_lora_egrid = table
+        if self._curve_lora_a is not None and self._curve_lora_a.device != timesteps.device:
+            self._curve_lora_a = self._curve_lora_a.to(timesteps.device)
+            self._curve_lora_b = self._curve_lora_b.to(timesteps.device)
+        position = timesteps.float().clamp(0.0, 1.0) * (table.shape[0] - 1)
+        lower = position.floor().long().clamp(max=table.shape[0] - 2)
+        rows = torch.lerp(
+            table.index_select(0, lower.reshape(-1)),
+            table.index_select(0, (lower + 1).reshape(-1)),
+            (position - lower).to(table.dtype).reshape(-1, 1),
+        )
+        low = torch.nn.functional.linear(rows.to(self._curve_lora_a.dtype), self._curve_lora_a)
+        delta = torch.nn.functional.linear(low, self._curve_lora_b)
+        return delta * self._curve_lora_scale
 
     def _apply(self, fn, recurse=True):
         self._weight_stager = None
@@ -840,7 +987,17 @@ class MiniMaxH3AdalnProj(nn.Module):
         if stager is not None:
             stager.load()
         try:
-            return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
+            outputs = []
+            for embedding in embeddings:
+                x = nn.functional.silu(embedding) if self._apply_silu else embedding
+                x = x.to(self.linear.weight.dtype)
+                out = self.linear(x)
+                out = out[0] if isinstance(out, tuple) else out
+                native_delta = self._curve_native_delta(x)
+                if native_delta is not None:
+                    out = out + native_delta.to(out.dtype)
+                outputs.append(out)
+            return tuple(outputs)
         finally:
             if stager is not None:
                 stager.offload()
@@ -854,7 +1011,18 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._cache_name, self.linear, embeddings, self._project_many, output_bytes_per_row=output_bytes_per_row
         )
 
-    def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
+    def _project(self, t_emb: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
+        if self._curve_mode:
+            x = t_emb.to(self.linear.weight.dtype)
+            out = self.linear(x)
+            out = out[0] if isinstance(out, tuple) else out
+            native_delta = self._curve_native_delta(x)
+            if native_delta is not None:
+                out = out + native_delta.to(out.dtype)
+            delta = None if timesteps is None else self._curve_lora_delta(timesteps)
+            if delta is not None:
+                out = out + delta.to(out.dtype)
+            return out
         if self._online_checkpoint:
             assert self._adaln_cache is not None
             return self._adaln_cache.lookup_online(self._cache_name, t_emb)
@@ -872,18 +1040,26 @@ class MiniMaxH3AdalnProj(nn.Module):
         )
 
     @torch.compiler.disable
-    def _project_cached(self, t_emb: torch.Tensor) -> torch.Tensor:
+    def _project_cached(self, t_emb: torch.Tensor, timesteps: torch.Tensor | None = None) -> torch.Tensor:
         # Cache decisions, TP hit voting and CPU storage rebinding are host
         # control flow. Keep this small boundary eager while the surrounding
         # norms, attention projections and MLP remain eligible for compilation.
-        return self._project(t_emb)
+        return self._project(t_emb, timesteps)
 
-    def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def forward(
+        self,
+        t_emb: torch.Tensor,
+        timesteps: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
-        use_cache_boundary = self._adaln_cache is not None and (
+        use_cache_boundary = (not self._curve_mode) and self._adaln_cache is not None and (
             self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
         )
-        x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
+        x = (
+            self._project_cached(t_emb, timesteps)
+            if use_cache_boundary
+            else self._project(t_emb, timesteps)
+        )
         m = x.shape[0]
         x = x.view(m * self.modality_num, self.expand_ratio * self.hidden_size)
         return tuple(x.chunk(self.expand_ratio, dim=-1))
@@ -933,7 +1109,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,
-            quant_config,
+            None if getattr(arch, "adaln_curve", False) else quant_config,
             expand_ratio=6,
             modality_num=MINIMAX_H3_ADALN_MODALITY_NUM,
             prefix=f"{prefix}.adaln_proj",
@@ -945,6 +1121,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         x: torch.Tensor,
         *,
         t_emb: torch.Tensor,
+        timesteps: torch.Tensor | None = None,
         combined_indices: torch.Tensor,
         rope_table: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -977,7 +1154,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             shift_mlp,
             scale_mlp,
             gate_mlp,
-        ) = self.adaln_proj(t_emb)
+        ) = self.adaln_proj(t_emb, timesteps=timesteps)
 
         if pending_gate is None:
             residual = x
