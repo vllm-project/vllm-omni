@@ -6,6 +6,7 @@ import base64
 import json
 from collections import Counter
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import aiohttp
 import pytest
@@ -13,10 +14,15 @@ from aiohttp import web
 
 from benchmarks.socialomni import evaluate as entrypoint
 from benchmarks.socialomni import protocol
-from benchmarks.socialomni.client import run_phase
-from benchmarks.socialomni.dataset import SocialOmniLevel1Sample
+from benchmarks.socialomni.client import RequestResult, run_phase
+from benchmarks.socialomni.dataset import SocialOmniLevel1Sample, SocialOmniLevel2Sample
 from benchmarks.socialomni.protocol import (
+    LEVEL2_RESPONSE_MAX_TOKENS,
+    LEVEL2_WHEN_MAX_TOKENS,
+    build_response_prompt,
+    build_when_prompt,
     parse_choice,
+    parse_when,
     request_chat_completion,
 )
 
@@ -27,11 +33,27 @@ def _level1(path: str = "/tmp/video.mp4") -> SocialOmniLevel1Sample:
     return SocialOmniLevel1Sample("one", path, "Who?", ("one", "two", "three", "four"), "A", "speaker_visible")
 
 
+def _level2(index: int = 0) -> SocialOmniLevel2Sample:
+    return SocialOmniLevel2Sample(
+        str(index),
+        "/tmp/video.mp4",
+        3.0,
+        "Alex",
+        "Should Alex speak now?",
+        "What should Alex say?",
+        "NO",
+        "private reference response",
+        "private reference transcript",
+    )
+
+
 def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
     values = {
         "dataset_root": ".",
         "model": "qwen3-omni",
         "base_url": "http://localhost:8000",
+        "level": "level1",
+        "prefix_cache_dir": "cache",
         "mini": False,
         "max_samples": None,
         "max_concurrency": 1,
@@ -40,6 +62,15 @@ def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
     }
     values.update(overrides)
     return entrypoint.SocialOmniEvalConfig(**values)
+
+
+def test_model_prompts_do_not_leak_reference_material() -> None:
+    sample = _level2()
+    when = build_when_prompt(sample)
+    response = build_response_prompt(sample)
+    for secret in (sample.reference_context, sample.reference_response):
+        assert secret not in when
+        assert secret not in response
 
 
 @pytest.mark.parametrize(
@@ -58,6 +89,20 @@ def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
 )
 def test_choice_parser_is_strict(raw: str, expected: str) -> None:
     assert parse_choice(raw, ("A", "B", "C", "D")) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Answer: A", "YES"),
+        ("Answer: B", "NO"),
+        ("YES", "YES"),
+        ("maybe", ""),
+        ("Answer: A or B", ""),
+    ],
+)
+def test_when_parser(raw: str, expected: str) -> None:
+    assert parse_when(raw) == expected
 
 
 @pytest.mark.parametrize("path", ["", "/", "/v1", "/v1/", "/v1/chat/completions", "/v1/chat/completions/"])
@@ -90,11 +135,18 @@ def _completion(text, **extra):
 async def test_complete_protocol_over_http(tmp_path, monkeypatch):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"before-query\x00after-query")
+    prefix = tmp_path / "prefix.mp4"
+    prefix.write_bytes(b"before-query\x00")
+    samples = [
+        replace(_level2(0), gold_when="YES", video_path=str(source)),
+        replace(_level2(1), video_path=str(source)),
+    ]
     seen = []
 
     async def completion(request):
         payload = await request.json()
         seen.append(payload)
+        limit = payload["max_tokens"]
         assert payload["mm_processor_kwargs"] == {"use_audio_in_video": True}
         assert payload["modalities"] == ["text"]
         content = payload["messages"][0]["content"]
@@ -102,18 +154,25 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch):
         video_uri = content[0]["video_url"]["url"]
         media_type, encoded = video_uri.split(",", 1)
         assert media_type == "data:video/mp4;base64"
-        expected = source.read_bytes()
+        expected = source.read_bytes() if limit == 32 else prefix.read_bytes()
         assert base64.b64decode(encoded, validate=True) == expected
         assert "private reference" not in json.dumps(payload)
         assert "videos" not in payload and "use_audio_in_video" not in payload
-        assert content[1]["text"].endswith(
-            "Reply only as Answer: X, where X is A, B, C, or D. Do not include an explanation."
-        )
-        text = "Answer: A"
+        if limit == 32:
+            assert content[1]["text"].endswith(
+                "Reply only as Answer: X, where X is A, B, C, or D. Do not include an explanation."
+            )
+        text = {32: "Answer: A", 8: "Answer: B", 256: "candidate"}[limit]
         return _completion(text, usage={"prompt_tokens": 2, "completion_tokens": 1})
 
+    async def prepared(*args):
+        return prefix
+
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(protocol, "create_video_prefix", prepared)
     monkeypatch.setattr(entrypoint, "load_socialomni_level1_samples", lambda *a, **k: [_level1(str(source))])
+    monkeypatch.setattr(entrypoint, "load_socialomni_level2_samples", lambda *a, **k: samples)
+    monkeypatch.setattr(entrypoint, "SOCIALOMNI_SUBSET_SIZE", 2)
     monkeypatch.setattr(
         entrypoint,
         "inspect_socialomni_dataset",
@@ -125,12 +184,51 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path))
         result = await entrypoint.run_socialomni(
             _config(
+                level="both",
                 base_url=base_url,
                 warmup=0,
             )
         )
     assert result["provenance"]["commit"] is None
-    assert len(seen) == 1
+    assert len(seen) == 4
+    assert "paper_core_200" not in result
+    assert result["first_200"]["selection"] == "source_order_first_200"
+    assert result["first_200"]["sample_count"] == 2
+    assert result["summary"]["elapsed_s"] > 0
+    positive, negative = result["per_sample"]["level2"]
+    assert positive["predicted_when"] == "NO"
+    assert positive["gold_response"] == "candidate"
+    assert negative["gold_response_success"] is None
+    assert result["summary"]["status"] == "complete"
+    assert not result["failures"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_response_makes_level2_incomplete(tmp_path, monkeypatch):
+    prefix = tmp_path / "prefix.mp4"
+    prefix.write_bytes(b"prefix")
+    sample = replace(_level2(0), gold_when="YES", video_path=str(prefix))
+
+    async def prepared(*args):
+        return prefix
+
+    async def completion(request):
+        payload = await request.json()
+        if payload["max_tokens"] == LEVEL2_RESPONSE_MAX_TOKENS:
+            return web.json_response({})
+        assert payload["max_tokens"] == LEVEL2_WHEN_MAX_TOKENS
+        return _completion("Answer: A")
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(protocol, "create_video_prefix", prepared)
+    monkeypatch.setattr(entrypoint, "load_socialomni_level2_samples", lambda *a, **k: [sample])
+    monkeypatch.setattr(entrypoint, "inspect_socialomni_dataset", lambda *a, **k: {})
+    async with _server(completion) as base_url:
+        result = await entrypoint.run_socialomni(_config(level="level2", base_url=base_url, warmup=0))
+    assert result["summary"]["status"] == "incomplete"
+    assert not result["per_sample"]["level2"][0]["gold_response_success"]
+    assert len(result["failures"]) == 1
+    assert "invalid completion response" in result["failures"][0]["error"]
 
 
 @pytest.mark.asyncio
@@ -231,6 +329,45 @@ async def test_phase_warmup_concurrency_order_and_failures(monkeypatch, capsys):
     assert "requests: 3/3, 1 failed" in captured.err
 
 
+@pytest.mark.asyncio
+async def test_prefix_failure_stays_in_denominator_and_response_uses_gold(tmp_path, monkeypatch):
+    samples = [replace(_level2(i), gold_when="YES", video_path=f"/tmp/{i}.mp4") for i in range(2)]
+    prefix = tmp_path / "prefix.mp4"
+    prefix.write_bytes(b"prefix bytes")
+
+    async def prepared(path, *_args):
+        if path.endswith("/0.mp4"):
+            raise RuntimeError("broken media")
+        return prefix
+
+    sent = []
+
+    async def request(session, **kwargs):
+        sent.append(kwargs["request_id"])
+        return RequestResult(
+            request_id=kwargs["request_id"],
+            text="NO" if kwargs["request_id"].endswith(":when") else "candidate",
+            is_success=True,
+        )
+
+    monkeypatch.setattr(protocol, "create_video_prefix", prepared)
+    monkeypatch.setattr(protocol, "request_chat_completion", request)
+    records, requests, _ = await protocol.run_level2_model(
+        samples,
+        model="qwen3-omni",
+        base_url="http://localhost:8000",
+        prefix_cache_dir=tmp_path,
+        max_concurrency=2,
+        timeout_s=5,
+        warmup=0,
+    )
+    assert len(records) == 2
+    assert not records[0]["when_success"] and not records[0]["gold_response_success"]
+    assert requests[0].error == "RuntimeError: broken media"
+    assert records[1]["predicted_when"] == "NO" and records[1]["gold_response"] == "candidate"
+    assert sent == ["1:when", "1:response"]
+
+
 def test_model_payload_embeds_video_bytes(tmp_path):
     video = tmp_path / "video.mp4"
     video.write_bytes(b"\x00\xff\x80video content")
@@ -287,11 +424,8 @@ async def test_invalid_usage_is_request_failure(monkeypatch, field, value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,body", [(401, "secret-token"), (200, "secret-token"), (200, '["secret-token"]')])
-async def test_error_responses_do_not_record_credentials(status, body, monkeypatch):
-    monkeypatch.setenv("TEST_API_KEY", "secret-token")
-
+async def test_error_responses_do_not_record_credentials(status, body):
     async def completion(request):
-        assert request.headers["Authorization"] == "Bearer secret-token"
         return web.Response(status=status, text=body)
 
     async with _server(completion) as base_url:
@@ -301,7 +435,6 @@ async def test_error_responses_do_not_record_credentials(status, body, monkeypat
                 api_url=f"{base_url}/v1/chat/completions",
                 payload={},
                 request_id="credentials",
-                api_key_env="TEST_API_KEY",
                 max_attempts=1,
             )
     assert not result.is_success

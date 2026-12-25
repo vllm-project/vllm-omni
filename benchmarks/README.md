@@ -57,7 +57,8 @@ Accuracy benchmarks for image generation/editing models, adapting external suite
 
 ### [SocialOmni](socialomni/README.md) — Audio-Visual Social Interaction
 
-Evaluate speaker attribution with video and embedded audio through the chat completions endpoint.
+Speaker attribution, turn-entry decisions, and response generation through the
+chat completions endpoint. Level 2 uses video prefixes for both phases.
 
 ### [MammothModa2](mammoth_moda2/README.md) — Startup and Weight Loading
 

@@ -1,7 +1,10 @@
 # vLLM-Omni Benchmark CLI Guide
 
-For speaker attribution with video and embedded audio, use the standalone
+For speaker attribution, turn-entry decisions, and response generation,
+use the standalone
 [SocialOmni benchmark](https://github.com/vllm-project/vllm-omni/tree/main/benchmarks/socialomni).
+It runs separate decision and generation phases through chat
+completions rather than the serving throughput command described below.
 
 The vllm bench command launches the vLLM-Omni benchmark to evaluate the performance of multimodal models.
 

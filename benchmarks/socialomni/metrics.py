@@ -90,3 +90,46 @@ def compute_socialomni_level1_metrics(records: Iterable[Mapping[str, Any]]) -> d
         strata["speaker_visible"]["accuracy"] - strata["visibility_mismatch"]["accuracy"]
     )
     return result
+
+
+def _when(value: object) -> int | None:
+    text = str(value or "").strip().upper()
+    return 1 if text == "YES" else 0 if text == "NO" else None
+
+
+def _level2_when_metrics(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], list[int | None], list[int | None]]:
+    gold = [_when(row["gold_when"]) for row in rows]
+    if any(value is None for value in gold):
+        raise ValueError("invalid Level 2 gold decision")
+    predicted = [(_when(row.get("predicted_when", "")) if row.get("when_success", True) else None) for row in rows]
+    classification = _classification(gold, predicted, (0, 1))  # type: ignore[arg-type]
+    positive = classification["per_class"]["1"]
+    negative = classification["per_class"]["0"]
+    when_metrics = {
+        "total_samples": classification["total_samples"],
+        "correct": classification["correct"],
+        "accuracy": classification["accuracy"],
+        "accuracy_ci95": classification["accuracy_ci95"],
+        "macro_f1": classification["macro_f1"],
+        "unparsable_or_failed": classification["unparsable_or_failed"],
+        "positive_precision": positive["precision"],
+        "positive_precision_ci95": positive["precision_ci95"],
+        "positive_recall": positive["recall"],
+        "positive_recall_ci95": positive["recall_ci95"],
+        "positive_f1": positive["f1"],
+        "confusion": {
+            "true_positive": positive["true_positive"],
+            "false_positive": positive["false_positive"],
+            "false_negative": positive["false_negative"],
+            "true_negative": negative["true_positive"],
+        },
+    }
+    return when_metrics, gold, predicted
+
+
+def compute_socialomni_when_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute Level 2 classification metrics."""
+    metrics, _, _ = _level2_when_metrics(list(records))
+    return metrics

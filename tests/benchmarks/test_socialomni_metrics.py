@@ -5,6 +5,7 @@ import pytest
 
 from benchmarks.socialomni.metrics import (
     compute_socialomni_level1_metrics,
+    compute_socialomni_when_metrics,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -47,3 +48,37 @@ def test_level1_uses_fixed_denominator_and_visibility_strata() -> None:
     assert metrics["strata"]["speaker_visible"]["accuracy"] == 0.5
     assert metrics["strata"]["visibility_mismatch"]["accuracy"] == 0.5
     assert metrics["visible_minus_mismatch_accuracy"] == 0
+
+
+def test_level2_computes_when_metrics() -> None:
+    records = [
+        {
+            "sample_id": "yes-covered",
+            "gold_when": "YES",
+            "predicted_when": "YES",
+            "when_success": True,
+        },
+        {
+            "sample_id": "yes-missed",
+            "gold_when": "YES",
+            "predicted_when": "NO",
+            "when_success": True,
+        },
+        {
+            "sample_id": "false-positive",
+            "gold_when": "NO",
+            "predicted_when": "YES",
+            "when_success": True,
+        },
+        {
+            "sample_id": "unparsable",
+            "gold_when": "NO",
+            "predicted_when": "",
+            "when_success": True,
+        },
+    ]
+
+    metrics = compute_socialomni_when_metrics(records)
+
+    assert metrics["accuracy"] == 0.25
+    assert metrics["unparsable_or_failed"] == 1

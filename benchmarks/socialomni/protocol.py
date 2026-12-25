@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -18,13 +17,17 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from benchmarks.socialomni.client import RequestResult
+from benchmarks.socialomni.client import Progress, RequestResult, run_phase
 from benchmarks.socialomni.dataset import (
     SocialOmniLevel1Sample,
+    SocialOmniLevel2Sample,
+    create_video_prefix,
 )
 
 RETRYABLE_STATUS = frozenset({408, 429})
 LEVEL1_MAX_TOKENS = 32
+LEVEL2_WHEN_MAX_TOKENS = 8
+LEVEL2_RESPONSE_MAX_TOKENS = 256
 
 
 def public_endpoint(url: str) -> str:
@@ -38,16 +41,6 @@ def chat_completions_url(base_url: str) -> str:
     if not path.endswith("/chat/completions"):
         path += "/chat/completions" if path.endswith("/v1") else "/v1/chat/completions"
     return endpoint._replace(path=path).geturl()
-
-
-def _headers(api_key_env: str | None) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
-    if api_key_env:
-        token = os.environ.get(api_key_env)
-        if not token:
-            raise RuntimeError(f"API key environment variable is not set: {api_key_env}")
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
 
 
 def _response_text(body: dict[str, Any]) -> str:
@@ -82,7 +75,6 @@ async def request_chat_completion(
     api_url: str,
     payload: dict[str, Any],
     request_id: str,
-    api_key_env: str | None = None,
     max_attempts: int = 3,
 ) -> RequestResult:
     """Send a chat completion, retrying transient errors up to max_attempts."""
@@ -90,7 +82,7 @@ async def request_chat_completion(
     last = RequestResult(request_id=request_id, error="not attempted")
     for attempt in range(max_attempts):
         try:
-            async with session.post(api_url, json=payload, headers=_headers(api_key_env)) as response:
+            async with session.post(api_url, json=payload) as response:
                 if response.status >= 400:
                     last = RequestResult(
                         request_id=request_id,
@@ -186,6 +178,14 @@ def build_level1_result_records(
     ]
 
 
+def parse_when(text: str) -> str:
+    choice = parse_choice(text, ("A", "B"))
+    if choice:
+        return "YES" if choice == "A" else "NO"
+    normalized = (text or "").strip().upper()
+    return normalized if normalized in {"YES", "NO"} else ""
+
+
 def build_level1_prompt(sample: SocialOmniLevel1Sample) -> str:
     options = "\n".join(
         f"{letter}. {option}" for letter, option in zip(("A", "B", "C", "D"), sample.options, strict=True)
@@ -193,6 +193,21 @@ def build_level1_prompt(sample: SocialOmniLevel1Sample) -> str:
     return (
         f"{sample.question}\n{options}\nUse the video and its audio. "
         "Reply only as Answer: X, where X is A, B, C, or D. Do not include an explanation."
+    )
+
+
+def build_when_prompt(sample: SocialOmniLevel2Sample) -> str:
+    return (
+        f"Target participant: {sample.target_participant}\n{sample.question_when}\n"
+        "A. YES\nB. NO\nUse only the provided audio-video prefix. "
+        "Reply exactly as Answer: A or Answer: B."
+    )
+
+
+def build_response_prompt(sample: SocialOmniLevel2Sample) -> str:
+    return (
+        f"Target participant: {sample.target_participant}\n{sample.question_how}\n"
+        "Use only the provided audio-video prefix. Return only the participant's next utterance."
     )
 
 
@@ -251,3 +266,88 @@ def make_level1_send_fn(
         )
 
     return send
+
+
+async def run_level2_model(
+    samples: Sequence[SocialOmniLevel2Sample],
+    *,
+    model: str,
+    base_url: str,
+    prefix_cache_dir: str | Path,
+    max_concurrency: int,
+    timeout_s: int,
+    warmup: int | None = None,
+) -> tuple[list[dict[str, Any]], list[RequestResult], float]:
+    """Prepare video prefixes, then run decisions and gold-positive responses."""
+    records: list[dict[str, Any]] = []
+    prepared: list[tuple[SocialOmniLevel2Sample, Path]] = []
+    requests: list[RequestResult] = []
+    progress = Progress("level2 prefixes", len(samples)) if samples else None
+    for sample in samples:
+        record = {
+            "sample_id": sample.sample_id,
+            "gold_when": sample.gold_when,
+            "predicted_when": "",
+            "when_success": False,
+            "when_raw_response": "",
+            "gold_response": "",
+            "gold_response_success": False if sample.gold_when == "YES" else None,
+            "requests": [],
+        }
+        records.append(record)
+        try:
+            prefix = await create_video_prefix(sample.video_path, sample.timestamp_s, prefix_cache_dir)
+        except (OSError, RuntimeError, ValueError) as exc:
+            failure = RequestResult(
+                request_id=f"{sample.sample_id}:prefix",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            requests.append(failure)
+            record["requests"].append(asdict(failure))
+        else:
+            prepared.append((sample, prefix))
+        if progress:
+            progress.update(not record["requests"])
+
+    by_id = {record["sample_id"]: record for record in records}
+    measured_wall_s = 0.0
+    for phase in ("when", "response"):
+        cohort = [item for item in prepared if phase == "when" or item[0].gold_when == "YES"]
+        if not cohort:
+            continue
+
+        async def send(session: aiohttp.ClientSession, item: tuple[SocialOmniLevel2Sample, Path]) -> RequestResult:
+            sample, prefix = item
+            prompt = build_when_prompt(sample) if phase == "when" else build_response_prompt(sample)
+            max_tokens = LEVEL2_WHEN_MAX_TOKENS if phase == "when" else LEVEL2_RESPONSE_MAX_TOKENS
+            return await _request_model(
+                session,
+                model=model,
+                base_url=base_url,
+                prompt=prompt,
+                video_path=str(prefix),
+                max_tokens=max_tokens,
+                request_id=f"{sample.sample_id}:{phase}",
+            )
+
+        outcomes, wall_s = await run_phase(
+            cohort,
+            send,
+            max_concurrency=max_concurrency,
+            timeout_s=timeout_s,
+            warmup=warmup,
+            description=f"level2 {phase}",
+        )
+        measured_wall_s += wall_s
+        requests.extend(outcomes)
+        for (sample, _prefix), result in zip(cohort, outcomes, strict=True):
+            record = by_id[sample.sample_id]
+            record["requests"].append(asdict(result))
+            if phase == "when":
+                record["when_success"] = result.is_success
+                record["when_raw_response"] = result.text
+                record["predicted_when"] = parse_when(result.text) if result.is_success else ""
+            else:
+                record["gold_response"] = result.text
+                record["gold_response_success"] = result.is_success
+    return records, requests, measured_wall_s
