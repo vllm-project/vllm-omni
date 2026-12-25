@@ -1,8 +1,12 @@
 # Vidu S3 Avatar Mini streaming on eight Ascend NPUs
 
-> Experimental: this profile has not yet been validated end to end on the
-> current branch. Treat its output and real-time factor as unverified until a
-> clean 721-frame playable run is recorded.
+> Experimental: validated on eight Ascend 910B2C NPUs (64 GiB each, 721
+> frames at 24 FPS, seed 42). Measured warm medians: 576 × 1024 achieves
+> realtime at 31.83 FPS (RTF 0.7539, first A/V 1.073 s, gap p95 402.6 ms);
+> 768 × 1376 is non-realtime at 17.84 FPS (RTF 1.3454, first A/V 1.575 s).
+> This profile runs with `step_execution: false`, so playback feedback and
+> mid-stream prompt updates are not supported. Audio PCM matches Ulysses 8,
+> while decoded video is non-pixel-identical vs Ulysses 8 due to 4+4 sharding.
 
 ## Hardware and operating mode
 
@@ -74,11 +78,9 @@ ffprobe -v error -count_frames -show_streams avatar.mp4
 
 For the official portrait, backbone preset `384` produces a 576 × 1024
 clip and `512` produces a 768 × 1376 clip. The deployment reserves 256 MiB for decoded
-media in flight. At preset `512`, the first two windows together need about
-76 MiB. Admission accounts for at least two windows and one additional
-window beyond the requested playback lead, capped by the clip length.
-An explicit `streaming_pacing.max_output_bytes` overrides the deployment
-budget. Increase it for longer playback leads or reduce the lead.
+media in flight. Admission checks the fixed budget for two in-flight windows
+(about 76 MiB at preset `512`, capped by the clip length).
+An explicit `streaming_pacing.max_output_bytes` overrides the deployment budget.
 Send `session.stop` to stop an active request.
 The workers check for cancellation before each window. For warm measurements,
 send one request before counting subsequent requests. Divide the wall time

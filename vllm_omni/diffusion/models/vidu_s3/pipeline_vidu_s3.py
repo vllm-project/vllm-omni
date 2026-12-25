@@ -1820,16 +1820,14 @@ def build_payload(
         if stage_parallel:
             w, h = canvas_size(RESOLUTION_PRESETS[resolution], aspect)
             frames_per_window = 4 * BODY_FRAMES
-            lead_frames = math.ceil((sp.streaming_buffer_seconds or 0) * VIDEO_FPS)
-            windows = max(2, math.ceil(lead_frames / frames_per_window) + 1)
-            frames = min(num_frames, windows * frames_per_window + 1)
+            frames = min(num_frames, 2 * frames_per_window + 1)
             bytes_per_frame = (2 * w) * (2 * h) * 3 + SAMPLES_PER_FRAME * 2 * torch.float32.itemsize
             required = frames * bytes_per_frame
             if required > sp.streaming_max_output_bytes:
                 raise OmniClientError(
                     f"Vidu S3 in-flight windows require {required} bytes for {frames} frames, "
                     f"exceeding streaming_max_output_bytes={sp.streaming_max_output_bytes}. "
-                    "Reduce the resolution or playback lead, or increase the output budget."
+                    "Reduce the resolution or increase the output budget."
                 )
         if extra.get("audio_path"):
             audio_input = {"audio_path": str(Path(extra["audio_path"]).resolve())}

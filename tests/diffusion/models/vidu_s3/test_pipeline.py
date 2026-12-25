@@ -684,7 +684,6 @@ def test_ascend_avatar_checks_in_flight_window_budget(tmp_path):
     with pytest.raises(OmniClientError, match="in-flight windows"):
         build_payload(request, "avatar", stage_parallel=True)
 
-    sp.streaming_buffer_seconds = 1.0
     sp.streaming_max_output_bytes = 256 * 1024**2
     assert build_payload(request, "avatar", stage_parallel=True)["resolution"] == "512"
     stream = RequestStreamState(max_output_bytes=sp.streaming_max_output_bytes, output_ack=True)
@@ -695,7 +694,7 @@ def test_ascend_avatar_checks_in_flight_window_budget(tmp_path):
         action, _ = stream.accept_chunk("req", index, output, None, str(index))
         assert action == "emit"
     assert 64 * 1024**2 < stream.in_flight_bytes <= sp.streaming_max_output_bytes
-    sp.streaming_buffer_seconds = 5.0
+    sp.streaming_max_output_bytes = 64 * 1024**2
     with pytest.raises(OmniClientError, match="in-flight windows"):
         build_payload(request, "avatar", stage_parallel=True)
 
