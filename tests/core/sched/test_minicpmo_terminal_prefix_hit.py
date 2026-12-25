@@ -443,3 +443,32 @@ def test_running_prefix_cache_reset_keeps_the_final_row(prefix_caching, stale_fi
     assert list(a.output_token_ids) == [111, FINAL]
     assert not scheduler.requests and not scheduler._minicpmo45_terminal_rows
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+
+
+@pytest.mark.parametrize("peer", [False, True])
+def test_full_prefill_preference_is_local_to_one_lookup(peer):
+    scheduler = _scheduler(prefix_caching=True)
+    short = PROMPT[: BLOCK + 2]
+    scheduler.prefer_full_prefill = lambda size: size == len(short)
+
+    def finish(step):
+        _deliver(scheduler, step, _booked(scheduler, step), {rid: [FINAL] for rid in step.num_scheduled_tokens})
+        terminal = scheduler.schedule()
+        spans = _booked(scheduler, terminal)
+        _deliver(scheduler, terminal, spans, {rid: [DRAFT_ID] for rid in spans})
+        assert not scheduler.requests
+
+    scheduler.add_request(_request("prime", short, 1))
+    finish(scheduler.schedule())
+
+    request = _request("repeat", short, 1)
+    scheduler.add_request(request)
+    if peer:
+        scheduler.add_request(_request("peer", short, 1))
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == ({"repeat": 2, "peer": 2} if peer else {"repeat": len(short)})
+    assert request.prefix_cache_hit_limit is None
+    finish(step)
+
+    scheduler.add_request(_request("longer", PROMPT, 1))
+    assert scheduler.schedule().num_scheduled_tokens == {"longer": len(PROMPT) - BLOCK}

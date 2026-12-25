@@ -231,3 +231,59 @@ def test_thinker_sets_yarn_offset_above_native_context(monkeypatch):
     )
 
     assert offsets.tolist() == [0, MINICPMO_NATIVE_ROPE_CONTEXT]
+
+
+@pytest.mark.parametrize(
+    ("size", "passed", "disabled", "expected"),
+    [
+        (129, {129}, False, False),
+        (130, {130}, False, True),
+        (140, {140, 12}, False, False),
+        (160, {160}, False, True),
+        (140, {141}, False, False),
+        (140, {140}, True, False),
+        (258, {258}, False, False),
+    ],
+)
+def test_prefer_full_prefill_only_for_qualified_single_page_hits(size, passed, disabled, expected):
+    from vllm_omni.platforms.npu.models.minicpmo_worker import MiniCPMONPUARWorker
+
+    worker = object.__new__(MiniCPMONPUARWorker)
+    worker.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
+    worker.model_runner = SimpleNamespace(_exact_prefill_passed=passed, _exact_prefill_disabled=disabled)
+    assert worker._prefer_full_prefill(size) is expected
+
+
+@pytest.mark.parametrize(("cache_enabled", "prefer_graph"), [(False, True), (True, False), (True, True)])
+def test_turn_warmup_stops_at_first_unqualified_length(monkeypatch, cache_enabled, prefer_graph):
+    from vllm_omni.platforms.npu.models.minicpmo_worker import MiniCPMONPUARWorker
+    from vllm_omni.platforms.npu.worker.npu_ar_worker import NPUARWorker
+    from vllm_omni.worker import triton_attention_warmup
+
+    worker = object.__new__(MiniCPMONPUARWorker)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="turn", enforce_eager=False),
+        cache_config=SimpleNamespace(enable_prefix_caching=cache_enabled, block_size=128),
+        additional_config={"minicpmo_prefer_prefill_graph": prefer_graph},
+        parallel_config=SimpleNamespace(world_size=1),
+    )
+    worker.model_runner = SimpleNamespace(
+        _scheduler_ngram=True, max_num_tokens=8192, max_model_len=40960, lora_config=None, _exact_prefill_passed=set()
+    )
+    calls = []
+
+    def warmup(worker, size):
+        calls.append(size)
+        if size < 131:
+            worker.model_runner._exact_prefill_passed.add(size)
+
+    monkeypatch.setattr(NPUARWorker, "compile_or_warm_up_model", lambda self: 42)
+    monkeypatch.setattr(triton_attention_warmup, "_run_lone_prefill", warmup)
+    assert worker.compile_or_warm_up_model() == 42
+    if cache_enabled and prefer_graph:
+        assert calls == [128, 129, 130, 131]
+        assert worker.prefer_full_prefill(130)
+        assert not worker.prefer_full_prefill(131)
+    else:
+        assert not calls
+        assert getattr(worker, "prefer_full_prefill", None) is None

@@ -184,6 +184,8 @@ class StageEngineCoreProc(EngineCoreProc):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            if hasattr(self.scheduler, "prefer_full_prefill"):
+                self.scheduler.prefer_full_prefill = getattr(worker, "prefer_full_prefill", None)
             input_ready = getattr(model, "input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready

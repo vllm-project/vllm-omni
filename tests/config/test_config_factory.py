@@ -2605,6 +2605,10 @@ stages:
         stages = merge_pipeline_deploy(resolve_pipeline_config(deploy.pipeline), deploy)
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (not disable_prefix_cache)
+        if platform == "npu":
+            config = stages[0].yaml_engine_args["additional_config"]
+            assert config["minicpmo_prefer_prefill_graph"] is True
+            assert config["ngram_single_token_graphs"] is True
 
     def test_step_audio2_online_ci_deploy_is_single_thinker(self):
         deploy = load_deploy_config(Path(get_deploy_config_path("step_audio2_ci.yaml")))
