@@ -15,7 +15,7 @@ from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.gr00t.policy import Gr00tPolicy
-from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
+from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, PolicyRolloutInputs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -34,6 +34,41 @@ def _to_float32_action_dict(actions: Mapping[str, Any]) -> dict[str, np.ndarray]
     return converted
 
 
+def _validate_policy_inputs(params: OmniDiffusionSamplingParams, spec: dict) -> int:
+    """One rollout item maps to one row in GR00T's batched observation."""
+    obs = params.extra_args["robot_obs"]
+    video_key = "video" if "video" in obs else "images"
+    for field, ndim in ((video_key, 5), ("state", 3)):
+        values = obs.get(field)
+        if not isinstance(values, dict) or not values:
+            raise ValueError(f"GR00T requires a nonempty {field} mapping")
+        for key, value in values.items():
+            array = np.asarray(value)
+            if array.ndim != ndim or array.shape[0] != 1:
+                raise ValueError(f"GR00T expects a single observation in {field}.{key}")
+            if field == "state":
+                if array.dtype.kind not in "iuf":
+                    raise ValueError("GR00T state must be numeric")
+                values[key] = array.astype(np.float32, copy=False)
+            else:
+                if array.dtype != np.uint8 and (
+                    array.dtype.kind not in "iu" or np.any(array < 0) or np.any(array > 255)
+                ):
+                    raise ValueError("GR00T video requires integer pixels in [0, 255]")
+                values[key] = array.astype(np.uint8, copy=False)
+    if "language" in obs:
+        language = obs["language"]
+        if (
+            not isinstance(language, dict)
+            or not language
+            or any(not isinstance(v, list) or len(v) != 1 for v in language.values())
+        ):
+            raise ValueError("GR00T expects a single observation in language")
+    elif not isinstance(obs.get("prompt"), str):
+        raise ValueError("GR00T requires language or a prompt")
+    return 1
+
+
 class Gr00tN1d7Pipeline(nn.Module):
     """GR00T N1.7 policy pipeline backed by vLLM-Omni's local GR00T port.
 
@@ -46,7 +81,7 @@ class Gr00tN1d7Pipeline(nn.Module):
     its action chunk.
     """
 
-    policy_rollout_inputs = ("raw", "seed")
+    policy_rollout_inputs = PolicyRolloutInputs(raw=True, seed=True, validate=_validate_policy_inputs)
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()

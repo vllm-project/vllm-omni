@@ -2,28 +2,47 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+from contextlib import asynccontextmanager
 
 import httpx
+import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 
 from tests.entrypoints.test_async_omni import get_async_omni_instance
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.output_formatter import _build_multimodal_output, normalize_diffusion_postprocess_output
+from vllm_omni.diffusion.request import PolicyRolloutInputs
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
-from vllm_omni.entrypoints.serve.policy_batch_api import _build_sampling_params, router
+from vllm_omni.entrypoints.serve.policy_batch_api import _build_sampling_params, _Policy, register_routes
 from vllm_omni.entrypoints.serve.weight_transfer_api import router as weight_router
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _policy_client(engine):
+_SPEC = {
+    "vocab_size": 2,
+    "tokenizer_max_length": 2,
+    "action_shape": (1, 1),
+    "image_resolution": (1, 1),
+    "max_cameras": 1,
+    "num_inference_steps": 2,
+}
+
+
+def _inputs():
+    return {"lang_tokens": [[1]], "lang_masks": [[True]], "images": [[[[[0]], [[0]], [[0]]]]], "image_masks": [[True]]}
+
+
+@asynccontextmanager
+async def _policy_client(engine):
     app = FastAPI()
-    app.include_router(router)
     app.include_router(weight_router)
     app.state.engine_client = engine
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    await register_routes(app, engine, engine.get_diffusion_od_config())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client
 
 
 @pytest.mark.asyncio
@@ -31,6 +50,7 @@ async def test_async_policy_version_resolved_at_admission(mocker, tmp_path):
     submit = mocker.AsyncMock()
     engine = get_async_omni_instance(fake_add_request=submit)
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
     engine.get_weight_version = mocker.AsyncMock(side_effect=["7", "8"])
     async with _policy_client(engine) as client:
         assert (await client.get("/v1/rl/capabilities")).json()["weight_version"] == "7"
@@ -53,6 +73,7 @@ async def test_cancel_during_version_lookup_releases_reader(mocker, tmp_path):
 
     engine = get_async_omni_instance()
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
     engine.get_weight_version = get_version
     engine._weight_transfer_targets = lambda _: ((0, 0, 1, ()),)
     engine._weight_transfer_rpc = mocker.AsyncMock()
@@ -129,14 +150,11 @@ async def test_batch_step_checks_version_after_pause(expected, mocker, tmp_path)
     engine._check_frontend_admission = parked.set
     engine._process_orchestrator_results = outputs
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
-    app = FastAPI()
-    app.include_router(router)
-    app.include_router(weight_router)
-    app.state.engine_client = engine
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
     body = {"items": [{"item_id": "left", "robot_obs": {}}], "batched_response": True}
     if expected is not None:
         body["expected_policy_version"] = expected
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _policy_client(engine) as client:
         request = asyncio.create_task(client.post("/v1/realtime/batch_step", json=body))
         await asyncio.wait_for(parked.wait(), 5)
         async with engine._pause_cond:
@@ -159,23 +177,87 @@ async def test_batch_step_checks_version_after_pause(expected, mocker, tmp_path)
 @pytest.mark.parametrize("with_batch", [True, False])
 def test_raw_single_observation_preserves_pipeline_contract(with_batch):
     obs = {"prompt": "open"}
-    params, ids = _build_sampling_params({"items": [{"item_id": "left", "robot_obs": obs}]}, raw_batch=with_batch)
+    params, ids = _build_sampling_params(
+        {"items": [{"item_id": "left", "robot_obs": obs}]}, _Policy(PolicyRolloutInputs(raw=True, raw_batch=with_batch))
+    )
     assert ids == ["left"]
     assert params.extra_args["robot_obs"] == ([obs] if with_batch else obs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["json", "msgpack"])
+@pytest.mark.parametrize("rows", [1, 2])
+async def test_gr00t_single_observation(transport, rows, mocker, tmp_path):
+    import msgpack
+
+    from vllm_omni.entrypoints.serve.policy_batch_api import _pack_tensor, _unpack_tensor
+
+    async def outputs(*args):
+        actions = {"arm": np.array([[[0.5]]], dtype=np.float32)}
+        yield OmniRequestOutput.from_diffusion("rollout", images=[], multimodal_output={"actions": actions})
+
+    submit = mocker.AsyncMock()
+    engine = get_async_omni_instance(fake_add_request=submit)
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(
+        model=str(tmp_path), model_class_name="Gr00tN1d7Pipeline"
+    )
+    engine._process_orchestrator_results = outputs
+    video = np.array([[[[[0, 127, 255]]]]] * rows, dtype=np.uint8)
+    state = np.array([[[0.25]]] * rows, dtype=np.float32)
+    obs = {
+        "video": {"front": video.tolist() if transport == "json" else video},
+        "state": {"eef": state.tolist() if transport == "json" else state},
+        "language": {"instruction": [["pick"]] * rows},
+    }
+    body = {"items": [{"item_id": "left", "robot_obs": obs}], "seed": 17}
+    async with _policy_client(engine) as client:
+        if transport == "json":
+            response = await client.post("/v1/realtime/batch_step", json=body)
+        else:
+            response = await client.post(
+                "/v1/realtime/batch_step",
+                content=msgpack.packb(body, default=_pack_tensor),
+                headers={"Content-Type": "application/msgpack"},
+            )
+    if rows > 1:
+        assert response.status_code == 400
+        assert "single" in response.text
+        submit.assert_not_awaited()
+        return
+    assert response.status_code == 200, response.text
+    submit.assert_awaited_once()
+    params = submit.await_args.kwargs["sampling_params_list"][0]
+    assert params.seed == 17
+    sent = params.extra_args["robot_obs"]
+    np.testing.assert_array_equal(sent["video"]["front"], video, strict=True)
+    np.testing.assert_array_equal(sent["state"]["eef"], state, strict=True)
+    result = response.json() if transport == "json" else _unpack_tensor(msgpack.unpackb(response.content))
+    item = result["items"][0]
+    assert item["item_id"] == "left"
+    np.testing.assert_array_equal(item["actions"]["arm"], [[0.5]])
+
+
 def test_preprocessed_row_ids_match_the_batch():
-    body = {"preprocessed_inputs": {"lang_tokens": [[2, 4], [2, 9]]}, "item_ids": ["right", "left"]}
-    _, ids = _build_sampling_params(body)
+    from vllm_omni.diffusion.models.pi.pi05.pipeline_pi05 import Pi05Pipeline
+
+    data = {
+        "lang_tokens": [[2, 4], [2, 9]],
+        "lang_masks": [[True, True]] * 2,
+        "images": np.zeros((1, 2, 3, 1, 1)),
+        "image_masks": [[True, True]],
+    }
+    body = {"preprocessed_inputs": data, "item_ids": ["right", "left"]}
+    policy = _Policy(Pi05Pipeline.policy_rollout_inputs, {**_SPEC, "vocab_size": 10})
+    _, ids = _build_sampling_params(body, policy)
     assert ids == ["right", "left"]
     with pytest.raises(HTTPException, match="one ID per input row"):
-        _build_sampling_params({**body, "item_ids": ["left"]})
+        _build_sampling_params({**body, "item_ids": ["left"]}, policy)
 
 
 @pytest.mark.parametrize("items", [[{}], [{"robot_obs": []}], [{"robot_obs": {}, "noise": [1]}, {"robot_obs": {}}]])
 def test_invalid_raw_batch_is_a_client_error(items):
     with pytest.raises(HTTPException) as exc:
-        _build_sampling_params({"items": items}, raw_batch=True)
+        _build_sampling_params({"items": items}, _Policy(PolicyRolloutInputs(raw=True, raw_batch=True)))
     assert exc.value.status_code == 400
 
 
@@ -187,6 +269,7 @@ def test_invalid_raw_batch_is_a_client_error(items):
         ("Cosmos3OmniDiffusersPipeline", True, True, False),
         ("Cosmos3OmniDiffusersPipeline", False, False, False),
         ("Cosmos3MultiviewPipeline", False, True, False),
+        ("Cosmos3NanoSimAutoPipeline", False, True, False),
         ("Cosmos3NanoSimBimanualPipeline", False, True, False),
     ],
 )
@@ -209,10 +292,7 @@ async def test_cosmos_policy_depends_on_loaded_checkpoint(model, distilled, acti
     engine.engine.stage_configs = [mocker.Mock(stage_type="diffusion", weight_transfer_config=None)]
     engine.collective_rpc = mocker.AsyncMock(return_value=[[worker.get_policy_rollout_spec()]])
     engine.generate = mocker.Mock(side_effect=AssertionError("unsupported model executed"))
-    app = FastAPI()
-    app.include_router(router)
-    app.state.engine_client = engine
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _policy_client(engine) as client:
         caps = (await client.get("/v1/rl/capabilities")).json()
         assert caps["eval"] is enabled
         if not enabled:
@@ -225,6 +305,9 @@ async def test_cosmos_policy_depends_on_loaded_checkpoint(model, distilled, acti
 @pytest.mark.parametrize(
     ("key", "bad"),
     [
+        ("lang_tokens", [[1, 0, 1]]),
+        ("lang_tokens", [1]),
+        ("lang_tokens", [[]]),
         ("lang_tokens", [[1.5]]),
         ("lang_tokens", [[-1]]),
         ("lang_tokens", [[2]]),
@@ -245,22 +328,13 @@ async def test_bad_training_tensors_rejected_before_generate(key, bad, mocker, t
 
     engine = get_async_omni_instance()
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
-    engine.get_policy_rollout_spec = mocker.AsyncMock(
-        return_value={
-            "vocab_size": 2,
-            "action_shape": (1, 1),
-            "image_resolution": (1, 1),
-            "max_cameras": 1,
-            "num_inference_steps": 2,
-        }
-    )
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
     engine.generate = mocker.Mock(side_effect=AssertionError("invalid input executed"))
-    app = FastAPI()
-    app.include_router(router)
-    app.state.engine_client = engine
-    data = {"lang_tokens": [[1]], "lang_masks": [[True]], "images": [[[[[0]], [[0]], [[0]]]]], "image_masks": [[True]]}
+    data = _inputs()
+    if key == "step_noises":
+        data["sigmas"] = [0.0, 0.1]
     data[key] = bad
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _policy_client(engine) as client:
         response = await client.post(
             "/v1/realtime/batch_step",
             content=msgpack.packb({"preprocessed_inputs": data}),
@@ -277,17 +351,17 @@ async def test_bad_training_tensors_rejected_before_generate(key, bad, mocker, t
     [(None, False, False, False), ("Pi05Pipeline", True, True, True), ("Gr00tN1d7Pipeline", True, False, False)],
 )
 async def test_capabilities_only_advertise_model_implementations(model, evaluate, train, reload, mocker, tmp_path):
-    app = FastAPI()
-    app.include_router(router)
     config = OmniDiffusionConfig(model=str(tmp_path), model_class_name=model) if model else None
-    app.state.engine_client = mocker.Mock(
+    engine = mocker.Mock(
+        get_policy_rollout_spec=mocker.AsyncMock(return_value=_SPEC),
         get_diffusion_od_config=lambda: config,
         weight_transfer_enabled=True,
         get_weight_version=mocker.AsyncMock(return_value="0"),
     )
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with _policy_client(engine) as client:
         caps = (await client.get("/v1/rl/capabilities")).json()
         assert (caps["eval"], caps["train_trace"], caps["weight_reload"]) == (evaluate, train, reload)
+        assert caps["raw_batch"] is (model == "Pi05Pipeline")
         if not train:
             response = await client.post(
                 "/v1/realtime/batch_step", json={"preprocessed_inputs": {"lang_tokens": [[2]]}}
@@ -300,10 +374,8 @@ async def test_capabilities_only_advertise_model_implementations(model, evaluate
 async def test_invalid_policy_steps_rejected_before_execution(steps, mocker, tmp_path):
     engine = get_async_omni_instance()
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
-    app = FastAPI()
-    app.include_router(router)
-    app.state.engine_client = engine
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
+    async with _policy_client(engine) as client:
         response = await client.post(
             "/v1/realtime/batch_step", json={"items": [{"robot_obs": {}}], "num_inference_steps": steps}
         )
@@ -316,6 +388,7 @@ async def test_unconfirmed_update_blocks_rollout_until_recreation(mocker, tmp_pa
     submit = mocker.AsyncMock()
     engine = get_async_omni_instance(fake_add_request=submit)
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
     engine._weight_transfer_targets = lambda _: ((0, 0, 1, ()),)
     engine._weight_transfer_rpc = mocker.AsyncMock(side_effect=[True, True, None])
     await engine.start_weight_update("partial")
@@ -356,4 +429,115 @@ async def test_unsupported_policy_overrides_are_rejected(model, option, mocker, 
         reply = await client.post("/v1/realtime/batch_step", json=body)
     assert reply.status_code == 422
     assert option in reply.text
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_policy_spec_cached_before_idle_worker(mocker, tmp_path):
+    async def outputs(*args):
+        yield OmniRequestOutput.from_diffusion("rollout", images=[], multimodal_output={"actions": [[1]]})
+
+    engine = get_async_omni_instance()
+    engine._process_orchestrator_results = outputs
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
+    async with _policy_client(engine) as client:
+        engine.get_policy_rollout_spec.assert_awaited_once_with()
+        engine.get_policy_rollout_spec.side_effect = AssertionError("RPC before generate woke the idle worker")
+        assert (await client.get("/v1/rl/capabilities")).json()["raw_batch"]
+        data = _inputs()
+        data.update(lang_tokens=[[0, 1]], lang_masks=[[True, True]])
+        response = await client.post("/v1/realtime/batch_step", json={"preprocessed_inputs": data})
+        assert response.status_code == 200, response.text
+        assert response.json()["items"][0]["actions"] == [[1]]
+        engine.get_policy_rollout_spec.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specs", [[_SPEC, None], [_SPEC, {**_SPEC, "max_cameras": 3}], []])
+async def test_inconsistent_policy_specs_fail_as_server_error(specs, mocker, tmp_path):
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.engine.stage_configs = [mocker.Mock(stage_type="diffusion", weight_transfer_config=None)]
+    engine.collective_rpc = mocker.AsyncMock(return_value=[specs])
+    engine.generate = mocker.Mock()
+    async with _policy_client(engine) as client:
+        assert (await client.get("/v1/rl/capabilities")).status_code == 503
+        response = await client.post("/v1/realtime/batch_step", json={"preprocessed_inputs": _inputs()})
+        assert response.status_code == 503
+        assert "replicas" in response.text
+        engine.generate.assert_not_called()
+    engine.collective_rpc.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_inherited_policy_uses_pipeline_batch_schema_and_dict_actions(tmp_path):
+    def validate(params, spec):
+        rows = params.extra_args["preprocessed_inputs"].get("observations")
+        if not rows:
+            raise ValueError("Missing observations")
+        return len(rows)
+
+    class PolicyBase:
+        policy_rollout_inputs = PolicyRolloutInputs(preprocessed=True, validate=validate)
+
+    class CustomPipeline(PolicyBase):
+        pass
+
+    async def outputs(*args):
+        actions = {"arm": np.arange(4).reshape(2, 1, 2), "gripper": np.array([[1], [2]])}
+        yield OmniRequestOutput.from_diffusion(
+            "rollout", images=[], multimodal_output={"actions": actions, "model_actions": actions}
+        )
+
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(
+        model=str(tmp_path), custom_pipeline_args={"pipeline_class": CustomPipeline}
+    )
+    engine._process_orchestrator_results = outputs
+    async with _policy_client(engine) as client:
+        assert (await client.get("/v1/rl/capabilities")).json()["eval"]
+        bad = await client.post("/v1/realtime/batch_step", json={"preprocessed_inputs": {}})
+        assert bad.status_code == 400 and "Missing observations" in bad.text
+        body = {"preprocessed_inputs": {"observations": [11, 12]}, "item_ids": ["right", "left"]}
+        response = await client.post("/v1/realtime/batch_step", json=body)
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert [row["item_id"] for row in items] == ["right", "left"]
+        for field in ("actions", "model_actions"):
+            assert items[0][field] == {"arm": [[0, 1]], "gripper": [1]}
+            assert items[1][field] == {"arm": [[2, 3]], "gripper": [2]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("missing", ["chains", "transition_logprobs"])
+async def test_incomplete_requested_trace_is_not_success(missing, batched, mocker, tmp_path):
+    async def outputs(*args):
+        payload = {"actions": [[1]], "chains": [[0, 1]], "transition_logprobs": [[0]]}
+        del payload[missing]
+        yield OmniRequestOutput.from_diffusion("rollout", images=[], multimodal_output=payload)
+
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
+    engine._process_orchestrator_results = outputs
+    async with _policy_client(engine) as client:
+        body = {"preprocessed_inputs": _inputs(), "return_trajectory_latents": True, "batched_response": batched}
+        response = await client.post("/v1/realtime/batch_step", json=body)
+        assert response.status_code == 500
+        assert missing in response.text
+
+
+@pytest.mark.asyncio
+async def test_step_noises_require_sigmas_before_dispatch(mocker, tmp_path):
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(model=str(tmp_path), model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value=_SPEC)
+    engine.generate = mocker.Mock()
+    data = {**_inputs(), "step_noises": [[[[0.0]]], [[[0.5]]]]}
+    async with _policy_client(engine) as client:
+        response = await client.post("/v1/realtime/batch_step", json={"preprocessed_inputs": data})
+    assert response.status_code == 400
+    assert "step_noises require sigmas" in response.text
     engine.generate.assert_not_called()

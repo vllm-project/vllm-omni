@@ -224,7 +224,7 @@ pytest tests/diffusion/lora/test_merged_lora_graph.py -m core_model
 
 ## Policy rollout
 
-On a server running π0.5, check `GET /v1/rl/capabilities` for `train_trace`,
+On a server running π0.5, check `GET /v1/rl/capabilities` for `raw_batch` (multiple raw observations), `train_trace`,
 `weight_reload`, and the current `weight_version`. Pass the version expected
 by the trainer to `POST /v1/realtime/batch_step`. This JSON example uses
 synthetic, preprocessed inputs for a three-camera checkpoint:
@@ -255,10 +255,14 @@ batch = response.json()
 assert batch["actual_policy_version"] == caps["weight_version"]
 ```
 
-Rows follow `item_ids` order. For S steps, `chains` contains S+1 states per
-row, from the initial noise to `model_actions`; `transition_logprobs` contains
-S elementwise log probabilities. With preprocessed inputs, `actions` is also
-in model space. For raw π0.5 `items` with `robot_obs`, `actions` includes
+Rows follow `item_ids` order. For batch size B, S steps, action horizon H and
+action dimension D, the batched shapes are:
+
+- `sigmas`: [S] or [B, S]. Optional `step_noises` requires `sigmas` and is step-first: [S, B, H, D].
+- `chains`: [B, S+1, H, D], from initial noise to `model_actions`.
+- `transition_logprobs`: [B, S, H, D]. Deterministic steps (zero sigma) use `0` as a placeholder.
+
+With preprocessed inputs, `actions` is also in model space. For raw π0.5 `items` with `robot_obs`, `actions` includes
 postprocessing. Use `application/msgpack` for binary tensor transport.
 
 A stale version returns HTTP 409. If a failed update leaves the engine in

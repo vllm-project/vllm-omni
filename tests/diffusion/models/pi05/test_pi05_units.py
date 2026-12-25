@@ -23,6 +23,7 @@ behaviour still produces a well-shaped, finite action chunk:
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -1150,10 +1151,11 @@ class _SpyModel:
         return torch.zeros(1, 50, 32)
 
 
-def _spy_pipeline(spy: _SpyModel):
+def _spy_pipeline(spy: _SpyModel | Pi05ForActionPrediction):
     from vllm_omni.diffusion.models.pi05.pipeline_pi05 import Pi05Pipeline
 
     pipeline = object.__new__(Pi05Pipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline.config = Pi05Config.from_model_config(_LEROBOT_CFG)
     pipeline.tokenizer = _FakeTokenizer()
     pipeline._device = torch.device("cpu")
@@ -1228,3 +1230,58 @@ def test_training_trace_keeps_ode_and_sde_rows_separate(tiny_model, monkeypatch)
     torch.testing.assert_close(actions, expected_chain[:, -1])
     torch.testing.assert_close(chain, expected_chain)
     torch.testing.assert_close(logp, expected_logp)
+
+
+@pytest.mark.parametrize("pixel", [128, 0.5])
+def test_pi05_raw_json_image_matches_array_input(pixel):
+    processor = _spy_pipeline(_SpyModel()).processor
+    dtype = np.uint8 if isinstance(pixel, int) else np.float32
+    image = np.full((4, 4, 3), pixel, dtype=dtype)
+    obs = {"state": [0.0] * 32, "images": {_EXPECTED_CAMERA_ORDER[0]: image.tolist()}, "prompt": "pick up"}
+    images, masks, *_ = processor.build_model_inputs(json.loads(json.dumps(obs)))
+    reference, _, *_ = processor.build_model_inputs({**obs, "images": {_EXPECTED_CAMERA_ORDER[0]: image}})
+    assert masks[0].item() and not masks[1].item()
+    torch.testing.assert_close(images[0], reference[0], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("pixel", [-1, 256])
+def test_pi05_json_pixels_do_not_wrap(pixel):
+    with pytest.raises(ValueError, match="Integer image pixels"):
+        Pi05ImageProcessor().preprocess_single([[[pixel, 0, 0]]])
+
+
+@torch.inference_mode()
+def test_sde_actions_only_skip_state_stacking_and_logprob(tiny_model, monkeypatch, mocker):
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    pipeline = _spy_pipeline(tiny_model)
+    monkeypatch.setattr(tiny_model, "_prepare_prefix_and_noise", lambda *a, noise, **kw: (noise, None, None))
+    monkeypatch.setattr(tiny_model, "denoise_step", lambda **kw: torch.ones_like(kw["x_t"]))
+    data = {
+        "images": [torch.zeros(2, 3, 1, 1)],
+        "image_masks": [torch.ones(2, dtype=torch.bool)],
+        "lang_tokens": [[0], [1]],
+        "lang_masks": [[True], [True]],
+        "noise": torch.ones(2, 4, 8),
+        "sigmas": [0.5, 0.0],
+        "step_noises": torch.ones(2, 2, 4, 8),
+    }
+    params = OmniDiffusionSamplingParams(
+        num_inference_steps=2, extra_args={"preprocessed_inputs": data, "return_trajectory_latents": True}
+    )
+    req = OmniDiffusionRequest(prompt="", sampling_params=params, request_id="actions")
+    traced = pipeline.forward(req)
+    assert traced.trajectory_latents.shape == (2, 3, 4, 8)
+    assert traced.trajectory_log_probs.shape == (2, 2, 4, 8)
+    params.extra_args["return_trajectory_latents"] = False
+    stack = mocker.spy(torch, "stack")
+    log = mocker.spy(torch, "log")
+    actions = pipeline.forward(req)
+    stack.assert_not_called()
+    log.assert_not_called()
+    assert actions.trajectory_latents is None and actions.trajectory_log_probs is None
+    np.testing.assert_array_equal(actions.output["actions"], traced.output["actions"])
+    del data["sigmas"]
+    with pytest.raises(ValueError, match="step_noises require sigmas"):
+        pipeline.forward(req)

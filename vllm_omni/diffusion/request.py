@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,24 @@ if TYPE_CHECKING:
 
 DUMMY_DIFFUSION_REQUEST_ID = "dummy_req_id"
 _DUMMY_DIFFUSION_REQUEST_ID_PREFIX = f"{DUMMY_DIFFUSION_REQUEST_ID}/"
+
+
+@dataclass(frozen=True, kw_only=True)
+class PolicyRolloutInputs:
+    """Inputs accepted by a policy pipeline; validation returns its batch size."""
+
+    raw: bool = False
+    raw_batch: bool = False
+    preprocessed: bool = False
+    trace: bool = False
+    noise: bool = False
+    num_inference_steps: bool = False
+    seed: bool = False
+    validate: Callable[[OmniDiffusionSamplingParams, dict], int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.preprocessed and self.validate is None:
+            raise ValueError("Preprocessed policy inputs require a batch validator")
 
 
 def resolve_video_num_frames(

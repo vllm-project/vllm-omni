@@ -93,7 +93,7 @@ from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep impor
 )
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
-from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request import OmniDiffusionRequest, PolicyRolloutInputs
 from vllm_omni.diffusion.utils.video_decode import decode_path_video_frames, is_video_file_path
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.entrypoints.openai.video_api_utils import positive_float
@@ -1291,7 +1291,7 @@ class Cosmos3OmniDiffusersPipeline(
     * **T2V** otherwise (default video generation).
     """
 
-    policy_rollout_inputs = ("raw",)
+    policy_rollout_inputs: ClassVar[PolicyRolloutInputs | None] = PolicyRolloutInputs(raw=True)
 
     def policy_rollout_spec(self) -> dict | None:
         if self.is_distilled_model or not getattr(self.transformer, "action_gen", False):

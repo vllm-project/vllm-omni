@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import fields as dataclass_fields
+from typing import Any
 
 import numpy as np
 import torch
@@ -38,7 +39,8 @@ from vllm_omni.diffusion.models.pi.pi05.config import SUPPORTED_DTYPE_NAMES, Pi0
 from vllm_omni.diffusion.models.pi.pi05.modeling_pi05 import Pi05ForActionPrediction
 from vllm_omni.diffusion.models.pi.pi05.processor_pi05 import Pi05Processor
 from vllm_omni.diffusion.models.pi05_pipeline_config import PI05_PIPELINE as PI05_PIPELINE
-from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request import OmniDiffusionRequest, PolicyRolloutInputs
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 logger = init_logger(__name__)
 
@@ -75,18 +77,89 @@ _pi05_post_process = pipeline_helpers.identity_post_process
 get_pi05_post_process_func = pipeline_helpers.get_identity_post_process_func
 
 
+def _require_sigmas(data: dict) -> None:
+    if data.get("step_noises") is not None and data.get("sigmas") is None:
+        raise ValueError("step_noises require sigmas")
+
+
+def _validate_policy_inputs(params: OmniDiffusionSamplingParams, spec: dict) -> int:
+    num_steps = pipeline_helpers.resolve_num_inference_steps(params)
+    extra = params.extra_args
+    data = extra.get("preprocessed_inputs")
+
+    def tensor(name: str, value: Any, *shapes: tuple[int, ...]) -> np.ndarray:
+        array = np.asarray(value)
+        if array.shape not in shapes or array.dtype.kind not in "biuf":
+            raise ValueError(f"{name} must be numeric with shape {shapes}")
+        if not np.isfinite(array.astype(np.float32, copy=False)).all():
+            raise ValueError(f"{name} must contain finite values")
+        return array
+
+    if data is None:
+        batch = len(extra["robot_obs"])
+        if "noise" in extra:
+            tensor("noise", extra["noise"], (batch, *spec["action_shape"]))
+        return batch
+
+    tokens = np.asarray(data.get("lang_tokens"))
+    if tokens.ndim != 2 or not tokens.shape[0]:
+        raise ValueError("lang_tokens must have shape [batch, length] with a nonempty batch")
+    batch, length = tokens.shape
+    if not 0 < length <= spec["tokenizer_max_length"]:
+        raise ValueError(f"lang_tokens length must be between 1 and {spec['tokenizer_max_length']}")
+    if tokens.dtype.kind not in "iu" or (tokens < 0).any() or (tokens >= spec["vocab_size"]).any():
+        raise ValueError("lang_tokens must contain integer token IDs within the model vocabulary")
+    tensor("lang_masks", data.get("lang_masks"), tokens.shape)
+    images, masks = data.get("images"), data.get("image_masks")
+    if (
+        not isinstance(images, (list, np.ndarray))
+        or not isinstance(masks, (list, np.ndarray))
+        or not len(images)
+        or len(images) != len(masks)
+    ):
+        raise ValueError("images and image_masks must have the same nonzero number of views")
+    if len(images) != spec["max_cameras"]:
+        raise ValueError(f"images and image_masks must contain {spec['max_cameras']} camera slots")
+    for image, mask in zip(images, masks, strict=True):
+        tensor("images", image, (batch, 3, *spec["image_resolution"]))
+        tensor("image_masks", mask, (batch,))
+
+    steps = num_steps or spec["num_inference_steps"]
+    shape = (batch, *spec["action_shape"])
+    if data.get("noise") is not None:
+        tensor("noise", data["noise"], shape)
+    _require_sigmas(data)
+    if data.get("step_noises") is not None:
+        tensor("step_noises", data["step_noises"], (steps, *shape))
+    if data.get("sigmas") is not None:
+        sigmas = tensor("sigmas", data["sigmas"], (steps,), (batch, steps))
+        if (sigmas < 0).any():
+            raise ValueError("sigmas must be nonnegative")
+    return batch
+
+
 class Pi05Pipeline(nn.Module):
     """π0.5 VLA pipeline: raw robot obs → continuous action chunk.
 
     Registered as ``"Pi05Pipeline"`` in the diffusion registry.
     """
 
-    policy_rollout_inputs = ("raw", "raw_batch", "preprocessed", "trace", "noise", "num_inference_steps", "seed")
+    policy_rollout_inputs = PolicyRolloutInputs(
+        raw=True,
+        raw_batch=True,
+        preprocessed=True,
+        trace=True,
+        noise=True,
+        num_inference_steps=True,
+        seed=True,
+        validate=_validate_policy_inputs,
+    )
     supports_weight_reload = True
     supports_inplace_weight_reload = True
 
     def policy_rollout_spec(self) -> dict:
         return {
+            "tokenizer_max_length": self.config.tokenizer_max_length,
             "vocab_size": self.model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.num_embeddings,
             "action_shape": (self.model.action_horizon, self.model.action_dim),
             "image_resolution": self.config.image_resolution,
@@ -215,6 +288,7 @@ class Pi05Pipeline(nn.Module):
         return_trace = bool(extra_args.get("return_trajectory_latents", False))
 
         if preprocessed is not None:
+            _require_sigmas(preprocessed)
             images = [torch.as_tensor(img, device=self._device, dtype=torch.float32) for img in preprocessed["images"]]
             image_masks = [
                 torch.as_tensor(mask, device=self._device, dtype=torch.bool) for mask in preprocessed["image_masks"]
@@ -241,13 +315,14 @@ class Pi05Pipeline(nn.Module):
                     num_steps=num_steps,
                     sigmas=sigmas_t,
                     step_noises=step_noises_t,
+                    return_trace=return_trace,
                     generator=req.sampling_params.generator,
                 )
                 actions_np = actions.float().cpu().numpy()
                 return DiffusionOutput(
                     output={"actions": actions_np, "model_actions": actions_np},
-                    trajectory_latents=chains.cpu() if return_trace else None,
-                    trajectory_log_probs=transition_logprobs.cpu() if return_trace else None,
+                    trajectory_latents=chains.cpu() if chains is not None else None,
+                    trajectory_log_probs=transition_logprobs.cpu() if transition_logprobs is not None else None,
                 )
             actions = self.model.sample_actions(
                 images=images,

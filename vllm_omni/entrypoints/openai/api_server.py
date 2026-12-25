@@ -495,7 +495,7 @@ async def omni_run_server_worker(
 
             register_routes(app, args.port)
 
-        app.include_router(policy_batch_api.router)
+        await policy_batch_api.register_routes(app, engine_client, od_config)
 
         # OMNI: Mount the weight-transfer admin routes only when the feature
         # is enabled via weight_transfer_config (mirrors upstream vLLM, which

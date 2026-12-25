@@ -49,6 +49,7 @@ from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import (
     OmniClientError,
+    PolicyRolloutSpecError,
     WeightUpdateConflictError,
     WeightUpdateUnavailableError,
     client_error_metadata,
@@ -1129,7 +1130,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         results = await self._engine_core_rpc("get_policy_rollout_spec", stage_ids=stages)
         specs = [spec for stage in results for spec in (stage if isinstance(stage, list) else [stage])]
         if not specs or not all(spec == specs[0] for spec in specs):
-            return None
+            raise PolicyRolloutSpecError("Diffusion replicas did not return a consistent policy rollout spec")
         return specs[0]
 
     async def _engine_core_rpc(

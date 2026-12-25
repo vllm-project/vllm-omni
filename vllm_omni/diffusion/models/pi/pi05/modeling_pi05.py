@@ -36,6 +36,7 @@ from transformers.models.gemma.modeling_gemma import apply_rotary_pos_emb
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.models.pi.common import attention, backbone, checkpoint, flow_matching, inference_dtype
+from vllm_omni.diffusion.utils.flow_matching import flow_sde_step
 
 logger = logging.getLogger(__name__)
 
@@ -520,8 +521,9 @@ class Pi05ForActionPrediction(nn.Module):
         sigmas: torch.Tensor | None = None,
         step_noises: torch.Tensor | None = None,
         generator: torch.Generator | list[torch.Generator] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run flow-ODE / flow-SDE denoising and return ``(actions, chains, transition_logprobs)``."""
+        return_trace: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Run flow-ODE / flow-SDE denoising, optionally recording states and log probabilities."""
         if num_steps is None:
             num_steps = self.num_inference_steps
         bsize = lang_tokens.shape[0]
@@ -543,14 +545,12 @@ class Pi05ForActionPrediction(nn.Module):
                 torch.zeros(1, device="cpu", dtype=torch.float32),
             ]
         )
-        log_two_pi = math.log(2.0 * math.pi)
-        chains = [x_t]
+        chains = [x_t] if return_trace else []
         logprobs: list[torch.Tensor] = []
 
         for idx in range(num_steps):
             t_val = float(timesteps[idx].item())
             t_next = float(timesteps[idx + 1].item())
-            delta = t_val - t_next
             time_tensor = torch.full((bsize,), t_val, dtype=torch.float32, device=device)
             v_t = self.denoise_step(
                 prefix_pad_masks=prefix_pad_masks,
@@ -561,10 +561,6 @@ class Pi05ForActionPrediction(nn.Module):
 
             x0_pred = x_t - v_t * t_val
             x1_pred = x_t + v_t * (1.0 - t_val)
-            sigma_i = sigmas_t[:, idx][:, None, None].expand_as(x_t)
-            x_t_mean = x0_pred * (1.0 - t_next) + x1_pred * (t_next - (sigma_i * sigma_i) * delta / (2.0 * t_val))
-            x_t_std = math.sqrt(delta) * sigma_i
-
             if step_noises is not None:
                 step_eps = step_noises[idx].to(device=device, dtype=torch.float32)
             elif isinstance(generator, list):
@@ -579,13 +575,21 @@ class Pi05ForActionPrediction(nn.Module):
             else:
                 step_eps = torch.randn(x_t.shape, dtype=torch.float32, device=device, generator=generator)
 
-            x_t = x_t_mean + step_eps * x_t_std
-            zero_mask = x_t_std == 0
-            std_safe = torch.where(zero_mask, torch.ones_like(x_t_std), x_t_std)
-            lp = -torch.log(std_safe) - 0.5 * log_two_pi - 0.5 * ((x_t - x_t_mean) / std_safe) ** 2
-            logprobs.append(torch.where(zero_mask, torch.zeros_like(lp), lp))
-            chains.append(x_t)
+            x_t, lp = flow_sde_step(
+                x0_pred,
+                x1_pred,
+                sigmas_t[:, idx, None, None],
+                step_eps,
+                t=t_val,
+                t_next=t_next,
+                return_logprob=return_trace,
+            )
+            if lp is not None:
+                logprobs.append(lp)
+                chains.append(x_t)
 
+        if not return_trace:
+            return x_t, None, None
         return x_t, torch.stack(chains, dim=1).contiguous(), torch.stack(logprobs, dim=1).contiguous()
 
     # ── Weight loading ───────────────────────────────────────────────

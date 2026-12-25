@@ -37,6 +37,10 @@ class GuardrailViolationError(OmniClientError):
     """Raised when a model guardrail rejects request content."""
 
 
+class PolicyRolloutSpecError(RuntimeError):
+    """The rollout replicas disagree on the input contract."""
+
+
 class WeightUpdateConflictError(OmniClientError):
     """The request conflicts with another weight update session."""
 
