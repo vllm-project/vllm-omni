@@ -186,6 +186,15 @@ non-mutating abort releases the fence. When `requires_recovery` is true,
 recreate the engine before resuming. Replaying a committed update ID returns
 the original receipt without opening another session.
 
+## Policy rollout admission
+
+The batch API passes the expected policy version into `AsyncOmni.generate`.
+After admission and before enqueueing, the engine reads the weight version
+while the request is counted as admitting. An update must drain that request
+before changing weights. The response reports this bound version, even if
+the version changes before serialization. The weight transfer engine retains
+ownership of failed-update recovery. See [policy rollout](../../user_guide/weight_transfer.md#policy-rollout).
+
 ## Merged adapter sessions
 
 `omni_lora_ipc` reuses upstream IPC handles and the same four HTTP/RPC phases.

@@ -1291,6 +1291,13 @@ class Cosmos3OmniDiffusersPipeline(
     * **T2V** otherwise (default video generation).
     """
 
+    policy_rollout_inputs = ("raw",)
+
+    def policy_rollout_spec(self) -> dict | None:
+        if self.is_distilled_model or not getattr(self.transformer, "action_gen", False):
+            return None
+        return {}
+
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
     attention_schedule_modes: ClassVar[tuple[str, ...]] = ("transfer",)

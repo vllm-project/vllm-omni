@@ -46,6 +46,8 @@ class Gr00tN1d7Pipeline(nn.Module):
     its action chunk.
     """
 
+    policy_rollout_inputs = ("raw", "seed")
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
         self.od_config = od_config

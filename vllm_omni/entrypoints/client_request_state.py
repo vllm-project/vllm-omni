@@ -3,8 +3,17 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from vllm_omni.metrics import OrchestratorAggregator
+
+
+@dataclass
+class PolicyVersionBinding:
+    """Request-local version resolved when a rollout is admitted."""
+
+    expected: str | None
+    actual: str | None = None
 
 
 class ClientRequestState:

@@ -313,6 +313,35 @@ def test_load_lerobot_norm_stats_missing_declared_state_file_raises(tmp_path):
         load_lerobot_norm_stats(path)
 
 
+def test_pi05_streamed_weights_reject_unknown_keys(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.pi05 import pipeline_pi05
+
+    class SmallPolicy(torch.nn.Linear):
+        load_weights = Pi05ForActionPrediction.load_weights
+
+    model = SmallPolicy(2, 2)
+    original = {key: value.clone() for key, value in model.state_dict().items()}
+    save_file(original, str(tmp_path / "model.safetensors"))
+    monkeypatch.setattr(pipeline_pi05, "Pi05ForActionPrediction", lambda _: model)
+    monkeypatch.setattr(pipeline_pi05.Pi05Pipeline, "_load_tokenizer", lambda _: _FakeTokenizer())
+    monkeypatch.setattr(pipeline_pi05.pipeline_helpers, "resolve_device", lambda: torch.device("cpu"))
+    pipe = pipeline_pi05.Pi05Pipeline(
+        od_config=OmniDiffusionConfig(model=str(tmp_path), model_config=dict(_LEROBOT_CFG), dtype=torch.float32)
+    )
+
+    pipe.load_weights([("bias", original["bias"] + 1)])
+    with pytest.raises(RuntimeError, match="no model target"):
+        pipe.load_weights([("bogus", original["bias"])])
+    torch.testing.assert_close(model.bias, original["bias"] + 1, atol=0, rtol=0)
+    torch.testing.assert_close(model.weight, original["weight"], atol=0, rtol=0)
+    for key, value in original.items():
+        assert pipe.load_weights([(key, value)]) == {f"model.{key}"}
+    torch.testing.assert_close(model.state_dict(), original, atol=0, rtol=0)
+
+
 def test_pipeline_rejects_missing_model_weights_before_initialization(tmp_path):
     from vllm_omni.diffusion.models.pi05.pipeline_pi05 import Pi05Pipeline
 
@@ -339,6 +368,21 @@ def test_build_config_merges_the_deploy_yaml_over_the_checkpoint(tmp_path):
     assert (config.state_dim, config.action_dim) == (2, 2)
     assert config.image_feature_keys == _EXPECTED_CAMERA_ORDER
     assert config.norm_stats["state"]["mode"] == "quantile"
+
+
+def test_openpi_weights_require_an_explicit_deployment_config(tmp_path):
+    from vllm_omni.diffusion.models.pi05.pipeline_pi05 import Pi05Pipeline
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    pipeline = object.__new__(Pi05Pipeline)
+    pipeline.model_dir = str(tmp_path)
+    with pytest.raises(ValueError, match="requires an explicit Pi05 deployment model_config"):
+        pipeline._build_config(OmniDiffusionConfig(model=str(tmp_path), model_config={}))
+    config = pipeline._build_config(
+        OmniDiffusionConfig(model=str(tmp_path), model_config={"chunk_size": 10, "n_action_steps": 10})
+    )
+    assert config.chunk_size == config.n_action_steps == 10
 
 
 class _WideActionModel:
@@ -384,6 +428,8 @@ def test_pipeline_crops_actions_to_checkpoint_output_schema(monkeypatch):
     result = pipeline.forward(request)
 
     assert result.output["actions"].shape == (config.chunk_size, 7)
+    assert result.output["model_actions"].shape == (1, config.chunk_size, config.max_action_dim)
+    np.testing.assert_array_equal(result.output["model_actions"][0, :, :7], result.output["actions"])
 
 
 def test_load_lerobot_norm_stats_unknown_mode_raises(tmp_path):
@@ -811,6 +857,15 @@ def test_lm_head_remap_to_embed_tokens(remap_model):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "key,reason", [("model.misspelled.bias", "no model target"), ("model.state_proj.weight", "π0-shaped")]
+)
+def test_wte_partial_bucket_rejects_bad_keys(remap_model, key, reason):
+    with pytest.raises(RuntimeError, match=reason):
+        remap_model.load_weights([(key, torch.zeros(1))], strict=False)
+
+
+@pytest.mark.slow
 def test_pi0_shaped_keys_are_not_silently_loaded(remap_model):
     """A π0 checkpoint pointed at the π0.5 class would leave the AdaRMS expert
     randomly initialized. ``state_proj`` is the tell."""
@@ -1151,3 +1206,25 @@ def test_request_denoising_steps_must_be_a_positive_integer(bad):
     with pytest.raises(ValueError, match="num_inference_steps must be a positive integer"):
         _spy_pipeline(spy).forward(_spy_request(bad))
     assert spy.seen == []
+
+
+@torch.inference_mode()
+def test_training_trace_keeps_ode_and_sde_rows_separate(tiny_model, monkeypatch):
+    monkeypatch.setattr(tiny_model, "denoise_step", lambda **kw: torch.ones_like(kw["x_t"]))
+    initial = torch.full((2, 4, 8), 2.0)
+    actions, chain, logp = tiny_model.sample_actions_with_trace(
+        images=[torch.zeros(2, 3, 224, 224) for _ in range(3)],
+        image_masks=[torch.ones(2, dtype=torch.bool) for _ in range(3)],
+        lang_tokens=torch.zeros(2, 2, dtype=torch.long),
+        lang_masks=torch.ones(2, 2, dtype=torch.bool),
+        noise=initial,
+        num_steps=2,
+        sigmas=torch.tensor([[0.0, 0.0], [1.0, 0.0]]),
+        step_noises=torch.full((2, *initial.shape), 2**0.5),
+    )
+    expected_chain = torch.tensor([[2.0, 1.5, 1.0], [2.0, 2.0, 1.5]])[:, :, None, None].expand(2, 3, 4, 8)
+    expected_logp = torch.zeros(2, 2, 4, 8)
+    expected_logp[1, 0] = -1.0 - 0.5 * np.log(np.pi)
+    torch.testing.assert_close(actions, expected_chain[:, -1])
+    torch.testing.assert_close(chain, expected_chain)
+    torch.testing.assert_close(logp, expected_logp)
