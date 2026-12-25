@@ -3,8 +3,6 @@
 
 """MAGI-2 packed attention: Ascend operator parity and fallback selection."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -208,18 +206,14 @@ def test_full_mask_reuses_usp4_head_widths():
     [(0, None, None), (2, None, (3, 3)), (3, [1, 4, 1], (1, 4, 1)), (2, [1, 5], (1, 5)), (2, [1, 3], None)],
 )
 def test_bsa_overlap_shares_one_runner(monkeypatch, chunks, sizes, expected):
-    from vllm_omni.diffusion.attention.parallel import factory
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.magi2.layers.npu.bsa_overlap import configure_bsa_overlap
 
-    monkeypatch.setattr(factory, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
-    parallel = SimpleNamespace(
-        ulysses_overlap_chunks=chunks,
-        ulysses_degree=4,
-        tensor_parallel_size=1,
-        ulysses_a2a_backend="auto",
-        use_hsdp=False,
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    config = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(ulysses_degree=4, ulysses_overlap_chunks=chunks),
+        additional_config={"ulysses_overlap_chunk_sizes": sizes},
     )
-    config = SimpleNamespace(parallel_config=parallel, additional_config={"ulysses_overlap_chunk_sizes": sizes})
     model = torch.nn.ModuleList([attention.Magi2PackedAttentionKernel(-1.0) for _ in range(2)])
     configure_bsa_overlap(model, config)
     runner = model[0].overlap
