@@ -21,12 +21,12 @@ from vllm_omni.model_executor.models.yue2.runtime import Yue2ForCausalLM, Yue2Sc
 from vllm_omni.model_executor.models.yue2.yue2 import CODEC_OFFSET, MUSIC_END
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.staged_writes import StagedWrites
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.staged_writes import StagedWrites
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

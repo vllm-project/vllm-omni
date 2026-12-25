@@ -75,7 +75,6 @@ def _make_sched(request: Request) -> MagicMock:
         return (None, None)
 
     sched._free_request.side_effect = _free_and_invalidate
-    sched.chunk_transfer_adapter = None
     sched.finished_req_ids_dict = None
     sched._new_prompt_len_snapshot = {}
     return sched
