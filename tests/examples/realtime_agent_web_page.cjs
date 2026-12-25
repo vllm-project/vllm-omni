@@ -29,6 +29,8 @@ after(async () => {
   server?.close();
 });
 
+const pointAt = ({ x, y }) => JSON.stringify({ coordinate: [x, y] });
+
 async function findBlue(page, url) {
   return page.evaluate(async (source) => {
     const image = await createImageBitmap(await (await fetch(source)).blob());
@@ -56,7 +58,7 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
   fake.call = async () => {
     const id = `call_${++responses}`;
     const missed = misses.includes(responses) || (fake.sockets.length === 1 && fake.audio > missesAfter);
-    const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(missed ? { x: 0, y: 0 } : await findBlue(page, screenshot)) };
+    const item = { type: 'function_call', name: 'click', call_id: id, arguments: pointAt(missed ? { x: 0, y: 0 } : await findBlue(page, screenshot)) };
     if (waits.includes(responses)) Object.assign(item, { name: 'wait', arguments: '{}' });
     fake.socket.send(JSON.stringify({ type: 'response.output_item.done', item }));
   };
@@ -214,7 +216,7 @@ test('a new session starts clean and ignores the one before', { timeout: 30_000 
   await page.getByRole('button', { name: 'Stop' }).click();
   await page.getByRole('button', { name: 'Start' }).click();
   await page.getByText('Listening').waitFor();
-  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: '{"x": 500, "y": 500}' };
+  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: pointAt({ x: 500, y: 500 }) };
   before.send(JSON.stringify({ type: 'response.output_item.done', item: late }));
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#marker').isVisible(), false);
@@ -230,7 +232,7 @@ test('two equal misses open a new conversation that hears the last request and t
   assert.equal(first.closed, true);
   assert.deepEqual(second.audio.slice(0, 18), first.audio.slice(10, 28));
   assert.deepEqual(second.audio.slice(40, 72), first.audio.slice(-32));
-  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: '{"x": 0, "y": 0}' };
+  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: pointAt({ x: 0, y: 0 }) };
   const misses = await log(page, 'no square was there').count();
   first.socket.send(JSON.stringify({ type: 'response.output_item.done', item: late }));
   await page.waitForTimeout(100);
@@ -493,7 +495,7 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
     send({ type: 'response.output_item.done', item: { type: 'function_call', name, call_id: `form_${++calls}`, arguments: JSON.stringify(args) } });
   const click = (name) => {
     const { x, y, width } = boxes.find((box) => box.name === name);
-    call('click', { x: Math.round((x + width / 2) / 0.64), y: Math.round((y + 20) / 0.48) });
+    call('click', { coordinate: [Math.round((x + width / 2) / 0.64), Math.round((y + 20) / 0.48)] });
   };
   const steps = [['Name'], ['Name', 'Ada'], ['City'], ['City', 'Paris'], ['Large'], ['Send']];
   while (fake.audio < 20) await page.waitForTimeout(20);

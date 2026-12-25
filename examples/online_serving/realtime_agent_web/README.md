@@ -105,10 +105,9 @@ The answer comes from the model too, so it can be wrong. If it takes "a few" for
 too long. Say "stop" or press **Stop** then.
 
 To see what the model does alone, turn off **Help the model to end and to go on** before you press **Start**. The page
-then asks nothing about your request and never opens a new conversation by itself, so the model decides when to end. Three
-things stay: the page pauses after three answers in a row that hit no square, it tells the model how many squares it
-has clicked, and it reads both ways of [writing the coordinates](#which-clicks-are-applied). The `session_ready` row of
-the trace says whether the help was on. It changes nothing in the order form.
+then asks nothing about your request and never opens a new conversation by itself, so the model decides when to end. Two
+things stay: the page pauses after three answers in a row that hit no square, and it tells the model how many squares it
+has clicked. The `session_ready` row of the trace says whether the help was on. It changes nothing in the order form.
 
 ## Whole plans in the order form
 
@@ -151,17 +150,17 @@ This blocks early sends in the page. It doesn't make the model better at waiting
 - No click is applied while the server hears you speak.
 - In the order form, a step that changes nothing, such as clicking the field that is already selected, counts as a miss.
   A sent form takes no more input. After 20 steps the loop pauses until you speak again.
-- Each call runs at most once, and its coordinates must be inside the screen. Qwen3-Omni sometimes sends both
-  coordinates inside `x`, as `{"x": [350, 95]}`. The page accepts that form too.
+- Each call runs at most once, and its point must be inside the screen.
 
 ## Save trace
 
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
 browser's clock. It holds no audio or images, but it does hold what the model wrote and what is in the form. Every action
 and `wait` of the model names its tool call in `call_id`, and in `screenshot` the screenshot the model had when it chose,
-by the `id` of that `screenshot` row. `since_change_ms` on a click counts from the moment the squares moved, or from the
-moment the server reported the end of your speech. Speech rows with `replayed: true` are your last request, sent again by
-the page. A `request` row holds the kind of request in `asks` and the time until that answer came in `ms`. A `restart` row
+by the `id` of that `screenshot` row. An action that could not be read has `invalid` as its `outcome` and the input as
+the model sent it in `wrote`. `since_change_ms` on a click counts from the moment the squares moved, or from the moment
+the server reported the end of your speech. Speech rows with `replayed: true` are your last request, sent again by the
+page. A `request` row holds the kind of request in `asks` and the time until that answer came in `ms`. A `restart` row
 says why the page opened a new conversation: after a `wait` or after a `miss`. Choosing another task clears the trace.
 
 ## Add a task

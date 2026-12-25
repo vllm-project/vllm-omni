@@ -47,7 +47,7 @@ function call(name, args) {
 
 const click = (name) => {
   const [x, y] = centre(name);
-  call('click', { x: (1000 * x) / WIDTH, y: (1000 * y) / HEIGHT });
+  call('click', { coordinate: [(1000 * x) / WIDTH, (1000 * y) / HEIGHT] });
 };
 const type = (text) => call('type_text', { text });
 
@@ -209,7 +209,7 @@ test('a step that changes nothing cancels the rest, so a wrong form does not get
   speechStarts();
   speechStops();
   answer(() => {
-    call('click', { x: 0, y: 0 });
+    call('click', { coordinate: [0, 0] });
     type('Lyon');
     click('Send');
     call('wait', {});
@@ -272,7 +272,7 @@ test('a stale or unusable step cancels the steps after it', () => {
   });
   assert.deepEqual([requests(), waits()], [1, 0]);
   answer(() => {
-    call('click', { x: 'left' });
+    call('click', { coordinate: 'left' });
     click('Large');
   });
   assert.deepEqual(actions(), ['stale', 'stale', 'invalid', 'dropped']);
@@ -362,7 +362,7 @@ test('a refusal stays on the screen until something changes', () => {
   answer(() => click('Send'));
   const { layout, message } = screen;
   assert.match(message, /^Not sent/);
-  answer(() => call('click', { x: 0, y: 0 }));
+  answer(() => call('click', { coordinate: [0, 0] }));
   assert.deepEqual([screen.layout, screen.message], [layout, message]);
   answer(() => click('Small'));
   assert.equal(screen.message, '');
@@ -372,7 +372,7 @@ test('after a refused Send, a miss in the next answer is asked again', () => {
   answer(() => click('Send'));
   speechStarts();
   speechStops();
-  answer(() => call('click', { x: 0, y: 0 }));
+  answer(() => call('click', { coordinate: [0, 0] }));
   assert.equal(requests(), 1);
 });
 

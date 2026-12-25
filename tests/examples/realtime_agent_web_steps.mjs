@@ -52,7 +52,7 @@ const step = (name, args) => ({ id: ++ids, name, arguments: JSON.stringify(args)
 const type = (text) => step('type_text', { text });
 function click(name) {
   const { x, y } = screen.boxes.find((box) => box.name === name) ?? { x: 0, y: 0 };
-  return step('click', { x: ((x + 10) * 1000) / WIDTH, y: ((y + 10) * 1000) / HEIGHT });
+  return step('click', { coordinate: [((x + 10) * 1000) / WIDTH, ((y + 10) * 1000) / HEIGHT] });
 }
 const userClicks = (name) => {
   const { x, y } = screen.boxes.find((box) => box.name === name);
@@ -150,7 +150,7 @@ test('a plan that is replaced as soon as it is cut does not count as finished', 
 
 for (const [name, first, reason, outcomes] of [
   ['a miss', () => click('nothing'), 'dropped', ['empty', 'dropped']],
-  ['an input that makes no sense', () => step('click', { x: -1 }), 'dropped', ['invalid', 'dropped']],
+  ['an input that makes no sense', () => step('click', { coordinate: [-1, 0] }), 'dropped', ['invalid', 'dropped']],
   ['a screenshot that is out of date', () => (userClicks('Medium'), settle(1), click('Large')), 'stale', ['stale', 'stale']],
 ]) {
   test(`${name} cancels the rest of the plan, and a new plan can begin from there`, () => {
@@ -198,7 +198,7 @@ test('a task without plans has no rest to cancel', () => {
   pair = new PretendPair(screen, squares);
   asks('one');
   const { x, y } = screen.squares.blue;
-  sends('one', step('click', { x: ((x + 1) * 1000) / WIDTH, y: ((y + 1) * 1000) / HEIGHT }));
+  sends('one', step('click', { coordinate: [((x + 1) * 1000) / WIDTH, ((y + 1) * 1000) / HEIGHT] }));
   says();
   pair.steps.stop();
   assert.deepEqual([results(), told('cancelled')], [['hit'], []]);

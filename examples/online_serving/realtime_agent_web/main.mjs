@@ -24,7 +24,7 @@ const OUTCOMES = {
   speaking: ({ kind }) => `${NOUNS[kind]} not applied, you were speaking`,
   finished: ({ kind }) => `${NOUNS[kind]} not applied, your request was finished`,
   waiting: ({ kind }) => `${NOUNS[kind]} not applied, the model had chosen to wait`,
-  invalid: ({ kind }) => `${NOUNS[kind]} not applied, no valid ${kind === 'click' ? 'x and y' : 'text'}`,
+  invalid: ({ kind }) => `${NOUNS[kind]} not applied, no valid ${kind === 'click' ? 'point' : 'text'}`,
   spoken: ({ kind }) => `${NOUNS[kind]} not applied, you had started to speak`,
   replaced: ({ kind }) => `${NOUNS[kind]} not applied, a newer plan had started`,
   dropped: ({ kind }) => `${NOUNS[kind]} not applied, the plan had stopped before it`,
