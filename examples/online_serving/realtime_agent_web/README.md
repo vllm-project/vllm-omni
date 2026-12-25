@@ -73,6 +73,8 @@ is special about one model is in a file of its own, so far only `qwen3_omni.mjs`
 | `screenshot` | How the screenshot is sent. |
 | `Help` | What the page does because this model often fails without it, see the next section. The loop runs without it too. |
 
+To try another model, write such a file for it and use it in `main.mjs` in place of `qwen3Omni`.
+
 ## When the clicking ends
 
 The model decides which colour to click and where. It is not reliable at knowing when to end: it sometimes calls `wait`
