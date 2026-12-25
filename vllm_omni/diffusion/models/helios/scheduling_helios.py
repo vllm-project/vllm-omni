@@ -163,7 +163,8 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
         mu: bool | None = None,
         is_amplify_first_chunk: bool = False,
     ):
-        if self.config.scheduler_type == "dmd":
+        dmd_generated_schedule = self.config.scheduler_type == "dmd" and sigmas is None
+        if dmd_generated_schedule:
             if is_amplify_first_chunk:
                 num_inference_steps = num_inference_steps * 2 + 1
             else:
@@ -201,7 +202,7 @@ class HeliosScheduler(SchedulerMixin, ConfigMixin):
         self._step_index = None
         self.reset_scheduler_history()
 
-        if self.config.scheduler_type == "dmd":
+        if dmd_generated_schedule:
             self.timesteps = self.timesteps[:-1]
             self.sigmas = torch.cat([self.sigmas[:-2], self.sigmas[-1:]])
 
