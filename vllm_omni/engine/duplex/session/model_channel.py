@@ -1200,7 +1200,10 @@ class ModelChannel:
         engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
-            drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
+            drain_result,
+            expected_epoch=expected_epoch,
+            model_turn_id=item.context.model_turn_id,
+            projects_intermediate=item.stage_id < item.context.final_stage_id,
         )
         if self._ctx.run.closing:
             return None
@@ -1283,6 +1286,7 @@ class ModelChannel:
         *,
         expected_epoch: int | None = None,
         model_turn_id: int | None = None,
+        projects_intermediate: bool = False,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
@@ -1296,8 +1300,12 @@ class ModelChannel:
         if request_id is not None and session.active_request_id is None:
             session.bind_request(request_id)
         context = self._runtime_data_plane_context()
-        if isinstance(context, DuplexDataPlaneContext) and model_turn_id is not None:
-            context = replace(context, model_turn_id=model_turn_id)
+        if isinstance(context, DuplexDataPlaneContext) and (model_turn_id is not None or projects_intermediate):
+            context = replace(
+                context,
+                model_turn_id=context.model_turn_id if model_turn_id is None else model_turn_id,
+                projects_intermediate=projects_intermediate or context.projects_intermediate,
+            )
         for model_result in self._ctx.plugin.data_plane.project(result, context=context):
             # Consume the projector even when discarding output: cumulative
             # token/audio cursors must not replay the cancelled reply later.
@@ -1948,6 +1956,15 @@ class ModelChannel:
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_result.get("continue_with_partial_input") is True and model_turn_id is not None:
             self._ctx.run.partial_input_continuation_turn = (session.epoch, model_turn_id)
+        if model_result.get("observes_first_text") is True:
+            text = model_result.get("text")
+            origin = model_result.get("ttft_origin")
+            if isinstance(text, str) and text:
+                session.mark_turn_first_text(
+                    coerce_int(model_result.get("model_turn_id")),
+                    observed_at_s=session._clock(),
+                    origin=origin if isinstance(origin, str) else None,
+                )
         if model_result.get("requires_stage_handoff") is True or model_result.get("requires_tts_stage") is True:
             # Reserve the protocol response only when Stage1 emits text/audio.
             return close_reason, False

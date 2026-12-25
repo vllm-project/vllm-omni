@@ -410,6 +410,7 @@ class DuplexDataPlaneContext:
     modalities: tuple[str, ...] = ()
     # Producer turn captured at interception, when available (Stage0).
     model_turn_id: int | None = None
+    projects_intermediate: bool = False
 
 
 @dataclass(frozen=True, slots=True)

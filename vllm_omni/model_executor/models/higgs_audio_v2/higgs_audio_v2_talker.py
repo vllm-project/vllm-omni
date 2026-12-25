@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import torch
 import torch.nn as nn
+from typing_extensions import NotRequired
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -78,10 +79,15 @@ logger = init_logger(__name__)
 
 
 class _AudioRequestState(TypedDict):
-    num_delay: int
-    num_remaining_delays: int | None
+    num_delay: NotRequired[int]
+    num_remaining_delays: NotRequired[int | None]
     audio_out_ids: torch.Tensor | None
-    should_terminate: bool
+    should_terminate: NotRequired[bool]
+    device_delay: NotRequired[torch.Tensor]
+
+
+_RAS_WINDOW = 7
+_RAS_REPEAT_THRESHOLD = 2
 
 
 class HiggsAudioV2Sampler(OmniSampler):
@@ -116,13 +122,11 @@ class HiggsAudioV2Sampler(OmniSampler):
         hidden = hidden_states[input_batch.logits_indices]
         logits = self.model.compute_logits(hidden, None)
         row_req_ids = self.model._row_req_ids(input_batch)
-        row_prev_tokens = input_batch.input_ids[input_batch.logits_indices].tolist()
-        self.model._apply_audio_mode_bias(
-            logits,
-            None,
-            request_ids=row_req_ids,
-            row_prev_tokens=row_prev_tokens,
-        )
+        previous = input_batch.input_ids[input_batch.logits_indices].reshape(-1)
+        if self.model._use_device_delay(logits):
+            self.model._bias_device_audio(logits, previous, row_req_ids)
+        else:
+            self.model._apply_audio_mode_bias(logits, None, request_ids=row_req_ids, row_prev_tokens=previous.tolist())
         output = self.base_sampler(logits, input_batch)
         output = self.model._dispatch_audio_codes(
             output,
@@ -1260,6 +1264,13 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         if ends:
             codes = codes[: ends[-1]]
 
+        if (
+            getattr(self, "_all_rows_have_codes", False)
+            and starts == list(range(len(codes)))
+            and ends == list(range(1, len(codes) + 1))
+        ):
+            return {"codes": {"audio": list(codes.int().split(1))}}
+
         valid = codes[:, 0] >= 0
         valid_host = valid.tolist()
         counts = [sum(valid_host[start:end]) for start, end in zip(starts, ends, strict=True)]
@@ -1315,6 +1326,67 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         hidden = getattr(self, "_last_logits_hidden", None)
         return self._dispatch_audio_codes(sampler_output, hidden, sampling_metadata)
 
+    @staticmethod
+    def _use_device_delay(tensor: torch.Tensor) -> bool:
+        return tensor.is_cuda and HAS_TRITON and current_platform.is_cuda()
+
+    def _device_delays(self, keys: list[str], device: torch.device) -> torch.Tensor:
+        initial = getattr(self, "_initial_delay", None)
+        if initial is None or initial.device != device:
+            initial = self._initial_delay = torch.tensor([0, -1], dtype=torch.int32, device=device)
+        states = getattr(self, "_audio_state", {})
+        return torch.stack([states.get(key, {}).get("device_delay", initial) for key in keys])
+
+    def _bias_device_audio(self, logits: torch.Tensor, previous: torch.Tensor, request_ids: list[str]) -> None:
+        if not request_ids:
+            return
+        if not (
+            0 <= self.config.audio_eos_token_id < logits.shape[-1]
+            and 0 <= self.config.audio_token_id < logits.shape[-1]
+        ):
+            self._apply_audio_mode_bias(logits, None, request_ids=request_ids, row_prev_tokens=previous.tolist())
+            return
+        first = previous == self.config.audio_bos_token_id
+        self._last_first_audio_after_bos = first
+        audio_id = int(self.config.audio_token_id)
+        eos_id = int(self.config.audio_eos_token_id)
+        delays = self._device_delays(request_ids, logits.device)
+        target = torch.where((delays[:, 1] == 0) & ~first, eos_id, audio_id).long().unsqueeze(1)
+        values = logits.gather(1, target)
+        logits.masked_fill_((first | (previous == audio_id)).unsqueeze(1), float("-inf"))
+        logits.scatter_(1, target, values)
+
+    def _advance_device_audio(
+        self, keys: list[str], delays: torch.Tensor, codes: torch.Tensor, logits: torch.Tensor
+    ) -> None:
+        from .delay_pattern_mask import advance_delay_
+
+        histories = [self._audio_state[k]["audio_out_ids"] if k in self._audio_state else None for k in keys]
+        ready = {i: h[:, -_RAS_WINDOW:] for i, h in enumerate(histories) if h is not None and h.shape[1] >= _RAS_WINDOW}
+        if ready:
+            windows = torch.stack(list(ready.values()))
+            candidates = codes if len(ready) == len(keys) else codes[list(ready)]
+            repeated = (windows == candidates.unsqueeze(-1)).sum(-1) >= _RAS_REPEAT_THRESHOLD
+            pairs = repeated.nonzero()
+            if pairs.numel():
+                offset = 0
+                for row, count in zip(ready, repeated.sum(1).tolist(), strict=True):
+                    if count:
+                        idx = pairs[offset : offset + count, 1]
+                        probs = logits[row, idx].float().softmax(dim=-1)
+                        codes[row, idx] = torch.multinomial(probs, num_samples=1).flatten()
+                        offset += count
+
+        updated = advance_delay_(codes, delays, self.config.audio_stream_bos_id, self.config.audio_stream_eos_id)
+        for key, history, frame, counters in zip(keys, histories, codes.unbind(), updated.unbind(), strict=True):
+            column = frame.unsqueeze(1)
+            self._audio_state[key] = {
+                "device_delay": counters,
+                "audio_out_ids": column
+                if history is None
+                else torch.cat((history[:, 1 - _RAS_WINDOW :], column), dim=1),
+            }
+
     def _dispatch_audio_codes(
         self,
         sampler_output: SamplerOutput,
@@ -1329,6 +1401,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         logits row so audio history survives compaction and row reuse.
         """
         self._last_logits_hidden = None
+        self._all_rows_have_codes = False
         if hidden is None:
             self._last_audio_codes = None
             return sampler_output
@@ -1415,7 +1488,15 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         audio_row_indices = torch.nonzero(is_audio, as_tuple=False).reshape(-1).tolist()
 
         # Per-codebook logits at audio positions only.
-        cb_logits = self.audio_codebook_logits(hidden, is_audio)  # [N_audio, Q, V]
+        device_delays = None
+        device_keys: list[str] = []
+        if request_ids is not None and audio_row_indices and self._use_device_delay(hidden):
+            device_keys = [request_ids[i] for i in audio_row_indices]
+            device_delays = self._device_delays(device_keys, hidden.device)
+        if device_delays is not None and len(audio_row_indices) == hidden.shape[0]:
+            cb_logits = self.audio_lm_head(hidden).view(-1, num_codebooks_local, self.config.codebook_size)
+        else:
+            cb_logits = self.audio_codebook_logits(hidden, is_audio)
 
         # Emulate upstream's ``HiggsAudioV2DelayPatternLogitsProcessor``.
         # The raw audio_lm_head has very large weights at index 1025
@@ -1429,7 +1510,11 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         #   - emit ``audio_stream_eos_id`` (1025) only during ramp-down.
         bos_pre = int(self.config.audio_stream_bos_id)
         eos_pre = int(self.config.audio_stream_eos_id)
-        if current_platform.is_cuda() and HAS_TRITON and cb_logits.is_cuda:
+        if device_delays is not None:
+            from .delay_pattern_mask import mask_audio_logits_
+
+            mask_audio_logits_(cb_logits, device_delays, bos_pre, eos_pre)
+        elif current_platform.is_cuda() and HAS_TRITON and cb_logits.is_cuda:
             from .delay_pattern_mask import mask_audio_logits_
 
             delay_states = []
@@ -1488,14 +1573,44 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         )
         codes_flat = codes_2d.view(cb_logits.shape[0], cb_logits.shape[1]).to(torch.long)
 
+        if device_delays is not None:
+            codes_flat = codes_flat.contiguous()
+            self._advance_device_audio(device_keys, device_delays, codes_flat, cb_logits)
+            emitted = codes_flat
+        else:
+            emitted = self._advance_host_audio(codes_flat, cb_logits, audio_row_indices, request_ids, sampling_metadata)
+
+        self._all_rows_have_codes = len(audio_row_indices) + len(seeded_rows) == sampled_flat.numel()
+        if len(audio_row_indices) == sampled_flat.numel():
+            codes_full = emitted
+        else:
+            codes_full = torch.full(
+                (sampled_flat.numel(), num_codebooks_local), -1, dtype=torch.long, device=hidden.device
+            )
+            if audio_row_indices:
+                codes_full[is_audio] = emitted
+            if seeded_frame is not None:
+                codes_full[seeded_rows] = seeded_frame
+        self._last_audio_codes = codes_full
+        self._postprocess_cursor = 0
+        return sampler_output
+
+    def _advance_host_audio(
+        self,
+        codes_flat: torch.Tensor,
+        cb_logits: torch.Tensor,
+        audio_row_indices: list[int],
+        request_ids: list[str] | None,
+        sampling_metadata: SamplingMetadata | None,
+    ) -> torch.Tensor:
         # (PyTorch align): Repetition-Aware Sampling (RAS). Upstream
         # ``HiggsAudioModel._sample_audio_tokens`` re-samples any codebook
         # that just emitted the same token >= ras_win_max_num_repeat times
         # in the last ras_win_len steps. This breaks codebook collapse loops
         # — a 3B model with greedy/low-temp sampling often locks into one
         # value otherwise.
-        ras_win_len = 7
-        ras_win_max_num_repeat = 2
+        ras_win_len = _RAS_WINDOW
+        ras_win_max_num_repeat = _RAS_REPEAT_THRESHOLD
         # Codes_flat is [N_audio, Q]; we re-sample PER (audio_position, codebook)
         # row that hits the repeat threshold over the last ras_win_len audio
         # frames of that codebook's history (from state.audio_out_ids).
@@ -1611,31 +1726,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
                 state["audio_out_ids"] = torch.cat([state["audio_out_ids"], this_codes.unsqueeze(-1)], dim=-1)
             new_codes_flat.append(this_codes)
 
-        # Reassemble the per-position codes tensor with the post-delay-pattern
-        # values; `-1` rows mark "no audio code at this position".
-        codes_full = torch.full(
-            (int(sampled_flat.numel()), num_codebooks),
-            -1,
-            dtype=torch.long,
-            device=hidden.device,
-        )
-        if new_codes_flat:
-            stacked = torch.stack(new_codes_flat, dim=0).to(hidden.device)
-            codes_full[is_audio] = stacked
-        # Emit the seeded all-BOS frame at the prefill-end (AUDIO_INIT)
-        # rows so the talker output has the leading delay-pattern frame the
-        # downstream revert helper expects.
-        if seeded_rows and seeded_frame is not None:
-            seeded_rows_idx = torch.tensor(seeded_rows, dtype=torch.long, device=hidden.device)
-            codes_full.index_copy_(
-                0,
-                seeded_rows_idx,
-                seeded_frame.unsqueeze(0).expand(len(seeded_rows), -1).to(hidden.device),
-            )
-
-        self._last_audio_codes = codes_full
-        self._postprocess_cursor = 0
-        return sampler_output
+        return torch.stack(new_codes_flat) if new_codes_flat else codes_flat
 
     @staticmethod
     def _sample_audio_codes_upstream(
