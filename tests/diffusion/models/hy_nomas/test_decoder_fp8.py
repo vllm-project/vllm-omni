@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from vllm_omni.diffusion.models.hy_nomas.decoder import (
     PixelUMMArchitecture,
     PixelUMMDecoder,
     _ensure_block_fp8_kernel,
+    _strict_fp8_quant_scheme,
 )
 from vllm_omni.diffusion.models.hy_nomas.decoder_fp8 import validate_fp8_checkpoint
 
@@ -41,6 +43,44 @@ def _make_fp8_method(kernel, use_marlin=True):
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
     )
+
+
+@pytest.mark.parametrize("initial", [False, True, None], ids=["false", "true", "missing"])
+@pytest.mark.parametrize("failure", [False, True], ids=["success", "exception"])
+def test_strict_fp8_quant_scheme_restores_override(monkeypatch, initial, failure):
+    if initial is None:
+        monkeypatch.delitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", raising=False)
+    else:
+        monkeypatch.setitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", initial)
+    before = (
+        "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__,
+        vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME"),
+    )
+
+    if failure:
+        with pytest.raises(RuntimeError, match="injected"):
+            with _strict_fp8_quant_scheme():
+                assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+                raise RuntimeError("injected")
+    else:
+        with _strict_fp8_quant_scheme():
+            assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+
+    after = (
+        "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__,
+        vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME"),
+    )
+    assert after == before
+
+
+def test_strict_fp8_quant_scheme_is_reentrant(monkeypatch):
+    monkeypatch.delitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", raising=False)
+    with _strict_fp8_quant_scheme():
+        assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+        with _strict_fp8_quant_scheme():
+            assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+        assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+    assert "VLLM_STRICT_QUANT_SCHEME" not in vllm_envs.__dict__
 
 
 def test_ensure_block_fp8_kernel_keeps_block_kernel(monkeypatch):
@@ -107,6 +147,89 @@ def test_ensure_block_fp8_kernel_rejects_unavailable_kernel(monkeypatch, failure
     with pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute"):
         _ensure_block_fp8_kernel(module, method)
 
+    assert "VLLM_STRICT_QUANT_SCHEME" not in vllm_envs.__dict__
+
+
+def test_ensure_block_fp8_kernel_serializes_concurrent_initialization(monkeypatch):
+    module_one = torch.nn.Linear(128, 128, bias=False)
+    module_two = torch.nn.Linear(128, 128, bias=False)
+    method_one = _make_fp8_method(object())
+    method_two = _make_fp8_method(object())
+    replacement = object.__new__(DummyBlockKernel)
+    entered_first = threading.Event()
+    allow_first_exit = threading.Event()
+    second_ready = threading.Event()
+    second_entered = threading.Event()
+    counter_lock = threading.Lock()
+    active = 0
+    max_active = 0
+    calls = 0
+    errors = {}
+
+    def fake_init(**_):
+        nonlocal active, max_active, calls
+        with counter_lock:
+            active += 1
+            max_active = max(max_active, active)
+            call_number = calls
+            calls += 1
+        try:
+            assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+            if call_number == 0:
+                entered_first.set()
+                assert allow_first_exit.wait(timeout=5)
+                assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+                raise ValueError("first initialization failed")
+            second_entered.set()
+            assert vllm_envs.VLLM_STRICT_QUANT_SCHEME is True
+            return replacement
+        finally:
+            with counter_lock:
+                active -= 1
+
+    def first_worker():
+        try:
+            _ensure_block_fp8_kernel(module_one, method_one)
+        except Exception as exc:
+            errors["first"] = exc
+
+    def second_worker():
+        second_ready.set()
+        try:
+            _ensure_block_fp8_kernel(module_two, method_two)
+        except Exception as exc:
+            errors["second"] = exc
+
+    monkeypatch.delitem(vllm_envs.__dict__, "VLLM_STRICT_QUANT_SCHEME", raising=False)
+    monkeypatch.setattr(linear_kernels, "init_fp8_linear_kernel", fake_init)
+    monkeypatch.setattr(quant_activation, "expose_input_quant_key", lambda *_: None)
+
+    first = threading.Thread(target=first_worker, daemon=True)
+    second = threading.Thread(target=second_worker, daemon=True)
+    first.start()
+    second_started = False
+    try:
+        assert entered_first.wait(timeout=5)
+        second.start()
+        second_started = True
+        assert second_ready.wait(timeout=5)
+        assert not second_entered.wait(timeout=0.05)
+    finally:
+        allow_first_exit.set()
+        first.join(timeout=5)
+        if second_started:
+            second.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert max_active == 1
+    assert isinstance(errors.get("first"), ValueError)
+    assert "no supported block-FP8 kernel" in str(errors["first"])
+    assert "second" not in errors
+    assert calls == 2
+    assert second_entered.is_set()
+    assert method_two.fp8_linear is replacement
+    assert method_two.use_marlin is False
     assert "VLLM_STRICT_QUANT_SCHEME" not in vllm_envs.__dict__
 
 

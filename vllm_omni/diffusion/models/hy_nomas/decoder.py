@@ -16,6 +16,7 @@
 
 import math
 import struct
+import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -65,22 +66,24 @@ LATENT_CHANNELS = 32
 # A DCAE latent cell is (4, 32, 32) pixels: 1 tubelet in time, 2 x 2 in space.
 LATENT_TOKEN_GRID = 2
 _QK_CHUNK_INPUT_BYTES = 16 * 2**20
+_STRICT_FP8_QUANT_SCHEME_LOCK = threading.RLock()
 
 
 @contextmanager
 def _strict_fp8_quant_scheme() -> Iterator[None]:
     import vllm.envs as vllm_envs
 
-    had_override = "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__
-    previous = vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME")
-    vllm_envs.VLLM_STRICT_QUANT_SCHEME = True
-    try:
-        yield
-    finally:
-        if had_override:
-            vllm_envs.VLLM_STRICT_QUANT_SCHEME = previous
-        else:
-            vllm_envs.__dict__.pop("VLLM_STRICT_QUANT_SCHEME", None)
+    with _STRICT_FP8_QUANT_SCHEME_LOCK:
+        had_override = "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__
+        previous = vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME")
+        vllm_envs.VLLM_STRICT_QUANT_SCHEME = True
+        try:
+            yield
+        finally:
+            if had_override:
+                vllm_envs.VLLM_STRICT_QUANT_SCHEME = previous
+            else:
+                vllm_envs.__dict__.pop("VLLM_STRICT_QUANT_SCHEME", None)
 
 
 def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None:
