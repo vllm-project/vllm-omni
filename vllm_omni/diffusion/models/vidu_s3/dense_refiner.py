@@ -223,16 +223,16 @@ class ViduS3DenseRefiner(nn.Module):
         avatar = self.task == "avatar"
         head_dim = self.patch_embed[0].out_features // self.num_heads
         video_rope = video_rotary(((frames, height, width),), 0, head_dim, state.device, mode="exp")
-        if not avatar:
-            counts = sequence_counts(frames * height * width, self.cp_group)
-            rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
-            start = sum(counts[:rank])
-            boundary = (frames - 1) * height * width
-            if start >= boundary or start + counts[rank] <= boundary:
-                return int(start >= boundary), video_rope, None
-        selector = torch.arange(frames, device=state.device) >= (1 if avatar else frames - 1)
-        selector = selector.repeat_interleave(height * width).long()
-        selector = split_sequence(selector, self.cp_group)
+        boundary = (1 if avatar else frames - 1) * height * width
+        counts = sequence_counts(frames * height * width, self.cp_group)
+        rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
+        start = sum(counts[:rank])
+        selector: Tensor | int
+        if start >= boundary or start + counts[rank] <= boundary:
+            selector = int(start >= boundary)
+        else:
+            tokens = torch.arange(start, start + counts[rank], device=state.device)
+            selector = (tokens >= boundary).long()
         audio_rope = None
         if avatar:
             audio_rope = temporal_rotary(

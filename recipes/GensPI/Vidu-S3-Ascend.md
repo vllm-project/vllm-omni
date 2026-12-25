@@ -139,6 +139,26 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
+## Avatar Mini VAE on Ascend A2
+
+For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to
+`true` to opt in on Ascend. The development measurements used Ascend A2.
+The encoder and decoder can be configured independently.
+
+```yaml
+model_config:
+  model_variant: avatar-mini
+  enable_vae_fast_path: true
+vae_encode_fast_path: channels_last
+vae_fast_path: channels_last
+```
+
+At the `channels_last` level, the encoder can use Conv2D for an uncached
+single frame. The decoder can pass symmetric spatial padding to Conv3D.
+Both keep channels-first storage on NPU. Rounding can differ from the
+reference. The default `lossless` level skips both substitutions.
+Use `off` to retain the reference forward for either component.
+
 ## Ascend 910B acceleration
 
 On Ascend 910B devices, groupwise INT8 projections use BF16 activations with

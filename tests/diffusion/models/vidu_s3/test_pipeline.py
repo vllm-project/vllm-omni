@@ -3606,6 +3606,232 @@ def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) 
         assert ref_audio.shape == audio.shape
 
 
+@pytest.mark.parametrize(("rank", "parts", "expected"), [(0, 4, 0), (1, 4, 1), (0, 3, [0, 0, 0, 1]), (2, 3, 1)])
+def test_avatar_selector_preserves_audio_and_handles_split_boundary(monkeypatch, rank, parts, expected):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    monkeypatch.setattr(ref.dist, "get_world_size", lambda group: parts)
+    monkeypatch.setattr(ref.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(ref, "video_rotary", lambda *a, **kw: "video")
+    monkeypatch.setattr(ref, "temporal_rotary", lambda *a, **kw: "audio")
+    model = SimpleNamespace(
+        task="avatar",
+        patch_embed=[SimpleNamespace(out_features=128)],
+        num_heads=1,
+        cp_group=object(),
+        rope_interpolate_factor=1,
+    )
+    selector, video, audio = ref.ViduS3DenseRefiner.prepare_positions(
+        model, torch.empty(1, 1, 4, 1, 3), torch.empty(1, 2, 3)
+    )
+    assert (selector.tolist() if isinstance(selector, torch.Tensor) else selector) == expected
+    assert (video, audio) == ("video", "audio")
+
+
+@pytest.mark.parametrize("scalar", [0, 1])
+def test_avatar_selector_block_output_bytes(scalar):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    block = ref.RefinerBlock.__new__(ref.RefinerBlock)
+    torch.nn.Module.__init__(block)
+    block.x_modulation = torch.linspace(-0.75, 1.25, 2 * 4 * 128).view(2, 4, 128)
+    block.self_attention = lambda video, audio, *_: (video, audio)
+    block.x_mlp = torch.nn.Identity()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        final = ref.FinalLayer(128, 16)
+    final.scale = torch.linspace(0.25, 1.25, 2 * 128).view(2, 128)
+    model = SimpleNamespace(vidu_blocks=[block], final_layer=final)
+    video = torch.linspace(-2, 2, 7 * 128, dtype=torch.bfloat16).view(1, 7, 128)
+    indices = torch.full((video.size(1),), scalar, dtype=torch.long)
+    reference = ref.ViduS3DenseRefiner._forward_blocks(model, video, None, indices, None, None)
+    actual = ref.ViduS3DenseRefiner._forward_blocks(model, video, None, scalar, None, None)
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
+def _load_avatar_npu_vae(monkeypatch, tmp_path, opt_in, decode, encode, vae):
+    codec = torch.nn.Module()
+    codec.vae = vae
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    pipe = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        variant="mini",
+        task="avatar",
+        model_root=tmp_path,
+        wan_vae_path=lambda: tmp_path,
+        enable_vae_fast_path=opt_in is not False,
+        od_config=SimpleNamespace(
+            vae_fast_path=decode,
+            vae_encode_fast_path=encode,
+            model_config={} if opt_in is None else {"enable_vae_fast_path": opt_in},
+            parallel_config=SimpleNamespace(vae_patch_parallel_size=1),
+        ),
+    )
+    assert ViduS3Pipeline.load_vae(pipe) is codec
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "decode", "encode"),
+    [
+        (None, "channels_last", "channels_last"),
+        (False, "channels_last", "channels_last"),
+        (True, "off", "off"),
+        (True, "off", "channels_last"),
+        (True, "channels_last", "off"),
+        (True, "channels_last", "lossless"),
+        (True, "lossless", "channels_last"),
+        (True, "channels_last", "channels_last"),
+    ],
+)
+def test_avatar_npu_vae_explicit_opt_in_and_component_switches(monkeypatch, tmp_path, opt_in, decode, encode):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards, install
+
+    vae = _tiny_vidu_wan_vae()
+    _load_avatar_npu_vae(monkeypatch, tmp_path, opt_in, decode, encode, vae)
+    for component, attr, level in (
+        (vae.encoder, install.ENCODER_REPORT_ATTR, encode),
+        (vae.decoder, install.REPORT_ATTR, decode),
+    ):
+        report = getattr(vae, attr, None)
+        if opt_in is not True or level == "off":
+            assert report is None and "forward" not in vars(component.conv_in)
+            continue
+        assert report is not None
+        assert report.installed and report.level == level and not report.channels_last
+        assert component.conv_in.weight.is_contiguous()
+        cfg = getattr(component.conv_in, forwards.CFG_ATTR)
+        assert cfg.single_frame_conv2d == (component is vae.encoder and level == "channels_last")
+        assert cfg.implicit_spatial_padding == (component is vae.decoder and level == "channels_last")
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_avatar_vae_convolutions_preserve_temporal_context(monkeypatch, tmp_path, cached):
+    from unittest.mock import Mock
+
+    vae = _tiny_vidu_wan_vae(dtype=torch.float32)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "channels_last", vae)
+    conv2d = Mock(wraps=torch.nn.functional.conv2d)
+    monkeypatch.setattr(torch.nn.functional, "conv2d", conv2d)
+    for conv in (vae.encoder.conv_in, vae.decoder.conv_in):
+        for frames in (1, 3):
+            x = torch.randn(1, conv.in_channels, frames, 6, 7)
+            cache = torch.randn(1, conv.in_channels, 2, 6, 7) if cached else None
+            expected = type(conv).forward(conv, x, cache)
+            conv2d.reset_mock()
+            actual = conv(x, cache)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            assert conv2d.call_count == int(conv is vae.encoder.conv_in and not cached and frames == 1)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_avatar_npu_vae_conv_out_preserves_verified_padding(monkeypatch, tmp_path, cached):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards
+
+    vae = _tiny_vidu_wan_vae(dtype=torch.float32)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "off", vae)
+    conv = vae.decoder.conv_out
+    cfg = getattr(conv, forwards.CFG_ATTR)
+    assert cfg.verify_spatial_padding and not cfg.implicit_spatial_padding
+    assert getattr(vae.decoder.conv_in, forwards.CFG_ATTR).implicit_spatial_padding
+    x = torch.randn(1, conv.in_channels, 1, 6, 7)
+    cache = torch.randn(1, conv.in_channels, 2, 6, 7) if cached else None
+    expected = type(conv).forward(conv, x, cache)
+    torch.testing.assert_close(conv(x, cache), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("component", ["encoder", "decoder"])
+def test_avatar_npu_vae_rollback_is_component_local(tmp_path, monkeypatch, component):
+    from collections.abc import Callable
+
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards, install
+
+    vae = _tiny_vidu_wan_vae()
+    target = getattr(vae, component)
+    conv = target.conv_in
+    set_attr: Callable[..., None] = type(conv).__setattr__
+    attempts = []
+
+    def fail_binding(module, name, value):
+        if module is conv and name == forwards.CFG_ATTR:
+            attempts.append(name)
+            raise RuntimeError("failed to install convolution")
+        set_attr(module, name, value)
+
+    monkeypatch.setattr(type(conv), "__setattr__", fail_binding)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "channels_last", vae)
+    assert attempts == [forwards.CFG_ATTR]
+    assert install.is_installed(vae) == (component == "encoder")
+    assert install.is_encoder_installed(vae) == (component == "decoder")
+    for module in (target, conv):
+        assert "forward" not in vars(module) and forwards.CFG_ATTR not in vars(module)
+
+
+def test_avatar_npu_vae_default_disabled_and_warns_for_unsupported_variant(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    mini_dir = tmp_path / "mini"
+    mini_dir.mkdir()
+    mini_cfg = _config_for(mini_dir, "avatar-mini")
+    mini_cfg.vae_fast_path = "channels_last"
+    mini_cfg.vae_encode_fast_path = "channels_last"
+    with caplog.at_level("WARNING"):
+        mini_pipe = ViduS3Pipeline(od_config=mini_cfg)
+    assert mini_pipe.enable_vae_fast_path is False
+    assert "enable_vae_fast_path is False" in caplog.text
+
+    caplog.clear()
+    edit_dir = tmp_path / "edit"
+    edit_dir.mkdir()
+    edit_cfg = _config_for(edit_dir, "editing-mini")
+    edit_cfg.model_config["enable_vae_fast_path"] = True
+    edit_pipe = ViduS3Pipeline(od_config=edit_cfg)
+    edit_pipe.device = _DeviceDouble("npu", 0)
+    codec = torch.nn.Module()
+    codec.vae = _tiny_vidu_wan_vae()
+    monkeypatch.setattr(edit_pipe, "wan_vae_path", lambda: edit_dir)
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    with caplog.at_level("WARNING"):
+        ViduS3Pipeline.load_vae(edit_pipe)
+    assert "only supported for avatar-mini" in caplog.text
+    assert not getattr(codec.vae, "_vllm_omni_wan_npu_fast_path", False)
+
+
+def test_avatar_npu_vae_registered_provider_takes_precedence(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion import vae_fast_path as registry
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import is_encoder_installed, is_installed
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.model_config["enable_vae_fast_path"] = True
+    config.vae_fast_path = "channels_last"
+    config.vae_encode_fast_path = "lossless"
+    pipe = ViduS3Pipeline(od_config=config)
+    pipe.device = _DeviceDouble("npu", 0)
+    codec = torch.nn.Module()
+    codec.vae = _tiny_vidu_wan_vae()
+    monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path)
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    install = Mock(return_value=SimpleNamespace(installed=True, reason=None))
+    provider = SimpleNamespace(
+        name="vidu_test_npu",
+        matches=lambda vae: vae is codec.vae,
+        supported=lambda ctx: ctx.platform.is_npu(),
+        install=install,
+    )
+    registry.register_vae_fast_path(provider)
+    try:
+        assert pipe.load_vae() is codec
+    finally:
+        registry.unregister_vae_fast_path(provider.name)
+    assert [call.args[1:3] for call in install.call_args_list] == [
+        ("decoder", "channels_last"),
+        ("encoder", "lossless"),
+    ]
+    assert not is_installed(codec.vae) and not is_encoder_installed(codec.vae)
+
+
 def _tiny_vidu_wan_vae(*, dtype: torch.dtype = torch.bfloat16):
     from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import OmniAutoencoderKLWan
 

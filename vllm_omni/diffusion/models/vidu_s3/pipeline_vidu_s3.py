@@ -221,6 +221,8 @@ def resolve_avatar_dac_device(
 
 
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
+    if current_omni_platform.is_npu():
+        return False
     return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
 
 
@@ -661,6 +663,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             device=self.device,
         )
         if self.enable_vae_fast_path:
+            if self.device.type == "npu" and (self.od_config.model_config or {}).get("enable_vae_fast_path") is True:
+                if self.variant == "mini" and self.task == "avatar":
+                    codec.vae._vllm_omni_wan_npu_fast_path = True
+                else:
+                    logger.warning(
+                        "Vidu S3 Ascend VAE fast paths are only supported for avatar-mini; "
+                        "skipping opt-in for variant=%s task=%s",
+                        self.variant,
+                        self.task,
+                    )
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
