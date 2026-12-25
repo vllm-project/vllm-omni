@@ -211,6 +211,24 @@ projections and fused adapters keep the existing path; a request scale folded in
 stays eligible, because MiniMax-H3 does not set `diffusion_lora_scale_in_epilogue`.
 Tiling can change BF16 rounding; verify output quality on your workload.
 
+### Chunked LoRA delta for long sequences
+
+The LoRA update materializes a full-width temporary (`buffer @ B.T`, one
+output slice wide) before adding it to the base output. For long sequences
+that temporary is larger than the on-chip cache, so it is written to and read
+back from device memory. `VLLM_OMNI_LORA_DELTA_CHUNK_MB` processes a few
+hundred rows at a time so the temporary stays cache-resident:
+
+```bash
+export VLLM_OMNI_LORA_DELTA_CHUNK_MB=16
+```
+
+The value is the target temporary size per chunk in MB; `0`, `off` or an unset
+variable keeps the single-call path, as do autograd, `VLLM_BATCH_INVARIANT` and
+inputs shorter than one chunk. Every row still depends only on its own input
+row, but the GEMM row count changes, so results can differ from the single-call
+path in the last bits. Validate output on the workload before enabling it.
+
 ## Quick Start
 
 ### Offline Inference
