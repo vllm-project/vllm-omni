@@ -330,7 +330,7 @@ window.addEventListener('pagehide', stop);
 byId('download').addEventListener('click', () => {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([JSON.stringify(trace, null, 2)], { type: 'application/json' }));
-  link.download = 'vlive-trace.json';
+  link.download = 'realtime-agent-trace.json';
   link.click();
   URL.revokeObjectURL(link.href);
 });

@@ -1,4 +1,4 @@
-# vLive browser demo
+# Realtime agent test bench
 
 A page for trying the "keep clicking the blue target" loop from
 [#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a Mac. It shows four squares on a canvas.
@@ -23,7 +23,7 @@ the page still works, but it can't count for you, and an early stop of the model
 Serve the page on your own computer. It is plain JavaScript, so there is nothing to build.
 
 ```bash
-python -m http.server 7870 --bind 127.0.0.1 --directory apps/vlive/web
+python -m http.server 7870 --bind 127.0.0.1 --directory examples/online_serving/realtime_agent_web
 ```
 
 If the model runs on another host, forward its port first with `ssh -L 8091:localhost:8091 <host>`. Browsers only

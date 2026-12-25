@@ -7,7 +7,7 @@ const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { chromium } = require('playwright');
 
-const APP = path.resolve(__dirname, '../../apps/vlive/web');
+const APP = path.resolve(__dirname, '../../examples/online_serving/realtime_agent_web');
 let browser, server, origin;
 
 before(async () => {
