@@ -532,9 +532,10 @@ a different experiment. Check each stage's startup log for the actual backend
 and graph mode.
 
 Use the same base profile for both runs. The example inherits the duplex
-profile. For turn mode, point `base_config` at `minicpmo_4_5_turn.yaml` in
-the same deploy directory. Put overrides in the overlay. Editing the shared
-`minicpmo_4_5.yaml` directly can affect both modes.
+profile. For turn mode, keep the absolute directory in `base_config` and
+replace only the filename with `minicpmo_4_5_turn.yaml`. Relative paths
+resolve from the directory containing the overlay. Keep overrides in the overlay.
+Editing `minicpmo_4_5.yaml` directly can affect both modes.
 On CUDA, the turn profile enables stage-0 prefix caching by default and
 the duplex profile disables it. Their n-gram lookaheads also differ.
 Keep the resolved prefix caching and speculative decoding settings fixed
