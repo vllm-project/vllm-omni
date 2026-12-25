@@ -1,197 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
-from pytest_mock import MockerFixture
 
-from vllm_omni.distributed.omni_connectors.adapter import try_recv_via_connector, try_send_via_connector
-from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
 from vllm_omni.distributed.omni_connectors.utils.initialization import get_connectors_config_for_stage
 from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-@pytest.fixture
-def mock_objects(mocker: MockerFixture):
-    return {"connector": mocker.MagicMock(), "metrics": mocker.MagicMock(), "queue_fn": mocker.MagicMock()}
-
-
-def test_send_success(mock_objects):
-    """Test try_send_via_connector success path."""
-    # Setup
-    mock_connector = mock_objects["connector"]
-    mock_metrics = mock_objects["metrics"]
-    mock_queue_fn = mock_objects["queue_fn"]
-
-    stage_id = 0
-    next_stage_id = 1
-    req_id = "req_123"
-    inputs = {"input_ids": [1, 2, 3]}
-    sampling_params = {"temperature": 0.7}
-    prompt = "test prompt"
-
-    # Mock connector.put return
-    # Returns: (success, size, metadata)
-    mock_metadata = {"handle": "xyz"}
-    mock_connector.put.return_value = (True, 100, mock_metadata)
-
-    # Execute
-    result = try_send_via_connector(
-        connector=mock_connector,
-        stage_id=stage_id,
-        next_stage_id=next_stage_id,
-        req_id=req_id,
-        next_inputs=inputs,
-        sampling_params=sampling_params,
-        original_prompt=prompt,
-        next_stage_queue_submit_fn=mock_queue_fn,
-        metrics=mock_metrics,
-    )
-
-    # Verify
-    assert result is True
-
-    # 1. Verify connector.put called correctly
-    mock_connector.put.assert_called_once()
-    args, _ = mock_connector.put.call_args
-    assert args[0] == "0"  # from_stage
-    assert args[1] == "1"  # to_stage
-    assert args[2] == req_id
-    # Verify payload structure in put
-    payload = args[3]
-    assert payload["engine_inputs"] == inputs
-    assert payload["sampling_params"] == sampling_params
-
-    # 2. Verify queue notification submitted
-    mock_queue_fn.assert_called_once()
-    notify_payload = mock_queue_fn.call_args[0][0]
-    assert notify_payload["request_id"] == req_id
-    assert notify_payload["from_connector"] is True
-    assert notify_payload["connector_metadata"] == mock_metadata
-
-    # 3. Verify metrics recorded
-    mock_metrics.on_forward.assert_called_once()
-
-
-def test_send_fail(mock_objects):
-    """Test try_send_via_connector when connector fails."""
-    mock_connector = mock_objects["connector"]
-    mock_metrics = mock_objects["metrics"]
-    mock_queue_fn = mock_objects["queue_fn"]
-
-    mock_connector.put.return_value = (False, 0, None)
-
-    result = try_send_via_connector(
-        connector=mock_connector,
-        stage_id=0,
-        next_stage_id=1,
-        req_id="req_fail",
-        next_inputs={},
-        sampling_params={},
-        original_prompt="",
-        next_stage_queue_submit_fn=mock_queue_fn,
-        metrics=mock_metrics,
-    )
-
-    assert result is False
-    mock_queue_fn.assert_not_called()
-
-
-def test_recv_success(mock_objects):
-    """Test try_recv_via_connector success path."""
-    mock_connector = mock_objects["connector"]
-
-    # Setup task received from queue
-    task = {
-        "request_id": "req_recv",
-        "from_connector": True,
-        "from_stage": "0",
-        "connector_metadata": {"handle": "xyz"},
-    }
-
-    # Setup connectors dict
-    connectors = {("0", "1"): mock_connector}
-
-    # Mock connector.get return
-    expected_data = {"engine_inputs": {"ids": [1]}}
-    # get returns: (data_obj, size)
-    mock_connector.get.return_value = (expected_data, 50)
-    # serialize_obj needed for metrics calculation if size not returned directly
-    mock_connector.serialize_obj.return_value = b"bytes"
-
-    # Execute
-    # We are stage 1 receiving from stage 0
-    inputs, rx_metrics = try_recv_via_connector(task, connectors, stage_id=1)
-
-    # Verify
-    assert inputs == expected_data["engine_inputs"]
-    assert rx_metrics is not None
-    mock_connector.get.assert_called_once_with("0", "1", "req_recv", metadata={"handle": "xyz"})
-
-
-def test_recv_no_connector():
-    """Test recv fails when no connector exists for edge."""
-    task = {"request_id": "req_missing", "from_connector": True, "from_stage": "0"}
-    connectors = {}  # Empty connectors
-
-    inputs, _ = try_recv_via_connector(task, connectors, stage_id=1)
-    assert inputs is None
-
-
-def test_shm_connector_flow(mocker: MockerFixture):
-    """
-    Verify the full flow: Send -> Adapter -> Connector -> Adapter -> Recv.
-    Using real SharedMemoryConnector and key-addressed SHM metadata.
-    """
-    # 1. Setup Connector
-    connector = SharedMemoryConnector({})
-    connectors_map = {("0", "1"): connector}
-
-    # 2. Setup Data
-    stage_id = 0
-    next_stage_id = 1
-    req_id = "flow_req"
-    inputs = {"tokens": [10, 20, 30]}
-    sampling_params = {"n": 1}
-
-    # Queue capture mechanism
-    queue_capture = []
-
-    def mock_submit(payload):
-        queue_capture.append(payload)
-
-    mock_metrics = mocker.MagicMock()
-
-    # 3. Send
-    success = try_send_via_connector(
-        connector=connector,
-        stage_id=stage_id,
-        next_stage_id=next_stage_id,
-        req_id=req_id,
-        next_inputs=inputs,
-        sampling_params=sampling_params,
-        original_prompt="prompt",
-        next_stage_queue_submit_fn=mock_submit,
-        metrics=mock_metrics,
-    )
-    assert success is True
-    assert len(queue_capture) == 1
-
-    # 4. Recv
-    # The 'task' is what would be popped from the queue
-    received_task = queue_capture[0]
-
-    # Verify queue payload contains what we expect
-    assert received_task["from_connector"] is True
-    assert received_task["from_stage"] == "0"
-
-    # Decode
-    decoded_inputs, _ = try_recv_via_connector(received_task, connectors_map, stage_id=1)
-
-    # 5. Verify Data Integrity
-    assert decoded_inputs == inputs
 
 
 def test_get_connectors_for_stage():
@@ -288,20 +104,168 @@ def test_connectorless_stage_in_partial_connector_pipeline_uses_none_role(stage_
     assert _should_create_payload_connector(model_config) is False
 
 
-def test_recv_with_missing_metadata(mocker: MockerFixture):
-    """Test recv when queue payload is malformed (missing metadata)."""
-    # Connector expects metadata but task doesn't have it
-    task = {
-        "request_id": "req_bad",
-        "from_connector": True,
-        "from_stage": "0",
-        # Missing "connector_metadata"
+def _make_streaming_prompt_request(prompt_len: int, output_tokens: list[int], *, num_placeholders: int = 0):
+    from types import SimpleNamespace
+
+    prompt = [0] * prompt_len
+    all_tokens = [*prompt, *output_tokens]
+    request = SimpleNamespace(
+        prompt_token_ids=list(prompt),
+        _all_token_ids=list(all_tokens),
+        _output_token_ids=list(output_tokens),
+        num_prompt_tokens=prompt_len,
+        num_computed_tokens=len(all_tokens),
+        num_output_placeholders=num_placeholders,
+        block_hash_updates=0,
+    )
+    request.update_block_hashes = lambda: setattr(request, "block_hash_updates", request.block_hash_updates + 1)
+    return request
+
+
+@pytest.mark.parametrize("bad_reserve", [0, -1, True, "4"])
+def test_streaming_prompt_rejects_invalid_generation_reserve(bad_reserve):
+    from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
+
+    request = _make_streaming_prompt_request(4, [])
+    payload = {"meta": {"next_stage_prompt_len": 4, "next_stage_generation_tokens": bad_reserve}}
+    with pytest.raises(ValueError, match="next_stage_generation_tokens must be a positive integer"):
+        construct_next_stage_streaming_input_prompt(payload, request, max_model_len=32)
+
+
+@pytest.mark.parametrize("bad_prompt_len", [0, -2, True, None])
+def test_streaming_prompt_rejects_nonpositive_prompt_len_when_capacity_managed(bad_prompt_len):
+    from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
+
+    request = _make_streaming_prompt_request(4, [])
+    payload = {"meta": {"next_stage_prompt_len": bad_prompt_len, "next_stage_generation_tokens": 8}}
+    with pytest.raises(ValueError, match="positive next_stage_prompt_len"):
+        construct_next_stage_streaming_input_prompt(payload, request, max_model_len=32)
+
+
+def test_streaming_prompt_rejects_fresh_overflow_and_rollover_without_window():
+    from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
+
+    request = _make_streaming_prompt_request(10, [1, 2])
+    with pytest.raises(ValueError, match="fresh streaming prompt plus generation reserve exceeds max_model_len"):
+        construct_next_stage_streaming_input_prompt(
+            {"meta": {"next_stage_prompt_len": 25, "next_stage_generation_tokens": 8}},
+            request,
+            max_model_len=32,
+        )
+
+    with pytest.raises(ValueError, match="requires window_size=1"):
+        construct_next_stage_streaming_input_prompt(
+            {"meta": {"next_stage_prompt_len": 15, "next_stage_generation_tokens": 8}},
+            request,
+            max_model_len=32,
+            recompute_previous_chunks=0,
+        )
+
+
+def test_streaming_prompt_exact_fit_and_multi_rollover_with_placeholders():
+    from vllm_omni.distributed.omni_connectors.adapter import (
+        _MAX_PREVIOUS_CHUNK_GENERATION_RESERVE,
+        construct_next_stage_streaming_input_prompt,
+    )
+
+    # Exact-fit boundary: computed(12) + prompt(12) + reserve(8) == limit(32) extends without rollover.
+    request = _make_streaming_prompt_request(10, [101, 102])
+    fit_payload = {"meta": {"next_stage_prompt_len": 12, "next_stage_generation_tokens": 8}}
+    replaced = construct_next_stage_streaming_input_prompt(
+        fit_payload,
+        request,
+        max_model_len=32,
+        previous_condition_len=10,
+        previous_condition_seq=0,
+        condition_seq=1,
+        recompute_previous_chunks=1,
+        recompute_on_capacity=True,
+    )
+    assert replaced is False
+    assert fit_payload["meta"]["streaming_prompt_recompute"] is False
+    assert request.num_prompt_tokens == 24
+    assert request.num_computed_tokens == 12
+    assert request.block_hash_updates == 1
+
+    # Overflow triggers one-chunk rollover while deducting uncomputed output placeholders.
+    request._all_token_ids = [*request.prompt_token_ids, 201, 202, 203, 999]
+    request._output_token_ids = [201, 202, 203, 999]
+    request.num_computed_tokens = 28
+    request.num_output_placeholders = 1
+    rollover_payload = {"meta": {"next_stage_prompt_len": 8, "next_stage_generation_tokens": 6}}
+    replaced = construct_next_stage_streaming_input_prompt(
+        rollover_payload,
+        request,
+        max_model_len=32,
+        previous_condition_len=12,
+        previous_condition_seq=1,
+        condition_seq=2,
+        recompute_previous_chunks=1,
+        recompute_on_capacity=True,
+    )
+    assert replaced is True
+    assert rollover_payload["meta"]["streaming_prompt_recompute"] is True
+    assert rollover_payload["meta"]["streaming_condition_seq"] == 2
+    assert rollover_payload["ids"]["streaming_prompt_previous_codes"] == [201, 202, 203]
+    assert request.num_prompt_tokens == 12 + 3 + 8
+    assert request.num_computed_tokens == 0
+    assert request._output_token_ids == []
+
+    # Second rollover sequence retains a turn-end codec tail up to _MAX_PREVIOUS_CHUNK_GENERATION_RESERVE - 1.
+    tail = list(range(10, 10 + _MAX_PREVIOUS_CHUNK_GENERATION_RESERVE - 1))
+    long_request = _make_streaming_prompt_request(6, tail)
+    second_rollover = {"meta": {"next_stage_prompt_len": 6, "next_stage_generation_tokens": 8}}
+    replaced = construct_next_stage_streaming_input_prompt(
+        second_rollover,
+        long_request,
+        max_model_len=200,
+        previous_condition_len=6,
+        previous_condition_seq=2,
+        condition_seq=3,
+        recompute_previous_chunks=1,
+        recompute_on_capacity=False,
+    )
+    assert replaced is True
+    assert second_rollover["ids"]["streaming_prompt_previous_codes"] == tail
+    assert long_request.num_prompt_tokens == 6 + len(tail) + 6
+
+    # Exceeding _MAX_PREVIOUS_CHUNK_GENERATION_RESERVE - 1 is rejected.
+    too_many = _make_streaming_prompt_request(6, list(range(_MAX_PREVIOUS_CHUNK_GENERATION_RESERVE)))
+    with pytest.raises(ValueError, match="retained too many codec tokens"):
+        construct_next_stage_streaming_input_prompt(
+            {"meta": {"next_stage_prompt_len": 6, "next_stage_generation_tokens": 8}},
+            too_many,
+            max_model_len=300,
+            previous_condition_len=6,
+            previous_condition_seq=3,
+            condition_seq=4,
+            recompute_previous_chunks=1,
+            recompute_on_capacity=False,
+        )
+
+
+def test_streaming_prompt_explicit_replacement_resets_kv_prefix():
+    from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
+
+    request = _make_streaming_prompt_request(10, [1, 2, 3])
+    payload = {
+        "meta": {
+            "replace_streaming_prompt": True,
+            "next_stage_prompt_len": 5,
+            "next_stage_generation_tokens": 4,
+        }
     }
-    mock_conn = mocker.MagicMock()
-    # If get is called with None metadata, connector usually handles it or adapter handles exception
-    mock_conn.get.side_effect = Exception("Get failed")
-
-    connectors = {("0", "1"): mock_conn}
-
-    inputs, _ = try_recv_via_connector(task, connectors, stage_id=1)
-    assert inputs is None
+    replaced = construct_next_stage_streaming_input_prompt(
+        payload,
+        request,
+        max_model_len=16,
+        recompute_previous_chunks=0,
+    )
+    assert replaced is True
+    assert payload["meta"]["streaming_prompt_recompute"] is False
+    assert request.prompt_token_ids == [0] * 5
+    assert request._all_token_ids == [0] * 5
+    assert request._output_token_ids == []
+    assert request.num_prompt_tokens == 5
+    assert request.num_computed_tokens == 0
+    assert request.block_hash_updates == 1

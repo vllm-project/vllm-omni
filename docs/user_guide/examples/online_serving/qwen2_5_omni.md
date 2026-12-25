@@ -28,6 +28,27 @@ through upstream's torchcodec/PyAV fallback. To select a decoder, set
 `--stage-overrides '{"0":{"media_io_kwargs":{"audio":{"audio_backend":"torchcodec"}}}}'`.
 The other decoder choices are `soundfile` and `pyav`.
 
+### Optional BF16 projections for Code2Wav
+
+On NVIDIA GPUs with compute capability 8.0 or later, you can enable BF16
+matrix multiplication in the DiT attention and feed-forward projections.
+In a copy of `vllm_omni/deploy/qwen2_5_omni.yaml`, merge the following
+settings into the existing Code2Wav stage and pass the file to
+`--deploy-config`.
+
+```yaml
+- stage_id: 2
+  engine_extras:
+    additional_config:
+      qwen25_dit_bf16: true
+```
+
+The option defaults to `false`. It keeps the original weights and caches
+BF16 copies (352 MiB extra on Qwen2.5-Omni-7B). The projections return FP32
+and add bias in FP32. Generated waveforms can change. The option leaves
+the attention score calculation, solver, vocoder and batching settings
+unchanged. Unsupported devices use the original projections.
+
 ### Send Multi-modal Request
 
 Get into the example folder

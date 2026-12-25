@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
@@ -49,12 +50,13 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
+    WEIGHT_TRANSFER_RPC_METHODS,
     DiffusionSubmitKwargs,
     StagePoolClient,
     StagePoolDiffusionClient,
     StagePoolLLMClient,
 )
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniSamplingParams
 from vllm_omni.metrics import (
@@ -299,12 +301,6 @@ class StagePool:
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
         model_config = getattr(stage_vllm_config, "model_config", None)
-        self._has_chunk_transfer_adapter = bool(getattr(model_config, "async_chunk", False))
-        # The MRv2 native data plane also publishes inter-stage payloads
-        # through shared memory without async chunk (e.g. the Thinker's full
-        # payload for the Talker), so those stages hold transfer resources
-        # that need the same release RPC. Reuse the scheduler's predicate so
-        # the two gates cannot drift apart.
         self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
@@ -2323,7 +2319,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not (self._has_chunk_transfer_adapter or self._has_native_mrv2_data_plane):
+        if not request_ids or not self._has_native_mrv2_data_plane:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2386,6 +2382,31 @@ class StagePool:
                 return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
         return None
 
+    async def _llm_weight_rpc(
+        self,
+        client: StagePoolLLMClient,
+        method: str,
+        timeout: float | None,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> list[bool | None]:
+        """Collect every worker vote before combining internal DP engine results."""
+        engines = tuple(client.core_engines)
+        world_size = self._stage_vllm_config.parallel_config.world_size
+        if not engines or world_size < 1:
+            raise WeightUpdateUnavailableError("No workers available for weight transfer")
+
+        call = client.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+        results = await asyncio.wait_for(call, timeout=timeout)
+        if tuple(client.core_engines) != engines or len(results) != len(engines):
+            raise WeightUpdateUnavailableError(f"{method} did not confirm all {len(engines)} EngineCores")
+        for engine, replies in zip(engines, results):
+            if not isinstance(replies, list) or len(replies) != world_size:
+                raise WeightUpdateUnavailableError(
+                    f"{method} expected {world_size} worker replies from EngineCore {engine!r}"
+                )
+        return [reply for replies in results for reply in replies]
+
     async def collective_rpc(
         self,
         replica_id: int,
@@ -2421,6 +2442,9 @@ class StagePool:
                 "error": f"stage {self.stage_id} replica {replica_id} is not attached",
             }
         try:
+            if self.stage_type != "diffusion" and method in WEIGHT_TRANSFER_RPC_METHODS:
+                return await self._llm_weight_rpc(cast(StagePoolLLMClient, client), method, timeout, args, kwargs)
+
             if self.stage_type != "diffusion" and method in self._ENGINE_CORE_CONTROL_ASYNC_METHODS:
                 client_method = getattr(client, f"{method}_async", None)
                 if callable(client_method):
@@ -2454,12 +2478,15 @@ class StagePool:
                     return await asyncio.wait_for(result, timeout=timeout)
                 return await result
 
-            return await client.collective_rpc_async(
+            result = await client.collective_rpc_async(
                 method=method,
                 timeout=timeout,
                 args=args,
                 kwargs=kwargs,
             )
+            if method in WEIGHT_TRANSFER_RPC_METHODS and isinstance(result, dict) and result.get("error") is True:
+                raise RuntimeError(result.get("reason", "Diffusion weight RPC failed"))
+            return result
         except Exception as exc:
             logger.exception(
                 "[StagePool] collective_rpc failed: stage=%s replica=%s method=%s",
@@ -2473,14 +2500,22 @@ class StagePool:
                 # Same bool contract as above; the reason is in the log line
                 # emitted just above this branch.
                 return False
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 error = f"{type(exc).__name__}: {method} timed out after {timeout}s"
             else:
                 error = str(exc) or repr(exc)
-            return {
-                "supported": False,
-                "error": error,
-            }
+            failure: dict[str, str | bool] = {"supported": False, "error": error}
+            if method in WEIGHT_TRANSFER_RPC_METHODS:
+                worker_error = isinstance(exc, (TypeError, ValueError, RuntimeError)) or error.startswith(
+                    "Call to collective_rpc method failed:"
+                )
+                failure["unavailable"] = (
+                    not worker_error
+                    or isinstance(exc, (OSError, asyncio.TimeoutError, EngineDeadError, WeightUpdateUnavailableError))
+                    or "timed out" in error.lower()
+                    or "timeout" in error.lower()
+                )
+            return failure
 
     def shutdown_replica(self, replica_id: int) -> None:
         """Shutdown one backend handle in this stage pool."""

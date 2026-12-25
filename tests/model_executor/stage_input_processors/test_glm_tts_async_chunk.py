@@ -77,7 +77,7 @@ def test_glm_tts_mixed_prefill_decode_keeps_each_reference(decode_index, batch_s
     )
     from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
     from vllm_omni.utils.mm_outputs import to_payload_element
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     model = object.__new__(GLMTTSForConditionalGeneration)
     rows = [
