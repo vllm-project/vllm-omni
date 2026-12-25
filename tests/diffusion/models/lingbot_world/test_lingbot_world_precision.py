@@ -315,7 +315,7 @@ def test_sp4_npu_forward_gathers_before_real_head_and_matches_sp1(monkeypatch):
     local_tokens = 12 // sp_size
     block.self_attn.ulysses_world_size = sp_size
     block.ascend = True
-    expected_rank_shards = []
+    expected_rank_shards: list[torch.Tensor] = []
 
     class SPPrepare(nn.Module):
         def forward(self, hidden, camera, tproj, rotary_emb, gather_sp2):
