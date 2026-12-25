@@ -123,8 +123,23 @@ class T5GemmaAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if q.device.type == "cpu" and hasattr(self.rotary_emb, "forward_native"):
-            q, k = self.rotary_emb.forward_native(positions, q, k)
+        if q.device.type == "cpu":
+            rope = self.rotary_emb
+            if hasattr(rope, "forward_static") and hasattr(rope, "_match_cos_sin_cache_dtype"):
+                cos_sin_cache = rope._match_cos_sin_cache_dtype(q)
+                q, k = rope.forward_static(
+                    positions,
+                    q,
+                    k,
+                    rope.head_size,
+                    rope.rotary_dim,
+                    cos_sin_cache,
+                    rope.is_neox_style,
+                )
+            elif hasattr(rope, "forward_native"):
+                q, k = rope.forward_native(positions, q, k)
+            else:
+                q, k = rope(positions, q, k)
         else:
             q, k = self.rotary_emb(positions, q, k)
 

@@ -15,7 +15,6 @@ meta:
   related_recipes: []
   hardware:
     b200: verified
-    b200_4x: verified
     rtx_5090: verified
     rtx_5090_2x: verified
 

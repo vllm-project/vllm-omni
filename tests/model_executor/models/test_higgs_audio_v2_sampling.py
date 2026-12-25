@@ -367,3 +367,33 @@ def test_higgs_audio_v2_stream_token_config_round_trip():
     assert (restored.audio_stream_bos_id, restored.audio_stream_eos_id) == (1024, 1025)
     boundary = HiggsAudioV2Config(codebook_size=8, audio_stream_bos_id=0, audio_stream_eos_id=7)
     assert (boundary.audio_stream_bos_id, boundary.audio_stream_eos_id) == (0, 7)
+
+
+def test_device_bias_tracks_request_order_and_reuse():
+    model = _model()
+    model.config = _Config()
+    model._audio_state = {
+        "end": {"device_delay": torch.tensor([1, 0], dtype=torch.int32)},
+        "live": {"device_delay": torch.tensor([1, 1], dtype=torch.int32)},
+    }
+    keys = ["text", "live", "end", "new"]
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0] = logits[0]
+    expected[1, 4] = logits[1, 4]
+    expected[2, 5] = logits[2, 5]
+    expected[3, 4] = logits[3, 4]
+    model._bias_device_audio(logits, torch.tensor([2, 4, 4, 3]), keys)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+    assert model._last_first_audio_after_bos.tolist() == [False, False, False, True]
+    model.on_requests_finished(["end", "absent"])
+    assert model._device_delays(["end", "live"], logits.device).tolist() == [[0, -1], [1, 1]]
+
+
+def test_dense_publication_preserves_multirow_boundaries():
+    model = _model()
+    model._all_rows_have_codes = True
+    model._last_audio_codes = torch.arange(6).reshape(3, 2)
+    batch = _CodesBatch(num_reqs=3, cu_num_logits_np=np.array([0, 2, 2, 3]))
+    rows = model._current_codes_by_request(batch)["codes"]["audio"]
+    assert [r.tolist() for r in rows] == [[[0, 1], [2, 3]], [], [[4, 5]]]
