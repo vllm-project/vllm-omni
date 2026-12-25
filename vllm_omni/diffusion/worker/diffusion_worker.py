@@ -499,6 +499,8 @@ class DiffusionWorker:
             if operation == "close":
                 return None
             raise ValueError("Live video audio requires a supporting single-GPU pipeline.")
+        if self.vllm_config is None:
+            raise RuntimeError("Live video audio requires an initialized worker.")
         with (
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),

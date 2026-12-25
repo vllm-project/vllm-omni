@@ -72,7 +72,7 @@ class AuraLiveAudio:
                 weight = condition.new_tensor(positions[valid] % 2).view(1, -1, 1) * 0.5
                 condition[:, valid] = torch.lerp(a, b, weight)
             speech_input = condition.transpose(1, 2).unsqueeze(0).to(torch.bfloat16)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast(speech_input.device.type, dtype=torch.bfloat16):
                 speech = pipeline.transformer.encode_audio(speech_input)
                 latent = pipeline._sample_chunk(
                     pipeline.chunk_generator(self.seed, chunk),
