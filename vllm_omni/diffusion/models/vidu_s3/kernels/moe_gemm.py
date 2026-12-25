@@ -25,8 +25,8 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_tensor
-from .gemm import bench_tile, cuda_capability
+from ..utils import cuda_capability, is_accelerator_device
+from .gemm import bench_tile
 
 
 class ExpertRouting(NamedTuple):
@@ -123,7 +123,7 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
     if (
         indices.ndim != 2
-        or (indices.device.type != "npu" and not is_gpu_tensor(indices))
+        or not is_accelerator_device(indices.device)
         or indices.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError("dispatch requires an accelerator int32 or int64 [tokens, top_k] tensor")
@@ -377,7 +377,7 @@ def grouped_w4a8_linear(
         return native_g16_moe(x, weight, group_scale, channel_scale, inv_smooth, routing, gather=gather)
     if (
         x.ndim != 2
-        or (x.device.type != "npu" and not is_gpu_tensor(x))
+        or not is_accelerator_device(x.device)
         or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):
         raise ValueError("Grouped W4A8 requires an accelerator floating-point activation matrix")

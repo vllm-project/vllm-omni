@@ -87,6 +87,7 @@ def prepare_speculative_payload(
     return {
         **multimodal_outputs,
         STAGING_KEY: {
+            "num_reqs": len(req_ids),
             "indices": tuple(indices),
             "offsets": tuple(offsets),
             "ids": ids,
@@ -108,7 +109,8 @@ def finalize_speculative_payload(multimodal_outputs: dict | None) -> dict | None
     ids, embeddings = stage["ids"].cpu(), stage["embeddings"].cpu()
     decode_mask = stage["decode_mask"]
     decode_rows = decode_mask.cpu().tolist() if decode_mask is not None else [True] * len(stage["indices"])
-    payloads: list[dict | None] = [None] * (max(stage["indices"]) + 1)
+    num_reqs = max(int(stage.get("num_reqs", 0)), max(stage["indices"]) + 1)
+    payloads: list[dict | None] = [None] * num_reqs
     for idx, start, end, is_decode in zip(stage["indices"], stage["offsets"], stage["offsets"][1:], decode_rows):
         if not is_decode:
             continue
