@@ -202,8 +202,10 @@ the block loop. The regular path passes the entire layer cache list to each
 block so a Cache-DiT wrapper can drive the stack. The model drops packed
 projection weights on reload, sleep or detection of dynamic LoRA wrappers.
 Request geometry owns RoPE, metadata and workspace.
-Sequence-parallel ranks check library and hardware availability together
-before selecting a communication schedule.
+When explicitly enabled on NPU, workers validate the shared library during
+model construction. If any sequence-parallel rank cannot load the required
+entry points, all ranks fail with instructions to build the library.
+The hardware check at decode still lets ranks fall back together.
 
 ## Weight reloading
 

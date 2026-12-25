@@ -3,7 +3,6 @@
 """Bindings for single-stream CATLASS kernels with a pointer-array ABI."""
 
 import ctypes
-import warnings
 from functools import lru_cache
 from pathlib import Path
 
@@ -31,20 +30,8 @@ def core_count(device: torch.device) -> int | None:
 
 
 @lru_cache(maxsize=16)
-def _load_library(path: Path) -> ctypes.CDLL:
+def load_library(path: Path) -> ctypes.CDLL:
     return ctypes.CDLL(str(path))
-
-
-def supports_launch(library: str | Path, name: str, cores: int | None) -> bool:
-    """Check the launch ABI before packing weights or starting a collective."""
-    if cores is None:
-        return False
-    try:
-        lib = _load_library(Path(library).resolve(strict=True))
-    except OSError as exc:
-        warnings.warn(f"Disabling {name}, failed to load {library}: {exc}", RuntimeWarning, stacklevel=2)
-        return False
-    return hasattr(lib, name + "_v2") or (cores == 24 and hasattr(lib, name))
 
 
 class MegaKernelPlan:
@@ -62,7 +49,7 @@ class MegaKernelPlan:
         self.device = device
         self.stream = torch.npu.current_stream(device)
         self.get_format = torch_npu.get_npu_format
-        self.lib = _load_library(Path(library).resolve(strict=True))
+        self.lib = load_library(Path(library).resolve(strict=True))
         self.workspace = torch.empty(0, device=device, dtype=torch.uint8)
         self._raw_stream = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
 

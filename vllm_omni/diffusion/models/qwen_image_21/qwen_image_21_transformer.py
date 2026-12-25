@@ -1281,10 +1281,16 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         from vllm_omni.platforms import current_omni_platform
 
         self._nz_runs_eager = current_omni_platform.is_npu() and not current_omni_platform.supports_torch_inductor()
+        catlass = None
+        if extras.get("qwen_image_21_megakernel") is True and current_omni_platform.is_npu():
+            from .npu.megakernel import DecodeStack
+
+            catlass = DecodeStack()
+            catlass.require_library(self.parallel_config)
+
         self._catlass = None
         if (
-            extras.get("qwen_image_21_megakernel") is True
-            and current_omni_platform.is_npu()
+            catlass is not None
             and self._enforce_eager
             and self._pointwise_contract_allowed
             and self._nz_weights_supported
@@ -1297,9 +1303,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             and self.causal_condition
             and (num_attention_heads, attention_head_dim, mlp_ratio, eps) == (32, 128, 3, 1e-6)
         ):
-            from .npu.megakernel import DecodeStack
-
-            self._catlass = DecodeStack()
+            self._catlass = catlass
         self._decode_graph_manager = (
             QwenImage21DecodeGraphManager(
                 self,

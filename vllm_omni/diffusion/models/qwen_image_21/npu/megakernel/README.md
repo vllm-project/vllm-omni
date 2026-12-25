@@ -8,9 +8,13 @@ modulation and the prefix cache from prefill. The default Omni path is unchanged
 
 ## Build once and check multiple shapes
 
-For opt-in installation, follow the [NPU installation guide](../../../../../../docs/getting_started/installation/npu.md).
-Use the commands below to build a separate library for development and testing.
-Only the installation command places a library next to the model code.
+After an editable install, follow the [NPU installation guide](../../../../../../docs/getting_started/installation/npu.md)
+to set up CANN and CATLASS. Run
+`python tools/build_megakernel.py qwen_image_21:bf16` from the repository
+root to build or incrementally update the library next to the model code.
+Restart the worker to use the new library.
+
+The commands below build a separate library for standalone testing.
 
 Initialize CANN and a Python environment with PyTorch, torch-npu and
 safetensors. Use CATLASS revision `41bf90da655bba3c66d0acd7e00abe33960ecfd6`
@@ -34,8 +38,8 @@ python -m vllm_omni.diffusion.models.qwen_image_21.npu.megakernel.check --synthe
 
 The same library handles single-device and sequence-parallel calls. Its
 `q21_launch_zn_v2` and `q21_launch_sp_v2` entry points take a runtime Cube
-count. The original entry points retain their 24-Cube ABI. Rebuild older
-libraries once to use a smaller grid.
+count. The standalone plans also accept the original 24-Cube ABI. Rebuild older
+libraries for the model integration, which requires the v2 entry points.
 
 The [shared NPU package](../../../../../platforms/npu/megakernel/README.md)
 owns device selection, packing, launch bindings, Ulysses exchange and the
@@ -118,8 +122,10 @@ od_config.enforce_eager = True
 od_config.extras["qwen_image_21_megakernel"] = True
 ```
 
-Use the default attention configuration. Missing libraries, unsupported
-hardware and incompatible configurations keep the normal model path.
+Use the default attention configuration. Explicit opt-in on NPU checks
+the library at initialization. A missing or incompatible library on any
+SP rank raises a build error on all ranks. With the library installed,
+unsupported hardware and incompatible configurations keep the normal path.
 Use a static, unquantized BF16 model, batch 1, TP1, no offload, LoRA,
 HSDP, cache acceleration or graph capture. The model retains the packed
 weights after first decode and invalidates them on weight reload, sleep

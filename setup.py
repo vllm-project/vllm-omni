@@ -9,31 +9,32 @@ dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA/SAIL) without requiring extras like `[c
 """
 
 import os
+import runpy
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
-_MEGAKERNELS = {
-    "qwen_image_21:bf16": "vllm_omni.diffusion.models.qwen_image_21.npu.megakernel.bf16.libqwen21_block",
-}
+
+def _megakernel_builder():
+    return runpy.run_path(str(Path(__file__).resolve().parent / "tools/build_megakernel.py"))
 
 
 def megakernel_extensions() -> list[Extension]:
     requested = os.getenv("VLLM_OMNI_BUILD_MEGAKERNELS", "").strip()
     if not requested:
         return []
+    available = _megakernel_builder()["TARGETS"]
     targets = dict.fromkeys(item.strip() for item in requested.split(","))
     for name in targets:
-        if name not in _MEGAKERNELS:
-            raise ValueError(f"Unknown MegaKernel {name!r}. Available targets: {', '.join(_MEGAKERNELS)}")
+        if name not in available:
+            raise ValueError(f"Unknown MegaKernel {name!r}. Available targets: {', '.join(available)}")
     if detect_target_device() != "npu":
         raise ValueError("CATLASS MegaKernels require VLLM_OMNI_TARGET_DEVICE=npu")
-    return [Extension(_MEGAKERNELS[name], sources=[]) for name in targets]
+    return [Extension(available[name], sources=[]) for name in targets]
 
 
 class BuildMegaKernels(build_ext):
@@ -43,27 +44,8 @@ class BuildMegaKernels(build_ext):
         return os.path.join(*fullname.split(".")) + ".so"
 
     def build_extension(self, ext: Extension) -> None:
-        root = os.getenv("CATLASS_ROOT")
-        if not root or not (Path(root) / "include/catlass/catlass.hpp").is_file():
-            raise ValueError("Set CATLASS_ROOT to a CATLASS source checkout before building MegaKernels")
-        package, lib = ext.name.rsplit(".", 1)
-        source = Path(__file__).resolve().parent.joinpath(*package.split("."))
         output = Path(self.get_ext_fullpath(ext.name)).resolve()
-        with tempfile.TemporaryDirectory(prefix="omni-catlass-") as build:
-            subprocess.check_call(
-                [
-                    "cmake",
-                    "-S",
-                    str(source),
-                    "-B",
-                    build,
-                    f"-DCATLASS_ROOT={Path(root).resolve()}",
-                    "-DCMAKE_BUILD_TYPE=Release",
-                ]
-            )
-            subprocess.check_call(["cmake", "--build", build, "--target", lib.removeprefix("lib")])
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(build) / output.name, output)
+        _megakernel_builder()["build_megakernel"](ext.name, output)
 
 
 def uninstall_onnxruntime() -> None:

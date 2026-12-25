@@ -34,17 +34,20 @@ def test_select_core_count(name, cube, vector, expected):
     assert runtime.select_core_count(name, cube, vector) == expected
 
 
-def test_launch_abi(monkeypatch, tmp_path):
-    with pytest.warns(RuntimeWarning, match="failed to load"):
-        assert not runtime.supports_launch(tmp_path / "missing.so", "q21_launch_zn", 24)
-    library = SimpleNamespace(q21_launch_zn=object())
-    monkeypatch.setattr(runtime, "_load_library", lambda path: library)
-    assert not runtime.supports_launch(tmp_path / "missing.so", "q21_launch_zn", None)
-    assert runtime.supports_launch(tmp_path, "q21_launch_zn", 24)
-    assert not runtime.supports_launch(tmp_path, "q21_launch_zn", 20)
-    assert not runtime.supports_launch(tmp_path, "q21_launch_sp", 24)
-    library.q21_launch_zn_v2 = object()
-    assert runtime.supports_launch(tmp_path, "q21_launch_zn", 20)
+def test_sp_requires_sp_entry_point(monkeypatch):
+    library = SimpleNamespace(q21_plan=object(), q21_launch_zn_v2=object())
+    monkeypatch.setattr(qwen_runtime, "load_library", lambda path: library)
+    stack = DecodeStack(Path(__file__))
+    stack.require_library(SimpleNamespace(sequence_parallel_size=1))
+    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available, device: available)
+    sp = SimpleNamespace(sequence_parallel_size=2)
+    with pytest.raises(RuntimeError, match="qwen_image_21:bf16"):
+        stack.require_library(sp)
+    library.q21_launch_sp_v2 = object()
+    stack.require_library(sp)
+    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available, device: False)
+    with pytest.raises(RuntimeError, match="restart all workers"):
+        stack.require_library(sp)
 
 
 @pytest.mark.parametrize(("dtype", "lanes"), [(torch.bfloat16, 16), (torch.int8, 32)])
@@ -76,20 +79,15 @@ def test_unsupported_precision_fails_before_loading_library():
         LinearPlan("missing.so", torch.device("cpu"), precision="int8")
 
 
-@torch.inference_mode()
-def test_missing_installed_kernel_falls_back_once(monkeypatch, tmp_path):
+def test_missing_installed_kernel_explains_how_to_build(tmp_path):
     stack = DecodeStack()
     assert stack.library == Path(qwen_runtime.__file__).parent / "bf16" / "libqwen21_block.so"
     stack.library = tmp_path / "missing.so"
-    parallel = SimpleNamespace(sequence_parallel_size=1)
-    cores = Mock(return_value=24)
-    monkeypatch.setattr(qwen_runtime, "core_count", cores)
-    x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, 256, 4096))
-    with pytest.warns(RuntimeWarning, match="failed to load"):
-        assert stack.select(parallel, x, None, 41) is None
-    assert stack.select(parallel, x, None, 41) is None
+    with pytest.raises(RuntimeError, match="python tools/build_megakernel.py qwen_image_21:bf16") as exc:
+        stack.require_library(SimpleNamespace(sequence_parallel_size=1))
+    assert isinstance(exc.value.__cause__, FileNotFoundError)
+    assert "disable qwen_image_21_megakernel" in str(exc.value)
     assert stack.weights is None
-    cores.assert_called_once_with(x.device)
 
 
 @torch.inference_mode()

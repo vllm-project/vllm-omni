@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from vllm_omni.platforms.npu.megakernel.runtime import core_count, supports_launch
+from vllm_omni.platforms.npu.megakernel.runtime import core_count, load_library
 
 from .bf16.plan import HEADS, BlockWeights, DecodePlan
 
@@ -22,19 +22,43 @@ class DecodeStack:
         self.weights = None
         self._supported = None
 
+    def require_library(self, parallel) -> None:
+        """Fail together at model construction before any rank enters decode."""
+        error = None
+        try:
+            library = load_library(Path(self.library).resolve(strict=True))
+            symbols = ["q21_plan", "q21_launch_zn_v2"]
+            if parallel.sequence_parallel_size > 1:
+                symbols.append("q21_launch_sp_v2")
+            for symbol in symbols:
+                getattr(library, symbol)
+        except (OSError, AttributeError) as exc:
+            error = exc
+
+        if not self._all_ranks(parallel, error is None, torch.device("cpu")):
+            raise RuntimeError(
+                f"Qwen-Image-2.1 MegaKernel requested but {self.library} is missing or incompatible on a worker. "
+                "Source CANN, set CATLASS_ROOT and run 'python tools/build_megakernel.py qwen_image_21:bf16' "
+                "from the editable checkout, then restart all workers. "
+                "To use regular decode, disable qwen_image_21_megakernel."
+            ) from error
+
+    @staticmethod
+    def _all_ranks(parallel, available, device):
+        if parallel.sequence_parallel_size == 1:
+            return available
+        import torch.distributed as dist
+
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+        sp = get_sp_group()
+        flag = torch.tensor([int(available)], dtype=torch.int32, device=device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sp.cpu_group if device.type == "cpu" else sp.device_group)
+        return bool(flag.item())
+
     def _supports_device(self, parallel, device):
         if self._supported is None:
-            name = "q21_launch_sp" if parallel.sequence_parallel_size > 1 else "q21_launch_zn"
-            supported = supports_launch(self.library, name, core_count(device))
-            if parallel.sequence_parallel_size > 1:
-                import torch.distributed as dist
-
-                from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
-
-                flag = torch.tensor([int(supported)], dtype=torch.int32, device=device)
-                dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_sp_group().device_group)
-                supported = bool(flag.item())
-            self._supported = supported
+            self._supported = self._all_ranks(parallel, core_count(device) is not None, device)
         return self._supported
 
     def select(self, parallel, x, metadata, prefix_len, *, has_lora=False):
