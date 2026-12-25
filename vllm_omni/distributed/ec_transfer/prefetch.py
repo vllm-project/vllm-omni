@@ -80,6 +80,7 @@ class ExternalMMFeaturePrefetcher:
             max_retained_tokens if max_retained_tokens is not None else self._max_tokens_per_batch
         )
         self._retained_tokens = 0
+        self._retained_entries = 0
         self._lock = Lock()
         self._entries: OrderedDict[str, _PrefetchedFeature] = OrderedDict()
         self._cached_hashes: Container[str] = ()
@@ -89,25 +90,31 @@ class ExternalMMFeaturePrefetcher:
         self._stream = torch.Stream(device=self._device)
         self._executor = create_device_executor(self._device, max_workers=1, thread_name_prefix=thread_name_prefix)
 
+    def _release(self, entry: _PrefetchedFeature) -> None:
+        """Return capacity once the entry is neither indexed nor running."""
+        self._retained_entries -= 1
+        reservation = entry.reservation
+        if reservation is None:
+            self._retained_tokens -= entry.num_tokens
+        else:
+            reservation.remaining -= 1
+            if reservation.remaining == 0:
+                self._retained_tokens -= reservation.tokens
+
     def _remove(self, entry: _PrefetchedFeature) -> None:
         if self._entries.get(entry.mm_hash) is entry:
             del self._entries[entry.mm_hash]
             self._queue.pop(entry.mm_hash, None)
-            reservation = entry.reservation
-            if reservation is None:
-                self._retained_tokens -= entry.num_tokens
-            else:
-                reservation.remaining -= 1
-                if reservation.remaining == 0:
-                    self._retained_tokens -= reservation.tokens
             entry.tensor = None
             if entry.future.cancel():
                 entry.data = None
+            if not entry.future.running():
+                self._release(entry)
 
     def _make_room(self, tokens: int) -> bool:
         if tokens > self._max_tokens_per_batch or tokens > self._max_retained_tokens:
             return False
-        remaining_entries = len(self._entries)
+        remaining_entries = self._retained_entries
         remaining_tokens = self._retained_tokens
         if remaining_entries < self._max_retained_entries and remaining_tokens + tokens <= self._max_retained_tokens:
             return True
@@ -161,10 +168,11 @@ class ExternalMMFeaturePrefetcher:
                 if is_shm_handle:
                     continue
                 num_tokens = feature.mm_position.get_num_embeds()
-                if num_tokens > self._max_tokens_per_batch or not self._make_room(num_tokens):
+                if not self._make_room(num_tokens):
                     continue
                 entry = _PrefetchedFeature(mm_hash, feature.modality, feature.data, num_tokens, {request.request_id})
                 self._entries[mm_hash] = entry
+                self._retained_entries += 1
                 self._retained_tokens += num_tokens
                 self._queue[mm_hash] = entry
                 added = True
@@ -259,17 +267,16 @@ class ExternalMMFeaturePrefetcher:
         except Exception as exc:  # noqa: BLE001
             if not isinstance(exc, EncoderRequestError):
                 logger.warning("External encoder prefetch failed, falling back to sync encoding", exc_info=True)
-            with self._lock:
-                for entry in active:
-                    entry.data = None
-                    self._remove(entry)
-                    entry.future.set_result(None)
-            return
+            outputs = None
+            ready = None
         with self._lock:
-            for entry, tensor in zip(active, outputs, strict=True):
+            for i, entry in enumerate(active):
                 entry.data = None
-                if self._entries.get(entry.mm_hash) is entry:
-                    entry.tensor = tensor
+                if outputs is not None and self._entries.get(entry.mm_hash) is entry:
+                    entry.tensor = outputs[i]
+                else:
+                    self._remove(entry)
+                    self._release(entry)
                 entry.future.set_result(ready)
 
     def claim_scheduled(self, scheduled_encoder_inputs: dict[str, list[int]], encoder_cache: Any) -> None:

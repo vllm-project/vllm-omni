@@ -432,6 +432,32 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
     assert state._missing_cache_keys == {"i1"}
 
 
+def test_sync_uses_only_scheduled_features_and_preserves_prompt_embeds(state, monkeypatch):
+    class LookupOnlyCache(dict):
+        def __iter__(self):
+            raise AssertionError("unrelated cache entries must not be scanned")
+
+    cache = state.encoder_cache
+    cache.encoder_outputs = LookupOnlyCache(resident=torch.ones(1, 2))
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.return_value = [torch.ones(3, 2)]
+    state._external_encoder_client = client
+    monkeypatch.setattr("vllm.v1.worker.gpu.mm.encoder_runner.async_tensor_h2d", lambda t, device: t)
+    prompt = torch.zeros(1, 2)
+    data = MultiModalKwargsItem({"embedding": MultiModalFieldElem(data=prompt, field=MultiModalBatchedField())})
+    features = [
+        _image("resident"),
+        replace(_image("prompt"), modality="prompt_embeds", data=data),
+        replace(_image("new"), data=None),
+        replace(_image("new"), mm_position=PlaceholderRange(0, 3)),
+    ]
+    cache.add_request("mixed", features)
+    state.execute_mm_encoder({"mixed": [0, 1, 2, 3]})
+    assert client.encode_mm_inputs.call_args.kwargs["num_tokens"] == 3
+    assert cache.encoder_outputs["prompt"] is prompt
+    assert cache.encoder_outputs["new"].shape == (3, 2)
+
+
 def test_stateless_sync_aligns_token_counts_per_emitted_feature_with_reused_uuid(state):
     cache = state.encoder_cache
     first = replace(_image("reused"), mm_position=PlaceholderRange(offset=0, length=4))

@@ -197,20 +197,21 @@ class EncoderIPCConnector(ECExampleConnector):
         if work is None:
             super().save_caches(encoder_cache, mm_hash, **kwargs)
             return
-        if work.descriptor is None or work.descriptor[0] is None:
-            return
-        packed = encoder_cache[mm_hash]
-        buffer = work.slot.buffer if work.slot is not None else None
         try:
+            if work.descriptor is None or work.descriptor[0] is None:
+                return
+            packed = encoder_cache[mm_hash]
+            buffer = work.slot.buffer if work.slot is not None else None
             if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
                 super().save_caches(encoder_cache, mm_hash, **kwargs)
                 return
             buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
+            location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
+            work.descriptor = (location, *work.descriptor[1:])
         except Exception as exc:  # noqa: BLE001
             work.error = f"Failed to publish encoder embeddings: {exc or type(exc).__name__}"
-            return
-        location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
-        work.descriptor = (location, *work.descriptor[1:])
+        finally:
+            encoder_cache.pop(mm_hash, None)
 
 
 def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[EncoderWork]) -> None:

@@ -401,6 +401,39 @@ def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
         prefetcher.close()
 
 
+@pytest.mark.parametrize("fail,token_limit,entry_limit", [(False, 8, 2), (True, 16, 1)])
+def test_prefetch_holds_budget_until_aborted_rpc_returns(monkeypatch, fail, token_limit, entry_limit):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+
+    def encode(modality, kwargs, tokens):
+        started.set()
+        assert release.wait(timeout=5)
+        if fail:
+            raise EncoderRequestError("aborted")
+        return [torch.ones(tokens, 2)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(
+        encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=token_limit, max_retained_entries=entry_limit
+    )
+    try:
+        prefetcher.prefetch_request(_request("a", _mm_feature("first", length=8)))
+        assert started.wait(timeout=5)
+        prefetcher.finish_requests({"a"})
+        other = _request("b", _mm_feature("next", length=8))
+        prefetcher.prefetch_request(other)
+        assert not prefetcher._entries
+        assert prefetcher._retained_tokens == 8
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert prefetcher._retained_tokens == 0
+        assert prefetcher._retained_entries == 0
+        assert not prefetcher._entries
+    finally:
+        release.set()
+        prefetcher.close()
+
+
 def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatch):
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     waiting, release = Event(), Event()

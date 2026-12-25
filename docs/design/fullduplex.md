@@ -125,7 +125,10 @@ other work is submitted in the same batch, they reserve the full token
 budget. The server drains earlier requests before submitting an uncounted
 request and waits for it to finish before admitting more work. This keeps
 it isolated even when vLLM increases the encoder compute budget to fit a
-large media item. A sole request needs only one placeholder token.
+large media item. A sole request needs only one placeholder token. Each
+producer request has a unique key. E drops its local tensor after publishing
+the result or handling a failure, so the placeholder count does not control
+how long the tensor stays resident.
 
 The generic producer splits a batched 3D tensor into one 2D
 view per item. The transport always presents a 2D tensor to vLLM and
@@ -143,15 +146,18 @@ to the scheduler's `encoder_cache_size`, with a separate limit of 512 entries.
 A feature larger than `duplex_encoder_prefetch_batch_tokens` bypasses prefetch
 without evicting other entries. The worker encodes it synchronously, as it
 does for features that cannot fit after eviction.
-Finishing or aborting the last request releases its unclaimed features.
+Finishing or aborting the last request immediately removes its unclaimed
+features from lookup. A running RPC keeps its reservation until it returns,
+including when it fails. With prefetch disabled, the external encoder
+installs no readiness or prefix-release hooks on the scheduler.
 Because the items in one RPC can share a packed tensor, the prefetcher
 keeps the full RPC charge until it releases or transfers the last item.
 A claimed feature stays visible until its result enters the cache. Eviction
 and reset make the key eligible for prefetch again.
 
-Ordinary multimodal chat requests can share a duplex Thinker. Each chat
-multimodal batch reserves E's full token budget so it runs alone in an encoder
-step while duplex media waits for the next step. The worker caches each
+Ordinary multimodal chat requests can share a duplex Thinker. MiniCPM-o
+reserves E's full token budget for each chat batch and drains earlier duplex
+work before running that batch alone. The worker caches each
 successful RPC separately, so a timeout on a later modality leaves earlier
 embeddings available. When E explicitly rejects a stateless batch, the
 worker retries each request separately, and splits a single multi-input

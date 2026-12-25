@@ -357,8 +357,10 @@ def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error
     broken.slot = Mock(buffer=Mock(numel=Mock(return_value=packed.nbytes), device=packed.device))
     broken.slot.buffer.__getitem__ = Mock(side_effect=TypeError("slot copy failed"))
     connector.pending_by_key = {broken.key: broken}
-    connector.save_caches({broken.key: packed}, broken.key)
+    cache[broken.key] = packed
+    connector.save_caches(cache, broken.key)
     assert broken.error is not None and "slot copy failed" in broken.error
+    assert set(cache) == {"untracked"}
 
 
 def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():

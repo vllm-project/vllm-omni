@@ -53,6 +53,7 @@ def _start_generic_server(tmp_path, monkeypatch, encoder, mc, *, use_ipc: bool =
     engine.model_executor.driver_worker.worker.get_model.return_value = encoder
 
     requests = []
+    encoder_outputs = {}
 
     def add_request(req):
         if seen_rows is not None:
@@ -67,7 +68,8 @@ def _start_generic_server(tmp_path, monkeypatch, encoder, mc, *, use_ipc: bool =
         sanity_check_mm_encoder_outputs(packed_list, expected_num_items=len(batch))
         items = []
         for req, packed in zip(batch, packed_list, strict=True):
-            connector.save_caches({req.request_id: packed}, req.request_id)
+            encoder_outputs[req.request_id] = packed
+            connector.save_caches(encoder_outputs, req.request_id)
             items.append(
                 SimpleNamespace(request_id=req.request_id, finished=True, ec_transfer_params={req.request_id: {}})
             )
@@ -82,6 +84,7 @@ def _start_generic_server(tmp_path, monkeypatch, encoder, mc, *, use_ipc: bool =
         thread.start()
         try:
             yield sock_path
+            assert not encoder_outputs
         finally:
             server.inbox.put(None)
             thread.join(timeout=5)

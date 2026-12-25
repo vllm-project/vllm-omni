@@ -352,6 +352,7 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
 
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
+    from vllm_omni.distributed.ec_transfer.stateless import StatelessEncoderClient
     from vllm_omni.engine import stage_engine_core_proc as module
 
     monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
@@ -406,27 +407,29 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     assert scheduler.input_defer_seconds == pytest.approx(0.040)
     assert scheduler.flush_encoder_inputs is flush_fn
 
-    # Stateless external encoder client binds request-level prefetch, readiness, and deferral directly.
-    ext_client = SimpleNamespace(
-        early_request_prefetch=Mock(),
-        request_input_ready=Mock(return_value=True),
-        release_request_features=Mock(),
-        finish_requests=Mock(),
-        input_defer_seconds=0.080,
-    )
-    proc2, scheduler2 = make_proc(SimpleNamespace(), SimpleNamespace(external_encoder_client=ext_client))
-    assert proc2._early_request_prefetch is ext_client.early_request_prefetch
-    assert proc2._finish_request_prefetch is ext_client.finish_requests
-    assert scheduler2.request_input_ready is ext_client.request_input_ready
+    ext_client = StatelessEncoderClient.__new__(StatelessEncoderClient)
+    ext_client.input_defer_seconds = 0.080
+    ext_client.prefetcher = None
+    state = SimpleNamespace(external_encoder_client=ext_client)
+    disabled, scheduler = make_proc(SimpleNamespace(), state)
+    assert disabled._early_request_prefetch is disabled._finish_request_prefetch is None
+    assert scheduler.request_input_ready is scheduler.release_encoder_prefix_features is None
+    assert scheduler.input_defer_seconds == 0
+
+    prefetcher = ext_client.prefetcher = Mock()
+    proc2, scheduler2 = make_proc(SimpleNamespace(), state)
+    assert proc2._early_request_prefetch is prefetcher.prefetch_request
+    assert proc2._finish_request_prefetch is prefetcher.finish_requests
+    assert scheduler2.request_input_ready is prefetcher.is_request_ready
     assert scheduler2.input_defer_seconds == pytest.approx(0.080)
-    assert scheduler2.release_encoder_prefix_features is ext_client.release_request_features
+    assert scheduler2.release_encoder_prefix_features is prefetcher.release_request_features
 
     proc2._handle_client_request(EngineCoreRequestType.ABORT, ["r1", "r2"])
-    ext_client.finish_requests.assert_called_once_with({"r1", "r2"})
+    prefetcher.finish_requests.assert_called_once_with({"r1", "r2"})
 
-    ext_client.finish_requests.reset_mock()
+    prefetcher.finish_requests.reset_mock()
     proc2._send_input_stream_error(SimpleNamespace(request_id="bad", client_index=0), "invalid stream")
-    ext_client.finish_requests.assert_called_once_with({"bad"})
+    prefetcher.finish_requests.assert_called_once_with({"bad"})
 
 
 @pytest.mark.parametrize("outcome", ["admitted", "dropped", "raises"])

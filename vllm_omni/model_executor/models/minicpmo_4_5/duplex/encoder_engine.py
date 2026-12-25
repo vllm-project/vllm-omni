@@ -110,6 +110,7 @@ class MiniCPMODuplexEncoder(EncoderProducerMixin, MiniCPMO45OmniLLMForConditiona
             rows = (len(work.payload) + 639) // 640
         elif work.operation == "multimodal":
             rows = budget
+            work.exclusive = True
         else:
             raise ValueError(f"Unknown duplex encoder operation {work.operation!r}")
         return work.request(index, modality, rows, budget)

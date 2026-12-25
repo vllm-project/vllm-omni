@@ -189,21 +189,22 @@ class StageEngineCoreProc(EngineCoreProc):
             model_runner = getattr(worker, "model_runner", None)
             model = getattr(model_runner, "model", None)
             ext_client = getattr(getattr(model_runner, "model_state", None), "external_encoder_client", None)
+            prefetcher = getattr(ext_client, "prefetcher", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
             self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or getattr(
-                ext_client, "early_request_prefetch", None
+                prefetcher, "prefetch_request", None
             )
             self._finish_request_prefetch = getattr(model, "finish_request_prefetch", None) or getattr(
-                ext_client, "finish_requests", None
+                prefetcher, "finish_requests", None
             )
             release_prefix = getattr(model, "release_encoder_prefix_features", None) or getattr(
-                ext_client, "release_request_features", None
+                prefetcher, "release_request_features", None
             )
             if callable(release_prefix) and hasattr(self.scheduler, "release_encoder_prefix_features"):
                 self.scheduler.release_encoder_prefix_features = release_prefix
             ready_hook = adapt_request_input_ready(
                 getattr(model, "input_ready", None),
-                getattr(model, "request_input_ready", None) or getattr(ext_client, "request_input_ready", None),
+                getattr(model, "request_input_ready", None) or getattr(prefetcher, "is_request_ready", None),
             )
             if ready_hook is not None and hasattr(self.scheduler, "request_input_ready"):
                 self.scheduler.request_input_ready = ready_hook

@@ -189,21 +189,22 @@ class ExternalEncoderModelState(OmniModelState):
         if not scheduled_encoder_inputs:
             return
         client = self._external_encoder_client
-        cached = set(self.encoder_cache.encoder_outputs)
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
         if not mm_kwargs:
             return
-        mm_tokens: list[int] = []
-        for req_id, indices in scheduled_encoder_inputs.items():
-            features = self.encoder_cache.mm_features[req_id]
-            for index in indices:
-                feature = features[index]
-                if feature.data is None or feature.identifier in cached:
-                    continue
-                if feature.modality == "prompt_embeds":
-                    cached.add(feature.identifier)
-                    continue
-                mm_tokens.append(feature.mm_position.get_num_embeds())
+        scheduled = (
+            self.encoder_cache.mm_features[req_id][index]
+            for req_id, indices in scheduled_encoder_inputs.items()
+            for index in indices
+        )
+        mm_tokens = [
+            next(
+                feature.mm_position.get_num_embeds()
+                for feature in scheduled
+                if feature.identifier == key and feature.modality == modality and feature.data is not None
+            )
+            for key, (modality, _) in zip(mm_hashes, mm_kwargs, strict=True)
+        ]
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         ordered_hashes = [mm_hashes[i] for i in order]
         ordered_tokens = [mm_tokens[i] for i in order]

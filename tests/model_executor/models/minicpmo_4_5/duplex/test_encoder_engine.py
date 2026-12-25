@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.v1.request import Request
 
 from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
 from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
@@ -276,6 +277,32 @@ def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():
     engine.post_step.assert_called_once_with(True)
 
 
+def test_chat_drains_duplex_work_before_and_after_its_step():
+    model = _slot_model([])
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 256
+    audio = _Work("audio", [("s", 0, {"audio_features": torch.zeros(1, 80, 128)})])
+    chat = _Work("multimodal", {})
+    vision = _Work("vision", [{"pixel_values": [[1]]}])
+    steps = []
+    waiting: list[Request] = []
+    engine.add_request.side_effect = waiting.append
+
+    def step():
+        steps.append([req.request_id for req in waiting])
+        outputs = []
+        for req in waiting:
+            work = model.pending_by_key[req.request_id]
+            work.descriptor = (work.key, "layout", [1])
+            outputs.append(SimpleNamespace(finished=True, request_id=work.key, ec_transfer_params={work.key: {}}))
+        waiting.clear()
+        return {0: SimpleNamespace(outputs=outputs)}, True
+
+    engine.step.side_effect = step
+    _step(engine, model, [audio, chat, vision])
+    assert steps == [[audio.key], [chat.key], [vision.key]]
+
+
 def test_minicpmo_scope_payload_scopes_audio_sessions_only():
     vision_payload = [{"pixel_values": [[1]]}]
     assert MiniCPMODuplexEncoder.scope_payload("p1", "vision", vision_payload) == (vision_payload, ())
@@ -432,6 +459,7 @@ def test_native_ec_save_error_only_fails_its_audio_session(tmp_path, monkeypatch
     ok, error = send.call_args.args[1]
     assert not ok and "tmpfs full" in error
     assert not (tmp_path / "bad-entry").exists()
+    assert not cache
     assert set(model.runtime.sessions) == {"good"}
     assert good.result.result() == (True, good.descriptor)
     assert (tmp_path / good.key / "encoder_cache.safetensors").is_file()
