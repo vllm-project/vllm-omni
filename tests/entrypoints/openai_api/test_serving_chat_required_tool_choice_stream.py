@@ -714,6 +714,26 @@ async def test_named_tool_choice_keeps_plain_arguments_for_json_schema_parsers()
 
 
 @pytest.mark.asyncio
+async def test_named_tool_choice_n2_numbers_tool_calls_per_choice():
+    class _JsonNamedToolParser(ToolParser):
+        supports_required_and_named = True
+
+    first = _text_outputs(['{"city": ', '"Paris"}'], index=0)
+    second = _text_outputs(['{"city": ', '"Rome"}'], index=1)
+    chunks = await _stream(
+        [first[0], second[0], first[1], second[1]],
+        n=2,
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=SimpleNamespace(tool_parser_cls=_JsonNamedToolParser, reasoning_parser_cls=None),
+    )
+
+    for index, city in enumerate(("Paris", "Rome")):
+        calls = [call for choice in _choices(chunks, index) for call in choice["delta"].get("tool_calls") or []]
+        assert [call["index"] for call in calls] == [0, 0]
+        assert "".join(call["function"]["arguments"] for call in calls) == f'{{"city": "{city}"}}'
+
+
+@pytest.mark.asyncio
 async def test_required_tool_choice_propagates_structured_outputs_to_comprehension_stage():
     class _JsonRequiredToolParser(ToolParser):
         supports_required_and_named = True

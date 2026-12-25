@@ -268,7 +268,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         return bool(getattr(tp_cls, "supports_required_and_named", True))
 
     def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
-        """Check if streamed tokens should go through the tool-call parser.
+        """Check if the output should go through the tool-call parser.
 
         Returns True when user-provided tools and a tool parser are configured,
         either for ``"auto"`` tool choice (when ``enable_auto_tools`` is set) or
@@ -2151,7 +2151,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 if function_name_returned[i]:
                                     delta_tool_call = DeltaToolCall(
                                         function=DeltaFunctionCall(arguments=delta_text),
-                                        index=i,
+                                        index=0,
                                     )
                                 else:
                                     delta_tool_call = DeltaToolCall(
@@ -2161,7 +2161,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                             name=tool_choice_function_name,
                                             arguments=delta_text,
                                         ),
-                                        index=i,
+                                        index=0,
                                     )
                                     function_name_returned[i] = True
 
@@ -3132,21 +3132,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif not request.tool_choice or request.tool_choice == "none":
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
-            elif (
-                request.tools
-                and (
-                    ((request.tool_choice == "auto" or request.tool_choice is None) and self.enable_auto_tools)
-                    or (
-                        (
-                            request.tool_choice == "required"
-                            or isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
-                        )
-                        and not self._tool_parser_supports_required_and_named()
-                    )
-                )
-                and self.parser_cls is not None
-                and self.parser_cls.tool_parser_cls is not None
-            ):
+            elif self._should_stream_with_auto_tool_parsing(request):
                 try:
                     tool_parser = self.parser_cls.tool_parser_cls(tokenizer, request.tools)
                 except RuntimeError as e:
