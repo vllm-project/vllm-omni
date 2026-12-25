@@ -145,6 +145,171 @@ def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
 
 
+def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    od_config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.backbone_quant_config.get_name() == "mxfp8"
+    assert pipeline.checkpoint.backbone.parts[-2:] == ("backbone", "bf16")
+    assert pipeline.checkpoint.refiner.name == "quantized"
+
+    od_config.model_config["backbone_precision"] = "int8"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("variant", ["avatar-mini", "editing-pro"])
+@pytest.mark.parametrize("backbone", [False, True])
+def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.quantization import build_quant_config
+
+    tp = 4 if variant.endswith("-pro") else 1
+    cfg = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=tp))
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    spec = {"refiner": {"method": "mxfp8"}}
+    if backbone:
+        spec["transformer"] = {"method": "mxfp8"}
+    cfg.quantization_config = build_quant_config(spec)
+    pipe = ViduS3Pipeline(od_config=cfg)
+    assert (pipe.backbone_quant_config is not None) == backbone
+    assert pipe.checkpoint.backbone.name == ("bf16" if backbone else "quantized")
+    assert pipe.checkpoint.refiner.name == "quantized"
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: kwargs)
+    kwargs = pipe.load_refiner()
+    assert kwargs["gemm_backend"] == "int8"
+    assert kwargs["quant_config"].get_name() == "mxfp8"
+
+
+@pytest.mark.parametrize(
+    ("component", "attr"), [("transformer", "backbone_quant_config"), ("refiner", "refiner_quant_config")]
+)
+def test_online_projection_overrides(od_config, monkeypatch, component, attr):
+    from vllm_omni.diffusion.models.vidu_s3 import layers
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    monkeypatch.setattr(layers, "ViduOnlineLinear", lambda *args, **kwargs: SimpleNamespace(**kwargs))
+    prefix = f"{component}.vidu_blocks.0.self_attention"
+    od_config.quantization_config = build_quant_config(
+        {component: {"method": "mxfp8"}, f"{prefix}.x_qkv": None, f"{component}.vidu_blocks.1": None}
+    )
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    projections = layers.ViduProjections(getattr(pipeline, attr), prefix=component)
+
+    def config_for(index, name):
+        attention = projections.child(f"vidu_blocks.{index}.self_attention")
+        return attention.linear(name, torch.nn.Linear, 128, 128, dtype=torch.bfloat16).quant_config
+
+    assert config_for(0, "x_qkv") is None
+    assert config_for(0, "x_proj").get_name() == "mxfp8"
+    assert config_for(1, "x_qkv") is None
+    assert config_for(10, "x_qkv").get_name() == "mxfp8"
+    projections.check_overrides()
+
+
+def test_online_refiner_child_does_not_inherit_global_default(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    prefix = "refiner.vidu_blocks.0.x_mlp"
+    od_config.quantization_config = build_quant_config(
+        {"default": {"method": "mxfp8"}, f"{prefix}.linear_fc1": "mxfp8"}
+    )
+    refiner = ViduS3Pipeline(od_config=od_config).refiner_quant_config
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc1").get_name() == "mxfp8"
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc2") is None
+
+
+@pytest.mark.parametrize("key", ["backbone", "vae", "trans"])
+def test_online_rejects_unknown_component(od_config, key):
+    from vllm_omni.quantization import build_quant_config
+
+    od_config.quantization_config = build_quant_config({key: {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match=key):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_online_rejects_unmatched_refiner_prefix():
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.quantization import build_quant_config
+
+    config = build_quant_config({"refiner.vidu_blocks.1": {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match="refiner.vidu_blocks.1"):
+        ViduProjections(config, prefix="refiner").check_overrides(["vidu_blocks.10.x_mlp.linear_fc1"])
+
+
+@pytest.mark.parametrize(
+    "a5,spec,error",
+    [
+        (False, "mxfp8", "Ascend A5"),
+        (True, "fp8", "online MXFP8"),
+        (True, {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}, "online MXFP8"),
+    ],
+)
+def test_online_direct_construction_guards(monkeypatch, a5, spec, error):
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear, ViduS3MoEBackbone
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    config = build_quant_config(spec)
+    with pytest.raises(ValueError, match=error):
+        ViduS3MoEBackbone(quant_config=config, device="cpu")
+    with pytest.raises(ValueError, match=error):
+        ViduProjections(config).grouped("linear_fc1", GroupedBF16Linear, 2, 64, 64)
+
+
+def test_online_rejects_serialized_child(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    child = "transformer.vidu_blocks.0.self_attention.x_qkv"
+    od_config.quantization_config = build_quant_config(
+        {"transformer": "mxfp8", child: {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}}
+    )
+    with pytest.raises(ValueError, match="x_qkv"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_online_refiner_requires_explicit_config(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    for spec in (
+        {"method": "mxfp8"},
+        {"default": {"method": "mxfp8"}},
+        {"transformer": {"method": "mxfp8"}},
+        {"refiner": None, "transformer": {"method": "mxfp8"}},
+    ):
+        od_config.quantization_config = build_quant_config(spec)
+        assert ViduS3Pipeline(od_config=od_config).refiner_quant_config is None
+
+
+@pytest.mark.parametrize(
+    "a5,serialized,precision,message",
+    [
+        (False, False, "int8", "Ascend A5"),
+        (True, True, "int8", "online MXFP8"),
+        (True, False, "bf16", "refiner_precision"),
+    ],
+)
+def test_online_refiner_requires_int8_source(od_config, monkeypatch, a5, serialized, precision, message):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    od_config.model_config["refiner_precision"] = precision
+    od_config.quantization_config = build_quant_config(
+        {"refiner": {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": serialized}}
+    )
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=od_config)
+
+
 class _Group:
     """Two-rank stand-in for a GroupCoordinator, sharing one broadcast slot."""
 
@@ -1593,6 +1758,8 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
+    pipe.backbone_quant_config = None
+    pipe.refiner_quant_config = None
     pipe.stage_residency = "auto"
     pipe.expert_int8_weights = False
     pipe.fp8_linear = "off"
@@ -2312,6 +2479,7 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.variant = variant
     pipe.task = "avatar"
     pipe.device = torch.device("cuda")
+    pipe.refiner_quant_config = None
     pipe.fp8_linear = "off"
     pipe.sm90_int8_kernel = False
     pipe.refiner_cuda_graph = False
