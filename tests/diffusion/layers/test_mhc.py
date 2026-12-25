@@ -161,7 +161,7 @@ def test_compile_keeps_native_graph():
 
 
 DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 
@@ -201,6 +201,7 @@ def test_coefficients_gpu(monkeypatch, device_name, dtype, tokens, iterations):
     actual = mhc.MHCPostResidual()(*args, scale=0.125, iterations=iterations, out_dtype=dtype)
     getattr(torch, device_name).synchronize()
     assert len(launches) == bool(tokens)
+    assert not mhc._FAILED_MHC_KERNELS
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
     for a, b in zip(actual, reference(args, iterations=iterations, out_dtype=dtype)):
         torch.testing.assert_close(a, b, rtol=tolerance, atol=1e-6)
@@ -246,6 +247,7 @@ def test_mix_gpu(monkeypatch, device_name, dtype, tokens, hidden):
     actual = mhc.MHCMix()(*args)
     getattr(torch, device_name).synchronize()
     assert len(launches) == bool(tokens)
+    assert not mhc._FAILED_MHC_KERNELS
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
     torch.testing.assert_close(actual, mix_reference(args), rtol=tolerance, atol=1e-5)
 
