@@ -849,10 +849,6 @@ class CosyVoice3Model(
     requires_raw_input_tokens = True
     supports_embed_input_ids_query_start_loc = True
     supports_prefill_token_mask = True
-    prefer_model_sampler = True
-    model_sampler_wants_sampling_params = True
-    model_sampler_can_defer_rng = True
-    supports_sampled_token_ids_cpu_override = True
     _sampling_eps = 1e-5
 
     @property
@@ -899,8 +895,6 @@ class CosyVoice3Model(
         if self._dspark_config is not None:
             if vllm_config.model_config.model_stage != "cosyvoice3_talker":
                 raise ValueError("CosyVoice3 DSpark must be configured on the Talker stage only")
-            if not getattr(vllm_config.model_config, "use_v2_model_runner", True):
-                raise ValueError("CosyVoice3 DSpark requires model_runner: v2")
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("CosyVoice3 DSpark currently supports one GPU (TP=1)")
             draft_config = self._dspark_config.draft_model_config.hf_config
@@ -1673,6 +1667,7 @@ class CosyVoice3Model(
                 onnx_path,
                 device="cuda",
                 max_cfg_batch=max_cfg_batch,
+                bf16_attention=getattr(self.config, "cosyvoice3_trt_bf16_attention", False) is True,
             )
             # ``estimator`` is a registered nn.Module submodule; delete it only
             # after the requested TRT engine is ready. If the dual-profile build

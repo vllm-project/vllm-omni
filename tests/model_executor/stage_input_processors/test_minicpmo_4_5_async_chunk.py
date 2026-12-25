@@ -66,6 +66,17 @@ def _duplex_delta(
     }
 
 
+def _live_delta(*codes: int, turn_end: bool = False):
+    return {
+        "codes": {"audio": torch.tensor(codes, dtype=torch.long).reshape(-1, 1)},
+        "meta": {
+            "finished": torch.tensor(False),
+            "minicpmo_live": torch.tensor(True),
+            "live_turn_end": torch.tensor(turn_end),
+        },
+    }
+
+
 def _codes(payload) -> list[int]:
     assert payload.codes is not None
     assert isinstance(payload.codes.audio, torch.Tensor)
@@ -101,7 +112,7 @@ def test_venus_zero_frame_speech_flush_reaches_generation_receiver():
 
     from tests.worker.test_omni_connector_mixin import MixinHost, MockConnector, _make_model_config, _make_request
     from vllm_omni.data_entry_keys import to_dict
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(
@@ -132,7 +143,7 @@ def test_venus_zero_frame_speech_flush_reaches_generation_receiver():
     try:
         connector.put("1", "2", "delegate_1_0", to_dict(payload))
         assert host._poll_single_request("delegate")
-        received = host.get_local_stage_payload("delegate")
+        received = host._local_stage_payload_cache.get("delegate")
         assert received["codes"]["audio"].tolist() == [0]
         assert received["meta"]["code_flat_numel"] == 0
         assert received["meta"]["codec_chunk_frames"] == 0
@@ -756,7 +767,7 @@ def test_cancel_drops_epoch_state_and_stale_request_cannot_publish() -> None:
 @pytest.mark.parametrize("aborted", [False, True])
 def test_mrv2_abort_terminal_drops_pending_codec_frames(aborted: bool) -> None:
     """The MRv2 snapshot has no scheduler status; its abort mark must behave like V1's FINISHED_ABORTED."""
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(request_id="native", external_req_id="native", prompt_token_ids=[0] * 3)
@@ -775,7 +786,7 @@ def test_mrv2_abort_terminal_drops_pending_codec_frames(aborted: bool) -> None:
 
 @pytest.mark.parametrize("turn_end", [False, True])
 def test_mrv2_sampled_codec_eos_flushes_resumable_segment(turn_end: bool) -> None:
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     state = _NativeRequestState(
         request_id="native",
@@ -795,7 +806,7 @@ def test_mrv2_sampled_codec_eos_flushes_resumable_segment(turn_end: bool) -> Non
 
 
 def test_old_sampled_eos_cannot_close_the_next_turn():
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     manager = _manager()
     state = _NativeRequestState(
@@ -855,13 +866,13 @@ def test_mrv2_async_lookahead_cannot_reopen_a_completed_condition(lookahead):
 
 
 @pytest.mark.parametrize("request_terminal", [False, True])
-def test_mrv2_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: bool) -> None:
+def test_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: bool) -> None:
     # A turn end must not close the Code2Wav stream of a live resumable request,
     # or the next turn's chunks are never received.
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
         _OmniConnectorPayloadTransportMixin as OmniConnectorPayloadTransport,
     )
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     state = _NativeRequestState(
         request_id="native",
@@ -887,6 +898,33 @@ def test_mrv2_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: 
     transport._model_mode = "generation"
     update = transport._extract_scheduling_metadata_update({"meta": {"finished": payload.meta.finished}})
     assert (update.input_terminal if update is not None else False) is request_terminal
+
+
+def test_live_segment_end_flushes_short_tail_and_turn_end_resets_stream():
+    manager = _manager()
+    request = _request("live")
+
+    # A unit's codec EOS is a segment flush, not the request end: a tail below
+    # the vocoder's minimum body size must still reach Code2Wav now, not wait
+    # for the next unit (or be dropped by an abort).
+    segment = tts2code2wav_async_chunk(manager, _live_delta(11, 12), request, is_finished=True)
+    assert segment is not None
+    assert _codes(segment) == [4218, 4218, 4218, 11, 12]
+    assert segment.meta.codec_chunk_frames == 2
+    assert segment.meta.last_chunk is False
+    assert segment.meta.finished.item() is False
+
+    # The turn end closes the codec stream and retires the segment state.
+    turn = tts2code2wav_async_chunk(manager, _live_delta(turn_end=True), request, is_finished=True)
+    assert turn is not None
+    assert turn.meta.last_chunk is True
+    assert turn.meta.turn_end is True
+
+    # The next turn starts from an empty stream instead of inheriting the
+    # previous turn's pending codes and left context.
+    next_turn = tts2code2wav_async_chunk(manager, _live_delta(21, 22), request, is_finished=True)
+    assert _codes(next_turn) == [4218, 4218, 4218, 21, 22]
+    assert next_turn.meta.last_chunk is False
 
 
 @pytest.mark.parametrize("last_valid", [False, True])

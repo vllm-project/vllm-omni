@@ -23,8 +23,8 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_omni import (
     thinker2talker_async_chunk,
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -414,6 +414,8 @@ def test_inline_mixed_batch_keeps_prefill_and_discard_rows_and_batches_zero_draf
     )
     assert mm[STAGING_KEY]["indices"] == (1, 2, 3, 4)
     result = finalize_speculative_payload(mm)
+    assert len(result[STAGING_KEY]) == 6
+    assert result[STAGING_KEY][5] is None
     original = {"hidden_states.layer_0": torch.ones(3, 1), "hidden_states.layer_24": torch.ones(3, 1)}
     for idx in (0, 1, 5):
         preserved = apply_speculative_payload(dict(original), result, idx)
@@ -536,7 +538,7 @@ def test_inline_zero_draft_handoff_accumulates_full_payload_without_missing_or_d
         config=SimpleNamespace(hf_config=SimpleNamespace(talker_config=SimpleNamespace(accept_hidden_layer=24)))
     )
     result = thinker2talker_full_payload(manager, combined, request)
-    assert result["embed"]["prefill"].flatten().tolist() == request.all_token_ids[:-1]
+    assert result["embed"]["prefill"].flatten().tolist() == request.all_token_ids
 
 
 @pytest.mark.parametrize(
@@ -604,7 +606,7 @@ def test_full_payload_flush_honors_scheduler_stop_boundary(samples, stop_ids, ma
     [(terminal_request, payload)] = entries
     result = thinker2talker_full_payload(manager, payload, terminal_request)
     assert result["ids"]["all"] == [1, 2, 3, *final_ids]
-    assert result["embed"]["prefill"].flatten().tolist() == [1, 2, 3, *final_ids][:-1]
+    assert result["embed"]["prefill"].flatten().tolist() == [1, 2, 3, *final_ids]
     assert request.output_token_ids is final_ids
     assert request.output_token_ids == list(scheduled_request.output_token_ids)
     assert not runner._pending_full_payload_send

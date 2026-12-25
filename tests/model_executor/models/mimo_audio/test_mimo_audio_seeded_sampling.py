@@ -137,7 +137,7 @@ def test_seeded_local_decode_keeps_graph_path(mocker):
     graph.forward.assert_called_once_with(hidden, sampler, uniforms)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("batch_size", [1, 8])
 def test_cuda_replay_consumes_fresh_uniforms(batch_size):
     scores = torch.tensor([[0.0, 30.0, 0.0, 0.0]], device="cuda", dtype=torch.bfloat16).repeat(batch_size, 1)

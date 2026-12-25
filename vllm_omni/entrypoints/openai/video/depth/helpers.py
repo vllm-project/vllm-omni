@@ -18,7 +18,7 @@ import pybase64 as base64
 from fastapi import HTTPException, Request
 
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
-from vllm_omni.entrypoints.openai.protocol.videos import VideoDepthResponse
+from vllm_omni.entrypoints.openai.protocol.videos import VideoDepthCameras, VideoDepthResponse
 
 # Uploads are streamed to request-scoped local storage that the worker decodes.
 VIDEO_DEPTH_MAX_BYTES = 512 * 1024 * 1024
@@ -80,24 +80,43 @@ def encode_depth_video(depth: np.ndarray, fps: float | None, colormap: str) -> b
     return buffer.getvalue()
 
 
-def encode_depth_npz(depth: np.ndarray) -> bytes:
-    """An NPZ archive with one float16 ``depth`` entry.
+def encode_depth_npz(depth: np.ndarray, conf: np.ndarray | None = None) -> bytes:
+    """An NPZ archive with a float16 ``depth`` entry and, when the model predicts it, a float16 ``conf`` entry.
 
     Float16 depth barely compresses, so the fastest deflate level is used: on a 195-frame 720p
     clip it is about twice as fast as ``np.savez_compressed`` for a 15% larger archive.
     """
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
-        with archive.open("depth.npy", "w", force_zip64=True) as entry:
-            np.lib.format.write_array(entry, np.ascontiguousarray(depth, dtype=np.float16))
+        for name, array in (("depth", depth), ("conf", conf)):
+            if array is None:
+                continue
+            with archive.open(f"{name}.npy", "w", force_zip64=True) as entry:
+                np.lib.format.write_array(entry, np.ascontiguousarray(array, dtype=np.float16))
     return buffer.getvalue()
 
 
 def build_video_depth_response(
     payload: dict[str, Any], model_name: str | None, colormap: str, include_depth: bool
 ) -> VideoDepthResponse:
+    """Build the response of ``/v1/videos/depth`` from a pipeline payload.
+
+    Args:
+        payload: The ``video_depth`` payload. ``depth``, ``width``, ``height``,
+            ``num_frames`` and ``metric`` are required; ``fps``,
+            ``frame_indices``, ``inverse``, ``conf`` and ``cameras`` (with
+            ``convention``, ``intrinsics`` and ``extrinsics``) are optional.
+        model_name: Served model name.
+        colormap: Rendering of the depth video, one of ``VIDEO_DEPTH_COLORMAPS``.
+        include_depth: Attach the raw depth, and the confidence when the
+            payload has it, as a base64 NPZ archive.
+
+    Returns:
+        The response; optional payload fields that are absent stay ``None``.
+    """
     depth = payload["depth"]
     fps = payload.get("fps")
+    cameras = payload.get("cameras")
     return VideoDepthResponse(
         created=int(time.time()),
         model=model_name,
@@ -105,11 +124,24 @@ def build_video_depth_response(
         height=int(payload["height"]),
         num_frames=int(payload["num_frames"]),
         fps=fps,
+        frame_indices=payload.get("frame_indices"),
         metric=bool(payload["metric"]),
+        inverse=payload.get("inverse"),
         depth_min=float(depth.min()),
         depth_max=float(depth.max()),
         video=base64.b64encode(encode_depth_video(depth, fps, colormap)).decode("ascii"),
-        depth=base64.b64encode(encode_depth_npz(depth)).decode("ascii") if include_depth else None,
+        depth=(
+            base64.b64encode(encode_depth_npz(depth, payload.get("conf"))).decode("ascii") if include_depth else None
+        ),
+        cameras=(
+            VideoDepthCameras(
+                convention=cameras["convention"],
+                intrinsics=np.asarray(cameras["intrinsics"]).tolist(),
+                extrinsics=np.asarray(cameras["extrinsics"]).tolist(),
+            )
+            if cameras
+            else None
+        ),
     )
 
 

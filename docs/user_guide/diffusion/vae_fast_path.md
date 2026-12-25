@@ -1,7 +1,7 @@
 # Wan VAE Encoder and Decoder Fast Paths
 
 Video pipelines built on the Wan 2.1/2.2 causal VAE (Cosmos3, Wan2.2, LingBot,
-Helios, SANA-Video, LongCat-Video, DreamZero) spend a large share of their
+Helios, SANA-Video, LongCat-Video, DreamZero, Vidu-S3) spend a large share of their
 end-to-end time decoding latents to pixels. The decoder is a chunked 3D
 convolutional network whose reference implementation in diffusers moves every
 activation through memory several times per layer (normalization, activation,
@@ -46,9 +46,16 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA and XPU are supported. On other platforms the reference decoder runs.
+- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
-  initialized. It rebinds the forwards of the loaded decoder modules; parameter
+  initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
+  its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU
+  offline Mini (disable with `model_config={"enable_vae_fast_path": False}` or
+  `--vae-fast-path off --vae-encode-fast-path off`), while multi-GPU Mini, Pro,
+  and realtime (stepwise) execution stay opt-in via
+  `model_config={"enable_vae_fast_path": True}` (once enabled, `vae_fast_path`
+  and `vae_encode_fast_path` still select the decoder/encoder levels).
+  Installation rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
 - Installation is skipped, with a logged reason, if a custom forward wrapper
   or forward hook would be replaced or bypassed by the fused paths. Wrappers
@@ -75,7 +82,11 @@ stages:
   reference spatial numerics and the original chunking.
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
-  `lossless` when bitwise reproducibility against diffusers matters.
+  `lossless` when bitwise reproducibility against diffusers matters. For
+  autoregressive pipelines such as `ViduS3Pipeline` that re-encode each
+  decoded window's trailing frame as the next window's reference, `channels_last`
+  rounding differences can compound across windows; keep the default `lossless`
+  level when exact parity or tight multi-window fidelity is required.
 - `channels_last` also skips internal decoder bitwise padding checks to reduce
   first-decode peak memory. Lossless decoding retains all of its checks.
 - For a supported causal convolution with one input frame and no history,
@@ -89,15 +100,43 @@ stages:
   dominates the difference to the reference (about 1e-3). Set
   `torch.backends.cudnn.allow_tf32 = False` if full fp32 convolutions are
   required.
+- On XPU, the `channels_last` decoder also:
+    - adds the residual inside the second convolution of each single-frame
+      residual block (oneDNN `add` post-op, one rounding instead of two). The
+      post-op is probed once per device and dtype and falls back to the separate
+      add.
+    - keeps the last up block and the output head channels-first for families
+      that opt in (`qwen_image_21`), converting the activation once before that
+      block. oneDNN convolutions with few channels at full resolution are slower
+      on channels-last activations (144 channels at 1024x1024 on an Intel Arc
+      Pro B70: 8.2 instead of 5.3 ms per convolution).
+
+    The tail keeps the level's tolerance and fusions; only its activation layout
+    differs.
+
+    On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
+    `channels_last` level takes 211.5-211.7 instead of 238.1-238.8 ms at
+    1024x1024 and 497.6 instead of 556.5 ms at 1536x1536 (`lossless`:
+    237.3-237.8 and 543.3 ms). Measured by disabling each XPU change in turn,
+    the wider norm (the 1152-channel stages) accounts for about 10 / 24 ms, the
+    channels-first tail for 11 / 21 ms and the residual fusion for 6 / 15 ms.
+    Running the tail channels-first raises peak memory by one full-resolution
+    288-channel activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to the
+    `lossless` peak. XPU users who chose `channels_last` for its lower peak
+    memory (about 20% below `lossless` before this change) no longer get that
+    advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
+    spatial-shard decode.
+- The single-pass channels-last RMSNorm handles up to 2048 channels on every
+  device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
 ## Cosmos3 encoder
 
 `--vae-encode-fast-path` selects the encoder level independently of the decoder.
 The engine/deploy-config field is `vae_encode_fast_path`. The supported target
-is Cosmos3's residual Wan2.2 VAE: 2x2 patchification, 4x temporal compression,
-16x spatial compression, and four residual downsampling stages. The real
-Cosmos3 encoder uses 160/320/640 channels and produces 48 latent channels.
-Other Wan architectures retain their reference encoding path.
+is the residual Wan2.2 VAE used by Cosmos3 and Vidu-S3: 2x2 patchification, 4x
+temporal compression, 16x spatial compression, and four residual downsampling
+stages. The real encoder uses 160/320/640 channels and produces 48 latent
+channels. Other Wan architectures retain their reference encoding path.
 
 | Encoder level | Default | Behavior |
 | --- | --- | --- |
@@ -326,7 +365,7 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python

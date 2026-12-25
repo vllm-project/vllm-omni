@@ -27,14 +27,16 @@ import torch.nn.functional as F
 from .multiview_flex_attention import MultiviewAttentionContext, MultiviewLayout
 from .multiview_maskless_plan import (
     META_GEN_TOKENS,
-    META_IDENTITY_K,
-    META_IDENTITY_Q,
-    META_KEYS_FROM_UND,
+    META_K_START,
+    META_KEY_STREAM,
     META_MAX_SEQLEN_K,
     META_MAX_SEQLEN_Q,
+    META_Q_START,
+    STAGING_FIELDS,
     TENSORS_PER_PASS,
     MultiviewMasklessPlan,
     build_multiview_maskless_plan,
+    contiguous_start,
 )
 
 logger = logging.getLogger(__name__)
@@ -176,6 +178,18 @@ def merge_step(
     return acc, acc_lse
 
 
+def merge_rows(
+    acc: torch.Tensor, acc_lse: torch.Tensor, out: torch.Tensor, lse: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`merge_step` on an FP32 copy of ``acc``, returned in ``acc``'s dtype.
+
+    With an FP32 accumulator this is ``merge_step``; with output rows in the
+    query dtype it is the same FP32 arithmetic followed by the final cast.
+    """
+    merged, merged_lse = merge_step(acc.float(), acc_lse, out, lse)
+    return merged.to(acc.dtype), merged_lse
+
+
 def _merge_attention_outputs(outputs: list[torch.Tensor], lse_tensors: list[torch.Tensor]) -> torch.Tensor:
     """All-branches reference merge with ``[..., tokens, heads]`` FP32 LSE (tests and oracles)."""
     if not outputs or len(outputs) != len(lse_tensors):
@@ -186,18 +200,63 @@ def _merge_attention_outputs(outputs: list[torch.Tensor], lse_tensors: list[torc
     return acc.to(outputs[0].dtype)
 
 
-_compiled_merge_step: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
+_compiled_merge_rows: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None
 
 
-def _merge_step_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
-    # Elementwise over chunk rows: one dynamic-shape graph serves every chunk
-    # length and every geometry.  CPU (tests) runs eager.
+def _merge_rows_for(device: torch.device) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+    # Elementwise over chunk rows: one dynamic-shape graph per accumulator dtype
+    # serves every chunk length and every geometry.  CPU (tests) runs eager.
     if device.type != "cuda":
-        return merge_step
-    global _compiled_merge_step
-    if _compiled_merge_step is None:
-        _compiled_merge_step = torch.compile(merge_step, fullgraph=True, dynamic=True)
-    return _compiled_merge_step
+        return merge_rows
+    global _compiled_merge_rows
+    if _compiled_merge_rows is None:
+        _compiled_merge_rows = torch.compile(merge_rows, fullgraph=True, dynamic=True)
+    return _compiled_merge_rows
+
+
+Rows = slice | torch.Tensor
+
+
+def _pass_rows(start: int, index: torch.Tensor) -> Rows:
+    """Stream rows a pass reads: a slice when the planner marked them contiguous, else the index."""
+    return slice(start, start + index.numel()) if start >= 0 else index
+
+
+def _gather(tensor: torch.Tensor, rows: Rows) -> torch.Tensor:
+    return tensor[rows] if isinstance(rows, slice) else tensor.index_select(0, rows)
+
+
+def _scatter(tensor: torch.Tensor, rows: Rows, value: torch.Tensor) -> None:
+    if isinstance(rows, slice):
+        tensor[rows].copy_(value)
+    else:
+        tensor.index_copy_(0, rows, value.to(tensor.dtype))
+
+
+def _chunk_rows(rows: Rows, chunk: slice) -> Rows:
+    if isinstance(rows, slice):
+        return slice(rows.start + chunk.start, min(rows.start + chunk.stop, rows.stop))
+    return rows[chunk]
+
+
+def _append_staged_stream(
+    key_streams: list[torch.Tensor], value_streams: list[torch.Tensor], staging: torch.Tensor
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Concatenate the plan's ``(stream, start, length)`` ranges into one more key/value stream."""
+    if staging.ndim != 2 or staging.shape[1] != STAGING_FIELDS or staging.shape[0] == 0:
+        raise ValueError(f"Maskless staging must be a non-empty [R, {STAGING_FIELDS}] tensor.")
+    ranges = staging.tolist()
+    for stream, start, length in ranges:
+        if not 0 <= stream < len(key_streams) or start < 0 or length <= 0:
+            raise ValueError(f"Maskless staging range {(stream, start, length)} is invalid.")
+        if start + length > key_streams[stream].shape[0]:
+            raise ValueError(
+                f"Maskless staging range {(stream, start, length)} exceeds key stream {stream} "
+                f"of {key_streams[stream].shape[0]} tokens."
+            )
+    keys = torch.cat([key_streams[stream][start : start + length] for stream, start, length in ranges])
+    values = torch.cat([value_streams[stream][start : start + length] for stream, start, length in ranges])
+    return [*key_streams, keys], [*value_streams, values]
 
 
 def _merge_pass(
@@ -205,24 +264,17 @@ def _merge_pass(
     acc_lse: torch.Tensor,
     out: torch.Tensor,
     lse: torch.Tensor,
-    q_index: torch.Tensor,
-    identity_q: bool,
+    q_rows: Rows,
     first_pass: bool,
     result: torch.Tensor | None = None,
 ) -> None:
     """Fuse one pass's FP32 recurrence and indexed writes, in plan order."""
     if first_pass:
         merged, merged_lse = out.float(), lse.float()
-    elif identity_q:
-        merged, merged_lse = merge_step(acc, acc_lse, out, lse)
     else:
-        merged, merged_lse = merge_step(acc.index_select(0, q_index), acc_lse.index_select(0, q_index), out, lse)
-    if identity_q:
-        acc.copy_(merged)
-        acc_lse.copy_(merged_lse)
-    else:
-        acc.index_copy_(0, q_index, merged)
-        acc_lse.index_copy_(0, q_index, merged_lse)
+        merged, merged_lse = merge_step(_gather(acc, q_rows), _gather(acc_lse, q_rows), out, lse)
+    _scatter(acc, q_rows, merged)
+    _scatter(acc_lse, q_rows, merged_lse)
     if result is not None:
         # Partial final passes must preserve rows last touched by earlier passes.
         result.copy_(acc)
@@ -233,18 +285,30 @@ _compiled_merge_pass = torch.compile(_merge_pass, fullgraph=True, dynamic=True)
 
 def _maskless_attention_impl(
     q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    k_und: torch.Tensor,
-    v_und: torch.Tensor,
+    key_streams: list[torch.Tensor],
+    value_streams: list[torch.Tensor],
     plan: list[torch.Tensor],
     num_passes: int,
     kernel_name: str,
+    *,
+    bidirectional: bool = False,
 ) -> torch.Tensor:
+    """Run the planned passes over ``q[0]`` and merge them.
+
+    ``key_streams[i]``/``value_streams[i]`` are packed ``[tokens, H_kv, D]``
+    tensors; each pass's ``META_KEY_STREAM`` selects the stream it reads keys
+    from. The bidirectional multiview op passes ``[GEN, UND]``; causal variants
+    append further streams such as retained KV history. A trailing staging
+    tensor in ``plan`` (see ``STAGING_FIELDS``) appends one more stream, built
+    once per call from contiguous ranges of the others.
+    """
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("Maskless multiview attention requires B == 1.")
-    if num_passes <= 0 or len(plan) != num_passes * TENSORS_PER_PASS:
+    staged = len(plan) - num_passes * TENSORS_PER_PASS
+    if num_passes <= 0 or staged not in (0, 1):
         raise ValueError(f"Maskless plan carries {len(plan)} tensors for {num_passes} passes.")
+    if not key_streams or len(key_streams) != len(value_streams):
+        raise ValueError("Maskless attention needs matching non-empty key and value stream lists.")
     first_meta = plan[TENSORS_PER_PASS - 1]
     planned_tokens = int(first_meta[META_GEN_TOKENS])
     if q.shape[1] != planned_tokens or plan[0].numel() > planned_tokens:
@@ -252,16 +316,19 @@ def _maskless_attention_impl(
             "Cosmos3 maskless packed GEN length does not match the request plan: "
             f"attention={q.shape[1]}, plan={planned_tokens}."
         )
-    if k.shape != v.shape or k_und.shape != v_und.shape or k.shape[:2] != q.shape[:2]:
-        raise ValueError("Maskless Q/K/V geometry mismatch.")
-    if k_und.shape[0] != 1 or k_und.shape[2:] != k.shape[2:] or q.shape[-1] != k.shape[-1]:
-        raise ValueError("Maskless GEN/UND head geometry mismatch.")
-    if q.shape[2] % k.shape[2]:
-        raise ValueError("Maskless attention requires an integral GQA ratio.")
     heads, head_dim = q.shape[2], q.shape[3]
+    kv_heads = key_streams[0].shape[1] if key_streams[0].ndim == 3 else -1
+    for stream_keys, stream_values in zip(key_streams, value_streams, strict=True):
+        if stream_keys.ndim != 3 or stream_keys.shape != stream_values.shape:
+            raise ValueError("Maskless key/value streams must be matching [tokens, H_kv, D] tensors.")
+        if stream_keys.shape[1] != kv_heads or stream_keys.shape[2] != head_dim:
+            raise ValueError("Maskless key streams must share the query head size and one KV head count.")
+    if kv_heads <= 0 or heads % kv_heads:
+        raise ValueError("Maskless attention requires an integral GQA ratio.")
     kernel = get_pass_kernel(kernel_name)
-    same_view_kernel = get_pass_kernel("fa3_single_split") if kernel_name == "fa3" else kernel
-    fused_merge = kernel_name == "fa3" and q.device.type == "cuda"
+    same_view_fa3 = bidirectional and kernel_name == "fa3"
+    same_view_kernel = get_pass_kernel("fa3_single_split") if same_view_fa3 else kernel
+    fused_merge = same_view_fa3 and q.device.type == "cuda"
     direct_merge = None
     if fused_merge:
         from .multiview_lse_store import direct_store
@@ -270,29 +337,35 @@ def _maskless_attention_impl(
     trimmed_queries = plan[0].numel() < planned_tokens
     if trimmed_queries and not (fused_merge and head_dim == 128 and q.dtype == torch.bfloat16):
         raise ValueError("Trimmed same-view queries require BF16 FA3 with head_dim=128 on CUDA.")
-    merge = _merge_step_for(q.device)
+    merge = _merge_rows_for(q.device)
     # Preserve the caller's tensor mode: HSDP/offload use no_grad() and need
     # outputs with version counters.  Only the passes and the accumulators are
     # inference-mode temporaries.
     result = torch.empty_like(q)
+    result_rows = result[0]
     with torch.inference_mode():
-        acc: torch.Tensor | None = None
-        acc_lse: torch.Tensor | None = None
+        if staged:
+            key_streams, value_streams = _append_staged_stream(key_streams, value_streams, plan[-1])
         for index in range(num_passes):
             q_index, k_index, cu_seqlens_q, cu_seqlens_k, meta = plan[
                 index * TENSORS_PER_PASS : (index + 1) * TENSORS_PER_PASS
             ]
             meta_values = meta.tolist()
             max_seqlen_q, max_seqlen_k = int(meta_values[META_MAX_SEQLEN_Q]), int(meta_values[META_MAX_SEQLEN_K])
-            keys_from_und = bool(meta_values[META_KEYS_FROM_UND])
-            identity_q, identity_k = bool(meta_values[META_IDENTITY_Q]), bool(meta_values[META_IDENTITY_K])
+            stream = int(meta_values[META_KEY_STREAM])
+            if not 0 <= stream < len(key_streams):
+                raise ValueError(f"Maskless pass addresses key stream {stream}, but {len(key_streams)} were given.")
+            q_rows = _pass_rows(int(meta_values[META_Q_START]), q_index)
+            k_rows = _pass_rows(int(meta_values[META_K_START]), k_index)
+            if isinstance(q_rows, slice) and q_rows.stop > planned_tokens:
+                raise ValueError(f"Maskless pass reads query rows {q_rows} of {planned_tokens}.")
+            if isinstance(k_rows, slice) and k_rows.stop > key_streams[stream].shape[0]:
+                raise ValueError(f"Maskless pass reads key rows {k_rows} of {key_streams[stream].shape[0]}.")
             # Actual heads here are already partitioned by TP and Ulysses.
             validate_indexing([max_seqlen_q], heads, head_dim)
-            validate_indexing([max_seqlen_k], k.shape[2], head_dim)
-            keys, values = (k_und[0], v_und[0]) if keys_from_und else (k[0], v[0])
-            queries = q[0] if identity_q else q[0].index_select(0, q_index)
-            if not identity_k:
-                keys, values = keys.index_select(0, k_index), values.index_select(0, k_index)
+            validate_indexing([max_seqlen_k], kv_heads, head_dim)
+            queries = _gather(q[0], q_rows)
+            keys, values = _gather(key_streams[stream], k_rows), _gather(value_streams[stream], k_rows)
             pass_kernel = same_view_kernel if index == 0 else kernel
             out, lse = pass_kernel(
                 queries,
@@ -310,69 +383,49 @@ def _maskless_attention_impl(
                     f"Maskless pass kernel returned output {tuple(out.shape)} and LSE {tuple(lse.shape)} "
                     f"for {rows} rows × {heads} heads × {head_dim}."
                 )
-            if acc is None:
-                # The same-view pass seeds all live rows.
-                acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
+            if index == 0:
+                # With at most one chunked merge, the first pass seeds the
+                # output directly and the FP32 recurrence rounds only once.
+                if not fused_merge and num_passes <= 2:
+                    acc = result_rows
+                else:
+                    acc = torch.empty((planned_tokens, heads, head_dim), dtype=torch.float32, device=q.device)
                 acc_lse = torch.empty((planned_tokens, heads), dtype=torch.float32, device=q.device)
                 if trimmed_queries:
                     # Dead terminal control rows need finite seeds for later passes.
                     acc.zero_()
                     acc_lse.zero_()
-            assert acc_lse is not None
-            if direct_merge is not None and direct_merge(
-                acc,
-                acc_lse,
-                out,
-                lse,
-                q_index,
-                start=0 if identity_q else -1,
-                seed=index == 0,
-                result=result[0] if index == num_passes - 1 else None,
-            ):
-                del out, lse
-                continue
             if fused_merge:
-                _compiled_merge_pass(
+                final_result = result_rows if index == num_passes - 1 else None
+                assert direct_merge is not None
+                if not direct_merge(
                     acc,
                     acc_lse,
                     out,
                     lse,
                     q_index,
-                    identity_q,
-                    index == 0,
-                    result[0] if index == num_passes - 1 else None,
-                )
+                    start=q_rows.start if isinstance(q_rows, slice) else -1,
+                    seed=index == 0,
+                    result=final_result,
+                ):
+                    _compiled_merge_pass(acc, acc_lse, out, lse, q_rows, index == 0, final_result)
                 del out, lse
                 continue
-            if index == 0:
-                for start in range(0, rows, MERGE_CHUNK_SIZE):
-                    chunk = slice(start, start + MERGE_CHUNK_SIZE)
-                    if identity_q:
-                        acc[chunk].copy_(out[chunk])
-                        acc_lse[chunk].copy_(lse[chunk])
-                    else:
-                        acc.index_copy_(0, q_index[chunk], out[chunk].float())
-                        acc_lse.index_copy_(0, q_index[chunk], lse[chunk].float())
-            else:
-                for start in range(0, rows, MERGE_CHUNK_SIZE):
-                    chunk = slice(start, start + MERGE_CHUNK_SIZE)
-                    if identity_q:
-                        merged, merged_lse = merge(acc[chunk], acc_lse[chunk], out[chunk], lse[chunk])
-                        acc[chunk].copy_(merged)
-                        acc_lse[chunk].copy_(merged_lse)
-                    else:
-                        gather = q_index[chunk]
-                        merged, merged_lse = merge(
-                            acc.index_select(0, gather), acc_lse.index_select(0, gather), out[chunk], lse[chunk]
-                        )
-                        acc.index_copy_(0, gather, merged)
-                        acc_lse.index_copy_(0, gather, merged_lse)
+            for start in range(0, rows, MERGE_CHUNK_SIZE):
+                chunk = slice(start, start + MERGE_CHUNK_SIZE)
+                target = _chunk_rows(q_rows, chunk)
+                if index == 0:
+                    _scatter(acc, target, out[chunk])
+                    _scatter(acc_lse, target, lse[chunk])
+                else:
+                    merged, merged_lse = merge(_gather(acc, target), _gather(acc_lse, target), out[chunk], lse[chunk])
+                    _scatter(acc, target, merged)
+                    _scatter(acc_lse, target, merged_lse)
             del out, lse
-        assert acc is not None
-        if not fused_merge:
+        if not fused_merge and acc is not result_rows:
             for start in range(0, planned_tokens, MERGE_CHUNK_SIZE):
                 chunk = slice(start, start + MERGE_CHUNK_SIZE)
-                result[0, chunk].copy_(acc[chunk])
+                result_rows[chunk].copy_(acc[chunk])
     return result
 
 
@@ -391,14 +444,42 @@ if not hasattr(torch.ops.vllm_omni, "cosmos3_maskless_attention"):
         num_passes: int,
         kernel: str,
     ) -> torch.Tensor:
-        return _maskless_attention_impl(q, k, v, k_und, v_und, plan, num_passes, kernel)
+        if q.ndim != 4 or q.shape[0] != 1:
+            raise ValueError("Maskless multiview attention requires B == 1.")
+        if k.shape != v.shape or k_und.shape != v_und.shape or k.shape[:2] != q.shape[:2]:
+            raise ValueError("Maskless Q/K/V geometry mismatch.")
+        if k_und.shape[0] != 1 or k_und.shape[2:] != k.shape[2:] or q.shape[-1] != k.shape[-1]:
+            raise ValueError("Maskless GEN/UND head geometry mismatch.")
+        return _maskless_attention_impl(
+            q, [k[0], k_und[0]], [v[0], v_und[0]], plan, num_passes, kernel, bidirectional=True
+        )
 
     @_cosmos3_maskless_attention_op.register_fake
     def _(q, k, v, k_und, v_und, plan, num_passes, kernel):
         return torch.empty_like(q)
 
 
+if not hasattr(torch.ops.vllm_omni, "cosmos3_maskless_attention_streams"):
+
+    @torch.library.custom_op("vllm_omni::cosmos3_maskless_attention_streams", mutates_args=())
+    def _cosmos3_maskless_attention_streams_op(
+        q: torch.Tensor,
+        key_streams: list[torch.Tensor],
+        value_streams: list[torch.Tensor],
+        plan: list[torch.Tensor],
+        num_passes: int,
+        kernel: str,
+    ) -> torch.Tensor:
+        """Generalized executor: ``META_KEY_STREAM`` selects among packed ``[tokens, H_kv, D]`` streams."""
+        return _maskless_attention_impl(q, list(key_streams), list(value_streams), plan, num_passes, kernel)
+
+    @_cosmos3_maskless_attention_streams_op.register_fake
+    def _(q, key_streams, value_streams, plan, num_passes, kernel):
+        return torch.empty_like(q)
+
+
 _cosmos3_maskless_attention_op = torch.ops.vllm_omni.cosmos3_maskless_attention
+maskless_attention_streams = torch.ops.vllm_omni.cosmos3_maskless_attention_streams
 
 
 @dataclass(frozen=True, eq=False)
@@ -462,17 +543,16 @@ def _sort_same_view_sequences(runtime: MasklessRuntime) -> MasklessRuntime:
         return runtime
     device = runtime.plan[0].device
     plan = list(runtime.plan)
-    for slot, indices, offsets, identity_meta in (
-        (0, q_index, cu_q, META_IDENTITY_Q),
-        (1, k_index, cu_k, META_IDENTITY_K),
+    plan[4] = plan[4].clone()
+    for slot, indices, offsets, start_meta in (
+        (0, q_index, cu_q, META_Q_START),
+        (1, k_index, cu_k, META_K_START),
     ):
         selected = torch.cat([indices[offsets[i] : offsets[i + 1]] for i in order])
         lengths = [offsets[i + 1] - offsets[i] for i in order]
         plan[slot] = selected.to(device)
         plan[slot + 2] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
-        if slot == 0:
-            plan[4] = plan[4].clone()
-        plan[4][identity_meta] = int(torch.equal(selected, torch.arange(selected.numel())))
+        plan[4][start_meta] = contiguous_start(selected)
     return MasklessRuntime(plan, runtime.num_passes, runtime.kernel)
 
 
@@ -527,7 +607,7 @@ def _trim_same_view_queries(runtime: MasklessRuntime, layout: MultiviewLayout) -
     plan[2] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device=device)
     plan[4] = plan[4].clone()
     plan[4][META_MAX_SEQLEN_Q] = max(lengths)
-    plan[4][META_IDENTITY_Q] = 0
+    plan[4][META_Q_START] = contiguous_start(selected_index)
     cached = MasklessRuntime(plan, runtime.num_passes, runtime.kernel)
     return cached
 

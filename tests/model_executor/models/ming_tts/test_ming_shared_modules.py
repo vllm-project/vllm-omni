@@ -263,17 +263,21 @@ def test_dense_reference_prompt_matches_checkpoint(patch_size, instruction_end, 
     tokenizer = mocker.Mock(unk_token_id=None)
     tokenizer.convert_tokens_to_ids.return_value = 100
     tokenizer.encode.side_effect = lambda text: [2] if text == instruction_end else [1]
+    waveform = torch.arange(1, 4 * 3528, dtype=torch.float32)
     prompt = build_ming_dense_prompt(
         tokenizer,
         model_variant="dense",
         prompt="Read aloud.",
         text="Hello.",
         instruction="Speak calmly.",
-        prompt_waveform=torch.zeros(4 * 3528),
+        prompt_waveform=waveform,
         prompt_text="Good morning.",
         patch_size=patch_size,
     )
     assert prompt["prompt_token_ids"][-(3 + reference_patches) :] == [1, 2, 1] + [100] * reference_patches
+    zero = waveform.new_zeros(1)
+    expected = torch.cat((zero, waveform) if patch_size == 1 else (waveform, zero))
+    torch.testing.assert_close(prompt["additional_information"]["prompt_waveform"], expected.unsqueeze(0))
 
 
 @pytest.mark.parametrize(("single_frame", "expected"), [(False, 0.0), (True, 0.5)])

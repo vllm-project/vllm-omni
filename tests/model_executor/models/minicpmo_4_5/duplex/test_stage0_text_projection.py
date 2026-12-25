@@ -77,12 +77,15 @@ def _snapshot(
     text: str,
     *,
     stop: bool = False,
+    speech_yield: bool = False,
 ) -> SimpleNamespace:
     """A Stage0 output as the resumable request reports it: every token so far."""
     multimodal_output: dict[str, object] = {
         "latent": np.ones((1, 16), dtype=np.float32),
         "special_token_ids": dict(SPECIAL_TOKEN_IDS),
     }
+    if speech_yield:
+        multimodal_output["duplex_speech_yield"] = 1
     completion = SimpleNamespace(
         token_ids=list(token_ids),
         text=text,
@@ -142,6 +145,22 @@ def test_listen_only_units_are_listen_decisions_without_text() -> None:
         assert results[0]["end_of_turn"] is False
         assert results[0]["model_turn_id"] == 0
         assert not results[0].get("text")
+
+
+def test_speech_yield_closes_only_a_trailing_listen() -> None:
+    session, _ = _session()
+    trailing = _project(session, _snapshot([LISTEN], "", stop=True, speech_yield=True))
+    assert trailing[0]["is_listen"] is True
+    assert trailing[0]["end_of_turn"] is True
+
+    session, _ = _session()
+    intermediate = _project(session, _snapshot([LISTEN, SPEAK], "", speech_yield=True))
+    assert intermediate[0]["is_listen"] is True
+    assert intermediate[0]["end_of_turn"] is False
+
+    session, _ = _session()
+    coalesced = _project(session, _snapshot([LISTEN, LISTEN], "", stop=True, speech_yield=True))
+    assert [result["end_of_turn"] for result in coalesced] == [False, True]
 
 
 def test_reply_units_emit_text_once_and_close_each_segment() -> None:

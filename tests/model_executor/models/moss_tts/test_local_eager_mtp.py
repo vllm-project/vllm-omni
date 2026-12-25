@@ -123,14 +123,14 @@ def test_unmarked_decode_row_ignores_stale_slot_state(device):
 @pytest.mark.cpu
 def test_first_prefill_through_runner_preserves_parent_eager_contract(monkeypatch, mocker):
     """The Local config must not enable the parent's incompatible eager hook."""
-    from vllm_omni.worker_v2 import omni_ar_model_runner as runner_module
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker import omni_ar_model_runner as runner_module
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     device = torch.device("cpu")
     template = _state(MossLocalModelState, device)
     model = template.model
-    model.config = SimpleNamespace(mrv2_eager_mtp=True)
+    model.config = SimpleNamespace(local_eager_mtp=True)
 
     def initialize_parent(state, *args):
         state.__dict__.update(template.__dict__)

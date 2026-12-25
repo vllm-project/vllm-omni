@@ -22,7 +22,13 @@ import vllm_omni.diffusion.cuda_graph as cuda_graph_mod
 import vllm_omni.diffusion.distributed.utils as dist_utils
 import vllm_omni.diffusion.graph as graph_mod
 from vllm_omni.diffusion.cuda_graph import GraphedForward, copy_into
-from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, SkipSoftmaxSpec
+from vllm_omni.diffusion.data import (
+    AttentionConfig,
+    AttentionScheduleConfig,
+    AttentionSpec,
+    AttnQuantSpec,
+    SkipSoftmaxSpec,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.graph import (
     DENOISE_GRAPH_MAX_ENTRIES,
@@ -30,6 +36,7 @@ from vllm_omni.diffusion.graph import (
     invalidate_denoise_graphs,
     release_denoise_graphs_after_denoise,
 )
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -146,6 +153,38 @@ def test_invalidate_denoise_graphs_drops_every_runner_and_keeps_capturing(platfo
     assert runners[0].enabled
 
 
+@pytest.mark.parametrize("state", ["resident", "cleared", "disabled"])
+def test_model_release_only_retires_its_own_denoise_graphs(platform, state):
+    """Model teardown must drop even an empty runner's pool without flushing a sibling."""
+    owned = build_denoise_graph_runner(_od_config(), _affine, "owned")
+    sibling = build_denoise_graph_runner(_od_config(), _affine, "sibling")
+    assert owned is not None and sibling is not None
+    for runner in (owned, sibling):
+        runner(x=torch.ones(2), pin=True)
+        assert runner.num_graphs == 1
+        runner._pool = object()
+    sibling_pool = sibling._pool
+    if state == "cleared":
+        owned.clear()
+    elif state == "disabled":
+        owned.disable("capture failed")
+    assert owned.num_graphs == (1 if state == "resident" else 0)
+    assert owned._pool is not None
+
+    model = object.__new__(DiffusionModelRunner)
+    model.pipeline = SimpleNamespace(_denoise_graph_runner=owned)
+    for _ in range(2):
+        model.release_captured_graphs()
+        assert owned.num_graphs == 0
+        assert owned._pool is None
+        assert owned.enabled is (state != "disabled")
+        assert sibling.num_graphs == 1 and sibling._pool is sibling_pool
+
+    x = torch.full((2,), 2.0)
+    torch.testing.assert_close(sibling(x=x), _affine(x=x))
+    assert (sibling.captures, sibling.replays, sibling.eager_calls) == (1, 2, 0)
+
+
 @pytest.mark.parametrize("release", [True, False])
 def test_release_after_denoise_frees_graph_pools_only_when_configured(platform, release):
     emptied = []
@@ -229,6 +268,7 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
     [
         {"diffusion_kv_cache_dtype": "fp8", "diffusion_kv_cache_skip_step_indices": ()},
         {"diffusion_kv_cache_skip_step_indices": (1,)},
+        {"diffusion_attention_config": AttentionConfig(per_role={"self": {"name": "block_sparse"}})},
         {"diffusion_kv_cache_dtype": "auto", "diffusion_kv_cache_skip_step_indices": (1,)},
         {
             "diffusion_attention_config": AttentionConfig(
@@ -236,10 +276,46 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
             )
         },
     ],
-    ids=["no-skip-steps", "skip-steps-without-kv-quant", "skip-steps-with-auto-kv", "ungated-skip-softmax"],
+    ids=[
+        "no-skip-steps",
+        "skip-steps-without-kv-quant",
+        "fixed-block-sparse",
+        "skip-steps-with-auto-kv",
+        "ungated-skip-softmax",
+    ],
 )
 def test_build_runner_allows_step_independent_attention(platform, overrides):
     assert build_denoise_graph_runner(_od_config(**overrides), _affine, "T") is not None
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+@pytest.mark.parametrize("precision", ["fp8", "mxfp8", "mxfp4"])
+@pytest.mark.parametrize("global_dtype", [None, "auto", "float"])
+@pytest.mark.parametrize("skip_steps", [(), (1,)])
+def test_build_runner_respects_spec_quant_skip_steps(platform, scope, precision, global_dtype, skip_steps):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(precision=precision))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_dtype=global_dtype,
+        diffusion_kv_cache_skip_step_indices=skip_steps,
+    )
+
+    runner = build_denoise_graph_runner(config, _affine, "T")
+
+    assert (runner is None) == bool(skip_steps)
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+def test_build_runner_allows_quant_options_without_precision(platform, scope):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(fp8_fa_mode="C8V16_TILING512"))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_skip_step_indices=(1,),
+    )
+
+    assert build_denoise_graph_runner(config, _affine, "T") is not None
 
 
 @pytest.mark.parametrize(

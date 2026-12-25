@@ -10,7 +10,6 @@
 # sampling extra args reach the model's forward) and is also how the CFG
 # scheduler patches learn this stage is paired.
 #
-# Both stages inherit the vLLM 0.34 Model Runner V2 default.
 pipeline: minimax_music3
 async_chunk: true
 

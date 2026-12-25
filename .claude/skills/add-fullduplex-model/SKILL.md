@@ -7,6 +7,10 @@ description: "Integrate a new full-duplex speech or multimodal model into vLLM-O
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 ```text
 HF Reference -> Pipeline & Registry -> DuplexModelPlugin -> MRv2 Hooks & Isolation
   (Phase 1)          (Phase 2)             (Phase 3)              (Phase 4)
@@ -17,14 +21,14 @@ HF Reference -> Pipeline & Registry -> DuplexModelPlugin -> MRv2 Hooks & Isolati
 Active architecture (`docs/design/fullduplex.md`):
 
 ```text
-WebSocket (/v1/realtime?duplex=1, alias /v1/duplex) or Python (DuplexClient / InlineDuplexClient)
+WebSocket (/v1/realtime?duplex=1) or Python (DuplexClient / InlineDuplexClient)
   -> OmniDuplexSessionHandler (thin transport: WS I/O, resume/replay; NO session state)
   -> DuplexOmni(AsyncOmni) -> DuplexOmniEngine [loads PipelineConfig.duplex_plugin once]
   -> DuplexOrchestrator [DuplexStagePort]
       ├─ DuplexSessionManager (admission, backpressure, replica placement, lease reaper)
       └─ DuplexSessionRunner ×N (ONE DuplexEngineSession, ordered mailbox, VAD/tools/metrics)
            └─ <Model>DuplexPlugin (DuplexModelPlugin ABC + DuplexDataPlane)
-                └─ Stage workers (vllm_omni/worker_v2/: resumable or turn-scoped MRv2 requests)
+                └─ Stage workers (vllm_omni/worker/: resumable or turn-scoped MRv2 requests)
 ```
 
 > **Prerequisites**: If the base model does not yet exist in `vllm-omni`, build its staged topology with [add-omni-model](../add-omni-model/SKILL.md) or [add-tts-model](../add-tts-model/SKILL.md) first (single-stage frame-locked models can build Stage 0 + `duplex/plugin.py` together).
@@ -50,7 +54,7 @@ Check all seven invariants at the end of every phase.
 - **I4. Atomic fences & preemption safety.** Derive stage request IDs from `DuplexFence(session_id=..., epoch=..., turn_id=...)` so barge-in/cancel advances `epoch` atomically. Set `recompute_preemption="fail"` on any stateful AR stage whose worker state cannot be recomputed from `prompt_token_ids`.
 - **I5. Per-request MRv2 isolation & hot-loop discipline.** Key all worker/codec state by `request_id`, route batch metadata per row (never broadcast row `0`), release only finished IDs in `on_requests_finished()`, keep `enable_prefix_caching: false` on placeholder-slot stages, and avoid `.item()`/`.cpu()`/`.tolist()` syncs inside per-frame loops.
 - **I6. Honest capabilities, mandatory `session_mode`, non-blocking loop.** Every duplex deploy YAML must set `session_mode: duplex` explicitly. Set `supports_input_append=True`, separate `supports_multi_session` from `supports_multi_session_same_replica`, offload blocking I/O in `prepare_runtime_config()` via `asyncio.to_thread()`, and set safe CUDA Graph / `warmup_frames` directly in the shipped deploy YAML.
-- **I7. Source is authoritative & honest evidence.** Confirm exact field names and hook signatures in `stage_config.py`, `engine/duplex/plugin.py`, and `worker_v2/` before copying from docs. Never infer voiced speech quality or multi-session isolation from `/health` or silent warmup.
+- **I7. Source is authoritative & honest evidence.** Confirm exact field names and hook signatures in `stage_config.py`, `engine/duplex/plugin.py`, and `worker/` before copying from docs. Never infer voiced speech quality or multi-session isolation from `/health` or silent warmup.
 
 ## Phase 1: Reference Analysis & Pattern Selection
 
@@ -98,7 +102,7 @@ Complete skeletons, startup validators, and capability matrix: [references/plugi
 
 ## Phase 4: MRv2 Worker Hooks & Streaming State Isolation
 
-**Goal**: Wire Stage 0 (and downstream stages) on Model Runner V2 (`vllm_omni/worker_v2/`) with strict per-request isolation.
+**Goal**: Wire Stage 0 (and downstream stages) on Model Runner V2 (`vllm_omni/worker/`) with strict per-request isolation.
 
 1. **Stage 0 MRv2 hooks** (Patterns A, B1, B2):
    - Real per-step order: `on_requests_finished()` runs **first**, then `model_state.run_preprocess()`, `forward()`, `postprocess_model_output()`, `sample_with_output()`, and `model_state.post_sample()`.
@@ -111,7 +115,7 @@ Complete skeletons, startup validators, and capability matrix: [references/plugi
    - Implement `on_requests_finished(self, finished_req_ids)` on every stateful stage model and custom `OmniModelState` (pass `set(finished_req_ids)` to `super()`).
 2. **Stage 1/2 codec isolation** (Patterns A, B2): set `supports_duplex_mrv2=True` on native MRv2 downstream stages, keep one independent streaming codec per `request_id`, preserve acoustic de-delay across chunks, and free finished IDs in `on_requests_finished()`.
 
-Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md).
+Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-and-deploy.md](references/worker-and-deploy.md).
 
 ## Phase 5: Deploy YAML, Warmup & Import Guard
 
@@ -164,7 +168,7 @@ Phases
 ## References
 
 - [references/plugin-and-contracts.md](references/plugin-and-contracts.md) — `DuplexModelPlugin` skeletons, validators, `common/duplex/` helpers, tool hooks, capability matrix
-- [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
+- [references/worker-and-deploy.md](references/worker-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
 - [references/realtime-testing-and-eval.md](references/realtime-testing-and-eval.md) — 3-tier wire contract, WS handshake pitfalls, L1–L4 tests, 9-point GPU bar, `omni_duplex_eval`, troubleshooting
 - `docs/design/fullduplex.md`, `docs/serving/full_duplex_api.md`, `docs/serving/realtime_duplex_api.md`
 - Sibling skills: [add-omni-model](../add-omni-model/SKILL.md), [omni-perf-opt](../omni-perf-opt/SKILL.md), [vllm-omni-test](../vllm-omni-test/SKILL.md), [add-recipe](../add-recipe/SKILL.md), [precheck-pr](../precheck-pr/SKILL.md)

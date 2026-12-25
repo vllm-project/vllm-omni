@@ -55,6 +55,22 @@ def center_down_sample_3d(x, kernel_size):
     return F.avg_pool3d(x, kernel_size, stride=kernel_size)
 
 
+def history_rope_grid(latent_height: int, latent_width: int) -> tuple[int, int]:
+    """Return the rotary grid for one multi-term-memory history component.
+
+    The short/mid/long patches use (1, 2, 2), (2, 4, 4) and (4, 8, 8) strides,
+    so their rope is evaluated at half the latent grid and then average-pooled
+    by 2 (mid) or 4 (long) to line up with the patch grid. The grid must be
+    derived from the component's latent shape *before* ``pad_for_3d_conv``:
+    replicating the rope into the padded rows first keeps the pooled values at
+    the boundary identical to the pre-existing short-branch behavior. Deriving
+    the grid from each component's own latent shape keeps the branches
+    independent: previously mid/long reused the ``H1``/``W1`` locals of the
+    short branch.
+    """
+    return latent_height // 2, latent_width // 2
+
+
 def apply_rotary_emb_helios(
     hidden_states: torch.Tensor,
     freqs_cis: torch.Tensor,
@@ -567,9 +583,19 @@ class HeliosTransformerBlock(nn.Module):
         original_context_length: int | None = None,
         cross_attn_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        # timestep_proj is constant within the history and current segments. Materialize
+        # the modulation on those two vectors instead of the expanded [B, S, 6, D] layout.
+        modulation_history_length: int | None = None
         if temb.ndim == 4:
+            if original_context_length is not None:
+                modulation_history_length = temb.shape[1] - original_context_length
+            if modulation_history_length is None or not (0 < modulation_history_length < temb.shape[1]):
+                modulation_segments = temb[:, :1]
+                modulation_history_length = None
+            else:
+                modulation_segments = torch.stack((temb[:, 0], temb[:, modulation_history_length]), dim=1)
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
-                self.scale_shift_table.unsqueeze(0) + temb.float()
+                self.scale_shift_table.unsqueeze(0) + modulation_segments.float()
             ).chunk(6, dim=2)
             shift_msa = shift_msa.squeeze(2)
             scale_msa = scale_msa.squeeze(2)
@@ -582,10 +608,37 @@ class HeliosTransformerBlock(nn.Module):
                 self.scale_shift_table + temb.float()
             ).chunk(6, dim=1)
 
+        def apply_modulation(x_f32: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+            if modulation_history_length is None:
+                # scale/shift are [B, 1, D] segment vectors; they broadcast over S directly.
+                return x_f32 * (1 + scale) + shift
+            history = modulation_history_length
+            return torch.cat(
+                (
+                    x_f32[:, :history] * (1 + scale[:, 0:1]) + shift[:, 0:1],
+                    x_f32[:, history:] * (1 + scale[:, 1:2]) + shift[:, 1:2],
+                ),
+                dim=1,
+            )
+
+        def apply_gate(x_f32: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            if modulation_history_length is None:
+                return x_f32 * gate
+            history = modulation_history_length
+            return torch.cat(
+                (
+                    x_f32[:, :history] * gate[:, 0:1],
+                    x_f32[:, history:] * gate[:, 1:2],
+                ),
+                dim=1,
+            )
+
         # 1. Self-attention
-        norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+        norm_hidden_states = apply_modulation(self.norm1(hidden_states.float()), scale_msa, shift_msa).type_as(
+            hidden_states
+        )
         attn_output = self.attn1(norm_hidden_states, rotary_emb, original_context_length)
-        hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(attn_output, gate_msa)).type_as(hidden_states)
 
         # 2. Cross-attention (with optional guidance: only current chunk attends to text)
         if self.guidance_cross_attn and original_context_length is not None:
@@ -613,11 +666,11 @@ class HeliosTransformerBlock(nn.Module):
             hidden_states = hidden_states + attn_output
 
         # 3. Feed-forward
-        norm_hidden_states = (self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(
+        norm_hidden_states = apply_modulation(self.norm3(hidden_states.float()), c_scale_msa, c_shift_msa).type_as(
             hidden_states
         )
         ff_output = self.ffn(norm_hidden_states)
-        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
+        hidden_states = (hidden_states.float() + apply_gate(ff_output.float(), c_gate_msa)).type_as(hidden_states)
 
         return hidden_states
 
@@ -912,14 +965,16 @@ class HeliosTransformer3DModel(nn.Module):
         # 2. Process short history latents
         if latents_history_short is not None and indices_latents_history_short is not None:
             latents_history_short = latents_history_short.to(hidden_states)
+            short_height, short_width = history_rope_grid(
+                latents_history_short.shape[-2], latents_history_short.shape[-1]
+            )
             latents_history_short = self.patch_short(latents_history_short)
-            _, _, _, H1, W1 = latents_history_short.shape
             latents_history_short = latents_history_short.flatten(2).transpose(1, 2)
 
             rotary_emb_history_short = self.rope(
                 frame_indices=indices_latents_history_short,
-                height=H1,
-                width=W1,
+                height=short_height,
+                width=short_width,
                 device=latents_history_short.device,
             )
             rotary_emb_history_short = rotary_emb_history_short.flatten(2).transpose(1, 2)
@@ -933,14 +988,15 @@ class HeliosTransformer3DModel(nn.Module):
         # 3. Process mid history latents
         if latents_history_mid is not None and indices_latents_history_mid is not None:
             latents_history_mid = latents_history_mid.to(hidden_states)
+            mid_height, mid_width = history_rope_grid(latents_history_mid.shape[-2], latents_history_mid.shape[-1])
             latents_history_mid = pad_for_3d_conv(latents_history_mid, (2, 4, 4))
             latents_history_mid = self.patch_mid(latents_history_mid)
             latents_history_mid = latents_history_mid.flatten(2).transpose(1, 2)
 
             rotary_emb_history_mid = self.rope(
                 frame_indices=indices_latents_history_mid,
-                height=H1,
-                width=W1,
+                height=mid_height,
+                width=mid_width,
                 device=latents_history_mid.device,
             )
             rotary_emb_history_mid = pad_for_3d_conv(rotary_emb_history_mid, (2, 2, 2))
@@ -956,14 +1012,15 @@ class HeliosTransformer3DModel(nn.Module):
         # 4. Process long history latents
         if latents_history_long is not None and indices_latents_history_long is not None:
             latents_history_long = latents_history_long.to(hidden_states)
+            long_height, long_width = history_rope_grid(latents_history_long.shape[-2], latents_history_long.shape[-1])
             latents_history_long = pad_for_3d_conv(latents_history_long, (4, 8, 8))
             latents_history_long = self.patch_long(latents_history_long)
             latents_history_long = latents_history_long.flatten(2).transpose(1, 2)
 
             rotary_emb_history_long = self.rope(
                 frame_indices=indices_latents_history_long,
-                height=H1,
-                width=W1,
+                height=long_height,
+                width=long_width,
                 device=latents_history_long.device,
             )
             rotary_emb_history_long = pad_for_3d_conv(rotary_emb_history_long, (4, 4, 4))

@@ -19,8 +19,7 @@ from vllm_omni.diffusion.attention.capabilities import (
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    pytest.mark.cuda,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="A CUDA or ROCm GPU is required"),
 ]
 
 
@@ -28,7 +27,7 @@ def _tensor_signature(tensor):
     return tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "query_heads,kv_heads,fused_gqa,path",
     [
@@ -49,7 +48,7 @@ def test_sdpa_contract_reports_selected_gqa_path(monkeypatch, query_heads, kv_he
     assert result.support.status is SupportStatus.SUPPORTED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_contract_requires_published_padding_semantics(monkeypatch):
     monkeypatch.setattr(sdpa_backend, "can_sdpa_use_fused_gqa", lambda *args: False)
     query = torch.empty((1, 3, 4, 64), device="cuda", dtype=torch.bfloat16)
@@ -73,7 +72,7 @@ def test_sdpa_contract_requires_published_padding_semantics(monkeypatch):
     assert published.support.status is SupportStatus.SUPPORTED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_contract_keeps_parallel_and_causal_paths_unmigrated():
     query = torch.empty((1, 3, 4, 64), device="cuda", dtype=torch.bfloat16)
     impl = SDPAImpl(num_heads=4, num_kv_heads=4, head_size=64, softmax_scale=0.5)
@@ -88,7 +87,7 @@ def test_sdpa_contract_keeps_parallel_and_causal_paths_unmigrated():
     assert causal.support.status is SupportStatus.UNMIGRATED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_contract_supports_fullgraph_for_inference(monkeypatch):
     monkeypatch.setattr(sdpa_backend, "can_sdpa_use_fused_gqa", lambda *args: True)
     query = torch.empty((1, 3, 4, 64), device="cuda", dtype=torch.bfloat16)
@@ -102,7 +101,7 @@ def test_sdpa_contract_supports_fullgraph_for_inference(monkeypatch):
     assert result.requested_support(context).status is SupportStatus.SUPPORTED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("kv_heads", [2, 4])
 def test_sdpa_contract_does_not_promise_gqa_autograd_fullgraph(kv_heads):
     query = torch.empty((1, 3, 4, 64), device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -116,7 +115,7 @@ def test_sdpa_contract_does_not_promise_gqa_autograd_fullgraph(kv_heads):
     assert result.requested_support(context).status is SupportStatus.UNSUPPORTED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_autocast_contract_remains_unmigrated():
     query = torch.empty((1, 3, 4, 64), device="cuda", dtype=torch.bfloat16)
     key = torch.empty((1, 7, 2, 64), device="cuda", dtype=torch.bfloat16)
@@ -126,7 +125,7 @@ def test_sdpa_autocast_contract_remains_unmigrated():
     assert result.support.status is SupportStatus.UNMIGRATED
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_contract_rejects_nondivisible_gqa():
     query = torch.empty((1, 3, 3, 64), device="cuda", dtype=torch.bfloat16)
     key = torch.empty((1, 3, 2, 64), device="cuda", dtype=torch.bfloat16)
@@ -138,7 +137,7 @@ def test_sdpa_contract_rejects_nondivisible_gqa():
     assert "multiple of KV heads" in result.support.reason
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_resolver_and_forward_probe_identical_inputs(monkeypatch):
     probe_inputs = []
     forward_inputs = []
@@ -180,7 +179,7 @@ def test_sdpa_resolver_and_forward_probe_identical_inputs(monkeypatch):
     assert metadata.extra == {"attention_mask_mode": "padding"}
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("query_heads,kv_heads,head_dim", [(8, 8, 64), (8, 2, 64), (8, 2, 512)])
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("q_len,kv_len", [(4, 4), (3, 7)])
@@ -226,7 +225,7 @@ def test_sdpa_gqa_contract_matches_cuda_reference(query_heads, kv_heads, head_di
     torch.testing.assert_close(output, reference, atol=1e-2, rtol=1e-2)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_sdpa_contract_does_not_claim_support_for_cross_device_mask():
     query = torch.randn((1, 3, 8, 64), device="cuda", dtype=torch.bfloat16)
     key = torch.randn((1, 7, 2, 64), device="cuda", dtype=torch.bfloat16)
