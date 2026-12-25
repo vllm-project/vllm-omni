@@ -124,11 +124,15 @@ The worker checks the item count, rank and expected embedding rows before
 publishing each RPC. A later timeout leaves earlier successful RPCs usable,
 even when different fields split a single modality into multiple RPCs.
 
-The prefetcher skips resident encoder cache keys. It shares a pending result
-only when the identifier, modality and embedding count match. Queued, running
-and completed unclaimed features share a token budget equal to the scheduler's
-`encoder_cache_size`, with a separate limit of 512 entries. When a feature
-cannot fit after evicting completed entries, the worker encodes it synchronously.
+The prefetcher skips resident encoder cache keys and shared memory handles
+that the worker has yet to resolve. It shares a pending result only when
+the identifier, modality and embedding count match. For repeated media,
+a prefix hit releases the request's share only when it covers every occurrence.
+Queued, running and completed unclaimed features share a token budget equal
+to the scheduler's `encoder_cache_size`, with a separate limit of 512 entries.
+A feature larger than `duplex_encoder_prefetch_batch_tokens` bypasses prefetch
+without evicting other entries. The worker encodes it synchronously, as it
+does for features that cannot fit after eviction.
 Finishing or aborting the last request releases its unclaimed features.
 Because the items in one RPC can share a packed tensor, the prefetcher
 keeps the full RPC charge until it releases or transfers the last item.
@@ -137,12 +141,13 @@ and reset make the key eligible for prefetch again.
 
 Ordinary multimodal chat requests can share a duplex Thinker. Each chat
 multimodal batch reserves E's full token budget so it runs alone in an encoder
-step while duplex media waits for the next step. When E
-explicitly rejects a stateless batch, the worker retries each request
-separately. Split failures follow the media identifier, including shared
-cache references. A transport failure stops further retries. The worker reports errors
-for the rows that need missing media,
-including requests sharing a cache key. Other rows retain their embeddings.
+step while duplex media waits for the next step. The worker caches each
+successful RPC separately, so a timeout on a later modality leaves earlier
+embeddings available. When E explicitly rejects a stateless batch, the
+worker retries each request separately. Split failures follow the media
+identifier, including shared cache references. A transport failure stops
+further retries. The worker reports errors for the rows that need missing
+media, including requests sharing a cache key. Other rows retain their embeddings.
 A later request can supply fresh inputs for an unpopulated cache entry.
 The worker pauses recovery scans when no active request references a failed
 entry and forgets it when the scheduler evicts the entry or resets its cache.

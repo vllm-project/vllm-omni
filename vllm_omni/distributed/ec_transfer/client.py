@@ -18,7 +18,7 @@ from threading import Lock
 from typing import Any
 
 import torch
-from torch.utils._pytree import tree_flatten, tree_unflatten
+from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten
 from vllm.logger import init_logger
 
 from .errors import EncoderBatchRejectedError, EncoderRequestError
@@ -29,6 +29,7 @@ from .transport import (
     IpcInputs,
     IpcSlot,
     check_socket_directory,
+    detach_shared_storage,
     receive_message,
     resolve_encoder_revision,
 )
@@ -481,7 +482,15 @@ class EncoderClient:
         return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
 
     def call_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
-        return self.execute(lambda: self.route_stateless(operation, payload, early=early))
+        """Detach packed views before TP broadcast so all ranks observe copy failures."""
+
+        def call_on_leader() -> Any:
+            outputs = self.route_stateless(operation, payload, early=early)
+            if self.tp_group is not None:
+                return tree_map_only(torch.Tensor, detach_shared_storage, outputs)
+            return outputs
+
+        return self.execute(call_on_leader)
 
     def interrupt(self) -> None:
         """Wake blocked calls before joining worker threads."""

@@ -143,6 +143,22 @@ def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_er
     assert fn.call_count == 4
 
 
+def test_tp_shared_storage_copy_failure_is_broadcast(monkeypatch):
+    endpoint = Mock()
+    endpoint.call.return_value = torch.ones(2, 2).split(1)
+    group = Mock(is_first_rank=True)
+    group.broadcast_tensor_dict.side_effect = lambda packet: dict(packet)
+    leader = _make_client([endpoint], tp_group=group)
+    follower = _make_client([], tp_group=Mock(is_first_rank=False))
+
+    monkeypatch.setattr(torch.Tensor, "clone", Mock(side_effect=torch.OutOfMemoryError("no memory")))
+    with pytest.raises(EncoderRequestError, match="Failed to copy"):
+        leader.call_stateless("image", {})
+    follower.tp_group.broadcast_tensor_dict.return_value = group.broadcast_tensor_dict.call_args.args[0]
+    with pytest.raises(EncoderRequestError, match="Failed to copy"):
+        follower.call_stateless("image", {})
+
+
 def test_reconnect_missing_socket_dir_hides_private_path_from_caller(tmp_path):
     private_dir = tmp_path / "omni-ec-secret"
     endpoint = EncoderEndpoint.__new__(EncoderEndpoint)

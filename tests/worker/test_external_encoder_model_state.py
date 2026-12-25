@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.prefetch import ExternalMMFeaturePrefetcher
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.worker.model_states.external_encoder import ExternalEncoderModelState
 
@@ -298,15 +299,19 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     assert state.model.external_encoder_client is None
 
 
-def test_stateless_later_rpc_failure_preserves_successful_shared_media(state):
+@pytest.mark.parametrize("model_owned", [False, True], ids=["stateless", "minicpmo"])
+def test_later_rpc_failure_preserves_successful_shared_media(state, model_owned):
     cache = state.encoder_cache
     audio = replace(_image("a"), modality="audio")
     cache.add_request("image", [_image("i")])
     cache.add_request("audio", [audio])
     cache.add_request("shared", [replace(audio, data=None)])
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.side_effect = [[torch.ones(1, 2)], EncoderRequestError("image timeout")]
-    state._external_encoder_client = client
+    if model_owned:
+        encode = state.model._duplex_data_plane_helper().multimodal_embeddings
+    else:
+        state._external_encoder_client = Mock(prefetcher=None)
+        encode = state._external_encoder_client.encode_mm_inputs
+    encode.side_effect = [[torch.ones(1, 2)], EncoderRequestError("image timeout")]
 
     batch = _batch("image", "audio", "shared")
     state.prepare_inputs_embeds({"image": [0], "audio": [0]}, batch, None)
@@ -314,9 +319,48 @@ def test_stateless_later_rpc_failure_preserves_successful_shared_media(state):
     mask, reasons = state.get_request_errors()
     assert mask.tolist() == [True, False, False]
     assert reasons == {"image": "image timeout"}
-    assert [call.args[0] for call in client.encode_mm_inputs.call_args_list] == ["audio", "image"]
+    assert encode.call_count == 2
+    if not model_owned:
+        assert [call.args[0] for call in encode.call_args_list] == ["audio", "image"]
     torch.testing.assert_close(cache.encoder_outputs["a"], torch.ones(1, 2))
     assert state._missing_cache_keys == {"i"}
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_embedding_clone_oom_is_request_local(state, monkeypatch, prefetch, request):
+    class UncopyableView(torch.Tensor):
+        def clone(self, *args, **kwargs):
+            raise torch.OutOfMemoryError("out of memory")
+
+    image = _image("i")
+    state.encoder_cache.add_request("image", [image])
+    state.encoder_cache.add_request("text", [])
+    packed = torch.ones(2, 2)
+    view = packed[:1].as_subclass(UncopyableView)
+    client = state._external_encoder_client = Mock(prefetcher=None)
+    client.encode_mm_inputs.return_value = [view]
+    if prefetch:
+        monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+        client.prefetcher = ExternalMMFeaturePrefetcher(lambda *_: [view], "cpu", max_tokens_per_batch=1)
+        request.addfinalizer(client.prefetcher.close)
+        client.prefetcher.prefetch_request(Mock(request_id="image", mm_features=[image]))
+        client.prefetcher._executor.submit(lambda: None).result(timeout=5)
+        client.encode_mm_inputs.return_value = [torch.ones(1, 2)]
+
+    batch = _batch("image", "text")
+    state.prepare_inputs_embeds({"image": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    client.encode_mm_inputs.assert_called_once()
+    if prefetch:
+        assert state.get_request_errors() is None
+        assert set(state.encoder_cache.encoder_outputs) == {"i"}
+        assert not client.prefetcher._entries
+        assert client.prefetcher._retained_tokens == 0
+    else:
+        mask, reasons = state.get_request_errors()
+        assert mask.tolist() == [True, False]
+        assert "Failed to copy" in reasons["image"]
+        assert not state.encoder_cache.encoder_outputs
 
 
 def test_stateless_sync_counts_interleaved_embeddings(state):

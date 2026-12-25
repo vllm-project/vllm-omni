@@ -324,7 +324,10 @@ def consume_embeddings(connector, directory, descriptor, ipc_buffer=None, *, rec
 def detach_shared_storage(tensor: torch.Tensor) -> torch.Tensor:
     """Clone *tensor* only when it is a view pinning a larger shared storage."""
     if tensor.untyped_storage().nbytes() > tensor.nbytes:
-        return tensor.clone()
+        try:
+            return tensor.clone()
+        except torch.OutOfMemoryError as exc:
+            raise EncoderRequestError("Failed to copy encoder embeddings") from exc
     return tensor
 
 

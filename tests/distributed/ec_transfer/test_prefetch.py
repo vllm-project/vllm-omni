@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFeatureSpec,
@@ -380,13 +381,16 @@ def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
         assert calls == [4]
         prefetcher.prefetch_request(_request("c", _mm_feature("oversize", length=9)))
         assert set(prefetcher._entries) == {"shared"}
-        prefetcher.finish_requests({"b"})
-        assert not prefetcher._entries
-        prefetcher.prefetch_request(_request("d", _mm_feature("new", length=8)))
+        prefetcher.prefetch_request(
+            _request("d", _mm_feature("above_batch_limit", length=8), _mm_feature("new", length=2))
+        )
         prefetcher._executor.submit(lambda: None).result(timeout=5)
-        assert calls == [4, 8]
+        assert calls == [4, 2]
+        assert set(prefetcher._entries) == {"shared", "new"}
         prefetcher.prefetch_request(_request("e", _mm_feature("replacement")))
-        assert set(prefetcher._entries) == {"replacement"}
+        assert set(prefetcher._entries) == {"new", "replacement"}
+        prefetcher.finish_requests({"d", "e"})
+        assert not prefetcher._entries
     finally:
         release.set()
         prefetcher.close()
@@ -547,4 +551,27 @@ def test_prefetch_release_request_features_drops_prefix_covered_and_unblocks_rea
         assert "dup" not in prefetcher._entries and prefetcher.is_request_ready(req_dup)
     finally:
         release.set()
+        prefetcher.close()
+
+
+def test_prefetch_skips_shm_handle_until_resolved(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    encode = MagicMock(return_value=[torch.ones(4, 2)])
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4)
+    try:
+        feature = _mm_feature("image")
+        sender = ShmObjectStoreSenderCache.__new__(ShmObjectStoreSenderCache)
+        feature.data = sender.address_as_item(42, 1, [1, 2, 3])
+        request = _request("r", feature)
+        prefetcher.prefetch_request(request)
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        encode.assert_not_called()
+        assert prefetcher.is_request_ready(request)
+        assert prefetcher._retained_tokens == 0
+
+        feature.data = _mm_feature("image").data
+        prefetcher.prefetch_request(request)
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        encode.assert_called_once()
+    finally:
         prefetcher.close()

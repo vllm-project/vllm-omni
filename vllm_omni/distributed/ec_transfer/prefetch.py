@@ -59,7 +59,7 @@ class ExternalMMFeaturePrefetcher:
     Requests enter via ``prefetch_request(request)`` (on the EngineCore input thread),
     are coalesced by modality up to ``max_tokens_per_batch`` on a background worker +
     dedicated CUDA stream, gate admission via ``is_request_ready(request)``, and are
-    claimed zero-copy into ``EncoderCache.encoder_outputs`` by ``ExternalEncoderModelState``.
+    claimed into ``EncoderCache.encoder_outputs`` by ``ExternalEncoderModelState``.
     """
 
     def __init__(
@@ -136,8 +136,13 @@ class ExternalMMFeaturePrefetcher:
                         existing.owners.add(request.request_id)
                         self._entries.move_to_end(mm_hash)
                     continue
+                if feature.data is None:
+                    continue
+                is_shm_handle = "address" in feature.data and "monotonic_id" in feature.data
+                if is_shm_handle:
+                    continue
                 num_tokens = feature.mm_position.get_num_embeds()
-                if feature.data is None or not self._make_room(num_tokens):
+                if num_tokens > self._max_tokens_per_batch or not self._make_room(num_tokens):
                     continue
                 entry = _PrefetchedFeature(mm_hash, feature.modality, feature.data, num_tokens, {request.request_id})
                 self._entries[mm_hash] = entry
@@ -283,7 +288,12 @@ class ExternalMMFeaturePrefetcher:
                 ready.wait()
             if tensor.device.type != "cpu":
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
-            owned = detach_shared_storage(tensor)
+            try:
+                owned = detach_shared_storage(tensor)
+            except EncoderRequestError:
+                with self._lock:
+                    self._remove(entry)
+                continue
             with self._lock:
                 if self._entries.get(mm_hash) is entry:
                     encoder_cache.encoder_outputs[mm_hash] = owned

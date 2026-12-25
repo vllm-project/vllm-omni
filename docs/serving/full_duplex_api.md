@@ -206,7 +206,10 @@ CUDA_VISIBLE_DEVICES=1,2 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 To launch the encoder on the single-rank Thinker's GPU instead, replace
 `duplex_encoder_endpoints` with `duplex_encoder_config` and budget GPU memory
 for both processes. Set `duplex_encoder_prefetch` to `false` in Stage 0's
-`additional_config` to run encoding synchronously.
+`additional_config` to run encoding synchronously. With prefetch enabled,
+`duplex_encoder_prefetch_batch_tokens` limits each background encoder batch
+to 3584 embedding rows by default for Qwen3-Omni. An individual input above
+this limit runs synchronously.
 
 ## MiniCPM-o Quick Start
 
