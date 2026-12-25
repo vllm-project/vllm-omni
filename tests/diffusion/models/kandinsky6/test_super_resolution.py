@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from typing import Any
 from unittest.mock import create_autospec
 
 import numpy as np
@@ -153,8 +154,8 @@ def test_step_decode_refines_video_and_keeps_generated_audio(monkeypatch, mode):
     pipeline.vae = torch.nn.Identity()
     pipeline.audio_vae = torch.nn.Identity()
     pipeline.audio_sample_rate = 44100
-    audio = [np.ones(100, dtype=np.int16)]
-    refined = np.zeros((1, 5, 720, 1280, 3), dtype=np.uint8)
+    audio: list[np.ndarray] = [np.ones(100, dtype=np.int16)]
+    refined: np.ndarray = np.zeros((1, 5, 720, 1280, 3), dtype=np.uint8)
     calls = []
 
     def refine(video, sampling, settings):
@@ -185,3 +186,56 @@ def test_step_decode_refines_video_and_keeps_generated_audio(monkeypatch, mode):
     assert result["video"] is refined
     assert result["audio"] is audio
     assert result["audio_sample_rate"] == 44100
+
+
+def test_refiner_load_forwards_pipeline_download_dir(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.config as vllm_config
+
+    import vllm_omni.diffusion.data as data_module
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_module
+    import vllm_omni.diffusion.models.kandinsky6_sr as sr_package
+    from vllm_omni.diffusion.models.kandinsky6 import super_resolution as module
+
+    seen: dict[str, Any] = {}
+
+    class _FakeLoadConfig:
+        def __init__(self, **kwargs):
+            self.download_dir = kwargs.get("download_dir")
+            seen["load_config_kwargs"] = kwargs
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            seen["config_kwargs"] = kwargs
+
+    class _FakeRefiner:
+        def __init__(self, od_config):
+            self.od_config = od_config
+            seen["refiner"] = self
+
+        def eval(self):
+            return self
+
+    class _FakeLoader:
+        def __init__(self, load_config, od_config):
+            seen["loader_load_config"] = load_config
+            seen["loader_od_config"] = od_config
+
+        def load_weights(self, refiner):
+            seen["loaded_refiner"] = refiner
+
+    monkeypatch.setattr(vllm_config, "LoadConfig", _FakeLoadConfig)
+    monkeypatch.setattr(data_module, "OmniDiffusionConfig", _FakeConfig)
+    monkeypatch.setattr(loader_module, "DiffusersPipelineLoader", _FakeLoader)
+    monkeypatch.setattr(sr_package, "Kandinsky6SRRefiner", _FakeRefiner)
+
+    pipeline = SimpleNamespace(od_config=SimpleNamespace(download_dir="/custom-hf-cache"))
+    super_resolution = module.Kandinsky6SuperResolution(pipeline)
+    refiner = super_resolution._load_refiner("sr-model")
+
+    assert seen["load_config_kwargs"] == {"download_dir": "/custom-hf-cache"}
+    assert seen["config_kwargs"]["download_dir"] == "/custom-hf-cache"
+    assert seen["loader_load_config"].download_dir == "/custom-hf-cache"
+    assert seen["loaded_refiner"] is refiner
+    assert refiner.od_config is seen["loader_od_config"]

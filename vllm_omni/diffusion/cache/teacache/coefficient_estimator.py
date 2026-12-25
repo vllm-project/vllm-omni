@@ -56,7 +56,7 @@ class DefaultAdapter:
     uses_tf_config = True
 
     @classmethod
-    def load_pipeline(cls, model_path: str, device: str, dtype: torch.dtype) -> Any:
+    def load_pipeline(cls, model_path: str, device: str, dtype: torch.dtype, *, download_dir: str | None = None) -> Any:
         if cls.model_class_name is None:
             raise ValueError("Adapter doesn't have a set class name.")
 
@@ -64,6 +64,7 @@ class DefaultAdapter:
             model_class_name=cls.model_class_name,
             model=model_path,
             dtype=dtype,
+            download_dir=download_dir,
         )
 
         if cls.uses_tf_config:
@@ -75,7 +76,7 @@ class DefaultAdapter:
             )
             od_config.set_tf_model_config(TransformerConfig.from_dict(tf_config_dict))
 
-        loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
+        loader = DiffusersPipelineLoader(LoadConfig(download_dir=download_dir), od_config=od_config)
         # load_model will handle dtypes / device placement, put in .eval() mode
         return loader.load_model(load_device=device)
 
@@ -185,6 +186,7 @@ class TeaCacheCoefficientEstimator:
         model_type: str = "Bagel",
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        download_dir: str | None = None,
     ):
         if model_type not in _MODEL_ADAPTERS:
             available_types = list(_MODEL_ADAPTERS.keys())
@@ -195,7 +197,7 @@ class TeaCacheCoefficientEstimator:
             )
 
         adapter = _MODEL_ADAPTERS[model_type]
-        self.pipeline = adapter.load_pipeline(model_path, device, dtype)
+        self.pipeline = adapter.load_pipeline(model_path, device, dtype, download_dir=download_dir)
         self.transformer, self.transformer_type = adapter.get_transformer(self.pipeline)
         self.hook = DataCollectionHook(self.transformer_type)
         self.collected_data: list[list[tuple[np.ndarray, np.ndarray]]] = []

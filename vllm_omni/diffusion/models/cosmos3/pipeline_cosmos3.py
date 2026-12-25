@@ -1433,7 +1433,10 @@ class Cosmos3OmniDiffusersPipeline(
             if loader is None:
                 from vllm.config.load import LoadConfig
 
-                loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+                loader = DiffusersPipelineLoader(
+                    LoadConfig(download_dir=getattr(od_config, "download_dir", None)),
+                    od_config,
+                )
             _, files, safetensors = loader.prepare_source(self.weights_sources[0])
             return read_qkv_scales(files, self.remap_checkpoint_key) if safetensors else {}
 
