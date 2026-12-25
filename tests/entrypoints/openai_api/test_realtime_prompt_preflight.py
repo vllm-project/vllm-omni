@@ -1664,15 +1664,16 @@ async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch
     )
 
     class _DeletingDuringToolCallParser(_ToolCallResponseParser):
-        def extract_tool_calls_streaming(self, *args: Any, **kwargs: Any) -> Any:
+        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
             if connection.session.find_item("msg_1") is not None:
                 connection.session.remove_item("msg_1")
-            return super().extract_tool_calls_streaming(*args, **kwargs)
+            return super().parse_delta(*args, **kwargs)
 
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletingDuringToolCallParser()))
 
     await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
 
+    assert connection.session.find_item("msg_1") is None
     events = _websocket_events(websocket)
     done_event = next(event for event in events if event["type"] == "response.done")
     assert done_event["response"]["status"] == "completed"
