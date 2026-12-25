@@ -267,7 +267,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
         return bool(getattr(tp_cls, "supports_required_and_named", True))
 
-    def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
+    def _should_use_tool_parser(self, request: ChatCompletionRequest) -> bool:
         """Check if the output should go through the tool-call parser.
 
         Returns True when user-provided tools and a tool parser are configured,
@@ -1821,7 +1821,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         else:
             tool_choice_function_name = None
 
-        tool_choice_auto = not tool_choice_function_name and self._should_stream_with_auto_tool_parsing(request)
+        tool_choice_auto = not tool_choice_function_name and self._should_use_tool_parser(request)
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
@@ -3132,7 +3132,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif not request.tool_choice or request.tool_choice == "none":
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
-            elif self._should_stream_with_auto_tool_parsing(request):
+            elif self._should_use_tool_parser(request):
                 try:
                     tool_parser = self.parser_cls.tool_parser_cls(tokenizer, request.tools)
                 except RuntimeError as e:
