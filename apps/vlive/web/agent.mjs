@@ -62,7 +62,7 @@ export class Agent {
   #replayed = false;
   #restart = false;
   #replay = null;
-  #admittedLayout = null;
+  #admitted = { id: null, layout: null };
 
   constructor({ screen, task = squares, send, screenshot, note, end, restart }) {
     Object.assign(this, { screen, task, send, screenshot, note, end, restart });
@@ -126,7 +126,9 @@ export class Agent {
   #follow(event) {
     switch (event.type) {
       case 'conversation.item.created':
-        this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
+        if (this.#screenshots.has(event.item?.id)) {
+          this.#admitted = { id: event.item.id, layout: this.#screenshots.get(event.item.id) };
+        }
         break;
       case 'input_audio_buffer.speech_started':
         this.#replayed = event.audio_start_ms < this.#replayedMs;
@@ -154,9 +156,9 @@ export class Agent {
         this.#askWhenMoved = false;
         this.#busy = true;
         this.#plan += 1;
-        this.#steps.begin(this.#plan, this.#admittedLayout);
+        this.#steps.begin(this.#plan, this.#admitted.layout, this.#admitted.id);
         this.#called = false;
-        this.note('response_started', { layout: this.#admittedLayout });
+        this.note('response_started', { layout: this.#admitted.layout, screenshot: this.#admitted.id });
         break;
       case 'response.output_item.done':
         for (const { text, transcript } of event.item?.content ?? []) {

@@ -101,7 +101,7 @@ export function parseText(json) {
   return text && text.length <= MAX_TEXT ? { text } : null;
 }
 
-const newPlan = (name, seen) => ({ name, seen, queue: [], followed: 0, cut: null, open: true, ending: false });
+const newPlan = (name, seen, screenshot) => ({ name, seen, screenshot, queue: [], followed: 0, cut: null, open: true, ending: false });
 
 export class Steps {
   done = [];
@@ -122,9 +122,9 @@ export class Steps {
     return this.#plan.followed > 1 && this.screen.turn !== 'model';
   }
 
-  begin(name, seen) {
+  begin(name, seen, screenshot) {
     const old = this.#plan;
-    this.#plan = newPlan(name, seen);
+    this.#plan = newPlan(name, seen, screenshot);
     if (this.task.plans && this.speaking) Object.assign(this.#plan, { cut: 'spoken', open: false });
     for (const step of old.queue.splice(0)) this.#report(old, step, 'replaced');
   }
@@ -206,13 +206,14 @@ export class Steps {
 
   #report(plan, step, outcome, { input, target = null } = {}) {
     const report = { plan: plan.name, step, outcome };
+    const from = { call_id: step.call_id, screenshot: plan.screenshot };
     if (step.name === 'wait') {
       const ok = outcome === 'ok';
-      this.note('wait', ok ? undefined : { outcome });
+      this.note('wait', ok ? from : { outcome, ...from });
       return this.onStep({ ...report, output: ok ? 'ok' : 'Not applied: the steps before this were not finished.' });
     }
     const action = this.#actionOf(step);
-    this.note(action ? step.name : 'click', { by: 'model', outcome, [this.task.target]: target, ...input, layout: plan.seen });
+    this.note(action ? step.name : 'click', { by: 'model', outcome, [this.task.target]: target, ...input, layout: plan.seen, ...from });
     if (outcome === 'hit') this.done.push(target);
     const output = resultOf(outcome, this, action);
     if (this.task.plans) this.#follow(plan, outcome);

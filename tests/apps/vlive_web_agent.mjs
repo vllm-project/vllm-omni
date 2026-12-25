@@ -305,6 +305,58 @@ test('a correction spoken while the squares move is answered from the new screen
   assert.deepEqual(clicks(), ['hit', 'hit']);
 });
 
+for (const [arrives, outcome] of Object.entries({
+  'before the correction': 'stale',
+  'during the correction': 'speaking',
+  'after the correction': 'stale',
+})) {
+  test(`a late click that arrives ${arrives} is dropped, and one click reaches the corrected square`, () => {
+    speak();
+    created();
+    const before = { ...screen.squares.blue };
+    screen.click(screen.squares.green.x, screen.squares.green.y);
+    mock.timers.tick(HOLD_MS);
+    const moved = screen.layout;
+    const lateClick = () => call(before, 'late');
+
+    if (arrives === 'before the correction') {
+      lateClick();
+      done();
+      mock.timers.tick(0);
+      admit();
+    }
+    agent.handle({ type: 'input_audio_buffer.speech_started' });
+    if (arrives === 'during the correction') lateClick();
+    if (arrives !== 'after the correction') done();
+    admit();
+    agent.handle({ type: 'input_audio_buffer.speech_stopped' });
+    agent.understood({ kind: 'number', times: 1 });
+    if (arrives === 'after the correction') {
+      lateClick();
+      done();
+      mock.timers.tick(0);
+      admit();
+    }
+    assert.equal(screen.layout, moved);
+
+    created();
+    call(screen.squares.red, 'right');
+    call(screen.squares.red, 'again');
+    done();
+    mock.timers.tick(60_000);
+
+    const [late, right, again] = notes.filter((row) => row.kind === 'click');
+    const frame = (row) => notes.find(({ kind, id }) => kind === 'screenshot' && id === row.screenshot);
+    assert.deepEqual([late.call_id, right.call_id, again.call_id], ['late', 'right', 'again']);
+    assert.equal(late.outcome, outcome);
+    assert.deepEqual([right.outcome, right.colour], ['hit', 'red']);
+    assert.equal(again.outcome, 'finished');
+    assert.equal(frame(late).layout, moved - 1);
+    assert.equal(frame(right).layout, moved);
+    assert.equal(screen.layout, moved + 1);
+  });
+}
+
 test('squares moved during the last idle answer are shown before the loop waits', () => {
   speak();
   for (let answer = 0; answer < 3; answer += 1) {

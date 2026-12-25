@@ -135,6 +135,8 @@ This blocks early sends in the page. It doesn't make the model better at waiting
 
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
 browser's clock. It holds no audio or images, but it does hold what the model wrote and what is in the form.
+Every click, text and `wait` of the model names its tool call in `call_id`, and in `screenshot` the screenshot that the
+model had when it chose, by the `id` of that `screenshot` row.
 `since_change_ms` on a click counts from the moment the squares moved, or from the moment the server reported the end of
 your speech. Speech rows with `replayed: true` are your last request, sent again by the page. A `request` row holds the
 kind of request in `asks` and the time until that answer came in `ms`. A `restart` row says why the page opened a new
@@ -192,7 +194,7 @@ const steps = new Steps({
 
 | Call | When |
 | --- | --- |
-| `begin(plan, layout)` | You ask the planner. `plan` is a new name of your choice, and `layout` is `screen.layout` at the moment of the screenshot you send. Take it only while `screen.moving` is false, or it shows the old screen. Don't wait for the first step with `begin`, or a plan from before the user's correction looks like a new one. |
+| `begin(plan, layout, screenshot)` | You ask the planner. `plan` is a new name of your choice, and `layout` is `screen.layout` at the moment of the screenshot you send. Take it only while `screen.moving` is false, or it shows the old screen. `screenshot` is a name for that screenshot in the trace, and can be left out. Don't wait for the first step with `begin`, or a plan from before the user's correction looks like a new one. |
 | `add(plan, step)` | A step arrives. It looks like a function call: `{ name, arguments }`, with the arguments as JSON text. Other fields, such as an id, come back untouched. |
 | `end(plan)` | The planner has sent its last step. Call it once. |
 | `speechStarted()`, `speechStopped()` | The user starts or stops talking. |
