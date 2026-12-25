@@ -1170,8 +1170,8 @@ class MoEAttention(nn.Module):
     ):
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         shape = (self.heads, 3, self.head_dim)
-        # CUDA/ROCm target K keeps its separate PyTorch RMSNorm even when we discard the cache.
-        normalize_k_separately = video.device.type == "cuda" or (save_kv and not cache_sink)
+        save_rolling_k = save_kv and not cache_sink
+        normalize_k_separately = video.device.type == "cuda" or save_rolling_k
         q, k, v, normalized_k = apply_pro_qkv(
             self.x_qkv(gather_sequence(video, counts, self.tp_group)).unflatten(-1, shape),
             pos.video,

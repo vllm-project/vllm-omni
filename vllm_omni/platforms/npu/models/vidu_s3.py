@@ -229,9 +229,8 @@ def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None)
 def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, *, fused: bool) -> Tensor | None:
     if not _supports_pro_rope(x, phases, weight):
         return None
-    # Last-layer reference K can stay a view into interleaved QKV.
-    row = 3 * x.shape[-1]
-    if not x.is_contiguous() and x.stride() != (x.shape[1] * row, row, 1):
+    qkv_head_stride = 3 * x.shape[-1]
+    if not x.is_contiguous() and x.stride() != (x.shape[1] * qkv_head_stride, qkv_head_stride, 1):
         return None
     op = _eagle_op("eagle_norm_rope")
     if op is None:
