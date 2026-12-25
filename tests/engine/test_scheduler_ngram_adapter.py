@@ -44,6 +44,7 @@ def test_ascend_mrv2_thinker_uses_scheduler_drafts(thinker_config):
     assert speculator.draft_logits is None
     assert speculator.propose(dummy_run=True) is None
     assert speculator.add_request(0, object()) is None
+    assert speculator.reset_state() is None
     assert speculator.shutdown() is None
 
     thinker_config.model_config.model_stage = "talker"
