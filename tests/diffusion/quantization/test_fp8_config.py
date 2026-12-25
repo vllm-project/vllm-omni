@@ -307,13 +307,14 @@ def test_build_quant_config_passthrough():
     assert build_quant_config(fp8) is fp8
 
 
-def test_component_config_routing():
+@pytest.mark.parametrize("prefix", ["transformer", "transformer."])
+def test_component_config_routing(prefix):
     from vllm_omni.quantization import ComponentQuantizationConfig
     from vllm_omni.quantization.fp8_config import DiffusionFp8Config
 
     fp8 = DiffusionFp8Config()
     config = ComponentQuantizationConfig(
-        component_configs={"transformer": fp8, "vae": None},
+        component_configs={prefix: fp8, "vae": None},
     )
 
     assert config.get_name() == "component"

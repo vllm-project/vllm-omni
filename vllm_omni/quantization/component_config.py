@@ -112,7 +112,8 @@ class ComponentQuantizationConfig(QuantizationConfig):
         remapping, layers may fall through to the default config.
         """
         for comp_prefix in self._sorted_prefixes:
-            if prefix == comp_prefix or prefix.startswith(f"{comp_prefix}."):
+            dotted = comp_prefix if comp_prefix.endswith(".") else f"{comp_prefix}."
+            if prefix == comp_prefix or prefix.startswith(dotted):
                 return self._components[comp_prefix]
         return self._default
 
