@@ -609,12 +609,11 @@ def test_pro_moe_keeps_tp4_attention(tmp_path, monkeypatch, variant, mode, backe
     config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
     config.model_config["moe_parallel_mode"] = mode
     validate = Mock()
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "validate_diffusion_moe_local_weights", validate)
+    monkeypatch.setattr(type(pipeline_vidu_s3.current_omni_platform), "validate_diffusion_moe_local_weights", validate)
     if not expected:
         monkeypatch.setitem(sys.modules, "mindiesd", None)
     if backend is not None:
         config.model_config["moe_backend"] = backend
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: True)
     pipeline = ViduS3Pipeline(od_config=config)
     group = object()
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=group))
@@ -636,15 +635,15 @@ def test_pro_moe_keeps_tp4_attention(tmp_path, monkeypatch, variant, mode, backe
 @pytest.mark.parametrize("a5", [False, True], ids=["a2", "a5"])
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
 def test_pro_moe_precision_by_device(tmp_path, monkeypatch, mode, a5, mxfp8):
-    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
 
     config = _config_for(tmp_path, "editing-pro", DiffusionParallelConfig(tensor_parallel_size=4))
     config.model_config.update(moe_backend="fused", moe_parallel_mode=mode)
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "validate_diffusion_moe_local_weights", Mock())
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(type(pipeline_vidu_s3.current_omni_platform), "validate_diffusion_moe_local_weights", Mock())
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
     if mxfp8:
-        config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+        excluded = "transformer.vidu_blocks.1.x_mlp.experts"
+        config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}, excluded: None})
         if not a5:
             with pytest.raises(ValueError, match="Ascend A5"):
                 ViduS3Pipeline(od_config=config)
@@ -653,6 +652,12 @@ def test_pro_moe_precision_by_device(tmp_path, monkeypatch, mode, a5, mxfp8):
     pipe = ViduS3Pipeline(od_config=config)
     assert pipe.checkpoint.backbone_precision == "bf16"
     assert (pipe.backbone_quant_config is not None) == mxfp8
+    if mxfp8:
+        assert resolve_component_quant_config(pipe.backbone_quant_config, f"{excluded}.linear_fc1") is None
+        enabled = resolve_component_quant_config(
+            pipe.backbone_quant_config, "transformer.vidu_blocks.1.c_mlp.linear_fc1"
+        )
+        assert enabled.get_name() == "mxfp8"
     assert pipe.moe_backend == "fused"
     assert pipe.moe_parallel_mode == mode
 
@@ -666,10 +671,9 @@ def test_pro_moe_precision_by_device(tmp_path, monkeypatch, mode, a5, mxfp8):
         ("editing-pro", {"backbone_precision": "w4a8"}, "requires backbone_precision"),
     ],
 )
-def test_pro_moe_rejects_incompatible_backend(tmp_path, monkeypatch, variant, settings, error):
+def test_pro_moe_rejects_incompatible_backend(tmp_path, variant, settings, error):
     config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
     config.model_config.update({"moe_backend": "fused", **settings})
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: False)
     with pytest.raises(ValueError, match=error):
         ViduS3Pipeline(od_config=config)
 
@@ -682,10 +686,9 @@ def test_pro_moe_rejects_incompatible_backend(tmp_path, monkeypatch, variant, se
         ("avatar-pro", "invalid", "bf16", "moe_parallel_mode"),
     ],
 )
-def test_pro_ep_rejects_incompatible_config(tmp_path, monkeypatch, variant, mode, precision, error):
+def test_pro_ep_rejects_incompatible_config(tmp_path, variant, mode, precision, error):
     config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
     config.model_config.update(moe_parallel_mode=mode, backbone_precision=precision)
-    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_npu", lambda: False)
     with pytest.raises(ValueError, match=error):
         ViduS3Pipeline(od_config=config)
 

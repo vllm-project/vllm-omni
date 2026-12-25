@@ -44,6 +44,7 @@ from .utils import (
     heads_to_sequence,
     reduce_scatter_sequence,
     resolve_gpu_device,
+    resolve_moe_backend,
     sequence_counts,
     split_sequence,
 )
@@ -73,7 +74,7 @@ class ViduS3MoEBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
         moe_parallel_mode: str = "tp",
-        moe_backend: str = "native",
+        moe_backend: str | None = None,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -841,32 +842,33 @@ class MoE(nn.Module):
         *,
         quantized: bool = True,
         parallel_mode: str = "tp",
-        moe_backend: str = "native",
+        moe_backend: str | None = None,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
+        fused = resolve_moe_backend(parallel_mode, moe_backend) == "fused"
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
         self.expert_parallel = parallel_mode == "ep"
-        fused = moe_backend == "fused" or self.expert_parallel
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         if fused and (quantized or size != 4):
             raise ValueError("FusedMoE requires four ranks and BF16 source weights")
+        local_expert_hidden = expert_hidden
         if self.expert_parallel:
             if experts % size:
                 raise ValueError("Static EP requires four ranks and evenly divisible experts")
             experts //= size
         elif tp_group is not None:
-            expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
+            local_expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
         self.experts = GroupedMLP(
-            experts, hidden, expert_hidden, quantized=quantized, projections=projections.child("experts")
+            experts, hidden, local_expert_hidden, quantized=quantized, projections=projections.child("experts")
         )
         self.runner = None
         if fused:
             from vllm_omni.diffusion.layers.fused_moe import FusedMoE, LocalExpertWeights
 
             up, down = self.experts.linear_fc1, self.experts.linear_fc2
-            if type(up) is not type(down):
+            if up.quant_mode != down.quant_mode:
                 raise ValueError("FusedMoE requires matching FC1 and FC2 precision")
             self.runner = FusedMoE(
                 prefix=projections.prefix,
@@ -876,7 +878,7 @@ class MoE(nn.Module):
                 intermediate_size=expert_hidden,
                 activation="gelu_no_mul",
                 reduce_results=False,
-                local_weights=LocalExpertWeights(up, down, tp_group, self.expert_parallel),
+                local_weights=LocalExpertWeights(up, down, tp_group, self.expert_parallel, quant_mode=up.quant_mode),
             )
         if self.expert_parallel:
             self.experts.linear_fc1.ep_merge_axis = 2
@@ -947,6 +949,8 @@ class MoE(nn.Module):
 
 class GroupedBF16Linear(nn.Module):
     """Released expert matrices are stored as [expert, input, output] on each TP rank."""
+
+    quant_mode = None
 
     def __init__(self, experts: int, in_features: int, out_features: int):
         super().__init__()
@@ -1303,7 +1307,7 @@ class MoEBlock(ViduS3BackboneBlock):
         tp_group=None,
         quantized: bool = True,
         moe_parallel_mode: str = "tp",
-        moe_backend: str = "native",
+        moe_backend: str | None = None,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()

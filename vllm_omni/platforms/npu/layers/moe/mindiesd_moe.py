@@ -95,7 +95,8 @@ class MindIESDExpertMethod(QuantizeMethodBase):
             expected = torch.float8_e4m3fn if self.mode else torch.bfloat16
             if w1.dtype != expected or w2.dtype != expected:
                 raise ValueError(f"Unsupported expert precision pair: {w1.dtype}, {w2.dtype}")
-            s1, s2 = (layer.up.scale, layer.down.scale) if self.mode else (None, None)
+            s1 = getattr(layer.up, "scale", None) if self.mode else None
+            s2 = getattr(layer.down, "scale", None) if self.mode else None
             if self.mode and (s1 is None or s2 is None):
                 raise ValueError("Local MXFP8 weights require both expert scales")
         else:
@@ -249,9 +250,9 @@ class MindIESDFusedMoE(nn.Module):
                 raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
             if reduce_results or shared_experts is not None or custom_routing_function is not None:
                 raise ValueError("Pre-routed local experts require external routing and output reduction")
-            if hasattr(local_weights.up, "scale") != hasattr(local_weights.down, "scale"):
-                raise ValueError("Both local expert projections must use the same precision")
-            self.local_method = MindIESDExpertMethod("mxfp8" if hasattr(local_weights.up, "scale") else None, prefix)
+            if local_weights.quant_mode not in (None, "mxfp8"):
+                raise ValueError(f"Unsupported local expert quantization: {local_weights.quant_mode!r}")
+            self.local_method = MindIESDExpertMethod(local_weights.quant_mode, prefix)
             return
         if MoEActivation.from_str(activation) != MoEActivation.SILU:
             raise ValueError(f"MindIE-SD MoE requires activation='silu' without local_weights, got {activation!r}")

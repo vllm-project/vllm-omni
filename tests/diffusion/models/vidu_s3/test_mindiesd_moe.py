@@ -43,6 +43,15 @@ def test_pre_routed_requires_platform_support(monkeypatch):
         moe_backbone.MoE(8, 8, 16, 2, object(), quantized=False, parallel_mode="ep")
 
 
+@pytest.mark.parametrize(
+    "mode,backend_name,error",
+    [("unknown", "native", "moe_parallel_mode"), ("tp", "unknown", "moe_backend"), ("ep", "native", "EP requires")],
+)
+def test_moe_rejects_invalid_backend_selection(mode, backend_name, error):
+    with pytest.raises(ValueError, match=error):
+        moe_backbone.MoE(8, 8, 16, 2, quantized=False, parallel_mode=mode, moe_backend=backend_name)
+
+
 @pytest.mark.parametrize("size,experts,quantized", [(1, 8, False), (2, 8, False), (4, 6, False), (4, 8, True)])
 def test_ep_rejects_invalid_layout(monkeypatch, size, experts, quantized):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: size)
@@ -54,8 +63,10 @@ def test_ep_rejects_invalid_layout(monkeypatch, size, experts, quantized):
 @pytest.mark.parametrize("mode", ["tp", "ep"])
 def test_mindiesd_reuses_routes_and_reduces_once(monkeypatch, sharded, mode, backend):
     group = object()
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    factory = Mock(wraps=MindIESDFusedMoE)
+    monkeypatch.setattr(fused_moe.current_omni_platform, "create_diffusion_fused_moe", factory)
     model = moe_backbone.MoE(8, 8, 16, 2, group, quantized=False, parallel_mode=mode, moe_backend="fused")
+    assert factory.call_args.kwargs["intermediate_size"] == 16
     x = torch.randn(4, 8, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 4], [7, 1], [3, 5], [1, 0]])
     scores = torch.rand(4, 2)
@@ -158,6 +169,7 @@ def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_back
         path,
     )
     load_weights(model.experts, path, tp_rank=rank, tp_size=4)
+    assert model.runner.local_weights.quant_mode == "mxfp8"
     model.runner.forward_routed(torch.zeros(1, 64, dtype=torch.bfloat16), torch.ones(1, 2), torch.tensor([[0, 1]]))
     args = mxfp8_backend.call_args.kwargs
     for key, projection, full in (
@@ -172,12 +184,28 @@ def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_back
         torch.testing.assert_close(args[key + "_scale"], scales.to(torch.uint8))
 
 
+def test_bf16_experts_ignore_unrelated_scale(backend):
+    projection = SimpleNamespace(weight=torch.zeros(2, 4, 4, dtype=torch.bfloat16), scale=1.0)
+    runner = fused_moe.FusedMoE(
+        num_experts=2,
+        top_k=1,
+        hidden_size=4,
+        intermediate_size=4,
+        activation="gelu_no_mul",
+        reduce_results=False,
+        local_weights=fused_moe.LocalExpertWeights(projection, projection, object(), False),
+    )
+    runner.forward_routed(torch.zeros(1, 4, dtype=torch.bfloat16), torch.ones(1, 1), torch.tensor([[0]]))
+    args = backend.call_args.kwargs
+    assert args["quant_config"] is args["w13_weight_scale"] is args["w2_weight_scale"] is None
+
+
 @pytest.mark.parametrize("ep", [False, True])
 def test_mindiesd_mxfp8_scales_and_activation(ep, mxfp8_backend):
     backend = mxfp8_backend
     group = object()
-    up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn), scale=object())
-    down = SimpleNamespace(weight=torch.empty(2, 4, 8, dtype=torch.float8_e4m3fn), scale=object())
+    up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn))
+    down = SimpleNamespace(weight=torch.empty(2, 4, 8, dtype=torch.float8_e4m3fn))
     runner = fused_moe.FusedMoE(
         num_experts=8,
         top_k=2,
@@ -185,9 +213,12 @@ def test_mindiesd_mxfp8_scales_and_activation(ep, mxfp8_backend):
         intermediate_size=4,
         activation="gelu_no_mul",
         reduce_results=False,
-        local_weights=fused_moe.LocalExpertWeights(up, down, group, ep),
+        local_weights=fused_moe.LocalExpertWeights(up, down, group, ep, quant_mode="mxfp8"),
     )
     x = torch.zeros(1, 8, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="both expert scales"):
+        runner.forward_routed(x, torch.rand(1, 2), torch.tensor([[1, 3]]))
+    up.scale, down.scale = object(), object()
     runner.forward_routed(x, torch.rand(1, 2), torch.tensor([[1, 3]]))
     args = backend.call_args.kwargs
     assert args["ep_group" if ep else "tp_group"] is group
@@ -210,7 +241,7 @@ def test_projection_policy_is_independent_of_placement(monkeypatch, parallel_mod
     linear = Mock(side_effect=lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(layers, "ViduOnlineLinear", linear)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
-    monkeypatch.setattr(moe_backbone, "Attention", Mock())
+    monkeypatch.setattr(moe_backbone, "build_vidu_attention", Mock(return_value=torch.nn.Identity()))
     block = moe_backbone.MoEBlock(
         32,
         4,
@@ -229,8 +260,8 @@ def test_projection_policy_is_independent_of_placement(monkeypatch, parallel_mod
         moe_backend="fused",
         projections=layers.ViduProjections(config=config, prefix="block"),
     )
-    assert isinstance(block.x_mlp.experts.linear_fc1, layers.GroupedBF16Linear)
-    assert isinstance(block.x_mlp.experts.linear_fc2, layers.GroupedBF16Linear)
+    assert isinstance(block.x_mlp.experts.linear_fc1, moe_backbone.GroupedBF16Linear)
+    assert isinstance(block.x_mlp.experts.linear_fc2, moe_backbone.GroupedBF16Linear)
     configs = {call.kwargs["prefix"]: call.kwargs["quant_config"] for call in linear.call_args_list}
     for name in ("self_attention.x_qkv", "self_attention.c_proj", "c_mlp.linear_fc1", "a_mlp.linear_fc2"):
         assert configs[f"block.{name}"] is config

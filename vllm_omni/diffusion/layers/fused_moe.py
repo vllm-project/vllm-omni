@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import vllm.distributed.parallel_state as _vllm_ps
@@ -62,6 +62,7 @@ class LocalExpertWeights:
     down: torch.nn.Module
     group: torch.distributed.ProcessGroup
     expert_parallel: bool
+    quant_mode: Literal["mxfp8"] | None = None
 
 
 class FusedMoE:
@@ -75,7 +76,7 @@ class FusedMoE:
         runner = current_omni_platform.create_diffusion_fused_moe(prefix=prefix, **kwargs)
         if runner is not None:
             return runner
-        if kwargs.get("local_weights") is not None:
+        if kwargs.pop("local_weights", None) is not None:
             raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
         current_omni_platform.prepare_diffusion_op_runtime("fused_moe")
 
