@@ -1,32 +1,9 @@
-"""310P NPU 上的纯张量重组 FFT —— 无自定义内核，只用 310P 已验证的快路径算子。
+"""Pure-PyTorch radix-2 STFT for the Ascend 310P speaker-encoder mel path.
 
-原理（与 vllm-omni PR
-因此走得更底层）：
-
-    DFT:  X[k] = Σ_n x[n]·W^{nk},  W = e^{-2πi/N}
-    → 拆成实部/虚部两个实数矩阵乘：
-        Re = x · cos(2πnk/N),  Im = -x · sin(2πnk/N)
-    → 用 matmul 实现（310P 的 matmul 是快路径，含 fp16 TensorCore）。
-
-提供 radix-2 迭代蝶形（Cooley-Tukey，N=2^k）：
-    需要 gather（bit-reversal 置换，310P 已验证 OK）+ 复数乘（手工实虚部，已验证 OK）。
-    复杂度 O(N log N)，batch 并行度高，适合长帧（1024/2048 点 mel 前端）。
-
-本 PR 范围内的顶层 API（与 torch 语义对齐，支持 batch/多音频）：
-    stft              —— 与 torch.stft 参数对齐（center/pad_mode/normalized/onesided）
-    hann_window —— CPU 生成一次后缓存到 NPU
-
-通用 FFT wrapper（fft/ifft/rfft/irfft/istft/Bluestein 任意 N）不在本 PR
-scope 内（Qwen3-TTS mel 仅使用 stft），完整版本维护在
-green-hand-shandong/npu-fft-310p，将在有真实 caller 时另行贡献。
-
-复数约定：310P 的复数乘法/abs 内核缺失，因此所有中间计算都用
-`... , 2>` 末维实虚对（view_as_real 布局）表示，仅在函数边界用
-view_as_complex 组装，供调用方无缝对接 torch 复数 API。
-
-真机验证（310P3, CANN 9.2, torch_npu 2.10.post7）：
-    ✅ matmul(fp32/fp16)、gather、unfold、roll、view_as_real/complex
-    ❌ fft/stft/hann_window/复数 abs（内核缺失，本模块的重组目标）
+The NPU-side mel front-end for Qwen3-TTS on 310P: 310P ships no
+FFT-family aclnn kernels, so stft is rebuilt as a radix-2 Cooley-Tukey
+butterfly from operators the on-device probe confirmed working. Window
+helpers are generated on CPU (the cos_ kernel is absent) and cached.
 """
 
 from __future__ import annotations

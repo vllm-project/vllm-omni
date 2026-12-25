@@ -11,6 +11,8 @@ Run:
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 
@@ -85,15 +87,24 @@ def test_fft_ops_module_is_import_safe_and_non_invasive():
     would rebind them). This catches global patching that both the
     __module__ check and value comparison can miss.
     """
-    native_fft = torch.fft.fft
-    native_stft = torch.stft
-    native_hann = torch.hann_window
+    import subprocess
+
+    code = (
+        "import torch\n"
+        "native_fft = torch.fft.fft\n"
+        "native_stft = torch.stft\n"
+        "native_hann = torch.hann_window\n"
+        "import vllm_omni.platforms.npu._310p.fft_ops\n"
+        "assert torch.fft.fft is native_fft\n"
+        "assert torch.stft is native_stft\n"
+        "assert torch.hann_window is native_hann\n"
+        "print('IDENTITY-OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, f"identity regression: {proc.stderr[-800:]}"
+    assert "IDENTITY-OK" in proc.stdout
 
     x = torch.randn(256)
-    assert torch.fft.fft is native_fft
-    assert torch.stft is native_stft
-    assert torch.hann_window is native_hann
-
     kwargs = dict(n_fft=256, hop_length=64, win_length=256, center=False, onesided=True)
     got = fft_ops.stft(x, window=fft_ops.hann_window(256), **kwargs)
     want = torch.stft(x, window=torch.hann_window(256), return_complex=True, **kwargs)
