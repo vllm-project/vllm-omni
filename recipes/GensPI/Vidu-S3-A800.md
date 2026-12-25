@@ -399,7 +399,7 @@ recipe actually ran.
 | Parameter | Mini default | This recipe | Why |
 | --- | --- | --- | --- |
 | `stage_residency` | `auto` | `auto` | Compares **total** device memory against 64 GiB, so an 80 GB card always resolves to `resident` |
-| `keep_models_resident` | unset (`None`) | unset, measured against `false` | Measured memory-neutral at 37 frames and latency-neutral on `editing-mini`; latency unmeasured on `avatar-mini`. Nothing rejects `false`, the graph arms key only on `stage_residency: cpu_offload` |
+| `keep_models_resident` | unset (`None`: auto-resident when every rank has room on the offline path; realtime uses `stage_residency`) | unset, measured against `false` | Measured memory-neutral at 37 frames and latency-neutral on `editing-mini`; latency unmeasured on `avatar-mini`. Nothing rejects `false`, the graph arms key only on `stage_residency: cpu_offload` |
 | `conditioning_cache_size` | `4` | `4`, measured against `0` | Holds text/image conditioning between chunks; forced to `0` anyway under `step_execution` |
 | `enforce_eager` | `true` | `true` | Required by the realtime deploy config |
 | `max_num_seqs` | `1` | `1` | One in-flight session per stage |
