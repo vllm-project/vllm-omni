@@ -99,7 +99,7 @@ def prepare_streaming_update_fence(
         getattr(update, "additional_information", None),
     )
     upd_buf = update_infos[0]
-    is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True)
+    is_upd_interruption = isinstance(upd_buf, dict) and upd_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True
     session._is_interruption_barrier = is_upd_interruption
     if is_upd_interruption:
         queued_barriers = int(getattr(session, "_queued_interruption_barriers", 0) or 0)
