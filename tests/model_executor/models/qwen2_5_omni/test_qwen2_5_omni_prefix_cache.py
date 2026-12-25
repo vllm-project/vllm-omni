@@ -29,8 +29,8 @@ from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
 )
 from vllm_omni.outputs import OmniModelRunnerOutput
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -119,7 +119,7 @@ class _ThinkerHarness:
     """Real MRv2 Thinker runner, prefix cache, async output, and native data plane on CPU."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+        monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
         monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(is_first_rank=True))

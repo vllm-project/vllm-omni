@@ -277,6 +277,35 @@ def test_worker_rejects_hps_nonfinite_details_and_records_flow_backend(
     json.dumps(result, allow_nan=False)
 
 
+@pytest.mark.parametrize("hip", [None, "6.1"])
+def test_wbench_worker_uses_math_attention_on_rocm(evaluator_inputs: dict, hip: str | None) -> None:
+    repo = evaluator_inputs["repo"]
+    (repo / "torch.py").write_text(
+        "from types import SimpleNamespace\n"
+        "disabled = []\n"
+        f"version = SimpleNamespace(hip={hip!r})\n"
+        "backends = SimpleNamespace(cuda=SimpleNamespace(\n"
+        "    enable_mem_efficient_sdp=lambda on: disabled.append(('mem_efficient', on)),\n"
+        "    enable_flash_sdp=lambda on: disabled.append(('flash', on))))\n"
+    )
+    for directory in ("src", "src/metrics", "src/metrics/video_quality"):
+        (repo / directory).mkdir()
+        (repo / directory / "__init__.py").write_text("")
+    expected = [("mem_efficient", False), ("flash", False)] if hip else []
+    (repo / "src/metrics/video_quality/evaluator.py").write_text(
+        "import torch\n"
+        "class VideoQualityEvaluator:\n"
+        "    def __init__(self, **kwargs):\n"
+        f"        assert torch.disabled == {expected!r}, torch.disabled\n"
+        "    def evaluate(self, video, **kwargs):\n"
+        "        return {'video_path': video, 'metrics': {'dynamic_degree': {'score': 0.5}}}\n"
+    )
+    evaluator_inputs.update(suite="wbench", dimensions=["dynamic_degree"])
+    result = quality.evaluate_video_quality(**evaluator_inputs)
+    assert result["status"] == "passed", result["errors"]
+    assert result["scores"]["reference"] == {"dynamic_degree": 0.5}
+
+
 def test_semantic_video_coverage_checks_its_own_full_input(tmp_path):
     path = tmp_path / "rollout.avi"
     _write_video(path, [30, 60, 90], fps=4)

@@ -28,6 +28,18 @@ REQUEST_ARTIFACT_DIRS_KEY = "_omni_request_artifact_dirs"
 # next stage. Set on run requests whose next stage takes a full payload.
 RETURN_STAGE_PAYLOAD_KEY = "omni_return_stage_payload"
 TRANSFORM_OWNED_META_KEYS = frozenset({"minimax_h3_prepared_reference_videos"})
+# Flattened payload keys whose producers intentionally wrap a single
+# request-invariant tensor in a 1-element list (``[tensor]``) so dense pooler
+# slicing does not split dim-0 when ``total_tokens == 1``. Any other singleton
+# list is request-owned and must never broadcast across requests.
+SHARED_SINGLETON_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "embed.tts_bos",
+        "embed.tts_eos",
+        "embed.tts_pad",
+    }
+)
+
 # Prefix of the flat ``f"{NS}.<name>"`` additional_information keys that carry
 # an async-chunk placeholder's prewarm payload. Values stay top-level tensors or
 # scalars (a dict holding a tensor would come back as a list); the receiving
@@ -125,6 +137,7 @@ class Ids(TypedDict, total=False):
 
 class OmniPayloadMeta(TypedDict, total=False):
     finished: torch.Tensor
+    skip_generation: bool
     is_segment_finished: torch.Tensor
     stream_finished: torch.Tensor
     request_id: str
@@ -254,6 +267,7 @@ class IdsStruct(_StructBase):
 
 class MetaStruct(_StructBase):
     finished: torch.Tensor | None = None
+    skip_generation: bool | None = None
     is_segment_finished: torch.Tensor | None = None
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
@@ -308,14 +322,13 @@ class MetaStruct(_StructBase):
     audio_seed: int | None = None
     token_role_ids: torch.Tensor | None = None
     minimax_h3_prepared_reference_videos: str | None = None
+    ace_condition_json: str | None = None
     # Assistant text-token count the request's prompt has reached when this
     # payload was produced: a running count over the request's text ids, which
     # covers every segment a resumable request has been fed so far.  A consumer
     # derives one segment's n_k as the increase between consecutive segment
     # boundaries; the value itself is not segment-local.
     request_text_tokens: int | None = None
-    # Duplex session stats (RFC #8325): [epoch, seq] of the chunk the sending
-    # request worked on, stamped by the chunk transfer adapter.
     duplex_perf_chunk: list[int] | None = None
     decode_span: bool | None = None
     committed_token_count: int | None = None
@@ -557,8 +570,8 @@ def deserialize_payload(
 def returns_stage_payload(tags: Mapping[str, object] | AdditionalInformationPayload | None) -> bool:
     """Return whether a request's routing tags ask its stage to return its full payload.
 
-    NOTE: Currently we support reading the serialized or deserialized format for compatibility
-    with both model runner v1 & v2.
+    Accepts either a plain mapping or a serialized ``AdditionalInformationPayload``
+    so callers on both sides of the EngineCore wire boundary can inspect it.
     """
     if tags is None:
         return False

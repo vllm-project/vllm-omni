@@ -44,6 +44,7 @@ import torch.nn as nn
 from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -343,7 +344,7 @@ class GraphedForward:
     def _capture_graph(self, body: Callable[[], Any]) -> tuple[Any, Any]:
         """Capture ``body`` into a graph; return the graph and the outputs it writes."""
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pool):
             outputs = body()
         if self._pool is None:
             self._pool = graph.pool()

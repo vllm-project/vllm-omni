@@ -8,7 +8,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 4
         }
@@ -140,12 +141,33 @@
           "tensor_parallel_size": 2,
           "max_num_seqs": 16,
           "gpu_memory_utilization": 0.85,
-          "enforce_eager": true,
+          "enforce_eager": false,
           "enable_prefix_caching": false,
           "max_num_batched_tokens": 32768,
           "quantization_config": {
             "moe": {
               "weight": "int8_per_channel_static"
+            }
+          },
+          "compilation_config": {
+            "mode": "VLLM_COMPILE",
+            "cudagraph_mode": "FULL",
+            "cudagraph_capture_sizes": [
+              1,
+              2,
+              4,
+              8,
+              16
+            ]
+          },
+          "additional_config": {
+            "ascend_compilation_config": {
+              "enable_npugraph_ex": false,
+              "enable_static_kernel": false,
+              "enable_super_kernel": false,
+              "fuse_norm_quant": false,
+              "fuse_qknorm_rope": false,
+              "fuse_muls_add": false
             }
           }
         },
@@ -156,6 +178,7 @@
             "tensor_parallel_size": 1,
             "sequence_parallel_size": 2,
             "ulysses_degree": 2,
+            "ulysses_a2a_backend": "copy_engine",
             "ring_degree": 1,
             "allgather_degree": 1,
             "enable_expert_parallel": true,

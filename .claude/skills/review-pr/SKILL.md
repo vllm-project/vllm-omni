@@ -22,7 +22,7 @@ Make every finding:
 
 Do not report unrelated backlog, style already enforced by pre-commit, or a
 missing test that would not protect changed behavior. Do report new allowlist
-or budget entries in `check_forbidden_imports.py` / `check_torch_cuda.py` /
+or budget entries in `check_forbidden_imports.py` / `check_forbidden_api.py` /
 `check_tts_adapter.py` / `check_buildkite.py` unless the PR justifies them:
 those are policy changes, not lint noise.
 
@@ -163,6 +163,11 @@ contract they protect or use only the applicable evidence checks.
 
 Apply every category in [general-checks.md](references/process/general-checks.md) before
 lower-priority comments.
+
+Check [implementation boundaries](references/checks/implementation-boundaries.md)
+on every production diff, including model-only changes, deployment config
+edits and small fixes. Trace ownership, device gates and config bundles
+regardless of the primary module or whether the PR makes a performance claim.
 
 If the diff census contains an added, copied, or renamed Python path under
 `examples/`, read and apply the canonical

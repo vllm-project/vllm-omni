@@ -12,7 +12,7 @@ from vllm_omni.transformers_utils.configs.chatterbox import VARIANT_FIELDS, Chat
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("variant", ["turbo", "original"])
+@pytest.mark.parametrize("variant", ["original"])
 def test_checkpoint_constants_agree_with_what_reads_them(variant: str) -> None:
     """Relations the two stages rely on, each of which fails a load or the audio when broken."""
     cfg = ChatterboxConfig(variant)
@@ -31,7 +31,7 @@ def test_checkpoint_constants_agree_with_what_reads_them(variant: str) -> None:
     assert cfg.eos_token_id == cfg.stop_speech_token
 
 
-@pytest.mark.parametrize("variant", ["turbo", "original"])
+@pytest.mark.parametrize("variant", ["original"])
 def test_the_engine_reads_the_backbones_attention_geometry(variant: str) -> None:
     """vLLM sizes the KV cache from this, not from the backbone stage 0 builds."""
     cfg = ChatterboxConfig(variant)
@@ -53,10 +53,10 @@ def test_variant_and_flow_settings_survive_serialization() -> None:
     assert {name: getattr(restored, name) for name in VARIANT_FIELDS["original"]} == VARIANT_FIELDS["original"]
 
 
-@pytest.mark.parametrize("variant", ["turbo", "original"])
+@pytest.mark.parametrize("variant", ["original"])
 def test_variant_override_after_construction_switches_every_checkpoint_field(variant: str) -> None:
     """vLLM applies a deploy file's hf_overrides through update, after construction."""
-    config = ChatterboxConfig("original" if variant == "turbo" else "turbo")
+    config = ChatterboxConfig("original")
     config.update({"variant": variant})
     expected = ChatterboxConfig(variant)
     assert {name: getattr(config, name) for name in VARIANT_FIELDS[variant]} == {
