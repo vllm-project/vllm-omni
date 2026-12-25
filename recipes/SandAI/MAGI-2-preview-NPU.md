@@ -221,3 +221,15 @@ out-of-memory errors propagate. The fused and native paths can generate
 different motion, image details and audio even with a fixed seed. Compare
 generated clips and request latency with the switch unset and enabled
 using the same prompt, seed, hardware and serving settings before deployment.
+
+## Optional fused SwiGLU7 on Ascend
+
+Set `MAGI2_FUSED_SWIGLU7=1` on every rank **before starting the server** to
+enable fused clipped SwiGLU7 for eligible BF16 inputs. Routed MoE experts
+also pack the gate and up weights to compute both projections in a single
+grouped matrix multiplication. This option requires `torch_npu.npu_clipped_swiglu`
+and is off by default.
+
+The fused and native paths can produce different video and audio even with
+the same seed. Compare both outputs on your workload before deployment.
+To restore native SwiGLU7, unset the variable and restart the server.
