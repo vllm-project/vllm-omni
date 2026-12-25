@@ -73,6 +73,10 @@ waits before it has reached the second colour, the page can't tell and opens a n
 The answer comes from the model too, so it can be wrong. If it takes "a few" for clicks without an end, the page goes on
 too long. Say "stop" or press **Stop** then.
 
+To see what the model does alone, turn off **Help the model to end and to go on** before you press **Start**. The page
+then asks nothing about your request and never opens a new conversation by itself, so the model alone decides when to
+end. It is still told how many squares it has clicked. The `session_ready` row of the trace says whether the help was on.
+
 ## Which clicks are applied
 
 - **Stop** and Esc take away the model's control in the page first, and only then close the session. A click that

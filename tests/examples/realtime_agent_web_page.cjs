@@ -309,6 +309,21 @@ test('without an answer about the kind of request the page still clicks, and a w
   }
 });
 
+test('with the help turned off the page asks nothing and opens no new conversation', { timeout: 30_000 }, async (t) => {
+  const { page, questions, sockets } = await open(t, { misses: [2, 3], waits: [5], request: { kind: 'no_end' } });
+  await page.getByText('Listening').waitFor();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.getByLabel('Help the model').uncheck();
+  questions.length = sockets.length = 0;
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByRole('status').filter({ hasText: 'Waiting for you to speak' }).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await log(page, 'clicked the blue square').count(), 2);
+  assert.deepEqual([questions.length, sockets.length], [0, 1]);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  assert.equal((await savedTrace(page)).find(({ kind }) => kind === 'session_ready').help, false);
+});
+
 test('an answer about an older recording, or after Stop, is dropped', { timeout: 30_000 }, async (t) => {
   const failed = [];
   const fake = await open(t, { request: { kind: 'stop' }, late: 1, spoken: [[20, 40], [130, 150]], answers: 0 });

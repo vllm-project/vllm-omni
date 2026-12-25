@@ -120,16 +120,18 @@ class Session {
   #burst = 0;
   #question = null;
 
-  constructor(model) {
+  constructor(model, help) {
     this.model = model;
+    this.help = help;
     this.ready = false;
     this.agent = new Agent({
       screen,
+      help,
       note: (kind, fields) => {
         const said = this.#said;
         this.#remember(kind, fields);
         note(kind, fields);
-        if (this.#said !== said) this.#askKind(this.#said);
+        if (help && this.#said !== said) this.#askKind(this.#said);
       },
       restart: () => this.#restart(),
       send: (event) => this.#send(event),
@@ -265,7 +267,7 @@ class Session {
       return;
     }
     this.ready = true;
-    note('session_ready', { model: this.model });
+    note('session_ready', { model: this.model, help: this.help });
     if (this.#waiting) this.agent.restarted(() => this.#replay());
     else this.agent.start();
     status('Listening');
@@ -314,7 +316,7 @@ byId('controls').addEventListener('submit', (event) => {
   changedAt = null;
   byId('marker').hidden = true;
   byId('log').replaceChildren();
-  session = new Session(byId('model').value.trim());
+  session = new Session(byId('model').value.trim(), byId('help').checked);
   showRunning(true);
   session.open(byId('server').value.trim());
 });

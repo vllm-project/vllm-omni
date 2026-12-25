@@ -102,6 +102,9 @@
         padding: 6px 8px;
         font: inherit;
       }
+      #help {
+        width: auto;
+      }
       #log {
         height: 220px;
         margin: 0;
@@ -149,6 +152,7 @@
           />
           <label for="model">Model</label>
           <input id="model" value="Qwen/Qwen3-Omni-30B-A3B-Instruct" required />
+          <label><input id="help" type="checkbox" autocomplete="off" checked /> Help the model to end and to go on</label>
         </fieldset>
         <ul id="log" aria-label="Clicks and messages"></ul>
       </form>

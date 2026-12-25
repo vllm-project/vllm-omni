@@ -131,8 +131,8 @@ export class Agent {
   #admittedLayout = null;
   #responseLayout = null;
 
-  constructor({ screen, send, screenshot, note, end, restart }) {
-    Object.assign(this, { screen, send, screenshot, note, end, restart });
+  constructor({ screen, send, screenshot, note, end, restart, help = true }) {
+    Object.assign(this, { screen, send, screenshot, note, end, restart, help });
     this.active = true;
   }
 
@@ -262,7 +262,7 @@ export class Agent {
       this.#hits += 1;
       this.#clicked.push(colour);
     } else if (!['stale', 'speaking'].includes(outcome)) this.#fruitless += 1;
-    if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
+    if (this.help && outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
     this.#last = item.arguments;
     this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
   }
