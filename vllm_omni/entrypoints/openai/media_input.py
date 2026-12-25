@@ -62,8 +62,8 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
     """Decode base64 media while bounding the decoded payload size.
 
     Args:
-        data: Base64 payload without a data-URL prefix. ASCII whitespace,
-            such as MIME line breaks, is ignored.
+        data: Padded base64 payload without a data-URL prefix. ASCII
+            whitespace, such as MIME line breaks, is ignored.
         max_bytes: Maximum number of decoded bytes permitted, or ``None`` to
             disable the byte limit.
         source: User-facing input name for error messages.
@@ -82,6 +82,8 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
     data = data.translate(_REMOVE_BASE64_WHITESPACE)
     if not data:
         raise InvalidInputReferenceError(f"Invalid {source}: media data is empty.")
+    if len(data) % 4:
+        raise InvalidInputReferenceError(f"Invalid {source}: media data is not valid base64.")
 
     if max_bytes is not None:
         padding = 2 if data.endswith("==") else int(data.endswith("="))
