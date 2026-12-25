@@ -2609,7 +2609,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         modality=final_output_type,
                         metrics=self._filter_stage_metrics_detail(omni_res.metrics, request),
                     )
-                    if include_continuous_usage and (not audio_only or audio_usage.entry_stage_id is not None):
+                    if not audio_only or (include_continuous_usage and audio_usage.entry_stage_id is not None):
                         chunk.usage = UsageInfo(
                             prompt_tokens=num_prompt_tokens,
                             completion_tokens=audio_usage.entry_total() if audio_only else 0,

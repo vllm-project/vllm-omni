@@ -396,13 +396,16 @@ async def test_full_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(moc
 
 
 @pytest.mark.asyncio
-async def test_stream_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(mocker):
+@pytest.mark.parametrize("continuous", [False, True])
+async def test_stream_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(mocker, continuous):
     serving = build_serving_chat()
     serving._create_audio_choice.side_effect = lambda omni_res, role, request, stream=False, wav_header_sent=None: (
         [mock_audio_choices(index=output.index, role=role)[0] for output in omni_res.outputs],
         set(),
     )
     request = make_request(modalities=["audio"], n=2, stream=True, include_usage=True)
+    if continuous:
+        request.stream_options.continuous_usage_stats = True
     output = _audio_only_n2_output()
 
     async def results():
@@ -427,8 +430,44 @@ async def test_stream_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(m
         if choice.get("finish_reason")
     ]
     assert finishes == [(0, "stop"), (1, "stop")]
+    audio_chunks = [chunk for chunk in chunks if chunk.get("choices")]
+    assert audio_chunks and all(
+        chunk["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0} for chunk in audio_chunks
+    )
     usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
     assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuous", [False, True])
+async def test_stream_text_audio_preserves_legacy_audio_chunk_usage(mocker, continuous):
+    serving = build_serving_chat()
+    request = make_request(modalities=["text", "audio"], stream=True, include_usage=continuous)
+    if continuous:
+        request.stream_options.continuous_usage_stats = True
+    text = make_text_omni_output(text="hello", finish_reason="stop")
+    audio = _audio_only_output("stop")
+
+    async def results():
+        yield text
+        yield audio
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    audio_chunks = [chunk for chunk in chunks if chunk.get("modality") == "audio" and chunk.get("choices")]
+    assert audio_chunks and all(
+        chunk["usage"] == {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3} for chunk in audio_chunks
+    )
 
 
 def _text_choice(index: int, content: str) -> ChatCompletionResponseChoice:
