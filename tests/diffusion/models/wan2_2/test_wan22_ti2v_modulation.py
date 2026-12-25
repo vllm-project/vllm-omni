@@ -144,6 +144,51 @@ def test_ti2v_compact_projection_matches_dense(monkeypatch, frames, dtype, npu_p
     torch.testing.assert_close(compact, dense)
 
 
+@torch.no_grad()
+def test_ti2v_rope_cache_tracks_grid_and_dtype(monkeypatch):
+    model = _make_ti2v_transformer(monkeypatch)
+    rope_calls = Mock(return_value=None)
+    model.rope.register_forward_hook(rope_calls)
+    embeddings = []
+    model.blocks[0].attn1.register_forward_pre_hook(lambda module, args: embeddings.append(args[1]))
+
+    def run(grid, dtype=torch.float32):
+        frames, height, width = grid
+        latents = torch.randn(1, 4, frames, 2 * height, 2 * width, dtype=dtype)
+        times = torch.full((1, frames * height * width), 700)
+        times[:, : height * width] = 0
+        text = torch.randn(1, 5, 16, dtype=dtype)
+        model(latents, times, text, return_dict=False, ti2v_indexed_adaln=True)
+        assert all(t.dtype == dtype for t in embeddings[-1])
+
+    run((2, 1, 3))
+    run((2, 1, 3))
+    rope_calls.assert_called_once()
+    assert embeddings[0] is embeddings[1]
+    run((2, 3, 1))
+    assert not torch.equal(embeddings[1][0], embeddings[2][0])
+    run((3, 2, 1))
+    model.to(torch.bfloat16)
+    run((3, 2, 1), torch.bfloat16)
+    assert rope_calls.call_count == 4
+
+
+@pytest.mark.parametrize("indexed,graph,compiling", [(False, False, False), (True, True, False), (True, False, True)])
+@torch.no_grad()
+def test_ti2v_rope_cache_bypass(monkeypatch, indexed, graph, compiling):
+    model = _make_ti2v_transformer(monkeypatch)
+    rope_calls = Mock(return_value=None)
+    model.rope.register_forward_hook(rope_calls)
+    latents = torch.randn(1, 4, 2, 2, 2)
+    text = torch.randn(1, 5, 16)
+    model(latents, torch.tensor([[0, 800]]), text, return_dict=False, ti2v_indexed_adaln=True)
+    wan.get_forward_context().omni_diffusion_config.diffusion_use_graph = graph
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    for step in (700, 600):
+        model(latents, torch.tensor([[0, step]]), text, return_dict=False, ti2v_indexed_adaln=indexed)
+    assert rope_calls.call_count == 3
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @torch.no_grad()
 def test_ti2v_single_token_sp_matches_dense_shard(monkeypatch, rank):
@@ -188,7 +233,7 @@ def test_ti2v_sp_cached_rope_on_last_pp_stage(monkeypatch, rank, mask_padding):
     text = torch.randn(1, 5, 16)
 
     def exchange_heads(pg, x, scatter, gather, sync):
-        return torch.cat([x.chunk(2, dim=scatter)[rank]] * 2, dim=gather)
+        return torch.cat([x.chunk(2, dim=scatter)[group.rank_in_group]] * 2, dim=gather)
 
     monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", "0")
     monkeypatch.setattr(ulysses.SeqAllToAll4D, "apply", exchange_heads)
@@ -208,7 +253,8 @@ def test_ti2v_sp_cached_rope_on_last_pp_stage(monkeypatch, rank, mask_padding):
     model.blocks[1].attn1.register_forward_pre_hook(check_attention)
     rope_calls = Mock(return_value=None)
     model.rope.register_forward_hook(rope_calls)
-    for step in (700, 600):
+    for step, sp_rank, expected_calls in ((700, rank, 1), (600, rank, 1), (500, 1 - rank, 2)):
+        group.rank_in_group = sp_rank
         with set_forward_context(omni_diffusion_config=config):
             ctx = get_forward_context()
             ctx.sp_plan_hooks_applied = True
@@ -223,8 +269,7 @@ def test_ti2v_sp_cached_rope_on_last_pp_stage(monkeypatch, rank, mask_padding):
             assert output.shape == latents.shape
             assert (ctx.sp_original_seq_len, ctx.sp_padding_size) == (3, 1)
             assert not ctx.sp_active
-        model._cached_rope_resolution = (3, 1, 1)
-    rope_calls.assert_called_once()
+            assert rope_calls.call_count == expected_calls
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 3, 4, 8])

@@ -1068,9 +1068,7 @@ class WanTransformer3DModel(nn.Module):
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(["hidden_states"], inner_dim)
 
-        # ROPE helper
-        self._cached_rope_emb = None
-        self._cached_rope_resolution = None
+        self._ti2v_rope_cache = None
         self._validate_w4a8_fallback_layers(quant_config)
 
     def _validate_w4a8_fallback_layers(self, quant_config: QuantizationConfig | None) -> None:
@@ -1156,16 +1154,29 @@ class WanTransformer3DModel(nn.Module):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
 
-        # Compute RoPE embeddings (sharded by _sp_plan via split_output=True)
-        current_rope_resolution = (post_patch_num_frames, post_patch_height, post_patch_width)
-        rope_cached = self._cached_rope_resolution == current_rope_resolution and self._cached_rope_emb is not None
+        ctx = get_forward_context()
+        od_config = ctx.omni_diffusion_config
+        parallel_config = od_config.parallel_config
+        sp_size = parallel_config.sequence_parallel_size if parallel_config is not None else 1
+        sp_enabled = sp_size > 1
+        rank = get_sequence_parallel_rank() if ti2v_indexed_adaln and sp_enabled else 0
+        grid = (post_patch_num_frames, post_patch_height, post_patch_width)
+        rope_key = None
+        if (
+            ti2v_indexed_adaln
+            and not torch.compiler.is_compiling()
+            and not getattr(od_config, "diffusion_use_graph", False)
+        ):
+            rope_key = (grid, hidden_states.device, hidden_states.dtype, sp_size, rank)
+        cached = self._ti2v_rope_cache
+        rope_cached = cached is not None and cached[0] == rope_key
         if rope_cached:
-            rotary_emb = self._cached_rope_emb
+            rotary_emb = cached[1]
         else:
             freqs_cos, freqs_sin = self.rope(hidden_states)
             rotary_emb = (freqs_cos[..., 0::2].to(hidden_states.dtype), freqs_sin[..., 1::2].to(hidden_states.dtype))
-            self._hidden_states_shape = hidden_states.shape
-            self._cached_rope_emb = rotary_emb
+            if rope_key is not None:
+                self._ti2v_rope_cache = (rope_key, rotary_emb)
 
         first_stage = is_pipeline_first_stage()
         if first_stage:
@@ -1179,9 +1190,6 @@ class WanTransformer3DModel(nn.Module):
                 raise RuntimeError("intermediate_tensors must be provided for non-first PP stages")
             hidden_states = intermediate_tensors["hidden_states"]
 
-        ctx = get_forward_context()
-        parallel_config = ctx.omni_diffusion_config.parallel_config
-        sp_enabled = parallel_config is not None and parallel_config.sequence_parallel_size > 1
         modulation_spans = None
         if ti2v_indexed_adaln:
             frame_tokens = post_patch_height * post_patch_width
@@ -1191,7 +1199,6 @@ class WanTransformer3DModel(nn.Module):
             if sp_enabled and not first_stage and rope_cached:
                 self._sp_shard_point(timestep.unsqueeze(-1))
             local_tokens = hidden_states.shape[1]
-            rank = get_sequence_parallel_rank() if sp_enabled else 0
             modulation_spans = ti2v_modulation_spans(frame_tokens, total_tokens, local_tokens, rank)
             timestep = torch.stack((timestep[:, 0], timestep[:, -1]), dim=1).flatten()
             ts_seq_len = None
@@ -1240,7 +1247,6 @@ class WanTransformer3DModel(nn.Module):
         # Transformer blocks
         # Preserve the post-patch (T, H, W) grid so VSA can partition
         # the flattened DiT sequence into spatiotemporal blocks.
-        vsa_dit_seq_shape = (post_patch_num_frames, post_patch_height, post_patch_width)
         block_kwargs = {"modulation_spans": modulation_spans} if modulation_spans is not None else {}
         for block in self.blocks[self.start_layer : self.end_layer]:
             hidden_states = block(
@@ -1249,7 +1255,7 @@ class WanTransformer3DModel(nn.Module):
                 timestep_proj,
                 rotary_emb,
                 hidden_states_mask,
-                vsa_dit_seq_shape,
+                grid,
                 self.preserve_vsa_all_blocks,
                 **block_kwargs,
             )
