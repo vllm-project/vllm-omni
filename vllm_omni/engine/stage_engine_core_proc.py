@@ -93,7 +93,7 @@ def _signal_exit_code(signum: int) -> int:
 
 def _bind_first_audio_sink(model_executor: Any, output_queue: Any, scheduler: Any) -> bool:
     """Bind in-process first audio to the generic engine output sink."""
-    from vllm_omni.worker_v2.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
+    from vllm_omni.worker.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
 
     if not supports_in_process_first_audio(model_executor.vllm_config, type(model_executor)):
         return False

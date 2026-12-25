@@ -15,8 +15,8 @@ from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import
 )
 from vllm_omni.model_executor.models.higgs_audio_v3.model_state import HiggsModelState
 from vllm_omni.model_executor.models.higgs_audio_v3.spec_decode import DraftBatch, HiggsAudioSpeculator
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
