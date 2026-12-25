@@ -1144,9 +1144,21 @@ async def test_frontend_abort_wakes_the_talker_while_the_worker_holds_the_last_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("codec_token_ids", [(5, 6), ()], ids=["speech", "no-codec-token"])
-async def test_talker_output_decides_whether_code2wav_runs(orchestrator_factory, codec_token_ids) -> None:
-    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(orchestrator_factory, {"max_tokens": 2})
+@pytest.mark.parametrize(
+    ("codec_token_ids", "forced_aligner_tail"),
+    [((5, 6), False), ((), False), ((), True)],
+    ids=["speech", "no-codec-token", "no-codec-token-with-aligner"],
+)
+async def test_talker_output_decides_whether_code2wav_runs(
+    orchestrator_factory, codec_token_ids, forced_aligner_tail
+) -> None:
+    final_stage_id = 3 if forced_aligner_tail else 2
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory,
+        {"max_tokens": 2},
+        forced_aligner_tail=forced_aligner_tail,
+        output_stage_ids=[0, 2, 3] if forced_aligner_tail else None,
+    )
     clients[0].push_engine_core_outputs(_speech_batch((1, 2), FinishReason.LENGTH))
     await _wait_for(lambda: len(clients[1].add_request_calls) == 1)
     talker_token_ids = [*codec_token_ids, qwen2_5_omni.TALKER_CODEC_END_TOKEN_ID]
@@ -1163,12 +1175,15 @@ async def test_talker_output_decides_whether_code2wav_runs(orchestrator_factory,
     assert [(type(message), message.stage_id) for message in messages] == [
         (OutputMessage, 0),
         (StageMetricsMessage, 1),
-        (OutputMessage, 2),
+        (OutputMessage, final_stage_id),
     ]
-    audio = messages[-1].engine_outputs.outputs[0].multimodal_output
-    assert audio["audio"].numel() == 0
-    assert "skip_generation" not in audio
-    assert clients[2].add_request_calls == []
+    completion = messages[-1].engine_outputs.outputs[0]
+    if forced_aligner_tail:
+        assert not hasattr(completion, "multimodal_output")
+    else:
+        assert completion.multimodal_output["audio"].numel() == 0
+        assert "skip_generation" not in completion.multimodal_output
+    assert [client.add_request_calls for client in clients[2:]] == [[]] * len(clients[2:])
 
 
 def _finished_outputs(*request_ids: str, token_ids: tuple[int, ...] = (1, 2)) -> list[RequestOutput]:
