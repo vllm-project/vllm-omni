@@ -446,7 +446,7 @@ class TestShutdownTiming:
         assert results["warm_shutdowns"] == warm
         assert results["warm_shutdown_times"] == [0.5]
         assert results["avg_warm_shutdown_time"] == 0.5
-        assert "cold_shutdown_times" not in results
+        assert [key for key in results if "cold_shutdown" in key] == ["cold_shutdowns"]
         output = capsys.readouterr().out
         assert "Clean shutdowns: 0/1\n  iteration 0: deferred, close() time: 30.0" in output
         assert "Clean shutdowns: 1/2\n  iteration 1: killed, close() time: 7.0" in output

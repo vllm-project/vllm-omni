@@ -12,7 +12,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.model_executor.models.audio8_tts import audio8_tts_slow_ar
 from vllm_omni.model_executor.models.audio8_tts.configuration_audio8_tts import Audio8TTSConfig
-from vllm_omni.worker_v2.model_states import init_omni_model_state
+from vllm_omni.worker.model_states import init_omni_model_state
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
