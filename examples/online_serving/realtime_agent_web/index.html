@@ -5,7 +5,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>vLive browser demo</title>
+    <title>Realtime agent test bench</title>
     <link rel="icon" href="data:," />
     <style>
       :root {
@@ -103,6 +103,9 @@
         padding: 6px 8px;
         font: inherit;
       }
+      #help {
+        width: auto;
+      }
       #log {
         height: 220px;
         margin: 0;
@@ -123,7 +126,7 @@
     </style>
   </head>
   <body>
-    <h1>vLive browser demo</h1>
+    <h1>Realtime agent test bench</h1>
     <p><span id="hint"></span> Stop or Esc ends the model's control at once.</p>
     <main>
       <div id="stage">
@@ -152,6 +155,7 @@
           />
           <label for="model">Model</label>
           <input id="model" value="Qwen/Qwen3-Omni-30B-A3B-Instruct" required />
+          <label><input id="help" type="checkbox" autocomplete="off" checked /> Help the model to end and to go on</label>
         </fieldset>
         <ul id="log" aria-label="Actions and messages"></ul>
       </form>

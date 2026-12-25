@@ -2,14 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { squares } from './screen.mjs';
-import { COORDINATES, Steps, toolsOf } from './steps.mjs';
+import { COORDINATES, Steps } from './steps.mjs';
 
 const REPROMPT_MS = 1000;
 const AFTER_SPEECH_MS = 2000;
 const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
-const ONE_COLOUR = 0.9;
-const A_FEW = 5;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
   input_backpressure: SESSION_FULL,
@@ -18,29 +16,17 @@ const FATAL_ERRORS = {
 };
 
 const HOW_TO_ACT = `Always click with the click tool. ${COORDINATES} Do not describe what you do.`;
-export function sessionUpdate(model, sampleRate, task = squares) {
-  return {
-    type: 'session.update',
-    session: {
-      model,
-      modalities: ['text'],
-      instructions: `${task.instructions} ${HOW_TO_ACT}`,
-      tools: toolsOf(task),
-      temperature: 0,
-      input_audio_format: 'pcm16',
-      sample_rate_hz: sampleRate,
-      turn_detection: { type: 'server_vad' },
-      overlap_policy: 'barge_in_on_speech',
-      extra_body: { auto_response: false },
-    },
-  };
-}
+export const instructionsOf = (task) => `${task.instructions} ${HOW_TO_ACT}`;
 
 export function errorOf(event) {
   if (typeof event.error === 'string') return { code: event.code, message: event.error };
   return { code: event.error?.code ?? event.code, message: event.error?.message ?? event.message };
 }
 
+/**
+ * The loop between the user, the screen and a model. `task` is what is on the screen and what the user may want there.
+ * `model` says how one model wants its session and its screenshots.
+ */
 export class Agent {
   #timer = null;
   #screenshots = new Map();
@@ -54,24 +40,22 @@ export class Agent {
   #waited = false;
   #fruitless = 0;
   #shownLayout = null;
-  #last = null;
-  #hits = 0;
-  #request = null;
-  #goesOn = false;
+  #help;
+  #opening = null;
   #replayedMs = 0;
   #replayed = false;
-  #restart = false;
   #replay = null;
-  #admittedLayout = null;
+  #admitted = { layout: null };
 
-  constructor({ screen, task = squares, send, screenshot, note, end, restart, question }) {
-    Object.assign(this, { screen, task, send, screenshot, note, end, restart, question });
+  constructor({ model, screen, task = squares, send, screenshot, note, end, restart, question, help = true }) {
+    Object.assign(this, { model, screen, task, send, screenshot, note, end, restart, question });
+    this.#help = help ? new model.Help(task) : null;
     this.active = true;
     this.#steps = new Steps({
       screen,
       task,
       note,
-      refuses: () => (this.#finished() ? 'finished' : this.#waited && 'waiting'),
+      refuses: () => (this.#help?.finished(this.#steps.done) ? 'finished' : this.#waited && 'waiting'),
       allows: (input) => this.#allows(input),
       onStep: (step) => this.#stepped(step),
       onEnd: () => this.active && this.#released(),
@@ -92,7 +76,7 @@ export class Agent {
     this.#replay = null;
     this.#busy = false;
     this.#calls.clear();
-    this.#show(this.#goesOn ? this.task.goOn(this.#steps.done) : null);
+    this.#show(this.#opening);
     this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
@@ -105,18 +89,13 @@ export class Agent {
   }
 
   understood(request) {
-    this.#request = request;
+    this.#help?.understood(request);
     this.#steps.moved();
   }
 
   #allows(input) {
-    if (!this.question || !this.screen.sends?.(input)) return true;
-    if (!this.#request) {
-      this.#request = { kind: 'asking' };
-      this.question();
-    }
-    const { kind } = this.#request;
-    return kind === 'asking' ? null : kind !== 'not_send';
+    if (!this.#help || !this.question || !this.screen.sends?.(input)) return true;
+    return this.#help.allows(this.question);
   }
 
   screenMoved() {
@@ -138,7 +117,7 @@ export class Agent {
   #follow(event) {
     switch (event.type) {
       case 'conversation.item.created':
-        this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
+        this.#admitted = this.#screenshots.get(event.item?.id) ?? this.#admitted;
         break;
       case 'input_audio_buffer.speech_started':
         this.#replayed = event.audio_start_ms < this.#replayedMs;
@@ -149,14 +128,9 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#steps.speechStopped({ sameRequest: this.#replayed });
-        if (!this.#replayed) {
-          this.#request = null;
-          this.#hits = 0;
-        }
+        this.#help?.heard({ replayed: this.#replayed });
         this.#waited = false;
         this.#fruitless = 0;
-        this.#restart = false;
-        this.#last = null;
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
         this.#askIn(AFTER_SPEECH_MS);
         break;
@@ -166,9 +140,9 @@ export class Agent {
         this.#askWhenMoved = false;
         this.#busy = true;
         this.#plan += 1;
-        this.#steps.begin(this.#plan, this.#admittedLayout);
+        this.#steps.begin(this.#plan, this.#admitted.layout, this.#admitted.screenshot);
         this.#called = false;
-        this.note('response_started', { layout: this.#admittedLayout });
+        this.note('response_started', { ...this.#admitted });
         break;
       case 'response.output_item.done':
         for (const { text, transcript } of event.item?.content ?? []) {
@@ -197,12 +171,9 @@ export class Agent {
       if (outcome === 'ok') this.#waited = true;
     } else {
       this.#called = true;
-      if (outcome === 'hit') {
-        this.#fruitless = 0;
-        this.#hits += 1;
-      } else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
-      if (!this.task.plans && outcome === 'empty' && step.arguments === this.#last && this.#hits > 0) this.#restart = true;
-      this.#last = step.arguments;
+      if (outcome === 'hit') this.#fruitless = 0;
+      else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
+      if (!this.task.plans) this.#help?.called(outcome, step.arguments);
     }
     if (!this.active) return;
     this.send({
@@ -221,16 +192,13 @@ export class Agent {
     this.#asked = false;
     this.#busy = false;
     if (!this.#called) this.#fruitless += 1;
-    const goesOn = this.#waited && this.#stillStands();
-    if (this.#steps.speaking) this.#refresh();
-    else if (this.#finished()) this.#pause();
-    else if (goesOn || (this.#restart && !this.#waited)) {
-      this.#goesOn = goesOn;
-      this.#restart = false;
+    if (this.#steps.speaking) return this.#refresh();
+    if (this.#help?.finished(this.#steps.done)) return this.#pause();
+    const restart = this.#help?.startsOver({ waited: this.#waited, clicked: this.#steps.done });
+    if (restart) {
+      this.#opening = restart.text;
       this.#waited = false;
-      this.#hits = 0;
-      this.#last = null;
-      this.note('restart', { after: goesOn ? 'wait' : 'miss' });
+      this.note('restart', { after: restart.after });
       clearTimeout(this.#timer);
       this.#askWhenMoved = false;
       this.#busy = true;
@@ -241,16 +209,6 @@ export class Agent {
       this.#refresh();
       this.#askIn(REPROMPT_MS);
     }
-  }
-
-  #finished() {
-    const { kind, times = A_FEW } = this.#request ?? {};
-    return kind === 'stop' || (['number', 'a_few'].includes(kind) && this.#steps.done.length >= times);
-  }
-
-  #stillStands() {
-    const same = Math.max(...this.#steps.done.map((one) => this.#steps.done.filter((hit) => hit === one).length));
-    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#steps.done.length >= ONE_COLOUR;
   }
 
   #pause() {
@@ -266,8 +224,8 @@ export class Agent {
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
-    if (this.#finished()) return this.#pause();
-    this.#show();
+    if (this.#help?.finished(this.#steps.done)) return this.#pause();
+    this.#refresh({ asking: true });
     this.#asked = true;
     this.#called = false;
     this.send({ type: 'response.create' });
@@ -279,27 +237,18 @@ export class Agent {
     }, UNANSWERED_MS);
   }
 
-  #refresh() {
+  #refresh({ asking = false } = {}) {
     const idle = !this.#asked && !this.#busy && !this.screen.moving;
-    if (idle && this.#shownLayout !== this.screen.layout) this.#show();
+    const changed = this.#shownLayout !== this.screen.layout;
+    if (this.model.wantsScreenshot({ asking, idle, changed })) this.#show();
   }
 
   #show(text = null) {
     const id = `screen_${this.#screenshots.size + 1}`;
-    this.#shownLayout = this.screen.layout;
-    this.#screenshots.set(id, this.#shownLayout);
-    this.send({
-      type: 'conversation.item.create',
-      item: {
-        id,
-        type: 'message',
-        role: 'user',
-        content: [
-          { type: 'input_image', image_url: this.screenshot() },
-          ...(text ? [{ type: 'input_text', text }] : []),
-        ],
-      },
-    });
-    this.note('screenshot', { id, layout: this.screen.layout });
+    const { layout } = this.screen;
+    this.#shownLayout = layout;
+    this.#screenshots.set(id, { layout, screenshot: id });
+    this.send(this.model.screenshot(id, this.screenshot(), text));
+    this.note('screenshot', { id, layout });
   }
 }

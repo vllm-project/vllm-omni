@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
-import { form, SETTLE_MS } from '../../apps/vlive/web/form.mjs';
-import { HEIGHT, WIDTH, squares } from '../../apps/vlive/web/screen.mjs';
-import { Steps } from '../../apps/vlive/web/steps.mjs';
+import { form, SETTLE_MS } from '../../examples/online_serving/realtime_agent_web/form.mjs';
+import { HEIGHT, WIDTH, squares } from '../../examples/online_serving/realtime_agent_web/screen.mjs';
+import { Steps } from '../../examples/online_serving/realtime_agent_web/steps.mjs';
 
 class PretendPair {
   constructor(screen, task = form) {

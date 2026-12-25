@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
-import { Agent } from '../../apps/vlive/web/agent.mjs';
-import { form, SETTLE_MS } from '../../apps/vlive/web/form.mjs';
-import { HEIGHT, WIDTH } from '../../apps/vlive/web/screen.mjs';
-import { parseText } from '../../apps/vlive/web/steps.mjs';
+import { Agent } from '../../examples/online_serving/realtime_agent_web/agent.mjs';
+import { form, SETTLE_MS } from '../../examples/online_serving/realtime_agent_web/form.mjs';
+import { qwen3Omni } from '../../examples/online_serving/realtime_agent_web/qwen3_omni.mjs';
+import { HEIGHT, WIDTH } from '../../examples/online_serving/realtime_agent_web/screen.mjs';
+import { parseText } from '../../examples/online_serving/realtime_agent_web/steps.mjs';
 
 let screen, agent, sent, notes, calls, questions;
 
@@ -16,6 +17,7 @@ beforeEach(() => {
   [sent, notes, calls, questions] = [[], [], 0, 0];
   screen = new form.Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
+    model: qwen3Omni,
     screen,
     task: form,
     send: (event) => sent.push(event),
@@ -612,6 +614,14 @@ test('without an answer the page does what the model says, and the user still ha
   assert.deepEqual([screen.ready, screen.sent], [true, false]);
 });
 
+test('with the help off nobody is asked, and the user still has to confirm', () => {
+  agent = new Agent({ ...agent, help: false });
+  agent.start();
+  full();
+  answer(() => click('Send'));
+  assert.deepEqual([questions, screen.ready, screen.sent], [0, true, false]);
+});
+
 test('only a click on Send needs the question, once for each request', () => {
   full();
   answer(() => click('Large'));
@@ -672,4 +682,31 @@ test('a Send after the model has chosen to wait needs no question', () => {
     click('Send');
   });
   assert.deepEqual([questions, actions().at(-1), screen.ready], [0, 'waiting', false]);
+});
+
+test('every step of a plan names its tool call and the screenshot the plan was made from', () => {
+  answer(() => {
+    fill('Name', 'Ada');
+    call('wait', {});
+  });
+  const seen = notes.find((row) => row.kind === 'response_started').screenshot;
+  const rows = notes.filter((row) => row.call_id);
+  assert.ok(notes.some((row) => row.kind === 'screenshot' && row.id === seen));
+  assert.deepEqual(rows.map((row) => [row.kind, row.call_id]), [['click', 'call_1'], ['type_text', 'call_2'], ['wait', 'call_3']]);
+  assert.ok(rows.every((row) => row.screenshot === seen));
+});
+
+test('a step left over from the answer before does not count as a step of the new answer', () => {
+  for (const { item } of sent.filter((event) => event.item?.type === 'message')) agent.handle({ type: 'conversation.item.created', item });
+  agent.handle({ type: 'response.created' });
+  fill('Name', 'Ada');
+  agent.handle({ type: 'response.created' });
+  assert.deepEqual(actions(), ['hit', 'replaced']);
+  settle();
+  const asked = requests();
+  agent.handle({ type: 'response.done', response: { status: 'completed' } });
+  mock.timers.tick(0);
+  assert.equal(requests(), asked);
+  mock.timers.tick(1000);
+  assert.equal(requests(), asked + 1);
 });
