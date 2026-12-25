@@ -913,6 +913,61 @@ class TestStepExecutionAsyncOutputOffload:
         assert ro_abort.result is abort_out and ro_abort.async_output_id is None
         assert ro_playback.result is playback_out and ro_playback.async_output_id is None
 
+    def test_finished_container_device_tensors_offloaded_and_media_stays_inline(self, mocker):
+        """Nested dict/list/tuple device tensors offload; CPU containers and typed media stay inline."""
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+
+        fake_event = object()
+        mock_platform = mocker.MagicMock()
+        mock_platform.record_device_event.return_value = fake_event
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+            mock_platform,
+        )
+        mock_pack = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
+        )
+
+        dict_out = DiffusionOutput(
+            output={"payload": {"image": torch.empty((2, 2), device="meta")}, "metadata": {"seed": 1}}
+        )
+        tuple_out = DiffusionOutput(output=(torch.empty((2, 2), device="meta"), torch.zeros((2,))))
+        list_out = DiffusionOutput(output=[torch.zeros((1,)), torch.empty((2, 2), device="meta")])
+        cpu_dict_out = DiffusionOutput(output={"payload": {"image": torch.zeros((2, 2))}, "metadata": {}})
+        cpu_tuple_out = DiffusionOutput(output=(torch.zeros((2, 2)), "ok"))
+        typed_media_out = DiffusionOutput(
+            output=torch.empty((2, 2), device="meta"),
+            media=MagicMock(spec=DiffusionMediaOutput),
+        )
+
+        ro_dict = RunnerOutput(request_id="r-dict", finished=True, result=dict_out)
+        ro_tuple = RunnerOutput(request_id="r-tuple", finished=True, result=tuple_out)
+        ro_list = RunnerOutput(request_id="r-list", finished=True, result=list_out)
+        ro_cpu_dict = RunnerOutput(request_id="r-cpu-dict", finished=True, result=cpu_dict_out)
+        ro_cpu_tuple = RunnerOutput(request_id="r-cpu-tuple", finished=True, result=cpu_tuple_out)
+        ro_media = RunnerOutput(request_id="r-media", finished=True, result=typed_media_out)
+
+        batch = BatchRunnerOutput(runner_outputs=[ro_dict, ro_tuple, ro_list, ro_cpu_dict, ro_cpu_tuple, ro_media])
+        proc._return_result(batch)
+
+        mock_platform.record_device_event.assert_called_once_with()
+        mock_pack.assert_called_once_with(batch)
+        proc.result_mq.enqueue.assert_called_once_with(batch)
+
+        assert proc._async_output_pending == 3
+        for ro, expected in ((ro_dict, dict_out), (ro_tuple, tuple_out), (ro_list, list_out)):
+            assert ro.result is None and ro.async_output_id is not None
+            job = proc._async_output_queue.get_nowait()
+            assert job.output is expected and job.async_output_id == ro.async_output_id
+            assert job.gpu_event is fake_event
+        assert proc._async_output_queue.empty()
+
+        # CPU-only containers and typed media remain inline.
+        assert ro_cpu_dict.result is cpu_dict_out and ro_cpu_dict.async_output_id is None
+        assert ro_cpu_tuple.result is cpu_tuple_out and ro_cpu_tuple.async_output_id is None
+        assert ro_media.result is typed_media_out and ro_media.async_output_id is None
+
     def test_executor_reads_sync_buffer_when_pump_running_in_step_execution(self):
         from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 

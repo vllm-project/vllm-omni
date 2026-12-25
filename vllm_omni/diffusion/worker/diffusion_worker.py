@@ -2156,6 +2156,16 @@ class WorkerProc:
     def _generate_async_output_id() -> str:
         return uuid.uuid4().hex
 
+    @staticmethod
+    def _has_device_tensor(val: object) -> bool:
+        if isinstance(val, torch.Tensor):
+            return val.device.type != "cpu"
+        if isinstance(val, dict):
+            return any(WorkerProc._has_device_tensor(v) for v in val.values())
+        if isinstance(val, (list, tuple)):
+            return any(WorkerProc._has_device_tensor(v) for v in val)
+        return False
+
     def _create_worker(
         self,
         gpu_id: int,
@@ -2227,8 +2237,8 @@ class WorkerProc:
                     and isinstance(ro.result, DiffusionOutput)
                     and ro.result.error is None
                     and not ro.result.aborted
-                    and isinstance(ro.result.output, torch.Tensor)
-                    and ro.result.output.device.type != "cpu"
+                    and ro.result.media is None
+                    and WorkerProc._has_device_tensor(ro.result.output)
                 ):
                     if gpu_event is None:
                         gpu_event = current_omni_platform.record_device_event()
