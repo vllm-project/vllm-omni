@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { Agent, errorOf, sessionUpdate } from './agent.mjs';
+import { Agent, errorOf } from './agent.mjs';
 import { form } from './form.mjs';
-import { parseRequest, requestQuestion } from './request.mjs';
+import { qwen3Omni } from './qwen3_omni.mjs';
 import { HEIGHT, squares, WIDTH } from './screen.mjs';
 
 const SAMPLE_RATE = 16_000;
@@ -116,7 +116,7 @@ function screenMoved() {
   note('moved', { layout: screen.layout, ...screen.state });
   changedAt = { at: trace.at(-1).at_ms, what: task.changed };
   showPrompt();
-  session?.agent.screenMoved();
+  if (session?.ready) session.agent.screenMoved();
 }
 
 function showPrompt() {
@@ -157,17 +157,21 @@ class Session {
   #burst = 0;
   #question = null;
 
-  constructor(model) {
+  constructor(setup, model, help) {
+    this.setup = setup;
     this.model = model;
+    this.help = help;
     this.ready = false;
     this.agent = new Agent({
+      model: setup,
       screen,
       task,
+      help,
       note: (kind, fields) => {
         const said = this.#said;
         this.#remember(kind, fields);
         note(kind, fields);
-        if (task.asksKind && this.#said !== said) this.#askKind(this.#said);
+        if (help && task.asksKind && this.#said !== said) this.#askKind(this.#said);
       },
       restart: () => this.#restart(),
       send: (event) => this.#send(event),
@@ -211,6 +215,7 @@ class Session {
   }
 
   async #askKind(said) {
+    const { Help } = this.setup;
     this.#question?.abort();
     const question = (this.#question = new AbortController());
     const asked = performance.now();
@@ -219,11 +224,11 @@ class Session {
       const response = await fetch(new URL('/v1/chat/completions', this.#url.href.replace(/^ws/, 'http')), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestQuestion(this.model, said, SAMPLE_RATE)),
+        body: JSON.stringify(Help.question(this.model, said, SAMPLE_RATE)),
         signal: AbortSignal.any([question.signal, AbortSignal.timeout(QUESTION_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`the server answered ${response.status}`);
-      answer = parseRequest((await response.json()).choices?.[0]?.message?.content);
+      answer = Help.answer((await response.json()).choices?.[0]?.message?.content);
     } catch (error) {
       answer = { kind: 'unclear', error: error.message };
     }
@@ -276,7 +281,8 @@ class Session {
     this.#url = url;
     const socket = new WebSocket(url);
     this.#socket = socket;
-    socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE, task)));
+    const opening = { type: 'session.update', session: this.setup.session(this.model, SAMPLE_RATE, task) };
+    socket.onopen = () => socket.send(JSON.stringify(opening));
     const refused = `${url.host} did not open a session.`;
     setTimeout(() => socket === this.#socket && !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
     socket.onclose = () => socket === this.#socket && this.end(this.ready ? 'The server closed the connection.' : refused);
@@ -298,12 +304,10 @@ class Session {
 
   #begin(capabilities) {
     if (this.#ended) return;
-    if (capabilities.tool_mode !== 'declared' || !capabilities.supports_image_input) {
-      this.end('This model cannot take both screenshots and a click tool.');
-      return;
-    }
+    const refusal = this.setup.refuses(capabilities);
+    if (refusal) return this.end(refusal);
     this.ready = true;
-    note('session_ready', { model: this.model, task: byId('task').value });
+    note('session_ready', { model: this.model, task: byId('task').value, help: this.help });
     if (this.#waiting) this.agent.restarted(() => this.#replay());
     else this.agent.start();
     status('Listening');
@@ -350,7 +354,7 @@ byId('controls').addEventListener('submit', (event) => {
   if (session) return;
   clearLog();
   if (screen.sent) showTask();
-  session = new Session(byId('model').value.trim());
+  session = new Session(qwen3Omni, byId('model').value.trim(), byId('help').checked);
   showRunning(true);
   session.open(byId('server').value.trim());
 });
@@ -372,7 +376,7 @@ window.addEventListener('pagehide', stop);
 byId('download').addEventListener('click', () => {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([JSON.stringify(trace, null, 2)], { type: 'application/json' }));
-  link.download = 'vlive-trace.json';
+  link.download = 'realtime-agent-trace.json';
   link.click();
   URL.revokeObjectURL(link.href);
 });

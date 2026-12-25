@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
-import { Agent, errorOf, parsePoint } from '../../apps/vlive/web/agent.mjs';
-import { parseRequest, requestQuestion } from '../../apps/vlive/web/request.mjs';
-import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../apps/vlive/web/screen.mjs';
+import { Agent, errorOf, parsePoint } from '../../examples/online_serving/realtime_agent_web/agent.mjs';
+import { qwen3Omni } from '../../examples/online_serving/realtime_agent_web/qwen3_omni.mjs';
+import { parseRequest, requestQuestion } from '../../examples/online_serving/realtime_agent_web/request.mjs';
+import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../examples/online_serving/realtime_agent_web/screen.mjs';
 
 let screen, agent, sent, notes, ended, calls, restarts;
 
@@ -15,6 +16,7 @@ beforeEach(() => {
   [sent, notes, ended, calls, restarts] = [[], [], [], 0, 0];
   screen = new Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
+    model: qwen3Omni,
     screen,
     send: (event) => sent.push(event),
     screenshot: () => 'data:image/jpeg;base64,',
@@ -302,6 +304,57 @@ test('a correction spoken while the squares move is answered from the new screen
   created();
   call(screen.squares.red);
   assert.deepEqual(clicks(), ['hit', 'hit']);
+});
+
+for (const help of [true, false]) {
+  for (const [arrives, outcome] of [['before', 'stale'], ['during', 'speaking'], ['after', 'stale']]) {
+    test(`a late click ${arrives} a correction is dropped and one click reaches the new square, ${help ? 'with' : 'without'} help`, () => {
+      agent = new Agent({ ...agent, help });
+      agent.start();
+      admit();
+      speak();
+      created();
+      const before = { ...screen.squares.blue };
+      screen.click(screen.squares.green.x, screen.squares.green.y);
+      mock.timers.tick(HOLD_MS);
+      const moved = screen.layout;
+      const late = () => (call(before, 'late'), done(), mock.timers.tick(0), admit());
+
+      if (arrives === 'before') late();
+      agent.handle({ type: 'input_audio_buffer.speech_started' });
+      if (arrives === 'during') late();
+      agent.handle({ type: 'input_audio_buffer.speech_stopped' });
+      agent.understood({ kind: 'number', times: 1 });
+      if (arrives === 'after') late();
+      assert.equal(screen.layout, moved);
+
+      created();
+      call(screen.squares.red, 'right');
+      call(screen.squares.red, 'again');
+      done();
+
+      const rows = notes.filter((row) => row.kind === 'click');
+      const shown = rows.map((row) => notes.find(({ kind, id }) => kind === 'screenshot' && id === row.screenshot).layout);
+      assert.deepEqual(rows.map((row) => row.call_id), ['late', 'right', 'again']);
+      assert.deepEqual(rows.map((row) => row.outcome), [outcome, 'hit', help ? 'finished' : 'stale']);
+      assert.deepEqual(shown, [moved - 1, moved, moved]);
+      assert.equal(rows[1].colour, 'red');
+      assert.equal(screen.layout, moved + 1);
+    });
+  }
+}
+
+test('the file of the model decides when it gets a screenshot and how', () => {
+  const model = { ...qwen3Omni, wantsScreenshot: ({ asking }) => asking, screenshot: (id) => ({ type: 'frame', id }) };
+  agent = new Agent({ ...agent, model, help: false });
+  sent.length = 0;
+  agent.start();
+  screen.click(screen.squares.red.x, screen.squares.red.y);
+  mock.timers.tick(HOLD_MS);
+  assert.deepEqual(kinds(), []);
+  speak();
+  mock.timers.tick(2000);
+  assert.deepEqual(kinds(), ['frame', 'response.create']);
 });
 
 test('squares moved during the last idle answer are shown before the loop waits', () => {

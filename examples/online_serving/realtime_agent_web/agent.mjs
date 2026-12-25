@@ -8,8 +8,6 @@ const REPROMPT_MS = 1000;
 const AFTER_SPEECH_MS = 2000;
 const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
-const ONE_COLOUR = 0.9;
-const A_FEW = 5;
 const MAX_TEXT = 60;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
@@ -84,23 +82,8 @@ function resultOf(outcome, { task, screen }, action, clicked) {
   }
 }
 
-export function sessionUpdate(model, sampleRate, task = squares) {
-  return {
-    type: 'session.update',
-    session: {
-      model,
-      modalities: ['text'],
-      instructions: `${task.instructions} ${HOW_TO_ACT}`,
-      tools: [...task.actions.map((name) => ACTIONS[name].tool), WAIT_TOOL],
-      temperature: 0,
-      input_audio_format: 'pcm16',
-      sample_rate_hz: sampleRate,
-      turn_detection: { type: 'server_vad' },
-      overlap_policy: 'barge_in_on_speech',
-      extra_body: { auto_response: false },
-    },
-  };
-}
+export const instructionsOf = (task) => `${task.instructions} ${HOW_TO_ACT}`;
+export const toolsOf = (task) => [...task.actions.map((name) => ACTIONS[name].tool), WAIT_TOOL];
 
 export function errorOf(event) {
   if (typeof event.error === 'string') return { code: event.code, message: event.error };
@@ -130,6 +113,10 @@ export function parseText(json) {
   return text && text.length <= MAX_TEXT ? { text } : null;
 }
 
+/**
+ * The loop between the user, the screen and a model. `task` is what is on the screen and what the user may want there.
+ * `model` says how one model wants its session and its screenshots.
+ */
 export class Agent {
   #timer = null;
   #screenshots = new Map();
@@ -146,20 +133,18 @@ export class Agent {
   #finishing = false;
   #fruitless = 0;
   #shownLayout = null;
-  #last = null;
-  #hits = 0;
   #clicked = [];
-  #request = null;
-  #goesOn = false;
+  #help;
+  #opening = null;
   #replayedMs = 0;
   #replayed = false;
-  #restart = false;
   #replay = null;
-  #admittedLayout = null;
-  #responseLayout = null;
+  #admitted = { layout: null };
+  #seen = { layout: null };
 
-  constructor({ screen, task = squares, send, screenshot, note, end, restart }) {
-    Object.assign(this, { screen, task, send, screenshot, note, end, restart });
+  constructor({ model, screen, task = squares, send, screenshot, note, end, restart, help = true }) {
+    Object.assign(this, { model, screen, task, send, screenshot, note, end, restart });
+    this.#help = help ? new model.Help(task) : null;
     this.active = true;
   }
 
@@ -177,7 +162,7 @@ export class Agent {
     this.#replay = null;
     this.#busy = false;
     this.#calls.clear();
-    this.#show(this.#goesOn ? this.task.goOn(this.#clicked) : null);
+    this.#show(this.#opening);
     this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
@@ -190,7 +175,7 @@ export class Agent {
   }
 
   understood(request) {
-    this.#request = request;
+    this.#help?.understood(request);
   }
 
   screenMoved() {
@@ -212,11 +197,11 @@ export class Agent {
   #follow(event) {
     switch (event.type) {
       case 'conversation.item.created':
-        this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
+        this.#admitted = this.#screenshots.get(event.item?.id) ?? this.#admitted;
         break;
       case 'input_audio_buffer.speech_started':
         this.#speaking = true;
-        this.#responseLayout = null;
+        this.#seen = { ...this.#seen, layout: null };
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
@@ -229,16 +214,11 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
-        this.#responseLayout = null;
-        if (!this.#replayed) {
-          this.#clicked = [];
-          this.#request = null;
-          this.#hits = 0;
-        }
+        this.#seen = { ...this.#seen, layout: null };
+        if (!this.#replayed) this.#clicked = [];
+        this.#help?.heard({ replayed: this.#replayed });
         this.#waited = false;
         this.#fruitless = 0;
-        this.#restart = false;
-        this.#last = null;
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
         this.#askIn(AFTER_SPEECH_MS);
         break;
@@ -250,8 +230,8 @@ export class Agent {
         this.#called = false;
         this.#planned = 0;
         this.#cut = this.task.plans && this.#speaking ? 'spoken' : null;
-        this.#responseLayout = this.#admittedLayout;
-        this.note('response_started', { layout: this.#responseLayout });
+        this.#seen = this.#admitted;
+        this.note('response_started', { ...this.#seen });
         break;
       case 'response.output_item.done':
         for (const { text, transcript } of event.item?.content ?? []) {
@@ -288,12 +268,12 @@ export class Agent {
   #apply(item) {
     if (item.name === 'wait') {
       if (this.#cut && this.#cut !== 'handed_back') {
-        this.note('wait', { outcome: this.#cut });
+        this.note('wait', { outcome: this.#cut, call_id: item.call_id, ...this.#seen });
         this.#answer(item, 'Not applied: the steps before this were not finished.');
         return;
       }
       this.#waited = true;
-      this.note('wait');
+      this.note('wait', { call_id: item.call_id, ...this.#seen });
       this.#answer(item, 'ok');
       return;
     }
@@ -304,32 +284,37 @@ export class Agent {
     let target = null;
     if (!this.active) outcome = 'after_stop';
     else if (this.#speaking && !this.#cut) outcome = 'speaking';
-    else if (this.#finished()) outcome = 'finished';
+    else if (this.#help?.finished(this.#clicked)) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
     else if (this.#cut) outcome = this.#cut === 'handed_back' ? 'dropped' : this.#cut;
     else if (!input) outcome = 'invalid';
-    else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
+    else if (this.#seen.layout !== this.screen.layout) outcome = 'stale';
     else {
       target = action.apply(this.screen, input);
       outcome = target ? 'hit' : 'empty';
     }
     const kind = action ? item.name : 'click';
-    this.note(kind, { by: 'model', outcome, [this.task.target]: target, ...input, layout: this.#responseLayout });
+    this.note(kind, {
+      by: 'model',
+      outcome,
+      [this.task.target]: target,
+      ...input,
+      call_id: item.call_id,
+      ...this.#seen,
+    });
     if (outcome === 'hit') {
       this.#fruitless = 0;
-      this.#hits += 1;
       this.#clicked.push(target);
     } else if (!['stale', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
     if (this.task.plans) this.#follows(outcome);
-    else if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
-    this.#last = item.arguments;
+    else this.#help?.called(outcome, item.arguments);
     this.#answer(item, resultOf(outcome, this, action, this.#clicked));
   }
 
   #follows(outcome) {
     if (outcome === 'hit') {
       this.#planned += 1;
-      this.#responseLayout = this.screen.layout;
+      this.#seen = { ...this.#seen, layout: this.screen.layout };
       if (this.screen.turn === 'user') this.#cut = 'handed_back';
       else if (this.#clicked.length >= this.task.maxSteps) this.#cut = 'dropped';
     } else if (outcome === 'empty' && this.screen.already) this.#planned += 1;
@@ -360,16 +345,13 @@ export class Agent {
     this.#asked = false;
     this.#busy = false;
     if (!this.#called) this.#fruitless += 1;
-    const goesOn = this.#waited && this.#stillStands();
-    if (this.#speaking) this.#refresh();
-    else if (this.#finished()) this.#pause();
-    else if (goesOn || (this.#restart && !this.#waited)) {
-      this.#goesOn = goesOn;
-      this.#restart = false;
+    if (this.#speaking) return this.#refresh();
+    if (this.#help?.finished(this.#clicked)) return this.#pause();
+    const restart = this.#help?.startsOver({ waited: this.#waited, clicked: this.#clicked });
+    if (restart) {
+      this.#opening = restart.text;
       this.#waited = false;
-      this.#hits = 0;
-      this.#last = null;
-      this.note('restart', { after: goesOn ? 'wait' : 'miss' });
+      this.note('restart', { after: restart.after });
       clearTimeout(this.#timer);
       this.#askWhenMoved = false;
       this.#busy = true;
@@ -380,16 +362,6 @@ export class Agent {
       this.#refresh();
       this.#askIn(REPROMPT_MS);
     }
-  }
-
-  #finished() {
-    const { kind, times = A_FEW } = this.#request ?? {};
-    return kind === 'stop' || (['number', 'a_few'].includes(kind) && this.#clicked.length >= times);
-  }
-
-  #stillStands() {
-    const same = Math.max(...this.#clicked.map((one) => this.#clicked.filter((hit) => hit === one).length));
-    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length >= ONE_COLOUR;
   }
 
   #pause() {
@@ -405,8 +377,8 @@ export class Agent {
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
-    if (this.#finished()) return this.#pause();
-    this.#show();
+    if (this.#help?.finished(this.#clicked)) return this.#pause();
+    this.#refresh({ asking: true });
     this.#asked = true;
     this.#called = false;
     this.send({ type: 'response.create' });
@@ -418,27 +390,18 @@ export class Agent {
     }, UNANSWERED_MS);
   }
 
-  #refresh() {
+  #refresh({ asking = false } = {}) {
     const idle = !this.#asked && !this.#busy && !this.screen.moving;
-    if (idle && this.#shownLayout !== this.screen.layout) this.#show();
+    const changed = this.#shownLayout !== this.screen.layout;
+    if (this.model.wantsScreenshot({ asking, idle, changed })) this.#show();
   }
 
   #show(text = null) {
     const id = `screen_${this.#screenshots.size + 1}`;
-    this.#shownLayout = this.screen.layout;
-    this.#screenshots.set(id, this.#shownLayout);
-    this.send({
-      type: 'conversation.item.create',
-      item: {
-        id,
-        type: 'message',
-        role: 'user',
-        content: [
-          { type: 'input_image', image_url: this.screenshot() },
-          ...(text ? [{ type: 'input_text', text }] : []),
-        ],
-      },
-    });
-    this.note('screenshot', { id, layout: this.screen.layout });
+    const { layout } = this.screen;
+    this.#shownLayout = layout;
+    this.#screenshots.set(id, { layout, screenshot: id });
+    this.send(this.model.screenshot(id, this.screenshot(), text));
+    this.note('screenshot', { id, layout });
   }
 }
