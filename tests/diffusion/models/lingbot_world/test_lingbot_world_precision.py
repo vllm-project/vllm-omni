@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Official precision boundaries using CPU tensors and unchanged BF16 weights."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from tests.diffusion.models.lingbot_world import test_lingbot_world_attention as attention_tests
-from tests.diffusion.models.lingbot_world.test_lingbot_world_transformer import _tiny_model
+from tests.diffusion.models.lingbot_world.test_lingbot_world_transformer import _cache, _tiny_model
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -174,7 +175,7 @@ def _instrumented_head(module, *, sp_size, device_type, rank=0, gathered_tokens=
     model = _tiny_model(module, num_layers=1)
     order = []
     head_calls = []
-    projected_dim = model.config.out_channels
+    projected_dim = model.config.out_channels * math.prod(model.config.patch_size)
 
     class Head(nn.Module):
         def forward(self, hidden_states, timestep_embedding, *, tokens_per_frame=None, token_offset=0):
@@ -213,7 +214,7 @@ def test_sp4_npu_head_runs_on_gathered_sequence_with_sp1_arguments(monkeypatch):
     assert order == ["gather", "head"]
     assert head_calls == [(8, None, 0)]
     assert ranks == []
-    assert output.shape == (1, 8, model.config.out_channels)
+    assert output.shape == (1, 8, model.config.out_channels * math.prod(model.config.patch_size))
 
 
 def test_sp4_npu_head_rejects_a_partially_gathered_sequence(monkeypatch):
@@ -252,6 +253,130 @@ def test_npu_sp1_keeps_the_unsharded_head_and_arguments(monkeypatch):
     assert order == ["head", "gather"]
     assert head_calls == [(8, None, 0)]
     assert ranks == []
+
+
+def test_sp4_npu_forward_gathers_before_real_head_and_matches_sp1(monkeypatch):
+    module = attention_tests._load_module()
+    torch.manual_seed(0)
+    model = _tiny_model(module, num_layers=1, num_frames_per_block=3, sliding_window_num_frames=4).eval()
+
+    class AscendTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+    class TokenWiseBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = SimpleNamespace(ulysses_world_size=1)
+            self.ascend = False
+
+        def forward(self, hidden_states, context, timestep_projection, camera_hidden_states, **kwargs):
+            output = hidden_states + 0.25 * camera_hidden_states
+            if self.ascend:
+                output = output.as_subclass(AscendTensor)
+            return output, None
+
+    block = TokenWiseBlock()
+    model.blocks = nn.ModuleList([block])
+
+    # 3 frames x 4 tokens/frame = 12 tokens; SP4 gives 3 tokens/rank so every shard boundary falls inside a frame.
+    gen = torch.Generator().manual_seed(7)
+    hidden_states = torch.randn(1, model.config.in_channels, 3, 4, 4, generator=gen)
+    timestep = torch.tensor([[100.0, 500.0, 900.0]])
+    encoder_hidden_states = torch.randn(1, 2, model.config.text_dim, generator=gen)
+    camera_hidden_states = torch.randn(1, 6 * 8 * 8, 3, 4, 4, generator=gen)
+    expected_projected_dim = model.config.out_channels * math.prod(model.config.patch_size)
+
+    recorded_projected = []
+    orig_unpatchify = model._unpatchify
+
+    def capture_unpatchify(projected, **kwargs):
+        recorded_projected.append(projected.clone())
+        return orig_unpatchify(projected, **kwargs)
+
+    monkeypatch.setattr(model, "_unpatchify", capture_unpatchify)
+
+    sp1_out = model._forward(
+        hidden_states,
+        timestep,
+        encoder_hidden_states,
+        camera_hidden_states,
+        cache=_cache(module, model, max_tokens=12),
+        start_frame=0,
+        update_cache=False,
+    )
+    sp1_projected = recorded_projected.pop()
+    assert sp1_projected.shape == (1, 12, expected_projected_dim)
+    assert not torch.equal(sp1_projected[:, :4], sp1_projected[:, 4:8])
+
+    rank = 2
+    sp_size = 4
+    local_tokens = 12 // sp_size
+    block.self_attn.ulysses_world_size = sp_size
+    block.ascend = True
+    expected_rank_shards = []
+
+    class SPPrepare(nn.Module):
+        def forward(self, hidden, camera, tproj, rotary_emb, gather_sp2):
+            cosine, sine = rotary_emb
+            tproj_per_token = tproj.repeat_interleave(4, dim=1)
+            hidden_shards = hidden.chunk(sp_size, dim=1)
+            camera_shards = camera.chunk(sp_size, dim=1)
+            tproj_shards = tproj_per_token.chunk(sp_size, dim=1)
+            cos_shards = cosine.chunk(sp_size, dim=0)
+            sin_shards = sine.chunk(sp_size, dim=0)
+            expected_rank_shards[:] = [h + 0.25 * c for h, c in zip(hidden_shards, camera_shards, strict=True)]
+            return (
+                hidden_shards[rank],
+                camera_shards[rank],
+                tproj_shards[rank],
+                cos_shards[rank],
+                sin_shards[rank],
+            )
+
+    order = []
+    head_calls = []
+
+    class GatherBeforeHead(nn.Module):
+        def forward(self, local_hidden):
+            order.append("gather")
+            assert local_hidden.shape == (1, local_tokens, model.dim)
+            torch.testing.assert_close(
+                local_hidden.as_subclass(torch.Tensor), expected_rank_shards[rank], rtol=0, atol=0
+            )
+            return torch.cat(expected_rank_shards, dim=1)
+
+    real_head_forward = model.head.forward
+
+    def tracked_head_forward(h, emb, *, tokens_per_frame=None, token_offset=0):
+        order.append("head")
+        head_calls.append((h.shape[1], tokens_per_frame, token_offset))
+        return real_head_forward(h, emb, tokens_per_frame=tokens_per_frame, token_offset=token_offset)
+
+    model.sp_prepare = SPPrepare()
+    model.sp_output_gather = GatherBeforeHead()
+    monkeypatch.setattr(model.head, "forward", tracked_head_forward)
+    monkeypatch.setattr(
+        module, "get_sp_group", lambda: (_ for _ in ()).throw(AssertionError("NPU SP>1 must not query ulysses_rank"))
+    )
+
+    sp4_out = model._forward(
+        hidden_states,
+        timestep,
+        encoder_hidden_states,
+        camera_hidden_states,
+        cache=_cache(module, model, max_tokens=12),
+        start_frame=0,
+        update_cache=False,
+    )
+    sp4_projected = recorded_projected.pop()
+
+    assert order == ["gather", "head"]
+    assert head_calls == [(12, None, 0)]
+    assert sp4_projected.shape == (1, 12, expected_projected_dim)
+    torch.testing.assert_close(sp4_projected, sp1_projected, rtol=0, atol=0)
+    torch.testing.assert_close(sp4_out, sp1_out, rtol=0, atol=0)
 
 
 def test_postload_promotion_preserves_native_stage_rounding_including_partial_reload():
