@@ -10,6 +10,7 @@ to DiffusionModelRunner.
 
 from __future__ import annotations
 
+import errno
 import gc
 import multiprocessing as mp
 import os
@@ -20,7 +21,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -71,10 +72,12 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     initialize_model_parallel,
     model_parallel_is_initialized,
     validate_hccl_overlap_config,
+    warmup_device_communicators,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
+    StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
 )
@@ -659,6 +662,9 @@ class DiffusionWorker:
                 use_hsdp=parallel_config.use_hsdp,
                 hsdp_data_parallel=getattr(parallel_config, "hsdp_data_parallel", False),
             )
+            if current_omni_platform.eager_device_communicator_init():
+                # Lazy communicator creation mid-request hung CFG-parallel runs; see the helper.
+                warmup_device_communicators()
             _setup_diffusion_worker_proc_title_and_log_prefix(
                 enable_ep=parallel_config.enable_expert_parallel,
                 use_hsdp=parallel_config.use_hsdp,
@@ -2085,6 +2091,9 @@ class CustomPipelineWorkerExtension:
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
+    _video_shm: StreamingVideoSHM | None = None
+    _chunk_video_shm: StreamingVideoSHM | None = None
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
@@ -2123,6 +2132,7 @@ class WorkerProc:
         self._async_output_queue: queue.Queue | None = None
         self._async_output_thread: threading.Thread | None = None
         self._async_output_done = threading.Condition()
+        self._video_shm = StreamingVideoSHM() if self.od_config.step_execution else None
         self._async_output_pending = 0
         # CHUNK_READY packs share ``_async_output_pending`` so drain waits for
         # them, and use this counter so COMPUTE_DONE is enqueued only after
@@ -2231,7 +2241,10 @@ class WorkerProc:
 
         # Sync path (original, or async fallback).
         try:
-            pack_diffusion_output_shm(output)
+            if self._video_shm is None:
+                pack_diffusion_output_shm(output)
+            else:
+                pack_diffusion_output_shm(output, video_shm=self._video_shm)
         except (TypeError, ValueError):
             raise
         except Exception as e:
@@ -2239,7 +2252,7 @@ class WorkerProc:
             # pack is failure-atomic and does not mutate it), so enqueueing it
             # would ship a broken payload. Re-raise memory/packing failures here
             # instead of swallowing them for typed media.
-            if payload_carries_typed_media(output):
+            if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or payload_carries_typed_media(output):
                 raise
             if hasattr(output, "output"):
                 logger.warning("SHM pack failed for model output: %s", e)
@@ -2251,6 +2264,11 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
+        with closing(StreamingVideoSHM()) as video_shm:
+            self._chunk_video_shm = video_shm
+            self._process_async_outputs(video_shm)
+
+    def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
         # init_device() already selected the worker's device. gpu_id is the
         # worker rank, which need not be the device index on every platform.
         # Platforms whose get_torch_device() omits the index (e.g. TPU) use
@@ -2259,7 +2277,7 @@ class WorkerProc:
         if device.index is None and device.type != "cpu":
             device = torch.device(device.type, torch.accelerator.current_device_index())
         d2h_stream = torch.Stream(device=device)
-        transport_options = {}
+        transport_options: dict[str, Any] = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
         output_queue = self._async_output_queue
@@ -2274,7 +2292,12 @@ class WorkerProc:
                 # writing the output tensors before the side stream reads.
                 if job.gpu_event is not None:
                     d2h_stream.wait_event(job.gpu_event)
-                pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
+                if job.kind == AsyncOutputKind.CHUNK_READY:
+                    pack_diffusion_output_shm(
+                        job.output, d2h_stream=d2h_stream, video_shm=video_shm, **transport_options
+                    )
+                else:
+                    pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
                 if (
                     job.output is not None
@@ -2399,6 +2422,9 @@ class WorkerProc:
                 )
                 raise SystemExit("Request chunk outputs did not drain; refusing to reuse the Worker") from forward_error
 
+            if self._chunk_video_shm is not None:
+                self._chunk_video_shm.discard()
+
     def drain_async_outputs(self, timeout: float | None = None) -> bool:
         """Block until background D2H/SHM packing has no work left.
 
@@ -2425,6 +2451,11 @@ class WorkerProc:
         """Stop background work and release worker-owned IPC resources."""
         self._running = False
 
+        if self._video_shm is not None:
+            try:
+                self._video_shm.close()
+            except Exception:
+                logger.warning("Worker %d: Failed to close streaming video SHM", self.gpu_id, exc_info=True)
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:
@@ -2525,9 +2556,17 @@ class WorkerProc:
                 raise TimeoutError("Diffusion async outputs did not drain before pause")
             if method in _MEMORY_RELEASING_METHODS:
                 self.drain_async_outputs()
+            if method == "release_step_requests" and self._video_shm is not None:
+                self._video_shm.discard()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
+            if self._video_shm is not None and isinstance(result, BatchRunnerOutput):
+                steps = result.runner_outputs
+                if not steps or any(step.finished and step.result is None for step in steps):
+                    self._video_shm.discard()
         except Exception as e:
+            if method == "execute_stepwise" and self._video_shm is not None:
+                self._video_shm.discard()
             logger.error(f"Error executing RPC: {e}", exc_info=True)
             status.update(
                 {

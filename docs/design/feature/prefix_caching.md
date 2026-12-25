@@ -289,7 +289,7 @@ Which stages may set `enable_prefix_caching: true`:
 | Speculative decoding on the stage | refused at kv-cache init | Under async scheduling vLLM keeps `num_computed_tokens_cpu` optimistic (all drafts accepted) during the forward and corrects it afterwards; `step_slots_cpu` would mirror rows at the wrong slots. Not verified; refused as a whole. |
 | `prefix_match_unit` smaller than `block_size` | refused at kv-cache init | Sub-block hits make `num_computed_tokens` unaligned; the hit registry only mirrors whole blocks. |
 | Hybrid / sliding-window / multi-group kv cache (e.g. a talker with `attention_type: sliding_recompute`) | refused at kv-cache init | The cache mirrors exactly one full-attention block table. |
-| Attention backend whose kernel block size differs from `--block-size` (FlashInfer / FlashMLA / CutlassMLA with a block size they do not list natively), or decode context parallel | refused at first step (`FullAttentionGroupView`) | `step_slots_cpu` computes `table[req, pos // block_size] * block_size + pos % block_size` over allocator block ids; hybrid kernel blocks and DCP token striping change that row layout. FlashAttention / Triton accept any multiple of 16 and never split blocks. |
+| Attention backend whose allocator block size differs from `--block-size`, or decode context parallel | refused at kv-cache init (`check_mrv2_prefix_cache_layout`) | `MRv2FullAttentionGroupView.step_slots_cpu` computes `blocks[pos // block_size] * block_size + pos % block_size` over allocator block ids; DCP token striping and mismatched block sizes change that row layout. |
 | Codec decoder / Code2Wav stages (Qwen3-Omni stage 2, Qwen3-TTS stage 1) | keep `false` | Nothing downstream consumes their hidden states; the cache would only add device→host copies. Not validated. |
 | Diffusion stages | n/a | No vLLM KV cache to mirror. |
 
@@ -398,7 +398,7 @@ depth is raised to `2 * max_concurrent_batches + 1` to cover outputs still in
 flight.
 
 All of this lives in `MRv2PrefixCacheMixin`
-(`vllm_omni/worker_v2/prefix_cache.py`), which takes the cache lifecycle
+(`vllm_omni/worker/prefix_cache.py`), which takes the cache lifecycle
 through the runner's `load_model` / `initialize_kv_cache` / `shutdown`
 chain. The runners only call `_prefix_cache_step_begin` before retiring
 finished requests, `_prefix_cache_save_mrv2` after postprocess, and
@@ -506,8 +506,8 @@ non-positive-span no-op contract). A negative count for a `STARTED` prefix
 hit raises before manager prefetch; write layouts still reject negative
 counts supplied independently. Runner initialization creates manager,
 adapter and view together; a partial unit fails before the forward.
-Shutdown stops the manager and clears the adapter, view, step snapshot and
-staged config together, releasing the view's reference to the input batch.
+Shutdown stops the manager and clears the adapter, view and step snapshot
+together.
 
 Each step id is consumed exactly once. `req_ids` must be a subset of the save
 snapshot. At most `staging_depth` unused step ids may exist at once: every
@@ -524,9 +524,9 @@ to CPU at `save_outputs` so the builder never reads live CUDA-graph
 buffers. See
 [Async Omni Output Materialization](omni_async_output_materialization.md).
 
-The cache is constructed only on the last pipeline-parallel rank
-(`_ensure_omni_prefix_cache`). Other ranks skip it: they never call
-`save_outputs`, so a hit table there would resolve to absent slots.
+The runner calls `_build_omni_prefix_cache` during KV-cache initialization.
+Only the last pipeline-parallel rank constructs the cache. Other ranks never
+call `save_outputs`, so a hit table there would resolve to absent slots.
 
 Threads, locks, and what each may block on:
 
@@ -547,6 +547,6 @@ Threads, locks, and what each may block on:
 
 - `vllm_omni/core/prefix_cache/`
 - `vllm_omni/core/prefix_cache/runner_mixin.py` (shared cache lifecycle)
-- `vllm_omni/worker_v2/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
+- `vllm_omni/worker/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
 - `tests/core/test_prefix_cache.py`, `tests/core/test_prefix_cache_block_ledger.py`
 - [Async Omni Output Materialization](omni_async_output_materialization.md)
