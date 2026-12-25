@@ -7,6 +7,8 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable
+from copy import copy
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
@@ -33,6 +35,52 @@ QKVFusionPolicy = Literal["off", "auto", "requantize"]
 QKVLayout = Literal["split", "packed"]
 _QKV = ("to_q", "to_k", "to_v")
 _CHECKPOINT_PROJECTIONS = {*_QKV, "add_q_proj", "add_k_proj", "add_v_proj"}
+
+
+@dataclass(frozen=True)
+class NPUPackedQKV:
+    """A per-projection override. None for config means dense, not 'inherit'."""
+
+    config: QuantizationConfig | None
+    eagle: Callable | None
+
+
+QKVSpec = QKVLayout | NPUPackedQKV
+
+
+def _online_npu_qkv(
+    leaf: QuantizationConfig, names: list[str], packed: str, eagle: Callable | None, *, allow_mx: bool
+) -> tuple[QKVSpec, str]:
+    from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    if type(leaf) is DiffusionInt8Config:
+        if leaf.is_checkpoint_int8_serialized or leaf.activation_scheme != "dynamic":
+            return "split", "not online dynamic INT8"
+    elif type(leaf) is DiffusionMXFP8Config:
+        if leaf.is_checkpoint_mxfp8_serialized or not allow_mx:
+            return "split", "online MXFP8 unavailable"
+    else:
+        return "split", "unsupported NPU recipe"
+
+    def ignored(name: str) -> bool:
+        options = {}
+        if hasattr(leaf, "ignored_layers_match_mode"):
+            options["match_mode"] = leaf.ignored_layers_match_mode
+        return is_layer_skipped(prefix=name, ignored_layers=leaf.ignored_layers, fused_mapping={}, **options)
+
+    skips = [ignored(name) for name in names]
+    if all(skips):
+        return NPUPackedQKV(None, eagle), "all QKV excluded"
+    if any(skips) or ignored(packed):
+        return "split", "incompatible QKV exclusions"
+
+    local = copy(leaf)
+    local.ignored_layers = list(leaf.ignored_layers)
+    local.packed_modules_mapping = {**(leaf.packed_modules_mapping or {}), "to_qkv": list(_QKV)}
+    return NPUPackedQKV(local, eagle), type(leaf).__name__
 
 
 def read_qkv_scales(files: Iterable[str], remap: Callable[[str], str | None]) -> dict[str, float]:
@@ -71,7 +119,17 @@ def _quant_recipe(config: ModelOptQuantConfigBase, prefix: str) -> tuple[bool, s
 class Cosmos3QKVLayoutResolver:
     """One resolver per transformer load, shared by both pathways."""
 
-    def __init__(self, policy: QKVFusionPolicy, dtype: torch.dtype, read_scales: Callable[[], dict[str, float]]):
+    def __init__(
+        self,
+        policy: QKVFusionPolicy,
+        dtype: torch.dtype,
+        read_scales: Callable[[], dict[str, float]],
+        *,
+        npu_device: str | None = None,
+        eagle: Callable | None = None,
+    ):
+        self.npu_device = npu_device
+        self.eagle = eagle
         self.policy = policy
         self.dtype = dtype
         self._read_scales = read_scales
@@ -81,10 +139,11 @@ class Cosmos3QKVLayoutResolver:
     def scales(self) -> dict[str, float]:
         return self._read_scales()
 
-    def __call__(self, prefix: str, quant_config: QuantizationConfig | None) -> QKVLayout:
+    def __call__(self, prefix: str, quant_config: QuantizationConfig | None) -> QKVSpec:
         prefix = prefix.removeprefix("transformer.")
         mode, reason = self._choose(prefix, quant_config)
-        self.counts[(prefix.partition(".")[0], mode, reason)] += 1
+        layout = "packed" if isinstance(mode, NPUPackedQKV) else mode
+        self.counts[(prefix.partition(".")[0], layout, reason)] += 1
         return mode
 
     def report(self) -> None:
@@ -96,7 +155,7 @@ class Cosmos3QKVLayoutResolver:
             ),
         )
 
-    def _choose(self, prefix: str, quant_config: QuantizationConfig | None) -> tuple[QKVLayout, str]:
+    def _choose(self, prefix: str, quant_config: QuantizationConfig | None) -> tuple[QKVSpec, str]:
         if self.policy == "off":
             return "split", "disabled"
         dense: tuple[QKVLayout, str] = (
@@ -107,6 +166,14 @@ class Cosmos3QKVLayoutResolver:
         leaf = resolve_component_quant_config(quant_config, packed)
         if any(resolve_component_quant_config(quant_config, name) is not leaf for name in names):
             return "split", "different component configurations"
+        if (
+            self.npu_device in ("A2", "A3", "A5")
+            and self.dtype == torch.bfloat16
+            and not isinstance(leaf, ModelOptQuantConfigBase)
+        ):
+            if leaf is None:
+                return NPUPackedQKV(None, self.eagle), "BF16"
+            return _online_npu_qkv(leaf, names, packed, self.eagle, allow_mx=self.npu_device == "A5")
         if leaf is None:
             return dense
         if not isinstance(leaf, (ModelOptMixedPrecisionConfig, ModelOptFp8Config, ModelOptNvFp4Config)):
