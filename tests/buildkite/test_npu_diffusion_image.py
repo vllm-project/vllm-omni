@@ -59,12 +59,12 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert 'start = source.index("    def _fuses_gate_norm2(")' in text
     assert "not current_platform.is_npu()\\n            and not self.preserve_input_for_cache_dit" in text
     assert "ca-certificates ffmpeg libjemalloc2" in text
-    client_extra = "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
+    client_extra = "vllm[bench] @ file:///tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl"
     client_check = "import pandas; from vllm.benchmarks.datasets import CustomDataset"
     assert text.index(client_extra) < text.index(client_check)
     checkout = text.index("COPY --from=vllm-omni . /opt/vllm-omni")
     package_metadata = text.index("COPY --from=vllm-omni /pyproject.toml")
-    assert text.index("--size 61141401") < text.index("--size 78561625") < package_metadata
+    assert text.index("--size 61141401") < text.index("--size 82838224") < package_metadata
     assert package_metadata < text.index(client_check) < checkout
     assert checkout < text.index("--no-deps --force-reinstall -e /opt/vllm-omni")
     broken = text.replace("import sglang.multimodal_gen", "import sglang.srt")

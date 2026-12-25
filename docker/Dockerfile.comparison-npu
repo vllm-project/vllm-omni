@@ -10,8 +10,8 @@ WORKDIR /
 # speech tokenizer, and video_frontend import them there. onnxruntime is
 # already in the NPU manifest; it is not the onnx package.
 # The client venv is isolated, as in Dockerfile.other. GPU installs the PyPI
-# CUDA wheel `vllm==0.34.0` there. That wheel does not run on this CANN image.
-# The same 0.34.0 release publishes an aarch64 CPU wheel whose console script
+# CUDA wheel `vllm==0.35.0` there. That wheel does not run on this CANN image.
+# The same 0.35.0 release publishes an aarch64 CPU wheel whose console script
 # is still `vllm` (`vllm.entrypoints.cli.main:main`), and that script delegates
 # `vllm bench serve --omni` to vllm-omni. Its published filename is
 # manylinux_2_39, which pip rejects on this glibc 2.35 base. The wheel's own
@@ -46,8 +46,8 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
 COPY --from=vllm-omni /pyproject.toml /setup.py /README.md /opt/vllm-omni/
 COPY --from=vllm-omni /requirements/ /opt/vllm-omni/requirements/
 RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
-    echo "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d  /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
-    && cp /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
+    echo "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86  /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
+    && cp /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl \
     && mkdir -p /opt/vllm-omni/vllm_omni \
     && python -m venv "${VLLM_OMNI_VENV}" \
     && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps \
@@ -56,7 +56,7 @@ RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
     && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         "torch==2.14.0+cpu" \
-        /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
+        /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl \
         -e /opt/vllm-omni \
         "pytest==9.1.0" \
         watchfiles \
@@ -71,7 +71,7 @@ RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
         --index-url https://download.pytorch.org/whl/cpu \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
-    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
+    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
 
 RUN "${VLLM_OMNI_VENV}/bin/python" -m pip install "datasets==3.3.0" \
     && "${VLLM_OMNI_VENV}/bin/python" -c "import av; from datasets import load_dataset"

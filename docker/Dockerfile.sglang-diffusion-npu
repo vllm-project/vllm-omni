@@ -19,10 +19,10 @@ RUN python3 /tmp/resume_download.py \
         --sha256 20232fdd9d9c0a8e5e319096093e14cd543f414b800321beb5a30d202b187e9d \
         --size 61141401
 RUN python /tmp/resume_download.py \
-        --url https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
-        --output /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
-        --sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d \
-        --size 78561625
+        --url https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --output /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --sha256 a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86 \
+        --size 82838224
 
 FROM scratch AS release-artifacts
 COPY --from=fetch-release-files /artifacts/ /artifacts/
@@ -86,8 +86,8 @@ RUN command -v sglang >/dev/null \
        fi
 
 # The client venv is isolated, as in docker/Dockerfile.comparison-npu. GPU
-# installs the PyPI CUDA wheel `vllm==0.34.0` there. That wheel does not run
-# on this CANN image. The same 0.34.0 release publishes an aarch64 CPU wheel
+# installs the PyPI CUDA wheel `vllm==0.35.0` there. That wheel does not run
+# on this CANN image. The same 0.35.0 release publishes an aarch64 CPU wheel
 # whose console script is still `vllm` (`vllm.entrypoints.cli.main:main`),
 # and that script delegates `vllm bench serve --omni` to vllm-omni. Its
 # published filename is manylinux_2_39, which pip rejects on this glibc 2.35
@@ -140,8 +140,8 @@ RUN python3 -m pip install --no-deps \
 RUN python3 -m pip install --no-deps modelscope==1.35.3 \
     && python3 -c "import importlib.metadata; importlib.metadata.version('modelscope')"
 RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
-    echo "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d  /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
-    && cp /artifacts/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
+    echo "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86  /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
+    && cp /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
 
 COPY --from=vllm-omni /pyproject.toml /setup.py /README.md /opt/vllm-omni/
 COPY --from=vllm-omni /requirements/ /opt/vllm-omni/requirements/
@@ -153,7 +153,7 @@ RUN mkdir -p /opt/vllm-omni/vllm_omni \
     && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         "torch==2.14.0+cpu" \
-        "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl" \
+        "vllm[bench] @ file:///tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl" \
         -e /opt/vllm-omni \
         "pytest==9.1.0" \
         watchfiles \
@@ -169,7 +169,7 @@ RUN mkdir -p /opt/vllm-omni/vllm_omni \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
     && "${VLLM_OMNI_VENV}/bin/python" -c "import pandas; from vllm.benchmarks.datasets import CustomDataset" \
-    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
+    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
 COPY --from=vllm-omni . /opt/vllm-omni
 RUN VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
     "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e /opt/vllm-omni \

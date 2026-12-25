@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from importlib import metadata
 from pathlib import Path
 
@@ -60,7 +61,43 @@ def output(*args: str) -> str:
 
 
 def run(*args: str) -> None:
-    subprocess.run(args, check=True)
+    if args[0] != "buildctl":
+        subprocess.run(args, check=True)
+        return
+
+    # Keep build progress visible. Only the final push error can trigger a retry,
+    # even if a cache upload or an earlier Dockerfile step logged network errors.
+    metadata_file = Path(args[args.index("--metadata-file") + 1])
+    for delay in (0, 10, 30):
+        if delay:
+            if "--export-cache" in args:
+                index = args.index("--export-cache")
+                args = args[:index] + args[index + 2 :]
+            print(f"Retrying SWR image push in {delay}s without cache export", file=sys.stderr, flush=True)
+            time.sleep(delay)
+            metadata_file.unlink(missing_ok=True)
+
+        push_error = ""
+        with subprocess.Popen(args, stderr=subprocess.PIPE, text=True, errors="replace") as process:
+            assert process.stderr is not None
+            for line in process.stderr:
+                print(line, end="", file=sys.stderr, flush=True)
+                if line.startswith("error: failed to solve: "):
+                    push_error = line.removeprefix("error: failed to solve: ").lower()
+            status = process.wait()
+        if status == 0:
+            return
+        if not push_error.startswith(f"failed to push {IMAGE}:") or not any(
+            reason in push_error
+            for reason in (
+                "invalid digest",
+                "use of closed network connection",
+                "connection reset by peer",
+                "i/o timeout",
+            )
+        ):
+            break
+    raise subprocess.CalledProcessError(status, args)
 
 
 def upload(name: str, data: dict) -> None:

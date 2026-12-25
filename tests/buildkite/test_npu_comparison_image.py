@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -34,6 +36,64 @@ def builder():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        ["unknown: Invalid digest", None],
+        ["use of closed network connection", "unknown: Invalid digest", None],
+        ["unknown: Invalid digest"] * 3,
+        ["unauthorized: authentication required"],
+        ["build failed"],
+        [None],
+    ],
+)
+def test_buildctl_push_retry(builder, tmp_path, monkeypatch, errors, capsys):
+    tag = f"{builder.IMAGE}:a3-build-id"
+    result = tmp_path / "buildkit.json"
+    cache = f"type=registry,ref={builder.IMAGE}:{builder.CACHE_TAG}"
+    args = (
+        "buildctl",
+        "build",
+        "--import-cache",
+        cache,
+        "--export-cache",
+        f"{cache},mode=max,ignore-error=true",
+        "--output",
+        f"type=image,name={tag},push=true",
+        "--metadata-file",
+        str(result),
+    )
+    commands = []
+    sleeps = []
+
+    def start(command, **kwargs):
+        assert not result.exists()
+        error = errors[len(commands)]
+        commands.append(tuple(command))
+        result.write_text("stale" if error else DIGEST)
+        if error == "build failed":
+            message = 'process "vllm bench serve --omni --help" did not complete successfully: exit code: 1'
+        else:
+            message = f"failed to push {tag}: {error}"
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.stderr = io.StringIO(f"error: failed to solve: {message}\n" if error else "done\n")
+        process.wait.return_value = int(error is not None)
+        return process
+
+    monkeypatch.setattr(builder.subprocess, "Popen", start)
+    monkeypatch.setattr(builder.time, "sleep", sleeps.append)
+    if errors[-1]:
+        with pytest.raises(subprocess.CalledProcessError):
+            builder.run(*args)
+    else:
+        builder.run(*args)
+        assert result.read_text() == DIGEST
+    assert commands == [args] + [args[:4] + args[6:]] * (len(errors) - 1)
+    assert sleeps == [10, 30][: len(errors) - 1]
+    assert ("failed to solve" if errors[0] else "done") in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -199,8 +259,8 @@ def test_append_layer_installs_formal_client_packages():
     assert "audioread>=3.1.0" in server_block
     assert 'python -c "import audioread"' in server_block
     assert "audioread" not in client_block
-    official = "vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
-    renamed = "vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
+    official = "vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
+    renamed = "vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl"
     venv_create = text.index('python -m venv "${VLLM_OMNI_VENV}"')
     server_pip = text[server_install : text.index("COPY --from=vllm-omni")]
     assert "vllm" not in server_pip
@@ -211,7 +271,7 @@ def test_append_layer_installs_formal_client_packages():
     checkout_copy = text.index("COPY --from=vllm-omni . /opt/vllm-omni")
     assert text.index("--mount=from=release-files") < client_install < checkout_copy
     assert checkout_copy < text.index("--no-deps --force-reinstall -e /opt/vllm-omni") < installed
-    assert "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
+    assert "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86" in text
     assert text.index(official) < text.index(rename) < client_install
     assert f"/tmp/{renamed}" in client_block
     assert "github.com/vllm-project/vllm/releases" not in client_block
@@ -495,5 +555,5 @@ def test_generated_npu_recipe_verifies_the_mirrored_cpu_wheel(builder):
     text = builder.assemble_dockerfile(b"ARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\n").decode()
     assert "--mount=from=release-files" in text
     assert "sha256sum -c -" in text
-    assert "2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
+    assert "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86" in text
     assert "urlretrieve" not in text
