@@ -46,16 +46,14 @@ class MindIESDExpertMethod(QuantizeMethodBase):
             self.kernel_config = QuantConfig(quant_algo=algorithm)
 
     def create_weights(self, layer, hidden, width, dtype):
-        first_width = 2 * width if layer.is_gated else width
-        for name, k, n in (("w13", hidden, first_width), ("w2", width, hidden)):
+        for name, k, n in (("w13", hidden, 2 * width), ("w2", width, hidden)):
             weight_dtype = dtype
             scale = None
             if self.mode == "mxfp8":
-                alignment = 64 if layer.is_gated or self.offline else 32
-                if k % alignment:
-                    raise ValueError(f"MindIE-SD MXFP8 requires input shards divisible by {alignment}, got {k}")
+                if k % 64:
+                    raise ValueError(f"MindIE-SD MXFP8 requires input shards divisible by 64, got {k}")
                 weight_dtype = torch.float8_e4m3fn
-                scale = torch.empty(layer.local_experts, (k + 63) // 64, n, 2, dtype=torch.uint8)
+                scale = torch.empty(layer.local_experts, k // 64, n, 2, dtype=torch.uint8)
             elif self.mode == "int8":
                 weight_dtype = torch.int8
                 scale = torch.empty(layer.local_experts, n, dtype=torch.float32 if name == "w13" else dtype)
@@ -72,8 +70,10 @@ class MindIESDExpertMethod(QuantizeMethodBase):
                 layer.register_buffer(name + "_weight_scale", scale)
 
     def process_weights_after_loading(self, layer):
-        if self.offline and len(layer.loaded_offline_shards) != (6 if layer.is_gated else 4) * layer.local_experts:
-            raise ValueError("Incomplete offline MindIE-SD MoE checkpoint: each expert needs all weights and scales")
+        if self.offline and len(layer.loaded_offline_shards) != 6 * layer.local_experts:
+            raise ValueError(
+                "Incomplete offline MindIE-SD MoE checkpoint: each expert needs W1/W2/W3 weights and scales"
+            )
         if self.mode == "int8" and not layer.packed_nz:
             import torch_npu
 
@@ -118,9 +118,8 @@ class MindIESDExpertMethod(QuantizeMethodBase):
 class MindIESDRoutedExperts(nn.Module):
     """Own local expert parameters at the paths used by diffusion checkpoint loaders."""
 
-    def __init__(self, num_experts, hidden, intermediate, tp_group, ep_group, method, dtype, *, is_gated=True):
+    def __init__(self, num_experts, hidden, intermediate, tp_group, ep_group, method, dtype):
         super().__init__()
-        self.is_gated = is_gated
         self.tp_size = tp_group.world_size if tp_group else 1
         self.tp_rank = tp_group.rank_in_group if tp_group else 0
         ep_size = ep_group.world_size if ep_group else 1
@@ -140,7 +139,7 @@ class MindIESDRoutedExperts(nn.Module):
         expert = expert_id - self.first_expert
         if not 0 <= expert < self.local_experts:
             return False if return_success else None
-        if shard_id not in ("w1", "w2", "w3") or (not self.is_gated and shard_id == "w3"):
+        if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"Unknown expert projection {shard_id}")
         down = shard_id == "w2"
         weight = self.w2_weight if down else self.w13_weight
@@ -228,10 +227,18 @@ class MindIESDFusedMoE(nn.Module):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         act = MoEActivation.from_str(activation)
-        if act not in (MoEActivation.SILU, MoEActivation.GELU_NO_MUL):
-            raise ValueError(f"Unsupported MindIE-SD MoE activation: {activation}")
-        self.activation_options = {}
-        if act == MoEActivation.GELU_NO_MUL:
+        self.local_weights = local_weights
+        self.num_experts = num_experts
+        self.top_k = top_k
+        if local_weights is not None:
+            if act != MoEActivation.GELU_NO_MUL:
+                raise ValueError("Local FC1/FC2 weights require activation='gelu_no_mul'")
+            if quant_config is not None or enable_eplb or num_redundant_experts or routed_scaling_factor != 1.0:
+                raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
+            if reduce_results or shared_experts is not None or custom_routing_function is not None:
+                raise ValueError("Pre-routed local experts require external routing and output reduction")
+            if hasattr(local_weights.up, "scale") != hasattr(local_weights.down, "scale"):
+                raise ValueError("Both local expert projections must use the same precision")
             try:
                 from mindiesd import fused_moe
             except ImportError as exc:
@@ -239,21 +246,10 @@ class MindIESDFusedMoE(nn.Module):
 
             if "activation" not in inspect.signature(fused_moe).parameters:
                 raise RuntimeError("Install MindIE-SD with non-gated GELU support (!1108 or newer)")
-            self.activation_options = {"activation": "gelu", "use_fused_op": False}
-        self.local_weights = local_weights
-        self.num_experts = num_experts
-        self.top_k = top_k
-        if local_weights is not None:
-            if quant_config is not None or enable_eplb or num_redundant_experts or routed_scaling_factor != 1.0:
-                raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
-            if reduce_results or shared_experts is not None or custom_routing_function is not None:
-                raise ValueError("Pre-routed local experts require external routing and output reduction")
-            if act.is_gated:
-                raise ValueError("Local FC1/FC2 weights require a non-gated activation")
-            if hasattr(local_weights.up, "scale") != hasattr(local_weights.down, "scale"):
-                raise ValueError("Both local expert projections must use the same precision")
             self.local_method = MindIESDExpertMethod("mxfp8" if hasattr(local_weights.up, "scale") else None, prefix)
             return
+        if act != MoEActivation.SILU:
+            raise ValueError(f"MindIE-SD MoE requires activation='silu' without local_weights, got {activation!r}")
         parallel = get_current_vllm_config().parallel_config
         if enable_eplb or parallel.enable_eplb or num_redundant_experts:
             raise ValueError("MindIE-SD diffusion MoE requires fixed expert placement; select vllm_ascend for EPLB")
@@ -295,7 +291,6 @@ class MindIESDFusedMoE(nn.Module):
             self.ep,
             method,
             params_dtype or torch.get_default_dtype(),
-            is_gated=act.is_gated,
         )
 
     @staticmethod
@@ -321,7 +316,8 @@ class MindIESDFusedMoE(nn.Module):
             inputs_sharded=False,
             dispatcher_type="static",
             reduce_routed_out=False,
-            **self.activation_options,
+            activation="gelu",
+            use_fused_op=False,
         )
 
     def forward(
@@ -400,7 +396,6 @@ class MindIESDFusedMoE(nn.Module):
             renormalize=self.renormalize,
             custom_routing_function=self.route,
             routed_scaling_factor=self.routed_scaling_factor,
-            **self.activation_options,
         )
         if self.shared_experts is not None:
             shared = self.shared_experts(hidden_states)

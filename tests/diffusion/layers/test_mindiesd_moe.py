@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_omni.diffusion.distributed import parallel_state
+from vllm_omni.diffusion.layers.fused_moe import LocalExpertWeights
 from vllm_omni.platforms.npu.layers.moe import mindiesd_moe
 from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import (
     MindIESDExpertMethod,
@@ -126,43 +127,24 @@ def test_sp_layout_keeps_batch_order_and_replicated_prefix(ep):
     assert calls == ([(2, False), (6, True)] if ep else [(6, False)])
 
 
-@pytest.mark.parametrize("activation", ["silu", "gelu_no_mul"])
-def test_activation_controls_projection_count_and_kernel(monkeypatch, activation):
-    parallel = SimpleNamespace(enable_eplb=False, enable_expert_parallel=False)
-    monkeypatch.setattr(mindiesd_moe, "get_current_vllm_config", lambda: SimpleNamespace(parallel_config=parallel))
-    monkeypatch.setattr(mindiesd_moe, "get_tp_group", lambda: None)
-    calls = []
+def test_gelu_no_mul_requires_local_weights():
+    with pytest.raises(ValueError, match="without local_weights"):
+        MindIESDFusedMoE(
+            prefix="experts", num_experts=2, top_k=1, hidden_size=4, intermediate_size=8, activation="gelu_no_mul"
+        )
 
-    def fused_moe(*, activation=None, **kwargs):
-        calls.append((activation, kwargs))
-        return kwargs["hidden_states"]
 
-    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_moe=fused_moe))
-    runner = MindIESDFusedMoE(
-        prefix="experts", num_experts=2, top_k=1, hidden_size=4, intermediate_size=8, activation=activation
+def test_local_weights_reject_gated_activation():
+    local = LocalExpertWeights(
+        torch.nn.Identity(), torch.nn.Identity(), Mock(spec=torch.distributed.ProcessGroup), False
     )
-    layer = runner.routed_experts
-    gated = activation == "silu"
-    assert layer.w13_weight.shape == (2, 16 if gated else 8, 4)
-    weight = torch.arange(32).reshape(8, 4).float()
-    layer.weight_loader(layer.w13_weight, weight, "weight", shard_id="w1", expert_id=0)
-    torch.testing.assert_close(layer.w13_weight[0, :8], weight)
-    if not gated:
-        with pytest.raises(ValueError, match="w3"):
-            layer.weight_loader(layer.w13_weight, weight, "weight", shard_id="w3", expert_id=0)
-    runner(torch.ones(1, 4), torch.zeros(1, 2))
-    name, kwargs = calls[0]
-    assert name == (None if gated else "gelu")
-    assert kwargs.get("use_fused_op", True) is gated
-    assert kwargs["w13_weight"].shape == (2, 4, 16 if gated else 8)
-
-
-def test_online_non_gated_mxfp8_handles_480_local_width():
-    method = MindIESDExpertMethod(None, "")
-    method.mode = "mxfp8"
-    tp = SimpleNamespace(world_size=4, rank_in_group=0)
-    layer = MindIESDRoutedExperts(2, 64, 1920, tp, None, method, torch.bfloat16, is_gated=False)
-    assert layer.w2_weight.shape == (2, 64, 480)
-    assert layer.w2_weight_scale.shape == (2, 8, 64, 2)
-    with pytest.raises(ValueError, match="divisible by 64"):
-        MindIESDRoutedExperts(2, 64, 1920, tp, None, method, torch.bfloat16)
+    with pytest.raises(ValueError, match="require activation='gelu_no_mul'"):
+        MindIESDFusedMoE(
+            prefix="experts",
+            num_experts=2,
+            top_k=1,
+            hidden_size=4,
+            intermediate_size=8,
+            local_weights=local,
+            reduce_results=False,
+        )
