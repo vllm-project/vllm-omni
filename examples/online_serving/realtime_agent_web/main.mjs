@@ -21,6 +21,7 @@ const OUTCOMES = {
   hit: (row) => `clicked the ${row.colour} square`,
   empty: () => 'clicked, but no square was there',
   stale: () => 'click not applied, the squares had moved',
+  replaced: () => 'click not applied, a newer answer had started',
   speaking: () => 'click not applied, you were speaking',
   finished: () => 'click not applied, your request was finished',
   waiting: () => 'click not applied, the model had chosen to wait',

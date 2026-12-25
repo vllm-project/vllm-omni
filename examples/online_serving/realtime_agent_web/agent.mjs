@@ -47,6 +47,7 @@ export const TOOLS = [CLICK_TOOL, WAIT_TOOL];
 const RESULTS = {
   empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
   stale: 'Not applied: the screen changed before this click.',
+  replaced: 'Not applied: a newer answer has started.',
   speaking: 'Not applied: the user is speaking.',
   finished: 'Not applied: the request of the user is finished.',
   waiting: 'Not applied: you called wait.',
@@ -96,6 +97,8 @@ export class Agent {
   #replay = null;
   #admitted = { layout: null };
   #seen = { layout: null };
+  #response;
+  #responses = new Map();
 
   constructor({ model, screen, send, screenshot, note, end, restart, help = true }) {
     Object.assign(this, { model, screen, send, screenshot, note, end, restart });
@@ -141,7 +144,7 @@ export class Agent {
 
   handle(event) {
     if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-      this.#call(event.item);
+      this.#call(event.item, event.response_id);
     } else if (this.active) {
       this.#follow(event);
     }
@@ -177,6 +180,8 @@ export class Agent {
         this.#busy = true;
         this.#called = false;
         this.#seen = this.#admitted;
+        this.#response = event.response?.id;
+        this.#responses.set(this.#response, this.#admitted.screenshot);
         this.note('response_started', { ...this.#seen });
         break;
       case 'response.output_item.done':
@@ -195,9 +200,10 @@ export class Agent {
     }
   }
 
-  #call(item) {
+  #call(item, response = this.#response) {
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
+    if (response !== this.#response) return this.#replaced(item, this.#responses.get(response));
     if (item.name === 'wait') {
       this.#waited = true;
       this.note('wait', { call_id: item.call_id, ...this.#seen });
@@ -225,6 +231,13 @@ export class Agent {
     } else if (!['stale', 'speaking'].includes(outcome)) this.#fruitless += 1;
     this.#help?.called(outcome, item.arguments);
     this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
+  }
+
+  /** A call of an earlier response that arrives after the next one has started. */
+  #replaced(item, screenshot) {
+    const kind = item.name === 'wait' ? 'wait' : 'click';
+    this.note(kind, { by: 'model', outcome: 'replaced', call_id: item.call_id, layout: null, screenshot });
+    this.#answer(item, RESULTS.replaced);
   }
 
   #answer(item, output) {

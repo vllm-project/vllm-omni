@@ -88,15 +88,18 @@ The answer comes from the model too, so it can be wrong. If it takes "a few" for
 too long. Say "stop" or press **Stop** then.
 
 To see what the model does alone, turn off **Help the model to end and to go on** before you press **Start**. The page
-then asks nothing about your request and never opens a new conversation by itself, so the model alone decides when to
-end. It is still told how many squares it has clicked. The `session_ready` row of the trace says whether the help was on.
+then asks nothing about your request and never opens a new conversation by itself, so the model decides when to end. Three
+things stay: the page pauses after three answers in a row that hit no square, it tells the model how many squares it
+has clicked, and it reads both ways of [writing the coordinates](#which-clicks-are-applied). The `session_ready` row of
+the trace says whether the help was on.
 
 ## Which clicks are applied
 
 - **Stop** and Esc take away the model's control in the page first, and only then close the session. A click that
   arrives later is logged and not applied.
 - A click is applied only if the squares have not moved since the last screenshot the server had acknowledged when it
-  started that response. If you click a square while the model is deciding, its old click is dropped.
+  started that response. If you click a square while the model is deciding, its old click is dropped. So is a click of an
+  earlier response that arrives after the next one has started.
 - No click is applied while the server hears you speak.
 - Each call runs at most once, and its coordinates must be inside the screen. Qwen3-Omni sometimes sends both
   coordinates inside `x`, as `{"x": [350, 95]}`. The page accepts that form too.

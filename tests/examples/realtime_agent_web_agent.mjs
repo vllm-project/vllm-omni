@@ -45,13 +45,13 @@ function speak(ms) {
   agent.handle({ type: 'input_audio_buffer.speech_stopped' });
 }
 
-const created = () => agent.handle({ type: 'response.created' });
+const created = (id) => agent.handle({ type: 'response.created', response: { id } });
 const done = () => agent.handle({ type: 'response.done', response: { status: 'completed' } });
 
-function call(square, id = `call_${++calls}`) {
+function call(square, id = `call_${++calls}`, response_id = undefined) {
   const point = { x: (square.x * 1000) / WIDTH, y: (square.y * 1000) / HEIGHT };
   const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(point) };
-  agent.handle({ type: 'response.output_item.done', item });
+  agent.handle({ type: 'response.output_item.done', response_id, item });
 }
 
 test('one request keeps the model clicking: result, moved squares, new screenshot, next request', () => {
@@ -82,8 +82,8 @@ test('a miss is reported to the model before the next request', () => {
   assert.deepEqual(kinds(), ['function_call_output', 'message', 'response.create']);
 });
 
-const wait = () =>
-  agent.handle({ type: 'response.output_item.done', item: { type: 'function_call', name: 'wait', call_id: `wait_${++calls}`, arguments: '{}' } });
+const wait = (response_id) =>
+  agent.handle({ type: 'response.output_item.done', response_id, item: { type: 'function_call', name: 'wait', call_id: `wait_${++calls}`, arguments: '{}' } });
 
 for (const [order, act, applied] of [
   ['after a click', () => (call(screen.squares.blue), wait()), 'hit'],
@@ -107,6 +107,16 @@ for (const [order, act, applied] of [
     assert.equal(clicks().at(-1), 'hit');
   });
 }
+
+test('a wait of the answer before does not end the next one', () => {
+  speak();
+  created('first');
+  speak();
+  created('second');
+  wait('first');
+  call(screen.squares.blue, 'right', 'second');
+  assert.deepEqual(clicks(), ['hit']);
+});
 
 test('a request that waits for the squares does not outlive the wait tool', () => {
   speak();
@@ -307,30 +317,32 @@ test('a correction spoken while the squares move is answered from the new screen
 });
 
 for (const help of [true, false]) {
-  for (const [arrives, outcome] of [['before', 'stale'], ['during', 'speaking'], ['after', 'stale']]) {
+  for (const [arrives, outcome] of [['before', 'stale'], ['during', 'speaking'], ['after', 'stale'], ['in the answer to', 'replaced']]) {
     test(`a late click ${arrives} a correction is dropped and one click reaches the new square, ${help ? 'with' : 'without'} help`, () => {
       agent = new Agent({ ...agent, help });
       agent.start();
       admit();
       speak();
-      created();
+      created('first');
       const before = { ...screen.squares.blue };
       screen.click(screen.squares.green.x, screen.squares.green.y);
       mock.timers.tick(HOLD_MS);
       const moved = screen.layout;
-      const late = () => (call(before, 'late'), done(), mock.timers.tick(0), admit());
+      const late = () => (call(before, 'late', 'first'), done(), mock.timers.tick(0), admit());
 
       if (arrives === 'before') late();
+      if (arrives === 'in the answer to') done(), admit();
       agent.handle({ type: 'input_audio_buffer.speech_started' });
       if (arrives === 'during') late();
       agent.handle({ type: 'input_audio_buffer.speech_stopped' });
       agent.understood({ kind: 'number', times: 1 });
       if (arrives === 'after') late();
-      assert.equal(screen.layout, moved);
 
-      created();
-      call(screen.squares.red, 'right');
-      call(screen.squares.red, 'again');
+      created('second');
+      if (arrives === 'in the answer to') call(screen.squares.red, 'late', 'first');
+      assert.equal(screen.layout, moved);
+      call(screen.squares.red, 'right', 'second');
+      call(screen.squares.red, 'again', 'second');
       done();
 
       const rows = notes.filter((row) => row.kind === 'click');
