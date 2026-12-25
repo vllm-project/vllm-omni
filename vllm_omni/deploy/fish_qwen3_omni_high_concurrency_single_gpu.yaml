@@ -1,0 +1,9 @@
+# Colocate SlowAR and the DAC with the same high-concurrency streaming settings.
+base_config: fish_qwen3_omni_high_concurrency_dual_gpu.yaml
+
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.72
+  - stage_id: 1
+    devices: "0"
+    gpu_memory_utilization: 0.18
