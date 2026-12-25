@@ -64,7 +64,7 @@ dev = [
     "websockets==16.0",
     "pytest-subtests==0.15.0",
     "filelock==4.2.6",
-    "datasets==3.3.0",
+    "datasets==5.2.0",
     "mypy==1.11.1",
     "pre-commit==4.0.1",
     "openai-whisper==20250625",
