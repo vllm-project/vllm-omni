@@ -63,8 +63,8 @@ between a click call and its result.
 
 ## What belongs to the model
 
-`agent.mjs` is the loop. It hears the server, checks and applies the clicks, and writes the trace. What is special about
-one model is in a file of its own, so far only `qwen3_omni.mjs`:
+`agent.mjs` is the loop: it hears the server and asks for the next action. `steps.mjs` checks and applies the clicks. What
+is special about one model is in a file of its own, so far only `qwen3_omni.mjs`:
 
 | In the model's file | What it decides |
 | --- | --- |
@@ -73,6 +73,8 @@ one model is in a file of its own, so far only `qwen3_omni.mjs`:
 | `wantsScreenshot` | When the model gets a new screenshot. Qwen3-Omni gets one with every request, and one between two answers when the screen has changed. |
 | `screenshot` | How the screenshot is sent. |
 | `Help` | What the page does because this model often fails without it, see the next section. The loop runs without it too. |
+
+To try another model, write such a file for it and use it in `main.mjs` in place of `qwen3Omni`.
 
 ## When the clicking ends
 
@@ -105,9 +107,11 @@ The answer comes from the model too, so it can be wrong. If it takes "a few" for
 too long. Say "stop" or press **Stop** then.
 
 To see what the model does alone, turn off **Help the model to end and to go on** before you press **Start**. The page
-then asks nothing about your request and never opens a new conversation by itself, so the model alone decides when to
-end. It is still told how many squares it has clicked. The `session_ready` row of the trace says whether the help was on. In
-the order form the page then doesn't ask [whether you want to send](#when-the-model-clicks-send) either.
+then asks nothing about your request and never opens a new conversation by itself, so the model decides when to end. Three
+things stay: the page pauses after three answers in a row that hit no square, it tells the model how many squares it
+has clicked, and it reads both ways of [writing the coordinates](#which-clicks-are-applied). The `session_ready` row of
+the trace says whether the help was on. In the order form the page then doesn't ask [whether you want to
+send](#when-the-model-clicks-send) either.
 
 ## Whole plans in the order form
 
@@ -162,7 +166,8 @@ This blocks early sends in the page. It doesn't make the model better at waiting
 - **Stop** and Esc take away the model's control in the page first, and only then close the session. A click that
   arrives later is logged and not applied.
 - A click is applied only if the squares have not moved since the last screenshot the server had acknowledged when it
-  started that response. If you click a square while the model is deciding, its old click is dropped.
+  started that response. If you click a square while the model is deciding, its old click is dropped. So is a click of an
+  earlier response that arrives after the next one has started.
 - No click is applied while the server hears you speak.
 - In the order form, a step that changes nothing, such as clicking the field that is already selected, counts as a miss.
   A sent form takes no more input. After 20 steps the loop pauses until you speak again.
@@ -213,10 +218,10 @@ Then add it to `TASKS` in `main.mjs` and to the list in `index.html`. The loop i
 
 ## Plug in another model or a pair of models
 
-A model that answers on `/v1/realtime` with the page's tools needs nothing here. For anything else, such as one model
-that talks with the user and another one that plans in the background, use `Steps` in `steps.mjs`. It carries out the
-steps of a plan on the screen, cancels them and says what happened. It never asks a model itself. `Agent` in `agent.mjs`
-uses it for Qwen3-Omni, and `tests/examples/realtime_agent_web_steps.mjs` for a small pretend pair.
+A model that answers on `/v1/realtime` with the page's tools needs only [a file of its own](#what-belongs-to-the-model).
+For anything else, such as one model that talks with the user and another one that plans in the background, use `Steps`
+in `steps.mjs`. It carries out the steps of a plan on the screen, cancels them and says what happened. It never asks a
+model itself. `Agent` in `agent.mjs` uses it for Qwen3-Omni, and `tests/examples/realtime_agent_web_steps.mjs` for a small pretend pair.
 
 ```js
 const screen = new task.Screen({ onMoved: () => steps.moved() }); // carries out the next step, if one is waiting
