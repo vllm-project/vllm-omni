@@ -3457,6 +3457,7 @@ class Cosmos3OmniDiffusersPipeline(
         guidance_scale: float,
         shared_kwargs: dict,
         *,
+        prompt_lengths: tuple[int, int] | None = None,
         action_latents: torch.Tensor | None = None,
         action_velocity_mask: torch.Tensor | None = None,
         action_condition_latents: torch.Tensor | None = None,
@@ -3760,14 +3761,37 @@ class Cosmos3OmniDiffusersPipeline(
                 uncond_cache: tuple = (None, None)
                 keep_uncond_for_cache = self._cache_requires_paired_cfg()
 
+                def prepare_branch(mask: torch.Tensor, length: int) -> dict:
+                    text = self.transformer.prepare_cfg_text(
+                        mask, length, shared_kwargs["video_shape"], shared_kwargs.get("fps"), self.dtype
+                    )
+                    return dict(shared_kwargs, prepared_text=text)
+
+                cond_kwargs = uncond_kwargs = shared_kwargs
+                pending_uncond_length = None
+                if (
+                    prompt_lengths is not None
+                    and type(self.transformer) is Cosmos3VFMTransformer
+                    and not pp_active
+                    and kv_state is None
+                    and not keep_uncond_for_cache
+                    and not _cosmos3_cache_backend_active(self.od_config)
+                    and not self.transformer.attention_execution.strategy_enabled
+                    and not getattr(self.transformer, "_model_cpu_offload_enabled", False)
+                ):
+                    cond_kwargs = prepare_branch(cond_mask, prompt_lengths[0])
+                    pending_uncond_length = prompt_lengths[1]
+
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     cfg_active = _cfg_active_at(t)
-                    self._begin_cache_evaluation(
-                        ("cond", "uncond") if cfg_active or keep_uncond_for_cache else ("cond",)
-                    )
+                    run_uncond = cfg_active or keep_uncond_for_cache
+                    if run_uncond and pending_uncond_length is not None:
+                        uncond_kwargs = prepare_branch(uncond_mask, pending_uncond_length)
+                        pending_uncond_length = None
+                    self._begin_cache_evaluation(("cond", "uncond") if run_uncond else ("cond",))
 
                     if not self._kv_load_und(kv_state, is_negative=False):
                         self.transformer.cached_kv, self.transformer.cached_freqs_gen = cond_cache
@@ -3779,14 +3803,14 @@ class Cosmos3OmniDiffusersPipeline(
                         text_mask=cond_mask,
                         action_latents=action_latents,
                         sound_latents=sound_latents,
-                        shared_kwargs=shared_kwargs,
+                        shared_kwargs=cond_kwargs,
                     )
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
                     elif cond_cache[0] is None:
                         cond_cache = (self.transformer.cached_kv, self.transformer.cached_freqs_gen)
 
-                    if cfg_active or keep_uncond_for_cache:
+                    if run_uncond:
                         if not self._kv_load_und(kv_state, is_negative=True):
                             self.transformer.cached_kv, self.transformer.cached_freqs_gen = uncond_cache
                         if pp_active and uncond_cache[0] is None and not is_pipeline_last_stage():
@@ -3801,7 +3825,7 @@ class Cosmos3OmniDiffusersPipeline(
                             text_mask=uncond_mask,
                             action_latents=action_latents,
                             sound_latents=sound_latents,
-                            shared_kwargs=shared_kwargs,
+                            shared_kwargs=uncond_kwargs,
                         )
                         if kv_state is not None:
                             self._kv_capture_und(kv_state, is_negative=True)
@@ -4932,6 +4956,16 @@ class Cosmos3OmniDiffusersPipeline(
             )
 
         def _run_diffusion(start_latents):
+            prompt_lengths = None
+            if (
+                start_latents.device.type == "npu"
+                and type(self) is Cosmos3OmniDiffusersPipeline
+                and start_latents.shape[0] == 1
+                and action_latents is None
+                and sound_latents is None
+                and velocity_mask is None
+            ):
+                prompt_lengths = (cond_ids.shape[1], uncond_ids.shape[1])
             self._set_timesteps(
                 num_inference_steps,
                 device=self.device,
@@ -4947,6 +4981,7 @@ class Cosmos3OmniDiffusersPipeline(
                 uncond_mask=uncond_mask,
                 guidance_scale=guidance_scale,
                 shared_kwargs=shared_kwargs,
+                prompt_lengths=prompt_lengths,
                 action_latents=action_latents,
                 action_velocity_mask=action_velocity_mask,
                 action_condition_latents=action_condition_latents,

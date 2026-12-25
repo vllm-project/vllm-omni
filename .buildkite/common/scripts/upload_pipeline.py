@@ -58,9 +58,13 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
+from time import sleep
 from typing import Any, Literal
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 try:
     import yaml
@@ -983,19 +987,169 @@ def _comment_group_dependency(platform: str, tier: str) -> str | None:
     return None if platform == "npu" else f"upload-{tier}-pipeline"
 
 
-def _comment_job_selector(platform: str) -> str:
-    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
-        raise ValueError("comment builds require a GitHub PR conversation comment")
+def _github_webhook_payload() -> dict[str, Any]:
     webhook = subprocess.check_output(
         ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
     )
-    payload = json.loads(webhook)
+    return json.loads(webhook)
+
+
+def _comment_job_selector(platform: str, payload: dict[str, Any]) -> str:
+    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+        raise ValueError("comment builds require a GitHub PR conversation comment")
     body = payload["comment"]["body"].strip()
     command = f"/ci-{platform}"
+    if payload.get("action") == "created" and body == command:
+        return ""
     match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
     if payload.get("action") != "created" or not match:
-        raise ValueError(f"expected a new PR comment of the form {command} <step key or exact YAML label>")
+        raise ValueError(f"expected a new PR comment of the form {command} <step key|exact YAML label>")
+    if match[1] == "ready":
+        return ""
+    if match[1] in {"merge", "merge-test", "nightly", "nightly-test", "weekly", "weekly-test"}:
+        raise ValueError("only Ready supports a tier command")
     return match[1]
+
+
+def _ready_declaration(body: str, platform: str, head: str) -> str | None:
+    """Return the last standalone declaration for this platform and PR head."""
+    for line in reversed(body.splitlines()):
+        match = re.fullmatch(r"ci-(cuda|npu)[ \t]+([0-9a-fA-F]{40})[ \t]+(.+)", line.strip())
+        if match and match[1] == platform and match[2].lower() == head:
+            return match[3]
+    return None
+
+
+def _fetch_comment_page(request: Request) -> list[dict[str, Any]]:
+    retries = 0
+    while True:
+        try:
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+        except OSError as exc:
+            if retries >= 2:
+                raise
+            delay = 2**retries
+            if isinstance(exc, HTTPError):
+                if exc.code not in (408, 429) and not 500 <= exc.code < 600:
+                    raise
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if retry_after:
+                    if not retry_after.isdecimal() or int(retry_after) > 15:
+                        raise
+                    delay = max(delay, int(retry_after))
+            retries += 1
+            _log(f"GitHub declaration lookup failed ({exc}), retry {retries}/2 in {delay}s")
+            sleep(delay)
+
+
+def _iter_github_items(url: str, headers: dict[str, str]) -> Iterator[dict[str, Any]]:
+    page = 1
+    while True:
+        request = Request(f"{url}?per_page=100&page={page}", headers=headers)
+        items = _fetch_comment_page(request)
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
+
+
+def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:
+    """Find the latest Ready declaration by an allowed GitHub user for this platform and commit."""
+    if not allowed_ids:
+        return None
+
+    repository = payload["repository"]["full_name"]
+    pull_request = payload.get("pull_request") or payload["issue"]
+    number = str(pull_request["number"])
+    head = (os.environ.get("BUILDKITE_PULL_REQUEST_HEAD_COMMIT") or os.environ.get("BUILDKITE_COMMIT", "")).lower()
+    if (
+        not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+        or not re.fullmatch(r"[0-9]+", number)
+        or number != os.environ.get("BUILDKITE_PULL_REQUEST")
+        or not re.fullmatch(r"[0-9a-f]{40}", head)
+        or ("head" in pull_request and pull_request["head"]["sha"].lower() != head)
+    ):
+        raise ValueError("webhook does not match the build's PR and head commit")
+
+    headers = {"Accept": "application/vnd.github+json"}
+    if token := os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    base = f"https://api.github.com/repos/{repository}"
+    sources = (
+        (f"{base}/pulls/{number}/reviews", "submitted_at"),
+        (f"{base}/issues/{number}/comments", "created_at"),
+    )
+    latest = ""
+    selector = None
+    for url, timestamp in sources:
+        for item in _iter_github_items(url, headers):
+            if str((item.get("user") or {}).get("id")) not in allowed_ids:
+                continue
+            if timestamp == "submitted_at" and item.get("state") not in {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}:
+                continue
+            published = item.get(timestamp)
+            if not published or published < latest:
+                continue
+            if declared := _ready_declaration(item.get("body") or "", platform, head):
+                latest = published
+                selector = declared
+    return selector
+
+
+def _render_comment_ready_bootstrap(path: Path) -> str:
+    """A Ready command supplies the trigger without requiring a PR label."""
+    doc = yaml.safe_load(_load_bootstrap_steps(path))
+    keys = BOOTSTRAP_IMAGE_BUILD_KEYS | {"upload-ready-pipeline"}
+    doc["steps"] = [step for step in doc["steps"] if isinstance(step, dict) and step.get("key") in keys]
+    return yaml.safe_dump(doc, sort_keys=False, width=4096)
+
+
+def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> str:
+    selectors = [part.strip() for part in selector.split(" | ")]
+    if any(not part for part in selectors) or len(set(selectors)) != len(selectors):
+        raise ValueError("select distinct, non-empty job names separated by ' | '")
+
+    rendered = [_render_comment_job(part, bootstrap_path, required_tier=required_tier) for part in selectors]
+
+    from runtime_shard import _shard_slug
+
+    images = {}
+    jobs = []
+    job_keys = set()
+    shard_slugs = set()
+    models = []
+    for pipeline in rendered:
+        if model := pipeline.pop("comparison_model", None):
+            if model in models:
+                raise ValueError(f"multiple selectors resolve to the same comparison model: {model!r}")
+            models.append(model)
+            (image,) = pipeline["steps"]
+            images[image["key"]] = image
+            continue
+        image, job = pipeline["steps"]
+        key = job.get("key")
+        label = job.get("label") or key or "<step>"
+        if job in jobs or (key is not None and key in job_keys):
+            raise ValueError(f"multiple selectors resolve to the same job or step key: {label!r}")
+        if key is not None:
+            job_keys.add(key)
+        if job.get("parallelism", 1) > 1:
+            slug = _shard_slug(label)
+            if slug in shard_slugs:
+                raise ValueError(f"selected jobs share a shard file name: {label!r}")
+            shard_slugs.add(slug)
+        images[image["key"]] = image
+        jobs.append(job)
+
+    if models:
+        # The weekly image builder uploads these jobs after it freezes the upstream revision.
+        images["image-build-sglang-omni"]["command"] += " --only-models " + ",".join(models)
+
+    metadata = [{key: value for key, value in pipeline.items() if key != "steps"} for pipeline in rendered]
+    if any(entry != metadata[0] for entry in metadata[1:]):
+        raise ValueError("selected jobs use different pipeline settings; select them in separate comments")
+    return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
 
 
 def _comparison_step_platform(step: dict[str, Any]) -> str:
@@ -1004,35 +1158,6 @@ def _comparison_step_platform(step: dict[str, Any]) -> str:
     if '== "npu"' in condition and "== null" not in condition:
         return "npu"
     return "cuda"
-
-
-def _tier_comment_matches(platform: str, selector: str, bootstrap_path: Path) -> list[tuple[dict, Path, dict]]:
-    tiers = _comment_platform_tiers(platform)
-    prefix, separator, name = selector.partition("/")
-    if separator and prefix in tiers:
-        tiers = (prefix,)
-        selector = name
-
-    matches = []
-    for tier in tiers:
-        path = _comment_test_yaml(bootstrap_path, platform, tier)
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        group_dependency = _comment_group_dependency(platform, tier)
-        for entry in doc["steps"]:
-            if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
-                continue
-            if "group" not in entry:
-                # A standalone CUDA test can omit its usual tier uploader edge.
-                # The selected step will instead depend on the image build.
-                if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
-                    step = dict(entry)
-                    step.pop("depends_on")
-                    matches.append((doc, path, step))
-                continue
-            for step in entry.get("steps", []):
-                if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
-                    matches.append((doc, path, step))
-    return matches
 
 
 def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[dict]]:
@@ -1061,8 +1186,54 @@ def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[di
     return doc, matches
 
 
-def _render_tier_comment_job(selector: str, bootstrap_path: Path, doc: dict, path: Path, step: dict) -> str:
+def _render_comment_job(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> dict[str, Any]:
+    """Upload one command step plus its image prerequisite, independent of PR labels."""
     platform = _get_bootstrap_platform(bootstrap_path)
+    tiers = _comment_platform_tiers(platform)
+    prefix, separator, name = selector.partition("/")
+    tier_selected = bool(separator) and prefix in tiers
+    if tier_selected:
+        if required_tier is not None and prefix != required_tier:
+            raise ValueError(f"job {selector!r} must belong to the {required_tier} CI tier")
+        tiers = (prefix,)
+        selector = name
+    if required_tier is not None:
+        tiers = (required_tier,)
+
+    matches = []
+    for tier in tiers:
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        group_dependency = _comment_group_dependency(platform, tier)
+        for entry in doc["steps"]:
+            if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+                continue
+            if "group" not in entry:
+                # A standalone CUDA test can omit its usual tier uploader edge.
+                # The selected step will instead depend on the image build.
+                if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
+                    step = dict(entry)
+                    step.pop("depends_on")
+                    matches.append((doc, path, step))
+                continue
+            for step in entry.get("steps", []):
+                if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
+                    matches.append((doc, path, step))
+
+    comparison_doc: dict = {}
+    comparison_matches: list[dict] = []
+    if required_tier is None and not tier_selected:
+        comparison_doc, comparison_matches = _sglang_comment_matches(platform, selector)
+    if not matches and not comparison_matches:
+        raise ValueError(f"no {platform.upper()} PR step matches {selector!r}")
+    if len(matches) + len(comparison_matches) > 1:
+        raise ValueError(
+            f"multiple {platform.upper()} PR steps match {selector!r}; "
+            "use a unique step key or prefix the label with its tier/"
+        )
+    if comparison_matches:
+        return _render_sglang_comment_job(selector, comparison_doc, comparison_matches[0])
+    doc, path, step = matches[0]
     dependency = step.get("depends_on")
     if (
         not (step.get("command") or step.get("commands"))
@@ -1096,10 +1267,10 @@ def _render_tier_comment_job(selector: str, bootstrap_path: Path, doc: dict, pat
         raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
     job["depends_on"] = image["key"]
     selected["steps"].insert(0, image)
-    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+    return selected
 
 
-def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> str:
+def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> dict[str, Any]:
     """Upload one comparison case and the image build that case already names."""
     if not (step.get("command") or step.get("commands")) or step.get("skip") or step.get("parallelism", 1) != 1:
         raise ValueError(f"step {selector!r} cannot run as an independent comparison job")
@@ -1122,13 +1293,10 @@ def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> str:
     if expanded is None:
         raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
     if dependency == "image-build-sglang-omni":
-        model_key = next(
-            name
-            for name, key in (comparison.WEEKLY_MODEL_KEYS | comparison.OPT_IN_MODEL_KEYS).items()
-            if key == step["key"]
-        )
-        image["command"] += f" --only-models {model_key}"
-        selected = {"steps": [image]}
+        model = step["key"].removeprefix("perf-sglang-")
+        if (comparison.WEEKLY_MODEL_KEYS | comparison.OPT_IN_MODEL_KEYS).get(model) != step["key"]:
+            raise ValueError(f"unknown comparison model for {selector!r}")
+        selected: dict[str, Any] = {"steps": [image], "comparison_model": model}
     else:
         comparison._retarget_comparison_image(expanded, preset)
         if preset.startswith("h100_"):
@@ -1139,28 +1307,7 @@ def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> str:
         selected = {"steps": [image, expanded]}
     if isinstance(doc.get("env"), dict):
         selected["env"] = copy.deepcopy(doc["env"])
-    return yaml.safe_dump(selected, sort_keys=False, width=4096)
-
-
-def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
-    """Upload one command step plus its image prerequisite, independent of PR labels."""
-    platform = _get_bootstrap_platform(bootstrap_path)
-    prefix, separator, name = selector.partition("/")
-    tiers = ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
-    tier_selector = name if separator and prefix in tiers else selector
-    matches = _tier_comment_matches(platform, selector, bootstrap_path)
-    doc, sglang_matches = _sglang_comment_matches(platform, tier_selector)
-    if len(matches) + len(sglang_matches) == 0:
-        raise ValueError(f"no {platform.upper()} PR step matches {selector!r}")
-    if len(matches) + len(sglang_matches) > 1:
-        raise ValueError(
-            f"multiple {platform.upper()} PR steps match {selector!r}; "
-            "use a unique step key or prefix the label with its tier/"
-        )
-    if sglang_matches:
-        return _render_sglang_comment_job(selector, doc, sglang_matches[0])
-    source_doc, path, step = matches[0]
-    return _render_tier_comment_job(selector, bootstrap_path, source_doc, path, step)
+    return selected
 
 
 # --- CLI ---
@@ -1201,15 +1348,57 @@ def main() -> int:
 
     comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
     platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    configured_ids = os.environ.get("OMNI_CI_DECLARATION_USER_IDS", "").split(",")
+    allowed_ids = {value.strip() for value in configured_ids if value.strip().isdecimal()}
     if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
-            rendered = _render_comment_job(_comment_job_selector(_get_bootstrap_platform(path)), path)
-        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            platform = _get_bootstrap_platform(path)
+            payload = _github_webhook_payload()
+            selector = _comment_job_selector(platform, payload)
+            if selector:
+                rendered = _render_selected_comment_jobs(selector, path)
+            else:
+                declared = _declared_ready_jobs(platform, payload, allowed_ids)
+                if declared is not None:
+                    rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
+                elif resolve_ci_context_from_git().decision.is_run(platform, "l2"):
+                    rendered = _render_comment_ready_bootstrap(path)
+                else:
+                    _log(f"skip {platform} Ready for this PR diff")
+                    return 0
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+    elif (
+        allowed_ids
+        and platform_dir
+        and path.name == BOOTSTRAP_STEPS_FILENAME
+        and os.environ.get("BUILDKITE_GITHUB_EVENT") == "pull_request"
+        and os.environ.get("BUILDKITE_GITHUB_ACTION") == "labeled"
+    ):
+        try:
+            payload = _github_webhook_payload()
+            platform = _get_bootstrap_platform(path)
+            label = payload.get("label", {}).get("name")
+            labels = {entry["name"] for entry in payload.get("pull_request", {}).get("labels", [])}
+            ready_trigger = label == "ready" or (
+                "ready" in labels and label in {"cuda-test", "npu-test", "amd-test", "intel-test"}
+            )
+            selector = _declared_ready_jobs(platform, payload, allowed_ids) if ready_trigger else None
+            _log(f"{platform} label={label!r}, ready_trigger={ready_trigger}, matched={selector is not None}")
+            if selector is None:
+                rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
+            else:
+                rendered = _render_selected_comment_jobs(selector, path, required_tier="ready")
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
     elif comment_event and platform_dir:
-        _log("comment builds must select a single job through the bootstrap pipeline")
-        return 1
+        ready = _comment_test_yaml(path, _get_bootstrap_platform(path), "ready")
+        if os.environ.get("BUILDKITE_STEP_KEY") != "upload-ready-pipeline" or path != ready:
+            _log("comment builds must select jobs through the bootstrap pipeline")
+            return 1
+        rendered = _render_pipeline(path)
     else:
         rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:
