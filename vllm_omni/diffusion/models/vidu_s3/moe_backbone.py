@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import torch
 import torch.distributed as dist
@@ -16,16 +16,12 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from vllm_omni.diffusion.attention.layer import Attention
-from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
-    fused_pro_rmsnorm_grouped_rope,
-    fused_qkv_split_pro_rmsnorm_grouped_rope,
-)
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import dense_bucket_splits
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
-from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
+from .kernels.rope import RotaryPhases, apply_pro_qkv, apply_pro_rope, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
@@ -779,16 +775,7 @@ def history_parts(history: EditingHistory, pos: EditingPositions) -> tuple[list[
     values = [value for _, value in history[: pos.sink_frames]]
     if len(history) > pos.sink_frames:
         hk, hv = (torch.cat(parts) for parts in zip(*history[pos.sink_frames :]))
-        keys.append(
-            fused_pro_rmsnorm_grouped_rope(
-                hk,
-                None,
-                pos.window.cos,
-                pos.window.sin,
-                widths=pos.window.widths,
-                arith_mode="fma_fp32",
-            )
-        )
+        keys.append(apply_pro_rope(hk, pos.window, fused=True))
         values.append(hv)
     return keys, values
 
@@ -1075,7 +1062,7 @@ class MoEAttention(nn.Module):
         save_kv: bool = True,
     ):
         shape = (self.heads, 3, self.head_dim)
-        k_cache_mode = "raw_k" if save_kv else "none"
+        k_output: Literal["raw", "none"] = "raw" if save_kv else "none"
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
         video = gather_sequence(video, video_counts, self.tp_group)
@@ -1083,29 +1070,19 @@ class MoEAttention(nn.Module):
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        q, k, v, raw_k = fused_qkv_split_pro_rmsnorm_grouped_rope(
-            self.x_qkv(video),
+        q, k, v, raw_k = apply_pro_qkv(
+            self.x_qkv(video).unflatten(-1, shape),
+            pos.video,
             self.q_layernorm.weight,
             self.k_layernorm.weight,
-            pos.video.cos,
-            pos.video.sin,
-            num_heads=self.heads,
-            head_dim=self.head_dim,
-            widths=pos.video.widths,
-            arith_mode="separate_fp32",
-            k_cache_mode=k_cache_mode,
+            k_output=k_output,
         )
-        aq, ak, av, raw_ak = fused_qkv_split_pro_rmsnorm_grouped_rope(
-            self.a_qkv(audio),
+        aq, ak, av, raw_ak = apply_pro_qkv(
+            self.a_qkv(audio).unflatten(-1, shape),
+            pos.audio,
             self.a_q_layernorm.weight,
             self.a_k_layernorm.weight,
-            pos.audio.cos,
-            pos.audio.sin,
-            num_heads=self.heads,
-            head_dim=self.head_dim,
-            widths=pos.audio.widths,
-            arith_mode="separate_fp32",
-            k_cache_mode=k_cache_mode,
+            k_output=k_output,
         )
         if caption_kv is None:
             cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
@@ -1120,26 +1097,9 @@ class MoEAttention(nn.Module):
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(
-                fused_pro_rmsnorm_grouped_rope(
-                    hk,
-                    self.k_layernorm.weight,
-                    pos.history_video.cos,
-                    pos.history_video.sin,
-                    widths=pos.history_video.widths,
-                    arith_mode="separate_fp32",
-                )
-                + identity
-            )
+            video_keys.append(apply_pro_rope(hk, pos.history_video, self.k_layernorm.weight) + identity)
             video_values.append(hv)
-            hak = fused_pro_rmsnorm_grouped_rope(
-                hak,
-                self.a_k_layernorm.weight,
-                pos.history_audio.cos,
-                pos.history_audio.sin,
-                widths=pos.history_audio.widths,
-                arith_mode="separate_fp32",
-            )
+            hak = apply_pro_rope(hak, pos.history_audio, self.a_k_layernorm.weight)
             video_keys.append(hak)
             video_values.append(history_audio_value)
             audio_keys.append(hak)
@@ -1154,16 +1114,11 @@ class MoEAttention(nn.Module):
             ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
             refs = gather_sequence(refs, ref_counts, self.tp_group)
             if self.c_proj is not None:
-                rq, rk, rv, _ = fused_qkv_split_pro_rmsnorm_grouped_rope(
-                    self.x_qkv(refs),
+                rq, rk, rv, _ = apply_pro_qkv(
+                    self.x_qkv(refs).unflatten(-1, shape),
+                    pos.references,
                     self.q_layernorm.weight,
                     self.k_layernorm.weight,
-                    pos.references.cos,
-                    pos.references.sin,
-                    num_heads=self.heads,
-                    head_dim=self.head_dim,
-                    widths=pos.references.widths,
-                    arith_mode="separate_fp32",
                 )
                 identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
                 rk = rk + identity
@@ -1172,17 +1127,7 @@ class MoEAttention(nn.Module):
                 rqkv = self.x_qkv(refs).unflatten(-1, shape)
                 rv = rqkv[:, :, 2, :].contiguous()
                 identity = self.r_embed(pos.reference_ids).to(rqkv.dtype).unsqueeze(1)
-                rk = (
-                    fused_pro_rmsnorm_grouped_rope(
-                        rqkv[:, :, 1, :],
-                        self.k_layernorm.weight,
-                        pos.references.cos,
-                        pos.references.sin,
-                        widths=pos.references.widths,
-                        arith_mode="separate_fp32",
-                    )
-                    + identity
-                )
+                rk = apply_pro_rope(rqkv[:, :, 1, :], pos.references, self.k_layernorm.weight) + identity
                 del rqkv
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
@@ -1220,17 +1165,7 @@ class MoEAttention(nn.Module):
                 self.x_qkv(refs[offset : offset + size]).unflatten(-1, shape),
                 self.tp_group,
             )
-            rq, rk, rv, _ = fused_qkv_split_pro_rmsnorm_grouped_rope(
-                rqkv,
-                self.q_layernorm.weight,
-                self.k_layernorm.weight,
-                rope.cos,
-                rope.sin,
-                num_heads=rqkv.shape[1],
-                head_dim=self.head_dim,
-                widths=rope.widths,
-                arith_mode="fma_fp32",
-            )
+            rq, rk, rv, _ = apply_pro_qkv(rqkv, rope, self.q_layernorm.weight, self.k_layernorm.weight, fused=True)
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
             ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
             ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
@@ -1275,30 +1210,24 @@ class MoEAttention(nn.Module):
         save_kv: bool = True,
     ):
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
+        shape = (self.heads, 3, self.head_dim)
+        # CUDA/ROCm target K keeps its separate PyTorch RMSNorm even when we discard the cache.
         normalize_k_separately = video.device.type == "cuda" or (save_kv and not cache_sink)
-        q, k, v, normalized_k = fused_qkv_split_pro_rmsnorm_grouped_rope(
-            self.x_qkv(gather_sequence(video, counts, self.tp_group)),
+        q, k, v, normalized_k = apply_pro_qkv(
+            self.x_qkv(gather_sequence(video, counts, self.tp_group)).unflatten(-1, shape),
+            pos.video,
             self.q_layernorm.weight,
             self.k_layernorm.weight,
-            pos.video.cos,
-            pos.video.sin,
-            num_heads=self.heads,
-            head_dim=self.head_dim,
-            widths=pos.video.widths,
-            arith_mode="fma_fp32",
-            k_cache_mode="normalized_k" if normalize_k_separately else "none",
+            fused=True,
+            k_output="normalized" if normalize_k_separately else "none",
         )
         if source is not None:
-            sq, sk, sv, _ = fused_qkv_split_pro_rmsnorm_grouped_rope(
-                self.x_qkv(gather_sequence(source, counts, self.tp_group)),
+            sq, sk, sv, _ = apply_pro_qkv(
+                self.x_qkv(gather_sequence(source, counts, self.tp_group)).unflatten(-1, shape),
+                pos.video,
                 self.q_layernorm.weight,
                 self.k_layernorm.weight,
-                pos.video.cos,
-                pos.video.sin,
-                num_heads=self.heads,
-                head_dim=self.head_dim,
-                widths=pos.video.widths,
-                arith_mode="fma_fp32",
+                fused=True,
             )
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)

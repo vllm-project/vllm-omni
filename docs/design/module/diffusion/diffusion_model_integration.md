@@ -172,9 +172,10 @@ rounding can differ. Run `test_vidu_pro_eagle_v2_matches_reference` on the
 installed build to check Q, K, V and the cached keys.
 
 Avatar caches raw video and audio keys. Editing caches rotated sink keys
-and normalized rolling keys. An independent optional MindIE-SD entry point,
-`single_stream_pro_rmsnorm_grouped_rope`, handles history keys and the last
-Avatar layer's reference keys. Editing skips normalization for rolling keys.
+and normalized rolling keys. MindIE-SD `eagle_norm_rope` handles
+history keys and the last Avatar layer's reference keys. Editing passes
+no weight for normalized rolling keys. Its second segment rotation stays
+in BF16 after spatial RoPE. Mini and Refiner keep their existing paths.
 When the entry point is unavailable or the input layout is unsupported,
 the backbone applies the same operations through the existing rotary path.
 On CUDA and ROCm, Editing continues to normalize the target key in PyTorch

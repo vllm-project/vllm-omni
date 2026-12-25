@@ -7,8 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ from vllm_omni.platforms.npu import is_a5
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
 
 logger = init_logger(__name__)
@@ -183,6 +185,96 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     recovered_addend = total - product
     sum_error = (product - (total - recovered_addend)) + (addend - recovered_addend)
     return total + (product_error + sum_error)
+
+
+@lru_cache(maxsize=2)
+def _eagle_op(name: str) -> Callable | None:
+    """Check both bindings. Earlier rope_sections builds round Pro RMSNorm differently."""
+    from inspect import signature
+
+    try:
+        from mindiesd import fused_ops
+    except ImportError:
+        return None
+    op = getattr(fused_ops, name, None)
+    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
+    if op is None or native is None:
+        return None
+    required = {"rotary_dim", "rope_fused"}
+    if name == "eagle_split_norm_rope_concat_v2":
+        required.update(("norm_bf16_gain", "k_cache_mode"))
+    for args in (signature(op).parameters.keys(), {arg.name for arg in native._schema.arguments}):
+        if "rope_sections" in args or not required <= args:
+            return None
+    return op
+
+
+def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None) -> bool:
+    cos, sin, widths = phases
+    return (
+        is_a5(x.device)
+        and x.dtype == torch.bfloat16
+        and x.shape[-1] == 128
+        and 1 <= x.shape[1] <= 128
+        and 0 < x.numel() <= 2**31 - 1
+        and widths in ((32, 48, 48), (32,))
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.shape == sin.shape == (x.shape[0], sum(widths) // 2)
+        and all(w is None or w.dtype == torch.bfloat16 for w in weights)
+    )
+
+
+def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, *, fused: bool) -> Tensor | None:
+    if not _supports_pro_rope(x, phases, weight):
+        return None
+    # Last-layer reference K can stay a view into interleaved QKV.
+    row = 3 * x.shape[-1]
+    if not x.is_contiguous() and x.stride() != (x.shape[1] * row, row, 1):
+        return None
+    op = _eagle_op("eagle_norm_rope")
+    if op is None:
+        return None
+    return op(
+        x,
+        None if weight is None else weight.contiguous(),
+        phases.cos.contiguous(),
+        phases.sin.contiguous(),
+        rotary_dim=list(phases.widths),
+        rope_fused=fused,
+        epsilon=1e-6,
+    )
+
+
+def try_eagle_qkv(
+    packed: Tensor,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    phases: RotaryPhases,
+    *,
+    fused: bool,
+    k_output: str,
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None] | None:
+    if not _supports_pro_rope(packed, phases, q_weight, k_weight):
+        return None
+    op = _eagle_op("eagle_split_norm_rope_concat_v2")
+    if op is None:
+        return None
+    return op(
+        packed.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        phases.cos.contiguous(),
+        phases.sin.contiguous(),
+        split_sizes=None,
+        norm_type=3,
+        rope_mode=1,
+        epsilon=1e-6,
+        output_bnsd=False,
+        rotary_dim=list(phases.widths),
+        rope_fused=fused,
+        norm_bf16_gain=True,
+        k_cache_mode={"none": 0, "raw": 1, "normalized": 2}[k_output],
+    )
 
 
 def apply_grouped_rotary(

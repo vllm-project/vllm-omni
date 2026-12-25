@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 from torch import Tensor
@@ -433,6 +433,46 @@ def _apply_rms_norm_torch(
     weight = norm_weight.float() if norm_weight is not None else None
     normalized = torch.nn.functional.rms_norm(x.float(), (dim,), weight, eps=1e-6)
     return normalized.to(orig_dtype) if intermediate_cast else normalized
+
+
+def apply_pro_rope(x: Tensor, phases: RotaryPhases, weight: Tensor | None = None, *, fused: bool = False) -> Tensor:
+    """Rotate a Pro key. Editing rolling keys have already been normalized."""
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_norm_rope(x, weight, phases, fused=fused)
+        if out is not None:
+            return out
+    return apply_rotary(x.contiguous(), phases, norm_weight=weight, norm_bf16_gain=True, fused=fused)
+
+
+def apply_pro_qkv(
+    packed: Tensor,
+    phases: RotaryPhases,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    *,
+    fused: bool = False,
+    k_output: Literal["none", "raw", "normalized"] = "none",
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    """Split [T,H,3,D], normalize and rotate Q/K, optionally returning K before rotation."""
+    if packed.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_qkv(packed, q_weight, k_weight, phases, fused=fused, k_output=k_output)
+        if out is not None:
+            return out
+
+    q, k, v = (part.contiguous() for part in packed.unbind(-2))
+    del packed
+    q = apply_rotary(q, phases, norm_weight=q_weight, norm_bf16_gain=True, fused=fused)
+    if k_output == "normalized":
+        cache = _apply_rms_norm_torch(k, k.shape[-1], k_weight, intermediate_cast=True, norm_bf16_gain=True)
+        k = apply_rotary(cache, phases, fused=fused)
+    else:
+        cache = k if k_output == "raw" else None
+        k = apply_rotary(k, phases, norm_weight=k_weight, norm_bf16_gain=True, fused=fused)
+    return q, k, v, cache
 
 
 def apply_rotary(
