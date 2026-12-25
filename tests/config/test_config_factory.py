@@ -2172,6 +2172,7 @@ stages:
                 ["vae", "text_encoder"],
                 ["vae"],
             ),
+            ({"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_cpu_offload": True}, [], []),
             ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_2_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
@@ -2208,10 +2209,13 @@ stages:
     )
     def test_h3_split_component_residency(self, overrides, encoder_components, decoder_components):
         deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
-        config = VllmOmniConfig.from_pipeline_config(
-            OMNI_PIPELINES["minimax_h3_disaggregated_decode"], deploy_config_path=str(deploy), cli_overrides=overrides
-        )
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(deploy), cli_overrides=overrides)
         encoder, dit, decoder = config.stage_configs
+        legacy, _ = StageConfigFactory._create_legacy_from_registry(pipeline, overrides, deploy_config_path=str(deploy))
+        legacy_encoder, _, legacy_decoder = [stage.to_omegaconf().engine_args for stage in legacy]
+        assert legacy_encoder.get("additional_config", {}) == (encoder.runtime_config.additional_config or {})
+        assert legacy_decoder.get("additional_config", {}) == decoder.diffusion_config.additional_config
         assert (encoder.runtime_config.additional_config or {}).get("_h3_staged_components", []) == encoder_components
         assert decoder.diffusion_config.additional_config.get("_h3_staged_components", []) == decoder_components
         assert "_h3_staged_components" not in dit.diffusion_config.additional_config
