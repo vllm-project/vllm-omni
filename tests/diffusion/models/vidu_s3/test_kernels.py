@@ -159,6 +159,62 @@ def test_vidu_rotary_tables(device: torch.device) -> None:
     torch.testing.assert_close(phases.sin.cpu(), angles.sin(), atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("audio", [False, True])
+def test_vidu_ascend_refiner_weighted_qk_rotation(device, audio, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    generator = torch.Generator().manual_seed(42)
+    values = torch.randn((1, 2, 42, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    phases = (
+        temporal_rotary(0, 42, 32, device, mode="exp")
+        if audio
+        else video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    )
+    weight = torch.linspace(0.5, 1.5, 128, device=device)
+    expected = apply_rotary(values, phases, norm_weight=weight, intermediate_cast=False)
+    norm = Mock(wraps=vidu_s3.refiner_rms_norm)
+    provider = Mock(return_value=False)
+    monkeypatch.setattr(vidu_s3, "refiner_rms_norm", norm)
+    monkeypatch.setattr(vidu_s3, "has_ascend_triton", provider)
+    actual = apply_rotary(values, phases, norm_weight=weight, intermediate_cast=False, prefer_native=True)
+    norm.assert_called_once()
+    assert provider.call_count == int(not audio)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("token_major", [False, True])
+def test_vidu_ascend_tiled_video_rotary_matches_reference(device, token_major, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    if not vidu_s3.has_ascend_triton():
+        pytest.skip("Requires Triton-Ascend")
+    from vllm_omni.platforms.npu.models import vidu_s3_rotary
+
+    call = Mock(wraps=vidu_s3_rotary.video_rotary_bf16)
+    monkeypatch.setattr(vidu_s3_rotary, "video_rotary_bf16", call)
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, video_rotary
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn((1, 2, 42, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    if token_major:
+        x = x[0].transpose(0, 1)
+    else:
+        x = x.float()
+    phases = video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    expected = apply_rotary(x, phases, output_dtype=torch.bfloat16)
+    actual = apply_rotary(x, phases, output_dtype=torch.bfloat16, prefer_native=True)
+    assert actual.is_contiguous()
+    call.assert_called_once()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @_shared_devices
 def test_vidu_fused_rotary_rounds_the_sine_term_before_fma(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
@@ -540,7 +596,7 @@ def test_vidu_gated_mlp_int8(device: torch.device) -> None:
 
 @_shared_devices
 def test_vidu_refiner_affine(device: torch.device) -> None:
-    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import refiner_affine
 
     generator = torch.Generator().manual_seed(19)
     x = torch.randn((32, 1, 256), generator=generator, dtype=torch.bfloat16).to(device)
@@ -904,3 +960,226 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("selected", [True, False])
+@pytest.mark.parametrize("with_residual", [True, False])
+def test_vidu_ascend_refiner_affine_parity(device, selected, with_residual, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import refiner_affine
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    gen = torch.Generator().manual_seed(109)
+    x = torch.randn(17, 128, generator=gen, dtype=torch.bfloat16).to(device)
+    scale = torch.randn(2, 128, generator=gen).to(device)
+    selector = torch.arange(17, device=device) % 2 if selected else None
+    residual = x if with_residual else None
+    if not selected:
+        scale = scale[0]
+    expected = refiner_affine(x, scale, residual, selector=selector)
+    norm = Mock(wraps=vidu_s3.refiner_rms_norm)
+    monkeypatch.setattr(vidu_s3, "refiner_rms_norm", norm)
+    actual = refiner_affine(x, scale, residual, selector=selector, prefer_native=True)
+    norm.assert_called_once()
+    assert len(norm.call_args.args) == (1 if selected else 2)
+    if not selected:
+        torch.testing.assert_close(norm.call_args.args[1], scale)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_vidu_ascend_refiner_positions_to_block(device, rank, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(ref.dist, "get_world_size", lambda group: 3)
+    monkeypatch.setattr(ref.dist, "get_rank", lambda group: rank)
+    model = SimpleNamespace(
+        task="avatar",
+        patch_embed=[SimpleNamespace(out_features=128)],
+        num_heads=1,
+        cp_group=object(),
+        rope_interpolate_factor=1,
+    )
+    selector, video_rope, audio_rope = ref.ViduS3DenseRefiner.prepare_positions(
+        model, torch.empty(1, 1, 4, 1, 3, device=device), torch.empty(1, 2, 3, device=device)
+    )
+    indices = torch.tensor([0, 0, 0, 1] if rank == 0 else [1, 1, 1, 1], device=device)
+    torch.testing.assert_close(torch.as_tensor(selector, device=device).expand_as(indices), indices)
+
+    block = ref.RefinerBlock.__new__(ref.RefinerBlock)
+    torch.nn.Module.__init__(block)
+    block.self_attention = lambda video, audio, *_: (video, audio)
+    block.x_mlp = block.a_mlp = torch.nn.Identity()
+    block.x_modulation = torch.linspace(0.5, 1.5, 2 * 4 * 128, device=device).view(2, 4, 128)
+    block.a_modulation = block.x_modulation[0]
+    video = torch.ones(1, 4, 128, device=device, dtype=torch.bfloat16)
+    audio = torch.ones(1, 3, 128, device=device, dtype=torch.bfloat16)
+    expected = block(video, audio, indices, video_rope, audio_rope)
+    norm = Mock(wraps=vidu_s3.refiner_rms_norm)
+    monkeypatch.setattr(vidu_s3, "refiner_rms_norm", norm)
+    actual = block(video, audio, selector, video_rope, audio_rope, use_ascend_kernels=True)
+    torch.testing.assert_close(actual, expected)
+    assert norm.call_count == 8
+    folded = sum(len(call.args) == 2 for call in norm.call_args_list)
+    assert folded == 4 if rank == 0 else folded >= 4
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("enabled", "device_type", "variant", "task", "precision", "expected"),
+    [
+        (True, "npu", "mini", "avatar", "int8", True),
+        (False, "npu", "mini", "avatar", "int8", False),
+        (True, "cpu", "mini", "avatar", "int8", False),
+        (True, "cuda", "mini", "avatar", "int8", False),
+        (True, "npu", "pro", "avatar", "int8", False),
+        (True, "npu", "mini", "editing", "int8", False),
+        (True, "npu", "mini", "avatar", "bf16", False),
+    ],
+)
+def test_vidu_ascend_kernel_dispatch(monkeypatch, enabled, device_type, variant, task, precision, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as pipeline
+
+    model = SimpleNamespace()
+    monkeypatch.setattr(pipeline, "current_omni_platform", SimpleNamespace(is_cuda=lambda: False))
+    monkeypatch.setattr(pipeline, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipeline, "set_current_diffusion_config", lambda config: nullcontext())
+
+    def build_refiner(**kwargs):
+        model.use_ascend_kernels = kwargs["use_ascend_kernels"]
+        return model
+
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", build_refiner)
+    pipe = pipeline.ViduS3Pipeline.__new__(pipeline.ViduS3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.variant = variant
+    pipe.task = task
+    pipe.od_config = None
+    pipe.device = SimpleNamespace(type=device_type)
+    pipe.checkpoint = SimpleNamespace(refiner="", refiner_precision=precision)
+    pipe.fp8_linear = "off"
+    pipe.sm90_int8_kernel = False
+    pipe.refiner_cuda_graph = False
+    pipe.enable_ascend_refiner_kernels = enabled
+    assert pipeline.ViduS3Pipeline.load_refiner(pipe) is model
+    assert model.use_ascend_kernels is expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vidu_ascend_kernel_direct_forward(enabled):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
+
+    model = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(model)
+    model.use_ascend_kernels = enabled
+    model.dtype = torch.float32
+    model.task = "avatar"
+    model.cp_group = None
+    model.patch_embed = model.a_embed = torch.nn.Identity()
+    state = torch.zeros(1, 2, 1, 2, 2)
+    video = torch.zeros(1, 4, 2)
+    block = Mock(return_value=(video, None))
+    model.vidu_blocks = [block]
+    model.final_layer = Mock(return_value=video)
+    model.forward_with_positions(state, torch.zeros(1, 2, 1), (torch.zeros(4, dtype=torch.long), None, None))
+    assert block.call_args.args[-1] is enabled
+    assert model.final_layer.call_args.args[-1] is enabled
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_ascend_refiner_weighted_tiled_rotation(device, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, video_rotary
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    if not vidu_s3.has_ascend_triton():
+        pytest.skip("Requires Triton-Ascend")
+    from vllm_omni.platforms.npu.models import vidu_s3_rotary
+
+    gen = torch.Generator().manual_seed(42)
+    x = torch.randn((1, 2, 42, 128), generator=gen, dtype=torch.bfloat16).to(device)
+    phases = video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    weight = torch.linspace(0.5, 1.5, 128, device=device)
+    expected = apply_rotary(x, phases, norm_weight=weight, apply_norm=True, intermediate_cast=False)
+    norm = Mock(wraps=vidu_s3.refiner_rms_norm)
+    tiled = Mock(wraps=vidu_s3_rotary.video_rotary_bf16)
+    monkeypatch.setattr(vidu_s3, "refiner_rms_norm", norm)
+    monkeypatch.setattr(vidu_s3_rotary, "video_rotary_bf16", tiled)
+    actual = apply_rotary(x, phases, norm_weight=weight, apply_norm=True, intermediate_cast=False, prefer_native=True)
+    norm.assert_called_once()
+    torch.testing.assert_close(norm.call_args.args[1], weight)
+    tiled.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_ascend_refiner_rotary_guards(device):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    x = torch.empty(1, 2, 0, 128, device=device)
+    assert vidu_s3.refiner_rms_norm(x).shape == x.shape
+    if not vidu_s3.has_ascend_triton():
+        pytest.skip("Requires Triton-Ascend")
+    from vllm_omni.platforms.npu.models.vidu_s3_rotary import video_rotary_bf16
+
+    table = x.new_empty(0, 64)
+    out = video_rotary_bf16(x, table, table)
+    assert out.shape == x.shape and out.dtype == torch.bfloat16
+    with pytest.raises(ValueError, match="tables"):
+        video_rotary_bf16(x, table, x.new_empty(0, 63))
+    with pytest.raises(ValueError, match="device"):
+        video_rotary_bf16(x, table.cpu(), table)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_vidu_ascend_refiner_projection_layout(device, enabled):
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerBlock, ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    model = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(model)
+    model.task = "avatar"
+    config = OmniDiffusionConfig(model_class_name="ViduS3Pipeline")
+    model.use_ascend_kernels = enabled
+    with set_current_diffusion_config(config):
+        block = RefinerBlock(256, 2, 256, avatar=True, quantized=True)
+    model.vidu_blocks = torch.nn.ModuleList([block])
+    projection = block.self_attention.x_qkv
+    reference = Int8Linear(256, 768, group_size=projection.group_size)
+    generator = torch.Generator().manual_seed(11)
+    projection.weight.random_(-127, 128, generator=generator)
+    projection.weight_scale.uniform_(0.001, 0.01, generator=generator)
+    reference.load_state_dict(projection.state_dict())
+    with set_current_diffusion_config(config):
+        vidu_s3.prepare_native_int8_weights(model, device)
+    vidu_s3.prepare_native_int8_weights(reference, device)
+    projection.to(device)
+    reference.to(device)
+    if vidu_s3._is_910b(device):
+        assert projection._native_weight_t.stride() == ((1, 256) if enabled else (768, 1))
+        groups = 256 // projection.group_size
+        assert projection._native_weight_scale.stride() == ((1, groups) if enabled else (768, 1))
+        assert reference._native_weight_t.is_contiguous()
+    else:
+        assert projection._native_weight_t is None and projection.weight is not None
+    x = torch.randn(2, 17, 256, generator=generator, dtype=torch.bfloat16).to(device)
+    torch.testing.assert_close(projection(x), reference(x), atol=0, rtol=0)

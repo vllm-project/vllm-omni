@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -87,10 +87,26 @@ def fused_swiglu(projected: Tensor) -> Tensor:
     return torch_npu.npu_swiglu(projected, dim=-1)
 
 
-def refiner_rms_norm(values: Tensor) -> Tensor:
+def refiner_rms_norm(values: Tensor, weight: Tensor | None = None) -> Tensor:
     import torch_npu
 
-    return torch_npu.npu_rms_norm(values.contiguous(), values.new_ones(values.shape[-1]), epsilon=1e-6)[0]
+    if not values.numel():
+        return values
+    scale = values.new_ones(values.shape[-1]) if weight is None else weight.reshape(-1).contiguous()
+    return torch_npu.npu_rms_norm(values.contiguous(), scale, epsilon=1e-6)[0]
+
+
+def refiner_affine(
+    x: Tensor, scale: Tensor, residual: Tensor | None, *, selector: Tensor | None, prefer_native: bool
+) -> Tensor:
+    values = x.float()
+    width = x.shape[-1]
+    if prefer_native and selector is None and scale.numel() == width and scale.shape[-1:] == (width,):
+        delta = refiner_rms_norm(values, scale.float())
+    else:
+        delta = refiner_rms_norm(values) * (scale if selector is None else scale[selector])
+    delta = delta.to(x.dtype)
+    return delta if residual is None else residual + delta
 
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
@@ -188,6 +204,16 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     return total + (product_error + sum_error)
 
 
+@cache
+def has_ascend_triton() -> bool:
+    try:
+        from vllm.triton_utils import HAS_TRITON, triton
+
+        return HAS_TRITON and triton.runtime.driver.active.get_current_target().backend in ("ascend", "npu")
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
 def apply_grouped_rotary(
     x: Tensor,
     cosine: Tensor,
@@ -197,8 +223,43 @@ def apply_grouped_rotary(
     fused: bool,
     low_precision: bool,
     dtype: torch.dtype,
+    prefer_native: bool = False,
+    apply_norm: bool = False,
+    norm_weight: Tensor | None = None,
+    intermediate_cast: bool = True,
+    norm_bf16_gain: bool = False,
 ) -> Tensor:
-    """Apply split-half rotations with a separate phase table for each channel group."""
+    """Normalize optional Q/K inputs and rotate each band on Ascend."""
+    if apply_norm:
+        if prefer_native and not intermediate_cast and not norm_bf16_gain:
+            x = refiner_rms_norm(x.float(), None if norm_weight is None else norm_weight.float())
+        else:
+            from vllm_omni.diffusion.models.vidu_s3.kernels.rope import _apply_rms_norm_torch
+
+            x = _apply_rms_norm_torch(
+                x, x.shape[-1], norm_weight, intermediate_cast=intermediate_cast, norm_bf16_gain=norm_bf16_gain
+            )
+    tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
+    if (
+        prefer_native
+        and not fused
+        and not low_precision
+        and dtype == torch.bfloat16
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and widths == (32, 48, 48)
+        and x.shape[-1] == 128
+        and x.stride(-1) == cosine.stride(-1) == sine.stride(-1) == 1
+        and (x.ndim == 3 or x.shape[0] == 1)
+        and cosine.shape == sine.shape == (tokens, 64)
+        and cosine.device == sine.device == x.device
+        and tokens > 0
+        and has_ascend_triton()
+    ):
+        from .vidu_s3_rotary import video_rotary_bf16
+
+        if x.ndim == 3:
+            return video_rotary_bf16(x.transpose(0, 1).unsqueeze(0), cosine, sine)[0].transpose(0, 1).contiguous()
+        return video_rotary_bf16(x, cosine, sine)
     if x.ndim == 3:
         cosine, sine = cosine[:, None, :], sine[:, None, :]
     rotated: list[Tensor] = []
@@ -379,8 +440,20 @@ def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
     """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
     if not _is_910b(device):
         return
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 
+    video_projections: set[nn.Module] = set()
+    if isinstance(model, ViduS3DenseRefiner) and model.use_ascend_kernels and model.task == "avatar":
+        for block in model.vidu_blocks:
+            video_projections.update(
+                (
+                    block.self_attention.x_qkv,
+                    block.self_attention.x_proj,
+                    block.x_mlp.linear_fc1,
+                    block.x_mlp.linear_fc2,
+                )
+            )
     for module in model.modules():
         if (
             isinstance(module, Int8Linear)
@@ -390,8 +463,12 @@ def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
             and module.group_size in (64, 128)
             and module.weight.shape[0] % 32 == 0
         ):
-            module._native_weight_t = module.weight.T.contiguous()
-            module._native_weight_scale = module.weight_scale.T.contiguous().bfloat16()
+            if module in video_projections:
+                module._native_weight_t = module.weight.T
+                module._native_weight_scale = module.weight_scale.bfloat16().T
+            else:
+                module._native_weight_t = module.weight.T.contiguous()
+                module._native_weight_scale = module.weight_scale.T.contiguous().bfloat16()
             module.weight = None
             module.weight_scale = None
 

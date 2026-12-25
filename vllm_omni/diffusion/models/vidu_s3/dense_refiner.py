@@ -49,6 +49,8 @@ class ViduS3DenseRefiner(nn.Module):
     DEFAULT_GEMM_BACKEND = "int8"
     refiner_graph: GraphedForward | None = None
 
+    use_ascend_kernels = False
+
     def enable_refiner_graph(self) -> None:
         """Capture and replay the refiner transformer blocks with GraphedForward."""
         graph_cls = current_omni_platform.get_graphed_forward_cls()
@@ -77,8 +79,10 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        use_ascend_kernels: bool = False,
     ) -> None:
         super().__init__()
+        self.use_ascend_kernels = use_ascend_kernels
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         gemm_backend = self.DEFAULT_GEMM_BACKEND if gemm_backend is None else gemm_backend
@@ -254,9 +258,10 @@ class ViduS3DenseRefiner(nn.Module):
         audio_rope: RotaryPhases | None,
     ) -> Tensor:
         """Run all refiner transformer blocks followed by the final projection."""
+        use_ascend_kernels = getattr(self, "use_ascend_kernels", False)
         for block in self.vidu_blocks:
-            video, audio = block(video, audio, selector, video_rope, audio_rope)
-        return self.final_layer(video, selector)
+            video, audio = block(video, audio, selector, video_rope, audio_rope, use_ascend_kernels)
+        return self.final_layer(video, selector, use_ascend_kernels)
 
     def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:
         batch, _, frames, height, width = state.shape
@@ -333,7 +338,7 @@ class RefinerAttention(nn.Module):
         """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 
-    def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
+    def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope, use_ascend_kernels: bool = False):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
@@ -343,6 +348,7 @@ class RefinerAttention(nn.Module):
             video_rope,
             norm_weight=self.q_layernorm.weight,
             apply_norm=True,
+            prefer_native=use_ascend_kernels,
             intermediate_cast=False,
             output_dtype=q.dtype,
         )
@@ -351,6 +357,7 @@ class RefinerAttention(nn.Module):
             video_rope,
             norm_weight=self.k_layernorm.weight,
             apply_norm=True,
+            prefer_native=use_ascend_kernels,
             intermediate_cast=False,
             output_dtype=k.dtype,
         )
@@ -364,6 +371,7 @@ class RefinerAttention(nn.Module):
                 audio_rope,
                 norm_weight=self.a_q_layernorm.weight,
                 apply_norm=True,
+                prefer_native=use_ascend_kernels,
                 intermediate_cast=False,
                 output_dtype=aq.dtype,
             )
@@ -372,6 +380,7 @@ class RefinerAttention(nn.Module):
                 audio_rope,
                 norm_weight=self.a_k_layernorm.weight,
                 apply_norm=True,
+                prefer_native=use_ascend_kernels,
                 intermediate_cast=False,
                 output_dtype=ak.dtype,
             )
@@ -446,26 +455,26 @@ class RefinerBlock(nn.Module):
             self.register_buffer("a_modulation", values, persistent=False)
         self.x_adamod = self.a_adamod = None
 
-    def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope):
+    def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope, use_ascend_kernels: bool = False):
         xs, xg, xms, xmg = self.x_modulation.unbind(1)
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
-        video_input = refiner_affine(video, xs, selector=selector)
+        video_input = refiner_affine(video, xs, selector=selector, prefer_native=use_ascend_kernels)
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
-        vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        video = refiner_affine(vx, xg, video, selector=selector)
-        video_input = refiner_affine(video, xms, selector=selector)
+            audio_input = refiner_affine(audio, audio_attn_scale, prefer_native=use_ascend_kernels)
+        vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope, use_ascend_kernels)
+        video = refiner_affine(vx, xg, video, selector=selector, prefer_native=use_ascend_kernels)
+        video_input = refiner_affine(video, xms, selector=selector, prefer_native=use_ascend_kernels)
         video_update = self.x_mlp(video_input)
-        video = refiner_affine(video_update, xmg, video, selector=selector)
+        video = refiner_affine(video_update, xmg, video, selector=selector, prefer_native=use_ascend_kernels)
         if audio is not None:
-            audio = refiner_affine(ax, ag, audio)
-            audio_input = refiner_affine(audio, ams)
+            audio = refiner_affine(ax, ag, audio, prefer_native=use_ascend_kernels)
+            audio_input = refiner_affine(audio, ams, prefer_native=use_ascend_kernels)
             audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio)
+            audio = refiner_affine(audio_update, amg, audio, prefer_native=use_ascend_kernels)
         return video, audio
 
 
@@ -483,10 +492,10 @@ class FinalLayer(nn.Module):
         )
         self.adaln_modulation = None
 
-    def forward(self, video: Tensor, selector: Tensor | int) -> Tensor:
+    def forward(self, video: Tensor, selector: Tensor | int, use_ascend_kernels: bool = False) -> Tensor:
         if isinstance(selector, int):
-            return self.linear(refiner_affine(video, self.scale[selector]))
-        return self.linear(refiner_affine(video, self.scale, selector=selector))
+            return self.linear(refiner_affine(video, self.scale[selector], prefer_native=use_ascend_kernels))
+        return self.linear(refiner_affine(video, self.scale, selector=selector, prefer_native=use_ascend_kernels))
 
 
 class UpscaleBlock(nn.Module):
