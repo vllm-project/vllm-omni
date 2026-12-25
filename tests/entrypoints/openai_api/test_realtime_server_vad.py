@@ -9,10 +9,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
 from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad, ServerVad
 
+from tests.entrypoints.openai_api.realtime_helpers import FakeTurnDetector, ScriptedWebSocket
 from vllm_omni.engine.duplex.turn_detection import (
     SemanticTurnDetector,
     SemanticVADUnavailableError,
@@ -37,54 +37,6 @@ def _synchronous_turn_detector_offload(monkeypatch):
         return func(*args, **kwargs)
 
     monkeypatch.setattr(asyncio, "to_thread", _to_thread)
-
-
-class _FakeWebSocket:
-    def __init__(self) -> None:
-        self.messages: list[str] = []
-
-    async def send_text(self, message: str) -> None:
-        self.messages.append(message)
-
-
-class _InboundFakeWebSocket(_FakeWebSocket):
-    def __init__(self, incoming_messages: list[str]) -> None:
-        super().__init__()
-        self.incoming_messages = incoming_messages
-
-    async def accept(self) -> None:
-        pass
-
-    async def receive_text(self) -> str:
-        if not self.incoming_messages:
-            raise WebSocketDisconnect()
-        return self.incoming_messages.pop(0)
-
-
-class _FakeTurnDetector(ServerTurnDetector):
-    def __init__(
-        self,
-        results: list[TurnDetectionResult],
-        *,
-        config: TurnDetectionConfig | None = None,
-    ) -> None:
-        super().__init__(config or TurnDetectionConfig())
-        self.results = results
-        self.reset_count = 0
-
-    def process(
-        self,
-        base64_audio: str,
-        *,
-        fmt: str,
-        sample_rate_hz: int | None,
-        audio_end_ms: int | None = None,
-    ) -> TurnDetectionResult:
-        return self.results.pop(0)
-
-    def reset(self) -> None:
-        self.reset_count += 1
-        super().reset()
 
 
 class _FakeSemanticTurnDetector(SemanticTurnDetector):
@@ -144,7 +96,7 @@ class _ResponseRecordingConnection(OpenAIFullDuplexConnection):
 
 
 def _make_connection(
-    websocket: _FakeWebSocket,
+    websocket: ScriptedWebSocket,
     *,
     semantic_vad_backend_provider: SmartTurnBackendProvider | None = None,
 ) -> _ResponseRecordingConnection:
@@ -195,7 +147,7 @@ def _speech_started_result() -> TurnDetectionResult:
 
 @pytest.mark.asyncio
 async def test_server_vad_session_update_creates_turn_detector() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
@@ -225,7 +177,7 @@ async def test_server_vad_session_update_creates_turn_detector() -> None:
 
 @pytest.mark.asyncio
 async def test_semantic_vad_session_update_creates_turn_detector() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     provider = SmartTurnBackendProvider()
     connection = _make_connection(websocket, semantic_vad_backend_provider=provider)
 
@@ -241,7 +193,7 @@ async def test_semantic_vad_session_update_creates_turn_detector() -> None:
 
 @pytest.mark.asyncio
 async def test_semantic_vad_build_detector_receives_smart_turn_provider(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     provider = SmartTurnBackendProvider()
     connection = _make_connection(websocket, semantic_vad_backend_provider=provider)
     captured: list[tuple[object, object]] = []
@@ -252,7 +204,7 @@ async def test_semantic_vad_build_detector_receives_smart_turn_provider(monkeypa
         semantic_backend_provider=None,
     ):
         captured.append((backend_provider, semantic_backend_provider))
-        return _FakeTurnDetector([], config=self)
+        return FakeTurnDetector([], config=self)
 
     monkeypatch.setattr(TurnDetectionConfig, "build_detector", build_detector)
     await connection._handle_session_update(_session_update_event({"type": "semantic_vad", "eagerness": "high"}))
@@ -283,7 +235,7 @@ async def test_server_vad_extra_field_is_ignored_before_consecutive_session_upda
         "type": "session.update",
         "session": {"type": "realtime", "instructions": "Answer briefly."},
     }
-    websocket = _InboundFakeWebSocket([json.dumps(first_update), json.dumps(second_update)])
+    websocket = ScriptedWebSocket([json.dumps(first_update), json.dumps(second_update)])
     connection = _make_connection(websocket)
     if tracing_engine is not None:
         connection.engine.engine = tracing_engine
@@ -304,9 +256,9 @@ async def test_server_vad_extra_field_is_ignored_before_consecutive_session_upda
 
 @pytest.mark.asyncio
 async def test_server_vad_commits_and_creates_response() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=True,
@@ -353,7 +305,7 @@ async def test_server_vad_commits_and_creates_response() -> None:
 async def test_server_vad_appends_with_real_detector(monkeypatch, create_response: bool) -> None:
     # Script only acoustic inference; keep the detector and its process API real.
     monkeypatch.setattr(SileroStreamingVAD, "_score_frame", lambda _self, frame: 0.9 if abs(frame).max() > 0.1 else 0.0)
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
     await connection._handle_session_update(
         _session_update_event(
@@ -396,9 +348,9 @@ async def test_server_vad_appends_with_real_detector(monkeypatch, create_respons
 
 @pytest.mark.asyncio
 async def test_manual_commit_reuses_speech_item_id() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=True,
@@ -424,9 +376,9 @@ async def test_manual_commit_reuses_speech_item_id() -> None:
 
 @pytest.mark.asyncio
 async def test_server_vad_disable_resets_state_and_commits_pending_audio_with_new_id() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    detector = _FakeTurnDetector([_speech_started_result()])
+    detector = FakeTurnDetector([_speech_started_result()])
     connection._turn_detector = detector
 
     await connection._handle_audio_append(_audio_event(b"\x00\x00"))
@@ -454,10 +406,10 @@ async def test_server_vad_disable_resets_state_and_commits_pending_audio_with_ne
 
 @pytest.mark.asyncio
 async def test_turn_detector_type_switch_mid_utterance_clears_speech_item_id(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     provider = SmartTurnBackendProvider()
     connection = _make_connection(websocket, semantic_vad_backend_provider=provider)
-    detector = _FakeTurnDetector([_speech_started_result()])
+    detector = FakeTurnDetector([_speech_started_result()])
     connection._turn_detector = detector
     resumed = _FakeSemanticTurnDetector([_speech_started_result()])
 
@@ -487,9 +439,9 @@ async def test_turn_detector_type_switch_mid_utterance_clears_speech_item_id(mon
 
 @pytest.mark.asyncio
 async def test_semantic_vad_without_interrupt_response_is_rejected_without_mutating_state() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    detector = _FakeTurnDetector([])
+    detector = FakeTurnDetector([])
     previous_turn_detection = ServerVad(type="server_vad")
     connection.session.config.audio.input.turn_detection = previous_turn_detection
     connection._turn_detector = detector
@@ -512,13 +464,13 @@ async def test_semantic_vad_without_interrupt_response_is_rejected_without_mutat
 async def test_server_and_semantic_detectors_share_the_realtime_append_path() -> None:
     result = _speech_started_result()
     detectors = [
-        _FakeTurnDetector([result], config=TurnDetectionConfig(create_response=False)),
+        FakeTurnDetector([result], config=TurnDetectionConfig(create_response=False)),
         _FakeSemanticTurnDetector([result], config=TurnDetectionConfig(type="semantic_vad", create_response=False)),
     ]
     event_batches = []
 
     for detector in detectors:
-        websocket = _FakeWebSocket()
+        websocket = ScriptedWebSocket()
         connection = _make_connection(websocket)
         connection._turn_detector = detector
 
@@ -535,10 +487,17 @@ async def test_server_and_semantic_detectors_share_the_realtime_append_path() ->
 
 
 @pytest.mark.asyncio
-async def test_server_vad_unavailable_clears_detector_and_rejects_append() -> None:
-    websocket = _FakeWebSocket()
+@pytest.mark.parametrize(
+    ("kind", "detector", "message"),
+    [
+        ("server_vad", _UnavailableTurnDetector, "fake VAD backend is unavailable"),
+        ("semantic_vad", _UnavailableSemanticTurnDetector, "fake Smart Turn backend is unavailable"),
+    ],
+)
+async def test_unavailable_vad_clears_detector_and_rejects_append(kind, detector, message) -> None:
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _UnavailableTurnDetector(TurnDetectionConfig())
+    connection._turn_detector = detector(TurnDetectionConfig(type=kind))
     connection._speech_item_id = "item_existing"
 
     await connection._handle_audio_append(_audio_event(b"\x00\x00"))
@@ -548,30 +507,8 @@ async def test_server_vad_unavailable_clears_detector_and_rejects_append() -> No
     assert events[0]["type"] == "error"
     assert events[0]["error"] == {
         "type": "invalid_request_error",
-        "code": "server_vad_unavailable",
-        "message": "fake VAD backend is unavailable",
-    }
-    assert connection._turn_detector is None
-    assert connection._speech_item_id is None
-    assert connection.session.input_audio_buffer == bytearray()
-
-
-@pytest.mark.asyncio
-async def test_semantic_vad_unavailable_clears_detector_and_rejects_append() -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_connection(websocket)
-    connection._turn_detector = _UnavailableSemanticTurnDetector(TurnDetectionConfig(type="semantic_vad"))
-    connection._speech_item_id = "item_existing"
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x00"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert len(events) == 1
-    assert events[0]["type"] == "error"
-    assert events[0]["error"] == {
-        "type": "invalid_request_error",
-        "code": "semantic_vad_unavailable",
-        "message": "fake Smart Turn backend is unavailable",
+        "code": f"{kind}_unavailable",
+        "message": message,
     }
     assert connection._turn_detector is None
     assert connection._speech_item_id is None
@@ -580,9 +517,9 @@ async def test_semantic_vad_unavailable_clears_detector_and_rejects_append() -> 
 
 @pytest.mark.asyncio
 async def test_server_vad_speech_started_interrupts_active_response() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [_speech_started_result()],
         config=TurnDetectionConfig(interrupt_response=True),
     )
@@ -601,10 +538,11 @@ async def test_server_vad_speech_started_interrupts_active_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_vad_coalesced_stop_restart_without_item_stays_open_until_later_stop() -> None:
-    websocket = _FakeWebSocket()
+@pytest.mark.parametrize("open_item", [False, True], ids=["new", "open"])
+async def test_server_vad_coalesced_stop_restart_stays_open_until_later_stop(mocker, open_item) -> None:
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _FakeTurnDetector(
+    detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=True,
@@ -627,83 +565,25 @@ async def test_server_vad_coalesced_stop_restart_without_item_stays_open_until_l
         ],
         config=TurnDetectionConfig(interrupt_response=True),
     )
-    cancellations = []
-
-    async def _cancel_active_response() -> None:
-        cancellations.append(True)
-
-    connection._cancel_active_response = _cancel_active_response
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x00"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == ["input_audio_buffer.speech_started"]
-    started = events[0]
-    item_id = started["item_id"]
-    assert connection._speech_item_id == item_id
-    assert connection.session.input_audio_buffer == bytearray(b"\x00\x00")
-    assert cancellations == [True]
-
-    await connection._handle_audio_append(_audio_event(b"\x00\x40"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == [
-        "input_audio_buffer.speech_started",
-        "input_audio_buffer.speech_stopped",
-        "input_audio_buffer.committed",
-        "conversation.item.added",
-        "conversation.item.done",
-    ]
-    stopped, committed = events[1:3]
-    assert stopped["item_id"] == committed["item_id"] == item_id
-    assert stopped["audio_end_ms"] == 500
-    assert connection.session.items[0].id == item_id
-    assert connection.session.input_audio_buffer == bytearray()
-    assert connection._speech_item_id is None
-    assert cancellations == [True]
-
-
-@pytest.mark.asyncio
-async def test_server_vad_coalesced_stop_restart_with_open_item_stays_open_until_later_stop() -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_connection(websocket)
-    detector = _FakeTurnDetector(
-        [
-            _speech_started_result(),
-            TurnDetectionResult(
-                is_speech=True,
-                speech_active=True,
-                speech_started=True,
-                speech_stopped=True,
-                speech_probability=0.9,
-                audio_start_ms=300,
-                audio_end_ms=200,
-            ),
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                speech_probability=0.1,
-                audio_end_ms=500,
-                should_commit=True,
-                create_response=False,
-            ),
-        ]
-    )
     connection._turn_detector = detector
+    cancel = mocker.patch.object(connection, "_cancel_active_response", new_callable=mocker.AsyncMock)
+    if open_item:
+        detector.results.insert(0, _speech_started_result())
 
     await connection._handle_audio_append(_audio_event(b"\x00\x00"))
     started = json.loads(websocket.messages[0])
     assert started["type"] == "input_audio_buffer.speech_started"
     item_id = started["item_id"]
     assert connection._speech_item_id == item_id
+    expected = b"\x00\x00"
+    if open_item:
+        await connection._handle_audio_append(_audio_event(b"\x00\x20"))
+        expected += b"\x00\x20"
 
-    await connection._handle_audio_append(_audio_event(b"\x00\x20"))
-
-    events = [json.loads(message) for message in websocket.messages]
-    assert [event["type"] for event in events] == ["input_audio_buffer.speech_started"]
+    assert len(websocket.messages) == 1
     assert connection._speech_item_id == item_id
-    assert connection.session.input_audio_buffer == bytearray(b"\x00\x00\x00\x20")
+    assert connection.session.input_audio_buffer == expected
+    cancel.assert_awaited_once_with()
 
     await connection._handle_audio_append(_audio_event(b"\x00\x40"))
 
@@ -722,13 +602,14 @@ async def test_server_vad_coalesced_stop_restart_with_open_item_stays_open_until
     assert connection.session.input_audio_buffer == bytearray()
     assert connection._speech_item_id is None
     assert detector.reset_count == 1
+    cancel.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
 async def test_server_vad_commit_without_response_creation() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             _speech_started_result(),
             TurnDetectionResult(
@@ -761,9 +642,9 @@ async def test_server_vad_commit_without_response_creation() -> None:
 
 @pytest.mark.asyncio
 async def test_server_vad_clear_resets_detector_state() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket)
-    detector = _FakeTurnDetector([])
+    detector = FakeTurnDetector([])
     connection._turn_detector = detector
     connection._speech_item_id = "item_existing"
     connection.session.input_audio_buffer.extend(b"\x00\x00")
@@ -775,3 +656,23 @@ async def test_server_vad_clear_resets_detector_state() -> None:
     assert connection.session.input_audio_buffer == bytearray()
     assert connection._speech_item_id is None
     assert detector.reset_count == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"type": "server_vad", "threshold": None, "silence_duration_ms": None}, TurnDetectionConfig()),
+        (
+            {"type": "server_vad", "threshold": 0.0, "prefix_padding_ms": 0, "create_response": False},
+            TurnDetectionConfig(threshold=0.0, prefix_padding_ms=0, create_response=False),
+        ),
+        (
+            {"type": "semantic_vad", "eagerness": "low", "create_response": False},
+            TurnDetectionConfig(type="semantic_vad", eagerness="low", create_response=False),
+        ),
+    ],
+)
+def test_turn_vad_uses_shared_defaults_and_keeps_explicit_overrides(options, expected):
+    connection = _make_connection(ScriptedWebSocket())
+    session = _session_update_event(options).session
+    assert connection._build_turn_detection_config(session) == expected

@@ -285,13 +285,17 @@ class TestStreamingSpeechWebSocket:
         assert capability.streaming_audio and capability.word_timestamps
         assert not capability.retry_failed_segments
 
-    def test_non_streaming_single_frame(self, mocker: MockerFixture):
+    @pytest.mark.parametrize("ping", [False, True], ids=["plain", "ping-before-done"])
+    def test_non_streaming_single_frame(self, mocker: MockerFixture, ping):
         app, speech_service = _build_test_app(mocker=mocker)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/audio/speech/stream") as ws:
                 ws.send_json({"type": "session.config", "voice": "Vivian"})
                 ws.send_json({"type": "input.text", "text": "Hello world. "})
+                if ping:
+                    ws.send_json({"type": "session.ping"})
+                    assert ws.receive_json()["type"] == "session.pong"
                 ws.send_json({"type": "input.done"})
 
                 start = ws.receive_json()
@@ -2014,43 +2018,6 @@ class TestStreamingSpeechWebSocket:
 
                     assert t3 - t1 > idle_timeout
                     assert math.isclose(t3 - t2, idle_timeout, rel_tol=0.01)
-
-    def test_generation_unaffected_by_ping(self, mocker: MockerFixture):
-        app, speech_service = _build_test_app(mocker=mocker)
-
-        with TestClient(app) as client:
-            with client.websocket_connect("/v1/audio/speech/stream") as ws:
-                ws.send_json({"type": "session.config", "voice": "Vivian"})
-                ws.send_json({"type": "input.text", "text": "Hello world. "})
-                ws.send_json({"type": "session.ping"})
-
-                pong = ws.receive_json()
-                assert pong["type"] == "session.pong"
-
-                ws.send_json({"type": "input.done"})
-
-                start = ws.receive_json()
-                assert start["type"] == "audio.start"
-                assert start["sentence_index"] == 0
-                assert start["sentence_text"] == "Hello world."
-                assert start["format"] == "wav"
-
-                audio = ws.receive_bytes()
-                assert audio.startswith(b"RIFF")
-
-                done = ws.receive_json()
-                assert done == {
-                    "type": "audio.done",
-                    "utterance_index": 0,
-                    "sentence_index": 0,
-                    "total_bytes": len(audio),
-                    "error": False,
-                }
-
-                session_done = ws.receive_json()
-                assert session_done == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
-
-        assert speech_service._generate_audio_bytes.await_count == 1
 
 
 class TestWebSocketSentenceSplitting:

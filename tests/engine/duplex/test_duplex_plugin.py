@@ -348,6 +348,7 @@ def test_pipeline_config_binds_one_duplex_plugin_path() -> None:
     framework_sources = [
         *(Path("vllm_omni/engine/duplex").glob("*.py")),
         *(Path("vllm_omni/entrypoints/duplex").glob("*.py")),
+        *(Path("vllm_omni/entrypoints/openai/realtime/duplex").glob("*.py")),
         Path("vllm_omni/engine/duplex_omni_engine.py"),
         Path("vllm_omni/engine/duplex_orchestrator.py"),
         Path("vllm_omni/entrypoints/duplex_omni.py"),

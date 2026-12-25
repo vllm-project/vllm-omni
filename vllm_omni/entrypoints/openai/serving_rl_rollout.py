@@ -38,7 +38,7 @@ from vllm_omni.entrypoints.openai.rollout_session import (
     RolloutSessionNotFoundError,
     RolloutSessionStore,
 )
-from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
+from vllm_omni.entrypoints.robot.serving import RobotPolicyServing
 
 logger = init_logger(__name__)
 
@@ -103,11 +103,11 @@ def _encode_video_output(video: Any) -> dict[str, Any]:
 class ServingRLRollout:
     """HTTP serving layer for RL rollout sessions.
 
-    Wraps ServingRealtimeRobotOpenPI for world_model_env mode.
+    Wraps RobotPolicyServing for world_model_env mode.
     Session state and committed_step_id tracking live in RolloutSessionStore.
     """
 
-    def __init__(self, openpi_serving: ServingRealtimeRobotOpenPI) -> None:
+    def __init__(self, openpi_serving: RobotPolicyServing) -> None:
         self._openpi = openpi_serving
         self._store = RolloutSessionStore()
 
@@ -272,7 +272,7 @@ class ServingRLRollout:
     ) -> Any:
         """Call the engine and return the video (next-observation) output.
 
-        Reuses ServingRealtimeRobotOpenPI.build_request() so request routing,
+        Reuses RobotPolicyServing.build_request() so request routing,
         session_id threading, and OmniDiffusionSamplingParams construction are
         identical to the policy_inference path. DreamZero's formatter peels
         ``video`` into ``result.images`` and leaves only ``actions`` on

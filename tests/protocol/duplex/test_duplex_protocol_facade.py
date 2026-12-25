@@ -36,6 +36,7 @@ CONSUMER_PATHS = (
     "vllm_omni/engine/duplex",
     "vllm_omni/engine/duplex_omni_engine.py",
     "vllm_omni/entrypoints/duplex",
+    "vllm_omni/entrypoints/openai/realtime/duplex",
     "vllm_omni/entrypoints/duplex_omni.py",
     "vllm_omni/clients/duplex.py",
     "vllm_omni/clients/inline_duplex.py",

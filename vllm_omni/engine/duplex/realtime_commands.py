@@ -90,7 +90,7 @@ def _validate_duplex_turn_detection(session_payload: Mapping[str, object]) -> st
     Imported lazily: the validator lives with the Silero VAD backend, and a
     connection that never sends a session object should not pay for loading it.
     """
-    from vllm_omni.engine.duplex.turn_detection import validate_realtime_turn_detection
+    from vllm_omni.engine.realtime.turn_detection import validate_realtime_turn_detection
 
     return validate_realtime_turn_detection(session_payload)
 

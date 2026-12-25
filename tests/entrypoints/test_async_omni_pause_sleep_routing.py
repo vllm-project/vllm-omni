@@ -1353,6 +1353,16 @@ def test_is_sleeping_for_given_stages():
 
 
 @pytest.mark.cpu
+def test_is_sleeping_rejects_invalid_stage_ids():
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "diffusion"])
+        with pytest.raises(ValueError, match="Invalid stage_ids"):
+            await omni.is_sleeping(stage_ids=[9])
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 def test_pause_abort_cancels_pending_submits():
     """pause_generation(mode="abort") cancels generate() submits stuck on a
     full request queue, so their admission slots release (#8678)."""

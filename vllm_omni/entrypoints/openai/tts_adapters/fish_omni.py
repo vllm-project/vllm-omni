@@ -17,9 +17,8 @@ from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class FishOmniAdapter(ARTTSAdapter):
+class FishOmniAdapter(MaxNewTokensAdapter):
     stage_keys = frozenset({"fish_omni"})
     name = "fish_omni_tts"
     supports_reference_codes = True
@@ -135,24 +134,15 @@ class FishOmniAdapter(ARTTSAdapter):
 
             if parse_reference_top_p(request.extra_params["fish_omni_reference_top_p"]) is None:
                 return "fish_omni_reference_top_p must be a number in (0, 1]"
-        server = self.ctx.server
         if request.ref_audio_codes is not None:
             if request.voice:
                 return "'ref_audio_codes' and an uploaded 'voice' are mutually exclusive"
             err = self._reference_codes_error(request.ref_audio_codes)
             if err:
                 return err
-        err = server._apply_uploaded_speaker(request)
+        err = self._validate_voice_clone_input(request)
         if err:
             return err
-        if not request.input or not request.input.strip():
-            return "Input text cannot be empty"
-        if request.ref_audio is not None:
-            fmt_err = server._validate_ref_audio_format(request.ref_audio)
-            if fmt_err:
-                return fmt_err
-            if not request.ref_text or not request.ref_text.strip():
-                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
         err = self._epsilon_cutoff_error(request)
         if err:
             return err
@@ -180,12 +170,3 @@ class FishOmniAdapter(ARTTSAdapter):
             raise ValueError(f"Drama 3 request: {exc}") from exc
         prompt["cache_salt"] = conditioning_cache_salt(request, tts_params)
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type="fish_omni")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

@@ -290,3 +290,16 @@ def test_engine_duplex_uses_canonical_contract_module_names() -> None:
     old_personaplex_dir = REPO_ROOT / "vllm_omni" / "experimental" / "fullduplex" / "personaplex"
     assert not list(old_personaplex_dir.glob("**/*.py"))
     assert not (core_dir / "identity.py").exists()
+
+
+def test_shared_turn_detection_does_not_load_duplex_runtime() -> None:
+    _assert_isolated_import_succeeds(
+        """
+import sys
+from vllm_omni.engine.realtime import turn_detection
+assert 'vllm_omni.engine.duplex' not in sys.modules
+from vllm_omni.engine.duplex import turn_detection as legacy
+for name in turn_detection.__all__:
+    assert getattr(legacy, name) is getattr(turn_detection, name), name
+"""
+    )

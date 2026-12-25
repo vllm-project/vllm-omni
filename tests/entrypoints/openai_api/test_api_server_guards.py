@@ -91,6 +91,7 @@ class _FakeParallelConfig:
 @dataclass
 class _FakeVllmConfig:
     parallel_config: _FakeParallelConfig
+    shutdown_timeout: float = 0
 
 
 class _FakeModels:
@@ -267,7 +268,7 @@ async def test_omni_run_server_worker_forwards_client_config(
 
     monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: app)
-    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args, **_kwargs: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
 
     async def fake_storage_start(*, on_expire) -> None:
@@ -493,7 +494,6 @@ _DIFFUSION_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
-    "sleeping_stages",
     "supported_tasks",
     "stage_configs",
     "vllm_config",
@@ -531,7 +531,6 @@ _MULTISTAGE_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
-    "sleeping_stages",
     "supported_tasks",
     "stage_configs",
     "vllm_config",
@@ -711,7 +710,7 @@ async def test_video_output_warmup_gates_http_startup(monkeypatch, warmup):
             raise RuntimeError("warmup failed")
         events.append("warmup_done")
 
-    async def init_state(engine, state, args):
+    async def init_state(engine, state, args, *, engine_tasks):
         state.engine_client = engine
         state.openai_streaming_video_output = None if warmup == "unsupported" else SimpleNamespace(warmup=run_warmup)
 
@@ -796,7 +795,7 @@ async def _serve_assembled_app(
     async def fake_build_async_omni(*_args, **_kwargs):
         yield engine_client
 
-    async def fake_omni_init_app_state(engine_client, state, args):
+    async def fake_omni_init_app_state(engine_client, state, args, *, engine_tasks):
         state.engine_client = engine_client
 
     async def fake_serve_http(app, **_kwargs):
@@ -835,7 +834,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         finally:
             events.append("engine_closed")
 
-    async def init_state(engine, state, _args):
+    async def init_state(engine, state, _args, *, engine_tasks):
         if exit_path == "app_init":
             raise RuntimeError("app_init failed")
         state.engine_client = engine
@@ -1033,8 +1032,9 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
             vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(_api_process_rank=0)),
         )
 
-    async def fake_omni_init_app_state(engine_client, state, args):
+    async def fake_omni_init_app_state(engine_client, state, args, *, engine_tasks):
         state.engine_client = engine_client
+        assert engine_tasks == captured["supported_tasks"]
         state.initialized_by_omni = True
         state.openai_serving_video = SimpleNamespace(
             shutdown=lambda: captured.__setitem__("video_shutdown", True),
@@ -1130,7 +1130,7 @@ async def test_session_only_frontend_starts_without_prefill_generation(monkeypat
 
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
     monkeypatch.setattr(api_server, "build_async_omni", build_engine)
-    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args, **_kwargs: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "serve_http", serve_http)
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
 
@@ -1199,7 +1199,7 @@ async def test_api_server_assembly_exposes_only_supported_tokenization_routes(
     async def build_engine(*_args, **_kwargs):
         yield _FakeEngineClient()
 
-    async def init_app_state(engine_client, state, _args):
+    async def init_app_state(engine_client, state, _args, *, engine_tasks):
         state.engine_client = engine_client
         state.serving_tokenization = handler if has_tokenization else None
 
@@ -1343,7 +1343,7 @@ async def test_realtime_route_defaults_to_configured_duplex_handler(
     calls: list[str] = []
 
     class _DuplexHandler:
-        async def handle_realtime_session(self, _websocket) -> None:
+        async def handle_websocket(self, _websocket) -> None:
             calls.append("duplex")
 
     class _TurnBasedHandler:
@@ -1380,7 +1380,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
     path: str, replica_policy: str, resume_supported: bool | None, reason: str
 ) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, _websocket) -> None:
+        async def handle_websocket(self, _websocket) -> None:
             pytest.fail("Multi-API requests must not access process-local sessions")
 
     class PendingWarmup:
@@ -1412,7 +1412,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
 @pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: str) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, websocket) -> None:
+        async def handle_websocket(self, websocket) -> None:
             await websocket.accept()
             await websocket.send_json({"type": "session.created"})
             await websocket.close()
@@ -1463,7 +1463,9 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
         fail: Callable[[str], NoReturn] = pytest.fail
         fail("Non-duplex requests must not use the duplex topology guard")
 
-    monkeypatch.setattr(api_server, "_reject_multi_api_duplex", unexpected_guard)
+    from vllm_omni.entrypoints.openai.realtime import serving as realtime_serving
+
+    monkeypatch.setattr(realtime_serving, "_reject_multi_api_duplex", unexpected_guard)
     websocket = SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(
@@ -1485,7 +1487,7 @@ def test_single_api_duplex_session_still_reaches_handler(
     path: str, replica_policy: str, resume_supported: bool
 ) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, websocket) -> None:
+        async def handle_websocket(self, websocket) -> None:
             await websocket.accept()
             await websocket.send_json({"type": "session.created"})
             await websocket.close()
@@ -2098,12 +2100,15 @@ _MODALITY_HANDLERS = _CHAT_HANDLERS | {
         (("speech",), {"openai_serving_speech"}),
         (("audio_generate",), {"openai_serving_audio_generate"}),
         (("x2v",), {"openai_serving_video", "openai_streaming_video_output"}),
+        ((), set()),
     ],
 )
-async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, wired):
-    engine = _FakeEngineClient(stage_configs=[SimpleNamespace(stage_type="diffusion")], supported_tasks=tasks)
+async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, wired, mocker):
+    engine = _FakeEngineClient(stage_configs=[SimpleNamespace(stage_type="diffusion")])
+    query = mocker.spy(engine, "get_supported_tasks")
     state = State()
-    await api_server.omni_init_app_state(engine, state, _minimal_args())
+    await api_server.omni_init_app_state(engine, state, _minimal_args(), engine_tasks=tasks)
+    query.assert_not_awaited()
 
     _assert_app_state_snapshot(
         state,

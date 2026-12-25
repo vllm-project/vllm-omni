@@ -17,6 +17,5 @@ HTTP/FastAPI serving process.
 - Image, video, audio, or streaming-input request parsing.
 - Serving model implementations.
 
-Endpoint-family route bodies are still staged in `openai/api_server.py` during
-the P0.2 helper migration. Route ownership (P0.3) and final folder cleanup (Phase 1)
-are tracked by #5227.
+`openai/api_server.py` mounts the Omni control router and conditionally mounts
+the profiler router. Media routes remain in the OpenAI package.

@@ -2,17 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CoVo-Audio serving adapter."""
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import MaxNewTokensAdapter, PreparedRequest
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
 
 @register_tts_adapter
-class CovoAudioAdapter(ARTTSAdapter):
+class CovoAudioAdapter(MaxNewTokensAdapter):
     stage_keys = frozenset({"fused_thinker_talker"})
     name = "covo_audio"
 
@@ -25,7 +25,7 @@ class CovoAudioAdapter(ARTTSAdapter):
         """``fused_thinker_talker`` is a generic stage key that non-CoVo fused
         deployments also use, so the architecture has to confirm it. A fused
         stage from another model falls through to "not a TTS model"."""
-        return super().matches(model_stage, model_arch) and bool(model_arch) and "CovoAudio" in model_arch
+        return super().matches(model_stage, model_arch) and model_arch is not None and "CovoAudio" in model_arch
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         if not request.input or not request.input.strip():
@@ -46,6 +46,8 @@ class CovoAudioAdapter(ARTTSAdapter):
         from vllm_omni.model_executor.models.covo_audio.prompt_utils import build_covo_audio_prompt_token_ids
 
         if self._tokenizer is None:
+            if self.ctx.engine_client is None:
+                raise RuntimeError("CoVo-Audio requires an engine client to load its tokenizer")
             model_name = self.ctx.engine_client.model_config.model
             try:
                 self._tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
@@ -53,12 +55,3 @@ class CovoAudioAdapter(ARTTSAdapter):
                 raise RuntimeError(f"Failed to load Covo-Audio tokenizer from '{model_name}': {exc}") from exc
         prompt_ids = build_covo_audio_prompt_token_ids(self._tokenizer, request.input)
         return PreparedRequest(prompt={"prompt_token_ids": prompt_ids}, tts_params={}, model_type="covo_audio")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

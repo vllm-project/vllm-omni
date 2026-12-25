@@ -35,3 +35,22 @@ class RealtimeProtocolError(ValueError):
         super().__init__(message)
         self.code = code
         self.event_id = event_id
+
+
+def error_details(
+    message: str,
+    *,
+    code: str | None,
+    error_type: str = "invalid_request_error",
+    event_id: str | None = None,
+    param: str | None = None,
+) -> dict[str, object]:
+    """Render the error object using the originating client's event ID."""
+    error: dict[str, object] = {"type": error_type, "message": message}
+    if code is not None:
+        error["code"] = code
+    if event_id is not None:
+        error["event_id"] = event_id
+    if param is not None:
+        error["param"] = param
+    return error

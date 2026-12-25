@@ -25,6 +25,11 @@ primary_code_paths:
   - vllm_omni/entrypoints/cli/**
   - vllm_omni/entrypoints/openai/**
   - vllm_omni/entrypoints/openpi/**
+  - vllm_omni/entrypoints/positronic/**
+  - vllm_omni/entrypoints/robot/**
+  - vllm_omni/entrypoints/websocket.py
+  - vllm_omni/entrypoints/serve/utils/realtime.py
+  - vllm_omni/engine/realtime/**
   - vllm_omni/entrypoints/client_request_state.py
   - vllm_omni/entrypoints/stage_utils.py
   - vllm_omni/entrypoints/utils.py
@@ -35,6 +40,8 @@ primary_path_exceptions:
   - path: vllm_omni/entrypoints/openai/errors.py
     owner: error_contracts.md
   - path: vllm_omni/entrypoints/duplex/**
+    owner: ../fullduplex.md
+  - path: vllm_omni/entrypoints/openai/realtime/duplex/**
     owner: ../fullduplex.md
   - path: vllm_omni/entrypoints/duplex_omni.py
     owner: ../fullduplex.md
@@ -60,6 +67,9 @@ validation_paths:
   - tests/entrypoints/test_async_omni_pause_sleep_routing.py
   - tests/entrypoints/test_duplex_omni.py
   - tests/entrypoints/duplex/**
+  - tests/engine/test_duplex_import_boundary.py
+  - tests/entrypoints/positronic/**
+  - tests/rl_rollout/**
   - tests/entrypoints/openai_api/test_duplex_api_server.py
   - tests/entrypoints/test_serve.py
   - tests/entrypoints/test_stream_finish_reason.py
@@ -88,8 +98,10 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
-Duplex models use the shared Realtime transport in `entrypoints/duplex` and
-the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+The `/v1/realtime` WebSocket is mounted by `entrypoints/openai/realtime/api_router.py`.
+Its dispatcher selects the session handler before accepting the socket.
+Native duplex sessions use `openai/realtime/duplex` for transport and
+`engine/duplex` for the session runtime. Model-specific decisions, prompts and
 output parsing belong to the model plugin, as in
 `model_executor/models/joyai_vl_interaction/duplex`. See the
 [full-duplex design](../fullduplex.md) for the plugin contract.
@@ -102,7 +114,67 @@ under review in the open roadmap
 PR [#5453](https://github.com/vllm-project/vllm-omni/pull/5453). In-flight
 helper locations are not treated as current paths.
 
-## Ownership boundary
+## Server assembly and route ownership
+
+`openai/api_server.py` builds the app, initializes services for the selected
+engine and mounts routers in order. Duplex and all-diffusion engines have
+dedicated initializers. An all-diffusion pipeline can split text encoding and
+denoising across stages. Only engines without a task query default to
+`generate`. An empty task set from a speech deployment stays empty.
+Chat on a duplex deployment checks both the model's capability and the
+generation task recorded on the application state.
+
+| Request family | Owner under `entrypoints/openai/` |
+| --- | --- |
+| Chat and batch chat | `chat/api_router.py`, with streaming in `chat/streaming.py` and diffusion in `chat/diffusion.py` |
+| Speech, voices and audio generation | `speech/api_router.py`, with voice storage and discovery in `speech/voices.py` |
+| Image generation, editing and segmentation | `images/api_router.py` |
+| Video generation and analysis | `video/generation/api_router.py` and `video/analysis.py` |
+| Streaming video input and output | `video/streaming.py` |
+| RL rollout sessions | `rollout_router.py` |
+
+Image generation starts with each diffusion stage's defaults, merges
+`extra_params`, then applies explicit model options. A supplied sampling
+grid must be a nonempty list of finite numbers.
+Multi-stage image edits accept ordinary input images and reject separate
+`mask_image` and `reference_image` roles before loading media.
+
+A streaming chat choice records which requested modalities have finished.
+It ignores later output from a finished modality, including repeated audio
+packets, while other choices and modalities can continue.
+The last modality supplies a single terminal reason, preserving text truncation
+and tool calls. If the engine omits a modality, the stream emits any pending
+terminal reason at exhaustion. Each choice tracks completion independently.
+
+The streaming audio metrics use the external request ID to find the matching
+engine request. The engine indexes requests by an internal ID with a unique
+suffix. The first audio packet identifies the stage and replica used to
+report continuity when the stream ends.
+
+## Realtime session ownership
+
+A duplex deployment serves native duplex by default. Explicit `duplex=1`
+requires that handler. An unavailable native handler returns `unsupported`
+and closes with code 1008. The multi-worker guard runs before native session
+admission. With `duplex=0`, or by default on a turn-based deployment, the
+dispatcher uses `openai/realtime/registry.py` to check Hy-SimulMT, Ming3
+and the ordinary turn handler in that order. A session-only deployment has no chat-backed turn service.
+See the [serving guide](../../serving/README.md) for client selection.
+
+The selected handler owns the handshake and cleanup. A turn connection
+cancels outstanding generation and transcription on disconnect. A resumable
+duplex session can detach and later replay events on a new connection.
+Their lifetimes stay independent. The turn and Ming3 handlers share 24 kHz
+PCM16 audio helpers. Duplex input keeps its own negotiated format and
+model-specific conversion through `protocol/duplex`.
+
+Turn and duplex share server-side voice activity detection and semantic
+turn detection in `engine/realtime`. The original `engine/duplex` module
+paths re-export those implementations. The startup wait lives in
+`entrypoints/serve/utils/realtime.py`. Native warmup probes and session
+scheduling remain with duplex. Live and Realtime share PCM16 decoding in
+`protocol/realtime/audio.py` and retain separate output encoding and session
+state.
 
 Hy-SimulMT Realtime serving uses a negotiated replacement-hypothesis extension
 on `/v1/realtime`, selected only for `HYV3SpeechForCausalLM`. The transport owns
@@ -190,14 +262,12 @@ this document's subject, and the same reasoning already places
 `vllm_omni/errors.py`, `inputs/` and `outputs/` under contract documents rather
 than under a consumer.
 
-It is deliberately **not** owned by `../fullduplex.md`, even though duplex is
-the codec's only consumer today. RFC #6592 asks for a named owner precisely so
-a second Realtime consumer does not need duplex review to change the codec
-(#6592 open question 8). Ownership here is review scope, not a dependency: the
-codec may not import the engine, the entrypoints or the model code, which
-`tests/protocol/realtime/test_protocol_import_boundary.py` enforces. When a
-second consumer lands (#6592 P0b) the package is expected to graduate to its
-own module document with owners drawn from both consumers.
+Turn-based Realtime uses the shared session, item and speech events and
+error fields directly. Its SDK models still validate client events and
+serialize generated response deltas. Duplex uses the extended vocabulary
+through `protocol/duplex`. The codec may not import engine, entrypoint or
+model code. `tests/protocol/realtime/test_protocol_import_boundary.py`
+enforces this rule.
 
 ## Candidate invariants
 
@@ -219,8 +289,8 @@ implementation that every consumer uses. A wire type MUST NOT carry a
 consumer's internal representation: the duplex mailbox rendering
 (`DuplexCommand.payload()`, whose channel differs from the client event for
 `session.update` and the `conversation.item.*` commands) stays engine-side.
-A duplex consumer (`engine/duplex/**`, `entrypoints/duplex/**`, the duplex
-clients) MUST import `vllm_omni.protocol.duplex` and MUST NOT import
+A duplex consumer (`engine/duplex/**`, `entrypoints/duplex/**`,
+`entrypoints/openai/realtime/duplex/**` or the duplex clients) MUST import `vllm_omni.protocol.duplex` and MUST NOT import
 `vllm_omni.protocol.realtime` directly, so the tier boundary has exactly one
 extension point.
 
@@ -256,6 +326,10 @@ admission — callers must `resume_generation()`. A wake that started before a
 later sleep or pause must not reopen admission after that later transition
 has taken the gate. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
+Manual wake requests query `AsyncOmni.is_sleeping(stage_ids=...)` (which
+validates `stage_ids`) for this decision, and still enter `wake_up()` while a
+level-2 sleep is pending. A completed HTTP wake must not overwrite a newer
+sleep or lose stages recorded during a partially failed sleep.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
 keeps `request_states` until `generate()` consumes the terminal output.
@@ -296,11 +370,13 @@ stage lifecycle ownership in the parent composition root.
 
 ## Robot transport boundary
 
-Robot transports share `ServingRealtimeRobotOpenPI`: `build_request` creates
-an engine request, `generate_result` returns the final structured policy output,
+OpenPI and Positronic keep their own wire formats and share
+`RobotPolicyServing` in `entrypoints/robot/serving.py`. The OpenPI import
+`ServingRealtimeRobotOpenPI` remains an alias. `build_request` creates an
+engine request, `generate_result` returns the final structured policy output,
 and `close_sessions` releases worker state. `get_policy_model_config` resolves
-the model-owned configuration; adapters must not reach into engine internals to
-resolve it again. `await_policy` handles disconnects while policy work runs.
+the model-owned configuration once for the adapters. `await_policy` in
+`robot/connection.py` handles disconnects while policy work runs.
 OpenPI `infer` additionally extracts and validates actions against the declared
 shape contract. Control requests such as reservation and cleanup may have no
 actions, so `generate_result` does not apply OpenPI action extraction.

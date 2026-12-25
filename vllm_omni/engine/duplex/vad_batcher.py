@@ -35,8 +35,8 @@ from typing import cast
 
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.turn_detection import SemanticTurnDetector, TurnDetectionSegment, TurnDetector
-from vllm_omni.engine.duplex.vad import (
+from vllm_omni.engine.realtime.turn_detection import SemanticTurnDetector, TurnDetectionSegment, TurnDetector
+from vllm_omni.engine.realtime.vad import (
     FrameScoreRequest,
     FrameSteps,
     TurnScoreRequest,

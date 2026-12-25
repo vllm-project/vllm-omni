@@ -12,9 +12,8 @@ from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class FishSpeechAdapter(ARTTSAdapter):
+class FishSpeechAdapter(MaxNewTokensAdapter):
     stage_keys = frozenset({"fish_speech_slow_ar"})
     name = "fish_tts"
 
@@ -48,9 +47,9 @@ class FishSpeechAdapter(ARTTSAdapter):
         if self._tokenizer is None:
             from transformers import AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                self.ctx.engine_client.model_config.model, trust_remote_code=True
-            )
+            engine_client = self.ctx.engine_client
+            assert engine_client is not None, "fish_speech serving needs an AR engine client"
+            self._tokenizer = AutoTokenizer.from_pretrained(engine_client.model_config.model, trust_remote_code=True)
         return self._tokenizer
 
     def _estimate_prompt_len(self, text: str, ref_text: str, ref_audio: object) -> int:
@@ -124,20 +123,9 @@ class FishSpeechAdapter(ARTTSAdapter):
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate Fish Speech request parameters. Returns error message or None."""
-        server = self.ctx.server
-        err = server._apply_uploaded_speaker(request)
+        err = self._validate_voice_clone_input(request)
         if err:
             return err
-        if not request.input or not request.input.strip():
-            return "Input text cannot be empty"
-
-        if request.ref_audio is not None:
-            fmt_err = server._validate_ref_audio_format(request.ref_audio)
-            if fmt_err:
-                return fmt_err
-            if not request.ref_text or not request.ref_text.strip():
-                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
-
         return self._validate_max_new_tokens(request)
 
     async def build(
@@ -153,12 +141,3 @@ class FishSpeechAdapter(ARTTSAdapter):
         prompt = await self._build_prompt_async(request, ref_audio_data, has_inline_ref_audio)
         prompt["cache_salt"] = conditioning_cache_salt(request, tts_params)
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type="fish_speech")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

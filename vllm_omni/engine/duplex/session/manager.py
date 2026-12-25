@@ -78,8 +78,8 @@ from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLea
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 from vllm_omni.engine.duplex.session.tool_input import BufferedAudioItem
 from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
-from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
+from vllm_omni.engine.realtime.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.inputs.data import disable_watermarking
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 from vllm_omni.tracing import SessionTrace

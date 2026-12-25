@@ -53,13 +53,14 @@ from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
+from vllm_omni.entrypoints.openai.lora import apply_lora
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.generation.sampling import apply_video_sampling_overrides, require_video_stages
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
@@ -67,6 +68,7 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
     decode_input_reference,
+    normalize_video_outputs,
 )
 from vllm_omni.entrypoints.websocket import WebSocketTransport, receive_text_with_timeout
 from vllm_omni.inputs.data import (
@@ -1274,24 +1276,7 @@ class OmniStreamingVideoOutputHandler:
             gen_params.fps = vp.fps
             gen_params.frame_rate = float(vp.fps)
 
-        provided_fields = request.model_fields_set
-        if "num_inference_steps" in provided_fields and request.num_inference_steps is not None:
-            gen_params.num_inference_steps = request.num_inference_steps
-        if "quality" in provided_fields:
-            gen_params.quality = request.quality
-        if "guidance_scale" in provided_fields and request.guidance_scale is not None:
-            gen_params.guidance_scale = request.guidance_scale
-        if "guidance_scale_2" in provided_fields and request.guidance_scale_2 is not None:
-            gen_params.guidance_scale_2 = request.guidance_scale_2
-        if "true_cfg_scale" in provided_fields and request.true_cfg_scale is not None:
-            gen_params.true_cfg_scale = request.true_cfg_scale
-        if "seed" in provided_fields and request.seed is not None:
-            gen_params.seed = request.seed
-        if "boundary_ratio" in provided_fields and request.boundary_ratio is not None:
-            gen_params.boundary_ratio = request.boundary_ratio
-        if "flow_shift" in provided_fields and request.flow_shift is not None:
-            gen_params.extra_args["flow_shift"] = request.flow_shift
-
+        apply_video_sampling_overrides(request, gen_params)
         if request.extra_params is not None:
             if not isinstance(request.extra_params, dict):
                 raise HTTPException(
@@ -1309,7 +1294,7 @@ class OmniStreamingVideoOutputHandler:
             gen_params.extra_args.update(request.extra_params)
             gen_params.extra_args.pop("latent_cache_key", None)
 
-        self._apply_lora(request.lora, gen_params)
+        apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp
 
     def _validate_reference_limits(self, request: VideoGenerationRequest) -> int:
@@ -1385,23 +1370,6 @@ class OmniStreamingVideoOutputHandler:
             )
         return media_data
 
-    @staticmethod
-    def _apply_lora(lora_body: Any, gen_params: OmniDiffusionSamplingParams) -> None:
-        try:
-            lora_requests, lora_scales = parse_lora_requests(lora_body)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST.value,
-                detail=str(e),
-            ) from e
-
-        if not lora_requests:
-            return
-
-        assert lora_scales is not None
-        gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
-
     async def _iter_generation_outputs(
         self,
         prompt: OmniTextPrompt,
@@ -1409,19 +1377,7 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         progress: _SessionProgress,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
-        stage_configs = self._stage_configs or self._engine_client.stage_configs
-        if not stage_configs:
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="Stage configs not found. Start server with an omni diffusion model.",
-            )
-
-        if not is_video_generation_pipeline(stage_configs):
-            raise HTTPException(
-                status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
-                detail="No final video output stage found in video generation pipeline.",
-            )
-
+        stage_configs = require_video_stages(self._stage_configs or getattr(self._engine_client, "stage_configs", None))
         sampling_params_list = build_stage_sampling_params_list(
             list(stage_configs),
             get_default_sampling_params_list(self._engine_client),
@@ -1437,33 +1393,6 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
             yield output
 
-    @staticmethod
-    def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
-        if videos is None:
-            return []
-        if isinstance(videos, (torch.Tensor, np.ndarray)) and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
-        if isinstance(videos, list):
-            if not videos:
-                return []
-            first = videos[0]
-            if isinstance(first, (torch.Tensor, np.ndarray)) and first.ndim == 5:
-                flattened: list[DiffusionPayloadValue] = []
-                for item in videos:
-                    if isinstance(item, (torch.Tensor, np.ndarray)) and item.ndim == 5:
-                        flattened.extend([item[i] for i in range(item.shape[0])])
-                    else:
-                        flattened.append(item)
-                return flattened
-            if isinstance(first, list):
-                return videos
-            if isinstance(first, (torch.Tensor, np.ndarray)) and first.ndim == 3:
-                return [videos]
-            if isinstance(first, Image.Image):
-                return [videos]
-            return videos
-        return [videos]
-
     def _extract_video_outputs(self, result: OmniRequestOutput) -> list[DiffusionPayloadValue]:
         videos: DiffusionPayloadValue | None = None
         if result.images:
@@ -1474,7 +1403,7 @@ class OmniStreamingVideoOutputHandler:
         if videos is None:
             videos = result.multimodal_output.get("video")
 
-        normalized = self._normalize_video_outputs(videos)
+        normalized = normalize_video_outputs(videos, arrays_only=True)
         if not normalized:
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

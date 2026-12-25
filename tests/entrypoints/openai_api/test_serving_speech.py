@@ -69,6 +69,7 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _audio_format_headers,
     _coerce_sample_rate,
 )
+from vllm_omni.entrypoints.openai.speech import voices
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
     PreparedRequest,
@@ -491,47 +492,41 @@ class TestAudioMixin:
         assert result.shape == (12000, 2)
 
 
-# Helper to create mock model output for endpoint tests
+def _mock_audio_output(request_id: str, multimodal_output: dict, *, finished: bool) -> OmniRequestOutput:
+    output = SimpleNamespace(
+        index=0,
+        text="",
+        token_ids=[],
+        finish_reason="stop",
+        stop_reason=None,
+        logprobs=None,
+    )
+    source = SimpleNamespace(
+        request_id=request_id,
+        outputs=[output],
+        multimodal_output=multimodal_output,
+        finished=finished,
+        prompt_token_ids=None,
+        encoder_prompt_token_ids=None,
+        num_cached_tokens=None,
+        prompt_logprobs=None,
+        kv_transfer_params=None,
+    )
+    return OmniRequestOutput.from_stage_output(source, stage_id=0, final_output_type="audio", finished=finished)
+
+
 def create_mock_audio_output_for_test(
     request_id: str = "speech-mock-123",
     metrics: dict | None = None,
     audio_sample_rate: int | None = None,
 ) -> OmniRequestOutput:
-    class MockCompletionOutput:
-        def __init__(self, index: int = 0):
-            self.index = index
-            self.text = ""
-            self.token_ids: list[int] = []
-            self.finish_reason = "stop"
-            self.stop_reason = None
-            self.logprobs = None
-
-    class MockRequestOutput:
-        def __init__(self, request_id: str, audio_tensor: torch.Tensor):
-            self.request_id = request_id
-            self.outputs = [MockCompletionOutput(index=0)]
-            self.multimodal_output = {"audio": audio_tensor}
-            if audio_sample_rate is not None:
-                self.multimodal_output["audio_sample_rate"] = audio_sample_rate
-            self.finished = True
-            self.prompt_token_ids = None
-            self.encoder_prompt_token_ids = None
-            self.num_cached_tokens = None
-            self.prompt_logprobs = None
-            self.kv_transfer_params = None
-
-    num_samples = 24000
-    audio_tensor = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, num_samples))
-    mock_request_output = MockRequestOutput(request_id=request_id, audio_tensor=audio_tensor)
-
+    payload: dict = {"audio": torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))}
+    if audio_sample_rate is not None:
+        payload["audio_sample_rate"] = audio_sample_rate
+    output = _mock_audio_output(request_id, payload, finished=True)
     if metrics is None:
         metrics = {"stage_metrics": {"0": {"num_tokens_in": 0, "num_tokens_out": 5}}}
 
-    output = OmniRequestOutput.from_stage_output(
-        mock_request_output,
-        stage_id=0,
-        final_output_type="audio",
-    )
     output.metrics = metrics
     return output
 
@@ -794,7 +789,7 @@ async def test_server_worker_applies_speech_only_endpoint_restrictions(
         del args, kwargs
         yield engine
 
-    async def fake_init_app_state(engine_client, state, args):
+    async def fake_init_app_state(engine_client, state, args, *, engine_tasks):
         del args
         state.engine_client = engine_client
         state.openai_serving_chat = chat_handler
@@ -1295,7 +1290,7 @@ class TestSpeechAPI:
 
     def test_upload_voice_unrecognized_payload_skips_vllm_loader(self, client, real_audio_decoder, mocker):
         """Only AAC/WebM/MP4 content falls through to the vLLM loader after soundfile fails."""
-        loader = mocker.patch.object(serving_speech_module, "AudioMediaIO")
+        loader = mocker.patch.object(voices, "AudioMediaIO")
         files = {"audio_sample": ("ref.aac", b"ffconcat version 1.0\nfile ref.wav\n", "audio/aac")}
         response = client.post("/v1/audio/voices", files=files, data={"consent": "c1", "name": "text_payload"})
         assert response.status_code == 400
@@ -2632,52 +2627,33 @@ class TestTTSMethods:
         assert f"{expected_variant} checkpoint does not support task_type='{requested_task}'" in result
 
     @pytest.mark.parametrize(
-        "model_path",
+        ("model_path", "variant", "accepts_base"),
         [
-            "/models/base_models/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-            "/models/base_models/Qwen3-TTS-12Hz-1.7B-custom_voice",
+            ("/models/base_models/Qwen3-TTS-12Hz-1.7B-CustomVoice", None, False),
+            ("/models/base_models/Qwen3-TTS-12Hz-1.7B-custom_voice", None, False),
+            ("/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/20260623_01", None, False),
+            ("/mnt/base_models/qwen3-tts-1.7b-ckpt", None, True),
+            ("/mnt/base_models/qwen3-tts-1.7b-ckpt", "custom_voice", False),
+            ("/models/Qwen3-TTS-12Hz-1.7B-Base", "custom_voice", False),
+            ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Base", True),
         ],
+        ids=["path", "underscores", "dated-snapshot", "unrelated-parent", "config", "conflicting-path", "match"],
     )
-    def test_task_type_variant_falls_back_to_model_path(self, speech_server, model_path):
+    def test_qwen3_base_task_variant_resolution(self, speech_server, model_path, variant, accepts_base):
         speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model=model_path,
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
+        config = SimpleNamespace(talker_config=SimpleNamespace(hidden_size=2048))
+        if variant is not None:
+            config.tts_model_type = variant
+        speech_server.engine_client.model_config = SimpleNamespace(model=model_path, hf_config=config)
+        request = OpenAICreateSpeechRequest(
+            input="Hello", task_type="Base", ref_audio="data:audio/wav;base64,abc", x_vector_only_mode=True
         )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
-
-    def test_task_type_variant_falls_back_to_dated_snapshot_directory(self, speech_server):
-        """Metadata-less dated exports use the nearest matching path component."""
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/20260623_01",
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
+        error = speech_server._validate_tts_request(request)
+        if accepts_base:
+            assert error is None
+        else:
+            assert error is not None
+            assert "CustomVoice checkpoint does not support task_type='Base'" in error
 
     def test_task_type_variant_unknown_config_falls_back_to_model_path(self, speech_server):
         """An unrecognized metadata value should not discard a useful path signal."""
@@ -2695,66 +2671,6 @@ class TestTTSMethods:
 
         assert result is not None
         assert "Base checkpoint does not support task_type='CustomVoice'" in result
-
-    def test_task_type_variant_path_does_not_match_nonvariant_parent_components(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/mnt/base_models/qwen3-tts-1.7b-ckpt",
-            hf_config=SimpleNamespace(
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-
-        # Path fallback walks ancestors for dated snapshots, but base_models
-        # is not a delimited variant marker and must not imply Base.
-        assert speech_server._validate_tts_request(req) is None
-
-    def test_task_type_variant_config_wins_over_conflicting_path(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="/mnt/base_models/qwen3-tts-1.7b-ckpt",
-            hf_config=SimpleNamespace(
-                tts_model_type="custom_voice",
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-        result = speech_server._validate_tts_request(req)
-
-        assert result is not None
-        assert "CustomVoice checkpoint does not support task_type='Base'" in result
-
-    def test_matching_task_type_and_model_variant_is_accepted(self, speech_server):
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-            hf_config=SimpleNamespace(
-                tts_model_type="Base",
-                talker_config=SimpleNamespace(hidden_size=2048),
-            ),
-        )
-
-        req = OpenAICreateSpeechRequest(
-            input="Hello",
-            task_type="Base",
-            ref_audio="data:audio/wav;base64,abc",
-            x_vector_only_mode=True,
-        )
-
-        assert speech_server._validate_tts_request(req) is None
 
     def test_stored_voice_uses_base_then_checks_model_variant(self, speech_server):
         speech_server._tts_model_type = "qwen3_tts"
@@ -2919,12 +2835,6 @@ class TestTTSMethods:
         assert isinstance(vcp["ref_spk_embedding"], list)
         assert len(vcp["ref_spk_embedding"]) == 1024
         assert params["x_vector_only_mode"] == [True]
-
-    def test_build_tts_params_without_speaker_embedding(self, speech_server):
-        """Without speaker_embedding, voice_clone_prompt is not set."""
-        req = OpenAICreateSpeechRequest(input="Hello", voice="Ryan", language="English")
-        params = speech_server._build_tts_params(req)
-        assert "voice_clone_prompt" not in params
 
     @pytest.mark.asyncio
     async def test_resolve_ref_audio_reuses_decoded_audio_for_same_source(self, speech_server):
@@ -3475,50 +3385,15 @@ class TestTTSMethods:
         assert "ref_code_length" not in params
         assert params.get("ref_text") != ["precomputed transcript"]
 
-    def test_precomputed_qwen3_missing_safetensors_is_not_registered(self, speech_server, tmp_path):
-        """Manifest entries are not supported speakers unless their safetensors load."""
-        _write_custom_voice_manifest(
-            tmp_path,
-            model_type="qwen3_tts",
-            voices={"Alice": {"file": "missing.safetensors", "mode": "xvec", "embedding_dim": 4}},
-        )
-        speech_server._tts_model_type = "qwen3_tts"
-        speech_server.engine_client.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                custom_voice_dir=str(tmp_path),
-                talker_config=SimpleNamespace(hidden_size=4),
-            )
-        )
-        speech_server._adapter = speech_server._get_tts_adapter()
-
-        profiles = speech_server._adapter._load_precomputed_speakers()
-        assert profiles == {}
-
-        speech_server._adapter.capabilities = replace(
-            speech_server._adapter.capabilities,
-            precomputed_speakers=profiles,
-        )
-        assert "alice" not in speech_server._adapter.capabilities.precomputed_speakers
-        req = OpenAICreateSpeechRequest(input="Hello", voice="Alice")
-        assert speech_server._validate_tts_request(req) is not None
-
-    def test_precomputed_qwen3_icl_without_ref_code_is_not_registered(self, speech_server, tmp_path):
-        """Qwen3 ICL profiles without ref_code cannot be exposed by the API layer."""
+    @pytest.mark.parametrize("mode", ["xvec", "icl"], ids=["missing-file", "missing-ref-code"])
+    def test_incomplete_qwen3_profile_is_not_registered(self, speech_server, tmp_path, mode):
         from safetensors.torch import save_file
 
-        save_file({"speaker_embedding": torch.arange(4, dtype=torch.float32)}, str(tmp_path / "alice.safetensors"))
-        _write_custom_voice_manifest(
-            tmp_path,
-            model_type="qwen3_tts",
-            voices={
-                "Alice": {
-                    "file": "alice.safetensors",
-                    "mode": "icl",
-                    "ref_text": "reference transcript",
-                    "embedding_dim": 4,
-                }
-            },
-        )
+        profile = {"file": "alice.safetensors", "mode": mode, "embedding_dim": 4}
+        if mode == "icl":
+            save_file({"speaker_embedding": torch.arange(4, dtype=torch.float32)}, str(tmp_path / "alice.safetensors"))
+            profile["ref_text"] = "reference transcript"
+        _write_custom_voice_manifest(tmp_path, model_type="qwen3_tts", voices={"Alice": profile})
         speech_server._tts_model_type = "qwen3_tts"
         speech_server.engine_client.model_config = SimpleNamespace(
             hf_config=SimpleNamespace(
@@ -3666,6 +3541,7 @@ class TestTTSMethods:
         req = OpenAICreateSpeechRequest(input="Hello", voice="Ryan", language="English")
         params = speech_server._build_tts_params(req)
 
+        assert "voice_clone_prompt" not in params
         assert params["text"] == ["Hello"]
         assert params["speaker"] == ["Ryan"]
         assert params["language"] == ["English"]
@@ -3955,8 +3831,6 @@ class TestTTSMethods:
     def test_get_uploaded_audio_data(self, speech_server, mocker: MockerFixture):
         """Returns a data URL by loading audio via safetensors + re-encoding WAV."""
         mocker.patch("pathlib.Path.exists", return_value=True)
-        mocker.patch("soundfile.write")
-        mocker.patch("base64.b64encode", return_value=b"ZmFrZWF1ZGlv")
         mock_ctx = mocker.MagicMock()
         mock_ctx.keys.return_value = ["audio"]
         mock_ctx.get_tensor.return_value = torch.zeros(88200)
@@ -3975,7 +3849,10 @@ class TestTTSMethods:
             }
         }
         result = speech_server._get_uploaded_audio_data("test_voice")
-        assert result == "data:audio/wav;base64,ZmFrZWF1ZGlv"
+        assert result is not None and result.startswith("data:audio/wav;base64,")
+        samples, rate = _REAL_SF_READ(io.BytesIO(base64.b64decode(result.split(",", 1)[1], validate=True)))
+        assert rate == 44100 and samples.shape == (88200,)
+        assert not samples.any()
 
     def test_get_uploaded_audio_data_missing_file(self, speech_server, mocker: MockerFixture):
         """Test _get_uploaded_audio_data when file is missing."""
@@ -4663,96 +4540,22 @@ class TestStreamingProtocolValidation:
         assert req.is_raw_audio_stream() is False
 
 
-def _build_streaming_speech_app(
-    mocker: MockerFixture,
-    chunk: torch.Tensor | None = None,
-    sample_rate: int | None = None,
-    sparse_first: bool = False,
-) -> FastAPI:
-    """Speech app whose mock engine yields one intermediate then one final chunk.
-
-    ``sample_rate`` is reported as the model's ``sr`` when given; omitted, the
-    serving layer's 24 kHz default applies (as for most TTS models).
-    """
+def _streaming_speech_server(mocker, generate):
     mock_engine_client = mocker.MagicMock()
     mock_engine_client.errored = False
-    if chunk is None:
-        chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
-
-    def _make_output(
-        finished: bool,
-        *,
-        output_chunk: torch.Tensor = chunk,
-        output_sample_rate: int | torch.Tensor | None = sample_rate,
-    ) -> OmniRequestOutput:
-        mm_output: dict = {"audio": output_chunk}
-        if output_sample_rate is not None:
-            mm_output["sr"] = (
-                output_sample_rate if isinstance(output_sample_rate, torch.Tensor) else torch.tensor(output_sample_rate)
-            )
-
-        class MockCompletionOutput:
-            def __init__(self, index: int = 0):
-                self.index = index
-                self.text = ""
-                self.token_ids: list[int] = []
-                self.finish_reason = "stop"
-                self.stop_reason = None
-                self.logprobs = None
-
-        class MockRequestOutput:
-            def __init__(self, multimodal_output: dict):
-                self.request_id = "speech-stream-test"
-                self.outputs = [MockCompletionOutput(index=0)]
-                self.multimodal_output = multimodal_output
-                self.finished = finished
-                self.prompt_token_ids = None
-                self.encoder_prompt_token_ids = None
-                self.num_cached_tokens = None
-                self.prompt_logprobs = None
-                self.kv_transfer_params = None
-
-        return OmniRequestOutput.from_stage_output(
-            MockRequestOutput(mm_output),
-            stage_id=0,
-            final_output_type="audio",
-            finished=finished,
-        )
-
-    async def mock_generate_streaming(*args, **kwargs):
-        if sparse_first:
-            yield _make_output(
-                finished=False,
-                output_chunk=torch.empty(0),
-                output_sample_rate=torch.empty(0),
-            )
-        else:
-            yield _make_output(finished=False)
-        yield _make_output(finished=True)
-
-    mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
+    mock_engine_client.generate = mocker.MagicMock(side_effect=generate)
     mock_engine_client.default_sampling_params_list = [{}]
     mock_models = mocker.MagicMock()
     mock_models.is_base_model.return_value = True
 
-    speech_server = OmniOpenAIServingSpeech(
+    return OmniOpenAIServingSpeech(
         engine_client=mock_engine_client,
         models=mock_models,
         request_logger=mocker.MagicMock(),
     )
-    speech_server._tts_model_type = None
-    speech_server._adapter = None
-    speech_server._diffusion_mode = False
-    mocker.patch.object(speech_server, "_uses_native_speed_control", return_value=False)
-    mocker.patch.object(
-        speech_server,
-        "create_error_response",
-        side_effect=lambda message, **_: JSONResponse(
-            status_code=400,
-            content={"error": {"message": message}},
-        ),
-    )
 
+
+def _speech_app(speech_server):
     original_create_speech = speech_server.create_speech
     sig = signature(original_create_speech)
     new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
@@ -4768,6 +4571,62 @@ def _build_streaming_speech_app(
     app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
     app.state.speech_server = speech_server
     return app
+
+
+def _build_streaming_speech_app(
+    mocker: MockerFixture,
+    chunk: torch.Tensor | None = None,
+    sample_rate: int | None = None,
+    sparse_first: bool = False,
+) -> FastAPI:
+    """Speech app whose mock engine yields one intermediate then one final chunk.
+
+    ``sample_rate`` is reported as the model's ``sr`` when given; omitted, the
+    serving layer's 24 kHz default applies (as for most TTS models).
+    """
+    if chunk is None:
+        chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+
+    def _make_output(
+        finished: bool,
+        *,
+        output_chunk: torch.Tensor = chunk,
+        output_sample_rate: int | torch.Tensor | None = sample_rate,
+    ) -> OmniRequestOutput:
+        mm_output: dict = {"audio": output_chunk}
+        if output_sample_rate is not None:
+            mm_output["sr"] = (
+                output_sample_rate if isinstance(output_sample_rate, torch.Tensor) else torch.tensor(output_sample_rate)
+            )
+
+        return _mock_audio_output("speech-stream-test", mm_output, finished=finished)
+
+    async def mock_generate_streaming(*args, **kwargs):
+        if sparse_first:
+            yield _make_output(
+                finished=False,
+                output_chunk=torch.empty(0),
+                output_sample_rate=torch.empty(0),
+            )
+        else:
+            yield _make_output(finished=False)
+        yield _make_output(finished=True)
+
+    speech_server = _streaming_speech_server(mocker, mock_generate_streaming)
+    speech_server._tts_model_type = None
+    speech_server._adapter = None
+    speech_server._diffusion_mode = False
+    mocker.patch.object(speech_server, "_uses_native_speed_control", return_value=False)
+    mocker.patch.object(
+        speech_server,
+        "create_error_response",
+        side_effect=lambda message, **_: JSONResponse(
+            status_code=400,
+            content={"error": {"message": message}},
+        ),
+    )
+
+    return _speech_app(speech_server)
 
 
 class TestStreamingResponse:
@@ -5017,33 +4876,7 @@ class TestStreamingResponse:
             raise RuntimeError("boom: simulated engine failure")
             yield  # pragma: no cover - generator marker, unreachable
 
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
-        mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
-        mock_engine_client.default_sampling_params_list = [{}]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-
-        speech_server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
-        )
-
-        original_create_speech = speech_server.create_speech
-        sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
-        new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
-
-        async def awaitable_create_speech(*args, **kwargs):
-            return await original_create_speech(*args, **kwargs)
-
-        awaitable_create_speech.__signature__ = new_sig  # type: ignore[attr-defined]
-        speech_server.create_speech = awaitable_create_speech
-
-        app = FastAPI()
-        app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
-        return app
+        return _speech_app(_streaming_speech_server(mocker, mock_generate_streaming))
 
     def test_sse_emits_error_event_on_generator_failure(self, erroring_streaming_app):
         """An exception inside the SSE generator must surface as a speech.audio.error event."""
@@ -6245,69 +6078,13 @@ class TestWAVStreaming:
     @pytest.fixture
     def wav_streaming_app(self, mocker: MockerFixture):
         """Test app configured for WAV streaming."""
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
 
-        def _make_output(finished: bool) -> OmniRequestOutput:
-            chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+        async def generate(*args, **kwargs):
+            for finished in (False, True):
+                chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+                yield _mock_audio_output("speech-wav-stream-test", {"audio": chunk, "sr": 24000}, finished=finished)
 
-            class MockCompletionOutput:
-                def __init__(self, index: int = 0):
-                    self.index = index
-                    self.text = ""
-                    self.token_ids: list[int] = []
-                    self.finish_reason = "stop"
-                    self.stop_reason = None
-                    self.logprobs = None
-
-            class MockRequestOutput:
-                def __init__(self, audio_tensor: torch.Tensor):
-                    self.request_id = "speech-wav-stream-test"
-                    self.outputs = [MockCompletionOutput(index=0)]
-                    self.multimodal_output = {"audio": audio_tensor, "sr": 24000}
-                    self.finished = finished
-                    self.prompt_token_ids = None
-                    self.encoder_prompt_token_ids = None
-                    self.num_cached_tokens = None
-                    self.prompt_logprobs = None
-                    self.kv_transfer_params = None
-
-            return OmniRequestOutput.from_stage_output(
-                MockRequestOutput(audio_tensor=chunk),
-                stage_id=0,
-                final_output_type="audio",
-                finished=finished,
-            )
-
-        async def mock_generate_streaming(*args, **kwargs):
-            yield _make_output(finished=False)
-            yield _make_output(finished=True)
-
-        mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
-        mock_engine_client.default_sampling_params_list = [{}]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-
-        speech_server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
-        )
-
-        original_create_speech = speech_server.create_speech
-        sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
-        new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
-
-        async def awaitable_create_speech(*args, **kwargs):
-            return await original_create_speech(*args, **kwargs)
-
-        awaitable_create_speech.__signature__ = new_sig  # type: ignore[attr-defined]
-        speech_server.create_speech = awaitable_create_speech
-
-        app = FastAPI()
-        app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
-        return app
+        return _speech_app(_streaming_speech_server(mocker, generate))
 
     def test_wav_streaming_success(self, wav_streaming_app):
         """Test WAV format streaming returns correct content type and includes WAV header."""
@@ -7381,62 +7158,21 @@ class TestTTSAsyncOffloading:
         decoded = np.frombuffer(b"".join(chunks), dtype=np.int16)
         assert np.all(np.diff(decoded.astype(np.int32)) >= 0)
 
-    def test_prepare_speech_generation_treats_sse_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream_format=sse should request delta-style multimodal outputs."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="sse")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_treats_stream_true_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream=True should request delta-style multimodal outputs for SSE streaming."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream=True, response_format="pcm")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_treats_audio_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
-        """stream_format=audio should request delta-style multimodal outputs."""
-        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
-        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
-            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
-        )
-        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
-        mock_coerce = mocker.patch(
-            "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
-            return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
-        )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
-
-        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, True)
-
-    def test_prepare_speech_generation_no_async_chunk_stream_uses_final_only(
-        self, qwen3_tts_server, mocker: MockerFixture
+    @pytest.mark.parametrize(
+        ("options", "async_chunk", "expect_delta"),
+        [
+            ({"stream_format": "sse"}, True, True),
+            ({"stream": True, "response_format": "pcm"}, True, True),
+            ({"stream_format": "audio", "response_format": "pcm"}, True, True),
+            ({"stream_format": "audio", "response_format": "pcm"}, False, False),
+            ({}, True, False),
+        ],
+        ids=["sse", "stream", "audio", "full-payload", "non-streaming"],
+    )
+    def test_prepare_speech_generation_selects_delta_output(
+        self, qwen3_tts_server, mocker, options, async_chunk, expect_delta
     ):
-        """Full-payload TTS streaming should not request delta multimodal outputs."""
-        qwen3_tts_server.engine_client.model_config.async_chunk = False
+        qwen3_tts_server.engine_client.model_config.async_chunk = async_chunk
         qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
         qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
             return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
@@ -7446,11 +7182,9 @@ class TestTTSAsyncOffloading:
             "vllm_omni.entrypoints.openai.serving_speech.coerce_param_message_types",
             return_value=qwen3_tts_server.engine_client.default_sampling_params_list,
         )
-        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
-
+        request = OpenAICreateSpeechRequest(input="hello", **options)
         asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
-
-        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
+        mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, expect_delta)
 
     @pytest.mark.parametrize(
         ("async_chunk", "expected_output_kind"),

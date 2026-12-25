@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import MaxNewTokensAdapter, PreparedRequest
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_supported_speakers
 
 if TYPE_CHECKING:
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class VoxtralTTSAdapter(ARTTSAdapter):
+class VoxtralTTSAdapter(MaxNewTokensAdapter):
     stage_keys = frozenset({"audio_generation"})
     name = "voxtral_tts"
     # Stage-0 logits are fixed (audio-token / EOS); acoustic frames come from
@@ -111,12 +111,3 @@ class VoxtralTTSAdapter(ARTTSAdapter):
         assert self.ctx.engine_client is not None
         config = self.ctx.engine_client.model_config.hf_config.audio_config
         return load_supported_speakers(self.ctx.engine_client, config)
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

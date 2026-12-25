@@ -20,11 +20,10 @@ from vllm.logger import init_logger
 from vllm_omni.entrypoints.openai.protocol.audio import RegisteredVoiceReference
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     OutputPolicy,
     PreparedRequest,
     TTSGenerationError,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 from vllm_omni.model_executor.models.moss_tts.processor_loading import load_moss_processor
@@ -111,7 +110,7 @@ def _code_grid_cache_salt(audio_codes: Any) -> str:
     return digest.hexdigest()[:32]
 
 
-class _MossTTSAdapterBase(ARTTSAdapter):
+class _MossTTSAdapterBase(MaxNewTokensAdapter):
     # Audio codes are sampled inside the model with fixed per-variant settings
     # (temperature 0.8 realtime, 1.7 local/delay) or, for Nano, its own
     # text_/audio_ settings; stage SamplingParams.temperature never reaches them.
@@ -688,15 +687,6 @@ class _MossTTSAdapterBase(ARTTSAdapter):
             model_type=self.name,
             output_policy=OutputPolicy(accumulate_nonstreaming=self.accumulate_nonstreaming),
         )
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)
 
 
 @register_tts_adapter

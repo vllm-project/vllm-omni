@@ -42,10 +42,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 @pytest.mark.parametrize(
-    "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]
+    "modalities",
+    [("audio", "text"), ("text", "audio"), ("text",), ("text", "audio", "audio"), ("audio", "audio", "text")],
+    ids=["audio-first", "audio-last", "missing-audio", "repeated-audio-terminal", "repeated-before-text"],
 )
 async def test_stream_preserves_text_termination_until_last_modality(mocker, finish_reason, modalities):
     serving = build_serving_chat()
+    del serving._create_audio_choice
     request = make_request(modalities=["text", "audio"], n=2)
 
     async def results():
@@ -54,6 +57,8 @@ async def test_stream_preserves_text_termination_until_last_modality(mocker, fin
                 reason = finish_reason if modality == "text" and index == 0 else "stop"
                 output = make_text_omni_output(text="Hello", finish_reason=reason, index=index)
                 output.final_output_type = modality
+                if modality == "audio":
+                    output.outputs[0].multimodal_output = {"audio": torch.ones(240)}
                 yield output
 
     lines = await collect_stream(
@@ -69,6 +74,14 @@ async def test_stream_preserves_text_termination_until_last_modality(mocker, fin
     )
     chunks = parse_sse_chunks(lines)
     assert not any("error" in chunk for chunk in chunks)
+    audio_indices = [
+        choice["index"]
+        for chunk in chunks
+        if chunk.get("modality") == "audio"
+        for choice in chunk["choices"]
+        if choice["delta"].get("content")
+    ]
+    assert audio_indices == ([0, 1] if "audio" in modalities else [])
     reasons = [
         (choice["index"], choice["finish_reason"])
         for chunk in chunks

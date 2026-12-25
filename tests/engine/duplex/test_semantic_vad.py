@@ -547,7 +547,7 @@ def test_a_configured_model_with_the_wrong_checksum_is_refused(tmp_path) -> None
 
 
 def test_the_backend_is_loaded_once_and_shared(monkeypatch, tmp_path) -> None:
-    import vllm_omni.engine.duplex.smart_turn as smart_turn
+    import vllm_omni.engine.realtime.smart_turn as smart_turn
 
     path = tmp_path / "smart-turn.onnx"
     path.write_bytes(b"x")
@@ -584,7 +584,7 @@ def test_a_missing_backend_fails_the_first_chunk_explicitly(tmp_path) -> None:
 
 
 def test_first_audio_chunk_loads_backend_before_any_candidate_pause(monkeypatch, tmp_path) -> None:
-    import vllm_omni.engine.duplex.smart_turn as smart_turn
+    import vllm_omni.engine.realtime.smart_turn as smart_turn
 
     path = tmp_path / "smart-turn.onnx"
     path.write_bytes(b"x")

@@ -8,8 +8,8 @@ import hashlib
 import pytest
 
 from tests.engine.duplex.test_session_runner import append_audio, close_harness, find, open_harness
-from vllm_omni.engine.duplex import smart_turn
 from vllm_omni.engine.duplex.turn_detection import SemanticTurnDetector, TurnDetectionConfig
+from vllm_omni.engine.realtime import smart_turn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

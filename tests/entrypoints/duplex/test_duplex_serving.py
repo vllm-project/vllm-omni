@@ -29,9 +29,9 @@ from vllm_omni.engine.duplex.events import (
     SessionUpdated,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
-from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope, parse_resume_request
 from vllm_omni.entrypoints.duplex.serving import OmniDuplexSessionHandler
-from vllm_omni.entrypoints.duplex.websocket import MAX_EVENT_BYTES
+from vllm_omni.entrypoints.openai.realtime.duplex.realtime_input import RealtimeEnvelope, parse_resume_request
+from vllm_omni.entrypoints.openai.realtime.duplex.websocket import MAX_EVENT_BYTES
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

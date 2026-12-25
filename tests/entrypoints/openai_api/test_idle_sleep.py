@@ -41,11 +41,9 @@ def _prepare_server(monkeypatch, omni, app, *, timeout, pure_diffusion):
     for idx, stage in enumerate(omni.engine.stage_configs):
         stage.stage_id = idx
         stage.model_config = OmniStageModelConfig(enable_sleep_mode=True)
-    config = None if pure_diffusion else _FakeVllmConfig(_FakeParallelConfig(0))
-    if config is not None:
-        config.shutdown_timeout = timeout
+    config = None if pure_diffusion else _FakeVllmConfig(_FakeParallelConfig(0), shutdown_timeout=timeout)
 
-    async def init_state(engine, state, args):
+    async def init_state(engine, state, args, *, engine_tasks):
         state.engine_client = engine
 
     monkeypatch.setattr(AsyncOmni, "vllm_config", property(lambda _: config))
