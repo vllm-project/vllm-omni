@@ -130,24 +130,25 @@ def test_camera_timestamps_reconfigure_without_changing_policy():
         plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_camera_timestamps": "false"}))
 
 
-async def test_retention_works_past_eight_messages_and_preserves_whole_turns():
+@pytest.mark.parametrize("chunk, expected", [(None, 24), (1, 2)])
+async def test_retention_works_past_eight_messages_and_preserves_whole_turns(chunk, expected):
     history = text_history(32)
     probe = runtime()
     s = probe.create_state()
     sync_history(s, history)
     costs = [probe._source_tokens(PromptGroup.from_history(s, i, i + 2)) for i in range(0, len(history), 2)]
     owner = runtime(
-        compression_trigger_tokens=sum(costs) - 1, keep_recent_dialogue_tokens=sum(costs[-4:]), chunk_messages=1
+        compression_trigger_tokens=sum(costs) - 1, keep_recent_dialogue_tokens=sum(costs[-4:]), chunk_messages=chunk
     )
     state = owner.create_state()
     sync_history(state, history)
     req = await owner.prepare(state)
-    assert req.model_source.end == 24
-    assert "message 23" in req.prompt["prompt"] and "message 24" not in req.prompt["prompt"]
+    assert req.model_source.end == expected
+    assert f"message {expected - 1}" in req.prompt["prompt"] and f"message {expected}" not in req.prompt["prompt"]
     assert owner.apply(state, req, completion("Earlier facts."))
     assert await owner.prepare(state) is None
-    assert state.processed == 24
-    assert len(owner.foreground(state, {}).groups) == 4
+    assert state.processed == expected
+    assert len(owner.foreground(state, {}).groups) == (len(history) - expected) // 2
 
 
 async def test_audio_pressure_and_unanswered_turn_take_priority():

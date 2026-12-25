@@ -26,7 +26,11 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
 )
 from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import HistoryLimits
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
+    CompressionPrompt,
+    HistoryLimits,
+    QwenHistoryPolicy,
+)
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
@@ -178,9 +182,51 @@ def test_incremental_overrides_only_change_requested_fields(overrides):
     assert HistoryLimits.from_options(overrides) == replace(HistoryLimits(), **overrides)
 
 
-@pytest.mark.parametrize("options", [{"chunk_messages": 4}, {"dialogue_input_tokens_per_summary": 500}])
-def test_explicit_batch_replaces_only_dialogue_retention(options):
-    assert HistoryLimits.from_options(options) == replace(HistoryLimits(), keep_recent_dialogue_tokens=None, **options)
+def test_token_batch_replaces_only_dialogue_retention():
+    assert HistoryLimits.from_options({"dialogue_input_tokens_per_summary": 500}) == replace(
+        HistoryLimits(), keep_recent_dialogue_tokens=None, dialogue_input_tokens_per_summary=500
+    )
+
+
+class AllCompletedPolicy(QwenHistoryPolicy):
+    """Propose all completed turns independently of the built-in window."""
+
+    def select(self, state, limits):
+        return list(state.turns)
+
+    def next_batch(self, state, limits, *, max_audio):
+        if state.processed < state.completed_end:
+            return state.processed, state.completed_end
+        return None
+
+    def build_compression(self, batch, previous_memory, limits):
+        return CompressionPrompt("Summarize.", tuple(part for message in batch for part in message.content))
+
+    def parse_compression(self, text):
+        return text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options, first, second", [({}, None, 2), ({"compression_trigger_tokens": None}, 2, 4)])
+async def test_custom_batch_respects_runtime_token_window(options, first, second):
+    owner = QwenHistoryRuntime(__name__ + ":AllCompletedPolicy", options)
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    for turns, expected in [(1, first), (2, second)]:
+        state = owner.create_state()
+        sync_history(state, [message for _ in range(turns) for message in turn(32000)])
+        request = await owner.prepare(state)
+        assert (request.model_source.end if request else None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turns, expected", [(2, 2), (4, 4)])
+async def test_chunk_messages_caps_only_eligible_turns(turns, expected):
+    owner = QwenHistoryRuntime("incremental", {"chunk_messages": 4})
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    state = owner.create_state()
+    sync_history(state, [message for _ in range(turns) for message in turn(32000)])
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == expected
 
 
 @pytest.mark.asyncio
@@ -212,8 +258,18 @@ def test_trigger_must_exceed_retention_unless_disabled():
     assert disabled.message_cutoff(20) == 0
 
 
-def test_small_cap_scales_only_implicit_summary_target():
-    assert HistoryLimits.from_options({"max_dialogue_summary_tokens": 512}).dialogue_target_tokens == 384
+@pytest.mark.parametrize("cap, expected", [(512, 384), (768, 576), (769, 576), (800, 600), (1024, 768)])
+def test_implicit_summary_target_leaves_headroom(cap, expected):
+    assert HistoryLimits.from_options({"max_dialogue_summary_tokens": cap}).dialogue_target_tokens == expected
+
+
+def test_explicit_summary_target_takes_precedence():
+    assert (
+        HistoryLimits.from_options(
+            {"max_dialogue_summary_tokens": 800, "summary_target_tokens": 700}
+        ).dialogue_target_tokens
+        == 700
+    )
     with pytest.raises(ValueError, match="summary_target_tokens"):
         HistoryLimits.from_options({"max_dialogue_summary_tokens": 512, "summary_target_tokens": 768})
 

@@ -130,15 +130,6 @@ class QwenHistoryRuntime:
                 self.max_images = image_limit if image_cap is None else min(image_cap, image_limit)
         if not self.uses_budgeted_renderer:
             return
-        trigger = self.limits.compression_trigger_tokens
-        if trigger is not None and trigger >= self.max_model_len:
-            logger.warning(
-                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
-                "Foreground requests may omit earlier turns before compression starts. "
-                "Leave room for memory, the current input and generated output.",
-                trigger,
-                self.max_model_len,
-            )
         if self.max_model_len <= self.limits.max_dialogue_summary_tokens:
             raise DuplexRuntimeConfigError(
                 "Qwen history requires max_dialogue_summary_tokens below stage 0 max_model_len"
@@ -150,6 +141,15 @@ class QwenHistoryRuntime:
         ):
             raise DuplexRuntimeConfigError(
                 "Qwen visual history requires max_visual_summary_tokens below stage 0 max_model_len"
+            )
+        trigger = self.limits.compression_trigger_tokens
+        if trigger is not None and trigger >= self.max_model_len:
+            logger.warning_once(
+                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
+                "Foreground requests may omit earlier turns before compression starts. "
+                "Leave room for memory, the current input and generated output.",
+                trigger,
+                self.max_model_len,
             )
         logger.info_once(
             "Qwen history policy=%s max_model_len=%d compression_trigger_tokens=%s "

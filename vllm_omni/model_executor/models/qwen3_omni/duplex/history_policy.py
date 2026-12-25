@@ -93,7 +93,7 @@ class HistoryLimits:
     visual_summaries_per_merge: int = 3
     max_long_term_visual_summaries: int = 15
 
-    # Opt-in message window and batch size. Explicit token targets take precedence.
+    # Optional message window and whole-turn batch size.
     recent_messages: int | None = None
     chunk_messages: int | None = None
 
@@ -122,12 +122,12 @@ class HistoryLimits:
         if values.get("compression_trigger_tokens", cls.compression_trigger_tokens) is None:
             values.setdefault("keep_recent_dialogue_tokens", None)
             values.setdefault("keep_recent_image_tokens", None)
-        if values.get("dialogue_input_tokens_per_summary") is not None or values.get("chunk_messages") is not None:
+        if values.get("dialogue_input_tokens_per_summary") is not None:
             values.setdefault("keep_recent_dialogue_tokens", None)
 
-        # Use the proportional prompt target when a smaller cap cannot fit the default.
+        # Leave room for the model to finish when the default target is close to the cap.
         cap = values.get("max_dialogue_summary_tokens")
-        if type(cap) is int and cls.summary_target_tokens is not None and cap <= cls.summary_target_tokens:
+        if type(cap) is int and cls.summary_target_tokens is not None and cap * 3 // 4 < cls.summary_target_tokens:
             values.setdefault("summary_target_tokens", None)
         return cls(**values)
 
@@ -147,7 +147,6 @@ class HistoryLimits:
     def exceeds_message_batch(self, size: int) -> bool:
         return (
             self.dialogue_input_tokens_per_summary is None
-            and self.keep_recent_dialogue_tokens is None
             and self.chunk_messages is not None
             and size > self.chunk_messages
         )
