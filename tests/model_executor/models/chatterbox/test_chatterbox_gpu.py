@@ -57,7 +57,7 @@ from vllm_omni.model_executor.stage_input_processors.chatterbox import (
 )
 from vllm_omni.request import OmniRequest
 from vllm_omni.transformers_utils.configs.chatterbox import START_SPEECH_TOKEN, STOP_SPEECH_TOKEN, ChatterboxConfig
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.advanced_model]
 

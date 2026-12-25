@@ -30,7 +30,7 @@ from vllm_omni.engine.stage_engine_core_proc import (
     _bind_first_audio_sink,
     _extend_handshake_timeout,
 )
-from vllm_omni.worker_v2.first_audio_sender import supports_in_process_first_audio
+from vllm_omni.worker.first_audio_sender import supports_in_process_first_audio
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
