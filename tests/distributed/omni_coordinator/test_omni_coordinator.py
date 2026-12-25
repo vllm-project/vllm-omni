@@ -364,8 +364,8 @@ def test_omni_coordinator_replica_shutdown_handling(coord_env: _CoordEnv):
     assert len(msg["replicas"]) == 0
 
 
-def test_omni_coordinator_reregister_refreshes_heartbeat_and_endpoint(coord_env: _CoordEnv, monkeypatch):
-    """Re-registering after DOWN/ERROR or with a new output_addr refreshes metadata and heartbeat."""
+def test_omni_coordinator_reregister_refreshes_heartbeat_timestamps(coord_env: _CoordEnv, monkeypatch):
+    """Re-registering after DOWN or ERROR refreshes last_heartbeat/registered_at without mutating endpoints."""
     from vllm_omni.distributed.omni_coordinator import ReplicaEvent
     from vllm_omni.distributed.omni_coordinator import omni_coordinator as coord_mod
 
@@ -400,36 +400,55 @@ def test_omni_coordinator_reregister_refreshes_heartbeat_and_endpoint(coord_env:
             queue_length=3,
         )
     )
-    assert coord.get_active_replicas().replicas[0].last_heartbeat == pytest.approx(100.0)
+    active = coord.get_active_replicas().replicas
+    assert active[0].last_heartbeat == pytest.approx(100.0)
+    assert active[0].registered_at == pytest.approx(100.0)
 
-    # Direct same-stage/same-input restart with a new output_addr (no intermediate DOWN).
-    now[0] = 150.0
+    # DOWN -> UP revival past heartbeat_timeout must refresh last_heartbeat/registered_at
+    # while keeping master-owned output_addr/stage_id unchanged.
+    now[0] = 115.0
+    coord._handle_event(
+        ReplicaEvent(
+            input_addr="tcp://127.0.0.1:20001",
+            output_addr="tcp://127.0.0.1:20002",
+            stage_id=0,
+            event_type="update",
+            status=ReplicaStatus.DOWN,
+            queue_length=0,
+        )
+    )
+    assert coord.get_active_replicas().replicas == []
+
+    now[0] = 170.0
     coord._handle_event(
         ReplicaEvent(
             input_addr="tcp://127.0.0.1:20001",
             output_addr="tcp://127.0.0.1:29999",
-            stage_id=0,
+            stage_id=1,
             event_type="update",
             status=ReplicaStatus.UP,
             queue_length=0,
         )
     )
-    now[0] = 151.0
+    now[0] = 171.0
     coord._check_heartbeat_timeouts()
     active = coord.get_active_replicas().replicas
     assert len(active) == 1
-    assert active[0].output_addr == "tcp://127.0.0.1:29999"
-    assert active[0].last_heartbeat == pytest.approx(150.0)
+    assert active[0].output_addr == "tcp://127.0.0.1:20002"
+    assert active[0].stage_id == 0
+    assert active[0].last_heartbeat == pytest.approx(170.0)
+    assert active[0].registered_at == pytest.approx(170.0)
 
-    # Timeout -> ERROR followed by UP re-registration must also refresh heartbeat.
-    now[0] = 190.0
+    # Timeout -> ERROR followed by UP revival must also refresh heartbeat timestamps.
+    now[0] = 210.0
     coord._check_heartbeat_timeouts()
     assert coord.get_active_replicas().replicas == []
+
     now[0] = 250.0
     coord._handle_event(
         ReplicaEvent(
             input_addr="tcp://127.0.0.1:20001",
-            output_addr="tcp://127.0.0.1:29999",
+            output_addr="tcp://127.0.0.1:20002",
             stage_id=0,
             event_type="update",
             status=ReplicaStatus.UP,
@@ -442,3 +461,4 @@ def test_omni_coordinator_reregister_refreshes_heartbeat_and_endpoint(coord_env:
     assert len(active) == 1
     assert active[0].status == ReplicaStatus.UP
     assert active[0].last_heartbeat == pytest.approx(250.0)
+    assert active[0].registered_at == pytest.approx(250.0)

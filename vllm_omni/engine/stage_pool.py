@@ -501,28 +501,6 @@ class StagePool:
                 return addr
         return None
 
-    @staticmethod
-    def _client_output_addr(client: Any) -> str | None:
-        """Return the output ZMQ address advertised by ``client`` if any."""
-        response_address = getattr(client, "response_address", None)
-        if isinstance(response_address, str) and response_address:
-            return response_address
-        addrs = getattr(client, "client_addresses", None)
-        if isinstance(addrs, dict):
-            addr = addrs.get("output_address")
-            if isinstance(addr, str) and addr:
-                return addr
-        return None
-
-    @classmethod
-    def _client_matches_replica(cls, client: Any, rep: ReplicaInfo) -> bool:
-        """Return False when a head-side client's output endpoint is stale."""
-        client_output = cls._client_output_addr(client)
-        rep_output = getattr(rep, "output_addr", None)
-        if client_output and isinstance(rep_output, str) and rep_output:
-            return client_output == rep_output
-        return True
-
     def _notify_membership_changed(self) -> None:
         listener = self.membership_listener
         if listener is not None:
@@ -760,8 +738,7 @@ class StagePool:
             replica_id = self._addr_to_replica_id.get(rep.input_addr)
             if replica_id is None:
                 continue  # Hub knows about it but head-side client not attached yet.
-            client = self.clients[replica_id]
-            if client is None or not self._client_matches_replica(client, rep):
+            if self.clients[replica_id] is None:
                 continue
             out.append((rep, replica_id))
         return out
@@ -771,18 +748,11 @@ class StagePool:
         if self._hub is None:
             return None
         replica_id = self._addr_to_replica_id.get(input_addr)
-        if replica_id is None:
-            return None
-        client = self.clients[replica_id]
-        if client is None:
+        if replica_id is None or self.clients[replica_id] is None:
             return None
         snap = self._hub.get_replicas_for_stage(self.stage_id)
         for rep in snap.replicas:
-            if (
-                rep.input_addr == input_addr
-                and rep.status == ReplicaStatus.UP
-                and self._client_matches_replica(client, rep)
-            ):
+            if rep.input_addr == input_addr and rep.status == ReplicaStatus.UP:
                 return replica_id
         return None
 

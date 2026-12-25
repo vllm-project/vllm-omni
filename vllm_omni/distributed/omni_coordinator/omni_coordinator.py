@@ -384,14 +384,7 @@ class OmniCoordinator:
         input_addr = event.input_addr
         info = self._replicas[input_addr]
 
-        re_registered = info.status != ReplicaStatus.UP
-        if event.output_addr and event.output_addr != info.output_addr:
-            info.output_addr = event.output_addr
-            re_registered = True
-
-        if event.stage_id >= 0 and event.stage_id != info.stage_id:
-            info.stage_id = event.stage_id
-            re_registered = True
+        reviving = info.status != ReplicaStatus.UP
 
         if event.status is not None:
             info.status = event.status
@@ -399,7 +392,7 @@ class OmniCoordinator:
         if event.queue_length is not None:
             info.queue_length = event.queue_length
 
-        if re_registered and info.status == ReplicaStatus.UP:
+        if reviving and info.status == ReplicaStatus.UP:
             now = time()
             info.last_heartbeat = now
             info.registered_at = now
