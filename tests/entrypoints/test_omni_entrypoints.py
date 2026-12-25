@@ -2186,13 +2186,86 @@ async def test_shutdown_drains_first_in_flight_before_generate(monkeypatch):
     try:
         async with app.in_flight():
             assert app._output_loop is asyncio.get_running_loop()
+            with pytest.raises(RuntimeError, match="outside the serving event loop"):
+                app.shutdown(timeout=5)
             shutdown = asyncio.create_task(asyncio.to_thread(app.shutdown, timeout=5))
             await asyncio.wait_for(draining.wait(), timeout=2)
+            app.shutdown(timeout=5)
+            app.shutdown()
+            assert not app._frontend_shutting_down
             assert not engine.shutdown_called
         await asyncio.wait_for(shutdown, timeout=2)
         assert engine.shutdown_called
     finally:
         app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_timeout", [5, 0, None])
+async def test_concurrent_shutdown_waits_for_drain(monkeypatch, mocker, second_timeout):
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META)
+    engine.stage_configs[0].model_config = {"enable_sleep_mode": True}
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    app.enable_idle_sleep(300.0)
+    teardown = mocker.spy(engine, "shutdown")
+    draining = asyncio.Event()
+    monkeypatch.setattr(app, "_on_drain_start", draining.set)
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    wait = app._shutdown_done.wait
+
+    def wait_for_owner():
+        loop.call_soon_threadsafe(waiting.set)
+        assert wait(timeout=5)
+        assert engine.shutdown_called
+
+    monkeypatch.setattr(app._shutdown_done, "wait", wait_for_owner)
+    async with app.in_flight():
+        first = loop.run_in_executor(None, app.shutdown, 5)
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        second = loop.run_in_executor(None, app.shutdown, second_timeout)
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        assert not first.done() and not second.done()
+        assert not app._idle_closed
+        assert not app._frontend_shutting_down
+        teardown.assert_not_called()
+
+    await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+    assert app._idle_closed and app._frontend_shutting_down
+    teardown.assert_called_once_with()
+
+
+def test_shutdown_closes_engine_when_loop_closes_before_drain(monkeypatch, mocker):
+    engine = FakeAsyncOmniEngine()
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    teardown = mocker.spy(engine, "shutdown")
+    loop = asyncio.new_event_loop()
+    loop.close()
+    monkeypatch.setattr(loop, "is_running", lambda: True)
+    app._output_loop = loop
+
+    app.shutdown(timeout=5)
+    assert app.is_shutting_down
+    teardown.assert_called_once_with()
+
+
+def test_shutdown_owner_signals_completion_on_engine_error(monkeypatch, mocker):
+    engine = FakeAsyncOmniEngine()
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    wait = mocker.patch.object(app._shutdown_done, "wait")
+
+    def teardown():
+        app.shutdown(timeout=5)
+        raise RuntimeError("engine shutdown failed")
+
+    monkeypatch.setattr(engine, "shutdown", teardown)
+    with pytest.raises(RuntimeError, match="engine shutdown failed"):
+        app.shutdown(timeout=0)
+    wait.assert_not_called()
+    assert app._shutdown_done.is_set()
 
 
 @pytest.mark.asyncio

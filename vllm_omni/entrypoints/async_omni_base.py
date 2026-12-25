@@ -124,6 +124,8 @@ class AsyncOmniBase(OmniBase):
     """Shared asyncio foundation of the async entrypoints (see module docstring)."""
 
     _frontend_shutting_down: bool = False
+    _shutdown_owner: int | None = None
+    _shutdown_done: threading.Event | None = None
     _draining: bool = False
     _in_flight: int = 0
     _drain_idle_event: asyncio.Event | None = None
@@ -150,6 +152,8 @@ class AsyncOmniBase(OmniBase):
         self.final_output_task: asyncio.Task | None = None
         self._output_loop: asyncio.AbstractEventLoop | None = None
         self._output_loop_lock = threading.Lock()
+        self._shutdown_owner = None
+        self._shutdown_done = threading.Event()
         self._frontend_shutting_down = False
         self._draining = False
         self._in_flight = 0
@@ -755,38 +759,74 @@ class AsyncOmniBase(OmniBase):
         start, and wait up to ``timeout`` for accepted requests and in-flight
         API post-processing before closing remaining requests with 503.
         """
-        if self._shutdown_called:
-            return
-        if timeout is not None and timeout > 0:
-            self._drain_from_executor(timeout)
-        self._close_async_frontend()
+        if self._claim_shutdown(timeout):
+            self._shutdown_owned(timeout)
+        elif not self._on_serving_loop():
+            # The owner may be waiting for callbacks on the serving loop.
+            done = self._shutdown_wait_event()
+            if done is not None:
+                done.wait()
+
+    def _shutdown_wait_event(self) -> threading.Event | None:
+        done = self._shutdown_done
+        if self._shutdown_owner == threading.get_ident() or done is None or done.is_set():
+            return None
+        return done
+
+    def _on_serving_loop(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return loop is self._output_loop or loop is getattr(self, "_idle_loop", None)
+
+    def _claim_shutdown(self, timeout: float | None = None) -> bool:
+        with self._output_loop_lock:
+            if self._shutdown_done is None:
+                self._shutdown_done = threading.Event()
+            if self._shutdown_owner is not None:
+                return False
+            if timeout is not None and timeout > 0 and self._on_serving_loop() and self._has_active_work():
+                raise RuntimeError(
+                    "Call shutdown with a positive timeout from outside the serving event loop "
+                    "(for example, via await asyncio.to_thread(...))."
+                )
+            self._shutdown_owner = threading.get_ident()
+            return True
+
+    def _shutdown_owned(self, timeout: float | None = None) -> None:
+        assert self._shutdown_done is not None
+        try:
+            if timeout is not None and timeout > 0:
+                self._drain_from_executor(timeout)
+            self._on_drain_end()
+            self._close_async_frontend()
+            self._shutdown_engine(timeout)
+        finally:
+            self._shutdown_done.set()
+
+    def _shutdown_engine(self, timeout: float | None) -> None:
         OmniBase.shutdown(self, timeout)
 
     def _drain_from_executor(self, timeout: float) -> None:
         """Run the request drain on the serving loop from an external caller thread."""
-        if self.is_shutting_down:
-            return
         with self._output_loop_lock:
             loop = self._output_loop
             if loop is None:
                 self._draining = True
                 return
+        if self._on_serving_loop() or not loop.is_running():
+            self._draining = True
+            return
+        drain = self._drain(timeout)
         try:
-            caller_loop = asyncio.get_running_loop()
+            drain_future = asyncio.run_coroutine_threadsafe(drain, loop)
         except RuntimeError:
-            caller_loop = None
-        if caller_loop is loop:
-            if self._has_active_work():
-                raise RuntimeError(
-                    "Call shutdown with a positive timeout from outside the serving event loop "
-                    "(for example, via await asyncio.to_thread(...))."
-                )
+            drain.close()
+            if not loop.is_closed():
+                raise
             self._draining = True
             return
-        if not loop.is_running():
-            self._draining = True
-            return
-        drain_future = asyncio.run_coroutine_threadsafe(self._drain(timeout), loop)
         # As in _shutdown_frontend_from_executor: a loop that stops concurrently
         # cannot run callbacks and must not wedge engine cleanup.
         while loop.is_running():
@@ -853,6 +893,9 @@ class AsyncOmniBase(OmniBase):
 
     def _on_drain_start(self) -> None:
         """Wake any subclass-owned admission waiters when draining begins."""
+
+    def _on_drain_end(self) -> None:
+        """Release subclass resources after draining or on immediate shutdown."""
 
     def _close_async_frontend(self) -> None:
         """Close admission and finish loop-owned cleanup before engine teardown."""

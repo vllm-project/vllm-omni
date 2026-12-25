@@ -335,16 +335,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._cancel_idle_sleep)
 
-    def shutdown(self, timeout: float | None = None) -> None:
-        if self._shutdown_called:
-            return
-        if timeout is not None and timeout > 0:
-            self._drain_from_executor(timeout)
+    def _on_drain_end(self) -> None:
         # Keep automatic idle sleep open during the drain so control RPCs (such
         # as streaming-output releases of draining requests) and health probes
         # are not rejected as dead before draining finishes.
         self._close_idle_sleep()
-        super().shutdown(timeout)
 
     # ==================== Generate Method ====================
 

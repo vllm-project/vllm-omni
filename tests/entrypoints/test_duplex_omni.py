@@ -418,6 +418,73 @@ async def test_shutdown_drains_duplex_sessions(monkeypatch, close_failed) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session_only", [False, True])
+async def test_aclose_during_shutdown_preserves_duplex_session(monkeypatch, mocker, session_only) -> None:
+    if session_only:
+        monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni._ProcessWorkerRuntime", fake_factory)
+        omni = DuplexOmni("fake", duplex_engine_backend_as_process=True, init_timeout=30)
+    else:
+        omni, _ = _make_omni(monkeypatch)
+    engine = omni.engine
+    handle = await omni.open_session()
+    close_session = mocker.spy(engine, "close_session_async")
+    teardown = mocker.spy(engine, "shutdown")
+    draining = asyncio.Event()
+    monkeypatch.setattr(omni, "_on_drain_start", draining.set)
+    shutdown = asyncio.create_task(asyncio.to_thread(omni.shutdown, timeout=5))
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        closing = asyncio.create_task(omni.aclose())
+        await asyncio.sleep(0)
+        omni.shutdown()
+        assert not closing.done()
+        assert not handle.closed
+        close_session.assert_not_called()
+        teardown.assert_not_called()
+        await handle.close()
+        await asyncio.wait_for(asyncio.gather(shutdown, closing), timeout=10)
+        await omni.aclose()
+        assert handle.close_reason == "client_close"
+        close_session.assert_awaited_once()
+        if session_only:
+            teardown.assert_called_once_with(5)
+            assert not engine.is_alive()
+        else:
+            teardown.assert_called_once_with()
+    finally:
+        await shutdown
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_aclose_leaves_cleanup_to_cancelled_owner(monkeypatch, mocker) -> None:
+    omni, engine = _make_omni(monkeypatch)
+    handle = await omni.open_session()
+    teardown = mocker.spy(engine, "shutdown")
+    closing = asyncio.Event()
+
+    async def hold_sessions():
+        closing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(omni, "close_all_sessions", hold_sessions)
+    owner = asyncio.create_task(omni.aclose())
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert omni.is_shutting_down
+        with pytest.raises(OmniEngineDeadError, match="shutting down"):
+            await omni.open_session()
+        omni.shutdown(timeout=5)
+        assert not handle.closed
+        teardown.assert_not_called()
+    finally:
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+    assert handle.close_reason == "shutdown"
+    teardown.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_closes_every_handle(monkeypatch) -> None:
     omni, engine = _make_omni(monkeypatch)
     first = await omni.open_session()

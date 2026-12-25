@@ -22,6 +22,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def prepare_frontend_shutdown(omni):
     omni._output_loop = None
     omni._output_loop_lock = threading.Lock()
+    omni._shutdown_owner = None
+    omni._shutdown_done = threading.Event()
     omni._frontend_shutting_down = False
     omni._check_frontend_admission = AsyncOmni._check_frontend_admission.__get__(omni)
 

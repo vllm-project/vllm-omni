@@ -396,6 +396,12 @@ class DuplexOmni(AsyncOmni):
 
     async def aclose(self) -> None:
         """Release sessions and flush the process shutdown before joining it."""
+        if not self._claim_shutdown():
+            done = self._shutdown_wait_event()
+            if done is not None:
+                await asyncio.to_thread(done.wait)
+            return
+        self._draining = True
         try:
             await self.close_all_sessions()
         finally:
@@ -403,7 +409,7 @@ class DuplexOmni(AsyncOmni):
                 if isinstance(self.engine, ProcessDuplexEngineClient):
                     await self.engine.aclose()
             finally:
-                self.shutdown()
+                self._shutdown_owned()
 
     # ---- deployment facts ----
 
@@ -926,18 +932,13 @@ class DuplexOmni(AsyncOmni):
         for compensation in list(self._resume_compensations):
             compensation.cancel()
 
-    def shutdown(self, timeout: float | None = None) -> None:
+    def _shutdown_engine(self, timeout: float | None) -> None:
         if isinstance(self.engine, ProcessDuplexEngineClient):
-            if self._shutdown_called:
-                return
-            if timeout is not None and timeout > 0:
-                self._drain_from_executor(timeout)
-            self._close_async_frontend()
             self._shutdown_called = True
             self.engine.shutdown(timeout)
             self._weak_finalizer.detach()
         else:
-            super().shutdown(timeout)
+            super()._shutdown_engine(timeout)
 
 
 __all__ = ["DuplexOmni", "DuplexSessionHandle"]

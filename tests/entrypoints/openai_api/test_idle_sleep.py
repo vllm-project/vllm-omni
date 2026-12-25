@@ -26,8 +26,7 @@ from tests.entrypoints.openai_api.test_api_server_guards import (
 from tests.entrypoints.test_async_omni_idle_sleep import make_omni
 from vllm_omni.config.omni_config import OmniStageModelConfig
 from vllm_omni.entrypoints.async_omni import AsyncOmni
-from vllm_omni.entrypoints.async_omni_base import AsyncOmniBase
-from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.omni_base import OmniBase, OmniEngineDeadError
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter
 
@@ -100,7 +99,7 @@ async def test_serving_closes_idle_policy_before_engine_context(timeout, pure_di
         await asyncio.to_thread(client.shutdown, timeout=timeout)
         return asyncio.create_task(asyncio.sleep(0))
 
-    monkeypatch.setattr(AsyncOmniBase, "shutdown", base_shutdown)
+    monkeypatch.setattr(OmniBase, "shutdown", base_shutdown)
     monkeypatch.setattr(api_server, "build_async_omni", build)
     monkeypatch.setattr(api_server, "serve_http", serve)
     args = _minimal_args(idle_sleep_timeout=300.0, shutdown_timeout=timeout)
@@ -110,7 +109,7 @@ async def test_serving_closes_idle_policy_before_engine_context(timeout, pure_di
         assert events == [("engine_shutdown", None), "engine_context"]
     else:
         await api_server.omni_run_server_worker("localhost:8000", _FakeSocket(), args)
-        assert events == [("engine_shutdown", timeout), ("engine_shutdown", None), "engine_context"]
+        assert events == [("engine_shutdown", timeout), "engine_context"]
 
 
 @pytest.mark.parametrize("keep_alive", ["none", "environment", "engine"])
@@ -182,7 +181,7 @@ def _signal_server(connection, timeout, pure_diffusion):
         with pytest.MonkeyPatch.context() as patcher:
             _prepare_server(patcher, omni, app, timeout=timeout, pure_diffusion=pure_diffusion)
             patcher.setattr(omni, "wake_up", wake)
-            patcher.setattr(AsyncOmniBase, "shutdown", base_shutdown)
+            patcher.setattr(OmniBase, "shutdown", base_shutdown)
             patcher.setattr(api_server, "build_async_omni", build)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
