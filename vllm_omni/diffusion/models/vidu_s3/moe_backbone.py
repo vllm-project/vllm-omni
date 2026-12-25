@@ -16,6 +16,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
@@ -45,6 +46,11 @@ from .utils import (
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
+
+if current_omni_platform.is_npu():
+    from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
+
+    prepare_pro_rope()
 
 
 class EditingWindow(NamedTuple):

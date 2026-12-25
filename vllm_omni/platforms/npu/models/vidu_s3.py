@@ -9,6 +9,7 @@ import json
 import math
 from collections.abc import Callable, Iterator
 from functools import lru_cache, wraps
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -189,6 +190,12 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     return total + (product_error + sum_error)
 
 
+def prepare_pro_rope() -> None:
+    """Register the SD vendor paths before CANN initializes its custom-op registry."""
+    if is_a5() and find_spec("mindiesd") is not None:
+        import mindiesd  # noqa: F401
+
+
 @lru_cache(maxsize=2)
 def _eagle_op(name: str) -> Callable | None:
     """Use only pre-registered ops. CANN can freeze its vendor paths before the first forward."""
@@ -210,7 +217,25 @@ def _eagle_op(name: str) -> Callable | None:
     for args in (signature(op).parameters.keys(), {arg.name for arg in native._schema.arguments}):
         if "rope_sections" in args or not required <= args:
             return None
-    return op
+    available = True
+
+    @wraps(op)
+    def invoke(*args, **kwargs):
+        nonlocal available
+        if not available:
+            return None
+        try:
+            return op(*args, **kwargs)
+        except RuntimeError as exc:
+            if "EZ1008" not in str(exc) or "The tiling function does not exist" not in str(exc):
+                raise
+            available = False
+            logger.warning(
+                "CANN cannot find %s tiling. Load MindIE-SD before NPU initialization. Using Vidu RoPE.", name
+            )
+            return None
+
+    return invoke
 
 
 def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None) -> bool:

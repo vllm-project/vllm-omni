@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from importlib.util import find_spec
 from itertools import accumulate
 
 import pytest
@@ -33,8 +32,10 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
-        if request.param == "a5" and find_spec("mindiesd") is not None:
-            import mindiesd  # noqa: F401
+        if request.param == "a5":
+            from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
+
+            prepare_pro_rope()
 
         return device
     if not torch.cuda.is_available():
@@ -1075,6 +1076,7 @@ def test_vidu_pro_single_fallback_and_rounding(device, monkeypatch) -> None:
 def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
     import sys
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from vllm_omni.platforms.npu.models import vidu_s3
 
@@ -1101,7 +1103,24 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
     packet = SimpleNamespace(default=SimpleNamespace(_schema=schema))
     native = SimpleNamespace() if reason == "missing_plugin" else SimpleNamespace(**{op_name: packet})
     monkeypatch.setattr(torch.ops, "mindiesd", native)
-    assert vidu_s3._eagle_op.__wrapped__(op_name) is (current if reason == "current" else None)
+    op = vidu_s3._eagle_op.__wrapped__(op_name)
+    if reason != "current":
+        assert op is None
+        return
+    assert op.__wrapped__ is current
+
+    broken = Mock(
+        wraps=current,
+        side_effect=[RuntimeError("invalid shape"), RuntimeError("EZ1008: The tiling function does not exist")],
+    )
+    broken.__wrapped__ = current
+    setattr(ops, op_name, broken)
+    op = vidu_s3._eagle_op.__wrapped__(op_name)
+    with pytest.raises(RuntimeError, match="invalid shape"):
+        op()
+    assert op() is None
+    assert op() is None
+    assert broken.call_count == 2
 
 
 @pytest.mark.cpu
