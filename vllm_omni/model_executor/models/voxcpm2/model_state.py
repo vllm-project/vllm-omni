@@ -11,8 +11,8 @@ from typing import Any, Literal, NamedTuple
 import numpy as np
 import torch
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.streaming_audio import AudioRequest, StreamingAudioBuffer
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.streaming_audio import AudioRequest, StreamingAudioBuffer
 
 from .incremental_vae import incremental_vae_decode
 from .voxcpm2_talker import _RequestState

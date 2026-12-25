@@ -55,7 +55,7 @@ def speech_request(model, stream):
     return request
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [ASYNC_CHUNK_SERVER], indirect=True)
@@ -68,7 +68,7 @@ def test_speech_response_and_concurrent_streaming(omni_server, openai_client, st
         assert_wav_sample_rate(responses[0].audio_bytes, 24000)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [FULL_PAYLOAD_SERVER], indirect=True)
@@ -78,7 +78,7 @@ def test_full_payload_speech_response(omni_server, openai_client):
         assert_wav_sample_rate(response.audio_bytes, 24000)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [TEXT_SERVER], indirect=True)
@@ -92,7 +92,7 @@ def test_text_only_profile_answers_in_text(omni_server, openai_client):
     openai_client.send_omni_request(request)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [TEXT_SERVER], indirect=True)

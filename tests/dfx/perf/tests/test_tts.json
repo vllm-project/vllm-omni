@@ -38,7 +38,7 @@
           1
         ],
         "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -129,7 +129,7 @@
           64
         ],
         "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -260,7 +260,7 @@
         ],
         "seed_tts_locale": "en",
         "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "H100": {
             "mean_audio_rtf": [
@@ -278,7 +278,8 @@
         "hardware_marks": {
           "res": {
             "cuda": "H100",
-            "npu": "A3"
+            "npu": "A3",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -309,7 +310,7 @@
         "num_warmups": 2,
         "max_concurrency": [1],
         "seed_tts_locale": "en",
-        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration",
+        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "H100": {
             "median_audio_ttfp_ms": [
@@ -404,7 +405,7 @@
           "language": "English",
           "task_type": "CustomVoice"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -477,7 +478,7 @@
           "language": "English",
           "task_type": "CustomVoice"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -576,7 +577,7 @@
           "task_type": "CustomVoice"
         },
         "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "H100": {
             "mean_audio_rtf": [
@@ -604,7 +605,7 @@
           "language": "English",
           "task_type": "CustomVoice"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -698,7 +699,7 @@
           "task_type": "VoiceDesign",
           "language": "English"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -770,7 +771,7 @@
           "task_type": "VoiceDesign",
           "language": "English"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -866,7 +867,7 @@
           "task_type": "VoiceDesign",
           "language": "English"
         },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [

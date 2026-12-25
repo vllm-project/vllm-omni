@@ -12,7 +12,7 @@ from vllm_omni.model_executor.models.soprano.soprano_decoder import SopranoDecod
 from vllm_omni.model_executor.models.soprano.streaming import CONTEXT, DecoderWindow
 from vllm_omni.model_executor.models.soprano.vocos import SopranoDecoder
 from vllm_omni.model_executor.stage_input_processors.soprano import ar_to_decoder_async_chunk
-from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

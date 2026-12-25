@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     import torch
     from torch.utils.hooks import RemovableHandle
 
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-    from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 pytestmark = [pytest.mark.advanced_model, pytest.mark.tts]
 MODEL = os.environ.get("SOPRANO_MODEL_PATH", "ekwek/Soprano-1.1-80M")
