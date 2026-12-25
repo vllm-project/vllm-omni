@@ -33,7 +33,7 @@ from vllm_omni.diffusion.cache.cachedit import (
     QwenImage21CachedAdapter,
     is_cached,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_sequence_parallel_rank,
@@ -53,7 +53,10 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwis
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
-from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
+from vllm_omni.diffusion.models.qwen_image_21.decode_graph import (
+    QwenImage21DecodeGraphManager,
+    _dynamic_lora_wrappers_present,
+)
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
@@ -1278,6 +1281,29 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         from vllm_omni.platforms import current_omni_platform
 
         self._nz_runs_eager = current_omni_platform.is_npu() and not current_omni_platform.supports_torch_inductor()
+        catlass = None
+        if extras.get("qwen_image_21_megakernel") is True and current_omni_platform.is_npu():
+            from .npu.megakernel import DecodeStack
+
+            catlass = DecodeStack()
+            catlass.require_library(self.parallel_config)
+
+        self._catlass = None
+        if (
+            catlass is not None
+            and self._enforce_eager
+            and self._pointwise_contract_allowed
+            and self._nz_weights_supported
+            and self.prefix_kv_cache_dtype is None
+            and not getattr(od_config, "diffusion_kv_cache_dtype", None)
+            and od_config.diffusion_attention_config == AttentionConfig()
+            and od_config.diffusion_attention_schedule is None
+            and getattr(od_config, "cache_backend", None) in (None, "none")
+            and getattr(self.parallel_config, "allgather_degree", 1) == 1
+            and self.causal_condition
+            and (num_attention_heads, attention_head_dim, mlp_ratio, eps) == (32, 128, 3, 1e-6)
+        ):
+            self._catlass = catlass
         self._decode_graph_manager = (
             QwenImage21DecodeGraphManager(
                 self,
@@ -1750,6 +1776,16 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     attn_metadata = AttentionMetadata()
                 attn_metadata.joint_valid_len = full_prefix_len
 
+        catlass = getattr(self, "_catlass", None)
+        catlass_mode = None
+        if is_decode and catlass is not None and not self._cache_dit_wrapped_blocks():
+            catlass_mode = catlass.select(
+                self.parallel_config,
+                joint_hidden_states,
+                attn_metadata,
+                kv_cache[0][cache_branch]["key"].shape[1],
+                has_lora=_dynamic_lora_wrappers_present(self),
+            )
         prepared_modulation = None
         pointwise_validated = False
         if (
@@ -1767,7 +1803,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 and joint_hidden_states.dtype == torch.bfloat16
                 and batch_size == 1
                 and is_decode
-                and not sp_active
+                and (not sp_active or catlass_mode is not None)
             )
             if decode_broadcast:
                 scale1, gate1, scale2, gate2 = (value[:-1].unsqueeze(1) for value in (scale1, gate1, scale2, gate2))
@@ -1786,25 +1822,36 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 pointwise_validated = pointwise_eligible(
                     joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
                 )
-        for block in self.transformer_blocks:
-            # Every block receives the full per-layer list and selects its own layer.
-            # This is also what the cache-dit block wrapper hands to all real blocks
-            # when it collapses `transformer_blocks` into one cached unit.
-            joint_hidden_states = block(
-                hidden_states=joint_hidden_states,
-                modulation=modulation,
-                freqs=freqs,
-                target_token_mask=local_mask,
-                attn_metadata=attn_metadata,
-                sp_prefix_len=sp_prefix_len,
-                sp_decode=sp_active and is_decode,
-                sp_prefix_sharded=sp_prefix_sharded,
-                kv_cache=kv_cache,
-                cache_branch=cache_branch,
-                cache_write_len=cache_write_len,
-                prepared_modulation=prepared_modulation,
-                _pointwise_validated=pointwise_validated,
+        if catlass_mode is not None:
+            joint_hidden_states = catlass(
+                catlass_mode,
+                self.transformer_blocks,
+                joint_hidden_states,
+                freqs,
+                prepared_modulation,
+                kv_cache,
+                cache_branch,
+                attn_metadata,
+                geometry,
+                self.parallel_config,
             )
+        else:
+            for block in self.transformer_blocks:
+                joint_hidden_states = block(
+                    hidden_states=joint_hidden_states,
+                    modulation=modulation,
+                    freqs=freqs,
+                    target_token_mask=local_mask,
+                    attn_metadata=attn_metadata,
+                    sp_prefix_len=sp_prefix_len,
+                    sp_decode=sp_active and is_decode,
+                    sp_prefix_sharded=sp_prefix_sharded,
+                    kv_cache=kv_cache,
+                    cache_branch=cache_branch,
+                    cache_write_len=cache_write_len,
+                    prepared_modulation=prepared_modulation,
+                    _pointwise_validated=pointwise_validated,
+                )
 
         if sp_prefix_sharded and kv_cache is not None:
             # Decode reads the replicated prefix cache on every rank; rebuild it from this
@@ -1911,6 +1958,8 @@ class QwenImage21Transformer2DModel(CachedTransformer):
 
     def release_captured_graphs(self) -> None:
         """Drop captured decode graphs and their static buffers (e.g. sleep mode)."""
+        if getattr(self, "_catlass", None) is not None:
+            self._catlass.weights = None
         if self._decode_graph_manager is not None:
             self._decode_graph_manager.clear()
         self.release_request_geometry()
@@ -1943,6 +1992,8 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         return bool(getattr(self, "_enforce_eager", False) or getattr(self, "_nz_runs_eager", False))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_catlass", None) is not None:
+            self._catlass.weights = None
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".to_qkv", ".to_q", "q"),

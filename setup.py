@@ -9,13 +9,43 @@ dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA/SAIL) without requiring extras like `[c
 """
 
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from setuptools import setup
-from setuptools_scm import get_version
+from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
+
+
+def _megakernel_builder():
+    return runpy.run_path(str(Path(__file__).resolve().parent / "tools/build_megakernel.py"))
+
+
+def megakernel_extensions() -> list[Extension]:
+    requested = os.getenv("VLLM_OMNI_BUILD_MEGAKERNELS", "").strip()
+    if not requested:
+        return []
+    available = _megakernel_builder()["TARGETS"]
+    targets = dict.fromkeys(item.strip() for item in requested.split(","))
+    for name in targets:
+        if name not in available:
+            raise ValueError(f"Unknown MegaKernel {name!r}. Available targets: {', '.join(available)}")
+    if detect_target_device() != "npu":
+        raise ValueError("CATLASS MegaKernels require VLLM_OMNI_TARGET_DEVICE=npu")
+    return [Extension(available[name], sources=[]) for name in targets]
+
+
+class BuildMegaKernels(build_ext):
+    """Use build_ext for platform wheel tags and editable installs of ctypes libraries."""
+
+    def get_ext_filename(self, fullname: str) -> str:
+        return os.path.join(*fullname.split(".")) + ".so"
+
+    def build_extension(self, ext: Extension) -> None:
+        output = Path(self.get_ext_fullpath(ext.name)).resolve()
+        _megakernel_builder()["build_megakernel"](ext.name, output)
 
 
 def uninstall_onnxruntime() -> None:
@@ -146,6 +176,8 @@ def get_vllm_omni_version() -> str:
     Returns:
         Version string with device suffix
     """
+    from setuptools_scm import get_version
+
     # Allow complete version override via environment variable
     if env_version := os.getenv("VLLM_OMNI_VERSION_OVERRIDE"):
         print(f"Overriding vLLM-Omni version with {env_version} from VLLM_OMNI_VERSION_OVERRIDE")
@@ -242,9 +274,12 @@ def get_install_requires() -> list[str]:
 if __name__ == "__main__":
     # Get platform-specific dependencies
     install_requires = get_install_requires()
+    extensions = megakernel_extensions()
 
     # Setup configuration
     setup(
         version=get_vllm_omni_version(),
         install_requires=install_requires,
+        ext_modules=extensions,
+        cmdclass={"build_ext": BuildMegaKernels} if extensions else {},
     )

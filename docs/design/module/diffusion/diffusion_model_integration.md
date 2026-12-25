@@ -192,6 +192,21 @@ The decoder keeps its original PyTorch path when the operator cannot be
 imported, on other devices, with gradients enabled and during `torch.compile`
 tracing. Errors from the operator propagate.
 
+## Qwen-Image-2.1 decode on Ascend
+
+The [optional CATLASS build](../../../getting_started/installation/npu.md)
+provides a BF16 block library. Workers also opt in through
+`extras["qwen_image_21_megakernel"]`. Prefill populates the same per-layer
+prefix KV cache as regular execution. Only eligible eager decode bypasses
+the block loop. The regular path passes the entire layer cache list to each
+block so a Cache-DiT wrapper can drive the stack. The model drops packed
+projection weights on reload, sleep or detection of dynamic LoRA wrappers.
+Request geometry owns RoPE, metadata and workspace.
+When explicitly enabled on NPU, workers validate the shared library during
+model construction. If any sequence-parallel rank cannot load the required
+entry points, all ranks fail with instructions to build the library.
+The hardware check at decode still lets ranks fall back together.
+
 ## Weight reloading
 
 Pipelines that support live RL weight updates opt in with
