@@ -14,7 +14,6 @@ def get_sensenova_realita_video_generation_defaults(
     return VideoGenerationDefaults(
         width=1344,
         height=768,
-        # The pipeline derives the frame count from extra_args["segments"] and the driving audio.
         num_frames=22,
         num_inference_steps=4,
         fps=24.0,

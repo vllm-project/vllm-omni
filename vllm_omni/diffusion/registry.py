@@ -617,7 +617,6 @@ _NO_CACHE_ACCELERATION = {
     "Praxis1Pipeline",
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
-    # SenseNova-Realita denoises each chunk in 4 steps over its own streaming K/V cache.
     "SenseNovaRealitaPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",
