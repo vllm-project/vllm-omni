@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from typing import Any
 
 import torch
@@ -28,6 +28,19 @@ def _matches_repeated_block(
     return len(parts) >= 2 and parts[-2] in repeated_block_attrs and parts[-1].isdigit()
 
 
+def _with_platform_inductor_options(compile_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Merge the platform's inductor options under the caller's ``options``."""
+    from vllm_omni.platforms import current_omni_platform
+
+    platform_options = current_omni_platform.get_inductor_compile_options()
+    if not platform_options:
+        return compile_kwargs
+    # torch.compile rejects mode= together with options=; leave those callers alone.
+    if compile_kwargs.get("mode") is not None or compile_kwargs.get("backend", "inductor") != "inductor":
+        return compile_kwargs
+    return {**compile_kwargs, "options": {**platform_options, **(compile_kwargs.get("options") or {})}}
+
+
 def regionally_compile(
     model: nn.Module,
     *compile_args: Any,
@@ -52,6 +65,7 @@ def regionally_compile(
         return model
 
     repeated_block_attrs = getattr(model, "_layerwise_offload_blocks_attrs", [])
+    compile_kwargs = _with_platform_inductor_options(compile_kwargs)
 
     # Build all compiled callables before mutating the model. This keeps setup
     # failures atomic: callers can safely continue with the uncompiled model if

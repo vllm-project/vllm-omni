@@ -286,6 +286,7 @@ class PixelUMMAttention(nn.Module):
             role="hy_nomas.decoder",
             role_category="self",
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(

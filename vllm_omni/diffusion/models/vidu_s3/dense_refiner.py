@@ -137,8 +137,9 @@ class ViduS3DenseRefiner(nn.Module):
                     quantized=gemm_backend == "int8",
                     cp_group=cp_group,
                     tp_group=tp_group,
+                    prefix=f"vidu_blocks.{i}",
                 )
-                for _ in range(depth)
+                for i in range(depth)
             )
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
@@ -298,6 +299,7 @@ class RefinerAttention(nn.Module):
         avatar: bool,
         quantized: bool,
         cp_group=None,
+        prefix: str = "",
     ):
         super().__init__()
         self.cp_group = cp_group
@@ -305,7 +307,7 @@ class RefinerAttention(nn.Module):
         cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
         self.local_heads = heads // cp_size
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
-        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.refiner")
+        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.refiner", prefix=prefix)
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -411,6 +413,7 @@ class RefinerBlock(nn.Module):
         quantized: bool,
         cp_group=None,
         tp_group=None,
+        prefix: str = "",
     ):
         super().__init__()
         self.self_attention = RefinerAttention(
@@ -419,6 +422,7 @@ class RefinerBlock(nn.Module):
             avatar=avatar,
             quantized=quantized,
             cp_group=cp_group,
+            prefix=f"{prefix}.self_attention" if prefix else "self_attention",
         )
         self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=torch.bfloat16, tp_group=tp_group)
         self.x_adamod = RefinerAdaLN(hidden)

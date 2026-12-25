@@ -225,6 +225,8 @@ class RainFusionAttentionImpl(AttentionImpl):
         self.qkv_layout = qkv_layout
         self.rainfusion = RainFusionConfig.from_backend_kwargs(backend_kwargs)
         self.layer_idx = _try_extract_layer_index(prefix)
+        # A bool, not layer_idx, reaches forward: Dynamo would otherwise specialize every block.
+        self._rf_skip_layer = self.layer_idx is not None and self.layer_idx in self.rainfusion.skip_layers
 
         if self.rainfusion.enabled:
             self._validate_parallel_config()
@@ -453,7 +455,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         rf = self.rainfusion
         if not rf.enabled:
             return None
-        if self.layer_idx is not None and self.layer_idx in rf.skip_layers:
+        if self._rf_skip_layer:
             return None
         ctx = get_forward_context() if is_forward_context_available() else None
         if not block_sparse_step_enabled(rf.start_step, rf.end_step, ctx):

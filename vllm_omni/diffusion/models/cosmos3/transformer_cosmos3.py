@@ -822,6 +822,7 @@ class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads_local,
             skip_sequence_parallel=True,
+            prefix=prefix,
         )
 
     def forward(
@@ -915,6 +916,7 @@ class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads_local,
             qkv_layout=attention_layout,
+            prefix=prefix,
         )
         # Multi-control attention operates on one full [control_i, target]
         # sequence at a time. Keep those sequences replicated when Ulysses is

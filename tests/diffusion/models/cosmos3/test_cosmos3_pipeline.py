@@ -736,6 +736,10 @@ def test_multiview_setup_compile_keeps_gen_regions_static(monkeypatch, granulari
         compile_calls.append((forward, kwargs))
         return forward
 
+    # The expected kwargs are platform-independent; XPU would add its inductor options.
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "get_inductor_compile_options", lambda: {})
     monkeypatch.setattr(torch, "compile", compile_forward)
     warning = Mock()
     monkeypatch.setattr(pipeline_module.logger, "warning", warning)

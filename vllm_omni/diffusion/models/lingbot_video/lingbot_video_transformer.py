@@ -189,7 +189,7 @@ class LingBotVideoTextEmbedder(nn.Module):
 
 
 class LingBotVideoAttention(nn.Module):
-    def __init__(self, hidden_size, num_heads, norm_eps, qkv_bias, out_bias):
+    def __init__(self, hidden_size, num_heads, norm_eps, qkv_bias, out_bias, prefix: str = ""):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
@@ -205,6 +205,7 @@ class LingBotVideoAttention(nn.Module):
             softmax_scale=1.0 / math.sqrt(self.head_dim),
             causal=False,
             num_kv_heads=num_heads,
+            prefix=prefix,
         )
 
     def forward(
@@ -633,13 +634,16 @@ class LingBotVideoBlock(nn.Module):
         topk_group,
         routed_scaling_factor,
         layer_idx: int,
+        prefix: str = "",
     ):
         super().__init__()
         self.layer_idx = layer_idx
         h = hidden_size
         self.scale_shift_table = nn.Parameter(torch.zeros(1, 6 * h))
         self.norm1 = LingBotVideoRMSNorm(h, norm_eps)
-        self.attn = LingBotVideoAttention(h, num_attention_heads, norm_eps, qkv_bias, out_bias)
+        self.attn = LingBotVideoAttention(
+            h, num_attention_heads, norm_eps, qkv_bias, out_bias, prefix=f"{prefix}.attn" if prefix else "attn"
+        )
         self.norm_post_attn = LingBotVideoRMSNorm(h, norm_eps)
         self.norm2 = LingBotVideoRMSNorm(h, norm_eps)
         use_sparse_moe = (
@@ -806,6 +810,7 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
                     topk_group=topk_group,
                     routed_scaling_factor=routed_scaling_factor,
                     layer_idx=i,
+                    prefix=f"blocks.{i}",
                 )
                 for i in range(depth)
             ]

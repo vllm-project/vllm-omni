@@ -348,6 +348,16 @@ class OmniPlatform(Platform):
         return False
 
     @classmethod
+    def ring_attention_layer_idx(cls, layer_idx: int | None) -> int | None:
+        """The block index ``Attention`` hands to ``get_ring_attention_impl`` for the layer ``layer_idx``.
+
+        Resolved once in ``Attention.__init__``. A platform whose ring kernel only needs the index for a few
+        blocks returns None for the others, so a compiled transformer block does not read (and Dynamo does not
+        specialize on) a different int per block. The default keeps the index.
+        """
+        return layer_idx
+
+    @classmethod
     def get_ring_attention_impl(
         cls,
         key: torch.Tensor,
@@ -389,6 +399,14 @@ class OmniPlatform(Platform):
         False keeps the backend's lazy creation at a group's first collective.
         """
         return False
+
+    @classmethod
+    def get_inductor_compile_options(cls) -> dict[str, Any]:
+        """Inductor ``options`` the platform adds to diffusion ``torch.compile`` calls.
+
+        Merged under the caller's options (the caller wins on the same key).
+        """
+        return {}
 
     @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:

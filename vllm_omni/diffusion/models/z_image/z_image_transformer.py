@@ -325,6 +325,7 @@ class ZImageAttention(nn.Module):
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
             num_kv_heads=self.to_qkv.num_kv_heads,
+            prefix=prefix,
         )
         self.rope = RotaryEmbedding(is_neox_style=False)
 

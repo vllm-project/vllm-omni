@@ -56,7 +56,7 @@ def precompute_adaln(
     return precompute_device
 
 
-def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention:
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str, prefix: str) -> Attention:
     """Construct the shared diffusion Attention layer."""
     return Attention(
         num_heads,
@@ -67,6 +67,7 @@ def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attenti
         role=role,
         role_category="self",
         skip_sequence_parallel=True,
+        prefix=prefix,
     )
 
 
