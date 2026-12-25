@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import socket
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Thread
@@ -70,12 +71,13 @@ def test_encoder_server_generic_protocol_session_scoping_and_timings(tmp_path, m
         # Stateless operation passes payload untouched and forwards timing spans.
         def call_timed():
             with capture_encoder_work(True) as spans:
-                out = channel.call("dense", {"tag": 7})
+                out = channel.call("dense", {"pixels": torch.ones(4, 4)})
             return out, spans
 
         future = pool.submit(call_timed)
         work = server.inbox.get(timeout=5)
-        assert work.operation == "dense" and work.payload == {"tag": 7} and work.spans == []
+        assert work.operation == "dense" and work.spans == []
+        pixels = weakref.ref(work.payload["pixels"])
         work.spans.append((100, 250))
         packed, layout, rows = pack_embeddings([torch.ones(2, 4)])
         producer.save_caches({work.key: packed}, work.key)
@@ -83,6 +85,7 @@ def test_encoder_server_generic_protocol_session_scoping_and_timings(tmp_path, m
         out, spans = future.result(timeout=5)
         torch.testing.assert_close(out[0], torch.ones(2, 4))
         assert spans == [(100, 250)]
+        assert pixels() is None
 
         # Stateful operation scopes sessions per peer and releases them on disconnect.
         future = pool.submit(channel.call, "stateful", ["s1"])
@@ -243,7 +246,9 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
         raise KeyboardInterrupt
 
     monkeypatch.setattr(tempfile, "TemporaryDirectory", orig_tempdir)
-    monkeypatch.setattr(ec_server, "_set_death_signal", lambda sig: events.append(("death_signal", sig)))
+    monkeypatch.setattr(
+        "vllm_omni.engine.stage_init_utils.set_death_signal", lambda sig: events.append(("death_signal", sig))
+    )
     monkeypatch.setattr(ec_server.signal, "signal", lambda sig, h: events.append(("signal", sig, h)))
     try:
         serve_encoder_engine(

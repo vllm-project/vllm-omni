@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
+from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -15,6 +16,13 @@ from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, 
 from vllm_omni.distributed.ec_transfer.prefetch import validate_mm_embeddings
 from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+
+
+class _EncoderInput(NamedTuple):
+    req_id: str
+    key: str
+    rows: int
+    kwargs: tuple[str, MultiModalKwargsItem]
 
 
 class ExternalEncoderModelState(OmniModelState):
@@ -184,84 +192,77 @@ class ExternalEncoderModelState(OmniModelState):
             return False
         return True
 
-    def execute_mm_encoder(self, scheduled_encoder_inputs: dict[str, list[int]]) -> None:
+    def execute_mm_encoder(
+        self, scheduled_encoder_inputs: dict[str, list[int]], *, retry_errors: dict[str, str] | None = None
+    ) -> None:
         """Publish each successful RPC before starting the next multimodal batch."""
         if not scheduled_encoder_inputs:
             return
-        client = self._external_encoder_client
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
         if not mm_kwargs:
             return
         scheduled = (
-            self.encoder_cache.mm_features[req_id][index]
+            (req_id, self.encoder_cache.mm_features[req_id][index])
             for req_id, indices in scheduled_encoder_inputs.items()
             for index in indices
         )
-        mm_tokens = [
+        items = [
             next(
-                feature.mm_position.get_num_embeds()
-                for feature in scheduled
-                if feature.identifier == key and feature.modality == modality and feature.data is not None
+                _EncoderInput(req_id, key, feature.mm_position.get_num_embeds(), kwargs)
+                for req_id, feature in scheduled
+                if feature.identifier == key and feature.modality == kwargs[0] and feature.data is not None
             )
-            for key, (modality, _) in zip(mm_hashes, mm_kwargs, strict=True)
+            for key, kwargs in zip(mm_hashes, mm_kwargs, strict=True)
         ]
-        order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
-        ordered_hashes = [mm_hashes[i] for i in order]
-        ordered_tokens = [mm_tokens[i] for i in order]
-        offset = 0
+        items.sort(key=lambda item: item.kwargs[0])
         with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
-            for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-                [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
-            ):
-                batch_hashes = ordered_hashes[offset : offset + num_items]
-                rows = ordered_tokens[offset : offset + num_items]
+            self._encode_mm_groups(items, retry_errors)
+
+    def _encode_mm_groups(self, items: list[_EncoderInput], retry_errors: dict[str, str] | None) -> None:
+        client = self._external_encoder_client
+        offset = 0
+        for modality, size, kwargs in group_and_batch_mm_kwargs(
+            [item.kwargs for item in items], device="cpu", pin_memory=False
+        ):
+            batch = items[offset : offset + size]
+            offset += size
+            keys = [item.key for item in batch]
+            rows = [item.rows for item in batch]
+            try:
                 if client is None:
-                    batch_outputs = self.model.embed_multimodal(**mm_kwargs_batch)
+                    outputs = self.model.embed_multimodal(**kwargs)
                 else:
-                    batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=sum(rows))
-                validate_mm_embeddings(batch_outputs, rows)
-                owned_outputs = [detach_shared_storage(tensor) for tensor in batch_outputs]
-                del batch_outputs
-                self.encoder_cache.encoder_outputs.update(zip(batch_hashes, owned_outputs, strict=True))
-                if client is not None and client.prefetcher is not None:
-                    client.prefetcher.discard_hashes(batch_hashes)
-                offset += num_items
+                    outputs = client.encode_mm_inputs(modality, kwargs, num_tokens=sum(rows))
+                validate_mm_embeddings(outputs, rows)
+                owned = [detach_shared_storage(tensor) for tensor in outputs]
+                del outputs
+            except EncoderRequestError as exc:
+                if retry_errors is None:
+                    raise
+                retry_errors.update(dict.fromkeys(keys, str(exc)))
+                if not isinstance(exc, EncoderBatchRejectedError):
+                    raise
+                if size > 1:
+                    self._retry_rejected_inputs(batch, retry_errors)
+                continue
+            self.encoder_cache.encoder_outputs.update(zip(keys, owned, strict=True))
+            if client is not None and client.prefetcher is not None:
+                client.prefetcher.discard_hashes(keys)
 
-    def _uncached_indices(self, req_id: str, indices: list[int]) -> list[int]:
-        features = self.encoder_cache.mm_features.get(req_id)
-        if not features:
-            return []
-        outputs = self.encoder_cache.encoder_outputs
+    def _retry_rejected_inputs(self, batch: list[_EncoderInput], retry_errors: dict[str, str]) -> None:
+        """Split only the rejected RPC, by request first and then by distinct feature."""
+        by_request: dict[str, list[_EncoderInput]] = {}
         seen: set[str] = set()
-        uncached: list[int] = []
-        for idx in indices:
-            feature = features[idx]
-            key = feature.identifier
-            if feature.data is not None and key not in outputs and key not in seen:
-                seen.add(key)
-                uncached.append(idx)
-        return uncached
-
-    def _retry_subset(self, subset: dict[str, list[int]], retry_errors: dict[str, str]) -> bool:
-        """Retry *subset* and return False if a non-recoverable transport error occurred."""
-        try:
-            self.execute_mm_encoder(subset)
-        except EncoderRequestError as retry:
-            retry_msg = str(retry)
-            for key in self._uncached_keys(subset):
-                retry_errors[key] = retry_msg
-            return isinstance(retry, EncoderBatchRejectedError)
-        return True
-
-    def _retry_rejected_inputs(self, inputs: dict[str, list[int]], retry_errors: dict[str, str]) -> None:
-        for req_id, indices in inputs.items():
-            if len(inputs) > 1 and not self._retry_subset({req_id: indices}, retry_errors):
-                return
-            uncached = self._uncached_indices(req_id, indices)
-            if len(uncached) > 1:
-                for idx in uncached:
-                    if not self._retry_subset({req_id: [idx]}, retry_errors):
-                        return
+        for item in batch:
+            if item.key not in seen:
+                by_request.setdefault(item.req_id, []).append(item)
+                seen.add(item.key)
+        for subset in by_request.values():
+            if len(by_request) > 1:
+                self._encode_mm_groups(subset, retry_errors)
+            else:
+                for item in subset:
+                    self._encode_mm_groups([item], retry_errors)
 
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
@@ -279,13 +280,11 @@ class ExternalEncoderModelState(OmniModelState):
         retry_errors: dict[str, str] = {}
         if inputs:
             try:
-                self.execute_mm_encoder(inputs)
+                self.execute_mm_encoder(inputs, retry_errors=retry_errors)
             except EncoderRequestError as exc:
-                batch_error = str(exc)
                 for key in self._uncached_keys(inputs):
-                    retry_errors[key] = batch_error
-                if isinstance(exc, EncoderBatchRejectedError):
-                    self._retry_rejected_inputs(inputs, retry_errors)
+                    retry_errors.setdefault(key, str(exc))
+            if retry_errors:
                 self._record_missing_keys(inputs)
 
         if self._prune_missing_keys():

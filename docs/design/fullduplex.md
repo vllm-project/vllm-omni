@@ -112,7 +112,8 @@ the encoder may already have advanced its cache. New requests reconnect
 to the same configured endpoint. They cannot recover the lost history.
 The client admits only continuations whose first chunk succeeded on that
 connection. It reports lost histories per row before sending a foreground
-or prefetched batch, so other sessions can start or continue normally.
+or prefetched batch. A stale row keeps its lost-history error even if
+the RPC for the remaining sessions fails.
 E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
@@ -128,7 +129,8 @@ it isolated even when vLLM increases the encoder compute budget to fit a
 large media item. A sole request needs only one placeholder token. Each
 producer request has a unique key. E drops its local tensor after publishing
 the result or handling a failure, so the placeholder count does not control
-how long the tensor stays resident.
+how long the tensor stays resident. Completed work releases its input
+payload before the connection waits for the next message.
 
 The generic producer splits a batched 3D tensor into one 2D
 view per item. The transport always presents a 2D tensor to vLLM and
@@ -148,8 +150,10 @@ without evicting other entries. The worker encodes it synchronously, as it
 does for features that cannot fit after eviction.
 Finishing or aborting the last request immediately removes its unclaimed
 features from lookup. A running RPC keeps its reservation until it returns,
-including when it fails. With prefetch disabled, the external encoder
-installs no readiness or prefix-release hooks on the scheduler.
+including when it fails. The engine prefers model hooks for request
+prefetch, readiness, prefix release and completion. It uses the corresponding
+prefetcher method for each missing hook. With prefetch disabled, the generic
+client installs no readiness or prefix-release hooks on the scheduler.
 Because the items in one RPC can share a packed tensor, the prefetcher
 keeps the full RPC charge until it releases or transfers the last item.
 A claimed feature stays visible until its result enters the cache. Eviction
@@ -160,8 +164,9 @@ reserves E's full token budget for each chat batch and drains earlier duplex
 work before running that batch alone. The worker caches each
 successful RPC separately, so a timeout on a later modality leaves earlier
 embeddings available. When E explicitly rejects a stateless batch, the
-worker retries each request separately, and splits a single multi-input
-request per feature. Split failures follow the media
+worker splits only that RPC, first by request and then by feature. A
+rejected singleton is not sent again. Later groups retain their original
+batching. Split failures follow the media
 identifier, including shared cache references. A transport failure stops
 further retries. The worker reports errors for the rows that need missing
 media, including requests sharing a cache key. Other rows retain their embeddings.
@@ -216,7 +221,9 @@ back into separate EC entries. Audio entries sharing a session are kept apart.
 Only stateless vision can fall back to individual calls after a batch failure.
 
 Prefill checks the session, epoch, sequence and PCM before consuming the
-embedding on its own stream. An ambiguous audio failure ends the request
+embedding on its own stream. Replay windows detach media views that would
+otherwise retain a larger packed allocation shared with other sessions.
+An ambiguous audio failure ends the request
 without replay. A failed vision result also ends the request if pipelined
 audio has already advanced the streaming state. Cancellation skips queued
 audio and schedules cache release behind in-flight audio on the same worker,

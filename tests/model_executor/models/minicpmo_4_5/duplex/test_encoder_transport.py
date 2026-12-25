@@ -141,7 +141,7 @@ def early_vision(monkeypatch):
     runtime._prepare_vision_payload = list
     runtime._encode_frames = Mock()
     batcher = _VisionBatcher.__new__(_VisionBatcher)
-    batcher._encode_batch = lambda frames: runtime._encode_frames(frames, early=True)
+    batcher._encode_batch = runtime._encode_frames
     batcher._queue = []
     batcher._lock = Lock()
     batcher._stream = MagicMock()
@@ -191,8 +191,7 @@ def test_only_consumed_measured_frames_receive_fused_dispatch_time(early_vision,
         for buffer in appends:
             runtime.prefetch_vision_cpu(buffer)
 
-    def encode(frames, *, early):
-        assert early
+    def encode(frames):
         channel.call("vision", frames)
         return [[Mock()] for _ in frames]
 
@@ -271,8 +270,7 @@ def test_early_vision_joins_in_flight_encoding_once(early_vision):
     started, finish = Event(), Event()
     block = Mock()
 
-    def encode(frames, *, early):
-        assert early
+    def encode(frames):
         started.set()
         assert finish.wait(5)
         return [[block]]
@@ -285,7 +283,7 @@ def test_early_vision_joins_in_flight_encoding_once(early_vision):
         assert queued[0].result.running()
         finish.set()
         assert runtime._encode_processed_vision_batch(queued) == [[block]]
-    runtime._encode_frames.assert_called_once_with(["a"], early=True)
+    runtime._encode_frames.assert_called_once_with(["a"])
 
 
 @pytest.mark.parametrize("use_host_stage", [False, True])

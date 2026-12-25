@@ -230,20 +230,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return True
         return self._encoder_input_ready_for_admission(request)
 
+    def _cache_on_output(self, request: Request) -> bool:
+        return request.num_output_placeholders > 0 or self.num_spec_tokens > 0
+
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
         status_before_update = request.status
-        has_output_placeholders = request.num_output_placeholders > 0
+        cache_on_output = self._cache_on_output(request)
         new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
         # vLLM 0.33 moved this publication into update_from_output, which
         # Omni overrides. Keep both the plain-decode and general paths on
         # the upstream frontier: materialized KV only, never in-flight KV.
-        if (
-            not is_stale
-            and status_before_update == RequestStatus.RUNNING
-            and (has_output_placeholders or self.num_spec_tokens > 0)
-        ):
+        if not is_stale and status_before_update == RequestStatus.RUNNING and cache_on_output:
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens - request.num_in_flight_tokens)
         return new_token_ids, stopped
 
@@ -2116,7 +2115,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:
-                if self._defer_encoder_prefix_cache and not output_is_stale and request.status == RequestStatus.RUNNING:
+                if (
+                    self._defer_encoder_prefix_cache
+                    and not output_is_stale
+                    and request.status == RequestStatus.RUNNING
+                    and not (generated_token_ids and self._cache_on_output(request))
+                ):
                     confirmed = request.num_computed_tokens - request.num_in_flight_tokens
                     if 0 < confirmed <= request.num_prompt_tokens:
                         self.kv_cache_manager.cache_blocks(request, confirmed)

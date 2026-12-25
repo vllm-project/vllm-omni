@@ -65,6 +65,7 @@ class EncoderWork:
     def reply(self, ok: bool, value: object) -> None:
         if self.slot is not None:
             self.slot.sent.record()
+        self.payload = None
         self.result.set_result((ok, value))
 
     def request(self, index: int, modality: str, rows: int, budget: int) -> Request:
@@ -322,6 +323,7 @@ class EncoderConnection(socketserver.BaseRequestHandler):
                     touched = tuple(touched_iter)
                     sessions.update(touched)
                 work = EncoderWork(operation, payload, slot=slot, spans=[] if timed else None)
+                del message, payload
                 self.server.inbox.put(work)
                 reply = work.result.result()
                 if reply[0] and isinstance(reply[1][0], dict):
@@ -477,12 +479,6 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
                     conn.shutdown(socket.SHUT_RDWR)
 
 
-def _set_death_signal(sig: int) -> None:
-    from vllm_omni.engine.stage_init_utils import set_death_signal
-
-    set_death_signal(sig)
-
-
 def add_encoder_server_args(
     parser: argparse.ArgumentParser,
     *,
@@ -563,7 +559,9 @@ def serve_encoder_engine(
         directory = resources.enter_context(ec_temp_dir(root))
         owner = None
         if args.control_fd is not None:
-            _set_death_signal(signal.SIGTERM)
+            from vllm_omni.engine.stage_init_utils import set_death_signal
+
+            set_death_signal(signal.SIGTERM)
             owner = resources.enter_context(socket.socket(fileno=args.control_fd))
             path = Path(directory).absolute() / "encoder.sock"
         else:

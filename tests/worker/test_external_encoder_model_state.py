@@ -480,6 +480,31 @@ def test_stateless_sync_aligns_token_counts_per_emitted_feature_with_reused_uuid
     assert cache.encoder_outputs["reused"].shape == (4, 2)
 
 
+def test_rejected_singleton_does_not_split_unrelated_modality(state):
+    from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
+
+    cache = state.encoder_cache
+    cache.add_request("bad", [replace(_image("a"), modality="audio")])
+    for name in ("one", "two"):
+        cache.add_request(name, [_image(name)])
+    client = state._external_encoder_client = Mock(prefetcher=None)
+    calls = []
+
+    def encode(modality, kwargs, *, num_tokens):
+        calls.append((modality, num_tokens))
+        if modality == "audio":
+            raise EncoderBatchRejectedError("bad audio")
+        return [torch.ones(1, 2)] * num_tokens
+
+    client.encode_mm_inputs.side_effect = encode
+    batch = _batch("bad", "one", "two")
+    state.prepare_inputs_embeds({rid: [0] for rid in batch.req_ids}, batch, None)
+    state.run_preprocess(batch, {})
+    assert calls == [("audio", 1), ("image", 2)]
+    assert state.get_request_errors()[1] == {"bad": "bad audio"}
+    assert set(cache.encoder_outputs) == {"one", "two"}
+
+
 def test_single_request_rejected_batch_splits_per_feature(state):
     from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
 

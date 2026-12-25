@@ -1014,6 +1014,17 @@ class MiniCPMO45Stage0DuplexRuntime:
                     processor=processor,
                 )
                 state.audio_encoder_chunk_idx += 1
+            if state.window_enabled and getattr(self.thinker, "uses_encoder_engine", False):
+                from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
+
+                try:
+                    if audio_embeds is not None:
+                        audio_embeds = detach_shared_storage(audio_embeds)
+                    if frame_blocks:
+                        frame_blocks = [[detach_shared_storage(block) for block in frame] for frame in frame_blocks]
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return encoder_failure()
             if state.audio_chunk_idx > 0:
                 # Official duplex closes every unit (finalize_unit feeds the
                 # sampled terminator + </unit>) before the next <unit> opens.

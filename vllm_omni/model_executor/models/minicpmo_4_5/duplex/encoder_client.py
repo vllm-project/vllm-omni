@@ -22,6 +22,7 @@ from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input
 from vllm_omni.distributed.ec_transfer.client import (
     EncoderClient,
     EncoderEndpoint,
+    client_safe_error,
     parse_encoder_rpc_timeout,
     resolve_tp_group,
 )
@@ -141,9 +142,14 @@ class _Endpoint(EncoderEndpoint):
             result = channel.call("audio", valid)
             if len(result) != len(valid):
                 raise EncoderRequestError("MiniCPM-o encoder returned an incomplete audio batch")
-        except EncoderRequestError:
+        except (OSError, EOFError, RuntimeError, ValueError) as exc:
             self._sessions.difference_update(sid for sid, _, _ in valid)
-            raise
+            if not stale:
+                raise
+            if isinstance(exc, (OSError, EOFError)):
+                self._transport_failed()
+            reason = client_safe_error(exc)
+            return [EncoderRequestError(_LOST_HISTORY if i in stale else reason) for i in range(len(payload))]
         self._sessions.update(sid for sid, index, _ in valid if sid is not None and index == 0)
         if not stale:
             return result
@@ -440,8 +446,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         del state
         return self._call("reference", ref_audio)
 
-    def _encode_frames(self, processed, *, early=False):
-        return _encode_vision_frames(self._client, processed, early=early)
+    def _encode_frames(self, processed):
+        return _encode_vision_frames(self._client, processed)
 
     def multimodal_embeddings(self, inputs):
         return tree_map_only(torch.Tensor, detach_shared_storage, self._call("multimodal", inputs))
@@ -459,9 +465,9 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             return []
         return self._owner(payload[0][0]).call("audio", payload)
 
-    def _call(self, operation, payload, *, early=False):
+    def _call(self, operation, payload):
         if operation != "audio":
-            return self._client.call_stateless(operation, payload, early=early)
+            return self._client.call_stateless(operation, payload)
         return self._client.execute(lambda: self._call_audio(payload))
 
     def _vision_status(self, key, frames) -> tuple[bool, bool]:

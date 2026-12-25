@@ -424,6 +424,20 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     assert scheduler2.input_defer_seconds == pytest.approx(0.080)
     assert scheduler2.release_encoder_prefix_features is prefetcher.release_request_features
 
+    overrides = Mock(
+        spec=[
+            "early_request_prefetch",
+            "finish_request_prefetch",
+            "request_input_ready",
+            "release_encoder_prefix_features",
+        ]
+    )
+    custom, scheduler3 = make_proc(overrides, state)
+    assert custom._early_request_prefetch is overrides.early_request_prefetch
+    assert custom._finish_request_prefetch is overrides.finish_request_prefetch
+    assert scheduler3.request_input_ready is overrides.request_input_ready
+    assert scheduler3.release_encoder_prefix_features is overrides.release_encoder_prefix_features
+
     proc2._handle_client_request(EngineCoreRequestType.ABORT, ["r1", "r2"])
     prefetcher.finish_requests.assert_called_once_with({"r1", "r2"})
 

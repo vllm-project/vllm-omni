@@ -292,6 +292,10 @@ class EncoderEndpoint:
         self.channel = None
         self.resources.close()
 
+    def _transport_failed(self) -> None:
+        self._disconnect()
+        self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
+
     def interrupt(self):
         self.closed = True
         channel = self.channel
@@ -318,8 +322,7 @@ class EncoderEndpoint:
                 assert self.channel is not None
                 return self._invoke(self.channel, operation, payload)
             except (OSError, EOFError):
-                self._disconnect()
-                self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
+                self._transport_failed()
                 raise
 
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
@@ -336,8 +339,7 @@ class EncoderEndpoint:
         try:
             self.channel.exchange(message, one_way=True)
         except OSError:
-            self._disconnect()
-            self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
+            self._transport_failed()
             logger.warning("Encoder notification failed", exc_info=True)
 
     def _on_release(self, session_id: Any) -> None:
@@ -375,7 +377,6 @@ class EncoderClient:
         self.capabilities: tuple[object, ...] = ()
         self._stateless_cursor = 0
         self._prefetch_cursor = 0
-        self._resources = ExitStack()
         self._teardowns: list[Callable[[], None]] = []
         self._closed = False
         dev = torch.device(device)

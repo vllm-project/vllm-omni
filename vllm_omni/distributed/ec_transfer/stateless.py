@@ -225,9 +225,8 @@ class StatelessEncoderClient:
         mm_kwargs: dict[str, Any],
         *,
         num_tokens: int | None = None,
-        early: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        return _encode_mm_inputs_via_client(self._client, modality, mm_kwargs, num_tokens=num_tokens, early=early)
+        return _encode_mm_inputs_via_client(self._client, modality, mm_kwargs, num_tokens=num_tokens)
 
     def embed_multimodal(self, **kwargs: Any) -> tuple[torch.Tensor, ...]:
         if not kwargs:

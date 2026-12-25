@@ -1229,6 +1229,61 @@ def test_embed_dim_prefers_llm_config_and_falls_back_when_encoder_only(monkeypat
     assert encoder_only.audio_projection_layer.linear1.out_features == 256
 
 
+@pytest.mark.parametrize("prefetched", [False, True])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_stale_audio_keeps_history_error_when_valid_rows_fail(pipeline, monkeypatch, prefetched, timeout):
+    from transformers import BatchFeature
+
+    runtime, state, buffer, _ = pipeline
+    channel = Mock()
+    channel.call.side_effect = TimeoutError() if timeout else EncoderBatchRejectedError("bad audio")
+    monkeypatch.setattr(ec_client, "connect_encoder", lambda *_: (channel, True))
+    endpoint = _Endpoint("/local", None)
+    runtime._client.main = [endpoint]
+    endpoint._sessions.add("b")
+    a, b = (replace(state, session_id=sid) for sid in ("a", "b"))
+    expected = "timed out" if timeout else "bad audio"
+    if prefetched:
+        runtime.sessions = {"a": a, "b": b}
+        runtime.stage_model._minicpmo45_duplex_request_session_map = lambda: {"r1": "a", "r2": "b"}
+        for rid, sid in (("r1", "a"), ("r2", "b")):
+            assert not runtime.input_ready(rid, {"duplex": dict(buffer["duplex"], session_id=sid)})
+        runtime.flush_encoder_inputs()
+        for sid, reason in (("a", "history"), ("b", expected)):
+            with pytest.raises(EncoderRequestError, match=reason):
+                runtime._pending_audio[sid].result.result(timeout=5)
+    else:
+        feature = BatchFeature({"audio_features": torch.ones(4), "audio_feature_lens": [4]})
+        feature.chunk_idx = 1
+        requests = [_MiniCPMO45AudioEncodeRequest(feature, session) for session in (a, b)]
+        assert runtime._stage_audio_embeddings_batch(requests) == [None, None]
+        assert "history" in a.encoder_error and expected in b.encoder_error
+    assert [unit[0] for unit in channel.call.call_args.args[1]] == ["b"]
+    assert not endpoint._sessions
+    assert (endpoint.channel is None) == timeout
+    assert (endpoint.retry_after > 0) == timeout
+    endpoint.close()
+
+
+def test_window_does_not_retain_other_sessions_packed_media(pipeline):
+    runtime, state, _, waveform = pipeline
+    state.window_enabled = True
+    runtime.thinker.uses_encoder_engine = True
+    packed = torch.arange(40, dtype=torch.float32).reshape(-1, 2)
+    result = runtime._stage_prefill_embeddings_only(
+        state,
+        waveform,
+        first_audio=(4, packed[:1]),
+        encoded_frames=[[packed[1:3]]],
+        seq=6,
+    )
+    assert result["success"]
+    parts = state.pending_window_unit.embeds
+    for value in (packed[:1], packed[1:3]):
+        stored = next(part for part in parts if torch.equal(part, value))
+        assert stored.untyped_storage().nbytes() == stored.nbytes
+
+
 @pytest.mark.parametrize("case", ["fresh", "established", "prefetched"])
 def test_audio_batch_excludes_stale_continuations_after_reconnect(monkeypatch, pipeline, case):
     from transformers import BatchFeature

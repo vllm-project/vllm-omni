@@ -2479,7 +2479,7 @@ def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_f
     ("prompt_len", "media_offset"), [(6, 0), (14, 0), (14, 8)], ids=["single", "first_chunk", "last_chunk"]
 )
 def test_external_encoder_publishes_only_successful_prefixes(
-    route_scheduler_factory, async_scheduling, prompt_len, media_offset
+    route_scheduler_factory, async_scheduling, prompt_len, media_offset, mocker
 ):
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
     from vllm.utils.hashing import sha256
@@ -2533,6 +2533,7 @@ def test_external_encoder_publishes_only_successful_prefixes(
     assert first.status == RequestStatus.FINISHED_ERROR
     assert hit() == media_offset
 
+    publish = mocker.spy(scheduler.kv_cache_manager, "cache_blocks")
     scheduler.add_request(request("retry"))
     retry = scheduler.schedule()
     remaining = prompt_len - media_offset
@@ -2546,6 +2547,7 @@ def test_external_encoder_publishes_only_successful_prefixes(
         assert hit() == 8
         _complete_route_step(scheduler, trailing or scheduler.schedule())
     assert hit() == prompt_len - 2
+    assert [call.args[1] for call in publish.call_args_list] == ([8, prompt_len] if remaining > 8 else [prompt_len])
 
 
 def test_add_request_releases_prefix_covered_encoder_features_without_side_effects(route_scheduler_factory, mocker):
