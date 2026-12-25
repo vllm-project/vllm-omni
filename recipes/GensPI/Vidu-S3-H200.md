@@ -133,6 +133,15 @@ on persistent storage to reuse tuned tiles across launches. Cold starts can
 take several minutes. Allow extra time with `--stage-init-timeout 900` and
 `--init-timeout 1200`. New input shapes can still trigger tuning on first use.
 
+For realtime Mini with default INT8 on one NVIDIA GPU, `cpu_offload` keeps the backbone and
+refiner weights in host memory and loads only the active stage onto the GPU.
+Switching stages discards the device copy without copying weights back to the
+host. Budget host RAM for both stages throughout the worker lifetime. Set
+`pin_cpu_memory: false` at the stage level to use pageable host memory; if
+host pinning fails at startup, the worker falls back to pageable CPU masters.
+Multi-GPU deployments, other platforms, FP8 conversion and the opt-in
+SM90 INT8 kernel retain the original two-way transfers.
+
 The [Pro realtime configuration](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
 uses TP4 (`tensor_parallel_size: 4`) across four devices and was validated at
 `5f1beeb8a` on four NVIDIA L20X GPUs (`avatar-pro` 61-frame prompt-update across
