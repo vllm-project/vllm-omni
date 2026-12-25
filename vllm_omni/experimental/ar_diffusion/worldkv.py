@@ -41,6 +41,11 @@ def _require_ratio(name: str, value: object) -> None:
         raise ValueError(f"worldkv.{name} must be a number in [0, 1], got {value!r}")
 
 
+def _require_non_negative(name: str, value: object) -> None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value < math.inf:
+        raise ValueError(f"worldkv.{name} must be a finite number >= 0, got {value!r}")
+
+
 @dataclass(frozen=True)
 class WorldKVConfig:
     window_frames: int = 18
@@ -49,6 +54,7 @@ class WorldKVConfig:
     bank_bytes: int = 0
     world_keep_ratio: float = 1.0
     world_score: str = "pairwise_mean"
+    pose_translation_weight: float | None = None
     reuse_attention_kv: bool = False
     prefetch_kv: bool = False
     prefetch_bank_allocation: bool = False
@@ -69,6 +75,8 @@ class WorldKVConfig:
         _require_bool("prefetch_bank_allocation", self.prefetch_bank_allocation)
         _require_bool("layerwise_bank_copy", self.layerwise_bank_copy)
         _require_ratio("world_keep_ratio", self.world_keep_ratio)
+        if self.pose_translation_weight is not None:
+            _require_non_negative("pose_translation_weight", self.pose_translation_weight)
         if self.host_bank_limit_bytes is not None:
             _require_int("host_bank_limit_bytes", self.host_bank_limit_bytes, minimum=1)
 
@@ -78,6 +86,8 @@ class WorldKVConfig:
             raise ValueError("worldkv.world_score must be pairwise_mean or centroid")
         if self.world_keep_ratio != 1 and not self.retrieval_frames:
             raise ValueError("World compression requires retrieval")
+        if self.pose_translation_weight is not None and not self.retrieval_frames:
+            raise ValueError("worldkv.pose_translation_weight requires retrieval")
         if self.retrieval_frames and not self.bank_bytes:
             raise ValueError("worldkv retrieval requires a positive bank_bytes limit")
         if self.sink_frames + self.retrieval_frames >= self.window_frames:
@@ -243,11 +253,19 @@ class BankChunk:
         )
 
 
-def camera_distances(current: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
-    """WorldKV translation/rotation ranking, with finite zero-distance handling."""
+def camera_distances(
+    current: torch.Tensor, candidates: torch.Tensor, translation_weight: float | None = None
+) -> torch.Tensor:
+    """WorldKV translation/rotation ranking, with finite zero-distance handling.
+
+    Both terms are divided by their largest value among the candidates, unless
+    translation_weight gives the radians to add per squared pose unit.
+    """
     translation = (candidates[:, :3, 3] - current[:3, 3]).square().sum(-1)
     relative = candidates[:, :3, :3].transpose(-1, -2) @ current[:3, :3]
     rotation = torch.acos(((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1))
+    if translation_weight is not None:
+        return rotation + translation_weight * translation
     return translation / translation.max().clamp_min(1e-12) + rotation / rotation.max().clamp_min(1e-12)
 
 
@@ -435,7 +453,9 @@ class WorldKV:
         ]
         if not candidates:
             return ()
-        distances = camera_distances(self.pose, torch.stack([chunk.pose for chunk in candidates]))
+        distances = camera_distances(
+            self.pose, torch.stack([chunk.pose for chunk in candidates]), self.config.pose_translation_weight
+        )
         ranked = torch.argsort(distances, stable=True).tolist()
         budget = self.config.retrieval_frames * self.tokens_per_frame
         selected = []

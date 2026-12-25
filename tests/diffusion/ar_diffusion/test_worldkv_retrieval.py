@@ -55,6 +55,39 @@ def test_pose_scores_against_analytic_translation_and_rotation():
     assert torch.equal(worldkv.camera_distances(pose(), torch.stack([pose()] * 3)), torch.zeros(3, dtype=torch.float64))
 
 
+def test_weighted_pose_score_ignores_other_candidates():
+    candidates = torch.stack((pose(0.5, 0.1), pose(0, 0.3)))
+    scores = worldkv.camera_distances(pose(), candidates, 0.6)
+    torch.testing.assert_close(scores, torch.tensor([0.25, 0.3], dtype=torch.float64))
+    extended = worldkv.camera_distances(pose(), torch.cat((candidates, pose(10, math.pi)[None])), 0.6)
+    assert torch.equal(extended[:2], scores)
+
+
+@pytest.mark.parametrize("weight,expected", [(None, 6), (0.58, 4)])
+def test_pose_translation_weight_selects_same_view_after_a_small_move(weight, expected):
+    memory = state(pose_translation_weight=weight)
+    first_visit = pose(yaw=math.pi / 2)
+    moved_away = pose(0.1, math.radians(126))
+    for start, camera in ((0, pose()), (2, pose()), (4, first_visit), (6, moved_away), (8, moved_away)):
+        append(memory, start, camera=camera)
+    memory.set_pose(pose(0.1, math.pi / 2))
+    with memory.forward(10, 2, commit=False):
+        assert [chunk.start for chunk in memory._retrieved] == [expected]
+        for layer in range(2):
+            memory.assemble(layer, raw(10), raw(10), raw(10))
+
+
+@pytest.mark.parametrize("weight", [-1, math.inf, math.nan, True, "0.58"])
+def test_pose_translation_weight_rejects_invalid_values(weight):
+    with pytest.raises(ValueError, match="pose_translation_weight must be a finite number"):
+        state(pose_translation_weight=weight)
+
+
+def test_pose_translation_weight_requires_retrieval():
+    with pytest.raises(ValueError, match="pose_translation_weight requires retrieval"):
+        worldkv.WorldKVConfig(pose_translation_weight=0.58)
+
+
 def test_revisit_attention_matches_manual_chunks_without_duplicates():
     memory = state()
     for start in range(0, 8, 2):
@@ -469,7 +502,7 @@ def test_assembly_matches_position_mask_across_sink_and_chunk_boundaries(sink_fr
     start = 0
     # Test-side oracle: the frame of each canonical history token, retained as
     # the uncompressed sink plus the newest tokens that fit the local capacity.
-    positions = None
+    positions: torch.Tensor | None = None
     capacity = (12 - retrieval_frames) * 2
     for frames in [1, 3, 2, 1] * 5:
         memory.set_pose(pose(start // 3))
@@ -480,6 +513,7 @@ def test_assembly_matches_position_mask_across_sink_and_chunk_boundaries(sink_fr
                     previous = memory.history[layer]
                     expected_k, expected_v = current, current * 2
                     if previous is not None:
+                        assert positions is not None
                         assert previous.tokens == positions.numel()
                         recent_start = max(sink_frames, start + frames - 12 + sink_frames + retrieval_frames)
                         mask = (positions < sink_frames) | (positions >= recent_start)

@@ -384,6 +384,7 @@ model_config:
     bank_bytes: 51539607552   # per-memory CPU bank, FIFO eviction
     world_keep_ratio: 0.25    # 1.0 disables compression; needs retrieval
     world_score: pairwise_mean  # or centroid, as in the released code
+    # pose_translation_weight: 0.58  # for keyboard control (0.05 units per latent frame)
     reuse_attention_kv: false  # cache assembled windows across denoising forwards
     prefetch_kv: false         # CUDA host-bank retrieval on a dedicated stream
     prefetch_bank_allocation: false  # allocate the next host chunk during denoising
@@ -396,6 +397,11 @@ model_config:
   local window. Only chunks that have left the visible sink and recent window
   are retrieval candidates. Each chunk ranks them by translation plus rotation
   distance and fits whole chunks into the budget, in time order with original RoPE.
+  By default each distance is divided by its largest value among the candidates,
+  as in the released code, so after a small move the translation term can
+  outweigh a large difference in view direction. Set `pose_translation_weight`
+  to rank by rotation angle in radians plus the weight times squared translation
+  instead. Choose the weight for the scale of the camera translations.
 - **Compression:** only bank rows; the anchor frame is kept in full.
 - **Assembly:** canonical GPU history contains an uncompressed sink and a
   contiguous recent suffix. Host-known frame boundaries select views of these
