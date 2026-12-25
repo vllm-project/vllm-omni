@@ -86,8 +86,8 @@ def _configure_quack_compilation() -> None:
             with original_pool_scope() as pool:
                 yield pool
 
-    daemon_safe_pool_scope._omni_daemon_safe = True
-    async_compile.pool_scope = daemon_safe_pool_scope
+    setattr(daemon_safe_pool_scope, "_omni_daemon_safe", True)
+    setattr(async_compile, "pool_scope", daemon_safe_pool_scope)
 
 
 def _load_quack():
@@ -216,7 +216,7 @@ def install_quack_fp8_patch() -> None:
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):  # noqa: N803
         return _quack_fp8_scaled_mm(A, B, As, Bs, out_dtype, bias).view(*output_shape)
 
-    apply_scaled_mm._omni_quack_patched = True
+    setattr(apply_scaled_mm, "_omni_quack_patched", True)
     FlashInferFp8LinearKernel.apply_scaled_mm = apply_scaled_mm
     logger.info("Patched FlashInfer FP8 ScaledMM to use quack fused-bias GEMM.")
 
