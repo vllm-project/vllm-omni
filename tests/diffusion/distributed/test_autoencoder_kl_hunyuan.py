@@ -4,16 +4,19 @@
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan_video_15 import (
     DistributedAutoencoderKLHunyuanVideo15,
 )
+from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model]
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize("benchmark", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 def test_cuda_vae_benchmark_is_scoped(monkeypatch, benchmark, fail):
@@ -96,6 +99,7 @@ class _DummyDistributedAutoencoderKLHunyuanVideo15(DistributedAutoencoderKLHunyu
         return b
 
 
+@pytest.mark.cpu
 def test_hunyuan_vae_use_tiling_aliases_spatial_tiling():
     # Verify use_tiling property maps to use_spatial_tiling.
     vae = _DummyDistributedAutoencoderKLHunyuan()
@@ -107,15 +111,26 @@ def test_hunyuan_vae_use_tiling_aliases_spatial_tiling():
     assert vae.use_spatial_tiling
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"})),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("method", "dim", "extent"), [("blend_h", -1, 96), ("blend_v", -2, 6), ("blend_t", -3, 3), ("blend_h", -1, 0)]
 )
-def test_hunyuan_vae_blend_matches_scalar_loop(dtype, method, dim, extent):
+def test_hunyuan_vae_blend_matches_scalar_loop(device, dtype, method, dim, extent):
+    if device == "cuda" and not current_omni_platform.is_cuda():
+        pytest.skip("Requires CUDA")
+
     # Non-contiguous views of padded tiles, including a clipped vertical edge.
     vae = _DummyDistributedAutoencoderKLHunyuan()
     generator = torch.Generator().manual_seed(42)
-    a, b = torch.randn(2, 1, 3, 4, 8, 103, generator=generator, dtype=dtype)[..., :98]
+    tiles = torch.randn(2, 1, 3, 4, 8, 103, generator=generator, dtype=dtype)
+    a, b = tiles.to(device)[..., :98]
     if dim == -2:
         b = b[..., :5, :]
     expected = b.clone()
@@ -130,6 +145,7 @@ def test_hunyuan_vae_blend_matches_scalar_loop(dtype, method, dim, extent):
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+@pytest.mark.cpu
 def test_hunyuan_vae_decode_tiles_round_trip():
     # Validate decode tile split/exec/merge returns expected reconstructed tensor.
     vae = _DummyDistributedAutoencoderKLHunyuan()
@@ -146,6 +162,7 @@ def test_hunyuan_vae_decode_tiles_round_trip():
     assert torch.equal(output, z + 10)
 
 
+@pytest.mark.cpu
 def test_hunyuan_vae_encode_tiles_round_trip():
     # Validate encode tile split/exec/merge returns expected latent tensor.
     vae = _DummyDistributedAutoencoderKLHunyuan()
@@ -162,6 +179,7 @@ def test_hunyuan_vae_encode_tiles_round_trip():
     assert torch.equal(output, x + 20)
 
 
+@pytest.mark.cpu
 def test_hunyuan_video15_vae_decode_tiles_round_trip():
     vae = _DummyDistributedAutoencoderKLHunyuanVideo15()
     z = torch.arange(192, dtype=torch.float32).reshape(1, 1, 1, 12, 16)
@@ -182,6 +200,7 @@ def test_hunyuan_video15_vae_decode_tiles_round_trip():
     assert torch.equal(output, z + 10)
 
 
+@pytest.mark.cpu
 def test_hunyuan_video15_vae_encode_tiles_round_trip():
     vae = _DummyDistributedAutoencoderKLHunyuanVideo15()
     x = torch.arange(192, dtype=torch.float32).reshape(1, 1, 1, 12, 16)

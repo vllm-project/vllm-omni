@@ -410,8 +410,11 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         pos = torch.arange(extent, device=b.device, dtype=torch.float32).view(shape)
         previous = a.narrow(dim, a.size(dim) - extent, extent)
         current = b.narrow(dim, 0, extent)
-        left = (previous * ((extent - pos) / extent)).to(a.dtype)
-        right = (current * (pos / extent)).to(b.dtype)
+        # CUDA can turn division by a Python scalar into multiplication by
+        # a rounded reciprocal, changing the blend weights for overlaps like 96.
+        divisor = pos.new_full((), extent) if pos.is_cuda else extent
+        left = (previous * ((extent - pos) / divisor)).to(a.dtype)
+        right = (current * (pos / divisor)).to(b.dtype)
         # Subsequent tiles read this updated border, including the corners.
         current.copy_(left + right)
         return b
