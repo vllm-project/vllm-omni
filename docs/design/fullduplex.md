@@ -51,19 +51,31 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 ### MiniCPM-o encoder placement
 
 By default, both audio and vision towers run inside the Thinker with Stage 0's
-configured encoder graphs. Managed encoder separation (`duplex_encoder_config`),
-early CPU frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and
-local P/D rotation (`minicpmo_duplex_split_prefill_decode`) are all opt-in via
-Stage 0 `additional_config` and disabled by default.
+configured encoder graphs. In `minicpmo_4_5.yaml`, Stage 0 declares
+`external_encoder.enabled: false` (with preset managed encoder options) and
+CUDA `additional_config_defaults` declares
+`minicpmo_duplex_early_cpu_preprocessing: false` and
+`minicpmo_duplex_split_prefill_decode: false`. Flipping those YAML switches
+(or overriding them via `--stage-overrides` / legacy `additional_config` keys)
+opts in independently.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
 #### Independent encoder engines
 
-Stage 0 supports two ways to place a native encoder engine on a CUDA host.
+Stage 0 exposes a first-class `external_encoder` deploy YAML block
+(`ExternalEncoderConfig` in `vllm_omni/config/external_encoder.py`) that stays
+inactive when `enabled: false` and lowers into Stage 0 `additional_config`
+(`duplex_encoder_config`, `duplex_encoder_endpoints`,
+`duplex_encoder_rpc_timeout_s`, `duplex_encoder_prefetch`,
+`duplex_encoder_prefetch_batch_tokens`, `duplex_encoder_defer_seconds`) when
+`enabled: true`. Direct `additional_config` keys remain accepted for
+compatibility. Stage 0 supports two ways to place a native encoder engine on a
+CUDA host.
 
 - [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
-  sets `additional_config.duplex_encoder_config` to an object. The single-rank
+  sets `external_encoder.enabled: true` with `external_encoder.config` (or
+  legacy `additional_config.duplex_encoder_config`). The single-rank
   Thinker launches one E process on its own GPU, passes the checkpoint and
   dtype, then verifies the device UUID. For MiniCPM-o, managed E inherits
   Stage 0's `enforce_eager` and audio and vision CUDA graph settings (generic
@@ -71,8 +83,9 @@ Stage 0 supports two ways to place a native encoder engine on a CUDA host.
   sizes default to the session capacity because one encoder request can
   contain audio from several sessions. E returns its private socket path
   over a control socket. Closing the control connection stops E and removes
-  its temporary EC directory. An empty object selects the E defaults.
-- `additional_config.duplex_encoder_endpoints` lists one or more separately
+  its temporary EC directory. An empty `config: {}` selects the E defaults.
+- `external_encoder.endpoints` (or legacy
+  `additional_config.duplex_encoder_endpoints`) lists one or more separately
   launched encoder engines. The operator owns their lifetime.
 
 When vLLM resolves a Hugging Face revision, the Thinker launches its managed

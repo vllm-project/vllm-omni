@@ -161,7 +161,8 @@ monitoring. These startup passes leave EPLB load recording disabled.
 
 ## MiniCPM-o native duplex phase rotation
 
-The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+The opt-in boolean `minicpmo_duplex_split_prefill_decode` (declared as `false`
+in `vllm_omni/deploy/minicpmo_4_5.yaml` and implemented in
 `vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
 MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
 steps. It defaults to false; enabling it on turn mode, Talker, or other

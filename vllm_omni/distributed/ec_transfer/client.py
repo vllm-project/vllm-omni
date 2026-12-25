@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import socket
 import subprocess
@@ -20,6 +19,13 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten
 from vllm.logger import init_logger
+
+from vllm_omni.config.external_encoder import (
+    validate_encoder_endpoints,
+    validate_encoder_int,
+    validate_encoder_number,
+    validate_managed_encoder_config,
+)
 
 from .errors import EncoderBatchRejectedError, EncoderRequestError
 from .transport import (
@@ -40,26 +46,10 @@ STARTUP_TIMEOUT_S = 600
 FAILOVER_COOLDOWN_S = 1.0
 IPC_REOPEN_BUDGET = 1
 
-_ALLOWED_ENCODER_CONFIG_KEYS = frozenset(
-    {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "ec_transfer_config"}
-)
-
 
 def validate_encoder_config(config: Any) -> None:
     """Validate generic options for launching a managed V1 encoder process."""
-    if not isinstance(config, dict):
-        raise ValueError("duplex_encoder_config must be an object")
-    if unknown := config.keys() - _ALLOWED_ENCODER_CONFIG_KEYS:
-        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
-    for option in ("max_num_seqs", "max_num_batched_tokens"):
-        if option in config and (type(config[option]) is not int or config[option] <= 0):
-            raise ValueError(f"duplex_encoder_config.{option} must be a positive integer")
-    if "gpu_memory_utilization" in config:
-        fraction = config["gpu_memory_utilization"]
-        if type(fraction) not in (int, float) or not 0 < fraction <= 1:
-            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
-    if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
-        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
+    validate_managed_encoder_config(config, field_name="duplex_encoder_config")
 
 
 def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
@@ -74,14 +64,7 @@ def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | 
         validate_encoder_config(encoder_config)
     if endpoints is None:
         return encoder_config, ()
-    if (
-        not isinstance(endpoints, list)
-        or not endpoints
-        or not all(isinstance(path, str) and path.startswith("/") for path in endpoints)
-        or len(set(endpoints)) != len(endpoints)
-    ):
-        raise ValueError("duplex_encoder_endpoints requires distinct absolute Unix socket paths")
-    return encoder_config, tuple(endpoints)
+    return encoder_config, validate_encoder_endpoints(endpoints, field_name="duplex_encoder_endpoints")
 
 
 def uses_external_encoder(vllm_config: Any, *, encoder_only: bool = False) -> bool:
@@ -105,18 +88,11 @@ def parse_encoder_number(
     *,
     allow_zero: bool = False,
 ) -> float:
-    raw = (additional_config or {}).get(key, default)
-    if type(raw) not in (int, float) or not math.isfinite(raw) or (raw < 0 if allow_zero else raw <= 0):
-        qualifier = "non-negative" if allow_zero else "positive"
-        raise ValueError(f"{key} must be a finite {qualifier} number")
-    return float(raw)
+    return validate_encoder_number((additional_config or {}).get(key, default), field_name=key, allow_zero=allow_zero)
 
 
 def parse_encoder_int(additional_config: Mapping[str, Any] | None, key: str, default: int) -> int:
-    raw = (additional_config or {}).get(key, default)
-    if type(raw) is not int or raw <= 0:
-        raise ValueError(f"{key} must be a positive integer")
-    return raw
+    return validate_encoder_int((additional_config or {}).get(key, default), field_name=key)
 
 
 def parse_encoder_rpc_timeout(additional_config: Mapping[str, Any] | None) -> float:

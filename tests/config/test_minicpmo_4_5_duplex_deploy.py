@@ -118,10 +118,15 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     epd_keys = (
         "duplex_encoder_config",
         "duplex_encoder_endpoints",
+        "duplex_encoder_rpc_timeout_s",
         "minicpmo_duplex_early_cpu_preprocessing",
         "minicpmo_duplex_split_prefill_decode",
     )
-    expected = dict(override["additional_config"]) if override is not None else {}
+    expected: dict[str, object] = {
+        "minicpmo_duplex_early_cpu_preprocessing": False,
+        "minicpmo_duplex_split_prefill_decode": False,
+        **(dict(override["additional_config"]) if override is not None else {}),
+    }
     for key in epd_keys:
         if key in expected:
             assert thinker["additional_config"][key] == expected[key]
@@ -151,8 +156,15 @@ def test_duplex_epd_options_disabled_by_default(monkeypatch, case):
     settings = config.stage_by_id(0).runtime_config.additional_config or {}
     assert "duplex_encoder_config" not in settings
     assert "duplex_encoder_endpoints" not in settings
-    assert "minicpmo_duplex_early_cpu_preprocessing" not in settings
-    assert "minicpmo_duplex_split_prefill_decode" not in settings
+    assert "duplex_encoder_rpc_timeout_s" not in settings
+    assert not settings.get("minicpmo_duplex_early_cpu_preprocessing", False)
+    assert not settings.get("minicpmo_duplex_split_prefill_decode", False)
+    if platform == "cuda":
+        assert settings["minicpmo_duplex_early_cpu_preprocessing"] is False
+        assert settings["minicpmo_duplex_split_prefill_decode"] is False
+    else:
+        assert "minicpmo_duplex_early_cpu_preprocessing" not in settings
+        assert "minicpmo_duplex_split_prefill_decode" not in settings
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
@@ -168,6 +180,8 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
         "ar_default_generation_min_batch_size": 4,
         "generation_max_wait_ms": 8,
         "generation_always_wait_target_batch": True,
+        "minicpmo_duplex_early_cpu_preprocessing": False,
+        "minicpmo_duplex_split_prefill_decode": False,
     }
     assert stages[1].yaml_engine_args["hf_overrides"] == {
         "duplex_talker_nonterminal_graph": True,
@@ -266,6 +280,8 @@ def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatc
         else {
             "ar_default_generation_min_batch_size": 4,
             "generation_always_wait_target_batch": True,
+            "minicpmo_duplex_early_cpu_preprocessing": False,
+            "minicpmo_duplex_split_prefill_decode": False,
             "shared_key": 2,
             **scheduling,
         }
@@ -308,6 +324,8 @@ def test_inherited_cuda_engine_extras(tmp_path, monkeypatch, parent_nested, clea
         else {
             "ar_default_generation_min_batch_size": 4,
             "generation_always_wait_target_batch": True,
+            "minicpmo_duplex_early_cpu_preprocessing": False,
+            "minicpmo_duplex_split_prefill_decode": False,
             "generation_min_batch_size": 4,
             "generation_max_wait_ms": 0,
         }
@@ -339,6 +357,8 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
             "ar_default_generation_min_batch_size": 4,
             "generation_max_wait_ms": 8,
             "generation_always_wait_target_batch": True,
+            "minicpmo_duplex_early_cpu_preprocessing": False,
+            "minicpmo_duplex_split_prefill_decode": False,
             **scheduling,
         }
     else:
@@ -886,8 +906,9 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     if platform == "cuda":
         assert "duplex_encoder_config" not in worker_config
         assert "duplex_encoder_endpoints" not in worker_config
-        assert "minicpmo_duplex_early_cpu_preprocessing" not in worker_config
-        assert "minicpmo_duplex_split_prefill_decode" not in worker_config
+        assert "duplex_encoder_rpc_timeout_s" not in worker_config
+        assert worker_config.get("minicpmo_duplex_early_cpu_preprocessing") is False
+        assert worker_config.get("minicpmo_duplex_split_prefill_decode") is False
     if prepared:
         assert not engine_args.get("hf_overrides")
     if deployment == "yaml_cap":

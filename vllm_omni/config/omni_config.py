@@ -38,6 +38,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.pooling_params import PoolingParams
 
+from vllm_omni.config.external_encoder import resolve_external_encoder_additional_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     _STAGE_DEPLOY_FIELDS,
@@ -1921,8 +1922,17 @@ def _stage_engine_values(
     # extras, while an explicit CLI override remains highest priority.
     if topology.omni_kv_config:
         engine["omni_kv_config"] = _copy_value(topology.omni_kv_config)
+    had_additional = "additional_config" in engine and engine["additional_config"] is not None
+    has_ext_override = False
+    ext_override: Any = None
+    explicit_additional_override: Mapping[str, Any] | None = None
     if stage_cli_overrides:
         stage_cli_overrides = dict(stage_cli_overrides)
+        if "external_encoder" in stage_cli_overrides:
+            has_ext_override = True
+            ext_override = stage_cli_overrides.pop("external_encoder")
+        if isinstance(stage_cli_overrides.get("additional_config"), Mapping):
+            explicit_additional_override = dict(stage_cli_overrides["additional_config"])
         if topology.execution_type == StageExecutionType.DIFFUSION:
             # Mirror StageConfig.to_omegaconf so both projections resolve alike.
             # CLI parallel fields move into the nested ``parallel_config`` dict,
@@ -1940,6 +1950,22 @@ def _stage_engine_values(
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:
                 engine[key] = _copy_value(value)
+    base_ext = stage_deploy.external_encoder if stage_deploy is not None else None
+    if base_ext is not None or has_ext_override:
+        resolved_additional = resolve_external_encoder_additional_config(
+            engine.get("additional_config"),
+            base_external_encoder=base_ext,
+            override_external_encoder=ext_override,
+            has_override=has_ext_override,
+            stage_id=topology.stage_id,
+            is_diffusion=topology.execution_type == StageExecutionType.DIFFUSION,
+            explicit_additional_override=explicit_additional_override,
+            had_additional_config=had_additional,
+        )
+        if resolved_additional is not None:
+            engine["additional_config"] = resolved_additional
+        else:
+            engine.pop("additional_config", None)
     validate_stage_runner_overrides(topology.stage_id, engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
