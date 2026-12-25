@@ -8,7 +8,13 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan
 from vllm_omni.platforms import current_omni_platform
 
-from .base import OffloadBackend, OffloadConfig, SupportsModelCpuOffload
+from .base import (
+    BlockWeightPrefetchHook,
+    OffloadBackend,
+    OffloadConfig,
+    SupportsModelCpuOffload,
+    prefetch_ready_event,
+)
 from .block_discovery import get_blocks_attr_names, get_blocks_from_dit, set_blocks_attr_names
 from .config import OffloadStrategy
 from .distributed_layerwise_backend import (
@@ -53,6 +59,8 @@ __all__ = [
     "ResolvedComponent",
     "ResolvedOffloadPlan",
     "resolve_offload_plan",
+    "BlockWeightPrefetchHook",
+    "prefetch_ready_event",
     "SupportsModelCpuOffload",
     "LayerWiseOffloadBackend",
     "DistributedLayerwiseOffloadBackend",

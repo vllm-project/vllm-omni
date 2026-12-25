@@ -90,15 +90,16 @@ require accuracy validation. `dense_legacy` remains the default.
 
 Parallelism methods distribute computation across GPUs without quality loss (mathematically equivalent to single-GPU).
 
-| Method                                                                 | Description                                                              | Best For                                                          |
-|------------------------------------------------------------------------|--------------------------------------------------------------------------|-------------------------------------------------------------------|
-| **[Ulysses-SP](diffusion/parallelism/sequence_parallel.md)**           | Sequence parallelism via all-to-all communication                        | High-resolution images (>1536px) or long videos with 2-8 GPUs     |
-| **[Ring-Attention](diffusion/parallelism/sequence_parallel.md)**       | Sequence parallelism via ring-based communication                        | Videos, very long sequences, memory-constrained, with 2-8 GPUs    |
-| **[CFG-Parallel](diffusion/parallelism/cfg_parallel.md)**              | Splits CFG positive/negative branches across devices                     | Image editing with CFG guidance (true_cfg_scale > 1) on 2 GPUs    |
-| **[Tensor Parallelism](diffusion/parallelism/tensor_parallel.md)**     | Shards model weights across devices                                      | Large models that don't fit in single GPU, with 2+ GPUs           |
-| **[Pipeline Parallelism](diffusion/parallelism/pipeline_parallel.md)** | Splits the denoising transformer block-wise across sequential GPU stages | Large diffusion transformers that need lower per-GPU model memory |
-| **[HSDP](diffusion/parallelism/hsdp.md)**                              | Weight sharding via FSDP2, redistributed on-demand at runtime            | Very large models (14B+) on limited VRAM, combinable with SP      |
-| **[Expert Parallelism](diffusion/parallelism/expert_parallel.md)**     | Shards MoE expert MLP blocks across devices                              | MoE diffusion models (e.g., HunyuanImage3.0)                      |
+| Method                                                                    | Description                                                                | Best For                                                            |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| **[Ulysses-SP](diffusion/parallelism/sequence_parallel.md)**              | Sequence parallelism via all-to-all communication                          | High-resolution images (>1536px) or long videos with 2-8 GPUs       |
+| **[Ring-Attention](diffusion/parallelism/sequence_parallel.md)**          | Sequence parallelism via ring-based communication                          | Videos, very long sequences, memory-constrained, with 2-8 GPUs      |
+| **[CFG-Parallel](diffusion/parallelism/cfg_parallel.md)**                 | Splits CFG positive/negative branches across devices                       | Image editing with CFG guidance (true_cfg_scale > 1) on 2 GPUs      |
+| **[Tensor Parallelism](diffusion/parallelism/tensor_parallel.md)**        | Shards model weights across devices                                        | Large models that don't fit in single GPU, with 2+ GPUs             |
+| **[Pipeline Parallelism](diffusion/parallelism/pipeline_parallel.md)**    | Splits the denoising transformer block-wise across sequential GPU stages   | Large diffusion transformers that need lower per-GPU model memory   |
+| **[HSDP](diffusion/parallelism/hsdp.md)**                                 | Weight sharding via FSDP2, redistributed on-demand at runtime              | Very large models (14B+) on limited VRAM, combinable with SP        |
+| **[Expert Parallelism](diffusion/parallelism/expert_parallel.md)**        | Shards MoE expert MLP blocks across devices                                | MoE diffusion models (e.g., HunyuanImage3.0)                        |
+| **[Cross-Card MoE Experts](diffusion/parallelism/mh_moe_head_groups.md)** | Shares the experts of each MoE head group between two devices              | Multi-head MoE models (e.g., MAGI-2-preview)                        |
 
 #### Startup Optimization
 

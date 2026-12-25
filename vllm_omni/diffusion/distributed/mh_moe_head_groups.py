@@ -9,6 +9,11 @@ allgather on a dedicated stream.  Tokens are exchanged inside each row
 (one card per head group) so every rank computes its token shard against the
 group's unsharded weights.
 
+``overlap_layers`` selects how the weight gather is hidden. With 0 (default) a MoE block
+issues its own gather at its start and its attention hides it. With 1 every block issues
+the gather of the *next* block's MoE weights at its start, so the whole block hides it; two
+slots keep at most one layer in use and one being gathered.
+
 The runtime is hook-driven (``ModelHook`` / ``HookRegistry``): the containing
 transformer block issues the allgather in ``pre_forward`` and the MoE module
 binds the unsharded weights, swaps tokens in, computes, then restores the
@@ -26,9 +31,11 @@ import torch.distributed as dist
 import torch.nn as nn
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.data import MH_MOE_PREFETCH_OVERLAP_LAYERS
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
+from vllm_omni.diffusion.offloader.base import prefetch_ready_event
 from vllm_omni.diffusion.offloader.block_discovery import get_blocks_from_dit
-from vllm_omni.diffusion.offloader.tensor_utils import set_tensor_storage
+from vllm_omni.diffusion.offloader.tensor_utils import is_materialized_tensor, set_tensor_storage
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -44,6 +51,7 @@ SHARDED_MOE_PARAMETER_NAMES = (
 
 _HOOK_NAME_LAYER = "mh_moe_head_group_gather"
 _HOOK_NAME_MOE = "mh_moe_head_group_weights"
+_DEFER = object()
 
 _MAX_SUGGESTED_WORLD_SIZE = 64
 
@@ -318,6 +326,7 @@ class GatherSlot:
     state: str = "free"
     bound_module: nn.Module | None = None
     done_event: Any | None = None
+    refs: dict[str, torch.Tensor] | None = None
 
     def transition(self, expected: str, new_state: str) -> None:
         if self.state != expected:
@@ -326,14 +335,31 @@ class GatherSlot:
 
 
 class _LayerGatherHook(ModelHook):
+    """Layer-start hook of one block.
+
+    ``block`` is the block this hook is attached to and ``next_block`` the block that follows it;
+    the last block wraps to the first. ``moe_module`` and ``next_moe`` are the MoE modules of those
+    two blocks, or ``None`` for a dense block.
+    """
+
     _HOOK_NAME = _HOOK_NAME_LAYER
 
-    def __init__(self, scheduler: GatherScheduler, moe_module: nn.Module) -> None:
+    def __init__(
+        self,
+        scheduler: GatherScheduler,
+        block: nn.Module,
+        next_block: nn.Module,
+        moe_module: nn.Module | None,
+        next_moe: nn.Module | None,
+    ) -> None:
         self._scheduler = scheduler
+        self.block = block
+        self.next_block = next_block
         self._moe_module = moe_module
+        self._next_moe = next_moe
 
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
-        self._scheduler.issue_gather(self._moe_module)
+        self._scheduler.before_layer(self)
         return args, kwargs
 
 
@@ -368,7 +394,13 @@ class GatherScheduler:
         processes: HeadGroupProcesses,
         *,
         comm_stream: Any | None = None,
+        overlap_layers: int = 0,
     ) -> None:
+        if type(overlap_layers) is not int or overlap_layers not in MH_MOE_PREFETCH_OVERLAP_LAYERS:
+            raise ValueError(
+                f"mh_moe_prefetch_overlap_layers must be one of {MH_MOE_PREFETCH_OVERLAP_LAYERS}, "
+                f"got {overlap_layers!r}"
+            )
         if layout.cards_per_group <= 1:
             raise ValueError(f"cross-card experts require cards_per_group > 1; got layout {layout}")
         if layout.world_size > 1 and processes.gather_group is None:
@@ -376,9 +408,10 @@ class GatherScheduler:
         self.layout = layout
         self.gather_group = processes.gather_group
         self.comm_stream = comm_stream or current_omni_platform.Stream()
-        self.slot: GatherSlot | None = None
+        self.overlap_layers = overlap_layers
+        self._slots: list[GatherSlot] = []
+        self._layer_hooks: list[_LayerGatherHook] = []
         self._expected_parameters: dict[str, tuple[tuple[int, ...], torch.dtype]] | None = None
-        self._current_refs: dict[str, torch.Tensor] | None = None
         self._moe_modules: list[nn.Module] = []
 
     def install(
@@ -386,10 +419,15 @@ class GatherScheduler:
     ) -> list[tuple[nn.Module, nn.Module]]:
         """Discover MoE blocks and attach the gather hooks.
 
+        Every MoE block gets a layer hook. With ``overlap_layers == 1`` the block before a MoE
+        block gets one too, because it issues that block's gather.
+
         Returns the ``(block, moe_module)`` pairs the hooks were bound to.
         """
         _, blocks = get_blocks_from_dit(model, block_attrs)
+        blocks = list(blocks)
         installed: list[tuple[nn.Module, nn.Module]] = []
+        moe_of_block: dict[nn.Module, nn.Module] = {}
         for block in blocks:
             moe_modules = [child for child in block.modules() if is_moe_module(child)]
             if len(moe_modules) > 1:
@@ -401,25 +439,34 @@ class GatherScheduler:
                 continue
             moe_module = moe_modules[0]
             self._record_parameter_shapes(moe_module)
-            HookRegistry.get_or_create(block).register_hook(_HOOK_NAME_LAYER, _LayerGatherHook(self, moe_module))
             HookRegistry.get_or_create(moe_module).register_hook(_HOOK_NAME_MOE, _MoEGatherHook(self))
             self._moe_modules.append(moe_module)
             installed.append((block, moe_module))
+            moe_of_block[block] = moe_module
         if not installed:
             raise ValueError(
                 f"No blocks with a multi-head MoE signature {SHARDED_MOE_PARAMETER_NAMES} "
                 f"were found on {type(model).__name__}"
             )
+        for block, next_block in zip(blocks, blocks[1:] + blocks[:1]):
+            moe_module = moe_of_block.get(block)
+            next_moe = moe_of_block.get(next_block)
+            if moe_module is not None or (self.overlap_layers == 1 and next_moe is not None):
+                hook = _LayerGatherHook(self, block, next_block, moe_module, next_moe)
+                self._layer_hooks.append(hook)
+                HookRegistry.get_or_create(block).register_hook(_HOOK_NAME_LAYER, hook)
         logger.info(
-            "Cross-card experts: GatherScheduler installed on %d MoE blocks of %s",
+            "Cross-card experts: GatherScheduler installed on %d MoE blocks of %s (prefetch overlap layers=%d)",
             len(installed),
             type(model).__name__,
+            self.overlap_layers,
         )
+        logger.info("Cross-card experts: %d layer hooks on %d DiT blocks", len(self._layer_hooks), len(blocks))
         return installed
 
     def remove(self, installed: list[tuple[nn.Module, nn.Module]]) -> None:
-        for block, _ in installed:
-            HookRegistry.get_or_create(block).remove_hook(_HOOK_NAME_LAYER)
+        for hook in self._layer_hooks:
+            HookRegistry.get_or_create(hook.block).remove_hook(_HOOK_NAME_LAYER)
         for _, moe_module in installed:
             HookRegistry.get_or_create(moe_module).remove_hook(_HOOK_NAME_MOE)
 
@@ -443,31 +490,101 @@ class GatherScheduler:
                 f"expected {self._expected_parameters}, got {shapes}"
             )
 
+    def _new_slot(self, moe_module: nn.Module) -> GatherSlot:
+        """Allocate one more shared unsharded-weights buffer on the loaded device."""
+        if self._expected_parameters is None:
+            raise RuntimeError(
+                f"GatherScheduler has no slot; install() was not run before {type(moe_module).__name__} forward"
+            )
+        device = _resolve_parameter(moe_module, SHARDED_MOE_PARAMETER_NAMES[0]).device
+        slot = GatherSlot(
+            buffers={
+                name: torch.empty(shape, dtype=dtype, device=device)
+                for name, (shape, dtype) in self._expected_parameters.items()
+            }
+        )
+        self._slots.append(slot)
+        total_bytes = sum(tensor.numel() * tensor.element_size() for tensor in slot.buffers.values())
+        logger.info(
+            "Cross-card experts: allocated shared gather slot %d on %s (%d parameters, %.2f GiB)",
+            len(self._slots) - 1,
+            device,
+            len(slot.buffers),
+            total_bytes / 1024**3,
+        )
+        return slot
+
     def _ensure_slot(self, moe_module: nn.Module) -> GatherSlot:
-        if self.slot is None:
-            if self._expected_parameters is None:
-                raise RuntimeError(
-                    f"GatherScheduler has no slot; install() was not run before {type(moe_module).__name__} forward"
-                )
-            device = _resolve_parameter(moe_module, SHARDED_MOE_PARAMETER_NAMES[0]).device
-            self.slot = GatherSlot(
-                buffers={
-                    name: torch.empty(shape, dtype=dtype, device=device)
-                    for name, (shape, dtype) in self._expected_parameters.items()
-                }
-            )
-            total_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self.slot.buffers.values())
-            logger.info(
-                "Cross-card experts: allocated shared gather slot on %s (%d parameters, %.2f GiB)",
-                device,
-                len(self.slot.buffers),
-                total_bytes / 1024**3,
-            )
-        return self.slot
+        return self._slots[0] if self._slots else self._new_slot(moe_module)
+
+    def _acquire_slot(self, moe_module: nn.Module) -> GatherSlot | None:
+        """A free slot for a new gather, allocating one more only if the overlap mode allows it."""
+        for slot in self._slots:
+            if slot.state == "free":
+                return slot
+        if len(self._slots) < 1 + self.overlap_layers:
+            return self._new_slot(moe_module)
+        return None
+
+    def slot_for(self, moe_module: nn.Module) -> GatherSlot | None:
+        """The slot currently holding (or gathering) ``moe_module``'s weights, if any."""
+        for slot in self._slots:
+            if slot.bound_module is moe_module and slot.state != "free":
+                return slot
+        return None
+
+    def _shard_ready_event(self, block: nn.Module, next_block: nn.Module, next_moe: nn.Module) -> Any:
+        """How the gather of ``next_block``'s MoE weights must start.
+
+        The completion event of ``next_block``'s weight prefetch while a hook on ``block`` is
+        prefetching it, so the gather waits for that event; ``None`` when the shard is already on
+        device, so there is nothing to wait for; ``_DEFER`` when the shard is not on device yet and
+        nothing is prefetching it at this point (the gather then happens at ``next_block``'s own
+        start).
+        """
+        wait_event = prefetch_ready_event(block, next_block)
+        if wait_event is not None:
+            return wait_event
+        on_device = all(
+            is_materialized_tensor(_resolve_parameter(next_moe, name)) for name in SHARDED_MOE_PARAMETER_NAMES
+        )
+        return None if on_device else _DEFER
+
+    def before_layer(self, hook: _LayerGatherHook) -> None:
+        """Layer-start entry shared by both overlap modes (called by a block's pre-forward hook).
+
+        With ``overlap_layers == 0`` the block gathers its own weights, hidden by its attention.
+        With ``overlap_layers == 1`` the block's own weights were issued by the previous block and
+        are gathered here only when that did not happen (the first MoE block of a request, or one
+        the offloader was not delivering yet). The block then issues the next block's gather, which
+        this whole block hides.
+        """
+        if self.overlap_layers == 0:
+            self.issue_gather(hook._moe_module)
+            return
+        if self.overlap_layers == 1:
+            if hook._moe_module is not None and self.slot_for(hook._moe_module) is None:
+                self.issue_gather(hook._moe_module)
+            next_moe = hook._next_moe
+            if next_moe is None or self.slot_for(next_moe) is not None:
+                return
+            wait_event = self._shard_ready_event(hook.block, hook.next_block, next_moe)
+            if wait_event is _DEFER:
+                return
+            slot = self._acquire_slot(next_moe)
+            if slot is None:
+                return
+            self.issue_gather(next_moe, slot=slot, wait_event=wait_event)
 
     @torch.compiler.disable
-    def issue_gather(self, moe_module: nn.Module) -> None:
-        slot = self._ensure_slot(moe_module)
+    def issue_gather(self, moe_module: nn.Module, slot: GatherSlot | None = None, wait_event: Any = None) -> None:
+        """Gather ``moe_module``'s unsharded weights into ``slot`` on the comm stream.
+
+        ``wait_event`` (optional) makes the comm stream wait until the layer's shard is on
+        device; the offloader records it when it streams the next block's shard.
+        """
+        if slot is None:
+            slot = self._ensure_slot(moe_module)
         if slot.state != "free":
             # An aborted forward left the bound module's parameters on the
             # slot; restore the *bound* module (not the current one).
@@ -480,7 +597,10 @@ class GatherScheduler:
             )
         slot.state = "gathering"
         slot.bound_module = moe_module
+        slot.refs = None
         self.comm_stream.wait_stream(current_omni_platform.current_stream())
+        if wait_event is not None:
+            self.comm_stream.wait_event(wait_event)
         with current_omni_platform.stream(self.comm_stream):
             for name in SHARDED_MOE_PARAMETER_NAMES:
                 parameter = _resolve_parameter(moe_module, name)
@@ -496,17 +616,25 @@ class GatherScheduler:
 
     def _restore_current_refs(self, slot: GatherSlot) -> None:
         """Restore the bound module's shard references and release the slot."""
-        if self._current_refs is not None and slot.bound_module is not None:
+        if slot.refs is not None and slot.bound_module is not None:
             for name in SHARDED_MOE_PARAMETER_NAMES:
-                set_tensor_storage(_resolve_parameter(slot.bound_module, name), self._current_refs[name])
-        self._current_refs = None
+                set_tensor_storage(_resolve_parameter(slot.bound_module, name), slot.refs[name])
+        slot.refs = None
         slot.state = "free"
         slot.bound_module = None
 
     @torch.compiler.disable
     def bind_weights(self, moe_module: nn.Module) -> None:
-        """Wait for the gather to complete and bind the unsharded weights."""
-        slot = self._ensure_slot(moe_module)
+        """Wait for the gather to complete and bind the unsharded weights.
+
+        Gathers first when no slot holds the layer's weights, or when an aborted forward left a
+        slot bound to them.
+        """
+        slot = self.slot_for(moe_module)
+        if slot is None or slot.state == "in_use":
+            self.issue_gather(moe_module, slot=slot)
+            slot = self.slot_for(moe_module)
+            assert slot is not None
         current_omni_platform.current_stream().wait_event(slot.done_event)
         slot.transition("ready", "in_use")
 
@@ -515,7 +643,7 @@ class GatherScheduler:
             parameter = _resolve_parameter(moe_module, name)
             refs[name] = parameter.data
             set_tensor_storage(parameter, slot.buffers[name])
-        self._current_refs = refs
+        slot.refs = refs
         logger.debug(
             "Cross-card experts: bound unsharded weights to %s",
             type(moe_module).__name__,
@@ -524,7 +652,10 @@ class GatherScheduler:
     @torch.compiler.disable
     def restore_weights(self, moe_module: nn.Module) -> None:
         """Restore the shard references and release the slot."""
-        self._restore_current_refs(self._ensure_slot(moe_module))
+        slot = self.slot_for(moe_module)
+        if slot is None or slot.state != "in_use":
+            slot = self._ensure_slot(moe_module)
+        self._restore_current_refs(slot)
         logger.debug(
             "Cross-card experts: restored shard references on %s",
             type(moe_module).__name__,
@@ -606,7 +737,8 @@ def enable_cross_card_experts(od_config: Any, model: nn.Module) -> None:
     processes = get_head_group_processes()
     if layout is None or processes is None:
         return  # prepare_cross_card_context fell back to the native path
-    GatherScheduler(layout, processes).install(model)
+    overlap_layers = getattr(od_config, "mh_moe_prefetch_overlap_layers", 0)
+    GatherScheduler(layout, processes, overlap_layers=overlap_layers).install(model)
 
 
 __all__ = [

@@ -198,6 +198,14 @@ class LayerwiseOffloadHook(ModelHook):
 
         self._prefetch_done = evt
 
+    def prefetch_ready_event(self) -> Any | None:
+        """Event signalling that ``next_block``'s weights are on device.
+
+        Recorded by this hook's latest ``prefetch_layer``. ``None`` when this
+        hook has not prefetched anything yet, or after ``offload_layer``.
+        """
+        return self._prefetch_done
+
     @torch.compiler.disable
     def offload_layer(self) -> None:
         """Free GPU memory for layer by replacing tensors with empty placeholders.

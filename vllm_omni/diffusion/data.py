@@ -77,6 +77,8 @@ HSDP_DATA_PARALLEL_CACHE_BACKENDS: frozenset[str] = frozenset({"sea_cache"})
 # next wave.
 HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
+MH_MOE_PREFETCH_OVERLAP_LAYERS: tuple[int, ...] = (0, 1)
+
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
@@ -1141,6 +1143,7 @@ class OmniDiffusionConfig:
     # with attention, while tokens are exchanged between groups via all-to-all.
     # 0 = disabled (native head-EP path); >= 1 = cross-card with N head groups.
     mh_moe_num_head_groups: int = 0
+    mh_moe_prefetch_overlap_layers: int = 0
     # Final-layout Host Weight Runtime policy. The loader only activates this
     # for eligible no-AllGather DLO; all other configurations preserve their
     # existing loader/storage path.
@@ -1462,6 +1465,14 @@ class OmniDiffusionConfig:
         if type(self.mh_moe_num_head_groups) is not int or self.mh_moe_num_head_groups < 0:
             raise ValueError(
                 f"mh_moe_num_head_groups must be a non-negative integer, got {self.mh_moe_num_head_groups!r}"
+            )
+        if (
+            type(self.mh_moe_prefetch_overlap_layers) is not int
+            or self.mh_moe_prefetch_overlap_layers not in MH_MOE_PREFETCH_OVERLAP_LAYERS
+        ):
+            raise ValueError(
+                f"mh_moe_prefetch_overlap_layers must be one of {MH_MOE_PREFETCH_OVERLAP_LAYERS}, "
+                f"got {self.mh_moe_prefetch_overlap_layers!r}"
             )
 
         validate_kv_isolate(self.kv_isolate)

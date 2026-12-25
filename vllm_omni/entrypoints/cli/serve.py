@@ -1281,6 +1281,15 @@ class OmniServeCommand(CLISubcommand):
             "and the feature falls back silently.",
         )
         omni_config_group.add_argument(
+            "--mh-moe-prefetch-overlap-layers",
+            type=int,
+            default=0,
+            help="Layers of compute used to hide one MoE weight gather while "
+            "--mh-moe-num-head-groups is active: 0 = this layer's attention (the gather is issued "
+            "at the layer's own start); 1 = the whole preceding block (issued one block ahead). "
+            "Other values are rejected.",
+        )
+        omni_config_group.add_argument(
             "--host-weight-runtime-mode",
             choices=("disabled", "preferred", "required"),
             default="disabled",

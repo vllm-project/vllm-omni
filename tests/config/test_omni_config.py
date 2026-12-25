@@ -3439,6 +3439,33 @@ def test_dlo_chunk_size_accepts_reference_kv_config():
     assert config.kv_offload_config == {"mode": "on"}
 
 
+def test_mh_moe_prefetch_overlap_layers_survives_cli_and_deploy_into_structured_config():
+    cli_config = _from_pipeline_key("hunyuan_image3_dit", cli_overrides={"mh_moe_prefetch_overlap_layers": 1})
+    assert cli_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_dit")
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, mh_moe_prefetch_overlap_layers=1)])
+    deploy_config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    assert deploy_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+
+@pytest.mark.parametrize("overlap_layers", [True, "1", 1.0])
+def test_mh_moe_prefetch_overlap_layers_projection_rejects_non_integers(overlap_layers):
+    with pytest.raises(ValidationError):
+        omni_config_module._DiffusionConfigProjection(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+@pytest.mark.parametrize("overlap_layers", [2, -1, True, "1"])
+def test_mh_moe_prefetch_overlap_layers_rejects_values_other_than_0_or_1(overlap_layers):
+    with pytest.raises(ValueError, match="mh_moe_prefetch_overlap_layers must be one of"):
+        OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+def test_mh_moe_prefetch_overlap_layers_defaults_to_zero():
+    assert OmniDiffusionConfig().mh_moe_prefetch_overlap_layers == 0
+    assert OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=1).mh_moe_prefetch_overlap_layers == 1
+
+
 @pytest.mark.parametrize(
     "chunk_size_mb,kv_config,error",
     [

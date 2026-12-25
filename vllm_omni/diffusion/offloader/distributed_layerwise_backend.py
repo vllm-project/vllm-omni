@@ -886,6 +886,17 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 ),
             )
 
+    def prefetch_ready_event(self) -> Any | None:
+        """Event signalling that ``next_block``'s shard is on device.
+
+        Recorded by this hook's latest ``prefetch_layer``. ``_wait_for_weights`` makes the
+        compute stream wait for it; other streams can wait for the same event here. ``None``
+        when this hook has not prefetched anything yet.
+        """
+        if self._prefetched_slot is None:
+            return None
+        return self.ready_events[self._prefetched_slot]
+
     def _wait_for_weights(self, slot: int) -> None:
         """Wait until the slot holding this block is ready for compute.
 
