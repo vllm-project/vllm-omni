@@ -3,12 +3,45 @@
 
 from __future__ import annotations
 
+import copy
+import json
+import os
 from collections.abc import Callable
+from functools import lru_cache
 
 import torch
 import vllm.envs as envs
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.model_executor.determinism.batch_invariant import addmm_out_batch_invariant, mm_batch_invariant
+
+# JSON object mapping a base-layer class name (or "default") to the largest LoRA
+# rank that class' stacked A/B buffers must hold. Adapters whose rank differs
+# per projection (for example a fused QKV at rank 384 next to rank-128
+# projections) otherwise allocate every layer at the global max_lora_rank.
+PER_LAYER_MAX_RANK_ENV = "VLLM_OMNI_LORA_PER_LAYER_MAX_RANK"
+
+
+@lru_cache(maxsize=1)
+def _per_layer_max_rank() -> dict[str, int]:
+    """Parse the per-layer rank caps from the environment."""
+    spec = os.environ.get(PER_LAYER_MAX_RANK_ENV, "").strip()
+    if not spec:
+        return {}
+    try:
+        parsed = json.loads(spec)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{PER_LAYER_MAX_RANK_ENV} must be a JSON object, got {spec!r}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{PER_LAYER_MAX_RANK_ENV} must be a JSON object, got {spec!r}")
+    caps: dict[str, int] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                f"{PER_LAYER_MAX_RANK_ENV} entries must map a layer class name to a positive integer, "
+                f"got {key!r}: {value!r}"
+            )
+        caps[key] = value
+    return caps
 
 
 class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
@@ -44,8 +77,39 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         self._diffusion_lora_buffer_device = device
         self._move_lora_buffers(device)
 
+    def _capped_lora_config(self, lora_config):
+        """Return a config whose rank is capped to what this layer class needs.
+
+        The original config is returned when no cap applies, when the cap is at
+        or above the global rank, or when the environment does not configure one.
+        """
+        caps = _per_layer_max_rank()
+        if not caps:
+            return lora_config
+        cap = caps.get(type(self.base_layer).__name__, caps.get("default"))
+        if cap is None or cap >= lora_config.max_lora_rank:
+            return lora_config
+        capped = copy.copy(lora_config)
+        capped.max_lora_rank = cap
+        return capped
+
+    def _check_adapter_rank(self, lora_a) -> None:
+        """Fail before upload when a factor does not fit its capped buffer."""
+        buffers = getattr(self, "lora_a_stacked", ())
+        factors = lora_a if isinstance(lora_a, (list, tuple)) else [lora_a]
+        for slice_idx, factor in enumerate(factors):
+            if factor is None or slice_idx >= len(buffers):
+                continue
+            capacity = buffers[slice_idx].shape[2]
+            if factor.shape[0] > capacity:
+                raise ValueError(
+                    f"LoRA rank {factor.shape[0]} exceeds the {capacity}-row buffer of "
+                    f"{type(self.base_layer).__name__} slice {slice_idx}; raise or remove the "
+                    f"{PER_LAYER_MAX_RANK_ENV} cap for this layer class."
+                )
+
     def _allocate_lora_buffers(self, max_loras: int, lora_config, model_config=None) -> None:
-        super().create_lora_weights(max_loras, lora_config, model_config)
+        super().create_lora_weights(max_loras, self._capped_lora_config(lora_config), model_config)
 
     def create_lora_weights(
         self,
@@ -84,6 +148,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         lora_a: torch.Tensor | list[torch.Tensor | None],
         lora_b: torch.Tensor | list[torch.Tensor | None],
     ):
+        self._check_adapter_rank(lora_a)
         super().set_lora(index, lora_a, lora_b)  # type: ignore[arg-type]
 
         n_slices = getattr(self, "n_slices", 1)

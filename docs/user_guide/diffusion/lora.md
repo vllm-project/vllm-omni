@@ -211,6 +211,23 @@ projections and fused adapters keep the existing path; a request scale folded in
 stays eligible, because MiniMax-H3 does not set `diffusion_lora_scale_in_epilogue`.
 Tiling can change BF16 rounding; verify output quality on your workload.
 
+### Per-layer LoRA buffer rank
+
+Every wrapped linear allocates its stacked A/B buffers at one global
+`max_lora_rank`, even when the adapter only uses a smaller rank in that layer
+class. `VLLM_OMNI_LORA_PER_LAYER_MAX_RANK` caps the buffer rank per base-layer
+class:
+
+```bash
+export VLLM_OMNI_LORA_PER_LAYER_MAX_RANK='{"QKVParallelLinear": 384, "default": 128}'
+```
+
+Keys are base-layer class names and `default` covers every other class. A cap
+at or above the global rank leaves that layer unchanged. Uploading an adapter
+whose rank exceeds a capped buffer fails with an explicit error, so the caps
+must cover every adapter the server will load. The caps change buffer shapes
+only; the LoRA math is unchanged.
+
 ## Quick Start
 
 ### Offline Inference
