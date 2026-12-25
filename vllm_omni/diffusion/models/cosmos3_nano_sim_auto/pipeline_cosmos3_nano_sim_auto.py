@@ -59,7 +59,6 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
 )
 from vllm_omni.diffusion.models.cosmos3.transfer import as_bool, media_to_uint8_cthw, uint8_cthw_to_normalized_5d
 from vllm_omni.diffusion.models.cosmos3.utils import VIDEO_RES_SIZE_INFO
-from vllm_omni.diffusion.offloader.config import offload_enabled
 from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.capability import (
@@ -1278,7 +1277,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             (sampling_params.extra_args or {}).get("preserve_uint8_video") is True
             and self.od_config.video_output_transport.enable_device_postprocess
             and self.od_config.parallel_config.world_size == 1
-            and not offload_enabled(self.od_config)
+            and not self._uses_cpu_offload()
             and lidar_request is None
             and not return_latents
             and not sampling_params.enable_frame_interpolation

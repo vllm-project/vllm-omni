@@ -475,6 +475,48 @@ def _decode_cameras(
     return {"payload": payload, "metadata": metadata}
 
 
+@pytest.mark.parametrize(
+    ("extra", "offload", "expect_bytes"),
+    [
+        ({}, None, False),
+        ({"preserve_uint8_video": True}, None, True),
+        ({"preserve_uint8_video": True}, {"mode": "layer", "components": ["dit"]}, False),
+    ],
+)
+def test_forward_respects_camera_order_and_byte_option(admission_host, extra, offload, expect_bytes) -> None:
+    host = admission_host
+    host._plan_cache = {}
+    host.stage_durations = {}
+    host.manifest.checkpoint_id = "test"
+    host.od_config = SimpleNamespace(
+        video_output_transport=SimpleNamespace(enable_device_postprocess=True),
+        model_config={"guardrails": False},
+        parallel_config=SimpleNamespace(world_size=1),
+        diffusion_offload_config=offload,
+    )
+    request = _sim_auto_admission_request(extra, num_frames=9)
+    views = request.sampling_params.extra_args["multiview"]["views"]
+    views.append({**views[0], "camera_key": COSMOS3_MADS_CAMERAS[1]})
+    colors = torch.tensor([[1, -1, -1], [-1, -1, 1]], dtype=torch.bfloat16)
+    float_video = colors.T.repeat_interleave(9, dim=1).reshape(1, 3, 18, 1, 1)
+
+    def prepare(state, *, cameras, num_frames, **kwargs):
+        state.cameras = tuple(cameras)
+        state.num_frames = num_frames
+        state.height = state.width = 1
+        state.rgb_target_latents = float_video.clone()
+
+    host._prepare_session = prepare
+    host._decode_latents = lambda value: value
+    output = host.forward(request).output
+    assert output["metadata"]["multiview"]["cameras"] == list(COSMOS3_MADS_CAMERAS[:2])
+    expected = float_video
+    if expect_bytes:
+        colors = torch.tensor([[255, 0, 0], [0, 0, 255]], dtype=torch.uint8)
+        expected = colors.repeat_interleave(9, dim=0).reshape(1, 18, 1, 1, 3)
+    torch.testing.assert_close(output["payload"]["video"], expected)
+
+
 def test_camera_bytes_match_float_output_in_view_order(monkeypatch) -> None:
     calls = []
     reduce_frames = pipeline.reduce_video_to_uint8_frames
