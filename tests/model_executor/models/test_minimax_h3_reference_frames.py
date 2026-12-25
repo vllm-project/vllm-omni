@@ -412,6 +412,7 @@ def test_a_tiered_fallback_bounds_the_source_size_encode(monkeypatch, tmp_path, 
     tiered, untiered = commands
     assert "scale=5760:5760:flags=lanczos" in tiered[tiered.index("-vf") + 1]
     assert tiered[tiered.index("-threads") + 1] == "8" and "-threads" not in untiered
+    assert tiered[tiered.index("-tune") + 1] == "zerolatency" and "-tune" not in untiered
     assert frame_jobs == []
 
 

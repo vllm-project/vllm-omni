@@ -372,9 +372,10 @@ def _transcode_reference_video(
 
     The clip is resampled to the H3 frame rate and ``target_width`` x ``target_height`` from ``start_time_seconds``,
     for at most ``duration_seconds`` and, when positive, ``target_frame_count`` frames. ``cover`` fills and
-    centre-crops instead of stretching, ``pad_last_frame`` clones the last frame up to ``target_frame_count``, and
-    ``encoder_threads`` caps the encoder threads (``None``: ffmpeg's default). Raises
-    ``subprocess.CalledProcessError`` when ffmpeg fails.
+    centre-crops instead of stretching, and ``pad_last_frame`` clones the last frame up to ``target_frame_count``.
+    ``encoder_threads`` caps the encoder threads and encodes with ``-tune zerolatency`` (sliced threads), which
+    bounds x264's memory at large sizes without changing the lossless frames; ``None`` keeps ffmpeg's defaults.
+    Raises ``subprocess.CalledProcessError`` when ffmpeg fails.
     """
     output = str(Path(workdir) / "prepared.mp4")
     duration_args = ["-t", f"{float(duration_seconds):.6f}"] if duration_seconds is not None else []
@@ -425,7 +426,7 @@ def _transcode_reference_video(
         "veryfast",
         "-pix_fmt",
         "rgb24",
-        *(["-threads", str(encoder_threads)] if encoder_threads else []),
+        *(["-threads", str(encoder_threads), "-tune", "zerolatency"] if encoder_threads else []),
         output,
     ]
     subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
