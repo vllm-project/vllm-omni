@@ -1,9 +1,5 @@
-# The published vllm/vllm-openai-rocm:v0.35.0 image ships Python 3.14, which
-# vLLM-Omni (requires-python <3.14) does not support yet. The published v0.34.0
-# image (Python 3.12) stays as the digest-pinned builder base and vLLM is
-# rebuilt from the v0.35.0 source commit below. Omni ROCm qualification is
-# separate.
-ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1
+# Official vllm/vllm-openai-rocm:v0.36.0 base image (Python 3.14).
+ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.36.0@sha256:84d624a56f77ef63dbe36063550838b510e7e7f088a00643669f1b4b56a044f1
 
 # Keep the dependency-heavy portion independent from the source tree. The
 # registry cache is keyed on these inputs, while the final source copy can be
@@ -11,13 +7,11 @@ ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773
 FROM ${BASE_IMAGE} AS deps
 
 # NOTE: REMINDER to vLLM-Omni rebase maintainer
-# USE_NIGHTLY_BUILD=1 rebuilds vLLM from the exact v0.35.0 source commit,
-# because the base image contains vLLM 0.34.0. Set it back to 0 only together
-# with a BASE_IMAGE that already ships the target vLLM. CUDA CI and the source
-# commit are checked together in tests/buildkite/test_rocm_dockerfile.py.
-ARG USE_NIGHTLY_BUILD=1
-ARG VLLM_VERSION_OR_COMMIT_HASH=4cc0dd4cb95e7cbe783e2532778520cfda95b914
-ARG VLLM_VERSION=0.35.0
+# USE_NIGHTLY_BUILD=0 uses the published v0.36.0 ROCm base image directly.
+# Set it to 1 only when testing a commit ahead of the published base image.
+ARG USE_NIGHTLY_BUILD=0
+ARG VLLM_VERSION_OR_COMMIT_HASH=770a0d5eab903ce8c34f7fd24334cb190dabae94
+ARG VLLM_VERSION=0.36.0
 ARG ARG_PYTORCH_ROCM_ARCH
 ENV PYTORCH_ROCM_ARCH=${ARG_PYTORCH_ROCM_ARCH:-${PYTORCH_ROCM_ARCH}}
 

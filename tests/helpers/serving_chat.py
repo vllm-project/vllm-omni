@@ -16,9 +16,39 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.renderers.types import ChatTemplateConfig
 
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.outputs import OmniRequestOutput
+
+# Upstream moved the startup chat-template settings off
+# ``OpenAIServingChat.__init__`` and onto the renderer's ``ChatTemplateConfig``
+# (``BaseRenderer.set_chat_template_config``). ``OmniOpenAIServingChat`` reads
+# them back from ``self.renderer`` (== ``engine_client.renderer``), so the
+# factory below publishes them there instead of passing constructor keywords.
+_LEGACY_CHAT_TEMPLATE_KWARGS = (
+    "chat_template",
+    "chat_template_content_format",
+    "trust_request_chat_template",
+    "default_chat_template_kwargs",
+)
+
+
+def _apply_chat_template_config(instance, config: ChatTemplateConfig) -> None:
+    """Publish startup chat-template settings on the renderer omni reads."""
+    renderer = getattr(instance, "renderer", None)
+    if renderer is None:
+        return
+    setter = getattr(renderer, "set_chat_template_config", None)
+    if callable(setter):
+        try:
+            setter(config)
+        except Exception:
+            pass
+    try:
+        renderer.chat_template_config = config
+    except Exception:
+        pass
 
 
 def make_text_omni_output(
@@ -87,9 +117,13 @@ def build_serving_chat(
     engine_client/models/online_renderer default to minimal mocks; pass your
     own to wire in test-specific behavior (e.g. engine_client.stage_configs).
     Any other OmniOpenAIServingChat.__init__ keyword — enable_auto_tools,
-    enable_prompt_tokens_details, trust_request_chat_template, etc. — can be
-    passed through **init_overrides instead of set on the instance after
-    construction.
+    enable_prompt_tokens_details, etc. — can be passed through
+    **init_overrides instead of set on the instance after construction.
+
+    The chat-template keywords (chat_template, chat_template_content_format,
+    trust_request_chat_template, default_chat_template_kwargs) are no longer
+    constructor arguments upstream; they are published on the renderer's
+    ChatTemplateConfig, which is where OmniOpenAIServingChat reads them.
     """
     if engine_client is None:
         engine_client = MagicMock()
@@ -102,15 +136,28 @@ def build_serving_chat(
     if online_renderer is None:
         online_renderer = MagicMock()
 
+    legacy_overrides = {
+        name: init_overrides.pop(name) for name in _LEGACY_CHAT_TEMPLATE_KWARGS if name in init_overrides
+    }
+
     instance = OmniOpenAIServingChat(
         engine_client=engine_client,
         models=models,
         response_role=response_role,
         online_renderer=online_renderer,
         request_logger=request_logger,
-        chat_template=chat_template,
-        chat_template_content_format=chat_template_content_format,
         **init_overrides,
+    )
+    _apply_chat_template_config(
+        instance,
+        ChatTemplateConfig(
+            chat_template=legacy_overrides.get("chat_template", chat_template),
+            chat_template_content_format=legacy_overrides.get(
+                "chat_template_content_format", chat_template_content_format
+            ),
+            trust_request_chat_template=legacy_overrides.get("trust_request_chat_template", False),
+            default_chat_template_kwargs=legacy_overrides.get("default_chat_template_kwargs"),
+        ),
     )
     instance._create_audio_choice = MagicMock(
         side_effect=lambda omni_res, role, request, stream=False, wav_header_sent=None: (

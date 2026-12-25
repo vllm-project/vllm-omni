@@ -25,7 +25,7 @@ from vllm.v1.attention.backends.utils import (
     record_kv_cache_layout,
     resolve_kv_cache_layout,
 )
-from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups, get_kv_cache_configs
+from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups, plan_kv_cache
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
@@ -83,7 +83,7 @@ def runners(model_dir: str) -> Iterator[Callable[[str], Runner]]:
                 record_kv_cache_layout(
                     config.cache_config, resolve_kv_cache_layout(config, [layouts], list(layer_configs.values())).name
                 )
-                (kv_cache_config,) = get_kv_cache_configs(
+                _, (kv_cache_config,) = plan_kv_cache(
                     config, [layer_configs], [KV_CACHE_BYTES], get_global_kv_cache_groups(config, [layer_configs])
                 )
                 model_runner.initialize_kv_cache(kv_cache_config)

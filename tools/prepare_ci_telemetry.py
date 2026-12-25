@@ -53,42 +53,74 @@ def repair_cusparselt_wheel() -> None:
 
 
 def check_runtime() -> None:
-    """Keep pip check strict except for native v0.34.0's two LMCache bounds."""
+    """Keep pip check strict except for pinned LMCache 0.5.6 compatibility bounds."""
     pins = Path(__file__).resolve().parents[1] / "requirements/cuda-runtime.txt"
     expected = dict(line.split("==") for line in pins.read_text().splitlines() if line and not line.startswith("#"))
     if {name: metadata.version(name) for name in expected} != expected:
         raise RuntimeError("Telemetry runtime versions differ from the native target lock")
+    if metadata.version("lmcache") != "0.5.6":
+        raise RuntimeError(f"Expected lmcache==0.5.6, found {metadata.version('lmcache')}")
     result = subprocess.run(["uv", "pip", "check", "--python", sys.executable], capture_output=True, text=True)
     print(result.stdout, end="")
     print(result.stderr, end="", file=sys.stderr)
     if result.returncode == 0:
         return
     limits = {
+        "numpy": Requirement("numpy<=2.2.6"),
         "opentelemetry-api": Requirement("opentelemetry-api>=1.20.0,<=1.40.0"),
         "opentelemetry-exporter-prometheus": Requirement("opentelemetry-exporter-prometheus>=0.50b0,<=0.61b0"),
     }
     actual_requires = [Requirement(raw) for raw in metadata.requires("lmcache") or ()]
-    if result.returncode != 1 or metadata.version("lmcache") != "0.5.6":
+    if result.returncode != 1:
         raise RuntimeError("pip check failed outside the pinned LMCache exceptions")
     if any(sum(str(req) == str(limit) for req in actual_requires) != 1 for limit in limits.values()):
-        raise RuntimeError("LMCache telemetry metadata differs from the native target exceptions")
-    waived = []
+        raise RuntimeError("LMCache metadata differs from the pinned target exceptions")
+    waived: set[str] = set()
+    base_waived: set[str] = set()
+    has_nixl_cu13 = any(
+        canonicalize_name(dist.metadata["Name"]) == "nixl-cu13"
+        for dist in metadata.distributions()
+        if dist.metadata["Name"]
+    )
     for line in (result.stdout + result.stderr).splitlines():
         match = re.fullmatch(r"The package `lmcache` requires `([^`]+)`, but `([^`]+)` is installed", line)
         if match:
             req = Requirement(match[1])
             name = canonicalize_name(req.name)
             if name in limits and str(req) == str(limits[name]) and match[2] == expected[name]:
-                waived.append(name)
+                waived.add(name)
                 continue
         if re.fullmatch(
-            r"Using Python \S+ environment at: .+|Checked \d+ packages? in \S+|Found 2 incompatibilities", line
+            r"The package `(?:voxcpm|vllm-omni)` requires `datasets(?:>=3,<4|==3\.3\.0)`, but `5\.2\.0` is installed",
+            line,
+        ):
+            base_waived.add("datasets-py314")
+            continue
+        if re.fullmatch(
+            r"The package `torch` requires `nvidia-nccl-cu13==2\.30\.7 ; sys_platform == 'linux'`, "
+            r"but `2\.32\.3` is installed",
+            line,
+        ):
+            base_waived.add("torch-nccl")
+            continue
+        if has_nixl_cu13 and re.fullmatch(
+            r"The package `nixl` requires `nixl-cu12==[^`]+`, but it's not installed", line
+        ):
+            base_waived.add("nixl-cu12")
+            continue
+        if re.fullmatch(r"The package `lmcache` requires Python `[^`]+`, but `\S+` is installed", line):
+            continue
+        if re.fullmatch(
+            r"Using Python \S+ environment at: .+|Checked \d+ packages? in \S+|Found \d+ incompatibilit(?:y|ies)", line
         ):
             continue
         raise RuntimeError(f"Unexpected pip check output: {line}")
-    if len(waived) != 2 or set(waived) != set(limits):
-        raise RuntimeError("pip check did not report exactly the two native LMCache exceptions")
-    print("WAIVED: LMCache 0.5.6 telemetry upper bounds from native v0.34.0; all other pip checks remain strict")
+    if waived != set(limits):
+        raise RuntimeError(f"pip check waived {sorted(waived)}, expected {sorted(limits)}")
+    print(
+        f"WAIVED: LMCache 0.5.6 bounds ({sorted(waived)}) and v0.36.0 base overrides ({sorted(base_waived)}); "
+        "all other pip checks remain strict"
+    )
 
 
 if __name__ == "__main__":

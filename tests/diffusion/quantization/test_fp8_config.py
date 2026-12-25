@@ -10,7 +10,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 def test_serialized_per_channel_fp8_reuses_upstream_kernel_and_limits_scope():
     from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config, resolve
-    from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticTokenSym
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym, kFp8StaticChannelSym
 
     from vllm_omni.quantization import build_quant_config
 
@@ -24,7 +24,7 @@ def test_serialized_per_channel_fp8_reuses_upstream_kernel_and_limits_scope():
     config = build_quant_config(metadata)
     assert isinstance(config, ModelOptFp8Config)
     spec, _, _ = resolve(config.quant_method, config, "blocks.0.proj")
-    assert spec.weight == kFp8StaticTokenSym
+    assert spec.weight == kFp8StaticChannelSym
     assert spec.activation == kFp8DynamicTokenSym
     assert config.is_checkpoint_fp8_serialized
     assert config.get_name() == "fp8"
