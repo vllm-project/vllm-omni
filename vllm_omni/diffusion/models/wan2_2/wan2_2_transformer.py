@@ -43,7 +43,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get_forward_context
+from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -1158,7 +1158,8 @@ class WanTransformer3DModel(nn.Module):
 
         # Compute RoPE embeddings (sharded by _sp_plan via split_output=True)
         current_rope_resolution = (post_patch_num_frames, post_patch_height, post_patch_width)
-        if self._cached_rope_resolution == current_rope_resolution and self._cached_rope_emb is not None:
+        rope_cached = self._cached_rope_resolution == current_rope_resolution and self._cached_rope_emb is not None
+        if rope_cached:
             rotary_emb = self._cached_rope_emb
         else:
             freqs_cos, freqs_sin = self.rope(hidden_states)
@@ -1166,7 +1167,8 @@ class WanTransformer3DModel(nn.Module):
             self._hidden_states_shape = hidden_states.shape
             self._cached_rope_emb = rotary_emb
 
-        if is_pipeline_first_stage():
+        first_stage = is_pipeline_first_stage()
+        if first_stage:
             # Patch embedding and flatten to sequence. SP sharding happens at
             # _sp_shard_point so downstream block wrappers see local tensors.
             hidden_states = self.patch_embedding(hidden_states)
@@ -1186,6 +1188,8 @@ class WanTransformer3DModel(nn.Module):
             total_tokens = post_patch_num_frames * frame_tokens
             if p_t != 1 or timestep.shape != (batch_size, total_tokens):
                 raise ValueError("Indexed TI2V requires temporal patch size 1 and one timestep per video token.")
+            if sp_enabled and not first_stage and rope_cached:
+                self._sp_shard_point(timestep.unsqueeze(-1))
             local_tokens = hidden_states.shape[1]
             rank = get_sequence_parallel_rank() if sp_enabled else 0
             modulation_spans = ti2v_modulation_spans(frame_tokens, total_tokens, local_tokens, rank)
@@ -1217,24 +1221,21 @@ class WanTransformer3DModel(nn.Module):
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
         hidden_states_mask = None
-        if sp_enabled and parallel_config.mask_sp_padding:
-            hidden_states_mask = build_local_sp_padding_mask(
-                hidden_states.shape[0],
-                hidden_states.shape[1],
-                hidden_states.device,
-            )
-            if hidden_states_mask.all():
-                hidden_states_mask = None
-        elif sp_enabled and ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
-            logger.warning_once(
-                "SP auto-padding applied %d token(s) (seq_len=%d, ulysses_degree=%d). "
-                "Padding tokens are not masked from attention (mask_sp_padding=False), "
-                "which avoids the varlen attention path but may produce minor numerical differences. "
-                "Set parallel_config.mask_sp_padding=True to restore strict masking.",
-                ctx.sp_padding_size,
-                ctx.sp_original_seq_len,
-                parallel_config.sequence_parallel_size,
-            )
+        if sp_enabled and ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
+            if parallel_config.mask_sp_padding:
+                padded_len = ctx.sp_original_seq_len + ctx.sp_padding_size
+                hidden_states_mask = torch.ones(batch_size, padded_len, dtype=torch.bool, device=hidden_states.device)
+                hidden_states_mask[:, ctx.sp_original_seq_len :] = False
+            else:
+                logger.warning_once(
+                    "SP auto-padding applied %d token(s) (seq_len=%d, ulysses_degree=%d). "
+                    "Padding tokens are not masked from attention (mask_sp_padding=False), "
+                    "which avoids the varlen attention path but may produce minor numerical differences. "
+                    "Set parallel_config.mask_sp_padding=True to restore strict masking.",
+                    ctx.sp_padding_size,
+                    ctx.sp_original_seq_len,
+                    parallel_config.sequence_parallel_size,
+                )
 
         # Transformer blocks
         # Preserve the post-patch (T, H, W) grid so VSA can partition

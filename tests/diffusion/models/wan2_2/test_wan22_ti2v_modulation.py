@@ -7,18 +7,28 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import yaml
 from torch import nn
 
+import vllm_omni.diffusion.attention.selector as selector
+import vllm_omni.diffusion.distributed.parallel_state as parallel_state
+import vllm_omni.diffusion.hooks.sequence_parallel as sp
+import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 as wan_pipeline
+import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v as i2v_pipeline
 import vllm_omni.diffusion.models.wan2_2.ti2v_modulation as modulation
 import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as wan
 from tests.diffusion.models.wan2_2.conftest import noop_progress_bar
+from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.diffusion.attention.parallel import ulysses
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
+from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
 from vllm_omni.diffusion.layers.custom_op import CustomOp
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v import Wan22I2VPipeline
 from vllm_omni.diffusion.models.wan2_2.ti2v_modulation import (
     indexed_adaln,
     indexed_gate,
-    ti2v_indexed_adaln_enabled,
     ti2v_modulation_spans,
     ti2v_table,
 )
@@ -33,29 +43,40 @@ class _Attention(nn.Module):
 
 @pytest.mark.parametrize("pipeline_cls", [Wan22Pipeline, Wan22I2VPipeline])
 @pytest.mark.parametrize("enabled, image", [(False, True), (True, True), (True, False)])
-def test_ti2v_cfg_routing(pipeline_cls, enabled, image):
+def test_ti2v_cfg_routing(monkeypatch, tmp_path, pipeline_cls, enabled, image):
     latents = torch.zeros(1, 4, 3, 4, 6)
     mask = torch.ones(1, 1, 3, 4, 6)
     mask[:, :, 0] = 0
-    config = SimpleNamespace(additional_config={"wan_ti2v_indexed_adaln": True} if enabled else {})
-    pipeline = SimpleNamespace(
-        ti2v_indexed_adaln=ti2v_indexed_adaln_enabled(config),
-        expand_timesteps=image or pipeline_cls is Wan22Pipeline,
-        transformer=nn.Identity(),
-        transformer_config=SimpleNamespace(patch_size=(1, 2, 2)),
-        is_dmd=False,
-        progress_bar=noop_progress_bar,
-        _sync_pp_send=Mock(),
-        record_denoise_step=Mock(),
-        predict_noise_maybe_with_cfg=Mock(return_value=latents),
-        scheduler_step_maybe_with_cfg=Mock(return_value=latents),
-    )
+    deploy = tmp_path / "wan.yaml"
+    extras = {"additional_config": {"wan_ti2v_indexed_adaln": True}} if enabled else {}
+    deploy.write_text(yaml.safe_dump({"stages": [{"stage_id": 0, "engine_extras": extras}]}))
+    stage = load_deploy_config(deploy).stages[0]
+    config = OmniDiffusionConfig.from_kwargs(model=str(tmp_path), **stage.engine_extras)
+    (tmp_path / "model_index.json").write_text('{"expand_timesteps": true}')
+    module = wan_pipeline if pipeline_cls is Wan22Pipeline else i2v_pipeline
+    monkeypatch.setattr(module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(module, "prefetch_subfolders", Mock())
+    monkeypatch.setattr(module, "from_pretrained_with_prefetch", Mock(return_value=nn.Identity()))
+    monkeypatch.setattr(module, "load_transformer_config", Mock(return_value={}))
+    monkeypatch.setattr(wan_pipeline, "load_wan_vae_scale_factors", Mock(return_value=(4, 8)))
+    transformer = nn.Identity()
+    transformer.config = SimpleNamespace(patch_size=(1, 2, 2))
+    monkeypatch.setattr(pipeline_cls, "_create_transformer", Mock(return_value=transformer))
+    monkeypatch.setattr(pipeline_cls, "setup_diffusion_pipeline_profiler", Mock())
+    pipeline = pipeline_cls(od_config=config)
+    assert pipeline.ti2v_indexed_adaln is enabled
+    if pipeline_cls is Wan22I2VPipeline:
+        pipeline.expand_timesteps = image
+    pipeline.progress_bar = noop_progress_bar
+    pipeline._sync_pp_send = Mock()
+    pipeline.record_denoise_step = Mock()
+    pipeline.predict_noise_maybe_with_cfg = Mock(return_value=latents)
+    pipeline.scheduler_step_maybe_with_cfg = Mock(return_value=latents)
     if pipeline_cls is Wan22Pipeline:
         kwargs = {"latent_condition": latents if image else None}
     else:
         kwargs = {"condition": latents, "image_embeds": None}
-    pipeline_cls.diffuse(
-        pipeline,
+    pipeline.diffuse(
         latents=latents,
         timesteps=torch.tensor([700]),
         prompt_embeds=torch.randn(1, 4, 8),
@@ -75,16 +96,17 @@ def test_ti2v_cfg_routing(pipeline_cls, enabled, image):
             assert call[branch]["timestep"].tolist() == [[0] * 6 + [700] * 12]
 
 
-def _make_ti2v_transformer(monkeypatch, parallel_config=None):
+def _make_ti2v_transformer(monkeypatch, parallel_config=None, pp_rank=0):
     monkeypatch.setattr(wan, "Conv3dLayer", nn.Conv3d)
     monkeypatch.setattr(wan, "WanSelfAttention", lambda **kwargs: _Attention())
     monkeypatch.setattr(wan, "WanCrossAttention", lambda **kwargs: _Attention())
     monkeypatch.setattr(wan, "WanFeedForward", lambda **kwargs: nn.SiLU())
-    monkeypatch.setattr(wan, "is_pipeline_first_stage", lambda: True)
+    monkeypatch.setattr(wan, "is_pipeline_first_stage", lambda: pp_rank == 0)
     monkeypatch.setattr(wan, "is_pipeline_last_stage", lambda: True)
-    config = SimpleNamespace(parallel_config=parallel_config)
-    ctx = SimpleNamespace(omni_diffusion_config=config, sp_original_seq_len=None, sp_padding_size=0)
-    monkeypatch.setattr(wan, "get_forward_context", lambda: ctx)
+    if pp_rank == 0:
+        config = SimpleNamespace(parallel_config=parallel_config)
+        ctx = SimpleNamespace(omni_diffusion_config=config, sp_original_seq_len=None, sp_padding_size=0)
+        monkeypatch.setattr(wan, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(CustomOp, "dispatch_forward", lambda self: self.forward_native)
     torch.manual_seed(42)
     return wan.WanTransformer3DModel(
@@ -95,7 +117,8 @@ def _make_ti2v_transformer(monkeypatch, parallel_config=None):
         text_dim=16,
         freq_dim=16,
         num_layers=2,
-        layer_pp_world=1,
+        layer_pp_world=pp_rank + 1,
+        layer_pp_rank=pp_rank,
         rope_max_seq_len=16,
     )
 
@@ -142,6 +165,66 @@ def test_ti2v_single_token_sp_matches_dense_shard(monkeypatch, rank):
         dense = model(latents, times, text, return_dict=False)[0]
     compact = model(latents, times, text, return_dict=False, ti2v_indexed_adaln=True)[0]
     torch.testing.assert_close(compact, dense)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("mask_padding", [False, True])
+@torch.no_grad()
+def test_ti2v_sp_cached_rope_on_last_pp_stage(monkeypatch, rank, mask_padding):
+    model = _make_ti2v_transformer(monkeypatch, pp_rank=1)
+    group = SimpleNamespace(
+        world_size=2, ring_world_size=1, rank_in_group=rank, ulysses_group=object(), ulysses_world_size=2
+    )
+    group.all_gather = lambda x, dim: torch.cat((x, x), dim=dim)
+    monkeypatch.setattr(parallel_state, "_SP", group)
+    backend = Mock()
+    backend.supports_attention_mask.return_value = True
+    monkeypatch.setattr(selector, "get_attn_backend_for_capability", Mock(return_value=backend))
+    sp.apply_sequence_parallel(model, SequenceParallelConfig(ulysses_degree=2), model._sp_plan)
+    parallel = SimpleNamespace(sequence_parallel_size=2, mask_sp_padding=mask_padding)
+    config = SimpleNamespace(parallel_config=parallel, diffusion_attention_config=None)
+    latents = torch.randn(1, 4, 3, 2, 2)
+    intermediate = {"hidden_states": torch.randn(1, 2, 32)}
+    text = torch.randn(1, 5, 16)
+
+    def exchange_heads(pg, x, scatter, gather, sync):
+        return torch.cat([x.chunk(2, dim=scatter)[rank]] * 2, dim=gather)
+
+    monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", "0")
+    monkeypatch.setattr(ulysses.SeqAllToAll4D, "apply", exchange_heads)
+    strategy = ulysses.UlyssesParallelAttention(group, 2, 1, False)
+
+    def check_attention(module, args):
+        ctx = get_forward_context()
+        assert ctx.sp_active and ctx.sp_rank_local_seq_lens_equal
+        qkv = args[0].unflatten(-1, (2, 16))
+        _, key, _, metadata, _ = strategy.pre_attention(qkv, qkv, qkv, args[2])
+        assert key.shape[1] == 4
+        if mask_padding:
+            assert metadata.attn_mask.tolist() == [[True, True, True, False]]
+        else:
+            assert metadata.attn_mask is None
+
+    model.blocks[1].attn1.register_forward_pre_hook(check_attention)
+    rope_calls = Mock(return_value=None)
+    model.rope.register_forward_hook(rope_calls)
+    for step in (700, 600):
+        with set_forward_context(omni_diffusion_config=config):
+            ctx = get_forward_context()
+            ctx.sp_plan_hooks_applied = True
+            output = model(
+                latents,
+                torch.tensor([[0, step, step]]),
+                text,
+                intermediate_tensors=intermediate,
+                return_dict=False,
+                ti2v_indexed_adaln=True,
+            )[0]
+            assert output.shape == latents.shape
+            assert (ctx.sp_original_seq_len, ctx.sp_padding_size) == (3, 1)
+            assert not ctx.sp_active
+        model._cached_rope_resolution = (3, 1, 1)
+    rope_calls.assert_called_once()
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 3, 4, 8])
