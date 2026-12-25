@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
@@ -27,7 +27,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     CONTINUE_INTO,
     resolve_continuation_request,
 )
-from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
+from vllm_omni.model_executor.models.minimax_h3.long_video import ContinuationClock, resolve_long_video_mode
 
 from .packed_tokens import minimax_h3_pack_audio_latent, minimax_h3_patchify_video_latent
 
@@ -375,7 +375,7 @@ def window_args(
     audio_origin: int = 0,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
-    clock: Literal["global", "window"] = "global",
+    clock: ContinuationClock = "global",
 ) -> dict[str, Any]:
     """Denoise arguments for one window: AV clock, window lengths and any tail guide.
 
@@ -383,7 +383,9 @@ def window_args(
     ``pin`` set, the window's video rows there are held to them, and its audio
     rows too with ``pin="all"``. A ``suffix`` adds an AV timeline guide on the
     window's last ``suffix.overlap_frames`` frames and always holds the video
-    rows there to it, and the audio rows too with ``pin="all"``.
+    rows there to it, and the audio rows too with ``pin="all"``. ``clock``
+    sets ``temporal_offset``: ``window.start * 5 / 3`` for ``"global"`` and 0
+    for ``"window"``.
     """
     frames = window.end - window.start
     if suffix is not None:
@@ -426,15 +428,16 @@ def diffuse_continuation(
     timeline_guides: bool = False,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
-    clock: Literal["global", "window"] = "global",
+    clock: ContinuationClock = "global",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
     Guides are extra condition rows sharing the new target's temporal origin,
     not a masked target prefix. Audio boundaries refer to the cumulative frame
     timeline, preventing per-window rounding from accumulating A/V drift.
-    Each window may shift temporal media positions onto that same timeline
-    before RoPE is evaluated; text and static image references remain fixed.
+    With ``clock="global"`` each window shifts its temporal media positions
+    onto that same timeline before RoPE is evaluated; with ``clock="window"``
+    they start at zero. Text and static image references remain fixed.
 
     A ``prefix`` seeds the cumulative latents with an earlier clip's tail: the
     first window repeats it behind a hidden overlap, and the result starts with

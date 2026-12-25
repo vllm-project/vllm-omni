@@ -619,7 +619,8 @@ second=$(curl -s http://localhost:8091/v1/videos \
 
 - `continuation_clock` (default `global`) sets where the window sits on the AV
   timeline. `global` places it at its frame on the chain's timeline (a temporal
-  RoPE offset of `start * 5 / 3`); `window` starts the request's media
+  RoPE offset of `start * 5 / 3`, where `start` is the window's first frame on
+  that timeline, hidden overlap included); `window` starts the request's media
   positions at zero, as for a standalone clip, while the hidden overlap, its
   guide and the cached chain timeline stay the same. The offset moves the
   target, every audio row, video references, latent guides and frame-indexed
@@ -627,7 +628,8 @@ second=$(curl -s http://localhost:8091/v1/videos \
   to the text and to static image references. `POST /v1/videos` and
   `POST /v1/videos/sync` refuse any other value with 400. `window` cannot be
   combined with `long_video_mode=continuation`, the Ref2VA default with
-  `long_video=true`; the worker refuses that with 400. A request without
+  `long_video=true`: `POST /v1/videos/sync` returns 400 for it, and a
+  `POST /v1/videos` job fails with error code 400. A request without
   `continue_from` already starts at time zero, so there the two clocks give
   the same positions.
 - The returned length is the requested length rounded to whole 17-frame groups

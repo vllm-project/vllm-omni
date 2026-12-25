@@ -28,18 +28,36 @@ def resolve_long_video_mode(extra: Mapping[str, Any], task: str) -> str:
     return mode
 
 
+ContinuationClock = Literal["global", "window"]
 CONTINUATION_CLOCK = "continuation_clock"
-CONTINUATION_CLOCKS = ("global", "window")
+CONTINUATION_CLOCKS: tuple[ContinuationClock, ...] = ("global", "window")
 
 
-def check_continuation_clock(extra: Mapping[str, Any]) -> Literal["global", "window"]:
+def check_continuation_clock(extra: Mapping[str, Any]) -> ContinuationClock:
+    """Return ``extra["continuation_clock"]``, or ``"global"`` when it is omitted.
+
+    Checks the value alone, so the API server and the worker refuse the same values; the combination with
+    in-request windows depends on the task and is left to :func:`resolve_continuation_clock`.
+
+    Raises:
+        OmniClientError: the value is not exactly ``"global"`` or ``"window"``.
+    """
     clock = extra.get(CONTINUATION_CLOCK, "global")
     if clock not in CONTINUATION_CLOCKS:
         raise OmniClientError(f"MiniMax H3 continuation_clock must be one of {', '.join(CONTINUATION_CLOCKS)}")
     return clock
 
 
-def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> Literal["global", "window"]:
+def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> ContinuationClock:
+    """Return the continuation clock of a ``task`` request.
+
+    ``"global"`` places a window at its frame on the chain's AV timeline; ``"window"`` starts its media positions
+    at zero, as for a standalone clip.
+
+    Raises:
+        OmniClientError: an invalid value, or ``"window"`` with an invalid ``long_video``/``long_video_mode`` or
+            with ``long_video_mode=continuation`` (the Ref2VA default for ``long_video=true``).
+    """
     clock = check_continuation_clock(extra)
     if clock == "window" and resolve_long_video_mode(extra, task) == "continuation":
         raise OmniClientError(

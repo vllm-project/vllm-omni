@@ -651,7 +651,14 @@ async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
 ) -> str | None:
-    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server."""
+    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server.
+
+    On a model with latent continuation, an invalid ``continuation_clock`` is refused first, so its sources are
+    neither checked nor renewed.
+
+    Raises:
+        HTTPException: 400 for an invalid ``continuation_clock`` or a source that cannot be continued.
+    """
     extra = request.extra_params or {}
     if handler.supports_latent_continuation:
         try:
