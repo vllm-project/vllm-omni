@@ -390,8 +390,10 @@ values such as `repetition_penalty=1.0` pass. An explicit `logprobs=0` still
 requests a log probability and fails if the stage excludes `logprobs`.
 
 Existing pipeline constructors may still pass `supports_native_mrv2_data_plane`,
-`supports_duplex_mrv2` and `mrv2_unsupported_sampling_params`. Use one spelling
-per field. Access and serialize the resulting config with the canonical names.
+`supports_duplex_mrv2` and `mrv2_unsupported_sampling_params`. Passing a
+canonical field and its deprecated alias with conflicting values raises
+`ValueError`. Access and serialize the resulting config with the canonical
+names.
 
 #### Operator backends
 

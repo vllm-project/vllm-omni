@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import InitVar, asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from transformers import PretrainedConfig
 from vllm.config import KernelConfig
@@ -455,6 +455,54 @@ def _scheduler_path(cls: type[VLLMScheduler] | None) -> str | None:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+_StageConfigT = TypeVar("_StageConfigT")
+
+_STAGE_CAPABILITY_ALIASES: tuple[tuple[str, str, bool], ...] = (
+    ("supports_native_data_plane", "supports_native_mrv2_data_plane", False),
+    ("supports_duplex", "supports_duplex_mrv2", False),
+    ("unsupported_sampling_params", "mrv2_unsupported_sampling_params", True),
+)
+
+
+def _normalize_stage_capability_aliases(cls: type[_StageConfigT]) -> type[_StageConfigT]:
+    """Normalize deprecated capability keywords once at the config boundary."""
+    generated_init = cls.__init__
+    positional_indices = {
+        f.name: idx for idx, f in enumerate(f for f in fields(cast(Any, cls)) if f.init and not f.kw_only)
+    }
+
+    @functools.wraps(generated_init)
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        for canonical, legacy, is_tuple in _STAGE_CAPABILITY_ALIASES:
+            legacy_value = kwargs.pop(legacy, None)
+            if legacy_value is None:
+                continue
+            normalized_legacy = tuple(legacy_value) if is_tuple else legacy_value
+            idx = positional_indices[canonical]
+            if idx < len(args):
+                canonical_value = args[idx]
+                has_canonical = True
+            elif canonical in kwargs:
+                canonical_value = kwargs[canonical]
+                has_canonical = True
+            else:
+                canonical_value = None
+                has_canonical = False
+            if has_canonical:
+                normalized_canonical = (
+                    tuple(canonical_value) if is_tuple and canonical_value is not None else canonical_value
+                )
+                if normalized_canonical != normalized_legacy:
+                    raise ValueError(f"Conflicting values for {canonical} and its deprecated alias {legacy}")
+            else:
+                kwargs[canonical] = normalized_legacy
+        generated_init(self, *args, **kwargs)
+
+    cls.__init__ = init  # type: ignore[method-assign]
+    return cls
+
+
+@_normalize_stage_capability_aliases
 @dataclass(frozen=True)
 class StagePipelineConfig:
     """Fixed topology for one stage (frozen, not user-configurable)."""
@@ -569,23 +617,17 @@ class StagePipelineConfig:
 
     supports_native_mrv2_data_plane: InitVar[bool | None] = field(default=None, kw_only=True)
     supports_duplex_mrv2: InitVar[bool | None] = field(default=None, kw_only=True)
-    mrv2_unsupported_sampling_params: InitVar[tuple[str, ...] | None] = field(default=None, kw_only=True)
+    mrv2_unsupported_sampling_params: InitVar[tuple[str, ...] | list[str] | None] = field(default=None, kw_only=True)
 
     def __post_init__(
         self,
         supports_native_mrv2_data_plane: bool | None,
         supports_duplex_mrv2: bool | None,
-        mrv2_unsupported_sampling_params: tuple[str, ...] | None,
+        mrv2_unsupported_sampling_params: tuple[str, ...] | list[str] | None,
     ) -> None:
-        for name, legacy in (
-            ("supports_native_data_plane", supports_native_mrv2_data_plane),
-            ("supports_duplex", supports_duplex_mrv2),
-            ("unsupported_sampling_params", mrv2_unsupported_sampling_params),
-        ):
-            if legacy is not None:
-                if getattr(self, name) and getattr(self, name) != legacy:
-                    raise ValueError(f"Conflicting values for {name} and its deprecated alias")
-                object.__setattr__(self, name, legacy)
+        del supports_native_mrv2_data_plane, supports_duplex_mrv2, mrv2_unsupported_sampling_params
+        if not isinstance(self.unsupported_sampling_params, tuple):
+            object.__setattr__(self, "unsupported_sampling_params", tuple(self.unsupported_sampling_params))
 
     def default_worker_cls(self) -> str | None:
         if not self.worker_cls_by_platform:

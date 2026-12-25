@@ -131,10 +131,15 @@ def test_required_members_covers_the_protocol():
 
 def test_kstep_hooks_are_only_required_for_the_kstep_loop():
     assert supports_multi_frame_decode(_Model())
+    assert supports_multi_frame_decode(_Model(), require_kstep_hooks=False, mrv2=False)
     with pytest.raises(TypeError, match="prepare_kstep_inputs"):
         supports_multi_frame_decode(_Model(), require_kstep_hooks=True)
     with pytest.raises(TypeError, match="prepare_kstep_inputs"):
         supports_multi_frame_decode(_Model(), mrv2=True)
+    with pytest.raises(ValueError, match="Conflicting values for require_kstep_hooks"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=False, mrv2=True)
+    with pytest.raises(ValueError, match="Conflicting values for require_kstep_hooks"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=True, mrv2=False)
 
 
 def test_required_mrv2_members_cover_the_protocol():

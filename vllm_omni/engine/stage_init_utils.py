@@ -413,6 +413,9 @@ def resolve_worker_cls(engine_args: dict[str, Any]) -> None:
         raise ValueError(f"Unknown worker_type: {worker_type}")
 
 
+_MISSING = object()
+
+
 def _get_attr_or_item(obj: Any, key: str, default: Any = None) -> Any:
     """Read *key* from *obj* regardless of whether it's a dict or object."""
     if hasattr(obj, "get"):
@@ -697,13 +700,10 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
 
     model_stage = engine_args.get("model_stage")
-    unsupported_sampling_params = tuple(
-        _get_attr_or_item(
-            stage_config,
-            "unsupported_sampling_params",
-            _get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()),
-        )
-    )
+    raw_unsupported = _get_attr_or_item(stage_config, "unsupported_sampling_params", _MISSING)
+    if raw_unsupported is _MISSING:
+        raw_unsupported = _get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ())
+    unsupported_sampling_params = tuple(raw_unsupported or ())
 
     if stage_type == "diffusion":
         return StageMetadata(
