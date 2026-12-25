@@ -391,7 +391,7 @@ class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingIn
     ) -> Mapping[str, MultiModalFieldConfig]:
         audio_num_chunks = hf_inputs.get("audio_num_chunks")
         if audio_num_chunks is not None:
-            chunk_counts = audio_num_chunks.tolist()
+            chunk_counts = torch.as_tensor(audio_num_chunks, dtype=torch.long).reshape(-1)
             return {
                 "input_features": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
                 "feature_attention_mask": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
