@@ -1856,6 +1856,72 @@ async def test_cancel_without_matching_active_response_uses_openai_error_code(ac
 
 
 @pytest.mark.asyncio
+async def test_cancel_before_response_task_starts_still_emits_response_done() -> None:
+    # #12987: response.cancel landing before the response task first runs
+    # must still produce exactly one response.done with status cancelled.
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket)
+
+    async def abort(_request_id: str) -> None:
+        return None
+
+    connection.engine.abort = abort
+    history_before = list(connection.session.items)
+
+    # Real response.create with explicit input; do not yield to the loop
+    # afterwards, so the response task has not run yet when cancel lands.
+    await connection._handle_response_create(
+        types.ResponseCreateEvent(
+            event_id="evt_create",
+            type="response.create",
+            response=types.RealtimeResponseCreateParams.model_validate(
+                {
+                    "output_modalities": ["text"],
+                    "input": [
+                        {
+                            "id": "item_input",
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hello"}],
+                        }
+                    ],
+                }
+            ),
+        )
+    )
+    assert connection.session.active_response is not None
+    assert connection._active_resolved_response is not None
+    response_id = connection.session.active_response.response_id
+
+    await connection._handle_response_cancel(types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel"))
+
+    events = _websocket_events(websocket)
+    done_events = [event for event in events if event["type"] == "response.done"]
+    assert len(done_events) == 1
+    assert done_events[0]["response"]["id"] == response_id
+    assert done_events[0]["response"]["status"] == "cancelled"
+    assert connection.session.active_response is None
+    assert connection._active_resolved_response is None
+    assert connection.session.items == history_before
+
+    # A subsequent response can still be created and complete normally.
+    async def run_response(_response_id: str, _response: Any, _engine_input: dict[str, Any]) -> None:
+        connection.session.active_response = None
+        connection._active_resolved_response = None
+
+    connection._run_response = run_response
+    await connection._handle_response_create(
+        types.ResponseCreateEvent(event_id="evt_create_2", type="response.create", response=None)
+    )
+    assert connection._response_task is not None
+    await connection._response_task
+    created = [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
+    assert len(created) == 2
+    assert connection.session.active_response is None
+    assert connection._active_resolved_response is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session_updates", "expected_generate_wm_vals", "expected_echo_wm_vals"),
     [
