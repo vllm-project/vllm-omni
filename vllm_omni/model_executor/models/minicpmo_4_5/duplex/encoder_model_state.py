@@ -9,7 +9,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 from .encoder_transport import EncoderBatchRejectedError
 from .stage0 import EncoderRequestError

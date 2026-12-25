@@ -12,7 +12,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoord
 from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 QWEN2_5_THINKER_PAYLOAD_BUILDER = (
     "vllm_omni.model_executor.stage_input_processors.qwen2_5_omni.thinker2talker_full_payload"

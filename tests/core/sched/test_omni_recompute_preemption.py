@@ -36,7 +36,7 @@ from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import thinker2talker_token_only
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

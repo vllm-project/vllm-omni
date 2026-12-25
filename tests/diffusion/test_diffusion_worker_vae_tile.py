@@ -137,7 +137,8 @@ def test_weight_update_cannot_take_over_another_mutation(mocker, reason):
     assert runtime.generation == 1
 
 
-def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
+@pytest.mark.parametrize("confirmation", [True, None])
+def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture, confirmation: bool | None):
     worker = _worker(mocker)
     engine = mocker.Mock()
     mocker.patch.object(DiffusionWorker, "_get_weight_transfer_engine", return_value=engine)
@@ -152,9 +153,14 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert runtime.gate.closed_reason is None
 
     engine.start_weight_update.side_effect = None
-    worker.start_weight_update()
+    engine.abort_weight_update.return_value = confirmation
+    worker.start_weight_update_with_id("A")
     assert runtime.mutation_open
-    assert worker.abort_weight_update() is True
+    assert worker.abort_weight_update("B") is False
+    engine.abort_weight_update.assert_not_called()
+    assert runtime.mutation_open
+    assert worker.abort_weight_update("A") is confirmation
+    engine.abort_weight_update.assert_called_once()
     assert not runtime.mutation_open
     assert runtime.generation == 2
     with pytest.raises(VaeTileAdmissionError):
@@ -526,6 +532,29 @@ def test_worker_retires_registered_runner(mocker, replace):
     assert not old.has_runners
     with pytest.raises(RuntimeError, match="closed"):
         runner.run(_tiles())
+
+
+@pytest.mark.parametrize(("update_id", "fail_abort"), [(None, False), ("A", False), ("A", True)])
+def test_shutdown_aborts_active_weight_update_before_retiring_tiles(
+    mocker: MockerFixture, update_id: str | None, fail_abort: bool
+):
+    worker = _worker(mocker)
+    worker.weight_transfer_engine = engine = mocker.Mock()
+    mocker.patch.object(worker_module, "destroy_distributed_env")
+    mocker.patch.object(worker_module, "shutdown_kv_connector")
+    worker.register_vae_tile_runner(_runner(), lambda: [_tiles()])
+    runtime = _vae_tile_runtime_of(worker)
+    if fail_abort:
+        engine.abort_weight_update.side_effect = RuntimeError("cleanup failed")
+    worker.start_weight_update(update_id)
+    assert runtime.mutation_open
+
+    worker.shutdown()
+
+    engine.abort_weight_update.assert_called_once_with()
+    assert not runtime.mutation_open
+    assert not runtime.has_runners
+    assert not worker._weight_update_active
 
 
 @pytest.mark.parametrize("inline", [False, True])
