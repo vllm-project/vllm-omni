@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_omni.diffusion.distributed import parallel_state
 from vllm_omni.diffusion.layers.fused_moe import LocalExpertWeights
@@ -127,10 +128,19 @@ def test_sp_layout_keeps_batch_order_and_replicated_prefix(ep):
     assert calls == ([(2, False), (6, True)] if ep else [(6, False)])
 
 
-def test_gelu_no_mul_requires_local_weights():
+def test_accepts_silu_enum(monkeypatch):
+    config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=False, enable_expert_parallel=False))
+    monkeypatch.setattr(mindiesd_moe, "get_current_vllm_config", lambda: config)
+    MindIESDFusedMoE(
+        prefix="", num_experts=2, top_k=1, hidden_size=4, intermediate_size=8, tp_size=1, activation=MoEActivation.SILU
+    )
+
+
+@pytest.mark.parametrize("activation", ["gelu_no_mul", MoEActivation.GELU_NO_MUL])
+def test_gelu_no_mul_requires_local_weights(activation):
     with pytest.raises(ValueError, match="without local_weights"):
         MindIESDFusedMoE(
-            prefix="experts", num_experts=2, top_k=1, hidden_size=4, intermediate_size=8, activation="gelu_no_mul"
+            prefix="experts", num_experts=2, top_k=1, hidden_size=4, intermediate_size=8, activation=activation
         )
 
 

@@ -7,7 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_omni.diffusion.layers import fused_moe
 from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
@@ -133,10 +135,72 @@ def mxfp8_backend(monkeypatch, backend):
     return backend
 
 
+def _save_experts(path, up, down):
+    save_file(
+        {
+            "linear_fc1.weight": torch.stack(up.chunk(4, dim=2)),
+            "linear_fc2.weight": torch.stack(down.chunk(4, dim=1)),
+        },
+        path,
+    )
+
+
+@pytest.mark.parametrize("mode", ["tp", "ep"])
+@pytest.mark.parametrize("counts", [(1, 1, 1, 1), (1, 2, 1, 2)])
+def test_four_rank_exact_gelu(tmp_path, monkeypatch, backend, mode, counts):
+    generator = torch.Generator().manual_seed(42)
+    up = torch.randn(8, 8, 16, generator=generator).bfloat16()
+    down = torch.randn(8, 16, 8, generator=generator).bfloat16()
+    path = tmp_path / "experts.safetensors"
+    _save_experts(path, up, down)
+    x = torch.randn(sum(counts), 8, generator=generator)
+
+    def route(rows):
+        logits, ids = rows[:, :6].topk(2)
+        return logits.softmax(-1), ids
+
+    scores, ids = route(x)
+    dense = F.gelu(x @ up.float(), approximate="none") @ down.float()
+    expected = (dense[ids, torch.arange(len(x))[:, None]] * scores.unsqueeze(-1)).sum(1)
+
+    def local_kernel(*, hidden_states, w13_weight, w2_weight, custom_routing_function, ep_group, **kwargs):
+        weights, indices = custom_routing_function()
+        start = ep_group.rank * len(w13_weight) if ep_group is not None else 0
+        out = torch.zeros_like(hidden_states)
+        for expert, (w1, w2) in enumerate(zip(w13_weight, w2_weight, strict=True), start):
+            rows, slots = torch.where(indices == expert)
+            values = F.gelu(hidden_states[rows] @ w1.float()) @ w2.float()
+            out[rows] += values * weights[rows, slots, None]
+        return out
+
+    backend.side_effect = local_kernel
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(moe_backbone, "gather_sequence", lambda *args: x)
+    partials = []
+    for rank in range(4):
+        group = SimpleNamespace(rank=rank)
+        model = moe_backbone.MoE(8, 8, 16, 2, group, quantized=False, parallel_mode=mode, moe_backend="fused")
+        load_weights(model.experts, path, tp_rank=rank, tp_size=4)
+        monkeypatch.setattr(model.router, "forward", route)
+        partials.append(model(x))
+        chunks = []
+        for dest, chunk in enumerate(x.split(counts)):
+            monkeypatch.setattr(
+                moe_backbone, "reduce_scatter_sequence", lambda y, sizes, group, d=dest: y.split(sizes)[d]
+            )
+            chunks.append(model.editing_targets(chunk, counts))
+        torch.testing.assert_close(torch.cat(chunks), partials[-1])
+    if mode == "ep":
+        assert not partials[-1].count_nonzero()
+    torch.testing.assert_close(torch.stack(partials).sum(0), expected)
+
+
 @pytest.mark.parametrize("rank", range(4))
 def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_backend, rank):
     from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
 
     def quantize(matrix, mode):
         assert mode == "mxfp8"
@@ -161,13 +225,7 @@ def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_back
     up = torch.randint(0, 9, (8, 64, 128), generator=generator).bfloat16()
     down = torch.randint(0, 9, (8, 128, 64), generator=generator).bfloat16()
     path = tmp_path / "experts.safetensors"
-    save_file(
-        {
-            "linear_fc1.weight": torch.stack(up.chunk(4, dim=2)),
-            "linear_fc2.weight": torch.stack(down.chunk(4, dim=1)),
-        },
-        path,
-    )
+    _save_experts(path, up, down)
     load_weights(model.experts, path, tp_rank=rank, tp_size=4)
     assert model.runner.local_weights.quant_mode == "mxfp8"
     model.runner.forward_routed(torch.zeros(1, 64, dtype=torch.bfloat16), torch.ones(1, 2), torch.tensor([[0, 1]]))
@@ -184,14 +242,15 @@ def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_back
         torch.testing.assert_close(args[key + "_scale"], scales.to(torch.uint8))
 
 
-def test_bf16_experts_ignore_unrelated_scale(backend):
+@pytest.mark.parametrize("activation", ["gelu_no_mul", MoEActivation.GELU_NO_MUL])
+def test_bf16_experts_ignore_unrelated_scale(backend, activation):
     projection = SimpleNamespace(weight=torch.zeros(2, 4, 4, dtype=torch.bfloat16), scale=1.0)
     runner = fused_moe.FusedMoE(
         num_experts=2,
         top_k=1,
         hidden_size=4,
         intermediate_size=4,
-        activation="gelu_no_mul",
+        activation=activation,
         reduce_results=False,
         local_weights=fused_moe.LocalExpertWeights(projection, projection, object(), False),
     )
@@ -238,6 +297,7 @@ def test_projection_policy_is_independent_of_placement(monkeypatch, parallel_mod
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
     config = DiffusionMXFP8Config(ignored_layers=["block.x_mlp.experts.linear_fc1", "block.x_mlp.experts.linear_fc2"])
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     linear = Mock(side_effect=lambda *args, **kwargs: torch.nn.Identity())
     monkeypatch.setattr(layers, "ViduOnlineLinear", linear)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)

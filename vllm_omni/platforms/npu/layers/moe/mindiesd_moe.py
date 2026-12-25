@@ -11,9 +11,14 @@ import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tp_group
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
 from vllm_omni.diffusion.layers.fused_moe import LocalExpertWeights
+
+
+def _normalize_activation(activation: str | MoEActivation) -> MoEActivation:
+    return activation if isinstance(activation, MoEActivation) else MoEActivation.from_str(activation)
 
 
 @dataclass(frozen=True)
@@ -202,10 +207,8 @@ class MindIESDFusedMoE(nn.Module):
     local_weights: LocalExpertWeights | None = None
 
     @staticmethod
-    def validate_local_weights(activation: str) -> None:
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
-        if MoEActivation.from_str(activation) != MoEActivation.GELU_NO_MUL:
+    def validate_local_weights(activation: str | MoEActivation) -> None:
+        if _normalize_activation(activation) != MoEActivation.GELU_NO_MUL:
             raise ValueError("Local FC1/FC2 weights require activation='gelu_no_mul'")
         try:
             from mindiesd import fused_moe
@@ -235,12 +238,10 @@ class MindIESDFusedMoE(nn.Module):
         dp_size=None,
         pcp_size=None,
         reduce_results=True,
-        activation="silu",
+        activation: str | MoEActivation = "silu",
         local_weights: LocalExpertWeights | None = None,
     ):
         super().__init__()
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
         self.local_weights = local_weights
         self.num_experts = num_experts
         self.top_k = top_k
@@ -254,7 +255,7 @@ class MindIESDFusedMoE(nn.Module):
                 raise ValueError(f"Unsupported local expert quantization: {local_weights.quant_mode!r}")
             self.local_method = MindIESDExpertMethod(local_weights.quant_mode, prefix)
             return
-        if MoEActivation.from_str(activation) != MoEActivation.SILU:
+        if _normalize_activation(activation) != MoEActivation.SILU:
             raise ValueError(f"MindIE-SD MoE requires activation='silu' without local_weights, got {activation!r}")
         parallel = get_current_vllm_config().parallel_config
         if enable_eplb or parallel.enable_eplb or num_redundant_experts:
