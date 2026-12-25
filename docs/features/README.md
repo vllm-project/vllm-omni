@@ -76,7 +76,7 @@ Guide navigation until its user-facing support and placement are settled.
 
 | Goal | User guide | Related design contract |
 | --- | --- | --- |
-| Plan, run, regenerate and splice MiniMax-H3 films longer than one request | [MiniMax-H3 Long Video](minimax_h3_long_video.md) | Client-side tool over the [Videos API](../serving/videos_api.md) |
+| Plan, run, regenerate and splice MiniMax-H3 films longer than one request | [MiniMax-H3 Long Video](minimax_h3_long_video.md) | Behavior is documented in the user guide |
 
 ## Experimental
 

@@ -1,21 +1,35 @@
 # MiniMax H3 Long Video
 
-`vllm_omni.clients.minimax_h3_long_video` builds MiniMax H3 videos longer than
-one request from a chain of `/v1/videos` jobs. Each hop continues the previous
+`tools/minimax_h3/long_video.py` builds MiniMax H3 videos longer than one
+request from a chain of `/v1/videos` jobs. Each hop continues the previous
 one with
 [`continue_from`](../serving/videos_api.md#minimax-h3-continuation-across-requests),
 asks for the held overlap back with `continue_return_overlap` and is spliced
 inside it. Any finished hop can be regenerated in place with `continue_into`.
 
-- `vllm_omni.clients.minimax_h3_long_video` turns a length, a storyboard or a
-  reference video into a plan document. It is a pure function of the job and a
-  declared `Geometry`. Its own code uses only the standard library, but
-  importing it loads the `vllm_omni` package, so it needs an environment with
-  vLLM-Omni installed.
-- `tools/minimax_h3/long_video.py`, in a vLLM-Omni checkout, is a CLI that
-  prints plans, runs them against a server, regenerates single hops and splices
-  the film. It runs in the same environment and needs `ffmpeg`/`ffprobe` on
-  `PATH`.
+The CLI turns a length, a storyboard or a reference video into a plan, runs
+it against a server, regenerates single hops and splices the film. Run it from
+a vLLM-Omni checkout. It imports nothing from vLLM-Omni: it needs Python with
+`requests`, `numpy` and `regex`, and `ffmpeg`/`ffprobe` on `PATH`.
+
+## Chains and `long_video=true`
+
+One request with `extra_params.long_video=true` (for T2VA and FL2VA also
+`long_video_mode=continuation`) already samples up to 300 seconds as
+overlapping windows inside one job; see
+[latent-tail continuation](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#latent-tail-continuation-with-global-temporal-positions-ab).
+Use it when none of the following is needed. A chain of requests adds:
+
+- regenerating one hop in place with `continue_into` while every other clip
+  stays; the server refuses `continue_into` in a `long_video` continuation;
+- hard cuts: each storyboard shot is its own chain with its own prompt, while
+  the windows of one `long_video` request always continue each other;
+- reference videos longer than 15 seconds: each hop sends its own slice, while
+  a `long_video` request keeps the 15-second reference-video limit;
+- step-execution servers, which run `continue_from` hops but refuse
+  `long_video_mode=continuation`;
+- resuming: every hop is its own job and clip, so an interrupted or failed run
+  continues from the hops it already has.
 
 ## Quick start
 
@@ -70,21 +84,36 @@ python tools/minimax_h3/long_video.py run --base-url http://localhost:8091 --out
   --image character.png --prompt "Replace the person in Video 1 with the character in Picture 1."
 ```
 
-`run` writes `manifest.json` (the server geometry, the plan, the request
-template and each hop's job id, the clips it continues, re-roll and clip file),
-one clip per hop, and `film.mp4`. It records a job id as soon as the server
-accepts the request. After a timeout, an interrupt or a lost connection the
-job keeps running: `run --resume` waits for it instead of submitting it again,
-and so does the same `regen` for the hop it regenerates
-(`DELETE /v1/videos/{id}` cancels the job). A recorded job that failed, or that
-the server no longer knows (404: deleted, or lost in a restart), is dropped,
-and the next run submits it again. `regen` refuses a hop whose previous hop
-has no up-to-date clip; `run --resume` makes that one first. `run --resume` makes the hops the manifest is
-missing and the hops that continue a clip that has since been replaced. With
-`--base-url`, it and `regen` use another server, which must hold the latents
-of the clips they continue, for example in a shared `latent_cache_dir`.
-`splice` rebuilds `film.mp4` and replaces the old film only once the new one
-is complete.
+`run` writes `manifest.json` (the plan, the request template and each hop's
+job id, the clips it continues, re-roll and clip file) before its first
+request, one clip per hop, and `film.mp4`. It records a job id as soon as the
+server accepts the request. After a timeout, an interrupt, a lost connection,
+an HTTP error other than 404 or a reply that is not JSON while polling, the
+job keeps running:
+`run --resume` waits for it instead of submitting it again, and so does the
+same `regen` for the hop it regenerates (`DELETE /v1/videos/{id}` cancels the
+job). A recorded job that failed, that the server no longer knows (404:
+deleted, or lost in a restart), or whose status reply is JSON but not a job
+with a known status, is dropped, and the next run submits it again.
+A job that completed but whose download failed, or whose clip does not have
+its window's frame count, stays recorded the same way: `run --resume`, or the
+same `regen` for the hop it regenerates, downloads it again instead of
+generating it again. When the server's clip itself has the wrong frame count, downloading it again does not
+help: for a hop that already has a clip, `regen --hop k --reroll N` with the
+unused re-roll that the error names makes a new one; otherwise start the film
+again in a new `--out-dir`. `regen` refuses a hop whose previous hop has
+no up-to-date clip; `run --resume` makes that one first. `run --resume` makes
+the hops the manifest is missing and the hops that continue a clip that has
+since been replaced. It keeps the manifest's plan and request template:
+planning options, `--image`, `--size`, `--field` and `--extra-params` given
+with it are ignored with a warning, so plan a changed film in a new
+`--out-dir`. With `--base-url`, `run --resume` and `regen` use another server,
+which must hold the latents of the clips they continue, for example in a
+shared `latent_cache_dir`. Neither deletes a clip it replaces: the file stays
+in the output directory and in the hop's `history` in the manifest, and its
+job stays on the server until `DELETE /v1/videos/{id}` or storage expiration
+removes it. `splice` rebuilds `film.mp4` and replaces the old film only once
+the new one is complete.
 
 ## How hops map onto requests
 
@@ -119,33 +148,17 @@ several hops therefore takes exactly one FL2VA image, and needs `--size` when
 it has a later shot or an `aspect_ratio`: those T2VA hops cannot take the
 canvas of the first frame.
 
-A continued hop returns its window when it sends `continue_return_overlap`
-(the overlap, then its new frames) and only its new frames otherwise. A
-regenerated hop also keeps its trailing overlap, so it returns the same frames
-as the clip it replaces.
-
-## Server geometry
-
-`run`, and `plan --base-url`, read the `continuation` block of the
-`/v1/videos` route in `GET /v1/omni/capabilities` when the server declares
-one. Otherwise they use the built-in MiniMax H3 geometry: 24 FPS; requests on
-the `17n+5` frame grid, at least 4 seconds and at most 362 frames;
-`continue_from` new frames in 17-frame steps; a 22-frame overlap on the `17n+5`
-grid; a 3-frame audio grid (5 audio latents at 40 Hz); chains of at most 300
-seconds; every pin mode, returned overlaps and `continue_into`. They stop with
-the error when the server cannot be reached or the request fails with a status
-other than 404. A key that the block leaves out, sets to `null` or declares
-`unknown` takes its built-in value; only `unsupported` or a declared
-`pin_modes` list narrows the plan, and an omitted `continue_into` is recorded
-as `unknown`. On a server that declares `return_overlap` unsupported the plan
-is concatenated (see [Splicing](#splicing)). A chain is refused when the server
-declares continuation unsupported or does not list the `--pin-head` mode. `regen`
-refuses a hop that has a next hop only when the server declares `continue_into`
-`unsupported`. When it is `unknown`, `regen` sends it, and if the server
-refuses the request (a 4xx status), the hop fails with the server's message and
-a hint to use `--onward`.
+Every continued hop sends `continue_return_overlap`, so its clip is its whole
+window: the overlap, then its new frames. A regenerated hop also keeps its
+trailing overlap, so it returns the same frames as the clip it replaces.
 
 ## Legal windows
+
+The planner uses MiniMax H3's request rules: 24 FPS; requests on the `17n+5`
+frame grid, at least 4 seconds and at most 362 frames; `continue_from` new
+frames in 17-frame steps; an overlap on the `17n+5` grid, 22 frames by
+default; a 3-frame audio grid (5 audio latents at 40 Hz); chains of at most
+300 seconds.
 
 A window is the frames one hop samples, its overlap included. Every hop of a
 chain, the last one included, uses a legal window, which is valid both as a
@@ -161,7 +174,7 @@ first hop and as a later hop:
 Every overlap start then sits on the audio grid, any hop can be regenerated
 with `continue_into` without moving its neighbours, and the chain can be
 extended. The film is trimmed to the requested length. The planner derives the
-set from the geometry:
+set from these rules:
 
 | `overlap_frames` | Legal windows | New frames per later hop |
 | --- | --- | --- |
@@ -179,19 +192,18 @@ chain.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--split` | `auto` | `never`: one request, refused if the film does not fit one; `always`: always plan hops; `auto`: one request when the film fits and no reference video needs tracking hops, hops otherwise |
-| `--hop-logic` | `auto` | `fixed`: every hop of a chain but the last uses `--hop-frames`; `auto`: shot-aligned when there are cuts, otherwise `fixed`; `custom`: `--hops` lists the windows of one chain, each snapped to the nearest legal window |
 | `--hop-frames` | 124 with a reference video, 175 for FL2VA, else 277 | Window of every hop, snapped to a legal window. The last hop of a chain is the shortest legal window that reaches its end. Without a reference video and except for FL2VA, it may be longer than `--hop-frames`, up to the longest legal window, when that saves a hop. |
-| `--hops` | none | Comma-separated windows for `--hop-logic custom` |
+| `--hops` | none | Comma-separated windows of the film's one chain, each snapped to the nearest legal window, instead of `--hop-frames`; with cuts it needs `--cut-mode chained` |
 | `--storyboard`, `--cuts`, `--detect-cuts` | none | Shots: storyboard segments, cut frames, or the reference video's scene cuts (ffmpeg scene score `--cut-threshold`, default 0.3). Storyboard boundaries become cuts. Cuts within 24 frames of the previous cut or the end are dropped with a warning. |
-| `--cut-mode` | `hard` | `hard`: every shot is its own chain, for `auto` and `fixed` alike; `custom` hops need `chained` when there are cuts. `chained`: one chain over the film; cuts only time the prompts, with a warning for a cut in a hop's held head. Storyboard boundaries and `--cuts` share the mode. |
-| `--overlap-frames` | the server's, 22 for H3 | Overlap on the `17n+5` grid, the same for the whole chain (`continue_overlap_frames`) |
+| `--cut-mode` | `hard` | `hard`: every shot is its own chain. `chained`: one chain over the film; cuts only time the prompts, with a warning for a cut in a hop's held head. Storyboard boundaries and `--cuts` share the mode. |
+| `--overlap-frames` | 22 | Overlap on the `17n+5` grid, the same for the whole chain (`continue_overlap_frames`). A 5-frame overlap is too short to splice inside and is refused. |
 | `--pin-head` | `video` | `continuation_pin` of every later hop: `none`, `video` or `all` |
-| `--connect-point` | overlap // 2 (11) | The overlap frame where two hops are spliced, from 5 to overlap - 6. An overlap shorter than 11 frames needs `--no-return-overlap`. |
-| `--no-return-overlap` | off | Concatenate trimmed clips at the overlap end instead of splicing inside the overlap |
+| `--connect-point` | overlap // 2 (11) | The overlap frame where two hops are spliced, from 5 to overlap - 6 |
 | `--seed`, `--seed-stride` | 0, 10007 | Hop i of the plan uses `seed + i * seed_stride`; re-roll r adds `1000003 * r` |
 | `--opening` | none | Text added to the first hop's prompt only, after `detailed_description:` or `integrated_multimodal_description:` when the prompt has one |
 | `--prompt`, `--prompt-file` | none | One prompt for every hop. With a storyboard, each hop takes the segment that covers most of its new frames, and the plan warns about each segment that no hop takes. |
 | `--reference-video` | none | Tracking reference, normalized to 24 FPS. Each hop gets the slice from its window start that covers its window, padded (last frame held, silence) rather than truncated at a shot or source end, and at most 15 seconds. |
+| `--image` | none | Ref2VA reference image for every hop, or the FL2VA first frame (see above); `plan` uses it only to infer the task |
 | `--task` | inferred | `t2va`, `fl2va` or `ref2va`, used for the default `--hop-frames`. Without it the task is inferred as the server does: `ref2va` with a reference video, `fl2va` with `--image`, else `t2va`. |
 
 ## Policies
@@ -224,8 +236,8 @@ or `--connect-point`.
 {
   "version": 1,
   "geometry": {"fps": 24, "overlap_frames": 22, "legal_windows": [124, 175, 226, 277, 328]},
-  "job": {"split": "auto", "hop_logic": "auto", "cut_mode": "hard", "pin_head": "video",
-          "connect_point": 11, "seed": 0, "seed_stride": 10007},
+  "job": {"split": "auto", "cut_mode": "hard", "pin_head": "video", "connect_point": 11,
+          "seed": 0, "seed_stride": 10007},
   "film_frames": 600,
   "shots": [{"index": 0, "start": 0, "frames": 600, "policy": "tracking"}],
   "hops": [
@@ -247,50 +259,58 @@ or `--connect-point`.
   `reference` (`start` and `frames` of its reference slice, or `null`) and
   `keep`, the half-open frame range of the hop's returned clip that goes into
   the film.
-- `job.connect_point` is `null` for a concatenated plan.
 
-Python clients can import `vllm_omni.clients.minimax_h3_long_video` and call
-`plan()`; others can run `plan` and read its output.
+Other tools can run `plan` and read this document.
 
 ## Regenerating one hop
 
 `regen --hop k` repeats hop k's request with the next re-roll (or `--reroll`)
 and optionally a new `--prompt`, adding `continue_into` so that the new clip
 ends with exactly the latents hop k+1 continued from. Its returned clip keeps
-that tail overlap, and both of its ends are spliced at the same connect point as
-before. Hops k-1 and k+1 are not regenerated. With a new `--prompt`, the picture
-can jump at the first frame of that tail overlap, where the new frames meet hop
-k+1's; `--onward` regenerates the rest of the shot instead. A hop keeps its
-window: `--window` with another length is refused, because it would move every
-later hop of the shot; plan the film again instead. The server must still hold
+that tail overlap, and both of its ends are spliced at the same connect point
+as before. Hops k-1 and k+1 are not regenerated. With a new `--prompt`, the
+picture can jump at the first frame of that tail overlap, where the new frames
+meet hop k+1's; `--onward` regenerates the rest of the shot instead. A hop
+keeps its window: another window would move every later hop of the shot, so
+plan the film again in a new `--out-dir` instead. The server must still hold
 the neighbours' latents, in its LRU or in `latent_cache_dir`; a film with more
 hops than `latent_cache_clips` has evicted its first hops from the LRU by the
 time it ends, and `latent_cache_dir` drops a clip `latent_cache_ttl` after its
-last use. When the server refuses a hop because it no longer holds the clip the
-hop continues from or into, `regen` and `run --resume` name that clip's hop and
-the `regen --hop j --onward` that regenerates hop j's shot from there, or from
-the shot's first hop if hop j's own source is gone too; `run --resume` then
-makes the hops of later shots. The server refuses `continue_into` together with
-`keep_steps`, `latent_refine`, `regenerate` or `audio_mode=lock_source`, so a
-run that passes them in `--extra-params` cannot regenerate a hop in place. Its
-tail guide also needs uncached denoising and weights that take timeline guides:
-the server refuses it with `quality=high`, on a `--cache-backend cache_dit`
-server without `quality` (run with `--field quality=lossless`), with another
-cache backend, on FastH3 V2 and FastH3 Preview weights, and with an active LoRA
-under `--lora-application startup-merge`. Plain `continue_from` hops still run
-there, so use `--onward`.
+last use. When the server refuses a hop because it no longer holds the clip
+the hop continues from or into, `regen` and `run --resume` name that clip's
+hop and the `regen --hop j --onward` that regenerates hop j's shot from there,
+or from the shot's first hop if hop j's own source is gone too; `run --resume`
+then makes the hops of later shots.
+
+The server refuses
+[`continue_into`](../serving/videos_api.md#minimax-h3-continuation-across-requests)
+with step execution, control, `keep_steps`, `latent_refine`, `regenerate`,
+latent-mask editing, `audio_mode=lock_source` and `--kv-isolate`, so a run on
+such a server, or with such options in `--extra-params`, cannot regenerate a
+hop in place. Its tail guide also needs uncached denoising and weights that
+take timeline guides: the server refuses it with `quality=high`, on a
+`--cache-backend cache_dit` server without `quality` (run with
+`--field quality=lossless`), with another cache backend, on FastH3 V2 and
+FastH3 Preview weights, and with an active LoRA under
+`--lora-application startup-merge`. On a step-execution server and wherever
+these tail-guide limits apply, plain `continue_from` hops still run, so
+regenerate with `--onward`. Control, `keep_steps`, `latent_refine` and
+`regenerate` refuse `continue_from` too, so a film that uses them cannot be
+chained. A `--kv-isolate` server, and latent-mask editing,
+also refuse the default `--pin-head video` and `all`: the first hop runs and
+the second fails with the server's 400. `run --resume` keeps the plan's pin,
+so start such a film again in a new `--out-dir` with `--pin-head none`.
 
 `regen --hop k --onward` regenerates hop k and every later hop of its shot as
-ordinary continuations, without `continue_into`. Use it when the server refuses
-`continue_into`, or no longer holds hop k+1. Hops of the shot after k that have
-no clip yet, as when `run --resume` stopped at a clip the server no longer
-holds, are generated as well. While a hop has no up-to-date clip, `regen` does
-not splice the film and says which hops `run --resume` has to make, and
-`splice` refuses with the same message.
-If it fails part-way, the manifest keeps the hops already regenerated; the
-later hops of the shot still continue the replaced clips, so `splice` refuses
-them and `run --resume`, or `regen --hop k --onward` from the failed hop,
-makes them again.
+ordinary continuations, without `continue_into`. Use it when the server
+refuses `continue_into`, or no longer holds hop k+1. Hops of the shot after k
+that have no clip yet, as when `run --resume` stopped at a clip the server no
+longer holds, are generated as well. While a hop has no up-to-date clip,
+`regen` does not splice the film and says which hops `run --resume` has to
+make, and `splice` refuses with the same message. If it fails part-way, the
+manifest keeps the hops already regenerated; the later hops of the shot still
+continue the replaced clips, so `splice` refuses them and `run --resume`, or
+`regen --hop k --onward` from the failed hop, makes them again.
 
 ## Splicing
 
@@ -307,13 +327,6 @@ overlap. A window's last overlap audio latent runs past the overlap's final
 frame, and the server samples it again with every `--pin-head` mode, so the
 continued clip does not keep the previous hop's copy of that partial latent.
 Shots are joined with a 30 ms crossfade, and the film is encoded once.
-
-With `--no-return-overlap`, or when the server declares `return_overlap`
-unsupported, a continued clip starts at its first new frame and the clips
-are concatenated: the video at the overlap end, the audio on the 40 Hz latent
-boundary next to it. The plan warns that the previous hop's last audio latent
-then stays in the film. A server that trims the overlap although the plan asked
-for it fails the hop with a hint to plan with `--no-return-overlap`.
 
 ## Character replacement skill
 
@@ -337,5 +350,5 @@ window.
 ## Tests
 
 ```bash
-pytest tests/clients/test_minimax_h3_long_video.py
+pytest tests/tools/test_minimax_h3_long_video_plan.py tests/tools/test_minimax_h3_long_video_cli.py
 ```
