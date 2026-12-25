@@ -32,6 +32,7 @@ export class Agent {
   #screenshots = new Map();
   #steps;
   #plan = null;
+  #plans = new Map();
   #calls = new Set();
   #asked = false;
   #askWhenMoved = false;
@@ -101,7 +102,7 @@ export class Agent {
 
   handle(event) {
     if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
-      this.#call(event.item);
+      this.#call(event.item, event.response_id);
     } else if (this.active) {
       this.#follow(event);
     }
@@ -133,6 +134,7 @@ export class Agent {
         this.#askWhenMoved = false;
         this.#busy = true;
         this.#plan += 1;
+        this.#plans.set(event.response?.id, this.#plan);
         this.#steps.begin(this.#plan, this.#admitted.layout, this.#admitted.screenshot);
         this.#called = false;
         this.note('response_started', { ...this.#admitted });
@@ -153,19 +155,19 @@ export class Agent {
     }
   }
 
-  #call(item) {
+  #call(item, response) {
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
-    this.#steps.add(this.#plan, item);
+    this.#steps.add(response ? this.#plans.get(response) : this.#plan, item);
   }
 
   #stepped({ step, outcome, output }) {
     if (step.name === 'wait') {
       if (outcome === 'ok') this.#waited = true;
-    } else {
+    } else if (outcome !== 'replaced') {
       this.#called = true;
       if (outcome === 'hit') this.#fruitless = 0;
-      else if (!['stale', 'replaced', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
+      else if (!['stale', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
       if (!this.task.plans) this.#help?.called(outcome, step.arguments);
     }
     if (!this.active) return;

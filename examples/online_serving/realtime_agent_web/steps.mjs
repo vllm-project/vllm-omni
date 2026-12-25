@@ -108,6 +108,7 @@ export class Steps {
   speaking = false;
   #plan = { ...newPlan(null, null), open: false };
   #stopped = false;
+  #shown = new Map();
 
   constructor({ screen, task, onStep, onCut = () => {}, onEnd = () => {}, note = () => {}, refuses = () => null }) {
     Object.assign(this, { screen, task, onStep, onCut, onEnd, note, refuses });
@@ -125,12 +126,13 @@ export class Steps {
   begin(name, seen, screenshot) {
     const old = this.#plan;
     this.#plan = newPlan(name, seen, screenshot);
+    this.#shown.set(name, screenshot);
     if (this.task.plans && this.speaking) Object.assign(this.#plan, { cut: 'spoken', open: false });
     for (const step of old.queue.splice(0)) this.#report(old, step, 'replaced');
   }
 
   add(name, step) {
-    if (name !== this.#plan.name) return this.#report(newPlan(name, null), step, 'replaced');
+    if (name !== this.#plan.name) return this.#report(newPlan(name, null, this.#shown.get(name)), step, 'replaced');
     if (!this.task.plans) return this.#take(this.#plan, step);
     this.#plan.queue.push(step);
     this.moved();
