@@ -100,9 +100,7 @@ def _resolve_helios_request_params(
     resolved_guidance_scale = float(extra.get("guidance_scale", guidance_scale))
     if getattr(sampling, "guidance_scale_provided", False) and getattr(sampling, "guidance_scale", None) is not None:
         resolved_guidance_scale = float(sampling.guidance_scale)
-    resolved_output_type = (
-        getattr(sampling, "output_type", None) or extra.get("output_type") or output_type or "np"
-    )
+    resolved_output_type = getattr(sampling, "output_type", None) or extra.get("output_type") or output_type or "np"
     return {
         "height": resolved_height,
         "width": resolved_width,
@@ -111,9 +109,7 @@ def _resolve_helios_request_params(
         "guidance_scale": resolved_guidance_scale,
         "output_type": resolved_output_type,
         "history_sizes": sorted(resolved_history_sizes, reverse=True),
-        "num_latent_frames_per_chunk": int(
-            extra.get("num_latent_frames_per_chunk", num_latent_frames_per_chunk)
-        ),
+        "num_latent_frames_per_chunk": int(extra.get("num_latent_frames_per_chunk", num_latent_frames_per_chunk)),
         "keep_first_frame": bool(extra.get("keep_first_frame", keep_first_frame)),
     }
 
@@ -1102,9 +1098,7 @@ class HeliosPipeline(
         if extra["output_type"] == "latent":
             output = latent_chunk
         else:
-            current_latents = (
-                latent_chunk.to(extra["vae_dtype"]) / extra["latents_std"] + extra["latents_mean"]
-            )
+            current_latents = latent_chunk.to(extra["vae_dtype"]) / extra["latents_std"] + extra["latents_mean"]
             current_video = self.vae.decode(current_latents, return_dict=False)[0]
             if extra["history_video"] is None:
                 extra["history_video"] = current_video
