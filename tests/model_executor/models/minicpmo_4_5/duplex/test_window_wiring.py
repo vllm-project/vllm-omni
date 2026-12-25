@@ -2406,11 +2406,70 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
     assert worker_state.current_turn_ended is True
     assert worker_state.pending_speech_context is True
 
+    # Feed the real rollback result through Stage 0's preprocess hook. The
+    # in-place result is a suffix; the fallback result replaces the full prompt.
+    _assert_tail_rollback_token_log(mocker, rollback_runtime, worker_state, session, duplex_info, result, in_place)
+
     policy.before_book(
         {session.request_id: session},
         SimpleNamespace(num_scheduled_tokens={session.request_id: len(update.prompt_token_ids)}),
     )
     assert session._minicpmo45_settled is None
+
+
+def _assert_tail_rollback_token_log(mocker, runtime, state, session, duplex, result, in_place):
+    from vllm_omni.engine.duplex.token_log import TokenLogConfig
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    sink = mocker.patch.object(stage0, "log_token_record")
+    mocker.patch(
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni.get_tensor_model_parallel_rank",
+        return_value=0,
+    )
+    runtime.stage_padding_token_id = lambda: 99
+    runtime.take_staged_prefill = lambda *_: result
+    model = SimpleNamespace(
+        model_stage="llm",
+        _duplex_data_plane_helper=lambda: runtime,
+        _minicpmo45_duplex_session_state=lambda *_: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *_: {"epoch": 0, "seq": 4, "force_listen": True},
+        _commit_minicpmo45_duplex_pending_samples=lambda **_: None,
+        _minicpmo45_duplex_request_session_map=lambda: {},
+        get_input_embeddings=lambda ids: torch.zeros((len(ids), 8)),
+    )
+    token_offset = session.num_computed_tokens if in_place else 0
+    expected_ids = result["input_token_ids"]
+
+    def preprocess():
+        return MiniCPMO45OmniForConditionalGeneration.preprocess(
+            model,
+            torch.zeros(len(expected_ids), dtype=torch.long),
+            req_id=session.request_id,
+            duplex={**duplex, "session_id": state.session_id},
+            _omni_prompt_len=token_offset + len(expected_ids),
+            _omni_num_computed_tokens=token_offset,
+        )
+
+    plain_ids, plain_embeds, plain_update = preprocess()
+    sink.assert_not_called()
+    state.token_log = TokenLogConfig(max_ids=0)
+    logged_ids, logged_embeds, logged_update = preprocess()
+    assert plain_ids.tolist() == logged_ids.tolist() == expected_ids
+    torch.testing.assert_close(plain_embeds, logged_embeds, rtol=0, atol=0)
+    torch.testing.assert_close(logged_embeds, result["inputs_embeds"], rtol=0, atol=0)
+    assert plain_update == logged_update
+
+    sink.assert_called_once()
+    record = sink.call_args.kwargs
+    assert record["direction"] == "input"
+    assert record["token_ids"] == expected_ids
+    assert runtime.listen_token_id in record["token_ids"]
+    assert not {301, 302, 303, 304, 401, 402}.intersection(record["token_ids"])
+    assert record["fields"]["carried_terminator"] is None
+    assert record["fields"]["window_replaced"] is (not in_place)
+    preprocess()
+    sink.assert_called_once()
 
 
 def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserves_speech_latch(rollback_runtime):
