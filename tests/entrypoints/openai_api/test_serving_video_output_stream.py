@@ -616,6 +616,23 @@ class TestStreamingVideoOutputWebSocket:
 
         assert sampling_params.quality == "high"
 
+    @pytest.mark.parametrize(
+        ("pacing", "budget"),
+        [
+            ({"streaming_buffer_seconds": 1.0}, 256),
+            ({"streaming_pacing": {"max_lead_ms": 500}}, 256),
+            ({"streaming_pacing": {"max_output_bytes": 64 * 1024**2}}, 64),
+        ],
+    )
+    def test_ascend_stream_preserves_deploy_budget_unless_overridden(self, mocker, pacing, budget):
+        _, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+        defaults = engine.default_sampling_params_list[0]
+        defaults.streaming_max_output_bytes = 256 * 1024**2
+        request = VideoGenerationRequest(prompt="video", **pacing)
+        _, params, _ = asyncio.run(handler._build_prompt_and_sampling_params(request))
+        assert params.streaming_max_output_bytes == budget * 1024**2
+        assert defaults.streaming_max_output_bytes == 256 * 1024**2
+
     def test_omitted_quality_preserves_engine_default(self, mocker: MockerFixture) -> None:
         async def mock_generate(*_args, **_kwargs):
             if False:
@@ -825,7 +842,8 @@ class TestStreamingVideoOutputWebSocket:
             assert ws.receive_json()["stopped"] is False
         engine.abort.assert_not_called()
 
-    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture):
+    @pytest.mark.parametrize("empty_terminal", [False, True])
+    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture, empty_terminal):
         """A non-empty encoder close delta is delivered as the final binary chunk."""
 
         async def mock_generate(*_args, **_kwargs):
@@ -833,8 +851,10 @@ class TestStreamingVideoOutputWebSocket:
                 request_id="req-ws",
                 images=[_fake_video_frames(2)],
                 final_output_type="image",
-                finished=True,
+                finished=not empty_terminal,
             )
+            if empty_terminal:
+                yield OmniRequestOutput.from_diffusion(request_id="req-ws", images=[], finished=True)
 
         app, _handler, engine_client = _build_test_app(
             mocker=mocker,

@@ -59,6 +59,47 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("out_features", [128, 80])
+@pytest.mark.parametrize("dac", ["cpu", "npu"])
+def test_vidu_avatar_staging_preserves_int8_dispatch(device, tmp_path, monkeypatch, staged, out_features, dac):
+    from unittest.mock import Mock
+
+    from tests.diffusion.models.vidu_s3.test_pipeline import _config_for
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+    from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as pipeline
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.platforms.npu.models import vidu_s3
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+
+    config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8))
+    config.model_config["keep_models_resident"] = True
+    config.step_execution = False
+    config.streaming_output = staged
+    config.model_config["dac_device"] = "cpu" if dac == "cpu" else str(device)
+    monkeypatch.setattr(pipeline, "get_local_device", lambda: device)
+    cls = pipeline.ViduS3AscendAvatarPipeline if staged else pipeline.ViduS3Pipeline
+    config.model_class_name = cls.__name__
+    pipe = cls(od_config=config)
+    NPUOmniPlatform.apply_diffusion_model_patches(pipe, config)
+    assert pipe._vidu_npu_runtime_wrapped
+    assert pipe.dac_device.type == dac
+    assert pipe.ascend_avatar_stage_parallel is staged
+    layer = Int8Linear(256, out_features).to(device)
+    layer.weight.fill_(1)
+    layer.weight_scale.fill_(0.01)
+    native = Mock(wraps=vidu_s3.native_int8_linear)
+    grouped = Mock(wraps=vidu_s3.groupwise_int8_linear)
+    monkeypatch.setattr(vidu_s3, "native_int8_linear", native)
+    monkeypatch.setattr(vidu_s3, "groupwise_int8_linear", grouped)
+    vidu_s3.prepare_native_int8_weights(layer, pipe.device)
+    output = layer(torch.ones(2, 256, device=device, dtype=torch.bfloat16))
+    assert output.shape == (2, out_features)
+    expect_native = vidu_s3._is_910b(device) and out_features % 32 == 0
+    assert (native.call_count, grouped.call_count) == (int(expect_native), int(not expect_native))
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize(("rows", "columns"), [(0, 128), (3, 0)])
 def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:

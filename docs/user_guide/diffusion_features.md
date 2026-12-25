@@ -279,19 +279,22 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
+> 7\. Standard Vidu S3 Mini uses Ulysses only
 > (`ulysses_degree` 1, 2, 4 or 8, no ring or allgather), Pro uses TP4 over four
 > GPUs, and any other parallel axis is rejected at construction. Multi-GPU Mini
 > shards VAE encode and decode spatially when `vae_patch_parallel_size` equals
 > `ulysses_degree`; Pro always shards its VAE over its four TP ranks and requires
 > `vae_patch_parallel_size` to stay at 1. Both variants
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
-> column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
+> column is ❌: vLLM-Omni's online quantization knobs do not apply. The GPU realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
 > generated window through `/v1/realtime/video`. See the
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md),
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+> The experimental [eight-NPU Ascend Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
+> uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks.
+> Leave `vae_patch_parallel_size` at 1. Only the Refiner ranks share decoded tiles.
 
 > 8\. Invoker-Render uses full forwards for files and step execution for live proxy frames.
 > Earlier H200 runs covered BF16 TP4 file generation and FP8 streaming. The current streaming
