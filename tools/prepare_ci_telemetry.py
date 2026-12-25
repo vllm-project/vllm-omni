@@ -91,7 +91,7 @@ def check_runtime() -> None:
                 waived.add(name)
                 continue
         if re.fullmatch(
-            r"The package `datasets` requires `dill<0\.3\.9,>=0\.3\.0`, but `0\.4\.1` is installed",
+            r"The package `datasets` requires `dill>=0\.3\.0,<0\.3\.9`, but `0\.4\.1` is installed",
             line,
         ):
             base_waived.add("datasets-dill")
