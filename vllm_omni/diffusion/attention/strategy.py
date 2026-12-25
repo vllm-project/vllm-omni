@@ -423,14 +423,15 @@ class AttentionStrategyRunner:
             raise ValueError("Attention strategy recompile_limit must be a positive integer")
         options = getattr(self._model, "_attention_strategy_inductor_options", None) if backend == "inductor" else None
         compile_kwargs = {"options": options} if options is not None else {}
+        regional_state = self._regional_state
         if granularity == "regional":
             from vllm_omni.diffusion.compile import capture_regional_forward_state, regionally_compile
 
             repeated_blocks = getattr(self._model, "_repeated_blocks", ())
             if not any(type(module).__name__ in repeated_blocks for module in self._model.modules()):
                 raise ValueError("Regional attention strategies require declared repeated decoder blocks")
-            if self._regional_state is None:
-                self._regional_state = capture_regional_forward_state(self._model)
+            if regional_state is None:
+                regional_state = capture_regional_forward_state(self._model)
             regionally_compile(
                 self._model,
                 backend=backend,
@@ -457,6 +458,7 @@ class AttentionStrategyRunner:
             )
         self.compile_granularity = granularity
         self._warmed_layouts.clear()
+        self._regional_state = regional_state
         self._compile_policy = _CompilePolicy(
             dynamic=dynamic,
             backend=backend,

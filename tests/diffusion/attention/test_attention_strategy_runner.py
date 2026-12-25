@@ -370,3 +370,88 @@ def test_regional_rebind_failure_keeps_hook_callable(monkeypatch):
     assert vars(block).get("forward") is before[0]
     assert vars(block).get("_omni_original_forward") is before[1]
     assert block(torch.ones(1)).item() == 2
+
+
+def test_failed_regional_compile_does_not_cache_stale_state(monkeypatch):
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self._repeated_blocks = ["Block"]
+            self._layerwise_offload_blocks_attrs = []
+
+        def forward_with_attention_layout(self, x, *, attention_layout=None):
+            return self.blocks[1](x)
+
+    calls = 0
+
+    def fail_once(forward, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("initial block failed")
+
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fail_once)
+    model = Model()
+    runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
+    with pytest.raises(RuntimeError, match="initial block failed"):
+        runner.compile(backend="fake", granularity="regional")
+    assert not runner.compiled
+    model.blocks[1].forward = types.MethodType(lambda self, x: x + 10, model.blocks[1])
+    runner.compile(backend="fake", granularity="regional")
+    runner.rebind_and_recompile()
+    assert model.blocks[1](torch.ones(1)).item() == 11
+
+
+def test_failed_regional_compile_does_not_cache_stale_hook_state(monkeypatch):
+    from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+
+    class Hook(ModelHook):
+        def pre_forward(self, module, *args, **kwargs):
+            return args, kwargs
+
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self._repeated_blocks = ["Block"]
+            self._layerwise_offload_blocks_attrs = []
+
+        def forward_with_attention_layout(self, x, *, attention_layout=None):
+            return self.blocks[0](x)
+
+    calls = 0
+
+    def fail_once(forward, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("initial block failed")
+
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fail_once)
+    model = Model()
+    runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
+    with pytest.raises(RuntimeError, match="initial block failed"):
+        runner.compile(backend="fake", granularity="regional")
+    HookRegistry.get_or_create(model.blocks[1]).register_hook("keep", Hook())
+    runner.compile(backend="fake", granularity="regional")
+    runner.rebind_and_recompile()
+    assert model.blocks[1](torch.ones(1)).item() == 2
