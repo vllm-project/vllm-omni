@@ -76,8 +76,6 @@ class DecodePlan(MegaKernelPlan):
         if _sp:
             size = 7 * self.m * HIDDEN * 2
         self.reserve(size)
-        # Adjacent channel pairs rotate as (-x1, x0). Width and height can
-        # change the RoPE values even when the token count stays the same.
         c, s = freqs.real.float(), freqs.imag.float()
         self.rope = torch.stack((torch.stack((c, c), -1), torch.stack((-s, s), -1)), 1).contiguous()
 

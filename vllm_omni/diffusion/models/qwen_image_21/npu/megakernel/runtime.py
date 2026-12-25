@@ -23,7 +23,6 @@ class DecodeStack:
         self._supported = None
 
     def _supports_device(self, parallel, device):
-        # Agree once per worker before selecting different collective schedules.
         if self._supported is None:
             name = "q21_launch_sp" if parallel.sequence_parallel_size > 1 else "q21_launch_zn"
             supported = supports_launch(self.library, name, core_count(device))
@@ -38,7 +37,10 @@ class DecodeStack:
             self._supported = supported
         return self._supported
 
-    def select(self, parallel, x, metadata, prefix_len):
+    def select(self, parallel, x, metadata, prefix_len, *, has_lora=False):
+        if has_lora:
+            self.weights = None
+            return None
         if (
             x.device.type != "npu"
             or x.dtype != torch.bfloat16
@@ -73,13 +75,10 @@ class DecodeStack:
     def __call__(self, mode, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
         prefixes = [(entry[branch]["key"], entry[branch]["value"]) for entry in cache]
         p = prefixes[0][0].shape[1]
-        # The per-request text mask can introduce a singleton batch dimension.
         if freqs.ndim == 3 and freqs.shape[0] == 1:
             freqs = freqs[0]
         if self.weights is None:
             self.weights = [BlockWeights.from_block(block).pack() for block in blocks]
-        # The request geometry is already keyed on image layout and branch.
-        # Equal token counts alone cannot distinguish transposed aspect ratios.
         key = (mode, p, x.shape[1], torch.npu.current_stream(x.device))
         cached = geometry.get("catlass") if geometry is not None else None
         if cached is not None and cached[0] == key:

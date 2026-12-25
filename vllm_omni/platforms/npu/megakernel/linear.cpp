@@ -5,8 +5,6 @@
 #include "megakernel/dequant.hpp"
 
 namespace omni::npu {
-// A standalone projection for callers without a fused block. Both entry
-// points use the same tiled GEMM and completion protocol as fused callers.
 template <typename Policy>
 CATLASS_GLOBAL void linear(uint64_t ffts, uint32_t m, uint32_t k, uint32_t n, GM_ADDR x, GM_ADDR w,
                            GM_ADDR out, GM_ADDR acc, GM_ADDR xScale, GM_ADDR wScale) {

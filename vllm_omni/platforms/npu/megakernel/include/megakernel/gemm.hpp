@@ -16,11 +16,6 @@ struct W8A8 {
     using Output = int32_t;
 };
 
-// Requires K,N multiples of 256. The vector side must call wait_for_rows()
-// and drain() once per kGroup, including the last partial group.
-// One sweep per projection. The preload for the first tile of the next
-// group stays live across the notification to the vector cores. Gate/Up
-// alternate by group so their output becomes usable at the same boundary.
 template <typename Policy = Bf16>
 CATLASS_DEVICE void project(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t m, uint32_t k, uint32_t n,
                             GM_ADDR w2 = nullptr, GM_ADDR y2 = nullptr) {
@@ -63,7 +58,6 @@ CATLASS_DEVICE void project(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t m, uint32_
                     bool hasNext = nextId < tasks;
                     auto next = schedule.GetBlockCoord(hasNext ? nextId : start + j);
                     auto ns = schedule.GetActualBlockShape(next);
-                    // Each zN panel holds 32 bytes per input channel.
                     auto wNow = pass ? w2b : wb;
                     auto wNext = (wrap ? nextPass : pass != 0) ? w2b : wb;
                     auto dst = pass ? y2c : yc;

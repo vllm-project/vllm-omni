@@ -82,7 +82,6 @@ extern "C" CATLASS_GLOBAL void q21_block(uint64_t ffts, uint32_t m, uint32_t p, 
     AscendC::SetSyncBaseAddr(ffts);
     const uint64_t slab = 2ULL * m * H;
     const uint64_t kv = 2ULL * ((m + p + 127) / 128 * 128) * H;
-    // h and qkv are dead at FA exit. Reuse their space for the MLP.
     GM_ADDR h = scratch;
     GM_ADDR qkv = h + slab;
     GM_ADDR q = qkv + 3 * slab;
@@ -95,8 +94,6 @@ extern "C" CATLASS_GLOBAL void q21_block(uint64_t ffts, uint32_t m, uint32_t p, 
     post_attention(m, x, h, wOut, wGate, wUp, wDown, gate1, scale2, gate2, h, y, nullptr);
 }
 
-// The middle launch consumes layer i's attention and prepares layer i+1.
-// A spatial shard never includes the replicated prefix in its outgoing KV.
 enum Phase : uint32_t { Pre = 0, Post = 1, Bridge = 2 };
 extern "C" CATLASS_GLOBAL void q21_sp(uint64_t ffts, uint32_t m, uint32_t phase, uint32_t peers,
                                       uint32_t chunks, GM_ADDR x, GM_ADDR wQkv, GM_ADDR wOut, GM_ADDR wGate,
@@ -115,8 +112,6 @@ extern "C" CATLASS_GLOBAL void q21_sp(uint64_t ffts, uint32_t m, uint32_t phase,
                       q + 2 * slab, phase == Bridge, peers, chunks);
 }
 
-// Metadata is prepared once for a decode sequence. Sequential KV pages
-// expose contiguous BSND buffers to the paged attention implementation.
 extern "C" uint64_t q21_plan(uint32_t m, uint32_t p, void *data) {
     const uint32_t pages = page_count(m + p);
     if (!data)
@@ -157,7 +152,6 @@ extern "C" int q21_launch_sp_v2(void *stream, uint32_t cores, uint32_t m, uint32
     return 0;
 }
 
-// Compatibility entry points for callers of the original 24-Cube library.
 extern "C" int q21_launch_zn(void *stream, uint32_t m, uint32_t p, uint8_t **a) {
     return q21_launch_zn_v2(stream, kMaxCores, m, p, a);
 }

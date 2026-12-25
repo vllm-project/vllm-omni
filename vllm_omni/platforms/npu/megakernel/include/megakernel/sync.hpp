@@ -24,8 +24,6 @@ template <typename T = BF> CATLASS_DEVICE AscendC::GlobalTensor<T> gm(GM_ADDR ad
 CATLASS_DEVICE void fence() { AscendC::PipeBarrier<PIPE_ALL>(); }
 CATLASS_DEVICE uint32_t stride() { return AscendC::GetBlockNum() * AscendC::GetSubBlockNum(); }
 
-// Mode 0 joins all producers. Mode 2 hands off to each paired consumer.
-// Only a producer can touch its output until the handoff completes.
 CATLASS_DEVICE void from_vector() {
     AscendC::PipeBarrier<PIPE_ALL>();
     if constexpr (g_coreType == AscendC::AIV) {
@@ -36,17 +34,11 @@ CATLASS_DEVICE void from_vector() {
     }
 }
 
-// A2 mixed kernels launch one Cube worker with two Vector workers.
-// Keep FA scratch sized for the largest supported launch.
 constexpr uint32_t kMaxCores = 24;
 inline constexpr bool valid_cores(uint32_t cores) { return cores == 20 || cores == kMaxCores; }
-// A multiple of three M tiles completes an entire swizzle band before
-// signalling its consumers. Each core must participate even for partial tiles.
 constexpr uint32_t kGroup = 384;
 static_assert(kGroup % (3 * 128) == 0);
 
-// Each signal makes one group of completed rows available to the paired
-// vector workers. Acknowledge periodically, below the 15-signal hardware limit.
 CATLASS_DEVICE void drain(uint32_t index, uint32_t end, uint32_t m) {
     if (end == m || index % 12 == 11)
         from_vector();

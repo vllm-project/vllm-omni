@@ -11,6 +11,7 @@ from vllm_omni.platforms.npu.megakernel.ulysses import UlyssesExchange
 from .bf16.plan import HEAD_DIM, HEADS, DecodePlan
 
 _PRE, _POST, _BRIDGE = range(3)
+_NCDHW = 30
 
 
 class SequencePlan(DecodePlan):
@@ -36,7 +37,6 @@ class SequencePlan(DecodePlan):
         self._sp = self._bind("q21_launch_sp", 4)
 
     def _run(self, phase, x, current, next_weights, mod, attn=None):
-        # QKV/norm always belong to the incoming layer, O and MLP to the outgoing one.
         y = x if phase == _PRE else torch.empty_like(x)
         tensors = (
             x,
@@ -69,7 +69,6 @@ class SequencePlan(DecodePlan):
                 self._run(_PRE, x, w, w, modulation)
             if self.exchange is None:
                 q, k, v = self.qkv.unbind()
-                # The parallel strategy slices joint tensors in place.
                 md = copy.copy(metadata) if metadata is not None else AttentionMetadata()
                 md.extra = md.extra.copy()
                 md.joint_query = q[:, :0]
@@ -78,7 +77,7 @@ class SequencePlan(DecodePlan):
                 out = block.attn.attn(q, k, v, md).contiguous()
             else:
                 out = self.exchange(key, value)
-            if self.get_format(out) == 30:  # Dense NCDHW inherited from the 5-D receive buffer.
+            if self.get_format(out) == _NCDHW:
                 out = out.view(1, self.m, HEADS, HEAD_DIM).clone()
             self._check(out, (1, self.m, HEADS, HEAD_DIM))
             if self.mode == "split" or i + 1 == len(weights):

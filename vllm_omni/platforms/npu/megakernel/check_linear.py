@@ -22,7 +22,6 @@ def main():
     bf = LinearPlan(args.library, device)
     quant = LinearPlan(args.library, device, precision="w8a8")
     print(torch.npu.get_device_name(device.index), bf.cores, args.library.resolve(), flush=True)
-    # Cover a partial M tile, several N panels and more than 12 row groups.
     for m, k, n in [(5, 256, 256), (131, 512, 768), (395, 768, 2304), (5101, 256, 512), (513, 4096, 4096)]:
         x = torch.randn(m, k, dtype=torch.bfloat16, device=device)
         w = torch.randn(n, k, dtype=torch.bfloat16, device=device)
@@ -37,7 +36,6 @@ def main():
         packed = pack_zn(w8)
         fixed = quant(x8, packed, input_scale=xs, weight_scale=ws)
         dynamic = quant(x, packed, weight_scale=ws)
-        # FP64 represents the integer dot products exactly for these lengths.
         dot = x8.cpu().double() @ w8.cpu().double().T
         reference = (dot.float() * xs.cpu()[:, None] * ws.cpu()[None, :]).bfloat16()
         torch.testing.assert_close(fixed.cpu(), reference, rtol=0, atol=0)

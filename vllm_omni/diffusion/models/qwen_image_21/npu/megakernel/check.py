@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from . import BlockWeights, DecodePlan
+from . import BlockWeights, DecodePlan, DecodeStack
 
 
 def load_weights(root: Path, layer: int) -> BlockWeights:
@@ -76,8 +76,10 @@ def reference(x, weights, modulation, freqs, prefix_k, prefix_v):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("library", type=Path)
-    parser.add_argument("transformer", type=Path)
+    parser.add_argument("--library", type=Path, default=DecodeStack().library)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--transformer", type=Path)
+    source.add_argument("--synthetic", action="store_true")
     parser.add_argument("--layer", type=int, default=0)
     args = parser.parse_args()
     torch.manual_seed(42)
@@ -88,11 +90,19 @@ def main():
         torch.npu.get_device_name(0),
         flush=True,
     )
-    weights = load_weights(args.transformer, args.layer)
-    prepared = weights.pack()
 
     def rand(*shape):
         return torch.randn(shape, device="npu", dtype=torch.bfloat16)
+
+    if args.synthetic:
+        shapes = ((12288, 4096), (4096, 4096), (12288, 4096), (12288, 4096), (4096, 12288))
+        weights = BlockWeights(
+            *(rand(n, k) * k**-0.5 for n, k in shapes),
+            *(torch.ones(128, device="npu", dtype=torch.bfloat16) for _ in range(2)),
+        )
+    else:
+        weights = load_weights(args.transformer, args.layer)
+    prepared = weights.pack()
 
     cases = [
         (256, 256, 0),
@@ -121,7 +131,7 @@ def main():
         print(f"relative_l2={rel:.6g} cosine={cos:.7g} max_abs={(a - b).abs().max():.6g}", flush=True)
         if not a.isfinite().all() or not b.isfinite().all():
             raise FloatingPointError("non-finite block output")
-        if rel >= 0.01:
+        if not rel < 0.01:
             raise AssertionError("relative L2 error exceeds 1%")
         replay = plan(x, prepared, mod, k, v)
         torch.testing.assert_close(actual, replay, atol=0, rtol=0)

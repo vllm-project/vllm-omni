@@ -5,8 +5,6 @@
 #include "megakernel/sync.hpp"
 
 namespace omni::npu {
-// Symmetric W8A8. Accumulate in INT32, then apply the two FP32 scales
-// outside the K reduction. Block-scaled formats require a different MMAD.
 CATLASS_DEVICE void dequantize_rows(GM_ADDR acc, GM_ADDR xScale, GM_ADDR wScale, GM_ADDR y, uint32_t begin,
                                     uint32_t end, uint32_t n) {
     Arch::Resource<Arch::AtlasA2> mem;

@@ -92,6 +92,33 @@ This Atlas A2 build rejects `mxfp8`.
    [chunk, destination, QKV, local token, head, D]. Each rank keeps the
    prefix KV. The model controls the schedule and mask fallback.
 
+## Synchronization and buffer lifetime
+
+The host flushes torch-npu's task queue before a raw CANN submission.
+The single-device path synchronizes the stream first. The SP path uses
+the current raw stream getter when available, with stream synchronization
+as a fallback. A getter that skips waiting for the host queue could launch
+a consumer before PyTorch has submitted its producer.
+
+Inside the mixed launch, mode 0 joins all producers and mode 2 signals
+the paired consumers. A 384-row group covers three 128-row tiles, one
+complete swizzle band. Every core joins the barrier even on a short tail.
+GEMM keeps the next tile prefetched across each handoff. Gate and up
+projections alternate by group. Draining every 12 groups keeps the number
+of outstanding signals below the hardware limit of 15.
+
+Each Vector worker owns a row. Row operations reuse local storage after
+consumers finish, and FA can reuse the same unified buffer. Q/K preparation
+reduces each head as two 64-lane sums, combines them in FP32 and rounds
+intermediates to BF16 at the same points as the model. The RoPE tables
+use adjacent pairs and pre-expanded cosine and signed sine values.
+
+For Ulysses, enqueue independent head chunks before waiting for the first
+reader. Concatenate strided K/V views directly with the replicated prefix
+to avoid two intermediate copies. torch-npu may tag the result with its
+five-dimensional NCDHW format. Only that case needs a conversion before
+the four-dimensional BSND buffer can be passed to the projection kernel.
+
 ## Hardware selection
 
 CMake targets Atlas A2 (`dav-2201`). The runtime checks the SoC family and

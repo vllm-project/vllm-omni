@@ -4,8 +4,6 @@
 
 #include "megakernel/sync.hpp"
 namespace omni::npu {
-// One vector worker owns one row. Buffer slices are 4 * H bytes apart and are
-// dead before entering CATLASS FA, which uses the same UB.
 template <uint32_t H> struct RowOps {
     static_assert(H >= 128 && H % 128 == 0 && H <= 6144, "row must fit Atlas A2 UB");
     Catlass::Arch::Resource<Catlass::Arch::AtlasA2> mem;
@@ -31,7 +29,6 @@ template <uint32_t H> struct RowOps {
         AscendC::DataCopy(gm(ptr)[off], staging, n);
         fence();
     }
-    // Match the BF16 intermediate stores in the unfused model.
     CATLASS_DEVICE void round(F32 x, uint32_t n) {
         AscendC::Cast(staging, x, AscendC::RoundMode::CAST_RINT, n);
         fence();
@@ -94,7 +91,6 @@ CATLASS_DEVICE void add_residual(GM_ADDR x, GM_ADDR delta, GM_ADDR gate, GM_ADDR
         fence();
         r.store(y, i * H, r.a);
         if (scale) {
-            // Reuse the rounded residual in UB for the next LayerNorm.
             AscendC::Cast(r.a, r.staging, AscendC::RoundMode::CAST_NONE, H);
             fence();
             r.normalize(H, Center, eps);

@@ -4,8 +4,6 @@
 
 #include "megakernel/sync.hpp"
 
-// CATLASS 41bf90d exposes the device implementation in example 23. Adapt
-// its entry point to a device function so FA runs inside the same launch.
 #pragma push_macro("CATLASS_GLOBAL")
 #undef CATLASS_GLOBAL
 #define CATLASS_GLOBAL CATLASS_DEVICE
@@ -13,8 +11,6 @@
 #pragma pop_macro("CATLASS_GLOBAL")
 
 namespace omni::npu {
-// One batch, BSND, equal Q/KV heads, contiguous 128-token pages.
-// The example's BF16 kernel and workspace tiling specialize head_dim=128.
 constexpr uint64_t kFAUnit = kMaxCores * WORKSPACE_BLOCK_SIZE_DB * 3ULL;
 struct AttentionMeta {
     FATilingData fa;

@@ -56,7 +56,6 @@ def compare(library, block, inputs, *, label, warmup=5, rounds=8, iterations=10)
     def omni():
         return block(**inputs)
 
-    # Use the model's own tables for both paths. Construct plans outside all timed regions.
     expected = omni()
     plan = DecodePlan(library, inputs["freqs"], k.shape[1])
 
@@ -134,7 +133,6 @@ def sweep(args):
     ):
         dst.copy_(src)
         if args.omni_layout == "nz" and dst.ndim == 2:
-            # Match the eligible QwenImage21Transformer2DModel.load_weights path.
             dst.data = torch_npu.npu_format_cast(dst.data, 29)
             if int(torch_npu.get_npu_format(dst)) != 29:
                 raise RuntimeError("NZ unavailable on this runtime")

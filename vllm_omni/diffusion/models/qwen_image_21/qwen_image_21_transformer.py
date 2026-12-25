@@ -53,7 +53,10 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwis
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
-from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
+from vllm_omni.diffusion.models.qwen_image_21.decode_graph import (
+    QwenImage21DecodeGraphManager,
+    _dynamic_lora_wrappers_present,
+)
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
@@ -1773,7 +1776,11 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         catlass_mode = None
         if is_decode and catlass is not None and not self._cache_dit_wrapped_blocks():
             catlass_mode = catlass.select(
-                self.parallel_config, joint_hidden_states, attn_metadata, kv_cache[0][cache_branch]["key"].shape[1]
+                self.parallel_config,
+                joint_hidden_states,
+                attn_metadata,
+                kv_cache[0][cache_branch]["key"].shape[1],
+                has_lora=_dynamic_lora_wrappers_present(self),
             )
         prepared_modulation = None
         pointwise_validated = False
@@ -1826,9 +1833,6 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             )
         else:
             for block in self.transformer_blocks:
-                # Every block receives the full per-layer list and selects its own layer.
-                # This is also what the cache-dit block wrapper hands to all real blocks
-                # when it collapses `transformer_blocks` into one cached unit.
                 joint_hidden_states = block(
                     hidden_states=joint_hidden_states,
                     modulation=modulation,

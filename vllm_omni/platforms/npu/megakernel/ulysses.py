@@ -44,8 +44,6 @@ class UlyssesExchange:
         ):
             raise ValueError("expected matching BF16 prefix KV [1,P,heads,D] on the send device")
 
-        # Enqueue the next independent head group before consuming the first.
-        # Work.wait inserts a stream dependency at the first actual reader.
         incoming = [self._exchange(dst, src) for dst, src in zip(self.recv, self.send, strict=True)]
         outgoing = []
         for i, work in enumerate(incoming):
@@ -54,8 +52,6 @@ class UlyssesExchange:
             q = q.reshape(1, -1, self.heads, self.dim)
             first = self.start + i * self.heads
             last = first + self.heads
-            # Concatenate the per-source views directly with the prefix.
-            # Reshaping the strided K/V slices first would copy both tensors.
             k = torch.cat((key[0, :, first:last], *k.unbind(0)), dim=0).unsqueeze(0)
             v = torch.cat((value[0, :, first:last], *v.unbind(0)), dim=0).unsqueeze(0)
             result = torch_npu.npu_fusion_attention(

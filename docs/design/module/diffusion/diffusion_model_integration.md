@@ -194,12 +194,14 @@ tracing. Errors from the operator propagate.
 
 ## Qwen-Image-2.1 decode on Ascend
 
-The [optional CATLASS build](../../getting_started/installation/npu.md)
+The [optional CATLASS build](../../../getting_started/installation/npu.md)
 provides a BF16 block library. Workers also opt in through
 `extras["qwen_image_21_megakernel"]`. Prefill populates the same per-layer
 prefix KV cache as regular execution. Only eligible eager decode bypasses
-the block loop. The model owns packed projection weights and drops them on
-weight reload or sleep. Request geometry owns RoPE, metadata and workspace.
+the block loop. The regular path passes the entire layer cache list to each
+block so a Cache-DiT wrapper can drive the stack. The model drops packed
+projection weights on reload, sleep or detection of dynamic LoRA wrappers.
+Request geometry owns RoPE, metadata and workspace.
 Sequence-parallel ranks check library and hardware availability together
 before selecting a communication schedule.
 

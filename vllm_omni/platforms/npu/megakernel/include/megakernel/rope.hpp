@@ -4,8 +4,6 @@
 
 #include "megakernel/vector.hpp"
 namespace omni::npu {
-// Adjacent pairs, pre-expanded cos/signed sin. Two fixed 32-entry
-// gather tables cover the largest supported head count.
 template <uint32_t Heads> inline void plan_rope(uint32_t *indices) {
     constexpr uint32_t H = Heads * 128;
     for (uint32_t i = 0; i < H; ++i)
@@ -15,8 +13,6 @@ template <uint32_t Heads> inline void plan_rope(uint32_t *indices) {
         indices[H + 32 + i] = (i * 2 + 1) * sizeof(float);
     }
 }
-// Either BSND or a ready-to-send [chunk, peer, QKV, token, head, D]
-// buffer. Source heads are contiguous within each peer, then each chunk.
 template <uint32_t H>
 CATLASS_DEVICE void write_heads(AscendC::LocalTensor<BF> src, GM_ADDR dst, GM_ADDR send, uint32_t token,
                                 uint32_t side, uint32_t m, uint32_t peers, uint32_t chunks) {
@@ -33,8 +29,6 @@ CATLASS_DEVICE void write_heads(AscendC::LocalTensor<BF> src, GM_ADDR dst, GM_AD
     fence();
 }
 
-// Index tables are copied from the plan once per row group. Each 128-element
-// head is reduced as two 64-lane sums and the pair is added in FP32.
 template <uint32_t Heads>
 CATLASS_DEVICE void prepare_qkv(GM_ADDR packed, GM_ADDR normQ, GM_ADDR normK, GM_ADDR rope, GM_ADDR prefixK,
                                 GM_ADDR prefixV, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR indices,
@@ -72,7 +66,6 @@ CATLASS_DEVICE void prepare_qkv(GM_ADDR packed, GM_ADDR normQ, GM_ADDR normK, GM
         fence();
         for (uint32_t t = 0; t < 2; ++t) {
             r.load(r.b, t ? normK : normQ, 0, D);
-            // One contiguous transfer per token and Q/K side, independent heads.
             r.load(r.a, packed, base + t * H);
             AscendC::Mul(r.tmp, r.a, r.a, H);
             fence();
@@ -92,7 +85,6 @@ CATLASS_DEVICE void prepare_qkv(GM_ADDR packed, GM_ADDR normQ, GM_ADDR normK, GM
             AscendC::Sqrt(r.scalar, r.scalar, Heads);
 
             fence();
-            // Keep the scalar reciprocal to reproduce the original BF16 rounding.
             for (uint32_t e = 0; e < Heads; ++e)
                 r.scalar.SetValue(e, 1.f / r.scalar.GetValue(e));
 

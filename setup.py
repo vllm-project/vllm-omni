@@ -18,8 +18,6 @@ from pathlib import Path
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
-# Each entry points at one leaf CMake project. Shared device functions are
-# instantiated by the block that uses them. No standalone ops are built here.
 _MEGAKERNELS = {
     "qwen_image_21:bf16": "vllm_omni.diffusion.models.qwen_image_21.npu.megakernel.bf16.libqwen21_block",
 }

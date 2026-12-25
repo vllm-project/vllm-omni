@@ -49,7 +49,6 @@ def test_launch_abi(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(("dtype", "lanes"), [(torch.bfloat16, 16), (torch.int8, 32)])
 def test_zn_panels(dtype, lanes):
-    # Deliberately noncontiguous. Distinguish K from N and use more than one panel.
     w = (torch.arange(64 * 48).reshape(48, 64) % 127).to(dtype).T
     packed = pack_zn(w)
     assert packed.shape == (64 // lanes, 48, lanes)
@@ -106,6 +105,9 @@ def test_model_routing_preserves_unsupported_paths(monkeypatch):
     x.dtype = torch.bfloat16
     assert stack.select(parallel, x, object(), 41) is None
     assert stack.select(parallel, x, None, 41) == "single"
+    stack.weights = [object()]
+    assert stack.select(parallel, x, None, 41, has_lora=True) is None
+    assert stack.weights is None
     sp = SimpleNamespace(sequence_parallel_size=2, ulysses_degree=2, ring_degree=1, ulysses_mode="strict")
     assert stack.select(sp, x, None, 41) == "packed"
     x.shape = (1, 2048, 4096)

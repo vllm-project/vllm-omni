@@ -42,7 +42,6 @@ def supports_launch(library: str | Path, name: str, cores: int | None) -> bool:
     try:
         lib = _load_library(Path(library).resolve(strict=True))
     except OSError as exc:
-        # Keep this rank in the availability collective if its local install differs.
         warnings.warn(f"Disabling {name}, failed to load {library}: {exc}", RuntimeWarning, stacklevel=2)
         return False
     return hasattr(lib, name + "_v2") or (cores == 24 and hasattr(lib, name))
@@ -102,7 +101,6 @@ class MegaKernelPlan:
             or tensor.dtype != dtype
             or not tensor.is_contiguous()
             or tensor.data_ptr() % 32
-            # 4-D BSND receives the plain NCHW tag (0) on torch-npu.
             or self.get_format(tensor) not in ((0, 2) if len(shape) == 4 else (2,))
         ):
             raise ValueError(
@@ -113,8 +111,6 @@ class MegaKernelPlan:
     def _submit(self, binding, dims, tensors, *, synchronize=False) -> None:
         launch, grid = binding
         args = (ctypes.c_void_p * len(tensors))(*(t.data_ptr() if t is not None else None for t in tensors))
-        # Raw launches bypass the host task queue. Flush prior producers
-        # before handing their addresses to CANN. Never use the NoWait API.
         if synchronize or self._raw_stream is None:
             self.stream.synchronize()
             stream = self.stream.npu_stream

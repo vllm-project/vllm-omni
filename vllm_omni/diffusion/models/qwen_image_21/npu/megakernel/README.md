@@ -22,7 +22,14 @@ from `vllm_omni/diffusion/models/qwen_image_21/npu`.
 ```bash
 cmake -S megakernel/bf16 -B build -DCATLASS_ROOT=/path/to/catlass -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
-python -m megakernel.check build/libqwen21_block.so /path/to/Qwen-Image-2.1-Turbo/transformer
+python -m megakernel.check --library build/libqwen21_block.so --transformer /path/to/Qwen-Image-2.1-Turbo/transformer
+```
+
+After installing the optional target, test its packaged library with
+synthetic weights and inputs (seed 42) from any directory.
+
+```bash
+python -m vllm_omni.diffusion.models.qwen_image_21.npu.megakernel.check --synthetic
 ```
 
 The same library handles single-device and sequence-parallel calls. Its
@@ -115,7 +122,8 @@ Use the default attention configuration. Missing libraries, unsupported
 hardware and incompatible configurations keep the normal model path.
 Use a static, unquantized BF16 model, batch 1, TP1, no offload, LoRA,
 HSDP, cache acceleration or graph capture. The model retains the packed
-weights after first decode and invalidates them on weight reload or sleep.
+weights after first decode and invalidates them on weight reload, sleep
+or detection of a dynamically wrapped LoRA layer.
 Do not update weights in place during inference. Budget an extra 13 GiB per
 rank for 32 layers. Request geometry owns the stream-specific scratch and
 RoPE. Prefill still computes the prefix KV with the original projections.
@@ -138,6 +146,9 @@ and MLP. Both paths use the same device functions as single-card decode.
 
 The count excludes attention, layout operations and communication. The
 bridge writes the rounded residual and reuses it in UB for the next norm.
+The output projection and MLP use the outgoing layer's weights. The next
+QKV projection and Q/K norms use the incoming layer's weights. Separate
+attention metadata protects the caller's joint tensors from in-place slicing.
 The packed send layout is `[chunk, destination, QKV, token, head, 128]`.
 Each peer adds only its own slice of the replicated prefix to K/V. The
 second exchange can run during the first FA, and the first reverse exchange
