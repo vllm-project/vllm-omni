@@ -398,7 +398,10 @@ def test_duplex_verification_skips_only_the_already_published_seed():
             assert torch.equal(resumed.embed.decode, _embed(13))
         tokens.extend(delta)
         output = _output(span)
-        output.update(meta={"decode_span": True, "committed_token_count": len(span)}, ids={"output": span})
+        output.update(
+            meta={"decode_span": True, "committed_token_count": len(span), "has_seed_row": len(span) > len(delta)},
+            ids={"output": span},
+        )
         req = _request(tokens, history=False)
         req.sampled_token_ids = delta
         payload = manager.process(output, req)

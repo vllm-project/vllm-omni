@@ -710,9 +710,9 @@ def thinker2talker_async_chunk(
             thinker_emb = thinker_emb[: len(expected)]
         else:
             stream = transfer_manager.request_payload.get(request_id)
-            # Only the first decode repeats the seed. Keep the sampled-stream
-            # marker so a later recompute emits its sample, not replayed rows.
-            if chunk_id == 1 and isinstance(stream, dict) and stream.get(_SAMPLED_TEXT_STREAM):
+            # A split replay can start at the prompt boundary on any chunk.
+            # Drop only a seed already delivered with the Talker prompt.
+            if payload_meta.get("has_seed_row") and isinstance(stream, dict) and stream.get(_SAMPLED_TEXT_STREAM):
                 committed_ids = committed_ids[1:]
                 thinker_emb = thinker_emb[1:]
             # The scheduler or native worker ledger can end a verifier span

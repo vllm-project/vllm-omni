@@ -126,6 +126,10 @@ def finalize_speculative_payload(multimodal_outputs: dict | None) -> dict | None
         valid = (tokens >= 0) & (tokens < stage["vocab_size"])
         tokens = tokens[valid].tolist()
         meta = {"decode_span": True, "committed_token_count": len(tokens)}
+        if stage.get("early_sample"):
+            # The leading slot is reserved for the prompt-boundary seed.
+            # Recompute can cross this boundary more than once.
+            meta["has_seed_row"] = bool(valid[0])
         if stage["consumed_input_span"]:
             meta["consumed_input_span"] = True
         payloads[idx] = {

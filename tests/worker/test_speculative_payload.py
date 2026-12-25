@@ -697,8 +697,8 @@ def test_consumed_input_span_rejects_wrong_token_identity():
         thinker2talker_async_chunk(manager, payload, request, new_token_ids=[12])
 
 
-@pytest.mark.parametrize("recompute", [False, True])
-def test_ngram_gpu_ragged_turn_delivers_every_committed_token(recompute):
+@pytest.mark.parametrize("recompute", [None, "full", "split"])
+def test_ragged_turn_delivers_every_committed_token(recompute):
     """Draft-free spans with ragged acceptance reach the Talker in order (#5348)."""
     manager = SimpleNamespace(
         put_req_chunk={"r1": 0},
@@ -724,7 +724,9 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token(recompute):
         # Replay the prompt before the first decode, then preempt again
         # after the seed has been consumed. Only the resumed sample is new.
         steps[2:3] = [((1, 2, 3, 11, 12, 13), [14]), ((14, 15, 94, 95), [15, 16])]
-        steps.insert(1, ((1, 2), []))
+        if recompute == "split":
+            steps[2:3] = [((1, 2, 3), []), ((11, 12, 13), [14])]
+        steps.insert(1, ((1, 2, 3), []))
     history, position, spoken = [], 0, []
     finishes = []
     for i, (inputs, delta) in enumerate(steps):
@@ -734,7 +736,7 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token(recompute):
         finished = i == len(steps) - 1
         mm = finalize_speculative_payload(
             _prepare(
-                early_sample=recompute,
+                early_sample=bool(recompute),
                 inputs=inputs,
                 samples=(tuple(delta + [-1] * (4 - len(delta))),),
                 positions=tuple(range(position, position + len(inputs))),
@@ -757,7 +759,7 @@ def test_ngram_gpu_ragged_turn_delivers_every_committed_token(recompute):
             num_computed_tokens=position + len(inputs),
         )
         chunk = thinker2talker_async_chunk(manager, payload, request, is_finished=finished, new_token_ids=delta)
-        position = 3 + len(history) - 1
+        position = 3 + len(history) - 1 if delta else position + len(inputs)
         if chunk is None:
             assert not delta or (i == 0 and not recompute)
             continue
