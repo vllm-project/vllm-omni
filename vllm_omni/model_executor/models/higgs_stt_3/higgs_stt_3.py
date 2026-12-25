@@ -381,6 +381,25 @@ class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingIn
         data["input_features"] = fe_out["input_features"]
         data["feature_attention_mask"] = fe_out["attention_mask"]
         data["audio_num_chunks"] = torch.tensor(audio_num_chunks, dtype=torch.int32)
+
+        # Precompute exact per-audio token counts from the feature attention mask
+        # so ``_get_prompt_updates`` works on multimodal processor cache hits when
+        # ``mm_items`` only contains cache-miss items.
+        mel_lengths = fe_out["attention_mask"].sum(dim=-1).tolist()
+        audio_num_tokens: list[int] = []
+        offset = 0
+        for n_chunks in audio_num_chunks:
+            n_toks = sum(
+                get_audio_output_length(
+                    int(m_len),
+                    projector_type=cfg.projector_type,
+                    projector_temporal_downsample=cfg.projector_temporal_downsample,
+                )
+                for m_len in mel_lengths[offset : offset + n_chunks]
+            )
+            audio_num_tokens.append(n_toks)
+            offset += n_chunks
+        data["audio_num_tokens"] = torch.tensor(audio_num_tokens, dtype=torch.int64)
         return BatchFeature(data=data)
 
     def _get_mm_fields_config(
@@ -395,10 +414,12 @@ class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingIn
                 "input_features": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
                 "feature_attention_mask": MultiModalFieldConfig.flat_from_sizes("audio", chunk_counts),
                 "audio_num_chunks": MultiModalFieldConfig.batched("audio"),
+                "audio_num_tokens": MultiModalFieldConfig.batched("audio"),
             }
         return {
             "input_features": MultiModalFieldConfig.batched("audio"),
             "feature_attention_mask": MultiModalFieldConfig.batched("audio"),
+            "audio_num_tokens": MultiModalFieldConfig.batched("audio"),
         }
 
     def _get_prompt_updates(
@@ -409,22 +430,27 @@ class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingIn
     ) -> Sequence[PromptUpdate]:
         cfg = self.info.get_hf_config()
         audio_token_id = cfg.audio_in_token_idx
-        audio_items = mm_items.get_items("audio", AudioProcessorItems)
-        fe = self.info.get_feature_extractor()
-        chunk_sec = float(getattr(cfg, "chunk_size_seconds", 4.0))
+        out_mm_data = out_mm_kwargs.get_data()
+        num_tokens_tensor = out_mm_data.get("audio_num_tokens")
 
         def get_replacement(item_idx: int) -> PromptUpdateDetails[list[int]]:
-            audio = audio_items.get(item_idx)
-            audio_np = np.asarray(audio[0] if isinstance(audio, tuple) else audio, dtype=np.float32)
-            chunks = split_audio_chunks(audio_np, sampling_rate=16000, chunk_size_seconds=chunk_sec)
-            n_tokens = sum(
-                get_audio_output_length(
-                    max(1, len(c) // fe.hop_length),
-                    projector_type=cfg.projector_type,
-                    projector_temporal_downsample=cfg.projector_temporal_downsample,
+            if num_tokens_tensor is not None:
+                n_tokens = int(num_tokens_tensor[item_idx])
+            else:
+                audio_items = mm_items.get_items("audio", AudioProcessorItems)
+                fe = self.info.get_feature_extractor()
+                chunk_sec = float(getattr(cfg, "chunk_size_seconds", 4.0))
+                audio = audio_items.get(item_idx)
+                audio_np = np.asarray(audio[0] if isinstance(audio, tuple) else audio, dtype=np.float32)
+                chunks = split_audio_chunks(audio_np, sampling_rate=16000, chunk_size_seconds=chunk_sec)
+                n_tokens = sum(
+                    get_audio_output_length(
+                        max(1, len(c) // fe.hop_length),
+                        projector_type=cfg.projector_type,
+                        projector_temporal_downsample=cfg.projector_temporal_downsample,
+                    )
+                    for c in chunks
                 )
-                for c in chunks
-            )
             return PromptUpdateDetails.select_token_id([audio_token_id] * n_tokens, embed_token_id=audio_token_id)
 
         return [
