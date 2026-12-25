@@ -183,7 +183,7 @@ def _quack_fp8_scaled_mm(
             # frames, including the failed GEMM's input and output tensors.
             logger.warning_once("Quack FP8 GEMM failed (%s); using FlashInfer.", str(exc))
 
-    # Use the same fallback as FlashInferFP8ScaledMMLinearKernel, without
+    # Use the same fallback as FlashInferFp8LinearKernel, without
     # passing its Python instance through the custom-op schema. Unpopulated
     # scales also take this path: FlashInfer tolerates the profiling sentinel.
     from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
@@ -205,13 +205,11 @@ def install_quack_fp8_patch() -> None:
     if _load_quack() is None:
         return
     try:
-        from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-            FlashInferFP8ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.fp8.flashinfer import FlashInferFp8LinearKernel
     except ImportError:
         return
 
-    original = FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm
+    original = FlashInferFp8LinearKernel.apply_scaled_mm
     if getattr(original, "_omni_quack_patched", False):
         return
 
@@ -219,7 +217,7 @@ def install_quack_fp8_patch() -> None:
         return _quack_fp8_scaled_mm(A, B, As, Bs, out_dtype, bias).view(*output_shape)
 
     apply_scaled_mm._omni_quack_patched = True
-    FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = apply_scaled_mm
+    FlashInferFp8LinearKernel.apply_scaled_mm = apply_scaled_mm
     logger.info("Patched FlashInfer FP8 ScaledMM to use quack fused-bias GEMM.")
 
 
