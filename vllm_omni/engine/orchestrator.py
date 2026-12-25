@@ -3437,6 +3437,53 @@ class OrchestratorBase:
                 operation="inter-stage forward",
             )
 
+    async def _end_without_next_stage(
+        self,
+        req_id: str,
+        src_stage_id: int,
+        output: Any,
+        req_state: OrchestratorRequestState,
+        *,
+        skip_generation: bool,
+    ) -> RequestOutput:
+        final_stage_id = req_state.final_stage_id
+        final_output_type = self.stage_metadata[final_stage_id].final_output_type
+        terminal_output = _build_terminal_empty_output(
+            req_id,
+            final_output_type=final_output_type,
+            audio_sample_rate=self.stage_pools[final_stage_id]._infer_audio_sample_rate(),
+        )
+        if not skip_generation:
+            return terminal_output
+        completion = terminal_output.outputs[0]
+        if final_output_type == "audio":
+            completion.multimodal_output["skip_generation"] = True
+        if req_state.yield_stage_output is output:
+            completion.text = output.outputs[0].text
+        for stage_id in sorted(req_state.final_output_stage_ids):
+            if (
+                not src_stage_id < stage_id < final_stage_id
+                or self.stage_metadata[stage_id].final_output_type != "audio"
+            ):
+                continue
+            audio_output = _build_terminal_empty_output(
+                req_id,
+                final_output_type="audio",
+                audio_sample_rate=self.stage_pools[stage_id]._infer_audio_sample_rate(),
+            )
+            audio_output.outputs[0].multimodal_output["skip_generation"] = True
+            await self.output_async_queue.put(
+                OutputMessage(
+                    request_id=req_id,
+                    stage_id=stage_id,
+                    replica_id=0,
+                    engine_outputs=audio_output,
+                    metrics=None,
+                    finished=False,
+                )
+            )
+        return terminal_output
+
     async def _forward_to_next_stage_unguarded(
         self,
         req_id: str,
@@ -3680,13 +3727,21 @@ class OrchestratorBase:
         if callable(decode):
             req_state.streaming.source_token_decoder = decode
 
+        skip_generation = (
+            getattr(next_metadata.custom_process_input_func, "_skip_when_source_has_one_token", False)
+            and len(output.outputs[0].cumulative_token_ids) <= 1
+        )
         try:
-            next_inputs = StageEngineCoreClientBase.process_engine_inputs(
-                next_metadata,
-                next_pool.stage_vllm_config,
-                source_outputs,
-                req_state.prompt,
-                streaming_context=req_state.streaming,
+            next_inputs = (
+                []
+                if skip_generation
+                else StageEngineCoreClientBase.process_engine_inputs(
+                    next_metadata,
+                    next_pool.stage_vllm_config,
+                    source_outputs,
+                    req_state.prompt,
+                    streaming_context=req_state.streaming,
+                )
             )
         except OmniClientError as exc:
             await self._fail_request_client_error(
@@ -3724,41 +3779,10 @@ class OrchestratorBase:
             # async-chunk may have prewarmed stages past this one; they will
             # never receive input, so abort them instead of waiting for timeout.
             prewarmed_downstream = any(stage > src_stage_id for stage in req_state.stage_submit_ts)
-            final_pool = self.stage_pools[final_stage_id]
             final_output_type = self.stage_metadata[final_stage_id].final_output_type
-            terminal_output = _build_terminal_empty_output(
-                req_id,
-                final_output_type=final_output_type,
-                audio_sample_rate=final_pool._infer_audio_sample_rate(),
+            terminal_output = await self._end_without_next_stage(
+                req_id, src_stage_id, output, req_state, skip_generation=skip_generation
             )
-            if getattr(output, "skip_generation", False) is True:
-                completion = terminal_output.outputs[0]
-                if final_output_type == "audio":
-                    completion.multimodal_output["skip_generation"] = True
-                if req_state.yield_stage_output is output:
-                    completion.text = output.outputs[0].text
-                for stage_id in sorted(req_state.final_output_stage_ids):
-                    if (
-                        not src_stage_id < stage_id < final_stage_id
-                        or self.stage_metadata[stage_id].final_output_type != "audio"
-                    ):
-                        continue
-                    audio_output = _build_terminal_empty_output(
-                        req_id,
-                        final_output_type="audio",
-                        audio_sample_rate=self.stage_pools[stage_id]._infer_audio_sample_rate(),
-                    )
-                    audio_output.outputs[0].multimodal_output["skip_generation"] = True
-                    await self.output_async_queue.put(
-                        OutputMessage(
-                            request_id=req_id,
-                            stage_id=stage_id,
-                            replica_id=0,
-                            engine_outputs=audio_output,
-                            metrics=None,
-                            finished=False,
-                        )
-                    )
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
             logger.info(
                 "[Orchestrator] req=%s stage-%s produced no terminal inputs for stage-%s; "

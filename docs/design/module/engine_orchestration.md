@@ -155,14 +155,18 @@ frontend state even if the abort attempt times out. See the
 
 A next-stage input function can return no input for a finished source output.
 The orchestrator then submits no further stage and ends the request with an
-empty terminal output. Qwen2.5-Omni's
-[`thinker2talker_token_only`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/model_executor/stage_input_processors/qwen2_5_omni.py)
-does this for a Thinker reply of at most one token, which has no hidden-state row
-for the Talker. The count covers the tokens the output processor has seen, up to a
-stop string and including an end-of-sequence token.
+empty terminal output.
 
-It also sets `skip_generation` on the source output, and the orchestrator copies the
-flag to a terminal audio output. Chat reads the same flag when a payload with
+A function whose stage can't run on a source reply of at most one token declares
+`_skip_when_source_has_one_token = True`. For such a reply the orchestrator doesn't call
+the function, and ends the request the same way. Qwen2.5-Omni's
+[`thinker2talker_token_only`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/model_executor/stage_input_processors/qwen2_5_omni.py)
+declares it, because a one-token Thinker reply has no hidden-state row for the Talker.
+The count covers the tokens the output processor has seen, up to a stop string and
+including an end-of-sequence token.
+
+For a skipped reply, the orchestrator also sets the `skip_generation` flag on a terminal
+audio output. Chat reads the same flag when a payload with
 `meta.skip_generation` ends the audio stages. Non-streaming chat then returns the text,
 even an empty string, with a null `audio`. A request for `["audio"]` alone has no text to
 return and gets an error. So does an empty audio output without the flag, for example
@@ -178,7 +182,7 @@ the same reply as without the aligner. If the request asked for audio, the
 otherwise the stream has no audio chunk.
 
 Chat needs a next-stage replica to be attached, even one reported `DOWN`:
-`_forward_to_next_stage_unguarded` checks that before it calls the input function and
+`_forward_to_next_stage_unguarded` checks that before it decides to skip and
 fails the request when there is none. A `/v1/run` call that yields here isn't checked.
 Passing this check doesn't mean that the request can't fail for another reason.
 

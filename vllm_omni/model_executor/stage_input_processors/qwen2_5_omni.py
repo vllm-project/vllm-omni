@@ -183,9 +183,6 @@ def thinker2talker_token_only(
     }
 
     for i, thinker_output in enumerate(thinker_outputs):
-        if len(thinker_output.outputs[0].cumulative_token_ids) <= 1:
-            setattr(thinker_output, "skip_generation", True)
-            continue
         prompt_token_ids = thinker_output.prompt_token_ids
         talker_inputs.append(
             OmniTokensPrompt(
@@ -204,6 +201,9 @@ def thinker2talker_token_only(
         )
 
     return talker_inputs
+
+
+setattr(thinker2talker_token_only, "_skip_when_source_has_one_token", True)
 
 
 def thinker2talker_full_payload(
