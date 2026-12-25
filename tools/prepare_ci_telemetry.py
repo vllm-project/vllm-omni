@@ -76,6 +76,12 @@ def check_runtime() -> None:
     if any(sum(str(req) == str(limit) for req in actual_requires) != 1 for limit in limits.values()):
         raise RuntimeError("LMCache metadata differs from the pinned target exceptions")
     waived: set[str] = set()
+    base_waived: set[str] = set()
+    has_nixl_cu13 = any(
+        canonicalize_name(dist.metadata["Name"]) == "nixl-cu13"
+        for dist in metadata.distributions()
+        if dist.metadata["Name"]
+    )
     for line in (result.stdout + result.stderr).splitlines():
         match = re.fullmatch(r"The package `lmcache` requires `([^`]+)`, but `([^`]+)` is installed", line)
         if match:
@@ -84,6 +90,18 @@ def check_runtime() -> None:
             if name in limits and str(req) == str(limits[name]) and match[2] == expected[name]:
                 waived.add(name)
                 continue
+        if re.fullmatch(
+            r"The package `torch` requires `nvidia-nccl-cu13==2\.30\.7 ; sys_platform == 'linux'`, "
+            r"but `2\.32\.3` is installed",
+            line,
+        ):
+            base_waived.add("torch-nccl")
+            continue
+        if has_nixl_cu13 and re.fullmatch(
+            r"The package `nixl` requires `nixl-cu12==[^`]+`, but it's not installed", line
+        ):
+            base_waived.add("nixl-cu12")
+            continue
         if re.fullmatch(r"The package `lmcache` requires Python `[^`]+`, but `\S+` is installed", line):
             continue
         if re.fullmatch(
@@ -93,7 +111,10 @@ def check_runtime() -> None:
         raise RuntimeError(f"Unexpected pip check output: {line}")
     if waived != set(limits):
         raise RuntimeError(f"pip check waived {sorted(waived)}, expected {sorted(limits)}")
-    print("WAIVED: LMCache 0.5.6 telemetry/numpy bounds on Python 3.14; all other pip checks remain strict")
+    print(
+        f"WAIVED: LMCache 0.5.6 bounds ({sorted(waived)}) and v0.36.0 base overrides ({sorted(base_waived)}); "
+        "all other pip checks remain strict"
+    )
 
 
 if __name__ == "__main__":
