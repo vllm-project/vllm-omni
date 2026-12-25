@@ -374,6 +374,7 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     engine.step.side_effect = RuntimeError("scheduler crash")
     with pytest.raises(RuntimeError, match="scheduler crash"):
         run_encoder_step(engine, model, [work])
+    engine.abort_requests.assert_called_once_with([work.key])
     assert not model.pending and not model.pending_by_key
     assert work.result.done() and work.result.result() == (False, "Encoder step failed")
 
@@ -400,6 +401,22 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     assert bad_work.result.result() == (False, "AssertionError")
     assert slot.sent.record.call_count == slot.received.wait.call_count == 2
     model.discard_state.assert_called_with(bad_work)
+
+    # A failing add_request isolates only that work item instead of crashing the step loop.
+    bad_add = EncoderWork("dense", [])
+    good_add = EncoderWork("dense", [])
+    model.prepare_request = lambda w, index, budget: w.request(index, "image", 1, budget)
+    engine.add_request.side_effect = [ValueError("invalid request"), None]
+
+    def finish_good():
+        good_add.descriptor = (good_add.key, "layout", [1])
+        item = SimpleNamespace(finished=True, request_id=good_add.key, ec_transfer_params={good_add.key: {}})
+        return {0: SimpleNamespace(outputs=[item])}, True
+
+    engine.step.side_effect = finish_good
+    run_encoder_step(engine, model, [bad_add, good_add])
+    assert bad_add.result.result() == (False, "invalid request")
+    assert good_add.result.result() == (True, good_add.descriptor)
 
 
 def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args(monkeypatch):

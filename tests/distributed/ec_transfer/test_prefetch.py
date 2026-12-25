@@ -281,7 +281,8 @@ def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, l
 
     prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=16)
     try:
-        prefetcher.prefetch_request(_request("first", _mm_feature("uuid")))
+        first_feat = _mm_feature("uuid")
+        prefetcher.prefetch_request(_request("first", first_feat))
         assert started.wait(timeout=5)
         second = _request("second", _mm_feature("uuid", modality, length))
         prefetcher.prefetch_request(second)
@@ -292,6 +293,10 @@ def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, l
         cache.add_request("second", second.mm_features)
         prefetcher.claim_scheduled({"second": [0]}, cache)
         assert "uuid" not in cache.encoder_outputs
+        # Incompatible claim must leave the original request's prefetched result intact.
+        cache.add_request("first", [first_feat])
+        prefetcher.claim_scheduled({"first": [0]}, cache)
+        torch.testing.assert_close(cache.encoder_outputs["uuid"], torch.ones(4, 2))
     finally:
         release.set()
         prefetcher.close()
@@ -574,4 +579,62 @@ def test_prefetch_skips_shm_handle_until_resolved(monkeypatch):
         prefetcher._executor.submit(lambda: None).result(timeout=5)
         encode.assert_called_once()
     finally:
+        prefetcher.close()
+
+
+def test_prefetch_incompatible_claim_does_not_cancel_queued_entry(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+
+    def encode(modality, kwargs, tokens):
+        val = float(kwargs["pixel_values"].reshape(-1)[0])
+        if val == 1.0:
+            started.set()
+            assert release.wait(timeout=5)
+        return [torch.full((tokens, 2), val)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4, max_retained_tokens=16)
+    try:
+        prefetcher.prefetch_request(_request("blocker", _mm_feature("blk", length=4, value=1.0)))
+        assert started.wait(timeout=5)
+        queued_feat = _mm_feature("shared", modality="image", length=4, value=2.0)
+        prefetcher.prefetch_request(_request("first", queued_feat))
+        incompatible = _request("second", _mm_feature("shared", modality="audio", length=4, value=3.0))
+        cache = EncoderCache()
+        cache.add_request("second", incompatible.mm_features)
+        # Claiming with an incompatible modality while "shared" is still queued must not cancel it.
+        prefetcher.claim_scheduled({"second": [0]}, cache)
+        assert "shared" in prefetcher._entries and not prefetcher._entries["shared"].future.cancelled()
+        release.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        cache.add_request("first", [queued_feat])
+        prefetcher.claim_scheduled({"first": [0]}, cache)
+        torch.testing.assert_close(cache.encoder_outputs["shared"], torch.full((4, 2), 2.0))
+    finally:
+        release.set()
+        prefetcher.close()
+
+
+def test_prefetch_make_room_keeps_completed_entries_when_in_flight_prevents_fit(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+
+    def encode(modality, kwargs, tokens):
+        if tokens == 6:
+            started.set()
+            assert release.wait(timeout=5)
+        return [torch.ones(tokens, 2)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=8)
+    try:
+        prefetcher.prefetch_request(_request("r1", _mm_feature("done", length=2)))
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        prefetcher.prefetch_request(_request("r2", _mm_feature("busy", length=6)))
+        assert started.wait(timeout=5)
+        # Evicting "done" (2 tokens) would still leave "busy" (6 tokens), so 4 tokens cannot fit.
+        prefetcher.prefetch_request(_request("r3", _mm_feature("cant_fit", length=4)))
+        assert set(prefetcher._entries) == {"done", "busy"}
+        assert prefetcher._retained_tokens == 8
+    finally:
+        release.set()
         prefetcher.close()

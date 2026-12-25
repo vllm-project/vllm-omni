@@ -66,8 +66,9 @@ Stage 0 supports two ways to place a native encoder engine on a CUDA host.
 - [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
   sets `additional_config.duplex_encoder_config` to an object. The single-rank
   Thinker launches one E process on its own GPU, passes the checkpoint and
-  dtype, then verifies the device UUID. E inherits Stage 0's `enforce_eager`
-  and audio and vision CUDA graph settings. Streaming audio graph batch
+  dtype, then verifies the device UUID. For MiniCPM-o, managed E inherits
+  Stage 0's `enforce_eager` and audio and vision CUDA graph settings (generic
+  stateless encoders stay eager). Streaming audio graph batch
   sizes default to the session capacity because one encoder request can
   contain audio from several sessions. E returns its private socket path
   over a control socket. Closing the control connection stops E and removes
@@ -144,7 +145,8 @@ multimodal batch reserves E's full token budget so it runs alone in an encoder
 step while duplex media waits for the next step. The worker caches each
 successful RPC separately, so a timeout on a later modality leaves earlier
 embeddings available. When E explicitly rejects a stateless batch, the
-worker retries each request separately. Split failures follow the media
+worker retries each request separately, and splits a single multi-input
+request per feature. Split failures follow the media
 identifier, including shared cache references. A transport failure stops
 further retries. The worker reports errors for the rows that need missing
 media, including requests sharing a cache key. Other rows retain their embeddings.

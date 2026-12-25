@@ -221,6 +221,7 @@ def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[Enc
         model.discard_state(work)
         work.reply(False, reason)
 
+    waiting: dict[str, EncoderWork] = {}
     try:
         for work in batch:
             if work.operation == "release":
@@ -230,13 +231,13 @@ def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[Enc
                 work.slot.received.wait()
             try:
                 request = model.prepare_request(work, len(pending), budget)
+                engine.add_request(request)
             except Exception as exc:  # noqa: BLE001
                 fail(work, str(exc) or type(exc).__name__)
                 continue
-            engine.add_request(request)
             pending.append(work)
             pending_by_key[work.key] = work
-        waiting = {work.key: work for work in pending}
+            waiting[work.key] = work
         while waiting:
             outputs, executed = engine.step()
             engine.post_step(executed)
@@ -256,6 +257,13 @@ def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[Enc
             if not executed and waiting:
                 raise RuntimeError("Encoder scheduler made no progress")
     finally:
+        if waiting:
+            abort = getattr(engine, "abort_requests", None)
+            if callable(abort):
+                try:
+                    abort(list(waiting))
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to abort unfinished encoder requests", exc_info=True)
         for work in batch:
             if work.operation != "release" and not work.result.done():
                 fail(work, "Encoder step failed")

@@ -223,6 +223,42 @@ class ExternalEncoderModelState(OmniModelState):
                     client.prefetcher.discard_hashes(batch_hashes)
                 offset += num_items
 
+    def _uncached_indices(self, req_id: str, indices: list[int]) -> list[int]:
+        features = self.encoder_cache.mm_features.get(req_id)
+        if not features:
+            return []
+        outputs = self.encoder_cache.encoder_outputs
+        seen: set[str] = set()
+        uncached: list[int] = []
+        for idx in indices:
+            feature = features[idx]
+            key = feature.identifier
+            if feature.data is not None and key not in outputs and key not in seen:
+                seen.add(key)
+                uncached.append(idx)
+        return uncached
+
+    def _retry_subset(self, subset: dict[str, list[int]], retry_errors: dict[str, str]) -> bool:
+        """Retry *subset* and return False if a non-recoverable transport error occurred."""
+        try:
+            self.execute_mm_encoder(subset)
+        except EncoderRequestError as retry:
+            retry_msg = str(retry)
+            for key in self._uncached_keys(subset):
+                retry_errors[key] = retry_msg
+            return isinstance(retry, EncoderBatchRejectedError)
+        return True
+
+    def _retry_rejected_inputs(self, inputs: dict[str, list[int]], retry_errors: dict[str, str]) -> None:
+        for req_id, indices in inputs.items():
+            if len(inputs) > 1 and not self._retry_subset({req_id: indices}, retry_errors):
+                return
+            uncached = self._uncached_indices(req_id, indices)
+            if len(uncached) > 1:
+                for idx in uncached:
+                    if not self._retry_subset({req_id: [idx]}, retry_errors):
+                        return
+
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
         inputs = scheduled_encoder_inputs
@@ -244,16 +280,8 @@ class ExternalEncoderModelState(OmniModelState):
                 batch_error = str(exc)
                 for key in self._uncached_keys(inputs):
                     retry_errors[key] = batch_error
-                if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
-                    for req_id, indices in inputs.items():
-                        try:
-                            self.execute_mm_encoder({req_id: indices})
-                        except EncoderRequestError as retry:
-                            retry_msg = str(retry)
-                            for key in self._uncached_keys({req_id: indices}):
-                                retry_errors[key] = retry_msg
-                            if not isinstance(retry, EncoderBatchRejectedError):
-                                break
+                if isinstance(exc, EncoderBatchRejectedError):
+                    self._retry_rejected_inputs(inputs, retry_errors)
                 self._record_missing_keys(inputs)
 
         if self._prune_missing_keys():

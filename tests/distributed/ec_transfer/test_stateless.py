@@ -15,7 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 from vllm_omni.distributed.ec_transfer import stateless as ec_stateless
-from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector, EncoderServer
+from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector, EncoderServer, EncoderWork
 from vllm_omni.distributed.ec_transfer.stateless import (
     _DICT_IPC_SUFFIX,
     ExternalEncoderSpec,
@@ -133,6 +133,13 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
     assert encoder.encoder_only is True
     encoder.load_weights([("visual.w", torch.ones(1)), ("language_model.w", torch.ones(1))])
     assert loaded_weight_names == ["visual.w"]
+
+    video_only_cls = make_generic_encoder_producer(
+        DummyMMModel, ExternalEncoderSpec(limit_mm_per_prompt={"image": 0, "video": 1})
+    )
+    video_only_encoder = video_only_cls(vllm_config=vc)
+    video_req = video_only_encoder.prepare_request(EncoderWork("multimodal", ({}, 3)), 0, 64)
+    assert video_req.mm_features[0].modality == "video"
 
     with _start_generic_server(tmp_path, monkeypatch, encoder, mc, seen_rows=seen_rows) as sock_path:
         vc.additional_config["duplex_encoder_endpoints"] = [str(sock_path)]

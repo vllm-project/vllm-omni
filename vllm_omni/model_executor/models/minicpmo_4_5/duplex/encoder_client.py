@@ -240,7 +240,8 @@ class _VisionBatcher:
             else:
                 logger.info_once("MiniCPM-o reused early vision embeddings")
                 for block in value:
-                    block.record_stream(torch.accelerator.current_stream(block.device))
+                    if block.device.type != "cpu":
+                        block.record_stream(torch.accelerator.current_stream(block.device))
             slots.append(value)
         if not missing:
             return slots
@@ -608,7 +609,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 if pending.work is not None and pending.spans:
                     pending.work.spans.update(pending.spans)
                 ready.wait()
-                embedding.record_stream(torch.accelerator.current_stream(embedding.device))
+                if embedding.device.type != "cpu":
+                    embedding.record_stream(torch.accelerator.current_stream(embedding.device))
                 kwargs["first_audio"] = (size, embedding)
                 logger.info_once("MiniCPM-o reused pipelined audio from another PD step")
             except Exception as exc:

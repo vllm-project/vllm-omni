@@ -255,6 +255,7 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
     accepts_encoder_only = "encoder_only" in inspect.signature(getattr(target_cls, "__init__")).parameters
     cpu_metadata_keys = frozenset(spec.cpu_metadata_keys)
     weight_prefixes = spec.weight_prefixes
+    allowed_modalities = tuple(m for m, limit in (spec.limit_mm_per_prompt or {}).items() if limit > 0)
 
     class GenericEncoderProducer(EncoderProducerMixin, target_cls):  # type: ignore[valid-type, misc]
         def __init__(self, *, vllm_config: Any, prefix: str = "") -> None:
@@ -287,7 +288,15 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
             if not isinstance(work.payload, dict):
                 raise ValueError(f"Expected mapping payload for encoder operation {work.operation!r}")
             rows = num_tokens if num_tokens is not None and num_tokens > 0 else 1
-            modality = "audio" if work.operation == "audio" else "image"
+            preferred = "audio" if work.operation == "audio" else "image"
+            if not allowed_modalities:
+                modality = preferred
+            elif work.operation in allowed_modalities:
+                modality = work.operation
+            elif preferred in allowed_modalities:
+                modality = preferred
+            else:
+                modality = allowed_modalities[0]
             return work.request(index, modality, rows, budget)
 
         def dispatch_encoder_work(self, operation: str, payload: dict[str, Any]):

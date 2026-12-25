@@ -452,3 +452,32 @@ def test_stateless_sync_aligns_token_counts_per_emitted_feature_with_reused_uuid
     state.execute_mm_encoder({"r1": [0], "r2": [0]})
     assert calls == [("image", 4)]
     assert cache.encoder_outputs["reused"].shape == (4, 2)
+
+
+def test_single_request_rejected_batch_splits_per_feature(state):
+    from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
+
+    cache = state.encoder_cache
+    img_ok = replace(_image("ok_img"), mm_position=PlaceholderRange(offset=0, length=2))
+    img_bad = replace(_image("bad_img"), mm_position=PlaceholderRange(offset=2, length=2))
+    cache.add_request("single", [img_ok, img_bad])
+
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.side_effect = [
+        EncoderBatchRejectedError("combined batch exceeds budget"),
+        [torch.full((2, 2), 3.0)],
+        EncoderBatchRejectedError("bad_img invalid"),
+    ]
+    state._external_encoder_client = client
+
+    batch = _batch("single")
+    batch.prefill_len_np[0] = 4
+    batch.num_scheduled_tokens[0] = 4
+    state.prepare_inputs_embeds({"single": [0, 1]}, batch, None)
+    state.run_preprocess(batch, {})
+    mask, reasons = state.get_request_errors()
+    assert mask.tolist() == [True]
+    assert reasons == {"single": "bad_img invalid"}
+    assert set(cache.encoder_outputs) == {"ok_img"}
+    assert state._missing_cache_keys == {"bad_img"}
+    assert client.encode_mm_inputs.call_count == 3

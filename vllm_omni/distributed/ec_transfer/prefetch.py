@@ -105,17 +105,36 @@ class ExternalMMFeaturePrefetcher:
                 entry.data = None
 
     def _make_room(self, tokens: int) -> bool:
-        if tokens > self._max_retained_tokens:
+        if tokens > self._max_tokens_per_batch or tokens > self._max_retained_tokens:
             return False
-        while (
-            len(self._entries) >= self._max_retained_entries
-            or self._retained_tokens + tokens > self._max_retained_tokens
-        ):
-            oldest = next((entry for entry in self._entries.values() if entry.future.done()), None)
-            if oldest is None:
-                return False
-            self._remove(oldest)
-        return True
+        remaining_entries = len(self._entries)
+        remaining_tokens = self._retained_tokens
+        if remaining_entries < self._max_retained_entries and remaining_tokens + tokens <= self._max_retained_tokens:
+            return True
+        victims: list[_PrefetchedFeature] = []
+        remaining_by_res: dict[int, int] = {}
+        for entry in self._entries.values():
+            if not entry.future.done():
+                continue
+            victims.append(entry)
+            remaining_entries -= 1
+            reservation = entry.reservation
+            if reservation is None:
+                remaining_tokens -= entry.num_tokens
+            else:
+                res_id = id(reservation)
+                left = remaining_by_res.get(res_id, reservation.remaining) - 1
+                remaining_by_res[res_id] = left
+                if left == 0:
+                    remaining_tokens -= reservation.tokens
+            if (
+                remaining_entries < self._max_retained_entries
+                and remaining_tokens + tokens <= self._max_retained_tokens
+            ):
+                for victim in victims:
+                    self._remove(victim)
+                return True
+        return False
 
     def prefetch_request(self, request: Any) -> None:
         """Submit uncached CPU multimodal features of *request* for background encoding."""
@@ -265,13 +284,9 @@ class ExternalMMFeaturePrefetcher:
                 for index in indices:
                     mm_hash = features[index].identifier
                     entry = self._entries.get(mm_hash)
-                    if entry is None:
+                    if entry is None or not entry.matches(features[index]):
                         continue
-                    if (
-                        mm_hash in encoder_cache.encoder_outputs
-                        or not entry.matches(features[index])
-                        or entry.future.cancel()
-                    ):
+                    if mm_hash in encoder_cache.encoder_outputs or entry.future.cancel():
                         self._remove(entry)
                         continue
                     entries_to_claim[mm_hash] = entry

@@ -380,15 +380,15 @@ class IpcSlot:
             else:
                 peer = exchange(("open_ipc", (handle, token, buffer_bytes)))
                 if peer is not None:
+                    host_stage = None
                     with _cuda_device_context(dev):
                         received = events.from_ipc_handle(dev, peer)
                         stream = torch.Stream(device=dev)
-                    host_stage = None
-                    if dev.type == "cuda":
-                        try:
-                            host_stage = torch.empty(buffer_bytes, dtype=torch.uint8, pin_memory=True)
-                        except RuntimeError:
-                            host_stage = None
+                        if dev.type == "cuda":
+                            try:
+                                host_stage = torch.empty(buffer_bytes, dtype=torch.uint8, pin_memory=True)
+                            except RuntimeError:
+                                host_stage = None
                     local.callback(stream.synchronize)
                     return cls(buffer, sent, received, stream, host_stage)
         local.close()
