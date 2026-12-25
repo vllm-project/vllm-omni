@@ -24,8 +24,7 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
-from vllm_omni.model_executor.common.streaming_slice import expand_pad_embed
-from vllm_omni.model_executor.common.streaming_slice import optional_int as _optional_int
+from vllm_omni.model_executor.common.streaming_slice import VirtualPaddedPrompt, expand_pad_embed, optional_int
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -650,10 +649,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         runtime_config: dict[str, object],
     ) -> None:
         if "duplex_max_speak_tokens_per_chunk" in runtime_config:
-            speak_cap = _optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
+            speak_cap = optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
             state.max_speak_tokens_per_chunk = speak_cap if speak_cap is not None and speak_cap > 0 else None
         if "duplex_max_delegate_query_tokens" in runtime_config:
-            delegate_cap = _optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
+            delegate_cap = optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
             state.max_delegate_query_tokens = delegate_cap if delegate_cap is not None and delegate_cap > 0 else None
 
     def _prepare_session_context(
@@ -2442,8 +2441,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     @staticmethod
     def _vision_prefetch_key(duplex: dict[str, Any]) -> tuple[str, int | None, int] | None:
         """``(session_id, epoch, seq)`` of an append, parsed like ``preprocess`` does; ``None`` if unkeyed."""
-        session_id, seq = str(duplex.get("session_id") or ""), _optional_int(duplex.get("seq"))
-        return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
+        session_id, seq = str(duplex.get("session_id") or ""), optional_int(duplex.get("seq"))
+        return (session_id, optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Dispatch frame preparation without blocking the stage socket on encoding."""
@@ -2640,13 +2639,16 @@ def align_first_stage0_header(
     import torch
 
     pad_len = max(0, prompt_len - int(embeds.shape[0]))
+    if not pad_len:
+        return embeds, token_ids, 0
+
     header_rows = len(state.context_token_ids)
     header_padding = min(pad_len, max(0, start - header_rows))
-    if not pad_len:
-        return embeds, token_ids, header_padding
-
     unit_padding = pad_len - header_padding
-    parts = [expand_pad_embed(pad_embed_fn, header_padding), embeds[:header_rows]]
+    parts = []
+    if header_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, header_padding))
+    parts.append(embeds[:header_rows])
     if unit_padding:
         parts.append(expand_pad_embed(pad_embed_fn, unit_padding))
     parts.append(embeds[header_rows:])
@@ -2665,7 +2667,7 @@ def align_first_stage0_header(
 def record_stage0_replay_snapshot(
     state: _MiniCPMO45Stage0SessionState,
     duplex: dict[str, Any],
-    prompt: Any,
+    prompt: VirtualPaddedPrompt,
     *,
     seq: int | None,
     start: int | None,
@@ -2674,7 +2676,13 @@ def record_stage0_replay_snapshot(
     pad_embed_fn: Any,
 ) -> None:
     """Capture the runner-aligned unit slice and context header for replay/barge-in."""
-    if seq is None or not state.window_enabled or not isinstance(start, int) or seq in state.replay_inputs:
+    if (
+        seq is None
+        or not state.window_enabled
+        or isinstance(start, bool)
+        or not isinstance(start, int)
+        or seq in state.replay_inputs
+    ):
         return
     # Use the positions the runner actually consumes, including reserved
     # padding. A single physical slice can end inside an audio tensor.

@@ -9,11 +9,37 @@ import torch
 
 from vllm_omni.model_executor.common.streaming_slice import (
     VirtualPaddedPrompt,
+    optional_int,
     resolve_preprocess_phase,
     slice_streaming_step_inputs,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_optional_int_narrows_supported_and_invalid_values() -> None:
+    class _IntLike:
+        def __int__(self) -> int:
+            return 7
+
+    class _IndexLike:
+        def __index__(self) -> int:
+            return 9
+
+    assert optional_int(12) == 12
+    assert optional_int("42") == 42
+    assert optional_int(b"15") == 15
+    assert optional_int(bytearray(b"16")) == 16
+    assert optional_int(3.9) == 3
+    assert optional_int(_IntLike()) == 7
+    assert optional_int(_IndexLike()) == 9
+    assert optional_int(None) is None
+    assert optional_int(True) is None
+    assert optional_int(False) is None
+    assert optional_int("bad") is None
+    assert optional_int(float("nan")) is None
+    assert optional_int(float("inf")) is None
+    assert optional_int(object()) is None
 
 
 def test_resolve_preprocess_phase_reads_mrv2_phase_keys() -> None:
@@ -128,3 +154,52 @@ def test_mixed_prompt_and_generated_suffix_stitches_runner_ids() -> None:
     assert req_ids.tolist() == [14, 15, 16, 17]
     assert req_embeds[:, 0].tolist() == [14.0, 15.0, 16.0, 17.0]
     assert prompt.materialize_token_ids() == [99] * 8 + [14, 15]
+
+
+def test_oversized_suffix_caps_materialization_to_reserved_prompt_len() -> None:
+    suffix_embeds = torch.arange(4 * 2, dtype=torch.float32).reshape(4, 2)
+    prompt = VirtualPaddedPrompt(
+        suffix_embeds=suffix_embeds,
+        suffix_token_ids=[10, 11, 12, 13],
+        prompt_len=3,
+        pad_token_id=99,
+    )
+    assert prompt.pad_len == 0
+
+    def _forbid_pad() -> torch.Tensor:
+        raise AssertionError("should not pad")
+
+    def _embed_tokens(ids: torch.Tensor) -> torch.Tensor:
+        return ids.float().unsqueeze(-1).expand(-1, 2)
+
+    step0 = slice_streaming_step_inputs(
+        prompt,
+        input_ids=torch.zeros(2, dtype=torch.long),
+        token_offset=0,
+        pad_embed_fn=_forbid_pad,
+        embed_tokens=_embed_tokens,
+    )
+    step1 = slice_streaming_step_inputs(
+        prompt,
+        input_ids=torch.zeros(1, dtype=torch.long),
+        token_offset=2,
+        pad_embed_fn=_forbid_pad,
+        embed_tokens=_embed_tokens,
+    )
+    assert step0 is not None and step1 is not None
+    scheduled_ids = step0[0].tolist() + step1[0].tolist()
+    replay_embeds, replay_ids = prompt.slice_range(1, prompt.prompt_len, pad_embed_fn=_forbid_pad)
+    handoff_ids = prompt.materialize_token_ids()
+
+    assert scheduled_ids == [10, 11, 12]
+    assert handoff_ids == scheduled_ids
+    assert replay_ids == handoff_ids[1:]
+    torch.testing.assert_close(replay_embeds, suffix_embeds[1:3])
+
+    empty_prompt = VirtualPaddedPrompt(
+        suffix_embeds=suffix_embeds,
+        suffix_token_ids=[10, 11, 12, 13],
+        prompt_len=0,
+        pad_token_id=99,
+    )
+    assert empty_prompt.materialize_token_ids() == []

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, SupportsIndex, SupportsInt
 
 import torch
 
@@ -32,10 +32,12 @@ def optional_int(value: object) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    if isinstance(value, (str, bytes, bytearray, SupportsInt, SupportsIndex)):
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
 
 
 def expand_pad_embed(pad_embed_fn: PadEmbedFn, rows: int) -> torch.Tensor:
@@ -100,11 +102,14 @@ class VirtualPaddedPrompt:
         return embeds, token_ids
 
     def materialize_token_ids(self) -> list[int]:
-        """Return the full ``[pad_token_id] * pad_len + suffix_token_ids`` list."""
+        """Return logical token IDs for ``[0, prompt_len)``."""
+        if self.prompt_len <= 0:
+            return []
         pad_len = self.pad_len
+        suffix_ids = list(self.suffix_token_ids[: self.prompt_len - pad_len])
         if pad_len > 0:
-            return [self.pad_token_id] * pad_len + self.suffix_token_ids
-        return list(self.suffix_token_ids)
+            return [self.pad_token_id] * pad_len + suffix_ids
+        return suffix_ids
 
 
 def slice_streaming_step_inputs(

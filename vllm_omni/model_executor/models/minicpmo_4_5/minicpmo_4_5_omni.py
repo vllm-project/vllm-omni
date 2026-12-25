@@ -38,6 +38,7 @@ from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.common.streaming_slice import (
     VirtualPaddedPrompt,
+    optional_int,
     resolve_preprocess_phase,
     slice_streaming_step_inputs,
 )
@@ -849,7 +850,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
             # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
-            _, embeds, _ = _passthrough_preprocess(self, input_ids, input_embeds)
+            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
             live_state = self._live_encoder_state(req_id)
             if live_state is not None:
                 kwargs[LIVE_ENCODER_KEY] = live_state
@@ -987,8 +988,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @staticmethod
     def _minicpmo45_duplex_prefill_kwargs(duplex: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Keyword arguments of ``_stage_prefill_embeddings_only`` for one append, frames aside."""
-        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _optional_int
-
         window = duplex.get("stage0_window")
         runtime_config = duplex.get("runtime_config")
         text_token_ids = runtime_config.get(APPEND_TEXT_TOKEN_IDS_KEY) if isinstance(runtime_config, dict) else None
@@ -999,8 +998,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else None
         )
         return {
-            "epoch": _optional_int(duplex.get("epoch")),
-            "seq": _optional_int(duplex.get("seq")),
+            "epoch": optional_int(duplex.get("epoch")),
+            "seq": optional_int(duplex.get("seq")),
             "is_speech": bool(payload.get("is_speech", False)),
             "input_text_token_ids": payload.get("text_token_ids"),
             "text_before_unit": payload.get("text_before_unit") is True,
