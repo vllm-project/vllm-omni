@@ -38,6 +38,7 @@ class OmniNewRequestData(NewRequestData):
     # (RL teacher rollouts); read by the MRv2 runner's add_requests.
     return_hidden_states: bool = False
     segment_generation: int | None = None
+    client_index: int = 0
 
     @classmethod
     def from_base(
@@ -55,6 +56,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            client_index=int(getattr(request, "client_index", 0) or 0),
         )
 
     @classmethod
@@ -92,6 +94,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            client_index=int(getattr(request, "client_index", 0) or 0),
         )
 
 
@@ -123,6 +126,7 @@ class OmniChunkRecvHandle:
     request_id: str
     external_req_id: str | None = None
     payload_sender_info: PayloadSenderInfo | None = None
+    client_index: int = 0
 
 
 @dataclass
