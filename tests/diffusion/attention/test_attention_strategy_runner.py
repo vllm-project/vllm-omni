@@ -257,6 +257,116 @@ def test_regional_rebind_restores_base_blocks_before_recompiling(monkeypatch):
     runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
     runner.compile(backend="fake", granularity="regional")
     assert len(seen) == 2
-    runner.rebind_and_recompile(backend="fake", granularity="regional")
+    runner.rebind_and_recompile()
     assert len(seen) == 4
     assert all(inspect.ismethod(forward) for forward in seen[2:])
+
+
+def test_rebind_rejects_changed_compilation_policy(reset_compiler):
+    runner, backend, graphs, executions, eager_calls = make_runner(1)
+    runner.compile(backend=backend, dynamic=True)
+    with pytest.raises(ValueError, match="preserve the active compilation policy"):
+        runner.rebind_and_recompile(backend=backend, granularity="regional")
+
+
+def test_regional_rebind_rejects_hook_added_after_compile(monkeypatch):
+    from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+
+    class Hook(ModelHook):
+        def __init__(self):
+            self.calls = 0
+
+        def pre_forward(self, module, *args, **kwargs):
+            self.calls += 1
+            return args, kwargs
+
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self._repeated_blocks = ["Block"]
+            self._layerwise_offload_blocks_attrs = []
+
+        def forward_with_attention_layout(self, x, *, attention_layout=None):
+            return self.blocks[0](x)
+
+    def fake_compile(forward, *args, **kwargs):
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    model = Model()
+    runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
+    runner.compile(backend="fake", granularity="regional")
+    hook = Hook()
+    HookRegistry.get_or_create(model.blocks[1]).register_hook("late", hook)
+    block = model.blocks[1]
+    before = (vars(block).get("forward"), vars(block).get("_omni_original_forward"))
+    with pytest.raises(RuntimeError, match="hook topology changed"):
+        runner.rebind_and_recompile()
+    assert vars(block).get("forward") is before[0]
+    assert vars(block).get("_omni_original_forward") is before[1]
+    assert block(torch.ones(1)).item() == 2
+    assert hook.calls == 1
+
+
+def test_regional_rebind_failure_keeps_hook_callable(monkeypatch):
+    from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
+
+    class Hook(ModelHook):
+        def pre_forward(self, module, *args, **kwargs):
+            return args, kwargs
+
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self._repeated_blocks = ["Block"]
+            self._layerwise_offload_blocks_attrs = []
+
+        def forward_with_attention_layout(self, x, *, attention_layout=None):
+            return self.blocks[0](x)
+
+    def fake_compile(forward, *args, **kwargs):
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    model = Model()
+    hook = Hook()
+    HookRegistry.get_or_create(model.blocks[1]).register_hook("keep", hook)
+    runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
+    runner.compile(backend="fake", granularity="regional")
+    calls = 0
+
+    def fail_on_later_block(forward, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("later regional block failed")
+
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fail_on_later_block)
+    block = model.blocks[1]
+    before = (vars(block).get("forward"), vars(block).get("_omni_original_forward"))
+    with pytest.raises(RuntimeError, match="later regional block failed"):
+        runner.rebind_and_recompile()
+    assert vars(block).get("forward") is before[0]
+    assert vars(block).get("_omni_original_forward") is before[1]
+    assert block(torch.ones(1)).item() == 2

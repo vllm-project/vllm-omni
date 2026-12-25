@@ -380,6 +380,7 @@ class AttentionStrategyRunner:
         self.warming = False
         self._warmed_layouts: set[int] = set()
         self._regional_state = None
+        self._compile_policy: dict[str, object] | None = None
 
     @property
     def compiled(self) -> bool:
@@ -448,20 +449,59 @@ class AttentionStrategyRunner:
             )
         self.compile_granularity = granularity
         self._warmed_layouts.clear()
+        self._compile_policy = {
+            "dynamic": dynamic,
+            "backend": backend,
+            "recompile_limit": recompile_limit,
+            "granularity": granularity,
+        }
 
-    def rebind_and_recompile(self, *, dynamic=True, backend="inductor", recompile_limit=8, granularity="full"):
+    def rebind_and_recompile(
+        self,
+        *,
+        dynamic: bool | None = None,
+        backend: str | None = None,
+        recompile_limit: int | None = None,
+        granularity: str | None = None,
+    ):
         if not self.compiled:
             raise ValueError("Attention strategy forwards are not compiled")
+        policy = self._compile_policy
+        if policy is None:
+            raise ValueError("Attention strategy compilation policy is unknown")
+        for name, value in (
+            ("dynamic", dynamic),
+            ("backend", backend),
+            ("recompile_limit", recompile_limit),
+            ("granularity", granularity),
+        ):
+            if value is not None and value != policy[name]:
+                raise ValueError("Attention strategy rebind must preserve the active compilation policy")
+        dynamic = policy["dynamic"] if dynamic is None else dynamic
+        backend = policy["backend"] if backend is None else backend
+        recompile_limit = policy["recompile_limit"] if recompile_limit is None else recompile_limit
+        granularity = policy["granularity"] if granularity is None else granularity
         forward = getattr(self._model, "forward_with_attention_layout", None)
         if not callable(forward):
             raise ValueError("Strategy models must implement forward_with_attention_layout and dispatch from forward")
-        previous = self._forwards, self.compile_granularity, self._warmed_layouts, self.warming
+        previous = (
+            self._forwards,
+            self.compile_granularity,
+            self._warmed_layouts,
+            self.warming,
+            self._compile_policy,
+        )
         previous_state = self._regional_state
         current_model = None
         if self.compile_granularity == "regional":
-            from vllm_omni.diffusion.compile import capture_regional_forward_state, restore_regional_forward_state
+            from vllm_omni.diffusion.compile import (
+                capture_regional_forward_state,
+                restore_regional_forward_state,
+                validate_regional_forward_state,
+            )
 
             current_model = capture_regional_forward_state(self._model)
+            validate_regional_forward_state(previous_state, current_model)
             restore_regional_forward_state(previous_state)
         self._forwards = tuple(
             partial(forward, attention_layout=layout) for layout in range(len(self.plan.layout_names))
@@ -482,7 +522,7 @@ class AttentionStrategyRunner:
             if current_model is not None:
                 restore_regional_forward_state(current_model)
             self._regional_state = previous_state
-            self._forwards, self.compile_granularity, self._warmed_layouts, self.warming = previous
+            self._forwards, self.compile_granularity, self._warmed_layouts, self.warming, self._compile_policy = previous
             raise
 
     def warmup_status(self):
