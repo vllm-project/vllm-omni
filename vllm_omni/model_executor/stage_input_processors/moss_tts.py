@@ -19,6 +19,7 @@ from vllm.outputs import RequestOutput
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp, ramp_chunk_size
 
@@ -222,17 +223,8 @@ def talker2codec_delay_async_chunk(
         # request still completes cleanly.
         codec_flat: list[int] = []
     else:
-        # Stage 1 (LLM_GENERATION codec) consumes ``codes.audio`` as a flat
-        # codebook-major int list — chunk_transfer_adapter assigns it to
-        # ``request.prompt_token_ids`` and the codec rebuilds the (NQ, T) grid.
-        # Keep it a list (not a tensor): the receive path treats a list as the
-        # token-id sequence directly, while a 1-D tensor would be ``.tolist()``-ed
-        # anyway — the list keeps the downstream ``if not new_ids`` checks intact.
         codec_flat = de_delayed.transpose(0, 1).contiguous().reshape(-1).tolist()
 
-    # main migrated the inter-stage connector from plain dicts to typed
-    # ``OmniPayloadStruct`` (the chunk_transfer_adapter sender reads
-    # ``payload_data.meta``); return the struct so MOSS matches that schema.
     return OmniPayloadStruct(
         codes=CodesStruct(audio=codec_flat),
         meta=MetaStruct(
@@ -445,7 +437,7 @@ def talker2codec_raw_async_chunk_batch(
     pooling_outputs: list[Any],
     requests: list[Any],
     is_finished: list[bool],
-) -> list[OmniPayloadStruct | None]:
+) -> list[OmniPayloadStruct | OmniClientError | None]:
     """One model step of :func:`talker2codec_raw_async_chunk`, in request order.
 
     Produces exactly the scalar results. The step's new rows are validated and
@@ -491,7 +483,7 @@ def talker2codec_raw_async_chunk_batch(
     config = _raw_chunk_config(transfer_manager)
     chunk_frames, initial_chunk_frames, ramp = config
     emitted = transfer_manager.put_req_chunk
-    payloads: list[OmniPayloadStruct | None] = []
+    payloads: list[OmniPayloadStruct | OmniClientError | None] = []
     for req_id, finished in zip(req_ids, is_finished, strict=True):
         pending_frames = pending_by_req[req_id]
         if not finished and ramp is None and pending_frames:
@@ -502,7 +494,10 @@ def talker2codec_raw_async_chunk_batch(
             if len(pending_frames) < threshold:
                 payloads.append(None)
                 continue
-        payloads.append(_raw_emit_chunk(transfer_manager, req_id, pending_frames, bool(finished), config))
+        try:
+            payloads.append(_raw_emit_chunk(transfer_manager, req_id, pending_frames, bool(finished), config))
+        except OmniClientError as exc:
+            payloads.append(exc)
     return payloads
 
 

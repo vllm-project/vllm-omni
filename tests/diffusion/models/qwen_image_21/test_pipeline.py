@@ -65,6 +65,47 @@ def test_ulysses_transport_default(
         assert replacement.backend == backend
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("enable_sleep_mode", True),
+        ("lora_path", "adapter"),
+        ("lora_application", "merged"),
+        ("weight_transfer_config", {}),
+        ("quantization_config", object()),
+        ("cache_backend", "tea_cache"),
+        ("parallel_config", DiffusionParallelConfig(tensor_parallel_size=2)),
+    ],
+)
+def test_mutable_or_parallel_pipeline_uses_plain_offload(monkeypatch, field, value):
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    pipeline = _toy_pipeline()
+    pipeline.od_config = OmniDiffusionConfig(enable_cpu_offload=True, enforce_eager=True)
+    assert pipeline._offload_plan is not None
+    setattr(pipeline.od_config, field, value)
+    assert pipeline._offload_plan is None
+
+
+@pytest.mark.parametrize(
+    "platform,eager,expected",
+    [("cuda", True, True), ("cuda", False, False), ("npu", False, True), ("rocm", True, False)],
+)
+def test_static_model_offload_plan(monkeypatch, platform, eager, expected):
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    pipeline = _toy_pipeline()
+    pipeline.od_config = OmniDiffusionConfig(enforce_eager=eager)
+    assert pipeline._offload_plan is None
+    pipeline.od_config = OmniDiffusionConfig(enable_layerwise_offload=True, enforce_eager=eager)
+    assert pipeline._offload_plan is None
+    pipeline.od_config = OmniDiffusionConfig(enable_cpu_offload=True, enforce_eager=eager)
+    plan = pipeline._offload_plan
+    if expected:
+        assert plan is not None and plan.immutable_component_paths == {"transformer", "text_encoder"}
+    else:
+        assert plan is None
+
+
 def _toy_pipeline() -> QwenImage21Pipeline:
     """A pipeline shell with the attributes prepare_latents reads, no weights."""
     pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)

@@ -76,8 +76,8 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 from vllm_omni.utils.seeded_exponential import fill_exponential_rows, fill_exponential_steps
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 
@@ -3884,15 +3884,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 probs /= probs.sum()
                 threshold = probs.max() * min_p
                 lg[probs < threshold] = -np.inf
-            if 0 < top_k < lg.size:
-                # Same semantics as the engine prelude: keep every logit
-                # >= the k-th largest value (ties keep all members).
-                threshold = np.partition(lg, -int(top_k))[-int(top_k)]
-                lg[lg < threshold] = -np.inf
-            # top_p and the draw run on the surviving candidate subset
-            # only: -inf entries carry probability zero, so the cumsum is
-            # just shifted across them and the draw is unchanged.
-            cand = np.flatnonzero(lg > -np.inf)
+            if top_k == 100 and lg.size >= 4096:
+                sample = lg[::16]
+                floor = np.partition(sample, -16)[-16]
+                possible = np.flatnonzero(lg >= floor)
+                if possible.size >= top_k:
+                    shortlist = lg[possible]
+                    threshold = np.partition(shortlist, -top_k)[-top_k]
+                    cand = possible[(shortlist >= threshold) & (shortlist > -np.inf)]
+                else:
+                    threshold = np.partition(lg, -top_k)[-top_k]
+                    cand = np.flatnonzero((lg >= threshold) & (lg > -np.inf))
+            else:
+                if 0 < top_k < lg.size:
+                    threshold = np.partition(lg, -int(top_k))[-int(top_k)]
+                    lg[lg < threshold] = -np.inf
+                cand = np.flatnonzero(lg > -np.inf)
             sub = lg[cand]
             if 0.0 < float(top_p) < 1.0:
                 order = np.argsort(sub)

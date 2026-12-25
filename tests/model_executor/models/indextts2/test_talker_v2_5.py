@@ -469,6 +469,7 @@ def test_latent_sampled_token_payload_keeps_aligned_gpu_deltas():
 
 def test_v25_default_emotion_reuses_speaker_w2v_features(monkeypatch):
     talker = object.__new__(IndexTTS2TalkerForConditionalGeneration)
+    torch.nn.Module.__init__(talker)
     speaker_features = torch.zeros(1, 4, 1024)
     expected = torch.ones(1, 1280)
     seen = {}
@@ -505,3 +506,55 @@ def test_v25_default_emotion_reuses_speaker_w2v_features(monkeypatch):
         "emo": speaker_features,
         "alpha": 1.0,
     }
+
+
+@pytest.fixture(params=["indextts2", "indextts2_5"])
+def decode_talker(request, monkeypatch):
+    talker, _ = _make_minimal_talker(monkeypatch, model_type=request.param, use_gpt_latent=request.param == "indextts2")
+    positions = []
+
+    def record_positions(module, args):
+        positions.append(args[0].tolist())
+
+    talker.mel_pos_embedding.emb.register_forward_pre_hook(record_positions)
+    return talker, positions
+
+
+def test_decode_mel_positions_start_at_two(decode_talker):
+    talker, positions = decode_talker
+    meta = {"mel_start_offset": 5, "mel_code_count": 0}
+    for _ in range(3):
+        _, _, update = talker._preprocess_decode(torch.tensor([7]), {"meta": meta}, meta)
+        meta.update(update["meta"])
+
+    assert positions == [[2], [3], [4]]
+    assert meta["mel_code_count"] == 3
+
+
+def test_batched_decode_mel_positions_start_at_two(decode_talker):
+    talker, positions = decode_talker
+    _, _, updates = talker.preprocess_decode_batch_mrv2(
+        input_ids=torch.tensor([7, 8]),
+        input_embeds=torch.empty(2, talker.model_dim),
+        req_infos=[
+            {"meta": {"mel_start_offset": 5, "mel_code_count": 0}},
+            {"meta": {"mel_start_offset": 9, "mel_code_count": 1}},
+        ],
+    )
+    assert positions == [[2, 3]]
+    assert [update["meta"]["mel_code_count"] for update in updates] == [1, 2]
+
+
+def test_forward_fallback_decode_mel_positions(decode_talker, monkeypatch):
+    talker, positions = decode_talker
+    talker.end_layer = 0
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.indextts2.indextts2_talker.get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    talker.forward(
+        torch.tensor([7, 8]),
+        torch.tensor([6, 11]),
+        model_intermediate_buffer=[{"meta": {"mel_start_offset": 5}}, {"meta": {"mel_start_offset": 9}}],
+    )
+    assert positions == [[2, 3]]

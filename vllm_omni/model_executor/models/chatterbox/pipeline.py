@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Chatterbox Turbo and Original pipeline topologies.
+"""Chatterbox Original pipeline topology.
 
 Stage 0: T3     - text and reference conditioning to S3 speech tokens.
 Stage 1: S3Gen  - S3 speech tokens to 24 kHz audio.
@@ -13,32 +13,32 @@ the shared-memory connector (``t3_to_s3gen_async_chunk``). With
 Both stages run on either model runner. On Model Runner V2 they use its
 native data plane, where each stage's runner owns the connector.
 
-The config-less checkpoints resolve by repository name. The factory prefers
-the longer ``chatterbox_turbo`` key over Original's ``chatterbox`` key.
-Original replaces GPT-2 with Llama and schedules guidance branches atomically.
+The config-less checkpoint resolves by repository name. Original uses Llama
+and schedules guidance branches atomically.
 """
-
-from dataclasses import replace
 
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
 _PROC = "vllm_omni.model_executor.stage_input_processors"
 
-CHATTERBOX_TURBO_PIPELINE = PipelineConfig(
-    model_type="chatterbox_turbo",
-    default_deploy_config_name="chatterbox_turbo.yaml",
+CHATTERBOX_ORIGINAL_PIPELINE = PipelineConfig(
+    model_type="chatterbox",
+    default_deploy_config_name="chatterbox.yaml",
     model_arch="ChatterboxForConditionalGeneration",
     stages=(
         StagePipelineConfig(
             stage_id=0,
-            model_stage="chatterbox_t3",
+            model_stage="chatterbox_original_t3",
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             owns_tokenizer=True,
             engine_output_type="latent",
             async_chunk_process_next_stage_input_func=f"{_PROC}.chatterbox.t3_to_s3gen_async_chunk",
             supports_native_mrv2_data_plane=True,
+            scheduler_cls="vllm_omni.core.sched.omni_cfg_ar_scheduler.OmniCFGARScheduler",
+            prompt_transform_func=f"{_PROC}.chatterbox.prepare_original_prompt",
+            prompt_expand_func=f"{_PROC}.chatterbox.expand_original_cfg_prompts",
             sampling_constraints={
                 "stop_token_ids": [ChatterboxConfig().stop_speech_token],
                 # Speech ids mean nothing to the text tokenizer.
@@ -57,21 +57,5 @@ CHATTERBOX_TURBO_PIPELINE = PipelineConfig(
             sync_process_input_func=f"{_PROC}.chatterbox.t3_to_s3gen",
             supports_native_mrv2_data_plane=True,
         ),
-    ),
-)
-
-CHATTERBOX_ORIGINAL_PIPELINE = replace(
-    CHATTERBOX_TURBO_PIPELINE,
-    model_type="chatterbox",
-    default_deploy_config_name="chatterbox.yaml",
-    stages=(
-        replace(
-            CHATTERBOX_TURBO_PIPELINE.stages[0],
-            model_stage="chatterbox_original_t3",
-            scheduler_cls="vllm_omni.core.sched.omni_cfg_ar_scheduler.OmniCFGARScheduler",
-            prompt_transform_func=f"{_PROC}.chatterbox.prepare_original_prompt",
-            prompt_expand_func=f"{_PROC}.chatterbox.expand_original_cfg_prompts",
-        ),
-        CHATTERBOX_TURBO_PIPELINE.stages[1],
     ),
 )

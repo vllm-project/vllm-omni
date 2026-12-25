@@ -178,6 +178,10 @@ class DuplexCapabilities:
     #: audio required, video optional when attached to an audio unit.
     required_input_modalities: frozenset[str] = field(default_factory=lambda: frozenset({"audio"}))
     optional_input_modalities: frozenset[str] = field(default_factory=lambda: frozenset({"video"}))
+    #: AURA sticky-camera: a detector-classified silent mic chunk that happens
+    #: to carry a JPEG is echo, not an observation. JoyAI idle camera keeps those
+    #: frames. Default off so only models that opt in drop them.
+    drops_vad_silence_with_video: bool = False
     supports_stage_connector_handoff: bool = False
     supports_independent_io_streams: bool = False
     supports_realtime_endpoint: bool = False
@@ -254,6 +258,7 @@ class DuplexCapabilities:
             "supports_concurrent_turn_requests": self.supports_concurrent_turn_requests,
             "required_input_modalities": sorted(self.required_input_modalities),
             "optional_input_modalities": sorted(self.optional_input_modalities),
+            "drops_vad_silence_with_video": self.drops_vad_silence_with_video,
             "supports_stage_connector_handoff": self.supports_stage_connector_handoff,
             "supports_independent_io_streams": self.supports_independent_io_streams,
             "supports_realtime_endpoint": self.supports_realtime_endpoint,
@@ -302,6 +307,12 @@ class DuplexCapabilities:
     def allows_video_without_audio(self) -> bool:
         """Whether video without speech/audio is legal turn content (AURA video-compulsory)."""
         return self.accepts_input_modality("video") and "audio" not in self.required_input_modalities
+
+    def allows_video_observation(self, *, has_audio: bool, vad_classified: bool) -> bool:
+        """Whether frames on a non-speech append count as an observation."""
+        return self.allows_video_without_audio() and not (
+            has_audio and vad_classified and self.drops_vad_silence_with_video
+        )
 
     def validate_append_modalities(self, *, has_audio: bool, has_video: bool) -> str | None:
         """Return an error message when the append modalities violate this contract."""
@@ -538,10 +549,19 @@ def apply_input_clock_capabilities(
     if capabilities.supports_concurrent_turn_requests:
         capabilities = replace(capabilities, supports_concurrent_turn_requests=False)
     if input_modalities is not None:
+        required = capabilities.required_input_modalities & input_modalities
+        optional = capabilities.optional_input_modalities & input_modalities
+        if "video" in optional and "audio" in optional:
+            if isinstance(extra_body, Mapping) and extra_body.get("auto_response") is True:
+                required = required | {"audio"}
+                optional = optional - {"audio"}
+            else:
+                # A manual commit can flush several units in one submission.
+                optional = optional - {"video"}
         capabilities = replace(
             capabilities,
-            required_input_modalities=capabilities.required_input_modalities & input_modalities,
-            optional_input_modalities=capabilities.optional_input_modalities & input_modalities,
+            required_input_modalities=required,
+            optional_input_modalities=optional,
         )
     return capabilities
 
@@ -857,7 +877,9 @@ class DuplexSessionConfig:
             input_audio_transcription_config,
             json_safe_realtime_payload,
             parse_realtime_audio_format,
+            realtime_audio_format_object,
             realtime_max_output_tokens,
+            resolve_g711_switch,
         )
 
         # Any: the patch is read with ``isinstance(payload.get(...))`` guards and consumed
@@ -929,8 +951,20 @@ class DuplexSessionConfig:
         response_format = payload.get("output_audio_format") or payload.get("response_format")
         if response_format is None and isinstance(audio_output, dict):
             response_format = audio_output.get("format")
-        response_format, _ = parse_realtime_audio_format(response_format)
+        response_format, rate = parse_realtime_audio_format(response_format)
         if isinstance(response_format, str) and response_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
+            previous = self.extra_body.get("realtime_output_audio_format")
+            switched, rate = resolve_g711_switch(previous, response_format, rate)
+            audio = self.extra_body.get("realtime_audio") if "audio" not in payload else None
+            if switched and isinstance(audio, dict) and isinstance(audio.get("output"), dict):
+                output = dict(audio["output"])
+                output.pop("sample_rate_hz", None)
+                output.pop("sample_rate", None)
+                if "format" in output:
+                    output["format"] = realtime_audio_format_object(response_format, sample_rate_hz=rate)
+                elif rate is not None:
+                    output["sample_rate_hz"] = rate
+                self.extra_body["realtime_audio"] = {**audio, "output": output}
             self.response_format = duplex_response_format(response_format)
             self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):

@@ -305,6 +305,23 @@ def test_file_backed_workspace_is_scoped_to_request_and_layout(mocker):
     assert workspaces == [None, 1024, None, None]
 
 
+def test_file_backed_dlo_dispatch_runs_the_denoise_loop_without_adaptive_cache(mocker):
+    model = _SegmentMeanModel()
+    pipeline = _step_pipeline(model)
+    pipeline._cache_dit_runtime.refresh = mocker.Mock()
+    pipeline._file_backed_offload = True
+    controller = mocker.Mock()
+    pipeline._dlo_residency_controller = controller
+    context: dict = {}
+
+    _run_file_backed_pass(pipeline, request_context=context)
+
+    controller.load_resident_layers.assert_called_once()
+    controller.offload_resident_layers.assert_called_once()
+    assert "dit_workspace_bytes" not in context
+    assert len(model.calls) == 5
+
+
 def test_request_mode_cancellation_stops_before_next_denoise_step(monkeypatch):
     from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
     from vllm_omni.diffusion.data import DiffusionRequestAbortedError
