@@ -1020,19 +1020,42 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     return 0
             return self.send_chunks(entries, propagate_errors=True, wait_for_delivery=True)
 
+    def _has_active_external_req_id(self, ext_id: str) -> bool:
+        if super()._has_active_external_req_id(ext_id):
+            return True
+        with self._state_lock():
+            return any(state.external_req_id == ext_id for state in self._native_requests.values())
+
     def _cleanup_finished_entries(self, finished_req_ids: list[str]) -> None:
         for req_id in finished_req_ids:
             with self._state_lock():
                 state = self._native_requests.pop(req_id, None)
                 self._failed_send_req_ids().discard(req_id)
+                ext_still_live = state is not None and any(
+                    other.external_req_id == state.external_req_id for other in self._native_requests.values()
+                )
             self._uncommitted_payloads.pop(req_id, None)
             getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
             self._paused_chunk_receivers.discard(req_id)
             self._chunk_receiver_handles.pop(req_id, None)
             self.cleanup_finished_request(req_id)
-            if state is not None:
+            if (
+                state is not None
+                and not ext_still_live
+                and state.external_req_id != req_id
+                and hasattr(self, "_lock")
+                and hasattr(self, "_pending_save_counts")
+            ):
+                ext_id = state.external_req_id
+                if not self._has_active_external_req_id(ext_id):
+                    with self._lock:
+                        if self._pending_save_counts.get(ext_id, 0):
+                            self._deferred_send_cleanup.add(ext_id)
+                        else:
+                            self._clear_send_state_key(ext_id)
+            if state is not None and not ext_still_live:
                 self._pending_streaming_prefills.pop(state.external_req_id, None)
-            if state is not None and state.external_req_id in self._deferred_shm_releases:
+            if state is not None and not ext_still_live and state.external_req_id in self._deferred_shm_releases:
                 self._deferred_shm_releases.discard(state.external_req_id)
                 self._unlink_unconsumed(state.external_req_id)
 
