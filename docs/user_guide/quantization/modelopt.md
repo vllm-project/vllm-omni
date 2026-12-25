@@ -237,6 +237,32 @@ different input scales continue to use separate projections in both modes.
 If rebasing would round a nonzero NVFP4 block scale to zero, loading fails.
 Use `auto` or `off` to avoid requantization.
 
+### Ascend online quantization and Eagle
+
+For Cosmos3 Nano on Ascend, use `--additional-config '{"cosmos3_qkv_fusion":"auto"}'`
+to enable eligible packed QKV projections. With BF16 activations, the NPU path
+supports dense weights and the following **online** transformer quantization
+options, starting from floating-point weights:
+
+| Method | `--diffusion-quantization-config` | Device gate |
+| --- | --- | --- |
+| Dynamic INT8 | `'{"transformer":{"method":"int8","activation_scheme":"dynamic"}}'` | A2, A3, A5 |
+| MXFP8 | `'{"transformer":{"method":"mxfp8"}}'` | A5 |
+
+Both `auto` and `requantize` use the same online path. The ModelOpt scale rules
+above apply to checkpoint scales, not scales created during online loading.
+If only some Q/K/V projections are ignored, or a rule matches only the packed
+name, they stay separate. Ignoring all three keeps the packed projection dense.
+
+For the standard transformer (4096 hidden units, 32 query heads, 8 KV heads,
+head size 128), a compatible MindIE-SD Eagle wrapper can also fuse the QKV
+split, Q/K RMSNorm and full-width RoPE for batch size 1. Without a compatible
+wrapper or input layout, the model reuses the projection result and runs the
+ordinary Q/K preprocessing. Use `off` to disable packing and Eagle.
+
+This NPU optimization requires TP=1, no pipeline parallelism, and no LoRA,
+mixed-precision schedule or streaming weight loader. Only A5 was validated.
+
 ## Cosmos3 Mixed-Precision Schedule
 
 The experimental Cosmos3 schedule can use the checkpoint-native quantized GEMM for middle denoising
