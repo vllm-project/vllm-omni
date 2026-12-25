@@ -71,6 +71,12 @@ class SophonV2Options:
     # Backchannels and side talk neither stop a reply nor get answered (turn_question_version 3)
     side_gate: bool = False
     think_budget: int = 1600
+    # A tool round thinks before it calls; off, the thinker writes the call at once, and is asked again with a
+    # thought only if it then calls nothing
+    tool_thinking: bool = False
+    # Words the first clause needs before it ends at a clause mark: 2 lets a short acknowledgment ("On it.") be said
+    # at once
+    first_min_words: int = 6
     lead: float = 1.2
     hold_max: float = 3.0
     end_max: float = 8.0
@@ -88,6 +94,8 @@ class SophonV2Options:
     def reply_options(self) -> ReplyOptions:
         return ReplyOptions(
             think_budget=self.think_budget,
+            tool_thinking=self.tool_thinking,
+            first_min_words=self.first_min_words,
             lead=self.lead,
             hold_max=self.hold_max,
             end_max=self.end_max,

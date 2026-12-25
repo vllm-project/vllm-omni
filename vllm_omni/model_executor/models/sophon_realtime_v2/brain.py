@@ -84,6 +84,7 @@ class Brain(Protocol):
         instructions: str,
         rounds: list[dict[str, str]],
         max_tokens: int,
+        thinking: bool = True,
     ) -> AsyncIterator[Piece]: ...
 
     def write(self, conversation: Conversation, reasoning: str, said: str, max_tokens: int) -> AsyncIterator[Piece]: ...
@@ -289,11 +290,12 @@ class EngineBrain:
         instructions: str,
         rounds: list[dict[str, str]],
         max_tokens: int,
+        thinking: bool = True,
     ) -> AsyncIterator[Piece]:
         """The thought and what follows it (a tool call or a conclusion), with the tools in the system prompt and the
-        calls made so far after the user's turn."""
+        calls made so far after the user's turn; without thinking, the call or the conclusion at once."""
         prompt = self.render(
-            instructions, conversation, enable_thinking=True, tools=conversation.tools, rounds=list(rounds)
+            instructions, conversation, enable_thinking=thinking, tools=conversation.tools, rounds=list(rounds)
         )
         return self.stream_text(prompt, max_tokens)
 

@@ -171,20 +171,32 @@ def test_a_given_text_is_said_verbatim_and_the_user_stops_it() -> None:
     assert of(events, "response.done")[0]["response"]["status"] == "cancelled"
 
 
-def test_a_short_sound_does_not_stop_a_say() -> None:
-    brain = FakeBrain("Hello.", said_seconds=2.0)
+def test_a_short_sound_does_not_stop_a_say_and_its_reply_waits_for_it() -> None:
+    brain = FakeBrain("Hello.", said_seconds=0.6)
+    text = "Submit the form now? Please confirm or cancel."
 
     async def run():
         events: list[dict] = []
         session = make_session(brain, events)
-        await session.say("Submit the form now? Please confirm or cancel.")
-        await stream(session, np.concatenate([quiet(0.5), voice(0.15), quiet(2.5)]))
+        await session.say(text)
+        await stream(session, np.concatenate([quiet(0.3), voice(0.15), quiet(2.5)]))
         await session.close()
         return events
 
     events = asyncio.run(run())
-    # A cough is shorter than barge_ms: the say goes on.
-    assert of(events, "response.done")[0]["response"]["status"] == "completed"
+    ends = [event["response"] for event in of(events, "response.done")]
+    # A cough is shorter than barge_ms: the say goes on to its end.
+    assert ends[0]["status"] == "completed"
+    assert of(events, "response.output_text.done")[0]["text"] == text
+    # The turn the cough took is answered only after it: two responses are never open at once.
+    open_now = 0
+    for event in events:
+        if event["type"] == "response.created":
+            open_now += 1
+            assert open_now == 1
+        elif event["type"] == "response.done":
+            open_now -= 1
+    assert len(ends) == 2 and of(events, "response.output_text.done")[1]["text"] == "Hello."
 
 
 def test_a_cleared_input_buffer_drops_the_audio_whose_turn_was_not_taken() -> None:
@@ -242,7 +254,7 @@ class ToolBrain(FakeBrain):
     def __init__(self) -> None:
         super().__init__("It's sunny in Melbourne.")
 
-    async def think_with_tools(self, conversation, instructions, rounds, max_tokens):
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
         if not rounds:
             yield Piece(text="Need live data.</think>")
             yield Piece(
@@ -372,3 +384,66 @@ def test_a_text_only_session_says_nothing() -> None:
     assert not of(events, "response.output_audio.delta") and not of(events, "response.output_audio.done")
     assert of(events, "response.output_text.done")[0]["text"] == "Hello there, nice to meet you."
     assert [event["response"]["status"] for event in done] == ["completed", "completed"]
+
+
+TASK = {
+    "type": "function",
+    "name": "computer_task",
+    "parameters": {"type": "object", "properties": {"instruction": {"type": "string"}}, "required": ["instruction"]},
+}
+STOP = {"type": "function", "name": "stop_task"}
+TASK_CALL = "<function=computer_task>\n<parameter=instruction>\nFill in the form\n</parameter>\n</function>"
+STOP_CALL = "<function=stop_task>\n</function>"
+
+
+class TaskBrain(FakeBrain):
+    """The turn question never finds the user finished; the thinker has its call ready at once."""
+
+    def __init__(self, call: str) -> None:
+        super().__init__("")
+        self.call = call
+
+    async def turn_probabilities(self, samples, language, assistant_said, version):
+        return [0.01, 0.01, 0.01, 0.97]
+
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
+        if not rounds:
+            yield Piece(text=f"<tool_call>\n{self.call}\n</tool_call>")
+        else:
+            yield Piece(text="</think>")
+
+    async def write(self, conversation, reasoning, said, max_tokens):
+        await asyncio.sleep(0.05)
+        yield Piece(is_end=True)
+
+
+def calls_while_the_user_pauses(call: str) -> tuple[int, int]:
+    """The user pauses 0.4 s twice inside a sentence the turn question calls unfinished: the calls sent before the
+    sentence ends, and after it."""
+
+    async def run():
+        events: list[dict] = []
+        session = make_session(TaskBrain(call), events)
+        session.configure(tools=[TASK, STOP])
+        for _ in range(2):
+            await stream(session, np.concatenate([voice(0.8), quiet(0.4)]))
+        await stream(session, voice(0.8))
+        before = len(of(events, "response.function_call_arguments.done"))
+        await stream(session, quiet(2.0))
+        after = len(of(events, "response.function_call_arguments.done"))
+        await session.close()
+        return before, after
+
+    return asyncio.run(run())
+
+
+def test_a_pause_inside_a_sentence_does_not_send_half_a_task() -> None:
+    before, after = calls_while_the_user_pauses(TASK_CALL)
+    assert before == 0
+    # The whole sentence gets its call once the turn is taken.
+    assert after == 1
+
+
+def test_a_command_without_arguments_takes_the_turn_at_a_pause() -> None:
+    before, _ = calls_while_the_user_pauses(STOP_CALL)
+    assert before >= 1

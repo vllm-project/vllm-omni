@@ -99,6 +99,8 @@ class TurnPolicy:
         self.rem = np.zeros(0, np.float32)
         self.t_sil = 0.0
         self.max_pf = 0.0
+        # The generation and P(finished) of the newest answered turn question
+        self.answered: tuple[int, float] = (-1, 0.0)
         self.side_utt = False
         self.side_asked = False
         self.side_wait = False
@@ -226,6 +228,7 @@ class TurnPolicy:
         if p is None:
             return out
         self.max_pf = max(self.max_pf, p)
+        self.answered = (gen, p)
         if c.side_gate and gen == self.gen and self.in_utt:
             # This utterance came over a reply.
             is_over = self.cut is not None or (self.reply is not None and bool(self.reply.get("released")))
@@ -266,6 +269,12 @@ class TurnPolicy:
             self.pend = None
         return out
 
+    def finished_now(self) -> float | None:
+        """P(finished) from the newest turn question about the quiet the user is in now; None while none has been
+        answered."""
+        gen, p = self.answered
+        return p if gen == self.gen and self.in_utt else None
+
     def release_now(self, why: str) -> list[Action]:
         """The client ends the turn (a commit, or response.create while the user speaks)."""
         out: list[Action] = []
@@ -284,9 +293,15 @@ class TurnPolicy:
         self.stop(out, why)
         return out
 
+    def uncommitted_samples(self) -> int:
+        """Samples of the user's audio not yet in a released turn: the utterance being heard and the part of a frame not
+        yet listened to."""
+        frames = self.utt if self.in_utt else []
+        return sum(len(frame) for frame in frames) + len(self.rem)
+
     def clear(self) -> list[Action]:
-        """The client clears its input buffer: the utterance whose turn is not yet taken is dropped, with the reply
-        begun on it; answers to the turn questions already asked about it are ignored."""
+        """The client clears its input buffer: the utterance not yet released is dropped, with the reply begun on it;
+        answers to the turn questions already asked about it are ignored."""
         out: list[Action] = []
         if self.reply is not None and not self.reply.get("released"):
             self.stop(out, "input_cleared")

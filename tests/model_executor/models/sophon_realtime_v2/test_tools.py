@@ -82,7 +82,7 @@ class ToolBrain:
     def __init__(self) -> None:
         self.rounds_seen: list[list[dict]] = []
 
-    async def think_with_tools(self, conversation, instructions, rounds, max_tokens):
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
         self.rounds_seen.append(list(rounds))
         if not rounds:
             yield Piece(text="Need live data.</think>")
@@ -151,7 +151,7 @@ def test_a_call_goes_to_the_client_and_the_answer_waits_for_its_result() -> None
 class ConfirmBrain(ToolBrain):
     """The thinker calls answer_confirmation; the speaker would otherwise talk on about it."""
 
-    async def think_with_tools(self, conversation, instructions, rounds, max_tokens):
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
         self.rounds_seen.append(list(rounds))
         yield Piece(text="The user agreed.</think>")
         yield Piece(

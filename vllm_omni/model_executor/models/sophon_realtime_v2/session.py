@@ -64,6 +64,13 @@ IMAGE_TTL_S = 10.0
 LONG_UTTERANCE_S = 6.0
 # The longest a verbatim text waits for the reply that is speaking
 SAY_WAIT_S = 30.0
+# A call the thinker decided on takes the turn once the user has been quiet this long. A call that takes no arguments
+# (a command such as "stop", which the turn question may take for a pause) takes it whatever the turn question says;
+# any other call only if the turn question gave this quiet at least CALL_MIN_FINISHED, so a pause in the middle of a
+# sentence does not send half a task.
+CALL_QUIET_MS = 300.0
+CALL_MIN_FINISHED = 0.2
+CALL_QUIET_POLL_S = 0.02
 
 
 @dataclass
@@ -386,6 +393,10 @@ class SophonV2Session:
 
         async def start() -> None:
             await released.wait()
+            # The turn was taken while a verbatim text is being said (a word too short to stop it): this reply opens
+            # once the say's response has ended, so two responses are never open at once.
+            while self.say_response is not None and not self.is_closed:
+                await asyncio.sleep(CALL_QUIET_POLL_S)
             long_hold = float(self.engine.get("long_hold", 0.0))
             user_seconds = len(user) / INPUT_SAMPLE_RATE_HZ if user is not None else 0.0
             if long_hold > 0 and not response.is_started and user_seconds >= LONG_UTTERANCE_S:
@@ -436,14 +447,29 @@ class SophonV2Session:
                     "arguments": json.dumps(arguments, ensure_ascii=False),
                 }
             )
-            # The call closes its response before the client's result is waited for.
-            await reply.close_response_for_call()
+            reply.call_sent()
             try:
                 return await asyncio.wait_for(asyncio.shield(future), reply_options.tool_wait)
             except asyncio.TimeoutError:
                 return "error: the tool did not answer in time"
             finally:
                 self.calls.pop(call_id, None)
+
+        async def take_turn(is_command: bool) -> None:
+            while not released.is_set() and not self.is_closed and self.policy.reply is record:
+                finished = self.policy.finished_now()
+                is_due = is_command or (finished is not None and finished >= CALL_MIN_FINISHED)
+                if is_due and self.policy.in_utt and self.policy.sil_ms >= CALL_QUIET_MS:
+                    await self.carry_out(self.policy.release_now("call"))
+                    return
+                else:
+                    await asyncio.sleep(CALL_QUIET_POLL_S)
+
+        async def hold_call() -> None:
+            # The user has begun to speak over this reply and may be barging in: the call waits until that voice
+            # stops the reply or falls quiet.
+            while not self.is_closed and self.policy.pend is record and self.policy.in_utt and self.policy.sil_ms == 0:
+                await asyncio.sleep(CALL_QUIET_POLL_S)
 
         voice = self.voice_class()(self.brain, self.voice, self.options.language, audio)
         reply_options = replace(
@@ -464,6 +490,8 @@ class SophonV2Session:
             said=said,
             call=call,
             split=split,
+            take_turn=take_turn,
+            hold_call=hold_call,
             fillers_heard=self.fillers_heard,
         )
         response.text_start = said_before
@@ -559,6 +587,8 @@ class SophonV2Session:
                 for sentence in sentences(text):
                     voice.add(sentence, is_first=True)
                 await voice.finish()
+                # Until its audio has played, the user or the client can still stop it.
+                await voice.drain()
             except asyncio.CancelledError:
                 status, reason = "cancelled", self.say_why
                 await voice.cancel()
@@ -568,10 +598,13 @@ class SophonV2Session:
                 await voice.cancel()
             finally:
                 self.saying = None
+            try:
+                if self.is_closed:
+                    return
+                await self.response_done(response, text, status, reason)
+            finally:
+                # Only now may a reply open its own response.
                 self.say_response = None
-            if self.is_closed:
-                return
-            await self.response_done(response, text, status, reason)
             if status == "completed" and self.history:
                 # What the session said goes after the last reply, so later replies know it was said.
                 last = self.history[-1]
