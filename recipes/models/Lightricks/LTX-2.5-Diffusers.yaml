@@ -325,8 +325,10 @@ guide: |
 
   Select the class with `--model-class-name`; no `--task-type` flag is needed.
   The supported model ID is `Lightricks/LTX-2.5-Diffusers`. The gated raw
-  `Lightricks/LTX-2.5` repository only supplies official two-stage sidecars and
-  is not directly loadable with `--model`.
+  `Lightricks/LTX-2.5` repository is not directly loadable with `--model`. It
+  supplies the preferred Native DiffVAE decoder checkpoint and the Full/SFT
+  two-stage sidecars. Without access to it, the other pipelines load the
+  decoder from the model's `diffusion_decoder/` folder and log a warning.
 
   ## Quantization
 
@@ -338,7 +340,9 @@ guide: |
 
   ## Prerequisites
 
-  - Accept both Lightricks model licenses and run `hf auth login`.
+  - Accept the `Lightricks/LTX-2.5-Diffusers` license and run `hf auth login`.
+    Also accept the `Lightricks/LTX-2.5` license for the Native decoder
+    checkpoint; the Full/SFT two-stage pipeline requires it.
   - Use current vLLM-Omni main, targeting vLLM 0.27+.
   - Ensure `ffmpeg` and `ffprobe` are on `PATH`.
   - I2V requires PyAV with the `libx264` encoder.

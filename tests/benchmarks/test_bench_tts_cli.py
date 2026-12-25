@@ -130,6 +130,32 @@ def test_indextts25_is_registered_in_shared_model_configs() -> None:
     assert config["task_extra_body"]["voice_clone"]["extra_params"]["lang"] == "en"
 
 
+def test_step_audio2_mini_is_registered_in_shared_model_configs() -> None:
+    config_path = Path(bench_tts.__file__).with_name("model_configs.yaml")
+    config = bench_tts.load_model_configs(config_path)["stepfun-ai/Step-Audio-2-mini"]
+
+    assert config["supported_tasks"] == ["default_voice"]
+    assert config["trust_remote_code"] is True
+    cmd = bench_tts.build_bench_args(
+        host="localhost",
+        port=8091,
+        model="stepfun-ai/Step-Audio-2-mini",
+        task="default_voice",
+        model_cfg=config,
+        locale="zh",
+        num_prompts=4,
+        concurrency=8,
+        dataset_path="/data/seedtts_testset",
+        wer_eval=False,
+        output_dir=None,
+        result_filename=None,
+        extra_cli_args=[],
+    )
+    assert cmd[cmd.index("--dataset-name") + 1] == "seed-tts-text"
+    assert json.loads(cmd[cmd.index("--extra-body") + 1]) == {"voice": "default"}
+    assert "--trust-remote-code" in cmd
+
+
 def test_build_bench_args_voice_clone(model_configs_path: Path) -> None:
     configs = bench_tts.load_model_configs(model_configs_path)
     cmd = bench_tts.build_bench_args(

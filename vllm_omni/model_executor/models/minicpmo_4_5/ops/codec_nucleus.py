@@ -5,16 +5,22 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
-def _build_sorted_logits(logits, top, ordered, invalid, vocab: tl.constexpr, k: tl.constexpr, block: tl.constexpr):
+@triton.jit(do_not_specialize=["k"])
+def _build_sorted_logits(
+    logits, thresholds, ordered, invalid, vocab: tl.constexpr, k, block: tl.constexpr, top_width: tl.constexpr
+):
     row = tl.program_id(0).to(tl.int64)
     ids = tl.arange(0, block)
     values = tl.load(logits + row * vocab + ids, ids < vocab, -float("inf"))
-    kth = tl.load(top + row * k + k - 1)
+    nans = tl.sum((values != values).to(tl.int32), 0)
+    top = tl.topk(tl.where(values == values, values, float("inf")), top_width)
+    kth = tl.max(tl.where(tl.arange(0, top_width) == k - 1, top, -float("inf")), 0)
+    tl.store(thresholds + row, tl.where(nans >= k, float("nan"), kth))
     higher_count = tl.sum(((ids < vocab) & (values > kth)).to(tl.int32), 0)
     tied_count = tl.sum(((ids < vocab) & (values == kth)).to(tl.int32), 0)
     higher = (ids >= vocab - higher_count) & (ids < vocab)
-    ascending = tl.load(top + row * k + (vocab - 1 - ids), higher & (ids >= vocab - k), -float("inf"))
+    rank = tl.minimum(tl.maximum(vocab - 1 - ids, 0), top_width - 1)
+    ascending = tl.gather(top, rank, 0)
     ranked = tl.where(higher, ascending, tl.where(ids >= vocab - higher_count - tied_count, kth, -float("inf")))
     tl.store(ordered + row * vocab + ids, ranked, ids < vocab)
     has_invalid = tl.sum(((ids < vocab) & ((values != values) | (values == float("inf")))).to(tl.int32), 0) > 0
@@ -22,13 +28,11 @@ def _build_sorted_logits(logits, top, ordered, invalid, vocab: tl.constexpr, k: 
 
 
 @triton.jit
-def _mask_nucleus(
-    logits, top, ordered, cumulative, invalid, tail, vocab: tl.constexpr, k: tl.constexpr, block: tl.constexpr
-):
+def _mask_nucleus(logits, thresholds, ordered, cumulative, invalid, tail, vocab: tl.constexpr, block: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     ids = tl.arange(0, block)
     values = tl.load(logits + row * vocab + ids, ids < vocab, -float("inf"))
-    kth = tl.load(top + row * k + k - 1)
+    kth = tl.load(thresholds + row)
     ranked = tl.load(ordered + row * vocab + ids, ids < vocab, -float("inf"))
     cdf = tl.load(cumulative + row * vocab + ids, ids < vocab, 0)
     discarded = (ids < vocab - 1) & (cdf <= tail)
@@ -43,11 +47,35 @@ def _mask_nucleus(
 
 def filter_codec_nucleus(logits: torch.Tensor, k: int, p: float) -> torch.Tensor:
     rows, vocab = logits.shape
-    top = torch.topk(logits, k, dim=-1).values
+    if not 0 < k <= vocab:
+        raise ValueError("k must fit the codec vocabulary")
+    thresholds = logits.new_empty(rows)
     ordered = torch.empty_like(logits)
     invalid = torch.empty(rows, device=logits.device, dtype=torch.bool)
     block = triton.next_power_of_2(vocab)
-    _build_sorted_logits[(rows,)](logits, top, ordered, invalid, vocab, k, block, num_warps=8)
+    top_width = min(block, max(32, triton.next_power_of_2(k)))
+    _build_sorted_logits[(rows,)](logits, thresholds, ordered, invalid, vocab, k, block, top_width, num_warps=8)
     cumulative = ordered.softmax(-1).cumsum(-1)
-    _mask_nucleus[(rows,)](logits, top, ordered, cumulative, invalid, 1.0 - p, vocab, k, block, num_warps=8)
+    _mask_nucleus[(rows,)](logits, thresholds, ordered, cumulative, invalid, 1.0 - p, vocab, block, num_warps=8)
     return logits
+
+
+@triton.jit
+def _draw_frame_noise(probabilities, noise, cursor, output, vocab: tl.constexpr, block: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    ids = tl.arange(0, block)
+    frame = tl.load(cursor)
+    prob = tl.load(probabilities + row * vocab + ids, ids < vocab, other=0.0)
+    sample = tl.load(noise + (frame * tl.num_programs(0) + row) * vocab + ids, ids < vocab, other=1.0)
+    scores = tl.div_rn(prob, sample)
+    nan_index = tl.min(tl.where((ids < vocab) & (scores != scores), ids, vocab), 0)
+    maximum = tl.max(tl.where((ids < vocab) & (scores == scores), scores, -float("inf")), 0)
+    winner = tl.min(tl.where((ids < vocab) & (scores == maximum), ids, vocab), 0)
+    tl.store(output + row, tl.where(nan_index < vocab, nan_index, winner))
+
+
+def draw_frame_noise(probabilities: torch.Tensor, noise: torch.Tensor, cursor: torch.Tensor) -> torch.Tensor:
+    rows, vocab = probabilities.shape
+    output = torch.empty(rows, device=probabilities.device, dtype=torch.long)
+    _draw_frame_noise[(rows,)](probabilities, noise, cursor, output, vocab, triton.next_power_of_2(vocab), num_warps=8)
+    return output

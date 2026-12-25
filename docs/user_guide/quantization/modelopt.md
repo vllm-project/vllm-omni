@@ -217,6 +217,52 @@ omni = Omni(
 | `--linear-backend cutlass` | str | auto | Select the validated CUTLASS linear backend for supported ModelOpt NVFP4 or mixed FP8/NVFP4 diffusion stages |
 | `--moe-backend cutlass` | str | auto | Select the validated CUTLASS MoE backend for supported ModelOpt mixed MoE checkpoints |
 
+## Cosmos3 QKV fusion
+
+Cosmos3 Nano and Super accept `cosmos3_qkv_fusion` in `--additional-config`.
+Cosmos3 keeps Q, K and V separate by default (`off`). To fuse eligible BF16
+projections and quantized projections with identical input and global weight
+scales, pass `--additional-config '{"cosmos3_qkv_fusion":"auto"}'`.
+Precision is resolved per attention layer,
+so a BF16 reasoner and a quantized generator can use the same packed projection
+path. Layers with different Q/K/V recipes or exclusions keep separate projections.
+Even for BF16, changing the GEMM shape can change rounding and the final video.
+
+To allow weight-side rounding when input scales match, pass
+`--additional-config '{"cosmos3_qkv_fusion":"requantize"}'`.
+For tensorwise ModelOpt FP8 this can requantize the projection weights once
+at load time. For NVFP4 it can round the per-block scales to use a common
+global weight scale while preserving the packed FP4 weights. Triplets with
+different input scales continue to use separate projections in both modes.
+If rebasing would round a nonzero NVFP4 block scale to zero, loading fails.
+Use `auto` or `off` to avoid requantization.
+
+### Ascend online quantization and Eagle
+
+For Cosmos3 Nano on Ascend, use `--additional-config '{"cosmos3_qkv_fusion":"auto"}'`
+to enable eligible packed QKV projections. With BF16 activations, the NPU path
+supports dense weights and the following **online** transformer quantization
+options, starting from floating-point weights:
+
+| Method | `--diffusion-quantization-config` | Device gate |
+| --- | --- | --- |
+| Dynamic INT8 | `'{"transformer":{"method":"int8","activation_scheme":"dynamic"}}'` | A2, A3, A5 |
+| MXFP8 | `'{"transformer":{"method":"mxfp8"}}'` | A5 |
+
+Both `auto` and `requantize` use the same online path. The ModelOpt scale rules
+above apply to checkpoint scales, not scales created during online loading.
+If only some Q/K/V projections are ignored, or a rule matches only the packed
+name, they stay separate. Ignoring all three keeps the packed projection dense.
+
+For the standard transformer (4096 hidden units, 32 query heads, 8 KV heads,
+head size 128), a compatible MindIE-SD Eagle wrapper can also fuse the QKV
+split, Q/K RMSNorm and full-width RoPE for batch size 1. Without a compatible
+wrapper or input layout, the model reuses the projection result and runs the
+ordinary Q/K preprocessing. Use `off` to disable packing and Eagle.
+
+This NPU optimization requires TP=1, no pipeline parallelism, and no LoRA,
+mixed-precision schedule or streaming weight loader. Only A5 was validated.
+
 ## Cosmos3 Mixed-Precision Schedule
 
 The experimental Cosmos3 schedule can use the checkpoint-native quantized GEMM for middle denoising
@@ -248,8 +294,9 @@ The schedule supports tensor parallelism and HSDP. Regression tests cover FP8
 and native or emulated NVFP4 with TP 2 and 4, Ulysses SP 2 and 4, CFG 2, and
 the pairwise TP/SP/CFG combinations, and with HSDP alone, with Ulysses SP or
 CFG, and with `hsdp_replicate_size=2`. HSDP cannot be combined with CPU offload.
-Under HSDP, NVFP4 packed weights stay replicated, so their memory does not
-shrink with the shard count.
+Block-local `pre_sharded` HSDP can shard packed NVFP4 parameters on models
+that opt in. Scalar global scales and model-specific exceptions remain
+replicated. The `full` strategy keeps NVFP4 packed weights replicated.
 
 ModelOpt FP8 routed experts (`FusedMoE` layers) follow the same schedule. On
 A16 steps, the experts are dequantized from the live FP8 weights and run with

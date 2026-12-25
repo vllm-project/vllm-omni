@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from vllm.logger import DEFAULT_LOGGING_CONFIG
+from vllm.platforms import current_platform
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
@@ -136,6 +137,16 @@ _TALKER_DRAFT_TOP_LEVEL_FIELDS = (
     "mask_token_id",
     "target_layer_ids",
 )
+_TALKER_DSPARK_UPDATES = {
+    "async_scheduling": True,
+    "default_sampling_params.stop_token_ids": [],
+    "speculative_config": {
+        "method": "dspark",
+        "model": str(_TALKER_DRAFT_DIR),
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+    },
+}
 talker_dspark_params = [
     pytest.param(
         OmniServerParams(
@@ -143,16 +154,14 @@ talker_dspark_params = [
             stage_config_path=modify_stage_config(
                 get_deploy_config_path("minicpmo_4_5_turn.yaml"),
                 updates={
-                    # The resolved CUDA stage list places the Talker at index 1.
-                    "platforms.cuda.stages.1.async_scheduling": True,
-                    "platforms.cuda.stages.1.default_sampling_params.stop_token_ids": [],
-                    "platforms.cuda.stages.1.speculative_config": {
-                        "method": "dspark",
-                        "model": str(_TALKER_DRAFT_DIR),
-                        "num_speculative_tokens": 7,
-                        "draft_sample_method": "probabilistic",
+                    # Stage 1 is the Talker. ROCm has no Talker overlay, so it reads the draft
+                    # from the shared stage. The CUDA overlay sets ngram and wins over the
+                    # shared stage, so the draft goes there too.
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: _TALKER_DSPARK_UPDATES,
                     },
-                    "stages": {0: {"default_sampling_params.max_tokens": 64}},
+                    **{f"platforms.cuda.stages.1.{key}": value for key, value in _TALKER_DSPARK_UPDATES.items()},
                 },
             ),
             use_stage_cli=False,
@@ -303,12 +312,6 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
 
 # Merge selection (`-m 'advanced_model and cuda'`) reuses module-scoped
 # ``omni_server`` only while the next collected item's param value matches.
-# Keep every ``test_params`` case (id ``async_chunk``) in one contiguous block
-# before Talker DSpark. ``turn_async_chunk`` is a different deploy
-# (``session_mode: turn``); it stays the second parameter of
-# ``test_text_to_text_001``, after this block.
-
-
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
@@ -395,19 +398,24 @@ def test_mix_to_text_audio_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
+text_to_text_params = [
+    pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params
+] + [
+    p if current_platform.is_cuda() else pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model])
+    for p in turn_test_params
+]
+
+
 @pytest.mark.core_model
-@pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params + turn_test_params, indirect=True)
+@pytest.mark.parametrize("omni_server", text_to_text_params, indirect=True)
 def test_text_to_text_001(omni_server, openai_client) -> None:
-    """
-    Test text-only input generating text output via OpenAI API.
-    Deploy Setting: default single GPU
-    Input Modal: text
-    Output Modal: text
-    Input Setting: stream=False
-    """
+    _check_text_to_text(omni_server, openai_client)
+
+
+def _check_text_to_text(omni_server, openai_client) -> None:
+    """Check non-streaming text-only chat responses on both Duplex and Turn deployments."""
     messages = dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt())
 
     request_config = {
@@ -423,7 +431,7 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.usefixtures("minicpmo_talker_draft")
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
@@ -448,6 +456,15 @@ def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
     assert all(response.success and response.audio_bytes for response in responses)
     # Only stage 1 with a loaded draft verifies codes. Read from the start: the line is logged once.
     assert "MiniCPM-o 4.5 Talker is verifying draft codes" in _read_prompt_selection_log(0)
+
+
+@pytest.mark.advanced_model
+@pytest.mark.omni
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.usefixtures("minicpmo_talker_draft")
+@pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
+def test_text_to_text_talker_dspark(omni_server, openai_client) -> None:
+    _check_text_to_text(omni_server, openai_client)
 
 
 @pytest.mark.full_model

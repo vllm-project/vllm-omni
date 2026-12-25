@@ -13,9 +13,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import resolve_continuation_request
 from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
 
 from .packed_tokens import minimax_h3_pack_audio_latent, minimax_h3_patchify_video_latent
@@ -48,6 +50,11 @@ class ContinuationWindow:
     @property
     def overlap_audio_t(self) -> int:
         return _audio_t(self.start + self.overlap) - self.audio_start
+
+    @property
+    def pinned_audio_t(self) -> int:
+        end = self.start + self.overlap
+        return self.overlap_audio_t - (_audio_t(end) * 3 > end * 5)
 
 
 @dataclass(frozen=True)
@@ -85,6 +92,29 @@ def resolve_continuation(extra: Mapping[str, Any], *, task: str, step_execution:
     if not 107 <= window <= 345 or overlap >= window:
         raise OmniClientError("MiniMax H3 continuation window must be 107..345 frames and exceed its overlap")
     return window, overlap
+
+
+CONTINUATION_PINS = ("none", "video", "all")
+
+
+def resolve_continuation_pin(extra: Mapping[str, Any], *, continuation: tuple[int, int] | None) -> str:
+    pin = extra.get("continuation_pin", "none")
+    if pin not in CONTINUATION_PINS:
+        raise OmniClientError(f"MiniMax H3 continuation_pin must be one of {', '.join(CONTINUATION_PINS)}")
+    if pin != "none" and continuation is None and resolve_continuation_request(extra) is None:
+        raise OmniClientError("MiniMax H3 continuation_pin requires long_video_mode=continuation or continue_from")
+    if pin == "all" and extra.get("audio_mode") == "lock_source":
+        raise OmniClientError("MiniMax H3 continuation_pin=all cannot be combined with audio_mode=lock_source")
+    return pin
+
+
+def resolve_continue_return_overlap(extra: Mapping[str, Any]) -> bool:
+    value = extra.get("continue_return_overlap", False)
+    if not isinstance(value, bool):
+        raise OmniClientError("MiniMax H3 continue_return_overlap must be a boolean")
+    if value and resolve_continuation_request(extra) is None:
+        raise OmniClientError("MiniMax H3 continue_return_overlap requires continue_from")
+    return value
 
 
 def continuation_uses_timeline_guides(task: str) -> bool:
@@ -186,6 +216,38 @@ def _join(guide: torch.Tensor, existing: torch.Tensor | None, *, first: bool) ->
     return torch.cat((guide, existing) if first else (existing, guide), dim=0)
 
 
+def _x0_pin(stream: str, clean_rows: torch.Tensor, pinned: torch.Tensor) -> dict[str, torch.Tensor]:
+    restore = (~pinned).float()
+    return {
+        f"{stream}_edit_clean_rows": clean_rows,
+        f"{stream}_edit_mask_rows": torch.ones_like(restore),
+        f"{stream}_edit_restore_mask_rows": restore,
+    }
+
+
+def pin_args(
+    args: Mapping[str, Any], video_tail: torch.Tensor, audio_tail: torch.Tensor | None = None
+) -> dict[str, torch.Tensor]:
+    steps = torch.arange(args["latent_t"], device=video_tail.device)
+    video = F.pad(video_tail, (0, 0, 0, 0, 0, len(steps) - video_tail.shape[2]))
+    pins = _x0_pin(
+        "video",
+        minimax_h3_patchify_video_latent(video, patch_size=(1, 2, 2)),
+        (steps < video_tail.shape[2]).repeat_interleave(video_tail.shape[3] * video_tail.shape[4] // 4),
+    )
+    if audio_tail is not None:
+        steps = torch.arange(args["audio_t"], device=audio_tail.device)
+        audio = F.pad(audio_tail, (0, len(steps) - audio_tail.shape[-1]))
+        pins.update(
+            _x0_pin(
+                "audio",
+                minimax_h3_pack_audio_latent(audio),
+                (steps < audio_tail.shape[-1]).repeat(audio_tail.shape[0]),
+            )
+        )
+    return pins
+
+
 # Clean conditions a T2VA/FL2VA request pins to frames of its first window: the
 # FL2VA first frame, and that keyframe re-expressed as a guide behind a prefix.
 _FIRST_WINDOW_CONDITION_KEYS = (
@@ -214,6 +276,7 @@ def window_args(
     audio_tail: torch.Tensor | None = None,
     timeline_guide: bool = False,
     audio_origin: int = 0,
+    pin: str = "none",
 ) -> dict[str, Any]:
     """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
@@ -232,7 +295,10 @@ def window_args(
             :, window.audio_start - audio_origin : window.audio_end - audio_origin
         ].reshape(-1, 32)
     if video_tail is not None and audio_tail is not None:
+        audio_tail = audio_tail[..., : window.pinned_audio_t]
         args.update(latent_guide_args(kwargs, video_tail, audio_tail, timeline_guide=timeline_guide))
+        if pin != "none":
+            args.update(pin_args(args, video_tail, audio_tail if pin == "all" else None))
     return args
 
 
@@ -245,6 +311,7 @@ def diffuse_continuation(
     text_conditioning: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix: LatentPrefix | None = None,
     timeline_guides: bool = False,
+    pin: str = "none",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
@@ -292,6 +359,7 @@ def diffuse_continuation(
             audio_tail=audio[..., -window.overlap_audio_t :] if guided else None,
             timeline_guide=timeline_guides or (prefix is not None and index == 0),
             audio_origin=_audio_t(origin),
+            pin=pin,
         )
         if text_conditioning is not None:
             args["text_embeddings"], args["text_tags"] = text_conditioning[index]
@@ -310,8 +378,10 @@ def diffuse_continuation(
         if video is None or audio is None:
             video, audio = sampled_video, sampled_audio
         else:
+            kept = window.pinned_audio_t
             video = torch.cat((video, sampled_video[:, :, overlap_v:].to(video.device)), dim=2)
-            audio = torch.cat((audio, sampled_audio[..., window.overlap_audio_t :].to(audio.device)), dim=-1)
+            audio = audio[..., : audio.shape[-1] - window.overlap_audio_t + kept]
+            audio = torch.cat((audio, sampled_audio[..., kept:].to(audio.device)), dim=-1)
     assert video is not None and audio is not None
     if video.shape[2] != kwargs["latent_t"] or audio.shape[-1] != kwargs["audio_t"]:
         raise RuntimeError("MiniMax H3 continuation produced inconsistent cumulative AV lengths")

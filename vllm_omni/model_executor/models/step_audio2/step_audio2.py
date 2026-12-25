@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
@@ -87,6 +90,7 @@ class StepAudio2ForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
                 f"Invalid model_stage: {self.model_stage}. Must be 'thinker'/'step_audio2_thinker' or 'token2wav'"
             )
 
+        self.requires_request_ids = getattr(self.model, "requires_request_ids", False)
         self.make_empty_intermediate_tensors = (
             self.thinker.make_empty_intermediate_tensors if self.model_stage == "thinker" else lambda: None
         )
@@ -170,6 +174,12 @@ class StepAudio2ForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
     def load_weights(self, weights):
         """Load weights"""
         return self.model.load_weights(weights)
+
+    def on_requests_finished(self, finished_req_ids) -> None:
+        """Forward request-completion cleanup to the active stage model."""
+        handler = getattr(self.model, "on_requests_finished", None)
+        if callable(handler):
+            handler(finished_req_ids)
 
     def move_submodules_to_devices(
         self,

@@ -12,7 +12,7 @@ Stage1 stop ids in the deploy config, not by a separate pipeline.
 ```text
 /v1/realtime?duplex=1
   -> DuplexSessionRunner (one per session)
-       plugin.plan_append: one client commit -> one ephemeral four-stage request
+       plugin.plan_append: one committed turn -> one ephemeral four-stage request
   -> Stage0 Qwen3-ASR              speech -> transcript (vision-only turns get a silent pad)
   -> Stage1 AURA_v2 thinker        transcript + frames + session history -> <|silent|> or <|respond|> + text
        two-token logits processor (silent/respond gate, then the reply)
@@ -31,8 +31,10 @@ handoff.
 
 ## Supported scope
 
-- Push-to-talk speech plus video frames, and vision-only commits (frames with
-  no speech) for proactive replies; video is required, audio is optional.
+- The web demo defaults to Silero `server_vad` for speech with video.
+  Use `--manual` for push-to-talk or `--semantic-vad` for Smart Turn.
+  The client can also commit frames alone for proactive replies.
+  Video is required and audio is optional.
 - One ephemeral request per commit (`supports_turn_commit_only`). The next
   commit may start while the previous reply's Talker and Code2Wav still drain
   (`supports_concurrent_turn_requests`).
@@ -40,14 +42,19 @@ handoff.
   client, and answered with a spoken follow-up.
 - Multi-turn context kept per session on Stage1.
 
-It does not claim:
+With VAD enabled, the [AURA browser client](../user_guide/examples/online_serving/aura_omni.md#aura_v2)
+sets `extra_body.auto_response=false` and streams microphone audio with the
+latest camera frame. It leaves `is_speech` unset so the server detects speech
+and commits the turn. Between utterances the client can still commit a
+video-only observation with `is_speech=false`. A late observation cannot
+commit pending speech. After a speech commit, the thinker still decides
+whether to speak or stay silent.
 
-- typed text turns (the only text-only turn is the tool follow-up);
-- server-side VAD (the client commits).
+The only text-only turn is a tool follow-up. Typed user turns are unsupported.
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
-and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both
-the attention KV and the GDN state through vLLM's own cache. The omni
+so a prefix hit restores both the attention KV and the GDN state through
+vLLM's own cache. The omni
 single-group output cache stays off: hybrid attention has more than one KV
 group, and Stage1 only needs the text.
 
@@ -70,6 +77,15 @@ false`; whether V2 still needs that setting is not measured. Stage1 keeps the
 temperature from the deploy profile (the shipped profile uses 0.2). The plugin
 forces ``min_tokens`` to 0 and the penalty fields to their no-penalty values so
 a penalty cannot push the control token; it does not override temperature.
+
+### Optional DFlash verification
+
+The experimental `aura_omni_v2_2gpu_dflash.yaml` profile inherits the
+two-GPU deployment and enables DFlash only on Stage1. The draft model
+proposes up to three tokens per step. The AURA thinker verifies them using
+the existing control-token processor. Stage0, Talker and Code2Wav retain
+their baseline configuration. See the [two-GPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/AURA/AURA_v2-H200.md)
+for the checkpoint and launch options.
 
 ## Control-token families
 
@@ -142,8 +158,21 @@ call is the whole turn, so the follow-up `response.create` is not rejected as
 process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
-the follow-up. When the history passes 45 video turns, the oldest 30 are
-dropped, matching the reference gateway's trim.
+the follow-up.
+
+Idle camera turns can fill the video history even without speech. Before
+rendering a prompt, `asr2aura` counts the current clip alongside the stored
+clips and uses the Stage 1 model config supplied by the dispatcher. AURA
+keeps up to 45 clips and removes the oldest 30 on overflow, matching the
+native gateway and both shipped AURA v2 profiles. A larger processor limit
+does not increase this budget.
+
+When the processor allows fewer clips, AURA uses that lower limit and
+removes half the clips on overflow (rounded down, at least one). With no
+explicit `limit_mm_per_prompt.video`, Qwen3-VL defaults to 32 clips, so
+the 33rd turn retains 17 including the current clip. A limit of 8 retains
+5 on the ninth turn. A zero limit disables video and is incompatible with
+AURA's required camera input.
 
 ## Startup warmup
 

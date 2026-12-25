@@ -88,7 +88,7 @@ def test_deployment_id_fetch_keeps_default_bound(monkeypatch):
     sock.poll.return_value = False
     monkeypatch.setattr(stage_engine_startup.zmq, "Context", lambda: context)
 
-    with pytest.raises(RuntimeError, match="Timed out waiting for deployment id"):
+    with pytest.raises(stage_engine_startup.DeploymentIdTimeoutError, match="Timed out waiting for deployment id"):
         stage_engine_startup.fetch_deployment_id(omni_master_address="127.0.0.1", omni_master_port=5555)
 
     sock.poll.assert_called_once_with(timeout=300_000)

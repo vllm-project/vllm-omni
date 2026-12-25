@@ -170,9 +170,6 @@ _OMNI_MODELS = {
         "qwen3_tts_talker",
         "Qwen3TTSTalkerForConditionalGeneration",
     ),
-    "KimiAudioForConditionalGeneration": ("kimi_audio", "kimi_audio", "KimiAudioForConditionalGeneration"),
-    "KimiAudioARStage": ("kimi_audio", "kimi_audio_ar_stage", "KimiAudioARStage"),
-    "KimiAudioDecoder": ("kimi_audio", "kimi_audio_decoder", "KimiAudioDecoder"),
     "Qwen3TTSTalkerForConditionalGeneration": (
         "qwen3_tts",
         "qwen3_tts_talker",
@@ -205,6 +202,11 @@ _OMNI_MODELS = {
         "personaplex",
         "personaplex_code2wav",
         "PersonaPlexCode2Wav",
+    ),
+    "MagentaRT3ForConditionalGeneration": (
+        "magenta_realtime_3",
+        "mrt3",
+        "MagentaRT3ForConditionalGeneration",
     ),
     ## nemotron_voicechat (NVIDIA-NemotronLabs-VoiceChat-11B, full-duplex S2S;
     ## 3-stage offline speech->speech pipeline: thinker/talker/code2wav)
@@ -352,6 +354,22 @@ _OMNI_MODELS = {
         "fish_omni",
         "fish_omni_model",
         "FishOmniForConditionalGeneration",
+    ),
+    ## fish_realtime (Fish Audio Realtime1-Mini Thinker & ATD)
+    "FishOmniModel": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerForConditionalGeneration",
+    ),
+    "FishRealtimeThinkerMTP": (
+        "fish_realtime",
+        "thinker",
+        "FishRealtimeThinkerMTP",
+    ),
+    "FishAtdForConditionalGeneration": (
+        "fish_realtime",
+        "atd",
+        "FishAtdForConditionalGeneration",
     ),
     ## fish_speech (Fish Speech S2 Pro)
     "FishSpeechSlowARForConditionalGeneration": (
@@ -580,6 +598,11 @@ _OMNI_MODELS = {
         "minimax_h3",
         "encoder",
         "MiniMaxH3Encoder",
+    ),
+    "MiniMaxH3StandaloneEncoder": (
+        "minimax_h3",
+        "encoder",
+        "MiniMaxH3StandaloneEncoder",
     ),
     ## MiniMax-Music3 (text-to-music; AR talker -> flow-matching acoustic decoder)
     "MiniMaxMusic3TalkerForConditionalGeneration": (

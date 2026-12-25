@@ -293,7 +293,7 @@ def test_moe_adapter_fails_before_dense_layers_are_wrapped_without_token_capacit
     )()
     with pytest.raises(
         RuntimeError,
-        match="request-time MoE adapters cannot use the native path",
+        match="MoE LoRA is unavailable because its token capacity was not configured",
     ):
         manager._replace_layers_with_lora(peft_helper)
 
@@ -372,7 +372,7 @@ def test_rejected_moe_adapter_preserves_cache_active_adapter_and_rank(monkeypatc
     for _ in range(2):
         with pytest.raises(
             RuntimeError,
-            match="request-time MoE adapters cannot use the native path",
+            match="MoE LoRA is unavailable because its token capacity was not configured",
         ):
             manager.set_active_adapter(moe_request, lora_scale=1.0)
         assert _state() == state_before_rejection
@@ -418,16 +418,19 @@ def test_dense_only_adapter_still_wraps_without_moe_token_capacity(monkeypatch):
         dtype=torch.bfloat16,
     )
 
-    peft_helper = type(
-        "_PH",
-        (),
-        {"r": 1, "target_modules": ["foo"]},
-    )()
-    manager._replace_layers_with_lora(peft_helper)
+    dense = LoRAModel(1, rank=2, loras=_DummyLM(rank=2).loras)
+    helper = SimpleNamespace(r=2, target_modules=["foo"])
+    monkeypatch.setattr(manager, "_load_adapter", lambda request: (dense, helper))
+    manager.set_active_adapter(_dummy_lora_request(1), lora_scale=0.5)
 
+    assert manager._active_adapter_id == 1
+    assert manager._moe_punica_wrapper is None
     assert wrapped_names == ["FakeLinearBase"]
     assert isinstance(pipeline.transformer.foo, _DummyBaseLayerWithLoRA)
     assert isinstance(pipeline.transformer.experts, _TargetMoERunner)
+    (weights,) = pipeline.transformer.foo.set_calls
+    assert torch.all(weights[0] == 1)
+    assert torch.all(weights[1] == 0.5)
 
 
 def test_moe_punica_initializes_public_mapping_metadata(monkeypatch):
@@ -2720,3 +2723,27 @@ def test_failed_installation_keeps_earlier_wrappers_at_their_rank(monkeypatch):
     assert pipeline.transformer.b is layers["b"]
     # The buffers were rebuilt at the previous rank, so nothing is uploaded any more.
     assert manager._active_adapter_id is None
+
+
+@pytest.mark.parametrize("tensor_request", [False, True])
+def test_optional_load_validator_precedes_parsing_and_cache_eviction(monkeypatch, tensor_request):
+    from vllm_omni.lora.request import TensorLoRARequest
+
+    pipeline = _DummyPipeline()
+    manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16)
+    previous = object()
+    manager._registered_adapters[7] = previous
+    parser = Mock(side_effect=AssertionError("adapter parsing must not run"))
+    monkeypatch.setattr("vllm_omni.lora.manager.get_adapter_absolute_path", parser)
+
+    def reject_load():
+        raise ValueError("model disallows this adapter")
+
+    pipeline._validate_diffusion_lora_load = reject_load
+    request_type = TensorLoRARequest if tensor_request else LoRARequest
+    with pytest.raises(ValueError, match="model disallows this adapter"):
+        manager.add_adapter(request_type("rejected", 8, "/unused"))
+    assert manager._registered_adapters == {7: previous}
+    assert manager._active_adapter_id is None
+    assert not manager._lora_modules
+    parser.assert_not_called()

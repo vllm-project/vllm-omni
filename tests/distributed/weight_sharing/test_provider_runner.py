@@ -25,7 +25,7 @@ def provider_runner(weight_sharing, contracts, monkeypatch):
         reload_weights = Mock(side_effect=RuntimeError("upstream load reached"))
 
     runner_cls = load_class_methods(
-        "vllm_omni/worker_v2/omni_model_runner.py",
+        "vllm_omni/worker/omni_model_runner.py",
         "OmniGPUModelRunner",
         ["load_model", "reload_weights", "_publish_shared_backbone_if_configured"],
         {"logger": Mock(), "_model_state_patch_lock": nullcontext()},
