@@ -425,7 +425,7 @@ async def test_remote_image_is_not_fetched_when_item_is_created(monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_inline_image_is_decoded_with_configured_media_connector(monkeypatch) -> None:
+async def test_inline_image_is_decoded_with_configured_media_connector(monkeypatch, tmp_path) -> None:
     media_io_kwargs = {"image": {"rgba_background_color": [0, 0, 0]}}
     settings = []
 
@@ -457,7 +457,7 @@ async def test_inline_image_is_decoded_with_configured_media_connector(monkeypat
     monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "test_svg")
     model_config = SimpleNamespace(
         multimodal_config=SimpleNamespace(media_io_kwargs=media_io_kwargs),
-        allowed_local_media_path="",
+        allowed_local_media_path=str(tmp_path),
         allowed_media_domains=["example.com"],
     )
     websocket = _FakeWebSocket()
@@ -468,7 +468,7 @@ async def test_inline_image_is_decoded_with_configured_media_connector(monkeypat
 
     assert len(connection.session.items) == 1
     assert _websocket_events(websocket)[-1]["error"]["type"] == "invalid_request_error"
-    assert settings == [(media_io_kwargs, "", ["example.com"])] * 2
+    assert settings == [(media_io_kwargs, str(tmp_path), ["example.com"])] * 2
 
 
 @pytest.mark.asyncio
@@ -486,18 +486,17 @@ async def test_item_is_rejected_when_its_images_exceed_the_decode_limit(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_inline_image_check_does_not_use_local_media_path() -> None:
+async def test_missing_local_media_path_is_reported_as_a_server_error(tmp_path) -> None:
     websocket = _FakeWebSocket()
     connection, _renderer = _make_connection(websocket=websocket)
-    connection.engine.model_config.allowed_local_media_path = "/data/missing"
+    connection.engine.model_config.allowed_local_media_path = str(tmp_path / "missing")
 
-    await connection._handle_item_create(_image_create_event(_data_url(_image_bytes("PNG"))))
-    await connection._handle_item_create(_image_create_event(_data_url(b"not an image")))
+    await connection._dispatch_event(_image_create_event(_data_url(_image_bytes("PNG"))))
 
-    assert len(connection.session.items) == 1
-    error = _websocket_events(websocket)[-1]["error"]
-    assert error["type"] == "invalid_request_error"
-    assert "/data/missing" not in error["message"]
+    assert connection.session.items == []
+    [event] = _websocket_events(websocket)
+    assert event["error"]["type"] == "server_error"
+    assert event["error"]["message"] == "Internal server error"
 
 
 @pytest.mark.asyncio
@@ -551,6 +550,7 @@ async def test_media_connector_client_error_is_reported_as_an_invalid_image(monk
         ("__init__", ValueError),
         ("__init__", TypeError),
         ("fetch_image_async", ImportError),
+        ("fetch_image_async", MemoryError),
         ("fetch_image_async", OSError),
         ("fetch_image_async", RuntimeError),
         ("fetch_image_async", VLLMError),
@@ -570,6 +570,7 @@ async def test_media_connector_failure_is_reported_as_a_server_error(monkeypatch
     assert connection.session.items == []
     [event] = _websocket_events(websocket)
     assert event["error"]["type"] == "server_error"
+    assert event["error"]["event_id"] == "evt_create_image"
     assert event["error"]["message"] == "Internal server error"
 
 

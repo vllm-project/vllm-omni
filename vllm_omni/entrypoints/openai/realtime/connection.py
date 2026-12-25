@@ -2125,7 +2125,7 @@ class OpenAIFullDuplexConnection:
             connector = MEDIA_CONNECTOR_REGISTRY.load(
                 envs.VLLM_MEDIA_CONNECTOR,
                 media_io_kwargs=mm_config.media_io_kwargs if mm_config else None,
-                allowed_local_media_path="",
+                allowed_local_media_path=model_config.allowed_local_media_path,
                 allowed_media_domains=model_config.allowed_media_domains,
                 decoded_budget=MediaDecodedBudget(),
                 download_budget=MediaRequestDownloadBudget(),
@@ -2137,7 +2137,7 @@ class OpenAIFullDuplexConnection:
                 await connector.fetch_image_async(image_url)
         except (ValueError, NotImplementedError, VLLMClientError) as exc:
             raise ValueError(f"Invalid input_image: {sanitize_message(str(exc))}") from exc
-        except (ImportError, OSError, RuntimeError, VLLMError):
+        except (ImportError, MemoryError, OSError, RuntimeError, VLLMError):
             raise
         except Exception as exc:
             logger.warning("Failed to decode input_image", exc_info=True)

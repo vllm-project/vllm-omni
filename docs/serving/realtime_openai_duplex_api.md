@@ -188,11 +188,12 @@ reduction is required.
 Use `conversation.item.create` to add `input_text` or `input_image` content to
 the conversation history. Images do not start a response; send `response.create`
 after adding the item. Images sent as data URLs are decoded when the item is
-created. An image that cannot be decoded returns an `invalid_request_error` and
-is not added to the history. Remote `input_image.image_url` values are passed
-through the model's chat multimodal renderer, which validates and materializes
-supported image URLs when a response is created. Image understanding requires a
-model with image input support.
+created. If decoding fails, the item is not added to the history and an error is
+returned: `invalid_request_error` for an invalid image, or `server_error` for a
+server failure such as a memory error. Remote `input_image.image_url` values are
+passed through the model's chat multimodal renderer, which validates and
+materializes supported image URLs when a response is created. Image
+understanding requires a model with image input support.
 
 ## Availability and Limitations
 
