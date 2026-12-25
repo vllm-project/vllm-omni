@@ -293,15 +293,22 @@ class Qwen3Omni_VisionTransformer(_Qwen3Omni_VisionTransformer):
         # single-frame video can have the same grid, so use the input modality.
         if len(chunks) <= 1 or (is_image and covered <= _MAX_EAGER_VISION_TOKENS):
             return self.forward_with_encoder_metadata(x, self.prepare_encoder_metadata(grid_thw))
+
+        # Pack consecutive images without copying or reordering pixels. Keep
+        # oversized images and individual video chunks in their own forwards.
         outputs = []
-        for offset, count, frames, height, width in chunks:
-            grid = torch.tensor([[frames, height, width]], dtype=torch.int32)
-            outputs.append(
-                self.forward_with_encoder_metadata(
-                    x[offset : offset + count],
-                    self.prepare_encoder_metadata(grid),
-                )
-            )
+        start = 0
+        grid = []
+        for i, (offset, count, frames, height, width) in enumerate(chunks):
+            grid.append((frames, height, width))
+            end = offset + count
+            if is_image and i + 1 < len(chunks):
+                next_count = chunks[i + 1][1]
+                if end - start + next_count <= _MAX_EAGER_VISION_TOKENS:
+                    continue
+            outputs.append(self.forward_with_encoder_metadata(x[start:end], self.prepare_encoder_metadata(grid)))
+            start = end
+            grid = []
         return torch.cat(outputs, dim=0)
 
     def forward_with_encoder_metadata(self, x: torch.Tensor, metadata: dict[str, torch.Tensor]) -> torch.Tensor:

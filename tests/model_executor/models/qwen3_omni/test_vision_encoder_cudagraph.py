@@ -306,16 +306,27 @@ class _Rotary:
         return angles.cos(), angles.sin()
 
 
-@pytest.mark.parametrize("budget, expected_rows", [(24, [20]), (20, [20]), (19, [8, 12])])
-def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, expected_rows):
+@pytest.mark.parametrize(
+    "budget, grids, expected_rows, fallback_rows",
+    [
+        (24, [[1, 2, 4], [1, 6, 2]], [20], [20]),
+        (20, [[1, 2, 4], [1, 6, 2]], [20], [20]),
+        (19, [[1, 2, 4], [1, 6, 2]], [8, 12], [12, 8]),
+        # The 24-patch image must run alone, then packing resumes.
+        (20, [[1, 2, 4], [1, 6, 2], [1, 2, 2], [1, 4, 6], [1, 4, 2], [1, 2, 4]], [20, 4, 24, 16], [24, 20, 20]),
+        (8192, [[1, 14, 14]] * 57, [8036, 3136], [8036, 3136]),
+    ],
+)
+def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, grids, expected_rows, fallback_rows):
     model = _thinker()
     manager = _cpu_manager(model)
     model.vllm_config = get_current_vllm_config()
     model.visual.blocks = nn.ModuleList([_FrameMixingBlock(), _FrameMixingBlock()])
     monkeypatch.setattr(thinker_module, "_MAX_EAGER_VISION_TOKENS", budget)
-    inputs = _images([[1, 2, 4], [1, 6, 2]])
+    inputs = _images(grids)
     pixels, grid = inputs["pixel_values"], inputs["image_grid_thw"]
-    reference = [model.visual(part, row[None]) for part, row in zip(pixels.split([8, 12]), grid, strict=True)]
+    parts = pixels.split(grid.prod(dim=-1).tolist())
+    reference = [model.visual(part, row[None]) for part, row in zip(parts, grid, strict=True)]
     rows = []
     model.visual.patch_embed.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[0]))
 
@@ -324,11 +335,11 @@ def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, expected_r
     for actual, expected in zip(outputs, reference, strict=True):
         torch.testing.assert_close(actual, expected)
 
-    # Five merged tokens miss the largest captured budget of four.
+    # The manager sorts by descending token count before the eager fallback.
     rows.clear()
     outputs = manager.execute(inputs)
-    assert manager.graph_misses == 2
-    assert rows == expected_rows[::-1]  # The manager sorts by descending token count.
+    assert manager.graph_misses == len(grids)
+    assert rows == fallback_rows
     for actual, expected in zip(outputs, reference, strict=True):
         torch.testing.assert_close(actual, expected)
 
