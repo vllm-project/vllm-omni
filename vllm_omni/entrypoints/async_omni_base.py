@@ -120,12 +120,19 @@ def _log_interaction_error_handler_failure(task: asyncio.Future) -> None:
         logger.error("Interaction error callback failed", exc_info=task.exception())
 
 
+def _wake_shutdown_waiter(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
 class AsyncOmniBase(OmniBase):
     """Shared asyncio foundation of the async entrypoints (see module docstring)."""
 
     _frontend_shutting_down: bool = False
     _shutdown_owner: int | None = None
+    _shutdown_owner_task: asyncio.Task[Any] | None = None
     _shutdown_done: threading.Event | None = None
+    _shutdown_async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] | None = None
     _draining: bool = False
     _in_flight: int = 0
     _drain_idle_event: asyncio.Event | None = None
@@ -153,7 +160,9 @@ class AsyncOmniBase(OmniBase):
         self._output_loop: asyncio.AbstractEventLoop | None = None
         self._output_loop_lock = threading.Lock()
         self._shutdown_owner = None
+        self._shutdown_owner_task = None
         self._shutdown_done = threading.Event()
+        self._shutdown_async_waiters = []
         self._frontend_shutting_down = False
         self._draining = False
         self._in_flight = 0
@@ -773,6 +782,26 @@ class AsyncOmniBase(OmniBase):
             return None
         return done
 
+    async def _wait_for_shutdown_async(self) -> None:
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+        with self._output_loop_lock:
+            if self._shutdown_done is None or self._shutdown_done.is_set():
+                return
+            if current_task is not None and current_task is self._shutdown_owner_task:
+                return
+            if self._shutdown_async_waiters is None:
+                self._shutdown_async_waiters = []
+            waiter: asyncio.Future[None] = loop.create_future()
+            entry = (loop, waiter)
+            self._shutdown_async_waiters.append(entry)
+        try:
+            await waiter
+        finally:
+            with self._output_loop_lock:
+                if self._shutdown_async_waiters is not None:
+                    self._shutdown_async_waiters.remove(entry)
+
     def _on_serving_loop(self) -> bool:
         try:
             loop = asyncio.get_running_loop()
@@ -780,7 +809,7 @@ class AsyncOmniBase(OmniBase):
             return False
         return loop is self._output_loop or loop is getattr(self, "_idle_loop", None)
 
-    def _claim_shutdown(self, timeout: float | None = None) -> bool:
+    def _claim_shutdown(self, timeout: float | None = None, *, owner_task: asyncio.Task[Any] | None = None) -> bool:
         with self._output_loop_lock:
             if self._shutdown_done is None:
                 self._shutdown_done = threading.Event()
@@ -792,6 +821,7 @@ class AsyncOmniBase(OmniBase):
                     "(for example, via await asyncio.to_thread(...))."
                 )
             self._shutdown_owner = threading.get_ident()
+            self._shutdown_owner_task = owner_task
             return True
 
     def _shutdown_owned(self, timeout: float | None = None) -> None:
@@ -803,7 +833,14 @@ class AsyncOmniBase(OmniBase):
             self._close_async_frontend()
             self._shutdown_engine(timeout)
         finally:
-            self._shutdown_done.set()
+            with self._output_loop_lock:
+                self._shutdown_done.set()
+                self._shutdown_owner_task = None
+                waiters, self._shutdown_async_waiters = self._shutdown_async_waiters, None
+                for loop, waiter in waiters or ():
+                    # The waiting loop may have closed since registration.
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_wake_shutdown_waiter, waiter)
 
     def _shutdown_engine(self, timeout: float | None) -> None:
         OmniBase.shutdown(self, timeout)

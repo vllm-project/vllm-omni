@@ -396,10 +396,8 @@ class DuplexOmni(AsyncOmni):
 
     async def aclose(self) -> None:
         """Release sessions and flush the process shutdown before joining it."""
-        if not self._claim_shutdown():
-            done = self._shutdown_wait_event()
-            if done is not None:
-                await asyncio.to_thread(done.wait)
+        if not self._claim_shutdown(owner_task=asyncio.current_task()):
+            await self._wait_for_shutdown_async()
             return
         self._draining = True
         try:
