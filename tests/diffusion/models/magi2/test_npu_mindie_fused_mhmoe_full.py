@@ -28,17 +28,15 @@ adapter_mod = _load_adapter_module()
 
 
 class _FakeParallelConfig:
-    def __init__(self, *, world_size=4, head_groups=2, rank=0):
+    def __init__(self, *, world_size=4, head_group=2, rank=0):
         self.world_size = world_size
-        self.head_groups = head_groups
+        self.head_group = head_group
         self.rank = rank
-        self.weight_mode = "replicated"
-        self.gather_group = None
         self.exchange_group = None
 
     @property
     def position_size(self):
-        return self.world_size // self.head_groups
+        return self.world_size // self.head_group
 
     @property
     def group_id(self):
@@ -110,7 +108,6 @@ def _make_full_layer():
             route_norm=True,
             route_scale=4.9,
             head_parallel_size=2,
-            gather_weight=False,
         ),
         num_heads=heads,
         num_experts=experts,
@@ -140,11 +137,14 @@ def _patch_entry(monkeypatch):
         captured["call"] = kwargs
         return torch.zeros_like(hidden_states)
 
+    def _fake_weight(tensor=None, **kwargs):
+        return SimpleNamespace(tensor=tensor, **kwargs)
+
     mindiesd = SimpleNamespace(
         MHMoEParallelConfig=_FakeParallelConfig,
         MHMoEConfig=lambda **kwargs: SimpleNamespace(**kwargs),
-        MHMoEWeightRef=lambda **kwargs: SimpleNamespace(**kwargs),
-        SharedExpertSpec=_FakeSpec,
+        MHMoEWeight=_fake_weight,
+        SharedExpertWeights=_FakeSpec,
     )
     monkeypatch.setattr(adapter_mod, "_load_fused_mhmoe_entry", lambda: (mindiesd, fake_entry))
     return captured
@@ -160,8 +160,8 @@ def test_t3_adapter_full_pipeline_builds_stacked_shared_weights_per_call(monkeyp
     captured = _patch_entry(monkeypatch)
     layer, folder = _make_full_layer()
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
-    assert adapter.split_weight.data_ptr() == folder.split_linear.weight.data_ptr()
-    assert adapter.merge_weight.data_ptr() == folder.merge_linear.weight.data_ptr()
+    assert adapter.split_weight.tensor.data_ptr() == folder.split_linear.weight.data_ptr()
+    assert adapter.merge_weight.tensor.data_ptr() == folder.merge_linear.weight.data_ptr()
     assert adapter.shared_fc1.data_ptr() == folder.shared_expert_fc1.weight.data_ptr()
     assert adapter.modality_fc2.data_ptr() == folder.modality_specific_shared_expert_fc2.weight.data_ptr()
 
@@ -170,8 +170,8 @@ def test_t3_adapter_full_pipeline_builds_stacked_shared_weights_per_call(monkeyp
     assert out.shape == (2, 3072)
     call = captured["call"]
     assert "pipeline" not in call
-    assert call["split_weight"].data_ptr() == folder.split_linear.weight.data_ptr()
-    assert call["merge_weight"].data_ptr() == folder.merge_linear.weight.data_ptr()
+    assert call["split_weight"].tensor.data_ptr() == folder.split_linear.weight.data_ptr()
+    assert call["merge_weight"].tensor.data_ptr() == folder.merge_linear.weight.data_ptr()
     spec = call["shared_expert"]
     assert spec.w_fc1.shape == (4, 2560, 3072)
     assert spec.w_fc2.shape == (4, 3072, 1280)

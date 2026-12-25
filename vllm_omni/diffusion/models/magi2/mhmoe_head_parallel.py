@@ -6,7 +6,7 @@
 The parameter ``mhmoe_head_parallel_size`` is defined by vllm-omni only and
 does not overlap with the existing TP/SP/DP parallel knobs.  MindIE-SD never
 reads it: the NPU adapter converts the validated value into
-``mindiesd.MHMoEParallelConfig(head_groups=G, ...)``.
+``mindiesd.MHMoEParallelConfig(head_group=G, ...)``.
 
 ``None`` and ``1`` mean "HEAD parallelism disabled" and keep the original
 EP path unchanged.  An explicit value ``G > 1`` must satisfy the P x G grid
@@ -22,7 +22,7 @@ MAX_GROUPED_MATMUL_EXPERTS = 1024
 
 
 def legal_head_groups(num_heads: int, num_experts: int, world_size: int) -> tuple[int, ...]:
-    """Return every ``G`` satisfying H % G == 0, W % G == 0 and ((H/G)*E) % (W/G) == 0."""
+    """Return every ``G`` satisfying H % G == 0 and W % G == 0."""
 
     if isinstance(num_heads, bool) or not isinstance(num_heads, int) or num_heads < 1:
         raise ValueError(f"num_heads must be an integer >= 1, got {num_heads!r}")
@@ -35,9 +35,6 @@ def legal_head_groups(num_heads: int, num_experts: int, world_size: int) -> tupl
         if world_size % head_groups:
             continue
         if num_heads % head_groups:
-            continue
-        position_size = world_size // head_groups
-        if ((num_heads // head_groups) * num_experts) % position_size:
             continue
         valid.append(head_groups)
     return tuple(valid)
@@ -82,8 +79,7 @@ def validate_mhmoe_head_parallel_size(
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             "mhmoe_head_parallel_size must be an integer >= 1 satisfying "
-            "num_heads % G == 0, world_size % G == 0, "
-            "((num_heads / G) * num_experts) % (world_size / G) == 0 and "
+            "num_heads % G == 0, world_size % G == 0 and "
             f"(num_heads / G) * num_experts <= {MAX_GROUPED_MATMUL_EXPERTS} (G > 1); "
             f"legal values for num_heads={num_heads}, num_experts={num_experts}, "
             f"world_size={world_size}: {list(legal)} (1 disables HEAD parallel); got {value!r}"
@@ -92,8 +88,7 @@ def validate_mhmoe_head_parallel_size(
         raise ValueError(
             f"mhmoe_head_parallel_size={value} is invalid for num_heads={num_heads}, "
             f"num_experts={num_experts}, world_size={world_size}; requires G >= 1, "
-            "num_heads % G == 0, world_size % G == 0 and "
-            "((num_heads / G) * num_experts) % (world_size / G) == 0; "
+            "num_heads % G == 0 and world_size % G == 0; "
             f"legal values: {list(legal)} (1 disables HEAD parallel)"
         )
     if value > 1:

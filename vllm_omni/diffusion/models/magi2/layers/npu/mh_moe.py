@@ -117,17 +117,17 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         if requested > 1 and not fused_mhmoe_enabled():
             if not _head_parallel_disabled_warned:
                 logger.warning(
-                    "mhmoe_head_parallel_size=%d%s is ignored because %s is not enabled; keeping the original EP path",
+                    "mhmoe_head_parallel_size=%d is ignored because %s is not enabled; keeping the original EP path",
                     requested,
-                    " (mhmoe_gather_weight is ignored too)" if getattr(config, "gather_weight", False) else "",
                     FUSED_MHMOE_ENV,
                 )
                 _head_parallel_disabled_warned = True
-            config = replace(config, head_parallel_size=1, gather_weight=False)
+            config = replace(config, head_parallel_size=1)
         super().__init__(config, ep_group=ep_group)
         # T6: assigned by Magi2PreviewTransformer.set_mhmoe_quant_config();
         # None keeps the S1 BF16 path untouched.
         self.mhmoe_quant_config = None
+        self.mhmoe_quant_mode = None
         # T3/S05: when HEAD parallel is active and the fused path is enabled,
         # lift the replacement point to the Magi2MultiHeadMoELayer boundary
         # and run fused_mhmoe (split/merge + shared experts).
@@ -193,9 +193,8 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
 
         ``transformer.to("cpu")`` in the conditioning memory window must
         actually release the MoE weights; the adapter's cached detached views
-        (and the sharded weight store's buffers) would otherwise keep the old
-        NPU storages pinned because they are plain Python objects invisible to
-        ``nn.Module._apply``.
+        would otherwise keep the old NPU storages pinned because they are plain
+        Python objects invisible to ``nn.Module._apply``.
         """
         result = super()._apply(fn, recurse)
         adapter = self.__dict__.get("_mindie_fused_mhmoe_adapter")
@@ -207,27 +206,14 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         """Create the adapter and bind device views before the layer loop.
 
         Called once per transformer forward (after the transformer has been
-        staged back to the accelerator).  Binding here restores the weight
-        store's full-layer registration before ``prefetch_moe_self()`` /
-        ``prefetch_moe_next()`` run, so async gathers can still prefetch the
-        next layer.  ``_apply`` drops these transient views whenever the module
-        is moved back to host, so nothing pins device storage across the
-        conditioning memory window.
+        staged back to the accelerator).  ``_apply`` drops these transient views
+        whenever the module is moved back to host, so nothing pins device storage
+        across the conditioning memory window.
         """
         if self._fused_full_enabled:
             adapter = self._get_fused_adapter()
             if adapter is not None:
                 adapter._ensure_view()
-
-    def prefetch_moe_self(self) -> None:
-        adapter = self._get_fused_adapter()
-        if adapter is not None:
-            adapter.prefetch(getattr(self, "layer_id", None))
-
-    def prefetch_moe_next(self) -> None:
-        adapter = self._get_fused_adapter()
-        if adapter is not None:
-            adapter.prefetch_next(getattr(self, "layer_id", None))
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         probabilities, indices = self._route(x_heads)

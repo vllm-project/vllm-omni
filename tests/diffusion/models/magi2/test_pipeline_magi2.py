@@ -508,61 +508,6 @@ def test_native_topology_head_parallel_requires_whole_world_sp():
         _validate_native_topology(config)
 
 
-# S04: --mhmoe-gather-weight switch (default off = S03 replicated layout).
-def test_native_topology_gather_weight_defaults_off_and_accepts_head_parallel():
-    config = _topology_config(sequence_parallel_size=8, ulysses_degree=8)
-    _validate_native_topology(config)
-    assert getattr(config, "mhmoe_gather_weight", False) is False
-    _validate_native_topology(
-        _topology_config(
-            sequence_parallel_size=8,
-            ulysses_degree=8,
-            mhmoe_head_parallel_size=4,
-            mhmoe_gather_weight=True,
-        )
-    )
-
-
-def test_native_topology_rejects_gather_weight_without_head_parallel():
-    with pytest.raises(ValueError, match=r"mhmoe_gather_weight.*mhmoe_head_parallel_size"):
-        _validate_native_topology(
-            _topology_config(sequence_parallel_size=8, ulysses_degree=8, mhmoe_gather_weight=True)
-        )
-
-
-def test_native_topology_rejects_non_bool_gather_weight():
-    for bad in (1, 0, "yes"):
-        with pytest.raises(ValueError, match=r"mhmoe_gather_weight must be a bool"):
-            _validate_native_topology(
-                _topology_config(
-                    sequence_parallel_size=8,
-                    ulysses_degree=8,
-                    mhmoe_head_parallel_size=4,
-                    mhmoe_gather_weight=bad,
-                )
-            )
-
-
-def test_mhmoe_config_gather_weight_requires_head_parallel():
-    from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoEConfig
-
-    base = dict(
-        hidden_size=16,
-        num_heads=4,
-        num_experts=6,
-        top_k=2,
-        expert_intermediate_size=8,
-        params_dtype=torch.bfloat16,
-    )
-    assert Magi2MultiHeadMoEConfig(**base).gather_weight is False
-    cfg = Magi2MultiHeadMoEConfig(**base, head_parallel_size=4, gather_weight=True)
-    assert cfg.gather_weight is True
-    with pytest.raises(ValueError, match=r"gather_weight.*requires mhmoe_head_parallel_size"):
-        Magi2MultiHeadMoEConfig(**base, head_parallel_size=1, gather_weight=True)
-    with pytest.raises(ValueError, match=r"gather_weight must be a bool"):
-        Magi2MultiHeadMoEConfig(**base, head_parallel_size=4, gather_weight=1)
-
-
 def test_cfg_parallel_branch_adapter_preserves_packed_cfg_math():
     sampler = Magi2PreviewSampler(nn.Identity(), Magi2DataProxy(), device="cpu", dtype=torch.float32)
     latent = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 1, 2)

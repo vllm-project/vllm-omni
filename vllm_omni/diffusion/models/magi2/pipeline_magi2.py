@@ -387,46 +387,22 @@ def _resolve_mhmoe_head_parallel_size(od_config: OmniDiffusionConfig) -> int:
     return head_parallel_size
 
 
-def _resolve_mhmoe_gather_weight(
-    od_config: OmniDiffusionConfig,
-    head_parallel_size: int,
-) -> bool:
-    """Validate ``mhmoe_gather_weight`` (CLI ``--mhmoe-gather-weight``).
-
-    Off keeps the S03 replicated HEAD-parallel layout.  On requires HEAD
-    parallel (G > 1): vllm-omni keeps only this rank's 1/position_size of the
-    routed expert rows and MindIE-SD all-gathers the head group per layer.
-    """
-
-    raw = getattr(od_config, "mhmoe_gather_weight", False)
-    if raw is None:
-        raw = False
-    if not isinstance(raw, bool):
-        raise ValueError(f"mhmoe_gather_weight must be a bool, got {raw!r}")
-    if raw and head_parallel_size <= 1:
-        raise ValueError(
-            "mhmoe_gather_weight (--mhmoe-gather-weight) requires "
-            "mhmoe_head_parallel_size > 1; got "
-            f"mhmoe_head_parallel_size={head_parallel_size}"
-        )
-    return raw
-
-
 def _resolve_mhmoe_quant_config(
     od_config: OmniDiffusionConfig,
     head_parallel_size: int,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Resolve the T6 MHMoE mixed-quant startup switches (Ascend NPU only).
 
-    Other platforms ignore the new switches entirely and keep the S1 BF16
-    path.  On NPU, ``mhmoe_quant_mode`` is ``offline`` (read the pr1021 mixed
-    checkpoint) or ``online`` (quantize this rank's BF16 shard at load time);
-    unset keeps BF16.  Illegal combinations fail startup instead of silently
-    downgrading to BF16.
+    Other platforms ignore the switches entirely and keep the BF16 path.  On
+    NPU, ``mhmoe_quant_mode`` is ``offline`` (read the pr1021 mixed checkpoint)
+    or ``online`` (quantize this rank's BF16 weights at load time); unset keeps
+    BF16.  Returns ``(quant_config, quant_root, quant_mode)``; the mode is
+    tracked by the pipeline (not inside the MindIE-SD quant spec).  Illegal
+    combinations fail startup instead of silently downgrading to BF16.
     """
 
     if current_omni_platform.device_type != "npu":
-        return None, None
+        return None, None, None
     raw_mode = getattr(od_config, "mhmoe_quant_mode", None)
     if raw_mode is None:
         raw_mode = _config_value(
@@ -441,7 +417,7 @@ def _resolve_mhmoe_quant_config(
         raise ValueError(f"mhmoe_quant_mode must be a string or None, got {type(raw_mode).__name__}")
     normalized = raw_mode.strip().lower()
     if normalized in {"", "none", "off", "false", "0", "bf16"}:
-        return None, None
+        return None, None, None
     if normalized not in {"offline", "online"}:
         raise ValueError(f"mhmoe_quant_mode must be 'offline', 'online', or unset; got {raw_mode!r}")
     if head_parallel_size <= 1:
@@ -460,31 +436,8 @@ def _resolve_mhmoe_quant_config(
         )
     if raw_root is not None and not isinstance(raw_root, (str, os.PathLike)):
         raise ValueError(f"mhmoe_quant_root must be a path string or None, got {type(raw_root).__name__}")
-    raw_fallback = getattr(od_config, "mhmoe_allow_quant_fallback", None)
-    if raw_fallback is None:
-        raw_fallback = _config_value(
-            od_config,
-            "mhmoe_allow_quant_fallback",
-            "VLLM_OMNI_MAGI2_MHMOE_ALLOW_QUANT_FALLBACK",
-            False,
-        )
-    if raw_fallback is None:
-        allow_fallback = False
-    elif isinstance(raw_fallback, bool):
-        allow_fallback = raw_fallback
-    elif isinstance(raw_fallback, str):
-        lowered = raw_fallback.strip().lower()
-        if lowered in {"1", "true", "yes", "on"}:
-            allow_fallback = True
-        elif lowered in {"0", "false", "no", "off", ""}:
-            allow_fallback = False
-        else:
-            raise ValueError(f"mhmoe_allow_quant_fallback must be a bool, got {raw_fallback!r}")
-    else:
-        raise ValueError(f"mhmoe_allow_quant_fallback must be a bool, got {type(raw_fallback).__name__}")
     routed = {
         "algo": "w4a4_mxfp4",
-        "mode": normalized,
         "weight_dtype": "e2m1",
         "scale_dtype": "e8m0",
         "group_size": 32,
@@ -492,7 +445,6 @@ def _resolve_mhmoe_quant_config(
     }
     shared = {
         "algo": "w8a8_mxfp8",
-        "mode": normalized,
         "weight_dtype": "e4m3fn",
         "scale_dtype": "e8m0",
         "group_size": 32,
@@ -502,9 +454,8 @@ def _resolve_mhmoe_quant_config(
         "routed": routed,
         "shared": shared,
         "modality": dict(shared),
-        "allow_quant_fallback": allow_fallback,
     }
-    return config, (os.fspath(raw_root) if raw_root is not None else None)
+    return config, (os.fspath(raw_root) if raw_root is not None else None), normalized
 
 
 def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
@@ -566,7 +517,6 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
 
     configured_world_size = dp_size * cfg_size * tp_size * sp_size
     head_parallel_size = _resolve_mhmoe_head_parallel_size(od_config)
-    _resolve_mhmoe_gather_weight(od_config, head_parallel_size)
     _resolve_mhmoe_quant_config(od_config, head_parallel_size)
     resolved_offload = resolve_offload(od_config)
     strategy = resolved_offload.strategy
@@ -815,8 +765,9 @@ class Magi2Pipeline(
             raise ValueError("MAGI-2 requires od_config.model")
         _validate_native_topology(od_config)
         mhmoe_head_parallel_size = _resolve_mhmoe_head_parallel_size(od_config)
-        mhmoe_gather_weight = _resolve_mhmoe_gather_weight(od_config, mhmoe_head_parallel_size)
-        mhmoe_quant_config, mhmoe_quant_root_override = _resolve_mhmoe_quant_config(od_config, mhmoe_head_parallel_size)
+        mhmoe_quant_config, mhmoe_quant_root_override, mhmoe_quant_mode = _resolve_mhmoe_quant_config(
+            od_config, mhmoe_head_parallel_size
+        )
         if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
             raise RuntimeError("MAGI-2 Preview requires an accelerator")
 
@@ -900,7 +851,6 @@ class Magi2Pipeline(
                 self.transformer = Magi2PreviewTransformer(
                     MAGI2_PREVIEW_CONFIG,
                     mhmoe_head_parallel_size=mhmoe_head_parallel_size,
-                    mhmoe_gather_weight=mhmoe_gather_weight,
                 )
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
@@ -910,17 +860,16 @@ class Magi2Pipeline(
             self.transformer = Magi2PreviewTransformer(
                 MAGI2_PREVIEW_CONFIG,
                 mhmoe_head_parallel_size=mhmoe_head_parallel_size,
-                mhmoe_gather_weight=mhmoe_gather_weight,
             )
         self._mhmoe_quant_config = mhmoe_quant_config
         self._mhmoe_quant_root = (
             str(mhmoe_quant_root_override) if mhmoe_quant_root_override is not None else self.checkpoint_root
         )
+        self._mhmoe_quant_mode = mhmoe_quant_mode
         self._mhmoe_quant_loaded = False
         if self._mhmoe_quant_config is not None:
-            self.transformer.set_mhmoe_quant_config(self._mhmoe_quant_config)
-            quant_mode = str(self._mhmoe_quant_config["routed"]["mode"])
-            if quant_mode == "offline":
+            self.transformer.set_mhmoe_quant_config(self._mhmoe_quant_config, quant_mode=self._mhmoe_quant_mode)
+            if self._mhmoe_quant_mode == "offline":
                 meta_path = Path(self._mhmoe_quant_root) / "conversion.json"
                 if not meta_path.is_file():
                     raise ValueError(
@@ -932,10 +881,9 @@ class Magi2Pipeline(
                 # drop them before the strict loader computes its expected set.
                 self.transformer.drop_bf16_moe_weights_for_quant()
             logger.info(
-                "MAGI-2 MHMoE mixed quantization enabled: mode=%s root=%s allow_quant_fallback=%s",
-                quant_mode,
+                "MAGI-2 MHMoE mixed quantization enabled: mode=%s root=%s",
+                self._mhmoe_quant_mode,
                 self._mhmoe_quant_root,
-                bool(self._mhmoe_quant_config.get("allow_quant_fallback", False)),
             )
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
@@ -1081,8 +1029,7 @@ class Magi2Pipeline(
             raise RuntimeError("Native MAGI-2 transformer has no strict weight loader")
         loaded = self.transformer.load_weights(stripped_weights())
         if self._mhmoe_quant_config is not None and not self._mhmoe_quant_loaded:
-            quant_mode = str(self._mhmoe_quant_config["routed"]["mode"])
-            if quant_mode == "offline":
+            if self._mhmoe_quant_mode == "offline":
                 stats = self.transformer.load_mhmoe_quant_weights(self._mhmoe_quant_root)
                 logger.info(
                     "MAGI-2 MHMoE offline quantized weights loaded: layers=%d bytes=%d root=%s",

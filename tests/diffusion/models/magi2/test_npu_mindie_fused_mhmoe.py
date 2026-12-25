@@ -131,16 +131,16 @@ def test_t1_ut_03_maps_asymmetric_layer_parameters_without_swaps(monkeypatch):
     assert cfg.route_scale == pytest.approx(2.5)
 
     refs = adapter.weight_refs
-    assert set(refs) == {"w_gate_weight", "w_up_weight", "w_down_weight"}
+    assert set(refs) == {"gate_weight", "up_weight", "down_weight"}
     # Read-only views share storage with the original parameters (no copy).
-    assert refs["w_gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
-    assert refs["w_up_weight"].tensor.data_ptr() == layer.W_up.data_ptr()
-    assert refs["w_down_weight"].tensor.data_ptr() == layer.W_down.data_ptr()
-    assert refs["w_gate_weight"].tensor.float().unique().tolist() == [1.0]
-    assert refs["w_up_weight"].tensor.float().unique().tolist() == [2.0]
-    assert refs["w_down_weight"].tensor.float().unique().tolist() == [3.0]
-    assert tuple(refs["w_gate_weight"].tensor.shape) == (6, 4, 5)
-    assert tuple(refs["w_down_weight"].tensor.shape) == (6, 5, 4)
+    assert refs["gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
+    assert refs["up_weight"].tensor.data_ptr() == layer.W_up.data_ptr()
+    assert refs["down_weight"].tensor.data_ptr() == layer.W_down.data_ptr()
+    assert refs["gate_weight"].tensor.float().unique().tolist() == [1.0]
+    assert refs["up_weight"].tensor.float().unique().tolist() == [2.0]
+    assert refs["down_weight"].tensor.float().unique().tolist() == [3.0]
+    assert tuple(refs["gate_weight"].tensor.shape) == (6, 4, 5)
+    assert tuple(refs["down_weight"].tensor.shape) == (6, 5, 4)
     for ref in refs.values():
         assert ref.expert_range == (0, 6)
         assert ref.head_range == (0, 2)
@@ -166,7 +166,7 @@ def test_t1_adapter_release_device_state_rebinds_live_layer_tensors():
     layer = _make_layer()
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     old_gate = layer.W_gate
-    assert adapter.weight_refs["w_gate_weight"].tensor.data_ptr() == old_gate.data_ptr()
+    assert adapter.weight_refs["gate_weight"].tensor.data_ptr() == old_gate.data_ptr()
     assert adapter.router_weight.data_ptr() == layer.gate.data_ptr()
 
     adapter.release_device_state()
@@ -180,12 +180,12 @@ def test_t1_adapter_release_device_state_rebinds_live_layer_tensors():
     layer.W_gate, layer.W_up, layer.W_down, layer.gate = new_gate, new_up, new_down, new_router
 
     refs = adapter.weight_refs
-    assert refs["w_gate_weight"].tensor.data_ptr() == new_gate.data_ptr()
-    assert refs["w_up_weight"].tensor.data_ptr() == new_up.data_ptr()
-    assert refs["w_down_weight"].tensor.data_ptr() == new_down.data_ptr()
+    assert refs["gate_weight"].tensor.data_ptr() == new_gate.data_ptr()
+    assert refs["up_weight"].tensor.data_ptr() == new_up.data_ptr()
+    assert refs["down_weight"].tensor.data_ptr() == new_down.data_ptr()
     assert adapter.router_weight.data_ptr() == new_router.data_ptr()
-    assert refs["w_gate_weight"].expert_range == (0, 6)
-    assert refs["w_gate_weight"].head_range == (0, 2)
+    assert refs["gate_weight"].expert_range == (0, 6)
+    assert refs["gate_weight"].head_range == (0, 2)
 
 
 def test_t1_ut_03_forward_passes_exact_mapped_kwargs():
@@ -205,16 +205,16 @@ def test_t1_ut_03_forward_passes_exact_mapped_kwargs():
     assert out is expected
     assert captured["hidden_states"] is x
     assert captured["mh_config"] is adapter.mh_config
-    assert captured["w_gate_weight"] is adapter.weight_refs["w_gate_weight"]
-    assert captured["w_up_weight"] is adapter.weight_refs["w_up_weight"]
-    assert captured["w_down_weight"] is adapter.weight_refs["w_down_weight"]
+    assert captured["gate_weight"] is adapter.weight_refs["gate_weight"]
+    assert captured["up_weight"] is adapter.weight_refs["up_weight"]
+    assert captured["down_weight"] is adapter.weight_refs["down_weight"]
     assert captured["router_weight"] is adapter.router_weight
     assert captured["expert_bias"] is adapter.expert_bias
-    assert captured["expert_bias_source"] == "ema"
+    assert adapter.expert_bias_source == "ema"
     assert "pipeline" not in captured
-    assert captured["return_aux"] is False
+    assert "return_aux" not in captured
+    assert "weight_store" not in captured
     assert captured["parallel_config"] is None
-    assert captured["weight_store"] is adapter.weight_store
     assert captured["split_weight"] is adapter.split_weight
     assert captured["merge_weight"] is adapter.merge_weight
     assert captured["shared_expert"].w_fc1.shape == (4, 2560, 3072)
@@ -361,12 +361,12 @@ def test_t2_adapter_local_head_slice_contract():
     assert cfg.hidden_size == 8
     assert cfg.num_flat_experts == 6
     assert cfg.num_experts == 3 and cfg.head_dim == 4 and cfg.top_k == 2
-    for name in ("w_gate_weight", "w_up_weight", "w_down_weight"):
+    for name in ("gate_weight", "up_weight", "down_weight"):
         ref = adapter.weight_refs[name]
         assert ref.expert_range == (0, 6)
         assert ref.head_range == (0, 2)
         assert ref.layer_id == 7
-    assert adapter.weight_refs["w_gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
+    assert adapter.weight_refs["gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
     assert adapter.router_weight.shape == (6, 4)
     assert adapter.expert_bias_source == "ema"
 
@@ -464,8 +464,7 @@ def _make_head_parallel_layer(
     _attach_full_layer(layer, layer.config.hidden_size)
     parallel_config = mindiesd.MHMoEParallelConfig(
         world_size=world_size,
-        head_groups=head_groups,
-        sp_size=world_size,
+        head_group=head_groups,
         rank=rank,
     )
     return layer, parallel_config, mindiesd
@@ -486,12 +485,12 @@ def test_t4_adapter_head_parallel_maps_replicated_group_weights():
     assert adapter.local_heads == 2
     # rank=5 in the default 8-rank G=4 grid -> head group 2 (heads 4..5).
     assert parallel_config.group_id == 2
-    assert adapter.weight_refs["w_gate_weight"].head_range == (4, 6)
-    assert adapter.weight_refs["w_gate_weight"].expert_range == (0, 6)
+    assert adapter.weight_refs["gate_weight"].head_range == (4, 6)
+    assert adapter.weight_refs["gate_weight"].expert_range == (0, 6)
     for name, expected_shape in (
-        ("w_gate_weight", (6, 4, 5)),
-        ("w_up_weight", (6, 4, 5)),
-        ("w_down_weight", (6, 5, 4)),
+        ("gate_weight", (6, 4, 5)),
+        ("up_weight", (6, 4, 5)),
+        ("down_weight", (6, 5, 4)),
     ):
         ref = adapter.weight_refs[name]
         assert tuple(ref.tensor.shape) == expected_shape
@@ -578,217 +577,3 @@ def test_t4_adapter_head_parallel_requires_initialized_dist_rank_match(monkeypat
     monkeypatch.setattr(dist, "get_rank", lambda: 4)
     with pytest.raises(ValueError, match="rank mapping must match"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
-
-
-# T5: sharded routed weights (1/P rows per position) and prefetch hooks.
-class _FakeWeightStore:
-    def __init__(self):
-        self.registered = []
-        self.prefetch_calls = []
-        self.prefetch_next_calls = []
-        self.buffer_slots = 2
-
-    def register_layer(self, layer_id, gate, up, down):
-        self.registered.append((layer_id, gate, up, down))
-
-    def prefetch(self, layer_id):
-        self.prefetch_calls.append(layer_id)
-        return ("ticket", layer_id)
-
-    def prefetch_next(self, layer_id):
-        self.prefetch_next_calls.append(layer_id)
-        return ("next", layer_id)
-
-
-def _make_weight_shard_layer(
-    *,
-    num_heads=8,
-    num_experts=6,
-    head_dim=4,
-    intermediate=5,
-    head_groups=4,
-    world_size=8,
-    rank=5,
-    shard=True,
-):
-    mindiesd = pytest.importorskip("mindiesd")
-    local_heads = num_heads // head_groups
-    position_size = world_size // head_groups
-    total = local_heads * num_experts
-    routed_rows = total // position_size if shard else total
-    group_id = rank // position_size
-    position = rank % position_size
-    gen = torch.Generator().manual_seed(20261223)
-    layer = SimpleNamespace(
-        config=SimpleNamespace(
-            hidden_size=num_heads * head_dim,
-            num_heads=num_heads,
-            num_experts=num_experts,
-            top_k=2,
-            expert_intermediate_size=intermediate,
-            params_dtype=torch.bfloat16,
-            score_func="sigmoid",
-            route_norm=True,
-            route_scale=4.9,
-            head_parallel_size=head_groups,
-        ),
-        num_heads=num_heads,
-        num_experts=num_experts,
-        top_k=2,
-        d_head=head_dim,
-        d_expert=intermediate,
-        local_num_heads=local_heads,
-        local_flatten_num_experts=total,
-        weight_shard_enabled=shard,
-        routed_weight_rows=routed_rows,
-        routed_weight_start=group_id * total + position * routed_rows,
-        layer_id=3,
-        ep_group=SimpleNamespace(world_size=world_size, rank=rank),
-        W_gate=torch.randn(routed_rows, head_dim, intermediate, generator=gen).to(torch.bfloat16),
-        W_up=torch.randn(routed_rows, head_dim, intermediate, generator=gen).to(torch.bfloat16),
-        W_down=torch.randn(routed_rows, intermediate, head_dim, generator=gen).to(torch.bfloat16),
-        gate=torch.randn(total, head_dim, generator=gen),
-        router=SimpleNamespace(
-            expert_bias=torch.full((total,), 1.0, dtype=torch.float32),
-            expert_bias_ema=torch.full((total,), -1.0, dtype=torch.float32),
-        ),
-    )
-    _attach_full_layer(layer, layer.config.hidden_size)
-    parallel_config = mindiesd.MHMoEParallelConfig(
-        world_size=world_size,
-        head_groups=head_groups,
-        sp_size=world_size,
-        rank=rank,
-        weight_mode="sharded" if shard else "replicated",
-    )
-    return layer, parallel_config, mindiesd
-
-
-def test_t5_weight_shard_is_config_driven_not_env(monkeypatch):
-    # S04: the switch is the omni startup flag --mhmoe-gather-weight
-    # (config.gather_weight -> layer.weight_shard_enabled).  The earlier
-    # process-env switches are gone and must not turn sharding on.
-    monkeypatch.setenv("VLLM_OMNI_MAGI2_WEIGHT_SHARD", "1")
-    monkeypatch.setenv("MINDIESD_MHMOE_WEIGHT_SHARD", "1")
-    assert not hasattr(adapter_mod, "weight_shard_enabled")
-    assert not hasattr(adapter_mod, "WEIGHT_SHARD_ENV")
-    plain, plain_pc, _ = _make_weight_shard_layer(shard=False)
-    plain.config.gather_weight = False
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(plain, parallel_config=plain_pc)
-    assert adapter.shard_enabled is False
-    assert adapter.weight_store is None
-
-
-def test_t5_adapter_head_parallel_sharded_maps_positional_shard(monkeypatch):
-    layer, parallel_config, _ = _make_weight_shard_layer()
-    fake_store = _FakeWeightStore()
-    captured = {}
-
-    def fake_get_store(mindiesd, pc, mh_config):
-        captured["parallel_config"] = pc
-        captured["mh_config"] = mh_config
-        return fake_store
-
-    monkeypatch.setattr(adapter_mod, "_get_weight_store", fake_get_store)
-    monkeypatch.setattr(adapter_mod, "_WEIGHT_SHARD_LOGGED", False)
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
-    # rank=5 in the 8-rank G=4 grid -> head group 2 (heads 4..5), position 1.
-    assert parallel_config.group_id == 2 and parallel_config.position == 1
-    assert parallel_config.position_size == 2
-    assert adapter.mh_config.num_heads == 8
-    assert adapter.local_heads == 2
-    assert adapter.shard_enabled is True
-    assert adapter.layer_id == 3
-    assert adapter.weight_store is fake_store
-    assert captured["parallel_config"] is parallel_config
-    assert captured["mh_config"] is adapter.mh_config
-    # group rows = 2 heads * 6 experts = 12; shard rows = 12 / 2 = 6.
-    expected_start = 2 * 12 + 1 * 6
-    for name, expected_shape in (
-        ("w_gate_weight", (6, 4, 5)),
-        ("w_up_weight", (6, 4, 5)),
-        ("w_down_weight", (6, 5, 4)),
-    ):
-        ref = adapter.weight_refs[name]
-        assert tuple(ref.tensor.shape) == expected_shape
-        assert ref.head_range == (4, 6)
-        assert ref.expert_range == (expected_start, expected_start + 6)
-        assert ref.layer_id == 3
-    assert adapter.weight_refs["w_gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
-    # Router gate/bias remain at the full group row count for local routing.
-    assert adapter.router_weight.shape == (12, 4)
-    assert adapter.expert_bias.shape == (12,)
-    assert len(fake_store.registered) == 1
-    reg_layer_id, gate_ref, up_ref, down_ref = fake_store.registered[0]
-    assert reg_layer_id == 3
-    assert gate_ref is adapter.weight_refs["w_gate_weight"]
-    assert up_ref is adapter.weight_refs["w_up_weight"]
-    assert down_ref is adapter.weight_refs["w_down_weight"]
-
-
-def test_t5_adapter_weight_shard_forward_passes_store_and_prefetch_hooks(monkeypatch):
-    layer, parallel_config, _ = _make_weight_shard_layer()
-    fake_store = _FakeWeightStore()
-    monkeypatch.setattr(adapter_mod, "_get_weight_store", lambda *args: fake_store)
-    monkeypatch.setattr(adapter_mod, "_WEIGHT_SHARD_LOGGED", False)
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
-    captured = {}
-
-    def fake_entry(hidden_states, **kwargs):
-        captured.update(kwargs)
-        return torch.zeros_like(hidden_states)
-
-    adapter._fused_entry = fake_entry
-    x = torch.randn(5, 32, generator=torch.Generator().manual_seed(13)).to(torch.bfloat16)
-    out = adapter.forward_full(x, (5, 0, 0))
-    assert tuple(out.shape) == tuple(x.shape)
-    assert captured["weight_store"] is fake_store
-    assert captured["parallel_config"] is parallel_config
-    assert captured["mh_config"].num_heads == 8
-    assert "pipeline" not in captured
-    assert adapter.prefetch(3) == ("ticket", 3)
-    assert adapter.prefetch_next(3) == ("next", 3)
-    assert fake_store.prefetch_calls == [3]
-    assert fake_store.prefetch_next_calls == [3]
-    # No store -> prefetch hooks are inert no-ops.
-    plain, plain_pc, _ = _make_weight_shard_layer(shard=False)
-    plain_adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(plain, parallel_config=plain_pc)
-    assert plain_adapter.weight_store is None
-    assert plain_adapter.prefetch(3) is None
-    assert plain_adapter.prefetch_next(3) is None
-
-
-def test_t5_adapter_weight_shard_rejects_layout_mismatches(monkeypatch):
-    mindiesd = pytest.importorskip("mindiesd")
-    # G=1 (non HEAD-parallel) cannot shard routed weights.
-    layer, _, _ = _make_weight_shard_layer(shard=True)
-    layer.config.head_parallel_size = 1
-    layer.weight_shard_enabled = True
-    g1_config = mindiesd.MHMoEParallelConfig(world_size=1, head_groups=1, sp_size=1, rank=0, weight_mode="sharded")
-    with pytest.raises(ValueError, match="requires HEAD parallel"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=g1_config)
-
-    # shard layer requires parallel_config.weight_mode == "sharded".
-    layer, _, _ = _make_weight_shard_layer(shard=True)
-    replicated = mindiesd.MHMoEParallelConfig(world_size=8, head_groups=4, sp_size=8, rank=5, weight_mode="replicated")
-    with pytest.raises(ValueError, match="weight_mode"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=replicated)
-
-    # rows declaration and actual W_gate rows must both match total/P.
-    layer, pc, _ = _make_weight_shard_layer(shard=True)
-    layer.routed_weight_rows = 5
-    with pytest.raises(ValueError, match="routed_weight_rows"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=pc)
-
-    layer, pc, _ = _make_weight_shard_layer(shard=True)
-    layer.W_gate = layer.W_gate[:5]
-    layer.W_up = layer.W_up[:5]
-    layer.W_down = layer.W_down[:5]
-    with pytest.raises(ValueError, match="shard rows"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=pc)
-
-    # Missing layer_id has no key in the shared weight store.
-    layer, pc, _ = _make_weight_shard_layer(shard=True)
-    del layer.layer_id
-    with pytest.raises(ValueError, match="layer_id"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=pc)

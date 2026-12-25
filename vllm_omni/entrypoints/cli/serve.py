@@ -689,17 +689,6 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
-            "--mhmoe-gather-weight",
-            action=argparse.BooleanOptionalAction,
-            default=None,
-            help=(
-                "MAGI-2-preview MHMoE routed-weight sharding (default: off = S03 replicated layout). "
-                "With --mhmoe-head-parallel-size > 1, each rank loads only its 1/position_size share "
-                "of the routed expert rows and MindIE-SD all-gathers the head-group weights per layer "
-                "(requires VLLM_OMNI_MAGI2_MINDIE_FUSED_MHMOE=1)."
-            ),
-        )
-        omni_config_group.add_argument(
             "--mhmoe-quant-mode",
             type=str,
             default=None,
@@ -717,15 +706,6 @@ class OmniServeCommand(CLISubcommand):
             help=(
                 "Root directory containing conversion.json and pr1021_mixed/ for "
                 "--mhmoe-quant-mode offline (default: the model checkpoint root)."
-            ),
-        )
-        omni_config_group.add_argument(
-            "--mhmoe-allow-quant-fallback",
-            action=argparse.BooleanOptionalAction,
-            default=None,
-            help=(
-                "Explicitly allow BF16/dequantized fallback when mixed quantization is "
-                "unsupported (default: off; unsupported hardware fails startup)."
             ),
         )
         omni_config_group.add_argument(

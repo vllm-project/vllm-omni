@@ -12,13 +12,18 @@ from __future__ import annotations
 import logging
 import os
 import weakref
-from collections.abc import Mapping
 from typing import Any
 
 import torch
 
 try:  # normal package import
-    from ...mhmoe_quant import SHARED_SHAPES, STATE_KEYS, quant_buffer_name
+    from ...mhmoe_quant import (
+        SHARED_SHAPES,
+        STATE_KEYS,
+        quant_buffer_name,
+        quantize_mhmoe_layer_weights,
+        validate_mhmoe_quant_config,
+    )
 except ImportError:  # standalone file-based loading used by the CPU adapter tests
     import importlib.util as _importlib_util
     from pathlib import Path as _Path
@@ -34,21 +39,19 @@ except ImportError:  # standalone file-based loading used by the CPU adapter tes
     SHARED_SHAPES = _quant_module.SHARED_SHAPES
     STATE_KEYS = _quant_module.STATE_KEYS
     quant_buffer_name = _quant_module.quant_buffer_name
+    quantize_mhmoe_layer_weights = _quant_module.quantize_mhmoe_layer_weights
+    validate_mhmoe_quant_config = _quant_module.validate_mhmoe_quant_config
 
 logger = logging.getLogger(__name__)
 
 FUSED_MHMOE_ENV = "VLLM_OMNI_MAGI2_MINDIE_FUSED_MHMOE"
-PREFETCH_ENV = "VLLM_OMNI_MAGI2_MHMOE_PREFETCH"
-GATHER_STREAM_ENV = "VLLM_OMNI_MAGI2_MHMOE_GATHER_STREAM"
 # Development isolation default: S01-S07 stay off unless explicitly enabled.
 # Flip to True only at the final M5 acceptance before delivery.
 _DEV_DEFAULT_ENABLED = False
 
 _TRUE_VALUES = frozenset({"1", "true", "on", "yes"})
 _FALSE_VALUES = frozenset({"0", "false", "off", "no"})
-_HEAD_PARALLEL_GROUP_CACHE: dict[tuple, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
-_WEIGHT_STORE_CACHE: dict[tuple, Any] = {}
-_WEIGHT_SHARD_LOGGED = False
+_HEAD_PARALLEL_GROUP_CACHE: dict[tuple, tuple[Any, ...]] = {}
 
 
 def _weak_or_strong(obj: Any) -> Any:
@@ -88,7 +91,6 @@ class _BoundFusedView:
         "shared_fc2",
         "modality_fc1",
         "modality_fc2",
-        "quant_config",
         "quant_shared_fc1",
         "quant_shared_fc1_scale",
         "quant_shared_fc2",
@@ -107,49 +109,18 @@ class _BoundFusedView:
         self.router_weight = router_weight
         self.expert_bias = expert_bias
         self.weight_refs = weight_refs
-        self.split_weight: torch.Tensor | None = None
+        self.split_weight: Any = None
         self.split_bias: torch.Tensor | None = None
-        self.merge_weight: torch.Tensor | None = None
+        self.merge_weight: Any = None
         self.merge_bias: torch.Tensor | None = None
         self.shared_fc1: torch.Tensor | None = None
         self.shared_fc2: torch.Tensor | None = None
         self.modality_fc1: torch.Tensor | None = None
         self.modality_fc2: torch.Tensor | None = None
-        self.quant_config: Any = None
         self.quant_shared_fc1: torch.Tensor | None = None
         self.quant_shared_fc1_scale: torch.Tensor | None = None
         self.quant_shared_fc2: torch.Tensor | None = None
         self.quant_shared_fc2_scale: torch.Tensor | None = None
-
-
-def _prefetch_enabled() -> bool:
-    """Return whether cross-layer weight prefetch is enabled (default on)."""
-    raw = os.environ.get(PREFETCH_ENV)
-    if raw is None or not raw.strip():
-        return True
-    value = raw.strip().lower()
-    if value in _TRUE_VALUES:
-        return True
-    if value in _FALSE_VALUES:
-        return False
-    raise ValueError(f"{PREFETCH_ENV} must be one of {sorted(_TRUE_VALUES | _FALSE_VALUES)}, got {raw!r}")
-
-
-def _gather_stream_enabled() -> bool:
-    """Return whether weight gathers run on the dedicated comm stream.
-
-    When disabled the store gathers on the caller's current stream (fully
-    serialized with compute); used to isolate multi-stream collective overlap.
-    """
-    raw = os.environ.get(GATHER_STREAM_ENV)
-    if raw is None or not raw.strip():
-        return True
-    value = raw.strip().lower()
-    if value in _TRUE_VALUES:
-        return True
-    if value in _FALSE_VALUES:
-        return False
-    raise ValueError(f"{GATHER_STREAM_ENV} must be one of {sorted(_TRUE_VALUES | _FALSE_VALUES)}, got {raw!r}")
 
 
 def fused_mhmoe_enabled() -> bool:
@@ -193,10 +164,9 @@ def _resolve_head_parallel_config(
     *,
     world_size: int,
     rank: int,
-    head_groups: int,
-    weight_mode: str = "replicated",
+    head_group: int,
 ) -> Any:
-    """Build the MindIE-SD HEAD-parallel config and cache the process groups."""
+    """Build the MindIE-SD HEAD-parallel config and cache the exchange group."""
 
     import torch.distributed as dist
 
@@ -213,76 +183,22 @@ def _resolve_head_parallel_config(
         )
     layout = mindiesd.MHMoEParallelConfig(
         world_size=world_size,
-        head_groups=head_groups,
-        sp_size=world_size,
+        head_group=head_group,
         rank=rank,
-        weight_mode=weight_mode,
     )
-    gather_ranks = layout.gather_groups()
     exchange_ranks = layout.exchange_groups()
-    cache_key = (world_size, head_groups, weight_mode, gather_ranks, exchange_ranks)
+    cache_key = (world_size, head_group, exchange_ranks)
     cached = _HEAD_PARALLEL_GROUP_CACHE.get(cache_key)
     if cached is None:
         # Every rank creates the complete deterministic set in the same order.
-        gather_groups = tuple(dist.new_group(ranks=list(group)) for group in gather_ranks)
-        exchange_groups = tuple(dist.new_group(ranks=list(group)) for group in exchange_ranks)
-        cached = (gather_groups, exchange_groups)
+        cached = tuple(dist.new_group(ranks=list(group)) for group in exchange_ranks)
         _HEAD_PARALLEL_GROUP_CACHE[cache_key] = cached
     return mindiesd.MHMoEParallelConfig(
         world_size=world_size,
-        head_groups=head_groups,
-        sp_size=world_size,
+        head_group=head_group,
         rank=rank,
-        weight_mode=weight_mode,
-        gather_group=cached[0][layout.group_id],
-        exchange_group=cached[1][layout.position],
+        exchange_group=cached[layout.position],
     )
-
-
-def _create_comm_stream() -> Any:
-    """Create the dedicated Ascend comm stream used for weight prefetch."""
-
-    import torch_npu
-
-    return torch_npu.npu.Stream()
-
-
-def _get_weight_store(
-    mindiesd: Any,
-    parallel_config: Any,
-    mh_config: Any,
-    quant_config: Any = None,
-) -> Any:
-    """Return the process-shared MHMoEWeightStore for this topology/config."""
-
-    key = (
-        int(parallel_config.world_size),
-        int(parallel_config.head_groups),
-        int(parallel_config.rank),
-        str(parallel_config.weight_mode),
-        int(mh_config.num_heads),
-        int(mh_config.head_dim),
-        int(mh_config.num_experts),
-        int(mh_config.top_k),
-        int(mh_config.intermediate_size),
-        str(mh_config.score_func),
-        bool(mh_config.route_norm),
-        float(mh_config.route_scale),
-        str(quant_config.mode) if quant_config is not None else None,
-        str(quant_config.routed.algo) if quant_config is not None else None,
-    )
-    store = _WEIGHT_STORE_CACHE.get(key)
-    if store is None:
-        stream = _create_comm_stream() if _gather_stream_enabled() else None
-        store = mindiesd.MHMoEWeightStore(
-            parallel_config,
-            mh_config,
-            stream=stream,
-            buffer_slots=2,
-            quant_config=quant_config,
-        )
-        _WEIGHT_STORE_CACHE[key] = store
-    return store
 
 
 class MindieFusedMHMoEAdapter:
@@ -305,32 +221,26 @@ class MindieFusedMHMoEAdapter:
         layer: Any,
         parallel_config: Any = None,
         local_heads: int | None = None,
-        weight_store: Any = None,
-        layer_id: int | None = None,
-        shard_enabled: bool = False,
         mindiesd: Any = None,
         full_layer: Any = None,
         head_range: tuple[int, int] | None = None,
-        shard_expert_range: tuple[int, int] | None = None,
         expert_bias_source: str | None = None,
         quant_config: Any = None,
+        layer_id: int | None = None,
     ) -> None:
         self.mh_config = mh_config
         self.quant_config = quant_config
         self.parallel_config = parallel_config
         self.local_heads = int(local_heads if local_heads is not None else mh_config.num_heads)
         self.expert_bias_source = expert_bias_source
-        self.weight_store = weight_store
         self.layer_id = layer_id
-        self.shard_enabled = bool(shard_enabled)
         self._fused_entry = fused_entry
         self._mindiesd = mindiesd
         self._layer_ref = _weak_or_strong(layer)
         self._full_layer_ref = _weak_or_strong(full_layer)
         self._head_range = head_range
-        self._shard_expert_range = shard_expert_range
+        self._expert_range = (0, self.local_heads * int(mh_config.num_experts))
         self._view: _BoundFusedView | None = None
-        self._registered_shard_signature: tuple[Any, ...] | None = None
         self._unavailable_warned = False
         self._active_logged = False
 
@@ -358,26 +268,14 @@ class MindieFusedMHMoEAdapter:
         raw_quant_config = getattr(layer, "mhmoe_quant_config", None)
         quant_config = None
         if raw_quant_config is not None:
-            if isinstance(raw_quant_config, Mapping):
-                from_dict = getattr(mindiesd, "MHMoEQuantConfig", None)
-                if from_dict is None or not hasattr(from_dict, "from_dict"):
-                    raise ImportError(
-                        "Installed MindIE-SD does not provide MHMoEQuantConfig.from_dict; "
-                        "upgrade MindIE-SD for T6 quantized fused_mhmoe"
-                    )
-                quant_config = from_dict.from_dict(raw_quant_config)
-            else:
-                cfg_cls = getattr(mindiesd, "MHMoEQuantConfig", None)
-                if cfg_cls is None or not isinstance(raw_quant_config, cfg_cls):
-                    raise TypeError(
-                        "layer.mhmoe_quant_config must be a mapping or mindiesd.MHMoEQuantConfig, "
-                        f"got {type(raw_quant_config).__name__}"
-                    )
-                quant_config = raw_quant_config
+            # omni owns the MAGI-2 quantization business logic; MindIE-SD only
+            # consumes the already packed weights/scales.
+            quant_config = validate_mhmoe_quant_config(raw_quant_config)
         quant_state_present = getattr(layer, quant_buffer_name("w_down_scale"), None) is not None
+        needs_bf16_moe = quant_config is None or not quant_state_present
 
         w_gate = getattr(layer, "W_gate", None)
-        if quant_config is None or (quant_config.mode == "online" and not quant_state_present):
+        if needs_bf16_moe:
             if not isinstance(w_gate, torch.Tensor):
                 raise TypeError(f"layer.W_gate must be a torch.Tensor, got {type(w_gate).__name__}")
             if w_gate.dtype != torch.bfloat16:
@@ -398,7 +296,6 @@ class MindieFusedMHMoEAdapter:
         if config.params_dtype != torch.bfloat16:
             raise ValueError(f"adapter only supports torch.bfloat16 weights, got {config.params_dtype}")
 
-        shard_enabled = bool(getattr(layer, "weight_shard_enabled", False))
         if parallel_config is not None and not isinstance(parallel_config, mindiesd.MHMoEParallelConfig):
             raise TypeError(
                 f"parallel_config must be a mindiesd.MHMoEParallelConfig, got {type(parallel_config).__name__}"
@@ -408,29 +305,20 @@ class MindieFusedMHMoEAdapter:
             group = getattr(layer, "ep_group", None)
             if group is None or not hasattr(group, "world_size") or not hasattr(group, "rank"):
                 raise ValueError(
-                    "layer must expose ep_group.world_size/rank to auto-build the HEAD-parallel process groups"
+                    "layer must expose ep_group.world_size/rank to auto-build the HEAD-parallel process group"
                 )
             parallel_config = _resolve_head_parallel_config(
                 mindiesd,
                 world_size=int(group.world_size),
                 rank=int(group.rank),
-                head_groups=declared_head_groups,
-                weight_mode="sharded" if shard_enabled else "replicated",
+                head_group=declared_head_groups,
             )
-        head_parallel = parallel_config is not None and int(parallel_config.head_groups) > 1
-        if head_parallel and declared_head_groups > 1 and declared_head_groups != parallel_config.head_groups:
+        head_parallel = parallel_config is not None and int(parallel_config.head_group) > 1
+        if head_parallel and declared_head_groups > 1 and declared_head_groups != parallel_config.head_group:
             raise ValueError(
                 f"layer.config.head_parallel_size={declared_head_groups} does not match "
-                f"parallel_config.head_groups={parallel_config.head_groups}"
+                f"parallel_config.head_group={parallel_config.head_group}"
             )
-        if shard_enabled:
-            if not head_parallel:
-                raise ValueError("routed weight sharding requires HEAD parallel (head_parallel_size > 1)")
-            if str(parallel_config.weight_mode) != "sharded":
-                raise ValueError(
-                    "parallel_config.weight_mode must be 'sharded' when layer weight sharding is enabled, "
-                    f"got {parallel_config.weight_mode!r}"
-                )
 
         # The layer may already be sharded across heads by the native EP path
         # (``_local_forward`` receives only this rank's heads).  Without HEAD
@@ -438,14 +326,13 @@ class MindieFusedMHMoEAdapter:
         # receives all global heads and exchanges head blocks internally.
         local_heads_field = int(getattr(layer, "local_num_heads", num_heads))
         if head_parallel:
-            head_groups = int(parallel_config.head_groups)
-            if num_heads % head_groups:
-                raise ValueError(f"layer num_heads={num_heads} must be divisible by head_groups={head_groups}")
-            local_heads = num_heads // head_groups
+            head_group = int(parallel_config.head_group)
+            if num_heads % head_group:
+                raise ValueError(f"layer num_heads={num_heads} must be divisible by head_group={head_group}")
+            local_heads = num_heads // head_group
             if local_heads_field != local_heads:
                 raise ValueError(
-                    f"layer.local_num_heads={local_heads_field} != num_heads/head_groups={local_heads} "
-                    "for HEAD parallel"
+                    f"layer.local_num_heads={local_heads_field} != num_heads/head_group={local_heads} for HEAD parallel"
                 )
         else:
             local_heads = local_heads_field
@@ -455,29 +342,11 @@ class MindieFusedMHMoEAdapter:
         declared_local = int(getattr(layer, "local_flatten_num_experts", total))
         if declared_local != total:
             raise ValueError(f"layer.local_flatten_num_experts={declared_local} != local_num_heads*num_experts={total}")
-        if shard_enabled:
-            position_size = int(parallel_config.position_size)
-            if total % position_size:
-                raise ValueError(f"local_flatten_num_experts ({total}) must divide position_size ({position_size})")
-            routed_rows = total // position_size
-            declared_rows = int(getattr(layer, "routed_weight_rows", routed_rows))
-            if declared_rows != routed_rows:
-                raise ValueError(
-                    f"layer.routed_weight_rows={declared_rows} != local_flatten_num_experts/position_size={routed_rows}"
-                )
-            if w_gate is not None and w_gate.shape[0] != routed_rows:
-                raise ValueError(
-                    f"layer.W_gate has {w_gate.shape[0]} flattened experts, expected "
-                    f"shard rows routed_weight_rows={routed_rows} "
-                    f"(local_num_heads*num_experts={total}, position_size={position_size})"
-                )
-        else:
-            routed_rows = total
-            if w_gate is not None and w_gate.shape[0] != total:
-                raise ValueError(
-                    f"layer.W_gate has {w_gate.shape[0]} flattened experts, expected "
-                    f"local_num_heads*num_experts={total}"
-                )
+        routed_rows = total
+        if w_gate is not None and w_gate.shape[0] != total:
+            raise ValueError(
+                f"layer.W_gate has {w_gate.shape[0]} flattened experts, expected local_num_heads*num_experts={total}"
+            )
         if head_parallel:
             expected_gate_shape = (routed_rows, d_head, d_expert)
             expected_down_shape = (routed_rows, d_expert, d_head)
@@ -515,22 +384,6 @@ class MindieFusedMHMoEAdapter:
         group_id = int(parallel_config.group_id) if head_parallel else 0
         head_range = (group_id * local_heads, (group_id + 1) * local_heads)
         layer_id = getattr(layer, "layer_id", None)
-        weight_store = None
-        if shard_enabled:
-            if isinstance(layer_id, bool) or not isinstance(layer_id, int) or layer_id < 0:
-                raise ValueError(f"layer.layer_id must be a non-negative int for weight shard, got {layer_id!r}")
-            position = int(parallel_config.position)
-            shard_start = group_id * total + position * routed_rows
-            shard_expert_range = (shard_start, shard_start + routed_rows)
-            weight_store = (
-                _get_weight_store(mindiesd, parallel_config, mindiesd_config)
-                if quant_config is None
-                else _get_weight_store(mindiesd, parallel_config, mindiesd_config, quant_config)
-            )
-            # Registration is deferred until the first device bind so the
-            # adapter never pins shard tensors across module moves/offloads.
-        else:
-            shard_expert_range = (0, total)
 
         router_weight = layer.gate
         if not isinstance(router_weight, torch.Tensor):
@@ -549,7 +402,7 @@ class MindieFusedMHMoEAdapter:
         # and are re-resolved from the live layer on every forward.
         split_weight, _ = cls._linear_weight("split_linear", getattr(full_layer, "split_linear", None), hidden_size)
         cls._linear_weight("merge_linear", getattr(full_layer, "merge_linear", None), hidden_size)
-        if quant_config is None or (quant_config.mode == "online" and not quant_state_present):
+        if needs_bf16_moe:
             cls._shared_weight_pair(
                 full_layer,
                 "shared_expert_fc1",
@@ -574,14 +427,11 @@ class MindieFusedMHMoEAdapter:
             full_layer=full_layer,
             parallel_config=parallel_config if head_parallel else None,
             local_heads=local_heads,
-            weight_store=weight_store,
-            layer_id=layer_id,
-            shard_enabled=shard_enabled,
             mindiesd=mindiesd,
             head_range=head_range,
-            shard_expert_range=shard_expert_range,
             expert_bias_source=bias_source,
             quant_config=quant_config,
+            layer_id=layer_id,
         )
 
     @staticmethod
@@ -741,9 +591,9 @@ class MindieFusedMHMoEAdapter:
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"layer.{name} must be a torch.Tensor, got {type(tensor).__name__}")
         # detach() is a read-only view: same storage, zero copy.
-        return self._mindiesd.MHMoEWeightRef(
+        return self._mindiesd.MHMoEWeight(
             tensor=tensor.detach(),
-            expert_range=self._shard_expert_range,
+            expert_range=self._expert_range,
             head_range=self._head_range,
             layer_id=self.layer_id,
         )
@@ -770,28 +620,28 @@ class MindieFusedMHMoEAdapter:
                 f"quantized MHMoE layer is missing {key} weight/scale buffers; "
                 "load the offline quant checkpoint or run online quantization first"
             )
-        return self._mindiesd.MHMoEQuantWeightRef(
+        return self._mindiesd.MHMoEQuantWeight(
             weight=weight.detach(),
             scale=scale.detach(),
-            expert_range=self._shard_expert_range,
+            expert_range=self._expert_range,
             head_range=self._head_range,
             layer_id=self.layer_id,
-            packing=self.quant_config.routed.packing,
+            packing="mxfp4_e2m1",
             layout="row_major",
         )
 
     def _build_view(self, sources: dict[str, Any], signature: tuple[Any, ...]) -> _BoundFusedView:
         if self.quant_config is not None:
             weight_refs = {
-                "w_gate_weight": self._build_quant_weight_ref("w_gate", sources),
-                "w_up_weight": self._build_quant_weight_ref("w_up", sources),
-                "w_down_weight": self._build_quant_weight_ref("w_down", sources),
+                "gate_weight": self._build_quant_weight_ref("w_gate", sources),
+                "up_weight": self._build_quant_weight_ref("w_up", sources),
+                "down_weight": self._build_quant_weight_ref("w_down", sources),
             }
         else:
             weight_refs = {
-                "w_gate_weight": self._make_weight_ref("W_gate", sources.get("w_gate")),
-                "w_up_weight": self._make_weight_ref("W_up", sources.get("w_up")),
-                "w_down_weight": self._make_weight_ref("W_down", sources.get("w_down")),
+                "gate_weight": self._make_weight_ref("W_gate", sources.get("w_gate")),
+                "up_weight": self._make_weight_ref("W_up", sources.get("w_up")),
+                "down_weight": self._make_weight_ref("W_down", sources.get("w_down")),
             }
         router_weight = self._required_detach(sources.get("router"), "layer.gate")
         expert_bias = self._optional_detach(sources.get("bias"), "layer.router bias")
@@ -801,12 +651,15 @@ class MindieFusedMHMoEAdapter:
             expert_bias=expert_bias,
             weight_refs=weight_refs,
         )
-        view.split_weight = self._required_detach(sources.get("split_w"), "split_linear.weight")
+        view.split_weight = self._mindiesd.MHMoEWeight(
+            self._required_detach(sources.get("split_w"), "split_linear.weight")
+        )
         view.split_bias = self._optional_detach(sources.get("split_b"), "split_linear.bias")
-        view.merge_weight = self._required_detach(sources.get("merge_w"), "merge_linear.weight")
+        view.merge_weight = self._mindiesd.MHMoEWeight(
+            self._required_detach(sources.get("merge_w"), "merge_linear.weight")
+        )
         view.merge_bias = self._optional_detach(sources.get("merge_b"), "merge_linear.bias")
         if self.quant_config is not None:
-            view.quant_config = self.quant_config
             for field, key in (
                 ("quant_shared_fc1", "w_shared_fc1_q"),
                 ("quant_shared_fc1_scale", "w_shared_fc1_scale"),
@@ -828,69 +681,15 @@ class MindieFusedMHMoEAdapter:
         )
         return view
 
-    def _ref_key(self, ref: Any) -> tuple[Any, ...] | None:
-        weight = getattr(ref, "weight", None)
-        scale = getattr(ref, "scale", None)
-        if isinstance(weight, torch.Tensor) and isinstance(scale, torch.Tensor):
-            return (
-                self._tensor_key(weight),
-                self._tensor_key(scale),
-            )
-        return self._tensor_key(getattr(ref, "tensor", None))
-
-    def _sync_weight_store(self, view: _BoundFusedView) -> None:
-        if not self.shard_enabled or self.weight_store is None:
-            return
-        refs = view.weight_refs
-        shard_sig = tuple(self._ref_key(refs[name]) for name in ("w_gate_weight", "w_up_weight", "w_down_weight"))
-        if shard_sig == self._registered_shard_signature:
-            return
-        if self._registered_shard_signature is not None:
-            # A previous device produced a different shard registration; drop
-            # the stale refs/buffers before registering the new ones.
-            release = getattr(self.weight_store, "release_device_buffers", None)
-            if release is not None:
-                release()
-        self.weight_store.register_layer(
-            self.layer_id,
-            refs["w_gate_weight"],
-            refs["w_up_weight"],
-            refs["w_down_weight"],
-        )
-        self._registered_shard_signature = shard_sig
-        global _WEIGHT_SHARD_LOGGED
-        if not _WEIGHT_SHARD_LOGGED:
-            pc = self.parallel_config
-            gate_ref = refs["w_gate_weight"]
-            gate_weight = getattr(gate_ref, "weight", None)
-            routed_rows = int((gate_weight if gate_weight is not None else gate_ref.tensor).shape[0])
-            logger.info(
-                "fused_mhmoe weight shard enabled: layer_id=%d routed_rows=%d "
-                "position_size=%d group_id=%d position=%d buffer_slots=%d quant=%s",
-                self.layer_id,
-                routed_rows,
-                int(pc.position_size),
-                int(pc.group_id),
-                int(pc.position),
-                self.weight_store.buffer_slots,
-                bool(self.quant_config is not None),
-            )
-            _WEIGHT_SHARD_LOGGED = True
-
     def _ensure_online_quant_buffers(self, layer: Any) -> None:
-        """Quantize this layer's local BF16 shard in place for S3."""
-        if self.quant_config is None or self.quant_config.mode != "online":
+        """Quantize this layer's local BF16 weights in place when online quant is pending."""
+        if self.quant_config is None:
             return
         if getattr(layer, quant_buffer_name("w_down_scale"), None) is not None:
             return
-        if self._mindiesd is None:
-            raise RuntimeError("online quantization requires the mindiesd module handle")
-        quantize_fn = getattr(self._mindiesd, "quantize_online_weights", None)
-        if quantize_fn is None:
-            raise ImportError(
-                "Installed MindIE-SD does not export quantize_online_weights; "
-                "upgrade MindIE-SD for S3 online quantization"
-            )
+        layer_mode = getattr(layer, "mhmoe_quant_mode", None)
+        if layer_mode is not None and layer_mode != "online":
+            return
         w_gate = getattr(layer, "W_gate", None)
         w_up = getattr(layer, "W_up", None)
         w_down = getattr(layer, "W_down", None)
@@ -910,32 +709,16 @@ class MindieFusedMHMoEAdapter:
         )
         w_shared_fc1 = torch.cat((sh1.unsqueeze(0), md1.view(3, *sh1.shape)), dim=0).contiguous()
         w_shared_fc2 = torch.cat((sh2.unsqueeze(0), md2.view(3, *sh2.shape)), dim=0).contiguous()
-        result = quantize_fn(
+        state = quantize_mhmoe_layer_weights(
             w_gate,
             w_up,
             w_down,
-            config=self.quant_config,
             w_shared_fc1=w_shared_fc1,
             w_shared_fc2=w_shared_fc2,
             modality_group_sizes=(0, 0, 0),
-            layer_id=self.layer_id,
-            expert_range=self._shard_expert_range,
-            head_range=self._head_range,
             shared_fc1_interleaved=True,
         )
         del w_shared_fc1, w_shared_fc2
-        state = {
-            "w_gate_q": result.w_gate_weight.weight,
-            "w_gate_scale": result.w_gate_weight.scale,
-            "w_up_q": result.w_up_weight.weight,
-            "w_up_scale": result.w_up_weight.scale,
-            "w_down_q": result.w_down_weight.weight,
-            "w_down_scale": result.w_down_weight.scale,
-            "w_shared_fc1_q": result.shared_expert.w_fc1,
-            "w_shared_fc1_scale": result.shared_expert.w_fc1_scale,
-            "w_shared_fc2_q": result.shared_expert.w_fc2,
-            "w_shared_fc2_scale": result.shared_expert.w_fc2_scale,
-        }
         for key, tensor in state.items():
             layer.register_buffer(quant_buffer_name(key), tensor.detach().contiguous(), persistent=False)
 
@@ -948,7 +731,6 @@ class MindieFusedMHMoEAdapter:
         if view is None or view.signature != signature:
             view = self._build_view(sources, signature)
             self._view = view
-        self._sync_weight_store(view)
         return view
 
     def release_device_state(self) -> None:
@@ -958,13 +740,7 @@ class MindieFusedMHMoEAdapter:
         ``transformer.to("cpu")`` inside the conditioning memory window).  The
         next forward re-binds from the live layer tensors on the new device.
         """
-        had_view = self._view is not None
         self._view = None
-        self._registered_shard_signature = None
-        if had_view and self.weight_store is not None:
-            release = getattr(self.weight_store, "release_device_buffers", None)
-            if release is not None:
-                release()
 
     # -------------------------------------------- attribute views for callers
     @property
@@ -980,7 +756,7 @@ class MindieFusedMHMoEAdapter:
         return self._ensure_view().expert_bias
 
     @property
-    def split_weight(self) -> torch.Tensor | None:
+    def split_weight(self) -> Any:
         return self._ensure_view().split_weight
 
     @property
@@ -988,7 +764,7 @@ class MindieFusedMHMoEAdapter:
         return self._ensure_view().split_bias
 
     @property
-    def merge_weight(self) -> torch.Tensor | None:
+    def merge_weight(self) -> Any:
         return self._ensure_view().merge_weight
 
     @property
@@ -1028,16 +804,16 @@ class MindieFusedMHMoEAdapter:
             raise RuntimeError("fused_mhmoe adapter is missing the mindiesd module handle")
         view = self._ensure_view()
         if self.quant_config is not None:
-            shared_spec = self._mindiesd.SharedExpertQuantSpec(
+            shared_spec = self._mindiesd.SharedExpertWeights(
                 w_fc1=view.quant_shared_fc1,
-                w_fc1_scale=view.quant_shared_fc1_scale,
                 w_fc2=view.quant_shared_fc2,
+                w_fc1_scale=view.quant_shared_fc1_scale,
                 w_fc2_scale=view.quant_shared_fc2_scale,
                 modality_group_sizes=groups,
             )
         else:
             # Checkpoint stores the shared and modality experts as separate parameters,
-            # while the T3 kernel takes one stacked [4, ...] operand.  The stack is
+            # while the kernel takes one stacked [4, ...] operand.  The stack is
             # transient (released after this call); no long-lived copy is kept.
             w_fc1 = torch.cat(
                 (view.shared_fc1.unsqueeze(0), view.modality_fc1.view(3, *view.shared_fc1.shape)),
@@ -1047,7 +823,7 @@ class MindieFusedMHMoEAdapter:
                 (view.shared_fc2.unsqueeze(0), view.modality_fc2.view(3, *view.shared_fc2.shape)),
                 dim=0,
             ).contiguous()
-            shared_spec = self._mindiesd.SharedExpertSpec(
+            shared_spec = self._mindiesd.SharedExpertWeights(
                 w_fc1=w_fc1,
                 w_fc2=w_fc2,
                 modality_group_sizes=groups,
@@ -1061,17 +837,12 @@ class MindieFusedMHMoEAdapter:
                 merge_bias=view.merge_bias,
                 router_weight=view.router_weight,
                 expert_bias=view.expert_bias,
-                expert_bias_source=self.expert_bias_source,
-                w_gate_weight=view.weight_refs["w_gate_weight"],
-                w_up_weight=view.weight_refs["w_up_weight"],
-                w_down_weight=view.weight_refs["w_down_weight"],
+                gate_weight=view.weight_refs["gate_weight"],
+                up_weight=view.weight_refs["up_weight"],
+                down_weight=view.weight_refs["down_weight"],
                 shared_expert=shared_spec,
-                weight_store=self.weight_store,
                 parallel_config=self.parallel_config,
-                return_aux=False,
             )
-            if self.quant_config is not None:
-                entry_kwargs["quant_config"] = self.quant_config
             if token_state is not None:
                 entry_kwargs["token_state"] = token_state
             result = self._fused_entry(hidden_states, **entry_kwargs)
@@ -1088,32 +859,21 @@ class MindieFusedMHMoEAdapter:
                 self._unavailable_warned = True
             return None
         if not self._active_logged:
+            quant_label = (
+                str(getattr(self._resolve_layer(), "mhmoe_quant_mode", None) or "quantized")
+                if self.quant_config is not None
+                else "bf16"
+            )
             logger.info(
                 "fused_mhmoe full backend executed for local_heads=%d experts=%d top_k=%d hidden=%d quant=%s",
                 self.local_heads,
                 self.mh_config.num_experts,
                 self.mh_config.top_k,
                 int(hidden_states.shape[-1]),
-                str(self.quant_config.mode) if self.quant_config is not None else "bf16",
+                quant_label,
             )
             self._active_logged = True
         return result
-
-    def prefetch(self, layer_id: int | None = None) -> Any:
-        """Request an asynchronous gather for this layer's full weight bank (T5)."""
-        if not _prefetch_enabled():
-            return None
-        if self.weight_store is None or layer_id is None:
-            return None
-        return self.weight_store.prefetch(int(layer_id))
-
-    def prefetch_next(self, layer_id: int | None = None) -> Any:
-        """Request an asynchronous gather for the next registered layer (T5)."""
-        if not _prefetch_enabled():
-            return None
-        if self.weight_store is None or layer_id is None:
-            return None
-        return self.weight_store.prefetch_next(int(layer_id))
 
 
 __all__ = [

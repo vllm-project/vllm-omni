@@ -156,7 +156,6 @@ class Magi2MultiHeadMoEConfig:
     route_norm: bool = True
     route_scale: float = 1.0
     head_parallel_size: int = 1
-    gather_weight: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -165,13 +164,6 @@ class Magi2MultiHeadMoEConfig:
             or self.head_parallel_size < 1
         ):
             raise ValueError(f"head_parallel_size must be an integer >= 1, got {self.head_parallel_size!r}")
-        if not isinstance(self.gather_weight, bool):
-            raise ValueError(f"gather_weight must be a bool, got {self.gather_weight!r}")
-        if self.gather_weight and self.head_parallel_size <= 1:
-            raise ValueError(
-                "gather_weight (--mhmoe-gather-weight) requires mhmoe_head_parallel_size > 1 "
-                f"(HEAD parallel); got mhmoe_head_parallel_size={self.head_parallel_size}"
-            )
 
 
 class Magi2MultiHeadMoE(nn.Module):
@@ -203,12 +195,6 @@ class Magi2MultiHeadMoE(nn.Module):
         self.d_expert = config.expert_intermediate_size
         self.ep_group = ep_group or get_magi2_ep_group()
         self.head_parallel_size = int(config.head_parallel_size)
-        weight_shard = bool(config.gather_weight)
-        if weight_shard and self.head_parallel_size <= 1:
-            raise ValueError(
-                "gather_weight requires head_parallel_size > 1 (HEAD parallel); "
-                f"got head_parallel_size={self.head_parallel_size}"
-            )
         if self.head_parallel_size > 1:
             if not getattr(type(self), "head_parallel_supported", False):
                 raise ValueError(
@@ -228,29 +214,12 @@ class Magi2MultiHeadMoE(nn.Module):
             self.local_num_heads = self.num_heads // self.head_parallel_size
             self.local_flatten_num_experts = self.local_num_heads * self.num_experts
             position_size = world_size // self.head_parallel_size
-            if self.local_flatten_num_experts % position_size:
-                raise ValueError(
-                    f"local_flatten_num_experts ({self.local_flatten_num_experts}) must divide "
-                    f"position_size ({position_size})"
-                )
             group_id = self.ep_group.rank // position_size
             position = self.ep_group.rank % position_size
             self.local_head_start = group_id * self.local_num_heads
             self.ep_pad_heads = 0
             self.has_real_moe_heads = True
-            # T5/S04: each position of a head group holds 1/P of the group's
-            # routed expert rows (384 of 768 for the production grid); router
-            # gate and bias stay at the full group row count for local routing.
-            self.weight_shard_enabled = bool(weight_shard)
             self.position = position
-            if self.weight_shard_enabled:
-                self.routed_weight_rows = self.local_flatten_num_experts // position_size
-                self.routed_weight_start = (
-                    group_id * self.local_flatten_num_experts + position * self.routed_weight_rows
-                )
-            else:
-                self.routed_weight_rows = self.local_flatten_num_experts
-                self.routed_weight_start = group_id * self.local_flatten_num_experts
         else:
             self.padded_num_heads = math.ceil(self.num_heads / self.ep_group.world_size) * self.ep_group.world_size
             self.local_num_heads = self.padded_num_heads // self.ep_group.world_size
@@ -258,20 +227,17 @@ class Magi2MultiHeadMoE(nn.Module):
             self.ep_pad_heads = self.padded_num_heads - self.num_heads
             self.local_head_start = self.ep_group.rank * self.local_num_heads
             self.has_real_moe_heads = self.local_head_start < self.num_heads
-            self.weight_shard_enabled = False
             self.position = 0
-            self.routed_weight_rows = self.local_flatten_num_experts
-            self.routed_weight_start = self.local_head_start * self.num_experts
 
         self.gate = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_head, dtype=torch.float32))
         self.W_gate = nn.Parameter(
-            torch.empty(self.routed_weight_rows, self.d_head, self.d_expert, dtype=config.params_dtype)
+            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
         )
         self.W_up = nn.Parameter(
-            torch.empty(self.routed_weight_rows, self.d_head, self.d_expert, dtype=config.params_dtype)
+            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
         )
         self.W_down = nn.Parameter(
-            torch.empty(self.routed_weight_rows, self.d_expert, self.d_head, dtype=config.params_dtype)
+            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
         )
         self.router = nn.Module()
         # Both tensors are released checkpoint entries.  Non-trainable
@@ -287,17 +253,13 @@ class Magi2MultiHeadMoE(nn.Module):
             requires_grad=False,
         )
 
-        routed_parameters = frozenset({"W_gate", "W_up", "W_down"})
         for name in self._EP_SHARDED_PARAMETER_NAMES:
             target: nn.Module | Magi2MultiHeadMoE = self
             parts = name.split(".")
             for part in parts[:-1]:
                 target = getattr(target, part)
             parameter = getattr(target, parts[-1])
-            if self.weight_shard_enabled and parts[-1] in routed_parameters:
-                parameter.mmap_weight_transform = self.routed_ep_slice
-            else:
-                parameter.mmap_weight_transform = self.ep_slice
+            parameter.mmap_weight_transform = self.ep_slice
 
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""
@@ -341,25 +303,8 @@ class Magi2MultiHeadMoE(nn.Module):
             self.local_flatten_num_experts,
         )
 
-    def routed_ep_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
-        """Slice this position's routed expert rows (1/P of the head group when sharded)."""
-
-        if checkpoint_tensor.shape[0] == self.routed_weight_rows:
-            return checkpoint_tensor
-        return self._slice_expert_rows(
-            checkpoint_tensor,
-            self.routed_weight_start,
-            self.routed_weight_rows,
-        )
-
-    def prefetch_moe_self(self) -> None:
-        """Hook for low-memory backends to prefetch this layer's weights (T5)."""
-
-    def prefetch_moe_next(self) -> None:
-        """Hook for low-memory backends to prefetch the next layer's weights (T5)."""
-
     def ensure_fused_adapter(self) -> None:
-        """Hook for low-memory backends to register layers before forward (T5)."""
+        """Hook for low-memory backends to register layers before forward."""
 
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()

@@ -1170,10 +1170,8 @@ class OmniDiffusionConfig:
     lora_application: str = "runtime"
     enable_moe_lora: bool = False
     mhmoe_head_parallel_size: int = 1
-    mhmoe_gather_weight: bool = False
     mhmoe_quant_mode: str | None = None
     mhmoe_quant_root: str | None = None
-    mhmoe_allow_quant_fallback: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"

@@ -48,6 +48,8 @@ from .mhmoe_quant import (
     load_conversion_meta,
     load_layer_quant_state,
     quant_buffer_name,
+    quantize_mhmoe_layer_weights,
+    validate_mhmoe_quant_config,
 )
 from .parallel import (
     Magi2SequenceDispatcher,
@@ -272,13 +274,11 @@ class Magi2MultiHeadMoELayer(nn.Module):
         config: Magi2PreviewConfig,
         *,
         mhmoe_head_parallel_size: int = 1,
-        mhmoe_gather_weight: bool = False,
     ) -> None:
         super().__init__()
         moe = config.moe
         self.config = config
         self.mhmoe_head_parallel_size = int(mhmoe_head_parallel_size)
-        self.mhmoe_gather_weight = bool(mhmoe_gather_weight)
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=3)
         self.split_linear = make_grouped_linear(
             config.hidden_size,
@@ -299,7 +299,6 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 route_norm=moe.normalize_routing_weights,
                 route_scale=moe.routing_scale,
                 head_parallel_size=self.mhmoe_head_parallel_size,
-                gather_weight=self.mhmoe_gather_weight,
             )
         )
         self.merge_linear = make_grouped_linear(
@@ -560,7 +559,6 @@ class Magi2TransformerLayer(nn.Module):
         layer_index: int,
         *,
         mhmoe_head_parallel_size: int = 1,
-        mhmoe_gather_weight: bool = False,
     ) -> None:
         super().__init__()
         num_modality = 3 if layer_index in config.multimodal_layers else 1
@@ -571,9 +569,8 @@ class Magi2TransformerLayer(nn.Module):
             self.mlp = Magi2MultiHeadMoELayer(
                 config,
                 mhmoe_head_parallel_size=mhmoe_head_parallel_size,
-                mhmoe_gather_weight=mhmoe_gather_weight,
             )
-            # T5/S04: weight-store prefetch keys layers by their global index.
+            # Global layer index used by quantized-weight loading and metadata.
             self.mlp.moe_mlp.layer_id = layer_index
             self.region_methods = ("_attention_input", "_moe_input", "_moe_output")
         else:
@@ -770,7 +767,6 @@ class Magi2TransformerBlock(nn.Module):
         config: Magi2PreviewConfig,
         *,
         mhmoe_head_parallel_size: int = 1,
-        mhmoe_gather_weight: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -779,7 +775,6 @@ class Magi2TransformerBlock(nn.Module):
                 config,
                 index,
                 mhmoe_head_parallel_size=mhmoe_head_parallel_size,
-                mhmoe_gather_weight=mhmoe_gather_weight,
             )
             for index in range(config.num_layers)
         )
@@ -798,17 +793,10 @@ class Magi2TransformerBlock(nn.Module):
         cp_split_sizes: list[int] | torch.Tensor,
     ) -> torch.Tensor:
         hidden_states = modality_dispatcher.permute(hidden_states)
-        # T5/S04: register every MoE layer in the shared weight store before the
-        # first layer runs, so prefetch_next() can find layer N+1.
         for layer in self.layers:
             if isinstance(layer.mlp, Magi2MultiHeadMoELayer):
                 layer.mlp.moe_mlp.ensure_fused_adapter()
         for layer in self.layers:
-            if isinstance(layer.mlp, Magi2MultiHeadMoELayer):
-                # Prefetch the current layer (first MoE layer only) and the next
-                # layer's routed weights before this layer's attention window.
-                layer.mlp.moe_mlp.prefetch_moe_self()
-                layer.mlp.moe_mlp.prefetch_moe_next()
             hidden_states = layer(
                 hidden_states,
                 rope,
@@ -847,20 +835,18 @@ class Magi2PreviewTransformer(nn.Module):
         config: Magi2PreviewConfig | None = None,
         *,
         mhmoe_head_parallel_size: int = 1,
-        mhmoe_gather_weight: bool = False,
     ) -> None:
         super().__init__()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
         self.mhmoe_head_parallel_size = int(mhmoe_head_parallel_size)
-        self.mhmoe_gather_weight = bool(mhmoe_gather_weight)
         self._mhmoe_quant_config: dict[str, Any] | None = None
+        self._mhmoe_quant_mode: str | None = None
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
         self.block = Magi2TransformerBlock(
             self.config,
             mhmoe_head_parallel_size=self.mhmoe_head_parallel_size,
-            mhmoe_gather_weight=self.mhmoe_gather_weight,
         )
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
@@ -882,15 +868,25 @@ class Magi2PreviewTransformer(nn.Module):
         """Return the MHMoE full layers in transformer block order."""
         return [layer.mlp for layer in self.block.layers if isinstance(layer.mlp, Magi2MultiHeadMoELayer)]
 
-    def set_mhmoe_quant_config(self, quant_config: Mapping[str, Any] | None) -> None:
-        """Attach the mixed-quant config to every MHMoE module (NPU only)."""
+    def set_mhmoe_quant_config(
+        self,
+        quant_config: Mapping[str, Any] | None,
+        *,
+        quant_mode: str | None = None,
+    ) -> None:
+        """Attach the mixed-quant config and offline/online mode to every MHMoE module."""
         if quant_config is not None and not isinstance(quant_config, Mapping):
             raise TypeError(f"mhmoe quant config must be a mapping or None, got {type(quant_config).__name__}")
+        if quant_config is not None:
+            validate_mhmoe_quant_config(quant_config)
+        if quant_mode is not None and quant_mode not in ("offline", "online"):
+            raise ValueError(f"mhmoe quant mode must be 'offline' or 'online', got {quant_mode!r}")
         self._mhmoe_quant_config = dict(quant_config) if quant_config is not None else None
+        self._mhmoe_quant_mode = quant_mode if quant_config is not None else None
         for full_layer in self._moe_layers():
-            full_layer.moe_mlp.mhmoe_quant_config = (
-                dict(self._mhmoe_quant_config) if self._mhmoe_quant_config is not None else None
-            )
+            moe = full_layer.moe_mlp
+            moe.mhmoe_quant_config = dict(self._mhmoe_quant_config) if self._mhmoe_quant_config is not None else None
+            moe.mhmoe_quant_mode = self._mhmoe_quant_mode
 
     @staticmethod
     def _drop_layer_bf16_moe_weights(full_layer: Magi2MultiHeadMoELayer) -> None:
@@ -921,9 +917,8 @@ class Magi2PreviewTransformer(nn.Module):
         """Load S2 offline mixed quant weights layer by layer (local rows only)."""
         if self._mhmoe_quant_config is None:
             raise RuntimeError("set_mhmoe_quant_config must be called before loading quant weights")
-        routed_cfg = self._mhmoe_quant_config.get("routed") or {}
-        if str(routed_cfg.get("mode")) != "offline":
-            raise ValueError(f"load_mhmoe_quant_weights requires mode='offline', got {routed_cfg.get('mode')!r}")
+        if self._mhmoe_quant_mode != "offline":
+            raise ValueError(f"load_mhmoe_quant_weights requires offline quant mode, got {self._mhmoe_quant_mode!r}")
         meta = load_conversion_meta(quant_root)
         layer_meta = meta.get("layers")
         expected_ids = {lid for lid in layer_meta} if isinstance(layer_meta, list) else None
@@ -937,10 +932,10 @@ class Magi2PreviewTransformer(nn.Module):
                 raise ValueError(
                     f"conversion.json does not list MoE layer {layer_id}; expected layers {sorted(expected_ids)}"
                 )
-            row_start = int(getattr(moe, "routed_weight_start", 0))
-            row_count = int(getattr(moe, "routed_weight_rows", 0))
+            row_start = int(getattr(moe, "local_head_start", 0)) * int(moe.num_experts)
+            row_count = int(getattr(moe, "local_flatten_num_experts", 0))
             if row_count <= 0:
-                raise ValueError(f"layer {layer_id} has invalid routed_weight_rows={row_count}")
+                raise ValueError(f"layer {layer_id} has invalid local_flatten_num_experts={row_count}")
             gate_device = moe.gate.device
             target_device = None if gate_device.type == "meta" else gate_device
             state = load_layer_quant_state(
@@ -953,26 +948,20 @@ class Magi2PreviewTransformer(nn.Module):
             for key in STATE_KEYS:
                 moe.register_buffer(quant_buffer_name(key), state[key].contiguous(), persistent=False)
                 loaded_bytes[layer_id] = loaded_bytes.get(layer_id, 0) + int(state[key].numel())
-        if self._mhmoe_quant_config.get("routed", {}).get("mode") == "offline":
-            self.drop_bf16_moe_weights_for_quant()
+        self.drop_bf16_moe_weights_for_quant()
         return loaded_bytes
 
-    def prepare_mhmoe_online_quant(self, mindiesd_module: Any = None) -> dict[int, int]:
-        """Quantize S3 online local BF16 shards in place into quant buffers."""
+    def prepare_mhmoe_online_quant(self) -> dict[int, int]:
+        """Quantize S3 online local BF16 shards in place into quant buffers.
+
+        Quantization runs with omni's own MXFP4/MXFP8 implementation; MindIE-SD
+        only consumes the packed buffers through ``MHMoEQuantWeight``.
+        """
         if self._mhmoe_quant_config is None:
             raise RuntimeError("set_mhmoe_quant_config must be called before online quantization")
-        routed_cfg = self._mhmoe_quant_config.get("routed") or {}
-        if str(routed_cfg.get("mode")) != "online":
-            raise ValueError(f"prepare_mhmoe_online_quant requires mode='online', got {routed_cfg.get('mode')!r}")
-        if mindiesd_module is None:
-            import mindiesd as mindiesd_module  # lazy: NPU-only
-        config_cls = getattr(mindiesd_module, "MHMoEQuantConfig", None)
-        if config_cls is None or not hasattr(config_cls, "from_dict"):
-            raise ImportError("Installed MindIE-SD does not provide MHMoEQuantConfig; upgrade MindIE-SD")
-        quantize_fn = getattr(mindiesd_module, "quantize_online_weights", None)
-        if quantize_fn is None:
-            raise ImportError("Installed MindIE-SD does not provide quantize_online_weights; upgrade MindIE-SD")
-        quant_config = config_cls.from_dict(self._mhmoe_quant_config)
+        if self._mhmoe_quant_mode != "online":
+            raise ValueError(f"prepare_mhmoe_online_quant requires online quant mode, got {self._mhmoe_quant_mode!r}")
+        validate_mhmoe_quant_config(self._mhmoe_quant_config)
         filled_bytes: dict[int, int] = {}
         for full_layer in self._moe_layers():
             moe = full_layer.moe_mlp
@@ -990,36 +979,16 @@ class Magi2PreviewTransformer(nn.Module):
                 raise RuntimeError(f"layer {layer_id} is missing BF16 shared/modality weights for online quantization")
             w_shared_fc1 = torch.cat((sh1.unsqueeze(0), md1.view(3, *sh1.shape)), dim=0).contiguous()
             w_shared_fc2 = torch.cat((sh2.unsqueeze(0), md2.view(3, *sh2.shape)), dim=0).contiguous()
-            row_start = int(getattr(moe, "routed_weight_start", 0))
-            row_count = int(getattr(moe, "routed_weight_rows", w_gate.shape[0]))
-            local_head_start = int(getattr(moe, "local_head_start", 0))
-            local_heads = int(getattr(moe, "local_num_heads", 1))
-            result = quantize_fn(
+            state = quantize_mhmoe_layer_weights(
                 w_gate,
                 w_up,
                 w_down,
-                config=quant_config,
                 w_shared_fc1=w_shared_fc1,
                 w_shared_fc2=w_shared_fc2,
                 modality_group_sizes=(0, 0, 0),
-                layer_id=layer_id,
-                expert_range=(row_start, row_start + row_count),
-                head_range=(local_head_start, local_head_start + local_heads),
                 shared_fc1_interleaved=True,
             )
             del w_shared_fc1, w_shared_fc2
-            state = {
-                "w_gate_q": result.w_gate_weight.weight,
-                "w_gate_scale": result.w_gate_weight.scale,
-                "w_up_q": result.w_up_weight.weight,
-                "w_up_scale": result.w_up_weight.scale,
-                "w_down_q": result.w_down_weight.weight,
-                "w_down_scale": result.w_down_weight.scale,
-                "w_shared_fc1_q": result.shared_expert.w_fc1,
-                "w_shared_fc1_scale": result.shared_expert.w_fc1_scale,
-                "w_shared_fc2_q": result.shared_expert.w_fc2,
-                "w_shared_fc2_scale": result.shared_expert.w_fc2_scale,
-            }
             for key in STATE_KEYS:
                 tensor = state[key].detach().contiguous()
                 moe.register_buffer(quant_buffer_name(key), tensor, persistent=False)
@@ -1099,14 +1068,10 @@ class Magi2PreviewTransformer(nn.Module):
         same per-parameter transforms before orthogonal DP sharding.
         """
 
-        skip_bf16_moe = False
-        if self._mhmoe_quant_config is not None:
-            # Only S2 (offline) replaces the BF16 MoE tensors: they are dropped
-            # in __init__ before loading. S3 (online) still loads this rank's
-            # BF16 shard from the checkpoint and quantizes it in
-            # prepare_mhmoe_online_quant(); dropping/skipping them here would
-            # leave the online path without its source weights.
-            skip_bf16_moe = str((self._mhmoe_quant_config.get("routed") or {}).get("mode", "")) == "offline"
+        # Offline quantization replaces the BF16 MoE tensors, which are dropped
+        # before loading; online still loads this rank's BF16 tensors and
+        # quantizes them in prepare_mhmoe_online_quant().
+        skip_bf16_moe = self._mhmoe_quant_mode == "offline"
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
         for raw_name, checkpoint_tensor in weights:
@@ -1121,14 +1086,10 @@ class Magi2PreviewTransformer(nn.Module):
             if callable(checkpoint_transform):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif callable(getattr(target, "mmap_weight_transform", None)):
-                # T5/S04: honors the per-parameter sharded slice for routed
-                # weights while keeping the head-group slice for gate/bias.
+                # T5/S04: honors the per-parameter head-group slice.
                 checkpoint_tensor = target.mmap_weight_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
-                if getattr(moe, "weight_shard_enabled", False) and name.endswith((".W_gate", ".W_up", ".W_down")):
-                    checkpoint_tensor = moe.routed_ep_slice(checkpoint_tensor)
-                else:
-                    checkpoint_tensor = moe.ep_slice(checkpoint_tensor)
+                checkpoint_tensor = moe.ep_slice(checkpoint_tensor)
             if tuple(target.shape) != tuple(checkpoint_tensor.shape):
                 raise ValueError(
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"

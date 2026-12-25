@@ -434,10 +434,8 @@ class OmniEngineArgs(EngineArgs):
     # ``SHARED_FIELDS`` since both classes now declare them.
     num_gpus: int | None = None
     mhmoe_head_parallel_size: int | None = None
-    mhmoe_gather_weight: bool | None = None
     mhmoe_quant_mode: str | None = None
     mhmoe_quant_root: str | None = None
-    mhmoe_allow_quant_fallback: bool | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
@@ -873,10 +871,8 @@ class OrchestratorArgs:
     # === Diffusion model config ===
     num_gpus: int | None = None
     mhmoe_head_parallel_size: int | None = None
-    mhmoe_gather_weight: bool | None = None
     mhmoe_quant_mode: str | None = None
     mhmoe_quant_root: str | None = None
-    mhmoe_allow_quant_fallback: bool | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
@@ -993,10 +989,8 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         # #8037 join this set via #8041.
         "num_gpus",
         "mhmoe_head_parallel_size",
-        "mhmoe_gather_weight",
         "mhmoe_quant_mode",
         "mhmoe_quant_root",
-        "mhmoe_allow_quant_fallback",
         "model_class_name",
         "weight_backend",
         "hsdp_weight_load_strategy",
