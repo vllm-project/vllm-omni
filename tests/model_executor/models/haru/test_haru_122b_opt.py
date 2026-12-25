@@ -40,7 +40,7 @@ from vllm_omni.model_executor.models.haru.router import add_expert_bias, fused_b
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
 from vllm_omni.model_executor.models.haru.sampling import DryConfig, DryState
 from vllm_omni.model_executor.models.haru.vibevoice_codec import CodecStream, VibeVoiceCodec
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = pytest.mark.core_model
 

@@ -4179,23 +4179,38 @@ class TestPlatformOverrides:
             _apply_platform_overrides(deploy, platform="cuda")
 
     @pytest.mark.parametrize("native", [False, True])
-    def test_mrv2_undeclared_transport_warns(self, monkeypatch, native):
-        from unittest.mock import Mock
+    @pytest.mark.parametrize("async_chunk", [False, True])
+    def test_async_chunk_always_uses_runner_transport(self, native, async_chunk):
+        from vllm_omni.config.stage_config import resolve_stage_runner_args
 
-        warning = Mock()
-        monkeypatch.setattr("vllm_omni.config.stage_config.logger.warning", warning)
-        pipeline = PipelineConfig(
-            model_type="custom_pipeline",
-            stages=[
-                StagePipelineConfig(
-                    stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
-                )
-            ],
+        stage = StagePipelineConfig(
+            stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
         )
-        merge_pipeline_deploy(pipeline, DeployConfig())
-        assert warning.call_count == int(not native)
-        if warning.called:
-            assert "legacy transport path" in warning.call_args.args[0]
+        args = resolve_stage_runner_args(DeployConfig(async_chunk=async_chunk), stage)
+        assert args["supports_native_mrv2_data_plane"] is (async_chunk or native)
+
+    @pytest.mark.parametrize("model_type", ["miso_tts", "qwen3_omni_moe_resumable"])
+    def test_streaming_pipeline_uses_runner_transport_on_all_stages(self, model_type):
+        pipeline = resolve_pipeline_config(model_type)
+        deploy = DeployConfig(async_chunk=True)
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+        config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+        assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
+
+    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
+        miso = resolve_pipeline_config("miso_tts")
+        non_streaming = DeployConfig(async_chunk=False)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            merge_pipeline_deploy(miso, non_streaming)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            VllmOmniConfig.from_pipeline_config(miso, user_deploy_config=non_streaming)
+
+        # Single-stage pipelines without downstream consumers remain valid without native data plane.
+        thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
+        stages = merge_pipeline_deploy(thinker_only, non_streaming)
+        assert len(stages) == 1
+        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is False
 
     @pytest.mark.parametrize(
         "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
