@@ -170,6 +170,28 @@ def validate_weight_backend(config: object) -> str:
     return backend.value
 
 
+LEGACY_INTER_REQUEST_CACHE_BACKENDS = ("inter_request", "inter_request+cache_dit", "cache_dit+inter_request")
+
+
+def resolve_cache_backend(cache_backend: str | None, enable_inter_request_cache: bool | None) -> str | None:
+    """Combine the switch and the step cache after CLI, deploy and environment defaults are merged."""
+    if enable_inter_request_cache is None:
+        return cache_backend
+    if not isinstance(enable_inter_request_cache, bool):
+        raise ValueError("enable_inter_request_cache must be a boolean")
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        if not enable_inter_request_cache:
+            raise ValueError(f"enable_inter_request_cache=False conflicts with cache_backend={cache_backend!r}")
+        return cache_backend
+    if not enable_inter_request_cache:
+        return cache_backend
+    if cache_backend in (None, "none"):
+        return "inter_request"
+    if cache_backend == "cache_dit":
+        return "inter_request+cache_dit"
+    raise ValueError(f"enable_inter_request_cache=True is not supported with cache_backend={cache_backend!r}")
+
+
 def normalize_omni_diffusion_kwargs(
     raw_kwargs: Mapping[str, Any],
     *,
@@ -872,6 +894,33 @@ class DiffusionCacheConfig:
     # Policy for force refresh: "once" refreshes only at the hint step,
     # "repeat" refreshes every force_refresh_step_hint steps.
     force_refresh_step_policy: str = "once"
+    # Inter-request cache parameters [inter_request only]
+    inter_request_max_entries: int = 100
+    # DiTCacheStore CPU hot-cache budget (GB). Without LMCache, entries beyond
+    # this budget are LRU-evicted entirely; with LMCache, only the heavy
+    # tensors are dropped (embedding shells stay searchable). 0 keeps shells
+    # only — meaningful solely in LMCache mode.
+    inter_request_max_memory_gb: float = 4.0
+    inter_request_record_step_latents: bool = False
+    inter_request_step_latents_dir: str = "./step_latents"
+    inter_request_persistent_cache_dir: str | None = None
+    # LMCache-backed CPU→Disk tiering: when disk_dir is set, latent tensors
+    # are stored via LMCache ECCacheEngine (with built-in CPU→Disk layering +
+    # LRU eviction). None = disable tiering (original behaviour).
+    inter_request_lmcache_disk_dir: str | None = None
+    inter_request_lmcache_max_cpu_gb: float = 5.0  # LMCache CPU pool size (GB)
+    inter_request_lmcache_max_disk_gb: float = 100.0  # LMCache disk quota (GB)
+    # CLIP-based semantic matching parameters [inter_request only]
+    inter_request_clip_model_path: str | None = None
+    inter_request_clip_threshold: float = 0.75
+    inter_request_clip_min_skip: int = 5
+    inter_request_clip_max_skip_ratio: float = 0.5
+    # Max number of step latents to store per cache entry. Only the first N
+    # denoising steps are cached; semantic-hit resume beyond N is clamped to N.
+    # This drastically reduces per-entry size (e.g. 10 steps instead of 40).
+    # 0 = store all steps (original behaviour).
+    inter_request_max_stored_steps: int = 0
+    inter_request_use_t2i_penalty: bool = True
 
     # step_cache parameters [step_cache only] — DreamZero velocity schedule
     step_cache_dit_enabled: bool = True
@@ -1095,6 +1144,7 @@ class OmniDiffusionConfig:
 
     # Cache backend configuration (NEW)
     cache_backend: str | None = "none"  # "tea_cache", "deep_cache", etc.
+    enable_inter_request_cache: bool | None = field(default=None, kw_only=True)
     cache_config: DiffusionCacheConfig | dict[str, Any] = field(default_factory=dict)
     video_output_transport: VideoOutputTransportConfig = field(default_factory=VideoOutputTransportConfig)
     enable_cache_dit_summary: bool = False
@@ -1519,6 +1569,8 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        # All cache compatibility checks and workers must see the same effective backend.
+        self.cache_backend = resolve_cache_backend(self.cache_backend, self.enable_inter_request_cache)
         self.weight_backend = validate_weight_backend(self)
         if self.weight_backend == "unified":
             for name in _UNIFIED_UNSUPPORTED_FLAGS:

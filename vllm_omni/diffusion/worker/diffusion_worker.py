@@ -1938,6 +1938,7 @@ class DiffusionWorker:
             if mgr is None:
                 mgr = getattr(model_runner, "_kv_transfer_manager", None)
             offload_backend = getattr(model_runner, "offload_backend", None)
+            runner_shutdown = getattr(model_runner, "shutdown", None)
             del model_runner
             try:
                 if offload_backend is not None:
@@ -1949,7 +1950,12 @@ class DiffusionWorker:
                     mgr.close()
             except Exception:
                 logger.exception("Failed to close diffusion KV transfer manager during shutdown")
-            del offload_backend, mgr
+            try:
+                if runner_shutdown is not None:
+                    runner_shutdown()
+            except Exception:
+                logger.exception("Failed to flush diffusion cache during shutdown")
+            del offload_backend, mgr, runner_shutdown
 
         try:
             if owns_parallel:

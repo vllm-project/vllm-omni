@@ -454,6 +454,9 @@ class Wan22Pipeline(
     # Both CFG branches share latents, timestep and the active expert; UMT5
     # prompts are zero-padded back to max_sequence_length.
     supports_cfg_batching = True
+    # Non-decoding ranks return either the tiled VAE's empty tensor or the
+    # pipeline-parallel decode wrapper's None. The runner votes before replay.
+    supports_inter_request_video_placeholders = True
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -712,6 +715,17 @@ class Wan22Pipeline(
     def current_timestep(self):
         return self._current_timestep
 
+    def supports_cached_step_resume(self, req: OmniDiffusionRequest) -> bool:
+        # UniPC requires its multistep history. A recorded latent alone can
+        # resume the deterministic Euler loop.
+        return (
+            type(self).forward is Wan22Pipeline.forward
+            and type(self).diffuse is Wan22Pipeline.diffuse
+            and self.stage_role == DiffusionStageRole.FULL
+            and not self.is_dmd
+            and resolve_wan_sample_solver(req) == "euler"
+        )
+
     def diffuse(
         self,
         latents: torch.Tensor,
@@ -726,9 +740,22 @@ class Wan22Pipeline(
         latent_condition: torch.Tensor | None = None,
         first_frame_mask: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        resume_from_step: int = 0,
+        resume_latents: torch.Tensor | None = None,
     ) -> torch.Tensor | AsyncLatents:
         if attention_kwargs is None:
             attention_kwargs = {}
+
+        # Inter-request cache: seed latents from cache when resuming.
+        if resume_from_step > 0 and resume_latents is not None:
+            latents = resume_latents.to(device=latents.device, dtype=latents.dtype)
+            self.scheduler._step_index = resume_from_step
+            self.scheduler.set_begin_index(resume_from_step)
+        # Tell the step-recorder hook (if any) to skip the cached steps.
+        _recorder = getattr(self, "_step_latents_recorder", None)
+        if _recorder is not None:
+            _recorder.resume_from_step = resume_from_step
+
         # Checks a bound attention schedule against the actual sequence (3 steps for DMD) and returns its
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
@@ -748,6 +775,11 @@ class Wan22Pipeline(
                         else None
                     ),
                 )
+
+                # Step hooks: callbacks may skip this step (e.g. resume).
+                if not self.on_diffuse_step_begin(step_idx, t):
+                    pbar.update()
+                    continue
 
                 # Select model based on timestep and boundary_ratio
                 # High noise stage (t >= boundary_timestep): use transformer
@@ -836,6 +868,7 @@ class Wan22Pipeline(
                         latents = pred_clean
                 else:
                     latents = self.scheduler_step_maybe_with_cfg(noise_pred, t, latents, do_true_cfg)
+                self.on_diffuse_step_end(step_idx, t, latents)
                 pbar.update()
 
         return latents
@@ -1254,7 +1287,7 @@ class Wan22Pipeline(
                 current["num_inference_steps"] = (
                     40 if sampling.num_inference_steps is None else sampling.num_inference_steps
                 )
-                current["sample_solver"] = resolve_wan_sample_solver(request, default=self._sample_solver)
+                current["sample_solver"] = resolve_wan_sample_solver(request)
                 current["flow_shift"] = resolve_wan_flow_shift(request, self.od_config)
             settings.append(current)
         validate_wan_batch_settings(settings, stage="generation")
@@ -1404,7 +1437,7 @@ class Wan22Pipeline(
             timesteps = torch.tensor(FASTWAN_DMD_TIMESTEPS, device=device, dtype=torch.float32)
         else:
             first_request = req.requests[0]
-            sample_solver = resolve_wan_sample_solver(first_request, default=self._sample_solver)
+            sample_solver = resolve_wan_sample_solver(first_request)
             flow_shift = resolve_wan_flow_shift(first_request, self.od_config)
             if sample_solver != self._sample_solver or abs(flow_shift - self._flow_shift) > 1e-6:
                 self.scheduler = build_wan_scheduler(sample_solver, flow_shift)
@@ -1506,6 +1539,9 @@ class Wan22Pipeline(
 
         if DEBUG_PERF:
             _t_denoise_start = time.perf_counter()
+        resume_from_step, resume_latents = req.collate_resume_state()
+        if resume_from_step and not self.supports_cached_step_resume(req.requests[0]):
+            resume_from_step, resume_latents = 0, None
         latents = self.diffuse(
             latents=latents,
             timesteps=timesteps,
@@ -1519,6 +1555,8 @@ class Wan22Pipeline(
             latent_condition=latent_condition,
             first_frame_mask=first_frame_mask,
             generator=generator,
+            resume_from_step=resume_from_step,
+            resume_latents=resume_latents,
         )
 
         # Wan2.2 is prone to out of memory errors when predicting large videos

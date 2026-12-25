@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from diffusers.utils import numpy_to_pil
 
-from vllm_omni.diffusion.data import logger
+from vllm_omni.diffusion.data import LEGACY_INTER_REQUEST_CACHE_BACKENDS, logger, resolve_cache_backend
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.omni import Omni
@@ -167,12 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--cache-backend",
         type=str,
         default=None,
-        choices=["cache_dit", "tea_cache"],
-        help=(
-            "Cache backend to use for acceleration. "
-            "Options: 'cache_dit' (DBCache + SCM + TaylorSeer), 'tea_cache' (Timestep Embedding Aware Cache). "
-            "Default: None (no cache acceleration)."
-        ),
+        choices=["cache_dit", "tea_cache", "mag_cache", "step_cache", *LEGACY_INTER_REQUEST_CACHE_BACKENDS],
+        metavar="{cache_dit,tea_cache,mag_cache,step_cache}",
+        help="Intra-request cache backend. Disabled by default.",
+    )
+    parser.add_argument(
+        "--enable-inter-request-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse DiT states across requests, optionally with --cache-backend cache_dit.",
     )
     parser.add_argument(
         "--enable-cache-dit-summary",
@@ -182,6 +185,65 @@ def build_parser() -> argparse.ArgumentParser:
             "Enable cache-dit summary logging after diffusion forward passes. "
             "Default: unset (defer to the deploy YAML's enable_cache_dit_summary)."
         ),
+    )
+    # Inter-request cache parameters [inter_request only]
+    parser.add_argument(
+        "--persistent-cache-dir",
+        type=str,
+        default=None,
+        help="Directory for persistent cross-request cache storage.",
+    )
+    parser.add_argument(
+        "--lmcache-disk-dir",
+        type=str,
+        default=None,
+        help="LMCache disk directory for CPU→Disk tiering.",
+    )
+    parser.add_argument("--lmcache-max-cpu-gb", type=float, default=5.0)
+    parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
+    parser.add_argument(
+        "--max-stored-steps", type=int, default=None, help="Max step latents to store per entry (0=all)"
+    )
+    parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=None,
+        help="Maximum number of cached entries in the inter-request cache.",
+    )
+    parser.add_argument(
+        "--max-memory-gb",
+        type=float,
+        default=None,
+        help="Maximum GPU/CPU memory (GB) for the inter-request cache.",
+    )
+    parser.add_argument(
+        "--clip-model-path",
+        type=str,
+        default=None,
+        help="Path to CLIP model for semantic prompt matching.",
+    )
+    parser.add_argument(
+        "--clip-threshold",
+        type=float,
+        default=0.75,
+        help="CLIP text similarity threshold for semantic cache hit.",
+    )
+    parser.add_argument(
+        "--clip-min-skip",
+        type=int,
+        default=5,
+        help="Minimum denoising steps to skip on a semantic hit.",
+    )
+    parser.add_argument(
+        "--clip-max-skip-ratio",
+        type=float,
+        default=0.5,
+        help="Maximum skip ratio of total steps when similarity is 1.0.",
+    )
+    parser.add_argument(
+        "--no-t2i-penalty",
+        action="store_true",
+        help="Disable t2i sigmoid penalty (use text-only similarity).",
     )
     parser.add_argument(
         "--ulysses-degree",
@@ -543,13 +605,12 @@ def _apply_ar_stage_inputs(
 
 def main():
     args = parse_args()
-    generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    cache_backend = resolve_cache_backend(args.cache_backend, args.enable_inter_request_cache)
     use_nextstep = is_nextstep_model(args.model)
 
     cache_config = None
-    cache_backend = args.cache_backend
 
-    if cache_backend == "cache_dit":
+    if cache_backend and "cache_dit" in cache_backend:
         # cache-dit configuration: Hybrid DBCache + SCM + TaylorSeer
         # All parameters marked with [cache-dit only] in DiffusionCacheConfig
         cache_config = {
@@ -570,6 +631,30 @@ def main():
         # Let TeaCache select the model-specific threshold and coefficients.
         cache_config = {}
 
+    if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        cache_config = cache_config or {}
+        # A switch alone must leave the deploy YAML's cache_config intact.
+        for name, default in (
+            ("max_entries", 100),
+            ("max_memory_gb", 4.0),
+            ("persistent_cache_dir", None),
+            ("max_stored_steps", 0),
+        ):
+            value = getattr(args, name)
+            if value is not None or not args.deploy_config:
+                cache_config[f"inter_request_{name}"] = default if value is None else value
+        if args.lmcache_disk_dir:
+            cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
+            cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
+            cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
+        if args.clip_model_path:
+            cache_config["inter_request_clip_model_path"] = args.clip_model_path
+            cache_config["inter_request_clip_threshold"] = args.clip_threshold
+            cache_config["inter_request_clip_min_skip"] = args.clip_min_skip
+            cache_config["inter_request_clip_max_skip_ratio"] = args.clip_max_skip_ratio
+        if cache_config or args.no_t2i_penalty:
+            cache_config["inter_request_use_t2i_penalty"] = not args.no_t2i_penalty
+
     profiler_enabled = args.profiler_config is not None
 
     # Prepare LoRA kwargs for Omni initialization
@@ -580,6 +665,7 @@ def main():
             lora_path = lora_path[0]
         lora_args["lora_path"] = lora_path
         lora_args["lora_backend"] = args.lora_backend
+        lora_args["lora_scale"] = args.lora_scale
         print(f"Using LoRA from: {lora_path} with backend: {args.lora_backend}")
 
     # Build quantization kwargs: use quantization_config dict when
@@ -596,8 +682,6 @@ def main():
 
     omni_kwargs = {
         "model": args.model,
-        "cache_backend": args.cache_backend,
-        "cache_config": cache_config,
         "enable_expert_parallel": args.enable_expert_parallel,
         "enable_cpu_offload": args.enable_cpu_offload,
         "log_stats": args.log_stats,
@@ -640,6 +724,12 @@ def main():
         omni_kwargs["vae_use_slicing"] = True
     if args.vae_use_tiling:
         omni_kwargs["vae_use_tiling"] = True
+    if args.cache_backend is not None or not args.deploy_config:
+        omni_kwargs["cache_backend"] = args.cache_backend
+    if cache_config or not args.deploy_config:
+        omni_kwargs["cache_config"] = cache_config
+    if args.enable_inter_request_cache is not None:
+        omni_kwargs["enable_inter_request_cache"] = args.enable_inter_request_cache
     if args.enable_cache_dit_summary:
         omni_kwargs["enable_cache_dit_summary"] = True
     if args.enable_diffusion_pipeline_profiler:
@@ -647,6 +737,17 @@ def main():
     omni_kwargs.update(build_parallel_knob_kwargs(args))
 
     omni = Omni(**omni_kwargs)
+    if args.deploy_config:
+        # Use the merged stage settings so a YAML-only cache gets a reproducible seed.
+        for stage in omni.stage_configs:
+            config = getattr(stage, "diffusion_config", None)
+            if config is not None:
+                cache_backend = resolve_cache_backend(config.cache_backend, config.enable_inter_request_cache)
+                if cache_backend in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+                    break
+    generator = None
+    if cache_backend not in LEGACY_INTER_REQUEST_CACHE_BACKENDS:
+        generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
     model_class_name = get_model_class_name(omni)
     declared_extra_body_params = get_extra_body_params(model_class_name)
 

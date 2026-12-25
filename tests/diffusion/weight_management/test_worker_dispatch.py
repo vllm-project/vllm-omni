@@ -77,6 +77,47 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     assert factory.offloader.slot_closed == 1
 
 
+@pytest.mark.parametrize("fail_install", [False, True])
+@pytest.mark.parametrize("fail_shutdown", [False, True])
+def test_unified_closes_cache_before_weights_once(monkeypatch, fail_install, fail_shutdown):
+    from vllm_omni.diffusion.worker import diffusion_model_runner as runner_mod
+
+    config = OmniDiffusionConfig(weight_backend="unified", enable_prompt_embed_cache="false", enforce_eager=True)
+    runner = _make_runner(config)
+    factory = FakeRuntimeFactory()
+    install_runtime(monkeypatch, factory)
+
+    def shutdown_cache():
+        assert runner.pipeline is not None
+        factory.events.append("cache.shutdown")
+        if fail_shutdown:
+            raise RuntimeError("cache flush failed")
+
+    def build_coordinator(pipeline, cfg):
+        if fail_install:
+            raise RuntimeError("service installation failed")
+        return None
+
+    backend = SimpleNamespace(enable=lambda pipeline: None, shutdown=shutdown_cache)
+    monkeypatch.setattr(runner_mod.current_omni_platform, "init_diffusion_model_runner_runtime", lambda **kw: None)
+    monkeypatch.setattr(runner_mod, "get_cache_backend", lambda *args: backend)
+    monkeypatch.setattr(runner_mod.InteractionCoordinator, "build", build_coordinator)
+
+    if fail_install:
+        with pytest.raises(RuntimeError, match="service installation failed"):
+            runner.load_model(memory_pools=FakeMemoryPools())
+    else:
+        runner.load_model(memory_pools=FakeMemoryPools())
+        runner.close_weight_runtime()
+
+    assert factory.events.index("cache.shutdown") < factory.events.index("runtime.close")
+    assert runner.cache_backend is runner.pipeline is runner.weight_runtime is None
+    runner.shutdown()
+    runner.close_weight_runtime()
+    assert factory.events.count("cache.shutdown") == 1
+    assert factory.offloader is not None and factory.offloader.slot_closed == 1
+
+
 def test_runner_legacy_load_keeps_existing_call_sequence(monkeypatch):
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_mod
 
