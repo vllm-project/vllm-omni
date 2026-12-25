@@ -7,14 +7,8 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig
-from vllm.v1.core.kv_cache_planning import (
-    get_global_kv_cache_groups,
-    get_kv_cache_configs,
-)
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    resolve_kv_cache_block_sizes,
-)
+from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -57,6 +51,9 @@ def build_native_kv_cache_configs(
     that learns otherwise from its workers passes ``True`` here and the
     block-outermost layout propagates to every rank-local config.
     """
+
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_configs
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
     # 0.29 sizes every KVCacheTensor region from the resolved physical layout,
     # so it must be pinned before get_kv_cache_configs.  Idempotent, so callers

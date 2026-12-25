@@ -303,6 +303,12 @@ transparently fall back to dense attention for a paged request.
 
 ## Configuration and Compatibility
 
+Dense startup does not resolve optional native planning functions. The paged
+config builder resolves them before layout or allocation changes. An
+incompatible native planning API fails at that boundary; dense mode remains
+independent of those functions. This does not qualify paged operation on a
+newer vLLM nightly.
+
 `paged_scheduler` requires a native cache configuration, a positive row limit,
 and a prepared memory-profile request. The main fields are:
 
