@@ -38,10 +38,12 @@ reuse a 256-token graph for short single-request decode and qualify compact
 batches of 9–15 rows against the reference path.
 
 With prefix caching and 15 Ngram drafts, the single-rank Turn Thinker
-uses its initialization forward to qualify exact prefill graphs. It covers
-128–160 fresh tokens or 2–32 tokens after one cached 128-token page.
-Capture temporarily borrows two KV pages and restores their contents before
-serving. Each graph must match the reference hidden states and KV writes.
+uses its initialization forward to qualify exact prefill graphs for
+128–160 fresh tokens. Capture temporarily borrows two KV pages and restores
+their contents before serving. Each graph must match the reference hidden
+states and KV writes.
+A query of 2–32 tokens after one cached 128-token page captures its graph on
+demand at runtime, still qualifying against the reference path first.
 Cached queries refresh both the page table and slot mapping on replay.
 Unsupported cached shapes use the normal forward path.
 

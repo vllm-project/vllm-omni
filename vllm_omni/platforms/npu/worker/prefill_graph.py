@@ -271,8 +271,6 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     size = batch.num_tokens
     bucket = None if thinker else talker_prefill_bucket(size)
     cached = thinker and size in CACHED_QUERY_LENGTHS
-    if cached and size not in getattr(runner, "_exact_prefill_passed", ()):
-        return None
     supported = (cached or size in THINKER_PREFILL_LENGTHS) if thinker else bucket is not None
     if batch.num_reqs != 1 or not supported:
         return None
@@ -433,15 +431,15 @@ def _scratch_pages(caches):
             page.copy_(original)
 
 
-def _capture_shape(runner, context, names, template, table, prefix, size):
+def _capture_shape(runner, context, names, template, table, size):
     device = table.device
     m = copy(template)
-    m.attn_state = AscendAttentionState.ChunkedPrefill if prefix else AscendAttentionState.PrefillNoCache
+    m.attn_state = AscendAttentionState.PrefillNoCache
     m.num_actual_tokens = m.max_query_len = size
-    m.num_decodes = int(bool(prefix) and size <= 16)
-    m.num_prefills = 1 - m.num_decodes
-    m.num_decode_tokens = size * m.num_decodes
-    m.seq_lens_list = [prefix + size]
+    m.num_decodes = 0
+    m.num_prefills = 1
+    m.num_decode_tokens = 0
+    m.seq_lens_list = [size]
     m.seq_lens = m.seq_lens_cpu = torch.tensor(m.seq_lens_list, dtype=torch.int32, device="cpu")
     m.seq_lens_device = m.seq_lens_gpu = m.seq_lens.to(device)
     m.query_start_loc = m.query_start_loc_gpu = torch.tensor([0, size], device=device, dtype=torch.int32)
@@ -450,7 +448,7 @@ def _capture_shape(runner, context, names, template, table, prefix, size):
     m.qfa_metadata_cache = {}
     m.static_shape_decode_step = False
     m.block_tables = table
-    positions = torch.arange(prefix, prefix + size, device=device)
+    positions = torch.arange(size, device=device)
     m.slot_mapping = positions.int() + PREFIX_PAGE
     metadata = dict.fromkeys(names, m)
     local = copy(context)
@@ -504,15 +502,14 @@ def capture_thinker_prefills(runner):
     table = blocks.new_zeros((1, blocks.shape[1]))
     table[0, :2] = table.new_tensor([1, 2])
     with _scratch_pages(caches):
-        for prefix, lengths in ((0, THINKER_PREFILL_LENGTHS), (PREFIX_PAGE, CACHED_QUERY_LENGTHS)):
-            for size in lengths:
-                try:
-                    _capture_shape(runner, context, names, template, table, prefix, size)
-                except (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, IndexError):
-                    runner._exact_prefill_disabled = True
-                    getattr(runner, "_exact_prefill_graphs", {}).clear()
-                    getattr(runner, "_exact_prefill_passed", set()).clear()
-                    logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
-                    return
-                if size not in getattr(runner, "_exact_prefill_passed", ()):
-                    return
+        for size in THINKER_PREFILL_LENGTHS:
+            try:
+                _capture_shape(runner, context, names, template, table, size)
+            except (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, IndexError):
+                runner._exact_prefill_disabled = True
+                getattr(runner, "_exact_prefill_graphs", {}).clear()
+                getattr(runner, "_exact_prefill_passed", set()).clear()
+                logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
+                return
+            if size not in getattr(runner, "_exact_prefill_passed", ()):
+                return

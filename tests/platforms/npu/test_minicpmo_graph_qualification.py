@@ -141,6 +141,66 @@ def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
     assert not cache.any()
 
 
+def test_thinker_init_captures_only_fresh_shapes(monkeypatch):
+    cache = torch.zeros(4, 128, 1, 1)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
+    impl.key_cache, impl.value_cache = cache, cache.clone()
+    runner = Mock(_thinker_prefill_target_attention={"layer"}, _exact_prefill_graphs={}, _exact_prefill_passed=set())
+    runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
+    meta = Mock(block_tables=torch.zeros(1, 2, dtype=torch.int32), attn_mask=object())
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(attn_metadata={"layer": meta}))
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
+    captured = []
+
+    def record(runner_arg, context, names, template, table, size):
+        captured.append(size)
+        runner_arg._exact_prefill_passed.add(size)
+
+    monkeypatch.setattr(prefill_graph, "_capture_shape", record)
+    prefill_graph.capture_thinker_prefills(runner)
+    assert captured == list(prefill_graph.THINKER_PREFILL_LENGTHS)
+    assert not set(captured) & set(prefill_graph.CACHED_QUERY_LENGTHS)
+
+
+def test_thinker_cached_shape_captures_on_demand(monkeypatch):
+    size = 8
+    mask = object()
+    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    meta = SimpleNamespace(
+        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
+        num_actual_tokens=size,
+        actual_seq_lengths_q=[size],
+        max_query_len=size,
+        seq_lens_list=[prefill_graph.PREFIX_PAGE + size],
+        num_prefills=0,
+        num_decodes=1,
+        num_decode_tokens=size,
+        causal=True,
+        attn_mask=mask,
+        block_tables=table,
+        slot_mapping=torch.arange(size),
+    )
+    runner = Mock(
+        lora_config=None,
+        use_aux_hidden_state_outputs=False,
+        _thinker_prefill_target_attention={"layer"},
+        _exact_prefill_passed=set(),
+        _exact_prefill_disabled=False,
+    )
+    batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
+    inputs = {"model_intermediate_buffer": [{}]}
+    monkeypatch.setattr(
+        prefill_graph,
+        "get_forward_context",
+        lambda: Mock(attn_metadata={"layer": meta}, slot_mapping={"layer": meta.slot_mapping}),
+    )
+    replay = Mock(return_value="replayed")
+    monkeypatch.setattr(prefill_graph, "_replay", replay)
+    descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
+    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) == "replayed"
+    assert replay.call_args.args[3] == size
+
+
 def test_failed_cached_replay_releases_graph(monkeypatch):
     graph = Mock(skip_compiled=False, metadata={})
     graph.bind.side_effect = ValueError("layout changed")
