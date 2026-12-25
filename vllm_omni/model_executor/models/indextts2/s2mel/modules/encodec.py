@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -40,6 +40,8 @@ def pad1d(x: torch.Tensor, paddings: tuple[int, int], mode: str = "zero", value:
     length = x.shape[-1]
     padding_left, padding_right = paddings
     assert padding_left >= 0 and padding_right >= 0, (padding_left, padding_right)
+    if padding_left == 0 and padding_right == 0:
+        return x
     if mode == "reflect":
         max_pad = max(padding_left, padding_right)
         extra_pad = 0
