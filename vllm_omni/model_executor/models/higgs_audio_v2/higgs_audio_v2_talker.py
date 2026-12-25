@@ -62,8 +62,8 @@ from vllm_omni.model_executor.models.higgs_audio_v2.configuration_higgs_audio_v2
     HiggsAudioV2Config,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
@@ -1220,16 +1220,6 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             text_hidden_states=hidden,
             multimodal_outputs={"codes": {"audio": audio_codes}},
         )
-
-    # ----------------------------------------------------- model-owned sampler
-    # Opt into the AR runner's model-sampler hook (see
-    # vllm_omni/worker/gpu_ar_model_runner.py:_sample). The runner calls
-    # ``self.model.sample(logits, sampling_metadata)`` when this flag is True;
-    # we delegate to the stock vLLM sampler for now and document the
-    # per-position audio-codebook-0 dispatch as the immediate follow-up. The
-    # hook itself is what unblocks an external integrator from plugging in the
-    # final audio-side sampler without touching the runner.
-    prefer_model_sampler: bool = True
 
     # Tell the runner's :func:`extract_multimodal_outputs` to forward the OmniOutput
     # produced by :meth:`make_omni_output`. Without this flag the multimodal
