@@ -60,8 +60,11 @@ class _Transposed:
             raise ValueError(f"unsupported transposed conv trim: left={left} right={right} kernel-stride={pad}")
         self.left_trim = left
 
-    def __call__(self, x2d: torch.Tensor, bsz: int, t: int) -> torch.Tensor:
-        z = torch.mm(x2d, self.weight).view(bsz, t, self.kernel_size, self.out_channels)
+    def __call__(self, x2d: torch.Tensor, bsz: int, t: int, full_t: int | None = None) -> torch.Tensor:
+        """Keep the original GEMM row count to avoid shape-dependent BF16 rounding."""
+        if full_t is not None and full_t > t:
+            x2d = torch.nn.functional.pad(x2d, (0, 0, 0, bsz * (full_t - t)))
+        z = torch.mm(x2d, self.weight)[: bsz * t].view(bsz, t, self.kernel_size, self.out_channels)
         out = transposed_overlap_add(z, self.stride, self.bias)
         return out[:, self.left_trim :].contiguous() if self.left_trim else out
 
@@ -81,41 +84,37 @@ class TimeMajorConvStack:
         self.conv_out = _Conv(decoder.decoder[-1])
 
     @staticmethod
-    def _convnext(x: torch.Tensor, block, full_rows: int) -> torch.Tensor:
-        """Run ConvNeXt with the full pwconv2 GEMM row count to preserve BF16 rounding."""
+    def _convnext(x: torch.Tensor, block) -> torch.Tensor:
         dw = block.dwconv.conv
         k, t = dw.kernel_size[0], x.shape[1]
         xp = torch.nn.functional.pad(x, (0, 0, k - 1, 0))
         weight = dw.weight[:, 0, :].float()
         h = dw.bias.float() + sum(xp[:, j : j + t].float() * weight[:, j] for j in range(k))
-        h = block.act(block.pwconv1(block.norm(h.to(x.dtype))))
-        if full_rows > t:
-            h = torch.nn.functional.pad(h, (0, 0, full_rows - t, 0))
-            h = block.pwconv2(h)[:, -t:]
-        else:
-            h = block.pwconv2(h)
+        h = block.pwconv2(block.act(block.pwconv1(block.norm(h.to(x.dtype)))))
         return x + block.gamma * h
 
-    def __call__(self, hidden: torch.Tensor, *, full_frames: int | None = None) -> torch.Tensor:
+    def __call__(self, hidden: torch.Tensor, *, conv_frames: int | None = None) -> torch.Tensor:
         """``hidden`` ``[B, T, latent]`` -> unclamped waveform ``[B, 1, samples]``.
 
-        ``samples`` is ``T * upsample``, less the left trims of the transposed convs.
+        Crop to ``conv_frames`` only after both ConvNeXt projections to preserve BF16 rounding.
+        The default decodes all frames.
         """
         bsz = hidden.shape[0]
-        if full_frames is None:
-            full_frames = hidden.shape[1]
 
         def snake(x, params):
             return snake_im2col(x, 1, snake=params).view(x.shape)
 
         for trans, block in self.upsample:
             t = hidden.shape[1]
-            full_frames = full_frames * trans.stride - trans.left_trim
-            hidden = self._convnext(trans(hidden.reshape(bsz * t, -1), bsz, t), block, full_frames)
+            hidden = self._convnext(trans(hidden.reshape(bsz * t, -1), bsz, t), block)
+        full_t = hidden.shape[1]
+        if conv_frames is not None:
+            hidden = hidden[:, -conv_frames:]
         hidden = self.conv_in(hidden)
         for block_snake, trans, residuals in self.blocks:
             t = hidden.shape[1]
-            hidden = trans(snake_im2col(hidden, 1, snake=block_snake), bsz, t)
+            hidden = trans(snake_im2col(hidden, 1, snake=block_snake), bsz, t, full_t)
+            full_t = full_t * trans.stride - trans.left_trim
             for act1, conv1, act2, conv2 in residuals:
                 hidden = conv2(snake(conv1(snake(hidden, act1)), act2), residual=hidden)
         wav = self.conv_out(snake(hidden, self.snake_out))

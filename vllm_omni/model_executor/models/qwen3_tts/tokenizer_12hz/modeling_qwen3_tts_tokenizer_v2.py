@@ -1201,10 +1201,10 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             return wav[..., -self.total_upsample :].clamp(min=-1, max=1)
         if suffix_only and self._time_major_stack is not None:
             frames = codes.shape[-1] - prefix_frames
-            context = hidden
+            conv_frames = None
             if tuple(self.config.upsample_rates) == (8, 5, 4, 3) and tuple(self.config.upsampling_ratios) == (2, 2):
-                context = hidden[:, -(frames + _DOWNSTREAM_CONTEXT_FRAME) :]
-            wav = self._time_major_stack(context, full_frames=hidden.shape[1])
+                conv_frames = (frames + _DOWNSTREAM_CONTEXT_FRAME) * self.upsample_factor
+            wav = self._time_major_stack(hidden, conv_frames=conv_frames)
             return wav[..., -frames * self.total_upsample :].clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)
 

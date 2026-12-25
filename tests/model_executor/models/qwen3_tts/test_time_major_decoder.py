@@ -103,6 +103,18 @@ def test_first_conv_trim_preserves_requested_waveform() -> None:
     torch.testing.assert_close(trimmed[..., -samples:], expected, rtol=1e-5, atol=1e-5)
 
 
+def _record_mm_rows(monkeypatch):
+    rows = []
+    mm = torch.mm
+
+    def record(x, weight):
+        rows.append(x.shape[0])
+        return mm(x, weight)
+
+    monkeypatch.setattr(torch, "mm", record)
+    return rows
+
+
 @pytest.mark.parametrize(
     ("prefix", "frames", "rates", "history"),
     [
@@ -113,22 +125,35 @@ def test_first_conv_trim_preserves_requested_waveform() -> None:
     ],
 )
 @torch.inference_mode()
-def test_icl_time_major_suffix_history(prefix, frames, rates, history):
+def test_icl_time_major_suffix_history(prefix, frames, rates, history, monkeypatch):
     decoder = _make_decoder(upsample_rates=rates)
     decoder.enable_time_major_conv()
     total_frames = prefix + frames
     codes = torch.randint(0, 32, (2, 2, total_frames))
     full_cache: dict = {}
     tail_cache: dict = {}
-    rows = []
+    mm_rows = _record_mm_rows(monkeypatch)
     projection_rows = []
-    decoder.upsample[0][1].pwconv1.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1]))
     for _, block in decoder.upsample:
-        block.pwconv2.register_forward_pre_hook(lambda _, args: projection_rows.append(args[0].shape[1]))
+        for proj in (block.pwconv1, block.pwconv2):
+            proj.register_forward_pre_hook(lambda _, args: projection_rows.append(args[0].shape[1]))
+    stack = decoder._time_major_stack
+    conv_rows = []
+    conv_in = stack.conv_in
+
+    def record_conv(x):
+        conv_rows.append(x.shape[1])
+        return conv_in(x)
+
+    monkeypatch.setattr(stack, "conv_in", record_conv)
     full = decoder._decode_icl_first_chunk(codes, full_cache, prefix)
+    baseline = mm_rows.copy()
+    mm_rows.clear()
     tail = decoder._decode_icl_first_chunk(codes, tail_cache, prefix, suffix_only=True)
-    assert rows == [2 * total_frames, 2 * (history + frames)]
-    assert projection_rows == [2 * total_frames, 4 * total_frames] * 2
+    assert len(baseline) == len(decoder.upsample) + len(rates)
+    assert mm_rows == baseline
+    assert projection_rows == [scale * total_frames for scale in (2, 2, 4, 4)] * 2
+    assert conv_rows == [4 * total_frames, 4 * (history + frames)]
     assert full.shape[-1] == total_frames * decoder.total_upsample
     samples = frames * decoder.total_upsample
     expected = full[..., -samples:]
