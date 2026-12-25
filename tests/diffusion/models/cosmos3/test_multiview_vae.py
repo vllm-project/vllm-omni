@@ -87,6 +87,39 @@ def _write_video(iio, path, seed: int, frames: int = 7) -> str:
     return str(path)
 
 
+def test_run_to_output_runs_local_tasks_before_exchange(monkeypatch) -> None:
+    """The output rank must start its own decodes before blocking on remote results."""
+    from vllm_omni.diffusion.models.cosmos3 import vae_owner
+
+    monkeypatch.setattr(vae_owner.dist, "all_gather_object", lambda *args, **kwargs: None)
+    sp = SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=None)
+    cfg = SimpleNamespace(world_size=1, rank_in_group=0, cpu_group=None)
+    scheduler = OwnerScheduler.__new__(OwnerScheduler)
+    scheduler.__dict__.update(
+        device=torch.device("cpu"),
+        sp=sp,
+        cfg=cfg,
+        distributed=True,
+        rank=0,
+        is_output_rank=True,
+        stream=SimpleNamespace(synchronize=lambda: None),
+    )
+    events: list[tuple[str, object]] = []
+
+    def run(key):
+        events.append(("run", key))
+        return torch.ones(1)
+
+    tasks = [VaeTask(f"view/{i}", 1.0, (1,), torch.float32, run=lambda _, key=f"view/{i}": run(key)) for i in range(6)]
+    outputs = {task.key: torch.zeros(1) for task in tasks}
+    monkeypatch.setattr(scheduler, "_gather", lambda value, owner, destination: events.append(("gather", owner)))
+    scheduler.run_to_output(tasks, outputs)
+
+    assert [event for event in events if event[0] == "run"] == [("run", "view/0"), ("run", "view/4")]
+    first_gather = min(index for index, event in enumerate(events) if event[0] == "gather")
+    assert all(index < first_gather for index, event in enumerate(events) if event[0] == "run")
+
+
 @pytest.mark.parametrize("max_frames", [None, 1, 5])
 def test_stream_media_matches_media_to_uint8_cthw(tmp_path, max_frames) -> None:
     iio = pytest.importorskip("imageio.v3")

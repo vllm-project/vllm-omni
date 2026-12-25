@@ -160,18 +160,28 @@ class OwnerScheduler:
                 outputs[task.key].copy_(_checked(task, task.run(None)))
             return
         order, owners = _place(tasks, self.sp.world_size, self.cfg.world_size)
-        # Queue every remote result before the output rank runs its own tasks.
-        order = sorted(order, key=lambda task: owners[task.key] == 0)
         sp_rank, cfg_rank = self.sp.rank_in_group, self.cfg.rank_in_group
         failures: list[tuple[str, Exception]] = []
+        # Run all locally-owned tasks first. A receive blocks the host until
+        # its owner finishes decoding, so handling remote tasks before our own
+        # serializes the output rank behind a remote owner (on 6-view SP=4
+        # rank 0 waited ~17 s before starting its own two view decodes).
+        local: dict[str, torch.Tensor] = {}
+        for task in order:
+            owner = owners[task.key]
+            if owner != self.rank:
+                continue
+            _t0 = time.perf_counter()
+            local[task.key] = self._run_owned(task, partial(task.run, None), failures).contiguous()
+            if _VAE_TRACE:
+                logger.info("VAE out task %-12s owner=%d %.2f s", task.key, owner, time.perf_counter() - _t0)
+        # Results already exist on their owners; exchange them in the shared
+        # order so point-to-point sends and receives match on every rank.
         for task in order:
             owner = owners[task.key]
             owner_cfg, owner_sp = divmod(owner, self.sp.world_size)
             if owner == self.rank:
-                _t0 = time.perf_counter()
-                value = self._run_owned(task, partial(task.run, None), failures).contiguous()
-                if _VAE_TRACE:
-                    logger.info("VAE out task %-12s owner=%d %.2f s", task.key, owner, time.perf_counter() - _t0)
+                value = local.pop(task.key)
             elif sp_rank == 0 and ((cfg_rank == owner_cfg and owner_sp != 0) or (cfg_rank == 0 and owner_cfg != 0)):
                 # This rank receives the result, to relay it or to output it.
                 value = torch.empty(task.shape, dtype=task.dtype, device=self.device)
