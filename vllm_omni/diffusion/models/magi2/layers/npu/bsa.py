@@ -14,11 +14,11 @@ from vllm_omni.platforms.npu import is_a5
 _BLOCK = 128
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=6)
 def _full_mask(
     device: torch.device, heads: int, lengths_q: tuple[int, ...], lengths_kv: tuple[int, ...]
 ) -> torch.Tensor:
-    """Reuse the block mask across layers. Padded blocks must stay disabled."""
+    """Keep all six USP4 head widths across layers. Padded blocks must stay disabled."""
     rows = [triton.cdiv(n, _BLOCK) for n in lengths_q]
     cols = [triton.cdiv(n, _BLOCK) for n in lengths_kv]
     mask = torch.zeros(len(rows), heads, max(rows), max(cols), dtype=torch.int8, device="cpu")

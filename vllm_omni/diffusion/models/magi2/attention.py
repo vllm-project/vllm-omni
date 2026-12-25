@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -20,6 +21,9 @@ from .parallel import (
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
+
+if TYPE_CHECKING:
+    from .layers.npu.bsa_overlap import BSAOverlap
 
 
 @dataclass(frozen=True)
@@ -84,12 +88,17 @@ def ulysses_packed_attention_with_sink(
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
     group: Magi2ParallelGroup | None = None,
+    overlap: BSAOverlap | None = None,
 ) -> torch.Tensor:
     """MAGI-2 attention with overlapping Ulysses CP/head exchange."""
 
     group = group or get_magi2_ulysses_group()
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
+    if overlap is not None and softcap <= 0 and sink is not None and not torch.compiler.is_compiling():
+        result = overlap.try_run(q, k, v, varlen, split_sizes, sink, group)
+        if result is not None:
+            return result
     if group.world_size > 1:
         q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
         if sink is not None:
@@ -109,6 +118,7 @@ class Magi2PackedAttentionKernel(nn.Module):
     def __init__(self, softcap: float) -> None:
         super().__init__()
         self.softcap = softcap
+        self.overlap: BSAOverlap | None = None
 
     def forward(
         self,
@@ -136,6 +146,7 @@ class Magi2PackedAttentionKernel(nn.Module):
             split_sizes,
             softcap=self.softcap,
             sink=sink,
+            overlap=self.overlap,
         )
 
 

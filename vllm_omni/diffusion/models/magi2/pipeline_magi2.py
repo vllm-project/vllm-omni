@@ -652,6 +652,16 @@ class Magi2Pipeline(
             install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+        if (
+            current_omni_platform.is_npu()
+            and os.environ.get("MAGI2_NPU_BSA") == "1"
+            and od_config.enforce_eager
+            and resolved_offload.strategy is OffloadStrategy.NONE
+            and self._magi_compiler_settings.backend == "torch"
+        ):
+            from .layers.npu.bsa_overlap import configure_bsa_overlap
+
+            configure_bsa_overlap(self.transformer, od_config)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,

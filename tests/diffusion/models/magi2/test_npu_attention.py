@@ -3,6 +3,8 @@
 
 """MAGI-2 packed attention: Ascend operator parity and fallback selection."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -187,6 +189,68 @@ def test_full_mask_excludes_padded_blocks():
     mask = _full_mask(torch.device("cpu"), 3, (128, 129), (257, 128))
     expected = torch.tensor([[[1, 1, 1], [0, 0, 0]], [[1, 0, 0], [1, 0, 0]]], dtype=torch.int8)
     torch.testing.assert_close(mask, expected[:, None].expand(-1, 3, -1, -1))
+
+
+@pytest.mark.cpu
+def test_full_mask_reuses_usp4_head_widths():
+    from vllm_omni.diffusion.models.magi2.layers.npu.bsa import _full_mask
+
+    device = torch.device("cpu")
+    lengths = (128, 129)
+    masks = {h: _full_mask(device, h, lengths, lengths) for h in range(1, 7)}
+    for h in (6, 3, 3, 1, 5, 1, 4, 1, 2, 2, 2):
+        assert _full_mask(device, h, lengths, lengths) is masks[h]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "chunks,sizes,expected",
+    [(0, None, None), (2, None, (3, 3)), (3, [1, 4, 1], (1, 4, 1)), (2, [1, 5], (1, 5)), (2, [1, 3], None)],
+)
+def test_bsa_overlap_shares_one_runner(monkeypatch, chunks, sizes, expected):
+    from vllm_omni.diffusion.attention.parallel import factory
+    from vllm_omni.diffusion.models.magi2.layers.npu.bsa_overlap import configure_bsa_overlap
+
+    monkeypatch.setattr(factory, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    parallel = SimpleNamespace(
+        ulysses_overlap_chunks=chunks,
+        ulysses_degree=4,
+        tensor_parallel_size=1,
+        ulysses_a2a_backend="auto",
+        use_hsdp=False,
+    )
+    config = SimpleNamespace(parallel_config=parallel, additional_config={"ulysses_overlap_chunk_sizes": sizes})
+    model = torch.nn.ModuleList([attention.Magi2PackedAttentionKernel(-1.0) for _ in range(2)])
+    configure_bsa_overlap(model, config)
+    runner = model[0].overlap
+    assert runner is model[1].overlap
+    assert (runner.widths if runner else None) == expected
+
+    config.additional_config["ulysses_overlap_chunk_sizes"] = [0, 6]
+    with pytest.raises(ValueError, match="positive|Set ulysses_overlap_chunks"):
+        configure_bsa_overlap(model, config)
+
+
+@pytest.mark.cpu
+def test_bsa_overlap_honors_peer_mismatch(mocker):
+    from vllm_omni.diffusion.models.magi2.layers.npu.bsa_overlap import BSAOverlap
+    from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+
+    runner = BSAOverlap((1, 4, 1))
+    q = torch.zeros(2, 24, 128, dtype=torch.bfloat16)
+    sink = torch.zeros(1, 24)
+    group = Magi2ParallelGroup(None, 4, 0)
+    args = (q, q, q, VarlenHandler(None, None), [2, 2, 2, 1], sink, group)
+    run = mocker.patch.object(runner, "_run", return_value=q)
+    mocker.patch.object(attention, "ulysses_packed_attention_with_sink", return_value=q)
+    vote = mocker.patch.object(torch.distributed, "all_reduce", side_effect=lambda same, **kwargs: same.zero_())
+
+    assert runner._checked_attention(*args) is q
+    assert runner.exact is False
+    assert runner._checked_attention(*args) is None
+    assert not runner.parts
+    run.assert_called_once()
+    vote.assert_called_once_with(mocker.ANY, op=torch.distributed.ReduceOp.MIN, group=group.group)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
