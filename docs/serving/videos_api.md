@@ -59,7 +59,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | ----------- | ------ | --------- | ------------- |
 | `prompt` | string | **required** | Text prompt for video generation |
 | `model` | string | server's model | Optional model name |
-| `seconds` | string | null | Clip duration in whole seconds (positive signed 64-bit integer). Model-specific limits still apply. |
+| `seconds` | string | null | Clip duration in whole seconds (positive signed 64-bit integer). When duration and FPS determine the frame count, the result must also fit in a positive signed 64-bit integer. Model-specific limits still apply. |
 | `size` | string | null | Requested output size in `WIDTHxHEIGHT` format. Each dimension must be a positive signed 64-bit integer. |
 | `user` | string | null | Optional user identifier |
 

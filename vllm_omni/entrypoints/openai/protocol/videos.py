@@ -28,6 +28,7 @@ from pydantic import (
 
 from vllm_omni.entrypoints.openai.image_api_utils import parse_size
 from vllm_omni.entrypoints.openai.protocol.images import SegmentationRLE
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import DIFFUSION_QUALITY_LEVELS
 
 # Bound int request fields to avoid overflow issues.
@@ -448,7 +449,14 @@ class VideoGenerationRequest(BaseModel):
             if default_num_frames is not None:
                 vp.num_frames = default_num_frames
             elif self.seconds is not None and vp.fps is not None:
-                vp.num_frames = int(float(self.seconds) * float(vp.fps))
+                seconds = int(self.seconds)
+                fps = vp.fps
+                if isinstance(fps, float) and fps.is_integer():
+                    fps = int(fps)
+                num_frames = int(seconds * fps)
+                if not 1 <= num_frames <= _INT64_MAX:
+                    raise OmniClientError(f"num_frames derived from seconds and fps must be between 1 and {_INT64_MAX}")
+                vp.num_frames = num_frames
 
         return vp
 

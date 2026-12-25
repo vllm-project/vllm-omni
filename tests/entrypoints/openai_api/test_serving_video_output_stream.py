@@ -161,6 +161,7 @@ async def test_startup_warmup_failure_aborts_request(mocker, tmp_path, failure):
         {"num_frames": None},
         {"size": "1280x0"},
         {"seconds": str(2**63)},
+        {"num_frames": None, "seconds": str(2**62), "fps": 2},
         {"streaming_buffer_seconds": 1},
         {"model": "wrong-model"},
         {"format": "mp4"},
@@ -291,12 +292,19 @@ def _build_test_app(
     return app, handler, engine_client
 
 
-@pytest.mark.parametrize(("field", "value"), [("size", "0x720"), ("seconds", str(2**63))])
-def test_realtime_rejects_out_of_range_video_fields_before_start(mocker: MockerFixture, field, value):
+@pytest.mark.parametrize(
+    ("fields", "field"),
+    [
+        ({"size": "0x720"}, "size"),
+        ({"seconds": str(2**63)}, "seconds"),
+        ({"seconds": str(2**62), "fps": 2}, "num_frames"),
+    ],
+)
+def test_realtime_rejects_out_of_range_video_fields_before_start(mocker: MockerFixture, fields, field):
     app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
 
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
-        ws.send_json({"type": "session.start", "prompt": "test", field: value})
+        ws.send_json({"type": "session.start", "prompt": "test", **fields})
         error = ws.receive_json()
 
     assert error["type"] == "error"
