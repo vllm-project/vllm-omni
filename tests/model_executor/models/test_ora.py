@@ -138,6 +138,16 @@ def test_state_text_bins_quantile_range(checkpoint_dir):
     assert bins[:3] == ["000", "255", "140"]
 
 
+def test_state_text_rejects_partial_or_non_finite_state(checkpoint_dir):
+    io = OraPolicyIO(checkpoint_dir)
+    with pytest.raises(ValueError, match="shape"):
+        io.state_text(np.array([1.0], dtype=np.float32))
+    state = np.ones(20, dtype=np.float32)
+    state[4] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        io.state_text(state)
+
+
 def test_prompt_lists_cameras_state_then_instruction(checkpoint_dir):
     io = OraPolicyIO(checkpoint_dir)
     (message,) = io.build_messages(np.zeros(20, dtype=np.float32), "Uncap the pen.")

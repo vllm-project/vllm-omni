@@ -57,7 +57,12 @@ class OraPolicyIO:
         return self.decoder.num_tokens
 
     def state_text(self, state: np.ndarray) -> str:
-        norm = (np.asarray(state) - self._state_q01) / (self._state_q99 - self._state_q01 + 1e-6) * 2.0 - 1.0
+        state = np.asarray(state)
+        if state.shape != self._state_q01.shape:
+            raise ValueError(f"Ora expects a state of shape {self._state_q01.shape}, got {state.shape}")
+        if not np.isfinite(state).all():
+            raise ValueError("Ora state must be finite")
+        norm = (state - self._state_q01) / (self._state_q99 - self._state_q01 + 1e-6) * 2.0 - 1.0
         n = self.num_state_bins
         bins = np.clip(np.digitize(norm, np.linspace(-1, 1, n + 1)[:-1]) - 1, 0, n - 1)
         width = len(str(n - 1)) if self.zero_pad_state_bins else 0
