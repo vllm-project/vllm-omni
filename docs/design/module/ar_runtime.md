@@ -75,14 +75,16 @@ native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
 
-Model hooks use capability names. The runner checks `create_model_state`
-for a model-owned state factory and `create_custom_sampler` for sampling.
-The existing `create_omni_model_state` override still takes precedence.
-`make_omni_output_from_batch` receives the live batch and request state.
-The separate `make_omni_output` path receives request spans and remains
-available when the batch hook has not produced an `OmniOutput`.
-Versioned hook names remain fallbacks for external models. An explicit
-canonical value, including `False` or `None`, takes precedence.
+Model hooks use capability names. The runner checks `create_model_state` on
+the model class for a model-owned state factory and `create_custom_sampler` for
+sampling. The existing `create_omni_model_state` override still takes
+precedence. `make_omni_output_from_batch` receives the live batch and request
+state. The separate `make_omni_output` path receives request spans and remains
+available when the batch hook has not produced an `OmniOutput`. Versioned hook
+names remain fallbacks for external models, resolved per MRO level so a
+subclass overriding a legacy hook on a migrated base still takes effect, while
+an explicit canonical value (including `False` or `None`) wins at the same or
+more-derived level.
 
 OmniModelState adds forward metadata only when the model's signature accepts
 it. Real inputs and capture dummy inputs share this contract, resolved before

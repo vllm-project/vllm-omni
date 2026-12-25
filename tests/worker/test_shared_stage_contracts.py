@@ -62,6 +62,53 @@ def test_sampler_hook_prefers_canonical_attribute_even_when_disabled(monkeypatch
     assert state.custom_sampler(sampler) == (sampler, "parent")
 
 
+def test_get_model_capability_resolves_subclass_mro_and_proxy_wrappers():
+    from vllm_omni.model_executor.models.interfaces import get_model_capability
+
+    class MigratedBase:
+        def create_custom_sampler(self, sampler):
+            return sampler, "base"
+
+        def create_model_state(self, *args):
+            return "base-state"
+
+    class LegacyOverrideSub(MigratedBase):
+        def mrv2_custom_sampler(self, sampler):
+            return sampler, "sub-legacy"
+
+        def create_mrv2_model_state(self, *args):
+            return "sub-legacy-state"
+
+    class DisabledSub(LegacyOverrideSub):
+        create_custom_sampler = None
+
+    class LegacyProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    sub = LegacyOverrideSub()
+    assert get_model_capability(sub, "create_custom_sampler")("s") == ("s", "sub-legacy")
+    assert get_model_capability(type(sub), "create_model_state")(sub) == "sub-legacy-state"
+    assert get_model_capability(DisabledSub(), "create_custom_sampler") is None
+    assert (
+        get_model_capability(
+            LegacyProxy(SimpleNamespace(mrv2_custom_sampler="proxied")),
+            "create_custom_sampler",
+        )
+        == "proxied"
+    )
+    assert (
+        get_model_capability(
+            SimpleNamespace(supports_mrv2_prefix_cache_outputs=True),
+            "supports_prefix_cache_outputs",
+        )
+        is True
+    )
+
+
 def test_custom_sampler_falls_back_to_parent(monkeypatch):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 

@@ -1001,25 +1001,85 @@ class TestStagePipelineConfig:
             model_stage="ar",
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
-            mrv2_unsupported_sampling_params=("logprobs",),
+            mrv2_unsupported_sampling_params=["logprobs"],
         )
-        assert legacy == StagePipelineConfig(
+        canonical = StagePipelineConfig(
             stage_id=0,
             model_stage="ar",
             supports_native_data_plane=True,
             supports_duplex=True,
             unsupported_sampling_params=("logprobs",),
         )
+        assert legacy == canonical
+        assert isinstance(legacy.unsupported_sampling_params, tuple)
         assert all("mrv2" not in f.name for f in fields(legacy))
 
-    def test_conflicting_sampler_declarations_are_rejected(self):
-        with pytest.raises(ValueError, match="Conflicting values for unsupported_sampling_params"):
-            StagePipelineConfig(
-                stage_id=0,
-                model_stage="ar",
-                unsupported_sampling_params=("logprobs",),
-                mrv2_unsupported_sampling_params=("min_p",),
-            )
+        alias_defaults = StagePipelineConfig(
+            stage_id=0,
+            model_stage="ar",
+            supports_native_mrv2_data_plane=False,
+            supports_duplex_mrv2=False,
+            mrv2_unsupported_sampling_params=(),
+        )
+        assert alias_defaults == StagePipelineConfig(stage_id=0, model_stage="ar")
+
+        matching_pair = StagePipelineConfig(
+            stage_id=0,
+            model_stage="ar",
+            supports_native_data_plane=False,
+            supports_native_mrv2_data_plane=False,
+            supports_duplex=True,
+            supports_duplex_mrv2=True,
+            unsupported_sampling_params=("logprobs",),
+            mrv2_unsupported_sampling_params=["logprobs"],
+        )
+        assert matching_pair.supports_native_data_plane is False
+        assert matching_pair.supports_duplex is True
+        assert matching_pair.unsupported_sampling_params == ("logprobs",)
+
+    @pytest.mark.parametrize(
+        ("field_name", "kwargs"),
+        [
+            pytest.param(
+                "supports_native_data_plane",
+                {"supports_native_data_plane": False, "supports_native_mrv2_data_plane": True},
+                id="native-false-vs-legacy-true",
+            ),
+            pytest.param(
+                "supports_native_data_plane",
+                {"supports_native_data_plane": True, "supports_native_mrv2_data_plane": False},
+                id="native-true-vs-legacy-false",
+            ),
+            pytest.param(
+                "supports_duplex",
+                {"supports_duplex": False, "supports_duplex_mrv2": True},
+                id="duplex-false-vs-legacy-true",
+            ),
+            pytest.param(
+                "supports_duplex",
+                {"supports_duplex": True, "supports_duplex_mrv2": False},
+                id="duplex-true-vs-legacy-false",
+            ),
+            pytest.param(
+                "unsupported_sampling_params",
+                {"unsupported_sampling_params": (), "mrv2_unsupported_sampling_params": ("logprobs",)},
+                id="sampling-empty-vs-legacy-nonempty",
+            ),
+            pytest.param(
+                "unsupported_sampling_params",
+                {"unsupported_sampling_params": ("logprobs",), "mrv2_unsupported_sampling_params": ()},
+                id="sampling-nonempty-vs-legacy-empty",
+            ),
+            pytest.param(
+                "unsupported_sampling_params",
+                {"unsupported_sampling_params": ("logprobs",), "mrv2_unsupported_sampling_params": ("min_p",)},
+                id="sampling-different-tuples",
+            ),
+        ],
+    )
+    def test_conflicting_capability_declarations_are_rejected(self, field_name, kwargs):
+        with pytest.raises(ValueError, match=f"Conflicting values for {field_name}"):
+            StagePipelineConfig(stage_id=0, model_stage="ar", **kwargs)
 
     def test_frozen(self):
         s = StagePipelineConfig(stage_id=0, model_stage="a")

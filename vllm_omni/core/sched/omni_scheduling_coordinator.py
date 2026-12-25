@@ -31,6 +31,9 @@ def uses_native_data_plane(model_config: Any) -> bool:
     )
 
 
+uses_native_mrv2_data_plane = uses_native_data_plane
+
+
 def uses_native_resumable_speech(model_config: Any) -> bool:
     return (
         getattr(model_config, "async_chunk", False)

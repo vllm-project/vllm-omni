@@ -40,17 +40,42 @@ _LEGACY_MODEL_ATTRIBUTES = {
     "sampling_context": "mrv2_sampling_context",
     "sampling_needs_runtime_info": "mrv2_sampling_needs_runtime_info",
     "supports_full_graph_aux_outputs": "supports_mrv2_full_graph_aux_outputs",
+    "supports_prefix_cache_outputs": "supports_mrv2_prefix_cache_outputs",
 }
 _MISSING = object()
 
 
 def get_model_capability(model: object, name: str) -> Any:
     """Prefer the canonical attribute, including an explicit False or None."""
+    legacy = _LEGACY_MODEL_ATTRIBUTES.get(name)
+    if legacy is None:
+        return getattr(model, name, None)
+
+    if not isinstance(model, type):
+        try:
+            inst_dict = object.__getattribute__(model, "__dict__")
+        except AttributeError:
+            inst_dict = None
+        if inst_dict is not None:
+            for attr in (name, legacy):
+                if attr in inst_dict:
+                    value = getattr(model, attr, _MISSING)
+                    if value is not _MISSING:
+                        return value
+
+    mro = model.__mro__ if isinstance(model, type) else type(model).__mro__
+    for cls in mro:
+        cls_dict = cls.__dict__
+        for attr in (name, legacy):
+            if attr in cls_dict:
+                value = getattr(model, attr, _MISSING)
+                if value is not _MISSING:
+                    return value
+
     value = getattr(model, name, _MISSING)
     if value is not _MISSING:
         return value
-    legacy = _LEGACY_MODEL_ATTRIBUTES.get(name)
-    return getattr(model, legacy, None) if legacy else None
+    return getattr(model, legacy, None)
 
 
 @runtime_checkable
@@ -129,7 +154,12 @@ def _missing_members(model: Any, names: tuple[str, ...]) -> list[str]:
     return [name for name in names if not hasattr(model, name)]
 
 
-def supports_multi_frame_decode(model: Any, *, require_kstep_hooks: bool = False, mrv2: bool | None = None) -> bool:
+def supports_multi_frame_decode(
+    model: Any,
+    *,
+    require_kstep_hooks: bool | None = None,
+    mrv2: bool | None = None,
+) -> bool:
     """Whether ``model`` runs the multi-frame loop, verified when it says yes.
 
     Returns False when the flag is off or absent (that is the common case:
@@ -138,11 +168,14 @@ def supports_multi_frame_decode(model: Any, *, require_kstep_hooks: bool = False
     absent -- a dropped forward fails in CI rather than as empty audio on a
     device. Pass ``require_kstep_hooks=True`` to check the CUDA K-step hooks as well.
     """
+    if require_kstep_hooks is not None and mrv2 is not None and bool(require_kstep_hooks) != bool(mrv2):
+        raise ValueError("Conflicting values for require_kstep_hooks and its deprecated alias mrv2")
+    check_kstep_hooks = bool(require_kstep_hooks) if require_kstep_hooks is not None else bool(mrv2)
     flag = getattr(model, "supports_multi_frame_decode", False)
     if not flag:
         return False
     required = _REQUIRED_MULTI_FRAME_MEMBERS
-    if require_kstep_hooks or mrv2:
+    if check_kstep_hooks:
         required += _REQUIRED_KSTEP_MEMBERS
     missing = _missing_members(model, required)
     if missing:
