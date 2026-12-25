@@ -6,6 +6,7 @@ Downloads the pinned mini set by default. Set VLLM_SOCIALOMNI_DATASET_ROOT
 to use an extracted local dataset. The model
 defaults to Qwen/Qwen3-Omni-30B-A3B-Instruct; VLLM_SOCIALOMNI_MODEL can select a
 local checkpoint. Requires two H100-class GPUs and the benchmark dependencies.
+External judges are intentionally not configured, so quality stays incomplete.
 """
 
 import json
@@ -63,7 +64,7 @@ def socialomni_dataset_root() -> Path:
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [SERVER_PARAMS], indirect=True)
-def test_socialomni_mini(socialomni_dataset_root: Path, omni_server, tmp_path: Path) -> None:
+def test_socialomni_mini_without_judges(socialomni_dataset_root: Path, omni_server, tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
@@ -91,7 +92,7 @@ def test_socialomni_mini(socialomni_dataset_root: Path, omni_server, tmp_path: P
         timeout=1800,
         check=False,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
     paths = list((tmp_path / "results").glob("socialomni-*.json"))
     assert len(paths) == 1, result.stdout + result.stderr
     output = json.loads(paths[0].read_text())
@@ -108,5 +109,11 @@ def test_socialomni_mini(socialomni_dataset_root: Path, omni_server, tmp_path: P
     summary = output["summary"]
     assert summary["level1"]["speed"]["successful_requests"] == 2
     assert summary["level2"]["speed"]["model"]["successful_requests"] == 3
-    assert summary["status"] == "complete"
-    assert "quality" not in summary["level2"]["metrics"]
+    assert summary["status"] == "incomplete"
+    assert summary["level2"]["metrics"]["quality"] is None
+    assert summary["level2"]["metrics"]["judge_status"] == {
+        "complete": False,
+        "eligible_responses": 1,
+        "completed_scores": 0,
+        "required_scores": 3,
+    }

@@ -25,17 +25,25 @@ from benchmarks.socialomni.dataset import (
     load_socialomni_level2_samples,
 )
 from benchmarks.socialomni.metrics import (
+    SOCIALOMNI_JUDGE_NAMES,
+    JudgeCompletenessError,
     compute_socialomni_level1_metrics,
+    compute_socialomni_level2_metrics,
     compute_socialomni_when_metrics,
+    validate_judge_scores,
 )
 from benchmarks.socialomni.protocol import (
+    JUDGE_MAX_TOKENS,
     LEVEL1_MAX_TOKENS,
     LEVEL2_RESPONSE_MAX_TOKENS,
     LEVEL2_WHEN_MAX_TOKENS,
     build_level1_result_records,
+    load_judge_config,
     make_level1_send_fn,
     public_endpoint,
+    run_judges,
     run_level2_model,
+    validate_judge_credentials,
 )
 
 
@@ -45,6 +53,7 @@ class SocialOmniEvalConfig:
     model: str
     base_url: str
     level: Literal["level1", "level2", "both"]
+    judge_config: str | None
     prefix_cache_dir: str
     mini: bool
     max_samples: int | None
@@ -64,6 +73,22 @@ def _request_failure(result: RequestResult, phase: str) -> dict[str, str] | None
     }
 
 
+def _judges_complete(records: list[dict[str, Any]], configured: bool) -> bool:
+    if not configured:
+        return False
+    try:
+        for record in records:
+            if (
+                record["gold_when"] == "YES"
+                and record["gold_response_success"]
+                and str(record["gold_response"]).strip()
+            ):
+                validate_judge_scores(record["gold_judge_scores"], str(record.get("sample_id", "")))
+    except JudgeCompletenessError:
+        return False
+    return True
+
+
 async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
     started = time.perf_counter()
     if config.max_concurrency < 1 or config.timeout_s <= 0:
@@ -71,6 +96,8 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
     if config.warmup is not None and config.warmup < 0:
         raise ValueError("warmup must be >= 0")
     levels = ("level1", "level2") if config.level == "both" else (config.level,)
+    judges = load_judge_config(config.judge_config) if "level2" in levels and config.judge_config else []
+    validate_judge_credentials(judges)
     warmup = config.max_concurrency if config.warmup is None else config.warmup
     dataset_identity = inspect_socialomni_dataset(config.dataset_root, levels)
     repository = Path(__file__).resolve().parents[2]
@@ -92,15 +119,19 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
             **asdict(config),
             "base_url": public_endpoint(config.base_url),
             "dataset_root": str(Path(config.dataset_root).resolve()),
+            "judge_config": None,
+            "judges": [judge.public_dict() for judge in judges],
             "dataset_id": SOCIALOMNI_DATASET_ID,
             "expected_dataset_revision": SOCIALOMNI_DATASET_REVISION,
             "warmup_per_nonempty_model_phase": warmup,
+            "judge_warmup": 0,
             "generation": {
                 "temperature": 0.0,
                 "stream": False,
                 "level1_max_tokens": LEVEL1_MAX_TOKENS,
                 "level2_when_max_tokens": LEVEL2_WHEN_MAX_TOKENS,
                 "level2_response_max_tokens": LEVEL2_RESPONSE_MAX_TOKENS,
+                "judge_max_tokens": JUDGE_MAX_TOKENS,
             },
         },
         "dataset": dataset_identity,
@@ -163,6 +194,19 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
             if failure:
                 output["failures"].append(failure)
 
+        judge_requests = []
+        judge_failures: list[dict[str, str]] = []
+        judge_wall_s = 0.0
+        if judges:
+            judge_started = time.perf_counter()
+            judge_requests, judge_failures = await run_judges(
+                samples,
+                records,
+                judges,
+                timeout_s=config.timeout_s,
+            )
+            judge_wall_s = time.perf_counter() - judge_started
+            output["failures"].extend(judge_failures)
         for record in records:
             if record["when_success"] and not record["predicted_when"]:
                 output["failures"].append(
@@ -173,22 +217,52 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
                     }
                 )
 
+        required_judgments = sum(
+            1
+            for record in records
+            if record["gold_when"] == "YES" and record["gold_response_success"] and str(record["gold_response"]).strip()
+        )
+        judges_complete = _judges_complete(records, bool(judges))
+        complete_metrics = compute_socialomni_level2_metrics(records) if judges_complete else None
+        selected = {
+            "when": (complete_metrics["when"] if complete_metrics else compute_socialomni_when_metrics(records)),
+            "quality": None,
+            "judge_status": {
+                "complete": judges_complete,
+                "eligible_responses": required_judgments,
+                "completed_scores": sum(len(record["gold_judge_scores"]) for record in records),
+                "required_scores": required_judgments * len(SOCIALOMNI_JUDGE_NAMES),
+            },
+        }
+        if complete_metrics:
+            selected["quality"] = complete_metrics["quality"]
+            selected["bootstrap"] = complete_metrics["bootstrap"]
+            selected["judge_names"] = complete_metrics["judge_names"]
         output["summary"]["level2"] = {
-            "metrics": {"when": compute_socialomni_when_metrics(records)},
+            "metrics": selected,
             "speed": {
                 "model": request_metrics(model_requests, wall_clock_s=model_wall_s),
+                "judges": request_metrics(judge_requests, wall_clock_s=judge_wall_s),
             },
         }
         if len(records) >= SOCIALOMNI_SUBSET_SIZE:
             core = records[:SOCIALOMNI_SUBSET_SIZE]
-            output["first_200"] = {
+            core_complete = _judges_complete(core, bool(judges))
+            core_metrics = compute_socialomni_level2_metrics(core) if core_complete else None
+            core_summary: dict[str, Any] = {
                 "sample_count": len(core),
                 "selection": "source_order_first_200",
-                "when": compute_socialomni_when_metrics(core),
+                "when": (core_metrics["when"] if core_metrics else compute_socialomni_when_metrics(core)),
+                "quality": None,
+                "judges_complete": core_complete,
             }
+            if core_metrics:
+                core_summary["quality"] = core_metrics["quality"]
+            output["first_200"] = core_summary
         output["per_sample"]["level2"] = records
 
-    output["summary"]["status"] = "complete" if not output["failures"] else "incomplete"
+    level2_complete = "level2" not in levels or (output["summary"]["level2"]["metrics"]["judge_status"]["complete"])
+    output["summary"]["status"] = "complete" if level2_complete and not output["failures"] else "incomplete"
     output["summary"]["elapsed_s"] = time.perf_counter() - started
     return output
 
@@ -199,6 +273,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True)
     parser.add_argument("--base-url", default="http://localhost:8000")
     parser.add_argument("--level", choices=("level1", "level2", "both"), default="both")
+    parser.add_argument("--judge-config")
     parser.add_argument("--prefix-cache-dir", default="benchmarks/cache/socialomni-prefixes")
     parser.add_argument("--mini", action="store_true")
     parser.add_argument("--max-samples", type=int)

@@ -56,7 +56,8 @@ uv run --no-sync python -m benchmarks.socialomni.evaluate \
     --dataset-root /data/socialomni \
     --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
     --base-url http://127.0.0.1:8091 --mini \
-    --prefix-cache-dir /data/socialomni/prefixes
+    --prefix-cache-dir /data/socialomni/prefixes \
+    --judge-config /path/to/judges.json
 ```
 
 Remove `--mini` for all 2,000 Level 1 and 209 Level 2 samples. Use
@@ -64,7 +65,27 @@ Remove `--mini` for all 2,000 Level 1 and 209 Level 2 samples. Use
 records in source order also produce `first_200` metrics. This selection is
 not a verified manifest of the paper's 200-item core set.
 
-`--base-url` may include `/v1` or the complete
+Use the [SocialOmni standard panel](https://github.com/MAC-AutoML/SocialOmni/tree/b6a0504463cf56e32b412807b57cb2faa416ca09/evaluation/hosted-omni). Replace each
+endpoint with your deployment and set `SOCIALOMNI_API_KEY` in the environment.
+Model IDs can use local aliases. Judge names identify the three required roles.
+
+```json
+{
+  "judges": [
+    {"name": "gemini-3.8-flash", "model": "gemini-3.8-flash", "include_modalities": false, "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2},
+    {"name": "qwen3.8-omni", "model": "dashscope/qwen3.8-omni-flash", "enable_thinking": false, "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2},
+    {"name": "gpt-5.6-sol", "model": "gpt-5.6-sol", "include_modalities": false, "reasoning_effort": "none", "base_url": "https://YOUR_ENDPOINT/v1", "api_key_env": "SOCIALOMNI_API_KEY", "max_concurrency": 2}
+  ]
+}
+```
+
+All judges use temperature 0, top-p 1 and an 8,192-token output limit.
+The runner applies the settings shown above even when the optional
+provider flags are omitted. It rejects conflicting flags and other panels.
+
+Endpoints must accept OpenAI-compatible chat completions. API keys are read
+from the named environment variables; key values are not included in results.
+`--base-url` and judge URLs may include `/v1` or the complete
 `/chat/completions` path. Requests respect `HTTP_PROXY`, `HTTPS_PROXY`, and
 `NO_PROXY`. Set `NO_PROXY=localhost,127.0.0.1` for local servers.
 
@@ -73,35 +94,64 @@ not a verified manifest of the paper's 200-item core set.
 Level 2 re-encodes video and audio up to the annotated timestamp before model
 requests. Model prompts receive neither the reference transcript nor the
 reference continuation. Responses are generated for every ground-truth YES,
-even when the model predicts NO.
+even when the model predicts NO. Only the judges receive reference material.
 
 Candidate prompts use questions and options from the pinned dataset.
+Judges receive the standard rubric, dialogue transcript, target question,
+reference continuation and candidate. The runner removes a matching sequence of
+whole words at the end of the transcript, ignoring case, punctuation and
+spacing between words. It keeps the original reference intact in the
+reference section. This runner uses the released
+annotations, whereas the hosted evaluation uses curated contexts and a
+200-item core split. Scores across these settings are not interchangeable.
 
 Level 1 reports accuracy, macro-F1 (the mean F1 score over four answer
 positions), and accuracy by speaker visibility. Level 2 reports YES/NO
-classification metrics and saves generated responses without scoring them.
-Request failures and unparsable decisions remain in the denominator and
-make the run exit with status 1.
+classification and these response metrics:
+
+| Metric | Definition |
+| ------ | ---------- |
+| `QGold` | Three-judge mean quality over all ground-truth YES states; missing or empty generated responses contribute zero. |
+| `QEns` | Mean quality conditional on a correct YES decision and a non-empty successful response. |
+| `Cov+` | Fraction of ground-truth YES states meeting that condition. |
+| `QEns_joint` | `Cov+ * QEns`. |
+
+Every eligible response requires all three integer scores in
+`{0, 25, 50, 75, 100}`. Missing judges never produce a partial-panel mean.
+Omitting `--judge-config` allows a classification-only Level 2 run; quality
+remains unset and the run exits with status 1. Request failures and unparsable
+answers remain in the denominator and also make the run incomplete.
 
 Each run writes a unique JSON file under `benchmarks/results/socialomni/`,
 including configuration, client versions, metadata hashes, per-sample outputs,
 failures, and metrics. Client versions do not identify a remote server; retain
 its launch command, model revision, and software versions alongside results.
-Latency and throughput are client diagnostics.
+Latency and throughput are client diagnostics, not paper quality metrics.
 
 Progress is written to stderr after warmup, at most once every five seconds
 and at the end of each phase. The final stdout JSON contains the result path
 and summary. `summary.elapsed_s` includes dataset loading, prefix preparation,
-warmup, and model requests. It excludes server startup and result writing.
+warmup, model requests, and judging; it excludes server startup and result
+writing. `config.judges` records each judge's name, model, endpoint, and
+concurrency, omitting credentials and URL query strings.
+
+### Comparing runs
+
+Record the exact panel with your results. Earlier runs used GPT-4o,
+Gemini 2.5 Pro and Qwen3-Omni with a different rubric. Do not compare
+their quality scores directly with the current panel. Report the split
+and YES rate along with decision accuracy and coverage.
 
 ### Timing
 
 `--max-concurrency` bounds model requests. Each non-empty model phase runs one
 warmup request per configured concurrent worker; `--warmup N` overrides this
 count. Warmup repeats initial samples and is discarded. Model wall time
-excludes prefix encoding and warmup, but includes reading and
+excludes prefix encoding, warmup, and judging, but includes reading and
 base64-encoding the request media. Request latency starts after that media
-preparation. The runner makes up to three attempts for transient errors.
+preparation. Judges have separate
+concurrency limits and no warmup. Transient requests are retried up to three
+times; an invalid judge score can trigger up to three scoring attempts.
 
 ## Tests
 
@@ -128,10 +178,10 @@ uv run --no-sync python -m pytest -sv \
 ```
 
 Set `VLLM_SOCIALOMNI_MODEL` to use a local checkpoint. The test checks parsed
-answers, response generation, and successful completion. The two-GPU mini
-job runs in the scheduled CUDA
+answers, response generation, and the incomplete-quality result without
+external judges. The two-GPU mini job runs in the scheduled CUDA
 nightly pipeline (`NIGHTLY=1`) without a dataset-path override. Changes to
 files in a pull request do not trigger this job. It does not run the full
-dataset.
+dataset or contact external judge services.
 
 Reference: [SocialOmni paper](https://arxiv.org/abs/2603.16859).

@@ -42,7 +42,7 @@ def _level2(sample_id: str, video: str, answer: str) -> dict[str, object]:
     return {
         "video_id": sample_id,
         "video_file": video,
-        "full_asr": "Private reference text.",
+        "full_asr": "Reference text for the judge only.",
         "question_1": {
             "question": "Should Alex speak now?",
             "timestamp": "00:03:25",

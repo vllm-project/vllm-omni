@@ -7,6 +7,7 @@ import json
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 
 import aiohttp
 import pytest
@@ -17,11 +18,15 @@ from benchmarks.socialomni import protocol
 from benchmarks.socialomni.client import RequestResult, run_phase
 from benchmarks.socialomni.dataset import SocialOmniLevel1Sample, SocialOmniLevel2Sample
 from benchmarks.socialomni.protocol import (
+    JUDGE_MAX_TOKENS,
     LEVEL2_RESPONSE_MAX_TOKENS,
     LEVEL2_WHEN_MAX_TOKENS,
+    build_judge_prompt,
     build_response_prompt,
     build_when_prompt,
+    load_judge_config,
     parse_choice,
+    parse_judge_score,
     parse_when,
     request_chat_completion,
 )
@@ -53,6 +58,7 @@ def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
         "model": "qwen3-omni",
         "base_url": "http://localhost:8000",
         "level": "level1",
+        "judge_config": None,
         "prefix_cache_dir": "cache",
         "mini": False,
         "max_samples": None,
@@ -64,6 +70,21 @@ def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
     return entrypoint.SocialOmniEvalConfig(**values)
 
 
+@pytest.mark.parametrize(
+    ("transcript", "reference", "expected"),
+    [
+        ("Earlier. Yeah", "Yeah.", "Earlier."),
+        ("Yes! Earlier. YES,   PLEASE!", "Yes please.", "Yes! Earlier."),
+        ("They disagree.", "agree.", "They disagree."),
+    ],
+)
+def test_judge_context_removes_only_trailing_reference(transcript, reference, expected):
+    sample = replace(_level2(), gold_when="YES", reference_context=transcript, reference_response=reference)
+    prompt = build_judge_prompt(sample, "candidate")
+    assert f"[Observed dialogue context]\n{expected}\n\n[Target instruction]" in prompt
+    assert f"[Reference continuation]\n{reference}\n\n[Candidate continuation]" in prompt
+
+
 def test_model_prompts_do_not_leak_reference_material() -> None:
     sample = _level2()
     when = build_when_prompt(sample)
@@ -71,6 +92,9 @@ def test_model_prompts_do_not_leak_reference_material() -> None:
     for secret in (sample.reference_context, sample.reference_response):
         assert secret not in when
         assert secret not in response
+    judge = build_judge_prompt(sample, "candidate")
+    assert sample.reference_context in judge
+    assert sample.reference_response in judge
 
 
 @pytest.mark.parametrize(
@@ -105,12 +129,83 @@ def test_when_parser(raw: str, expected: str) -> None:
     assert parse_when(raw) == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("75", 75),
+        ("Score: 25", None),
+        ("75 or 100", None),
+        ("-25", None),
+        ("25.5", None),
+        (".25", None),
+        ("0.75", None),
+        ("125", None),
+        ("80 or 75", None),
+    ],
+)
+def test_judge_score_parser(raw: str, expected: int | None) -> None:
+    assert parse_judge_score(raw) == expected
+
+
 @pytest.mark.parametrize("path", ["", "/", "/v1", "/v1/", "/v1/chat/completions", "/v1/chat/completions/"])
 @pytest.mark.parametrize("suffix", ["", "?api-version=2026&token=a%2Fb&route=/"])
 def test_chat_completions_url_preserves_query(path: str, suffix: str) -> None:
     assert protocol.chat_completions_url(f"https://example.com/gateway{path}{suffix}") == (
         f"https://example.com/gateway/v1/chat/completions{suffix}"
     )
+
+
+def test_judge_config_has_only_fixed_public_fields(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SECRET_VALUE", "must-not-appear")
+    path = tmp_path / "judges.json"
+    path.write_text(
+        json.dumps(
+            {
+                "judges": [
+                    {
+                        "name": name,
+                        "model": name,
+                        "base_url": "https://user:password@example.com:443/v1?api_key=secret#token",
+                        "api_key_env": "SECRET_VALUE" if index == 0 else None,
+                        "max_concurrency": 1,
+                    }
+                    for index, name in enumerate(("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni"))
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    public = [judge.public_dict() for judge in load_judge_config(path)]
+    assert "must-not-appear" not in json.dumps(public)
+    assert public[0] == {
+        "name": "gpt-5.6-sol",
+        "model": "gpt-5.6-sol",
+        "base_url": "https://example.com:443/v1",
+        "max_concurrency": 1,
+    }
+
+
+@pytest.mark.parametrize("api_key_env", ["", " ", " KEY", "KEY ", 1])
+def test_judge_config_rejects_invalid_key_names(tmp_path, api_key_env) -> None:
+    path = tmp_path / "judges.json"
+    path.write_text(
+        json.dumps(
+            {
+                "judges": [
+                    {
+                        "name": name,
+                        "model": name,
+                        "base_url": "http://localhost:8000",
+                        "api_key_env": api_key_env,
+                    }
+                    for name in ("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni")
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="api_key_env"):
+        load_judge_config(path)
 
 
 @asynccontextmanager
@@ -132,7 +227,8 @@ def _completion(text, **extra):
 
 
 @pytest.mark.asyncio
-async def test_complete_protocol_over_http(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failed_judge", [None, "qwen3.8-omni"])
+async def test_complete_protocol_over_http(tmp_path, monkeypatch, failed_judge):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"before-query\x00after-query")
     prefix = tmp_path / "prefix.mp4"
@@ -147,22 +243,28 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch):
         payload = await request.json()
         seen.append(payload)
         limit = payload["max_tokens"]
-        assert payload["mm_processor_kwargs"] == {"use_audio_in_video": True}
-        assert payload["modalities"] == ["text"]
-        content = payload["messages"][0]["content"]
-        assert [part["type"] for part in content] == ["video_url", "text"]
-        video_uri = content[0]["video_url"]["url"]
-        media_type, encoded = video_uri.split(",", 1)
-        assert media_type == "data:video/mp4;base64"
-        expected = source.read_bytes() if limit == 32 else prefix.read_bytes()
-        assert base64.b64decode(encoded, validate=True) == expected
-        assert "private reference" not in json.dumps(payload)
-        assert "videos" not in payload and "use_audio_in_video" not in payload
-        if limit == 32:
-            assert content[1]["text"].endswith(
-                "Reply only as Answer: X, where X is A, B, C, or D. Do not include an explanation."
-            )
-        text = {32: "Answer: A", 8: "Answer: B", 256: "candidate"}[limit]
+        if limit == JUDGE_MAX_TOKENS:
+            assert payload["messages"][0]["content"].count("private reference") == 2
+            assert "video_url" not in json.dumps(payload)
+            if payload["model"] == failed_judge:
+                return web.Response(status=400, text="judge unavailable")
+        else:
+            assert payload["mm_processor_kwargs"] == {"use_audio_in_video": True}
+            assert payload["modalities"] == ["text"]
+            content = payload["messages"][0]["content"]
+            assert [part["type"] for part in content] == ["video_url", "text"]
+            video_uri = content[0]["video_url"]["url"]
+            media_type, encoded = video_uri.split(",", 1)
+            assert media_type == "data:video/mp4;base64"
+            expected = source.read_bytes() if limit == 32 else prefix.read_bytes()
+            assert base64.b64decode(encoded, validate=True) == expected
+            assert "private reference" not in json.dumps(payload)
+            assert "videos" not in payload and "use_audio_in_video" not in payload
+            if limit == 32:
+                assert content[1]["text"].endswith(
+                    "Reply only as Answer: X, where X is A, B, C, or D. Do not include an explanation."
+                )
+        text = {32: "Answer: A", 8: "Answer: B", 256: "candidate", 8192: "75"}[limit]
         return _completion(text, usage={"prompt_tokens": 2, "completion_tokens": 1})
 
     async def prepared(*args):
@@ -181,26 +283,55 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch):
         },
     )
     async with _server(completion) as base_url:
+        config_path = tmp_path / "judges.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "judges": [
+                        {"name": name, "model": name, "base_url": base_url}
+                        for name in entrypoint.SOCIALOMNI_JUDGE_NAMES
+                    ]
+                }
+            )
+        )
         monkeypatch.setenv("PATH", str(tmp_path))
         result = await entrypoint.run_socialomni(
             _config(
                 level="both",
                 base_url=base_url,
+                judge_config=str(config_path),
                 warmup=0,
             )
         )
     assert result["provenance"]["commit"] is None
-    assert len(seen) == 4
+    assert len(seen) == 7
     assert "paper_core_200" not in result
     assert result["first_200"]["selection"] == "source_order_first_200"
     assert result["first_200"]["sample_count"] == 2
+    assert result["first_200"]["judges_complete"] is (failed_judge is None)
+    assert result["config"]["judges"] == [
+        {"name": name, "model": name, "base_url": base_url, "max_concurrency": 1}
+        for name in entrypoint.SOCIALOMNI_JUDGE_NAMES
+    ]
     assert result["summary"]["elapsed_s"] > 0
     positive, negative = result["per_sample"]["level2"]
     assert positive["predicted_when"] == "NO"
     assert positive["gold_response"] == "candidate"
     assert negative["gold_response_success"] is None
-    assert result["summary"]["status"] == "complete"
-    assert not result["failures"]
+    assert positive["gold_judge_scores"] == {
+        name: 75 for name in entrypoint.SOCIALOMNI_JUDGE_NAMES if name != failed_judge
+    }
+    metrics = result["summary"]["level2"]["metrics"]
+    assert metrics["judge_status"]["required_scores"] == 3
+    assert metrics["judge_status"]["complete"] is (failed_judge is None)
+    assert result["summary"]["status"] == ("incomplete" if failed_judge else "complete")
+    if failed_judge:
+        assert metrics["quality"] is None
+        assert result["failures"][0]["judge"] == failed_judge
+    else:
+        assert not result["failures"]
+        assert metrics["quality"]["qgold"] == 75
+        assert metrics["quality"]["cov_plus"] == 0
 
 
 @pytest.mark.asyncio
@@ -224,7 +355,20 @@ async def test_malformed_response_makes_level2_incomplete(tmp_path, monkeypatch)
     monkeypatch.setattr(entrypoint, "load_socialomni_level2_samples", lambda *a, **k: [sample])
     monkeypatch.setattr(entrypoint, "inspect_socialomni_dataset", lambda *a, **k: {})
     async with _server(completion) as base_url:
-        result = await entrypoint.run_socialomni(_config(level="level2", base_url=base_url, warmup=0))
+        judges = tmp_path / "judges.json"
+        judges.write_text(
+            json.dumps(
+                {
+                    "judges": [
+                        {"name": name, "model": name, "base_url": base_url}
+                        for name in entrypoint.SOCIALOMNI_JUDGE_NAMES
+                    ]
+                }
+            )
+        )
+        result = await entrypoint.run_socialomni(
+            _config(level="level2", base_url=base_url, judge_config=str(judges), warmup=0)
+        )
     assert result["summary"]["status"] == "incomplete"
     assert not result["per_sample"]["level2"][0]["gold_response_success"]
     assert len(result["failures"]) == 1
@@ -422,10 +566,28 @@ async def test_invalid_usage_is_request_failure(monkeypatch, field, value):
     assert result.prompt_tokens == result.completion_tokens == 0
 
 
+def test_judge_completeness_requires_configuration_and_every_score():
+    scores = dict.fromkeys(entrypoint.SOCIALOMNI_JUDGE_NAMES, 75)
+    row = {
+        "sample_id": "one",
+        "gold_when": "YES",
+        "gold_response_success": True,
+        "gold_response": "candidate",
+        "gold_judge_scores": scores,
+    }
+    assert entrypoint._judges_complete([row], True)
+    assert not entrypoint._judges_complete([row], False)
+    del scores["gpt-5.6-sol"]
+    assert not entrypoint._judges_complete([row], True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,body", [(401, "secret-token"), (200, "secret-token"), (200, '["secret-token"]')])
-async def test_error_responses_do_not_record_credentials(status, body):
+async def test_error_responses_do_not_record_credentials(status, body, monkeypatch):
+    monkeypatch.setenv("TEST_JUDGE_KEY", "secret-token")
+
     async def completion(request):
+        assert request.headers["Authorization"] == "Bearer secret-token"
         return web.Response(status=status, text=body)
 
     async with _server(completion) as base_url:
@@ -435,6 +597,7 @@ async def test_error_responses_do_not_record_credentials(status, body):
                 api_url=f"{base_url}/v1/chat/completions",
                 payload={},
                 request_id="credentials",
+                api_key_env="TEST_JUDGE_KEY",
                 max_attempts=1,
             )
     assert not result.is_success

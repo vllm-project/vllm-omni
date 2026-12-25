@@ -5,8 +5,16 @@
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+SOCIALOMNI_JUDGE_NAMES = ("gpt-5.6-sol", "gemini-3.8-flash", "qwen3.8-omni")
+SOCIALOMNI_SCORE_BUCKETS = frozenset({0, 25, 50, 75, 100})
+
+
+class JudgeCompletenessError(ValueError):
+    """A response has missing or invalid judge scores."""
 
 
 def _ratio(numerator: float, denominator: float) -> float:
@@ -97,6 +105,97 @@ def _when(value: object) -> int | None:
     return 1 if text == "YES" else 0 if text == "NO" else None
 
 
+def validate_judge_scores(value: object, sample_id: str) -> dict[str, int]:
+    """Require one integer score in the allowed buckets from each fixed judge."""
+    if not isinstance(value, Mapping) or set(value) != set(SOCIALOMNI_JUDGE_NAMES):
+        raise JudgeCompletenessError(f"sample {sample_id!r} requires all judges {SOCIALOMNI_JUDGE_NAMES}")
+    scores: dict[str, int] = {}
+    for judge in SOCIALOMNI_JUDGE_NAMES:
+        score = value[judge]
+        if type(score) is not int or score not in SOCIALOMNI_SCORE_BUCKETS:
+            raise JudgeCompletenessError(f"sample {sample_id!r} has invalid {judge!r} score {score!r}")
+        scores[judge] = int(score)
+    return scores
+
+
+def _quantile(values: Sequence[float], probability: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * probability
+    lower, upper = math.floor(position), math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    return ordered[lower] * (upper - position) + ordered[upper] * (position - lower)
+
+
+def bootstrap_mean_interval(values: Sequence[float], *, seed: int, samples: int) -> dict[str, float] | None:
+    """Return a deterministic percentile-bootstrap 95% interval for a mean."""
+    if samples <= 0:
+        raise ValueError("bootstrap samples must be positive")
+    if not values:
+        return None
+    generator = random.Random(seed)
+    size = len(values)
+    means = [sum(values[generator.randrange(size)] for _ in range(size)) / size for _ in range(samples)]
+    return {"low": _quantile(means, 0.025), "high": _quantile(means, 0.975)}
+
+
+def compute_socialomni_level2_metrics(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    bootstrap_seed: int = 20260902,
+    bootstrap_samples: int = 10_000,
+) -> dict[str, Any]:
+    """Compute turn-entry and complete three-judge response metrics."""
+    rows = list(records)
+    when_metrics, gold, predicted = _level2_when_metrics(rows)
+
+    gold_scores: list[float] = []
+    conditional_scores: list[float] = []
+    joint_scores: list[float] = []
+    positive_total = 0
+    for index, row in enumerate(rows):
+        if gold[index] != 1:
+            continue
+        positive_total += 1
+        response = row.get("gold_response", "")
+        has_response = bool(row.get("gold_response_success", False) and isinstance(response, str) and response.strip())
+        score = 0.0
+        if has_response:
+            scores = validate_judge_scores(
+                row.get("gold_judge_scores", {}),
+                str(row.get("sample_id", index)),
+            )
+            score = sum(scores.values()) / len(scores)
+        gold_scores.append(score)
+        covered = predicted[index] == 1 and has_response
+        if covered:
+            conditional_scores.append(score)
+        joint_scores.append(score if covered else 0.0)
+
+    covered = len(conditional_scores)
+    qgold = _ratio(sum(gold_scores), len(gold_scores))
+    qens = _ratio(sum(conditional_scores), covered) if conditional_scores else None
+    cov_plus = _ratio(covered, positive_total)
+    quality = {
+        "gold_positive_samples": positive_total,
+        "covered_positive_samples": covered,
+        "qgold": qgold,
+        "qens": qens,
+        "cov_plus": cov_plus,
+        "qens_joint": cov_plus * qens if qens is not None else 0.0,
+        "cov_plus_ci95": wilson_interval(covered, positive_total),
+        "qgold_ci95": bootstrap_mean_interval(gold_scores, seed=bootstrap_seed, samples=bootstrap_samples),
+        "qens_ci95": bootstrap_mean_interval(conditional_scores, seed=bootstrap_seed + 1, samples=bootstrap_samples),
+        "qens_joint_ci95": bootstrap_mean_interval(joint_scores, seed=bootstrap_seed + 2, samples=bootstrap_samples),
+    }
+    return {
+        "judge_names": list(SOCIALOMNI_JUDGE_NAMES),
+        "bootstrap": {"seed": bootstrap_seed, "samples": bootstrap_samples},
+        "when": when_metrics,
+        "quality": quality,
+    }
+
+
 def _level2_when_metrics(
     rows: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, Any], list[int | None], list[int | None]]:
@@ -130,6 +229,6 @@ def _level2_when_metrics(
 
 
 def compute_socialomni_when_metrics(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Compute Level 2 classification metrics."""
+    """Compute Level 2 classification metrics without requiring judge output."""
     metrics, _, _ = _level2_when_metrics(list(records))
     return metrics
