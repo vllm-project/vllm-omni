@@ -7,6 +7,10 @@ description: Productionize a vLLM-Omni diffusion model after its Day-0 vertical 
 
 ## Scope
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 Use this skill to move a working model integration from Day-0 support to a
 measured, fail-closed production deployment. It is deliberately separate from
 [`add-diffusion-model`](../add-diffusion-model/SKILL.md); do not modify or copy

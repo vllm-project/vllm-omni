@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,9 +17,11 @@ from typing import Any, NamedTuple, TypeGuard
 import pytest
 
 from tests.dfx.conftest import (
+    BASELINE_REGRESSION_TOLERANCE,
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
     assert_baseline_within_tolerance,
+    build_result_record_fields,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
@@ -228,10 +231,9 @@ def _cli_flag_value(args: tuple[str, ...] | list[str], flag: str) -> str | None:
 
 
 def _resolve_offline_model(model: str, revision: str | None = None) -> str:
-    """Resolve HF ids / MiniMax env overrides the same way as the diffusion runner."""
-    import huggingface_hub
-
-    from vllm_omni.transformers_utils.repo_utils import hf_api
+    """Resolve model IDs through the selected hub, preserving local overrides."""
+    import vllm.envs as envs
+    from huggingface_hub import constants as hf_constants
 
     if not model or os.path.isdir(model):
         return model
@@ -248,17 +250,31 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
             return env_model
 
     parts = model.split("/")
+    if envs.VLLM_USE_MODELSCOPE:
+        from modelscope.hub.snapshot_download import snapshot_download
+
+        subfolder = "/".join(parts[2:])
+        snapshot_root = snapshot_download(
+            "/".join(parts[:2]),
+            revision=revision,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
+            allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+        )
+        return str(Path(snapshot_root) / subfolder) if subfolder else snapshot_root
+
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
     if len(parts) >= 3:
         repo_id = "/".join(parts[:2])
         subfolder = "/".join(parts[2:])
         snapshot_root = hf_api().snapshot_download(
             repo_id,
             allow_patterns=[f"{subfolder}/**"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
         )
         return str(Path(snapshot_root) / subfolder)
 
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not hf_constants.HF_HUB_OFFLINE:
         return model
     # A pinned download (``hf download --revision <sha>``) caches no refs/main.
     return hf_api().snapshot_download(model, revision=revision, local_files_only=True)
@@ -382,6 +398,35 @@ def benchmark_params(request):
             root.mkdir(parents=True, exist_ok=True)
             params["duplex_eval_response_root"] = stack.enter_context(TemporaryDirectory(prefix="tmp-", dir=root))
         yield {"test_name": test_name, "params": params}
+
+
+def _warmup_image_batches(server: OmniServer, params: dict[str, Any]) -> None:
+    """Exercise batched image paths once, outside the measured concurrency sweep."""
+    from tests.helpers.client import OnlineOmniClient
+    from vllm_omni.benchmarks.http_utils import build_image_generation_payload
+
+    batches = params["image_warmup_batches"]
+    if params.get("endpoint") != "/v1/images/generations":
+        raise ValueError("image_warmup_batches requires /v1/images/generations")
+    if (
+        not isinstance(batches, list)
+        or not batches
+        or any(
+            not isinstance(batch, list) or not batch or not all(isinstance(p, str) and p for p in batch)
+            for batch in batches
+        )
+    ):
+        raise ValueError("image_warmup_batches must be a non-empty list of non-empty prompt lists")
+
+    extra_body = params.get("extra_body") or params.get("extra-body")
+    client = OnlineOmniClient(host=server.host, port=server.port)
+    with client.client, ThreadPoolExecutor(max_workers=max(map(len, batches))) as pool:
+        for prompts in batches:
+            print(f"Warming up image generation with {len(prompts)} concurrent prompts", flush=True)
+            requests = [
+                {"json": build_image_generation_payload(server.model, prompt, extra_body)} for prompt in prompts
+            ]
+            list(pool.map(client.send_images_generations_http_request, requests))
 
 
 def _resolve_num_warmups(params: dict[str, Any], *, default: int, sweep_index: int = 0, sweep_size: int = 1) -> int:
@@ -879,6 +924,9 @@ def assert_result(
                 )
     hardware = result.get("Hardware")
     baseline_regression: PerformanceBaselineRegressionError | None = None
+    tolerance = params.get("baseline_tolerance", BASELINE_REGRESSION_TOLERANCE)
+    if not _is_finite_number(tolerance) or not 0 <= tolerance < 1:
+        raise ValueError(f"baseline_tolerance must be a finite number in [0, 1), got {tolerance!r}")
     if check_baseline or require_baseline:
         baseline = result.get("baseline")
         try:
@@ -886,6 +934,7 @@ def assert_result(
                 result,
                 baseline if isinstance(baseline, dict) else None,
                 hardware if isinstance(hardware, str) else None,
+                tolerance=float(tolerance),
                 required=require_baseline,
             )
         except PerformanceBaselineRegressionError as exc:
@@ -1082,12 +1131,15 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "dataset_source",
         "result_validation",
         "result_metadata",
+        "result_record",
         "benchmark_env",
         "request_rate",
         "baseline",
+        "baseline_tolerance",
         "num_prompts",
         "max_concurrency",
         "num_warmups",
+        "image_warmup_batches",
         "task",
         "enabled",
         "eval_phase",
@@ -1142,12 +1194,14 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         elif not isinstance(value, bool):
             args.extend([arg_name, str(value)])
 
+    record_fields: dict[str, Any] = {}
     for config in BENCHMARK_CONFIGS:
         if config.get("test_name") != test_name:
             continue
         server_params = config.get("server_params") or {}
         if server_params.get("trust_remote_code") or params.get("trust_remote_code"):
             args.append("--trust-remote-code")
+        record_fields = build_result_record_fields(config, params)
         break
 
     try:
@@ -1170,6 +1224,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
@@ -1185,7 +1240,11 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
 
         # concurrency test
+        warmup_batches = "image_warmup_batches" in params
         for sweep_index, (concurrency, num_prompt) in enumerate(zip(max_concurrency_list, num_prompt_list)):
+            if warmup_batches and concurrency > 1:
+                _warmup_image_batches(omni_server, params)
+                warmup_batches = False
             args = args + [
                 "--max-concurrency",
                 str(concurrency),
@@ -1215,6 +1274,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:

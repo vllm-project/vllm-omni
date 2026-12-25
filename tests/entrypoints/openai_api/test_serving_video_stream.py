@@ -23,6 +23,7 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
 from vllm_omni.config.stage_config import StageConfig
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import video_stream_base, video_stream_envs
 from vllm_omni.entrypoints.openai.serving_video_stream import (
     QwenOmniStreamingVideoHandler,
@@ -164,7 +165,8 @@ def run_sampling_session(monkeypatch):
         ]
 
         async def generate(**kwargs):
-            yield _text_result("answer")
+            yield _text_result(" very")
+            yield _text_result(" very")
 
         engine.generate.side_effect = generate
         handler = QwenOmniStreamingVideoHandler(
@@ -202,7 +204,7 @@ async def test_video_sampling_params_reach_engine(
 ):
     monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", async_chunk_mode)
     overrides = [
-        {"temperature": 0.2, "max_tokens": 1, "seed": 42},
+        {"temperature": 0.2, "max_tokens": 2, "seed": 42, "output_kind": RequestOutputKind.CUMULATIVE.value},
         {"temperature": 0.6, "max_tokens": 12},
         {"temperature": 0.9, "max_tokens": 24},
     ][:num_stage_overrides]
@@ -230,7 +232,7 @@ async def test_video_sampling_params_reach_engine(
         assert param is not default
     assert params[0].seed == 42
     assert all(param.output_kind == RequestOutputKind.CUMULATIVE for param in engine.default_sampling_params_list)
-    assert next(msg for msg in ws.sent if msg["type"] == "response.text.done")["text"] == "answer"
+    assert next(msg for msg in ws.sent if msg["type"] == "response.text.done")["text"] == " very very"
 
 
 @pytest.mark.asyncio
@@ -728,12 +730,40 @@ def test_video_stream_envs_strip_and_warn_once_per_invalid_value(monkeypatch):
         video_stream_envs._warned_invalid_envs.clear()
 
 
+def test_extract_text_delta_isolates_cumulative_stage():
+    cumulative_text = {1: ""}
+    chunks = [(1, "Hi"), (0, "Hi"), (0, "Hi"), (1, "Hi there")]
+    deltas = []
+    for stage_id, text in chunks:
+        result = _text_result(text)
+        result.stage_id = stage_id
+        deltas.append(QwenOmniStreamingVideoHandler._extract_text_delta(result, cumulative_text))
+
+    assert deltas == ["Hi", "Hi", "Hi", " there"]
+    assert cumulative_text == {1: "Hi there"}
+
+
 @pytest.mark.asyncio
-async def test_async_chunk_mode_is_read_by_engine_path_at_runtime(monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "chunks", "expected"),
+    [
+        (RequestOutputKind.DELTA, ["It is", " very", " very", " bright."], "It is very very bright."),
+        (RequestOutputKind.DELTA, [" a", " apple", "1", "1", "!", "!"], " a apple11!!"),
+        (RequestOutputKind.CUMULATIVE, ["Hi", "Hi", "Hi there"], "Hi there"),
+    ],
+)
+async def test_async_chunk_mode_is_read_by_engine_path_at_runtime(monkeypatch, kind, chunks, expected):
+    constraints = {"output_kind": kind} if kind == RequestOutputKind.CUMULATIVE else {}
+
     class TextEngine:
+        sampling_constraints_list = AsyncOmni._get_sampling_constraints_list(
+            [StageConfig(stage_id=0, model_stage="thinker", sampling_constraints=constraints)]
+        )
+
         def generate(self, **_kwargs):
             async def _gen():
-                yield _text_result("hello")
+                for chunk in chunks:
+                    yield _text_result(chunk)
 
             return _gen()
 
@@ -744,36 +774,26 @@ async def test_async_chunk_mode_is_read_by_engine_path_at_runtime(monkeypatch):
     handler = CapturingHandler(chat_service=object(), engine_client=TextEngine())
     config = StreamingVideoSessionConfig(model="test", modalities=["text"])
 
-    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", "on")
-    ws_on = MockWebSocket()
-    await handler._process_query_engine(
-        ws_on,
-        config,
-        [_b64(_make_jpeg())],
-        bytearray(),
-        [],
-        "describe",
-        "req-on",
-        asyncio.Event(),
-        {},
-    )
-    assert {"type": "response.text.delta", "delta": "hello"} in ws_on.sent
-
-    monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", "off")
-    ws_off = MockWebSocket()
-    await handler._process_query_engine(
-        ws_off,
-        config,
-        [_b64(_make_jpeg())],
-        bytearray(),
-        [],
-        "describe",
-        "req-off",
-        asyncio.Event(),
-        {},
-    )
-    assert {"type": "response.text.done", "text": "hello"} in ws_off.sent
-    assert not any(m.get("type") == "response.text.delta" for m in ws_off.sent)
+    for mode in ("on", "off"):
+        monkeypatch.setenv("VLLM_VIDEO_ASYNC_CHUNK", mode)
+        ws = MockWebSocket()
+        history: list[dict[str, Any]] = []
+        await handler._process_query_engine(
+            ws,
+            config,
+            [_b64(_make_jpeg())],
+            bytearray(),
+            history,
+            "describe",
+            f"req-{mode}",
+            asyncio.Event(),
+            {},
+        )
+        deltas = [m["delta"] for m in ws.sent if m["type"] == "response.text.delta"]
+        expected_deltas = chunks if kind == RequestOutputKind.DELTA else ["Hi", " there"]
+        assert deltas == (expected_deltas if mode == "on" else [])
+        assert {"type": "response.text.done", "text": expected} in ws.sent
+        assert history[-1] == {"role": "assistant", "content": expected}
 
 
 @pytest.mark.asyncio

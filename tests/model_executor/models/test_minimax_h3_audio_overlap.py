@@ -46,6 +46,7 @@ def reference(tmp_path):
         ],
         check=True,
         timeout=30,
+        stdin=subprocess.DEVNULL,
     )
     return {
         "original_path": str(path),

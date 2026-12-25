@@ -7,7 +7,9 @@ another graph is capturing: destroying a graph then invalidates the capture.
 """
 
 import gc
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -37,6 +39,50 @@ def test_pause_restores_previous_gc_state(restore_gc, enabled: bool) -> None:
 
     with pytest.raises(RuntimeError), pause_gc_during_capture():
         raise RuntimeError("capture failed")
+    assert gc.isenabled() == enabled
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("enabled", [True, False])
+def test_pause_nested_and_concurrent_captures_keep_gc_disabled(restore_gc, enabled: bool) -> None:
+    (gc.enable if enabled else gc.disable)()
+    with pause_gc_during_capture():
+        assert not gc.isenabled()
+        with pause_gc_during_capture():
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+    assert gc.isenabled() == enabled
+
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    first_exited = threading.Event()
+
+    def first_worker() -> None:
+        try:
+            with pause_gc_during_capture():
+                assert not gc.isenabled()
+                first_entered.set()
+                assert second_entered.wait(timeout=5.0)
+        finally:
+            first_entered.set()
+            first_exited.set()
+
+    def second_worker() -> None:
+        try:
+            assert first_entered.wait(timeout=5.0)
+            with pause_gc_during_capture():
+                assert not gc.isenabled()
+                second_entered.set()
+                assert first_exited.wait(timeout=5.0)
+                assert not gc.isenabled()
+        finally:
+            second_entered.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(first_worker)
+        f2 = pool.submit(second_worker)
+        f1.result(timeout=10.0)
+        f2.result(timeout=10.0)
     assert gc.isenabled() == enabled
 
 

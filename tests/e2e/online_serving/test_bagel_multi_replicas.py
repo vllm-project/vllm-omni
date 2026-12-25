@@ -37,6 +37,11 @@ test_params = [
         stage_config_path=MULTI_REPLICA_DEPLOY,
         server_args=["--disable-log-stats"],
         use_stage_cli=True,
+        # The thinker and three DiT replicas read the same 27.5 GiB checkpoint
+        # at once. From a cold NFS page cache the thinker's load alone took
+        # 517-542 s on MI300, leaving no room for compile inside the 600 s default.
+        stage_init_timeout=1800,
+        init_timeout=2400,
     )
 ]
 

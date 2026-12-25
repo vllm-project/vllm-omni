@@ -45,8 +45,8 @@ from vllm_omni.core.prefix_cache.adapter import (
 from vllm_omni.core.prefix_cache.block_pool import PrefixBlockPool
 from vllm_omni.core.prefix_cache.controller import StagingBufferHolder, WriteTaskHandle
 from vllm_omni.core.prefix_cache.group_view import (
-    FullAttentionGroupView,
     check_prefix_cache_kv_groups,
+    check_prefix_cache_kv_transfer,
     stage_prefix_cache_config,
 )
 from vllm_omni.core.prefix_cache.interface import (
@@ -607,11 +607,8 @@ def test_leftover_snapshot_cuda_is_pinned_and_event_ordered():
     assert torch.equal(out["codes.ref"], mm["codes.ref"].cpu())
 
 
-def test_codes_ref_matches_old_build_mm_cpu_path():
-    """Leftover `codes.ref` equals the old runner path: build_mm_cpu + to_payload_element."""
+def test_codes_ref_preserves_all_reference_rows_per_request():
     pytest.importorskip("vllm")
-    from vllm_omni.utils.mm_outputs import build_mm_cpu, to_payload_element
-
     refs = [torch.arange(8, dtype=torch.long), torch.arange(12, dtype=torch.long)]
     mgr, view = make_manager()
     sid = run_step(mgr, view, {"a": ([0], 0, 2), "b": ([1], 0, 2)}, mm={"codes.ref": refs})
@@ -619,14 +616,10 @@ def test_codes_ref_matches_old_build_mm_cpu_path():
     assert "codes.ref" in ctx.mm_cpu_snapshot
     assert [t.shape for t in ctx.mm_cpu_snapshot["codes.ref"]] == [t.shape for t in refs]
     outs = mgr.materialize(sid, ["a", "b"])
-    old = build_mm_cpu({"codes.ref": refs})
-    total = 4
-    for req_id, idx, start, end in (("a", 0, 0, 2), ("b", 1, 2, 4)):
-        want = to_payload_element(old["codes.ref"], idx, start=start, end=end, pass_lists_through=True, seq_len=total)
+    for req_id in ("a", "b"):
         got = outs.mm_outputs["codes.ref"][req_id]
-        assert len(got) == len(want)
-        for g, w in zip(got, want):
-            assert torch.equal(g, w)
+        for actual, expected in zip(got, refs, strict=True):
+            torch.testing.assert_close(actual, expected)
 
 
 def test_is_step_token_tensor():
@@ -883,54 +876,6 @@ def test_native_only_policy_rejects_prefix_output_dependencies(hidden, deferred)
         ModelCachePolicy(needs_full_hidden_states=hidden, deferred_keys=frozenset(deferred), native_kv_cache_only=True)
 
 
-def _table_slots(table, req_idx, token_start, token_end, block_size=BLOCK_SIZE):
-    if token_end <= token_start:
-        return torch.empty((0,), dtype=torch.long)
-    token_positions = torch.arange(token_start, token_end, dtype=torch.long)
-    block_offsets = token_positions // block_size
-    max_blocks = int(table.shape[1])
-    valid = block_offsets < max_blocks
-    if not bool(valid.all()):
-        token_positions = token_positions[valid]
-        block_offsets = block_offsets[valid]
-    if token_positions.numel() == 0:
-        return torch.empty((0,), dtype=torch.long)
-    block_ids = table[req_idx, block_offsets].to(torch.long)
-    return block_ids * block_size + (token_positions % block_size)
-
-
-def test_group_view_step_slots_cpu():
-    class TensorWrap:
-        def __init__(self, t):
-            self.cpu = t
-
-    class Group:
-        def __init__(self, t):
-            self.block_table = TensorWrap(t)
-
-    class BT:
-        def __init__(self, t):
-            self._g = Group(t)
-            self.block_tables = [self._g.block_table]
-
-        def __getitem__(self, idx):
-            assert idx == 0
-            return self._g
-
-    class IB:
-        def __init__(self, table):
-            self.req_ids = ["r1", "r2"]
-            self.req_id_to_index = {"r1": 0, "r2": 1}
-            self.num_computed_tokens_cpu = torch.tensor([8, 0])
-            self.block_table = BT(table)
-
-    table = torch.tensor([[2, 5, 7], [1, 0, 0]])
-    view = FullAttentionGroupView(IB(table), block_size=BLOCK_SIZE)
-    assert view.step_slots_cpu(["r1"], {"r1": 2}).tolist() == [7 * 4 + 0, 7 * 4 + 1]
-    assert view.step_slots_cpu(["r1"], {"r1": 8}).tolist() == [7 * 4 + i for i in range(4)]
-    assert view.step_slots_cpu(["r1"], {"r1": 0}).numel() == 0
-
-
 def test_join_next_step_previous_save():
     mgr, view = make_manager()
     s1 = run_step(mgr, view, {"a": ([0], 0, 2)})
@@ -1020,64 +965,36 @@ def test_slot_reuse_pushes_skip_to_old_task():
     mgr.materialize(s2, ["b"])
 
 
-def test_step_slots_cpu_matches_block_table_math():
-    class TensorWrap:
-        def __init__(self, t):
-            self.cpu = t
-
-    class Group:
-        def __init__(self, t):
-            self.block_table = TensorWrap(t)
-
-    class BT:
-        def __init__(self, t):
-            self._g = Group(t)
-            self.block_tables = [self._g.block_table]
-
-        def __getitem__(self, idx):
-            return self._g
-
-    class IB:
-        def __init__(self, table, computed):
-            self.req_ids = ["r1", "r2"]
-            self.req_id_to_index = {"r1": 0, "r2": 1}
-            self.num_computed_tokens_cpu = torch.tensor(computed)
-            self.block_table = BT(table)
-
-    table = torch.tensor([[2, 5, 7], [1, 3, 4]])
-    view = FullAttentionGroupView(IB(table, [4, 0]), block_size=BLOCK_SIZE)
-    num_sched = {"r1": 3, "r2": 5}
-    got = view.step_slots_cpu(["r1", "r2"], num_sched)
-    want = torch.cat([_table_slots(table, 0, 4, 7), _table_slots(table, 1, 0, 5)])
-    assert torch.equal(got, want), (got, want)
-    assert torch.equal(view.step_slots_cpu(["r1", "r2"], {"r1": 3, "r2": 0}), _table_slots(table, 0, 4, 7))
+def test_external_promotion_supersedes_pending_deferred_write():
+    mgr, view = make_manager()
+    try:
+        mgr.register_policy(ModelCachePolicy(needs_full_hidden_states=False, deferred_keys=frozenset({"capture"})))
+        step = run_step(mgr, view, {"old": ([2], 0, 4)}, mm={"capture": torch.full((4, 2), 7.0)})
+        mgr.discard_step(step)
+        slots = view.slots_for("old", 0, 4)
+        with mgr._state_lock:
+            ref = mgr._slot_ref(slots, "capture", "old")
+        old_tids = list(mgr._request_tasks.tasks["old"])
+        mgr.promote_blocks([2], {"capture": torch.full((4, 2), 9.0)})
+        assert torch.equal(mgr._fetch_source(ref), torch.full((4, 2), 7.0))
+        mgr._controller.escalate(old_tids)
+        mgr._controller.join(old_tids)
+        assert torch.equal(mgr._pool.rows("capture", slots), torch.full((4, 2), 9.0))
+    finally:
+        mgr.shutdown()
 
 
-def _ib_with_layout(**layout):
-    """InputBatch fake whose group-0 block table carries vLLM's layout attrs."""
-    attrs = dict(kv_cache_block_size=BLOCK_SIZE, blocks_per_kv_block=1, use_hybrid_blocks=False, dcp_world_size=1)
-    attrs.update(layout)
-    group = SimpleNamespace(block_table=SimpleNamespace(cpu=torch.zeros((1, 2), dtype=torch.int32)), **attrs)
-
-    class BT:
-        block_tables = [group.block_table]
-
-        def __getitem__(self, idx):
-            return group
-
-    return SimpleNamespace(req_ids=[], req_id_to_index={}, num_computed_tokens_cpu=torch.zeros(1), block_table=BT())
-
-
-def test_group_view_refuses_hybrid_kernel_blocks_and_dcp():
-    """step_slots_cpu assumes one allocator block per table column and no
-    token striping; both are silent wrong-slot writes if not refused."""
-    FullAttentionGroupView(_ib_with_layout(), block_size=BLOCK_SIZE)
-    with pytest.raises(OmniPrefixCacheUnmatchError, match="kernel_block_size"):
-        FullAttentionGroupView(_ib_with_layout(use_hybrid_blocks=True, blocks_per_kv_block=2), block_size=BLOCK_SIZE)
-    with pytest.raises(OmniPrefixCacheUnmatchError, match="decode context parallel"):
-        FullAttentionGroupView(_ib_with_layout(dcp_world_size=2), block_size=BLOCK_SIZE)
-    with pytest.raises(OmniPrefixCacheUnmatchError, match="does not match"):
-        FullAttentionGroupView(_ib_with_layout(kv_cache_block_size=BLOCK_SIZE * 2), block_size=BLOCK_SIZE)
+def test_only_omni_mooncake_can_promote_consumer_rows():
+    config = pytest.importorskip("vllm.config")
+    connector = config.KVTransferConfig(
+        kv_role="kv_both",
+        kv_connector="OmniMooncakeStoreConnector",
+        kv_connector_module_path="vllm_omni.distributed.kv_transfer.mooncake.connector",
+    )
+    check_prefix_cache_kv_transfer(connector)
+    connector.kv_connector_module_path = "custom.connector"
+    with pytest.raises(OmniPrefixCacheUnmatchError, match="KV connector"):
+        check_prefix_cache_kv_transfer(connector)
 
 
 def test_step_context_consumed_by_id_not_order():
@@ -2152,5 +2069,176 @@ def test_hit_block_group_accepts_complete_prefix_and_ignores_tail(blocks):
         result = mgr.materialize(sid, ["b"])
         expected = expected_rows(view.slots_for("b", 0, 9))
         assert torch.equal(result.hidden_states["b"], expected)
+    finally:
+        mgr.shutdown()
+
+
+def _threaded_cpu_promotion_manager(monkeypatch):
+    """Exercise the real writer queue with CPU rows and unpinned test pages."""
+    config = PrefixCacheConfig(num_blocks=16, block_size=4, staging_depth=2, staging_capacity_tokens=4)
+    mgr = OmniPrefixCacheManager(config, eager=True)
+    controller = mgr._controller
+    original_views = controller._staging_pool.views
+
+    def views(slot, key, n, width, dtype, pin):
+        return original_views(slot, key, n, width, dtype, False)
+
+    monkeypatch.setattr(controller._staging_pool, "views", views)
+    controller._eager = False
+    controller._worker = threading.Thread(target=controller._worker_loop, daemon=True)
+    controller._worker.start()
+    return mgr
+
+
+def test_external_promotion_overlaps_staging_but_waits_for_every_write(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    mgr = _threaded_cpu_promotion_manager(monkeypatch)
+    block_ids = [5, 3, 7, 2, 8]
+    rows = torch.arange(60, dtype=torch.float32).reshape(20, 3)
+    first_write = threading.Event()
+    second_prepared = threading.Event()
+    release = threading.Event()
+    original_write = mgr._pool.write
+    original_prepare = mgr._controller.prepare_step
+    written = prepared = 0
+
+    def write(*args):
+        nonlocal written
+        written += 1
+        if written == 1:
+            first_write.set()
+            assert release.wait(timeout=5)
+        return original_write(*args)
+
+    def prepare(**kwargs):
+        nonlocal prepared
+        result = original_prepare(**kwargs)
+        prepared += 1
+        if prepared == 2:
+            second_prepared.set()
+        return result
+
+    monkeypatch.setattr(mgr._pool, "write", write)
+    monkeypatch.setattr(mgr._controller, "prepare_step", prepare)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as engine:
+            future = engine.submit(mgr.promote_blocks, block_ids, {"capture": rows})
+            try:
+                assert first_write.wait(timeout=5)
+                assert second_prepared.wait(timeout=1), "next chunk waited for the preceding pool write"
+                assert not future.done(), "promotion returned before the held pool write"
+            finally:
+                release.set()
+            future.result(timeout=5)
+
+        slots = mgr._get_hit_slots(20, block_ids)
+        torch.testing.assert_close(mgr._pool.rows("capture", slots), rows, rtol=0, atol=0)
+        assert not any(mgr._controller._staging_pool._busy)
+        assert mgr._controller._staged_bytes == 0
+    finally:
+        mgr.shutdown()
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_external_promotion_preserves_delayed_reader_across_chunks(monkeypatch, threaded):
+    mgr = (
+        _threaded_cpu_promotion_manager(monkeypatch)
+        if threaded
+        else OmniPrefixCacheManager(
+            PrefixCacheConfig(num_blocks=16, block_size=4, staging_depth=2, staging_capacity_tokens=4), eager=True
+        )
+    )
+    block_ids = [5, 3, 7, 2, 8]
+    rows = torch.arange(60, dtype=torch.float32).reshape(20, 3)
+    try:
+        mgr.promote_blocks(block_ids, {"capture": rows})
+        slots = mgr._get_hit_slots(20, block_ids)
+        with mgr._state_lock:
+            old_reader = mgr._slot_ref(slots, "capture", "old-tenant")
+        mgr.promote_blocks(block_ids, {"capture": rows + 100})
+        torch.testing.assert_close(mgr._fetch_source(old_reader), rows, rtol=0, atol=0)
+        torch.testing.assert_close(mgr._pool.rows("capture", slots), rows + 100, rtol=0, atol=0)
+        assert not any(mgr._controller._staging_pool._busy)
+    finally:
+        mgr.shutdown()
+
+
+def test_promotion_writer_failure_stays_fatal_before_new_key_storage(monkeypatch):
+    mgr = _threaded_cpu_promotion_manager(monkeypatch)
+    write = mgr._pool.write
+    writes = 0
+
+    def fail_second_write(*args):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise RuntimeError("injected promotion writer failure")
+        return write(*args)
+
+    monkeypatch.setattr(mgr._pool, "write", fail_second_write)
+    allocated: list[str] = []
+    alloc_key = mgr._pool.alloc_key
+
+    def record_alloc(key, *args):
+        allocated.append(key)
+        return alloc_key(key, *args)
+
+    monkeypatch.setattr(mgr._pool, "alloc_key", record_alloc)
+    try:
+        with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
+            mgr.promote_blocks([1, 2, 3, 4, 5], {"capture": torch.ones(20, 3)})
+        assert allocated == ["capture"]
+        with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
+            mgr.promote_blocks([1], {"fresh": torch.ones(4, 3)})
+        assert allocated == ["capture"]
+    finally:
+        mgr.shutdown()
+    assert not any(mgr._controller._staging_pool._busy)
+
+
+def test_failed_promotion_chunk_still_joins_every_submitted_write(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    mgr = _threaded_cpu_promotion_manager(monkeypatch)
+    block_ids = [5, 3, 7]
+    rows = torch.arange(36, dtype=torch.float32).reshape(12, 3)
+    first_write = threading.Event()
+    release = threading.Event()
+    original_write = mgr._pool.write
+    original_prepare = mgr._controller.prepare_step
+    prepared = 0
+
+    def held_write(*args):
+        first_write.set()
+        assert release.wait(timeout=5)
+        return original_write(*args)
+
+    def fail_second_chunk(**kwargs):
+        nonlocal prepared
+        prepared += 1
+        if prepared == 2:
+            assert first_write.wait(timeout=5)
+            raise OmniPrefixCacheUnmatchError("injected staging failure")
+        return original_prepare(**kwargs)
+
+    monkeypatch.setattr(mgr._pool, "write", held_write)
+    monkeypatch.setattr(mgr._controller, "prepare_step", fail_second_chunk)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as engine:
+            future = engine.submit(mgr.promote_blocks, block_ids, {"capture": rows})
+            try:
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=0.2)
+            finally:
+                release.set()
+            with pytest.raises(OmniPrefixCacheUnmatchError, match="injected staging"):
+                future.result(timeout=5)
+        assert not any(mgr._controller._staging_pool._busy)
+        assert mgr._controller._staged_bytes == 0
+
+        mgr.promote_blocks(block_ids, {"capture": rows + 100})
+        slots = mgr._get_hit_slots(12, block_ids)
+        torch.testing.assert_close(mgr._pool.rows("capture", slots), rows + 100, rtol=0, atol=0)
     finally:
         mgr.shutdown()

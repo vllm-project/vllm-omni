@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import copy
-import gc
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
@@ -16,24 +14,14 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 logger = init_logger(__name__)
 NARROW_STATS: dict[str, int] = {}
 _Result = TypeVar("_Result")
 _State = TypeVar("_State")
 
-
-@contextmanager
-def _capture_gc_guard() -> Iterator[None]:
-    """Prevent cyclic finalizers during capture without scanning the model heap."""
-    enabled = gc.isenabled()
-    gc.disable()
-    try:
-        yield
-    finally:
-        if enabled:
-            gc.enable()
-        else:
-            gc.disable()
+_capture_gc_guard = pause_gc_during_capture
 
 
 def _key_fingerprint(state_key: Any) -> str:
@@ -114,7 +102,7 @@ def capture_after_warmup(
         current.wait_stream(stream)
     restore(initial)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with pause_gc_during_capture(), torch.cuda.graph(graph):
         output = forward()
     return graph, output
 
