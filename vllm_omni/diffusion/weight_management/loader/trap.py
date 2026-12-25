@@ -281,7 +281,8 @@ class ReadTrap:
                 del self._patches[key]
         for loader in _IN_FLIGHT:
             loader.retired.update(self._functions)
-        self._functions.clear()
+        if not self._patches:
+            self._functions.clear()
         if error is not None and not active_error:
             raise error
 

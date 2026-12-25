@@ -454,15 +454,17 @@ def test_install_failure_restores_every_owned_patch(monkeypatch):
 
 
 @pytest.mark.parametrize("active_error", [False, True])
-def test_close_continues_after_restore_failure_and_allows_retry(monkeypatch, active_error):
+@pytest.mark.parametrize("rebound", [False, True])
+def test_close_continues_after_restore_failure_and_allows_retry(monkeypatch, active_error, rebound):
     original = torch.load
     original_open = safetensors.safe_open
+    expected = safetensors.torch.load_file if rebound else original
 
     class RejectRestore(ModuleType):
         fail = False
 
         def __setattr__(self, name, value):
-            if self.fail and name == "read" and value is original:
+            if self.fail and name == "read" and value is expected:
                 raise ValueError("restore failed")
             super().__setattr__(name, value)
 
@@ -471,6 +473,8 @@ def test_close_continues_after_restore_failure_and_allows_retry(monkeypatch, act
     monkeypatch.setitem(sys.modules, module.__name__, module)
     reader_trap = ReadTrap(lambda: "construct", lambda: True)
     reader_trap.install()
+    if rebound:
+        module.read = safetensors.torch.load_file
     module.fail = True
     try:
         if active_error:
@@ -486,7 +490,7 @@ def test_close_continues_after_restore_failure_and_allows_retry(monkeypatch, act
         assert safetensors.safe_open is original_open
         module.fail = False
         reader_trap.close()
-        assert module.read is original
+        assert module.read is expected
     finally:
         module.fail = False
         reader_trap.close()
