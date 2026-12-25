@@ -951,7 +951,13 @@ def _observe_eagle_op(monkeypatch: pytest.MonkeyPatch, name: str):
     op = vidu_s3._eagle_op(name)
     if op is None:
         pytest.skip(f"Requires MindIE-SD {name} and a matching native plugin")
-    observed = Mock(wraps=op)
+
+    def require_output(*args, **kwargs):
+        output = op(*args, **kwargs)
+        assert output is not None, f"{name} fell back instead of producing native output"
+        return output
+
+    observed = Mock(side_effect=require_output)
     monkeypatch.setattr(vidu_s3, "_eagle_op", {name: observed}.get)
     return observed
 
