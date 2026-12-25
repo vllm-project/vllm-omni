@@ -145,6 +145,27 @@ def client_safe_error(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+def _encoder_server_args(mc: Any, config: Mapping[str, Any], control_fd: int) -> list[str]:
+    args = ["--model", mc.model, "--dtype", str(mc.dtype).removeprefix("torch.")]
+    if mc.trust_remote_code:
+        args.append("--trust-remote-code")
+    if revision := resolve_encoder_revision(mc.revision):
+        args.extend(["--revision", revision])
+    for name, value in config.items():
+        if value is None:
+            continue
+        flag = f"--{name.replace('_', '-')}"
+        if isinstance(value, bool):
+            if value:
+                args.append(flag)
+        elif isinstance(value, (dict, list)):
+            args.append(f"{flag}={json.dumps(value)}")
+        else:
+            args.append(f"{flag}={value}")
+    args.extend(["--control-fd", str(control_fd)])
+    return args
+
+
 @contextmanager
 def launch_local_encoder(mc, config, module: str):
     """Start a native encoder on the Thinker's GPU and own it for the PD lifetime."""
@@ -162,34 +183,10 @@ def launch_local_encoder(mc, config, module: str):
         env[key] = visible[device]
     else:
         env[key] = str(device)
-    command = [
-        sys.executable,
-        "-m",
-        module,
-        "--model",
-        mc.model,
-        "--dtype",
-        str(mc.dtype).removeprefix("torch."),
-    ]
-    if mc.trust_remote_code:
-        command.append("--trust-remote-code")
-    if revision := resolve_encoder_revision(mc.revision):
-        command.extend(["--revision", revision])
-    for name, value in config.items():
-        if value is None:
-            continue
-        flag = f"--{name.replace('_', '-')}"
-        if isinstance(value, bool):
-            if value:
-                command.append(flag)
-        elif isinstance(value, (dict, list)):
-            command.append(f"{flag}={json.dumps(value)}")
-        else:
-            command.append(f"{flag}={value}")
     owner, child = socket.socketpair()
     with owner, child:
         fd = child.fileno()
-        command.extend(["--control-fd", str(fd)])
+        command = [sys.executable, "-m", module, *_encoder_server_args(mc, config, fd)]
         with subprocess.Popen(command, pass_fds=(fd,), env=env) as process:
             child.close()
             try:
@@ -317,7 +314,6 @@ class EncoderEndpoint:
                     self._disconnect()
                     raise ValueError("Encoder capabilities changed, restart the PD service")
                 if self.closed:
-                    self._disconnect()
                     raise OSError("Encoder endpoint is closed")
                 assert self.channel is not None
                 return self._invoke(self.channel, operation, payload)

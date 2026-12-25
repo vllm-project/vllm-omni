@@ -73,7 +73,7 @@ class ExternalMMFeaturePrefetcher:
         thread_name_prefix: str = "ec-mm-prefetch",
     ) -> None:
         self._encode_fn = encode_fn
-        self._device = torch.device(device)
+        device = torch.device(device)
         self._max_tokens_per_batch = max(1, int(max_tokens_per_batch))
         self._max_retained_entries = max(1, int(max_retained_entries))
         self._max_retained_tokens = (
@@ -87,8 +87,8 @@ class ExternalMMFeaturePrefetcher:
         self._queue: dict[str, _PrefetchedFeature] = {}
         self._worker_scheduled = False
         self._closed = False
-        self._stream = torch.Stream(device=self._device)
-        self._executor = create_device_executor(self._device, max_workers=1, thread_name_prefix=thread_name_prefix)
+        self._stream = torch.Stream(device=device)
+        self._executor = create_device_executor(device, max_workers=1, thread_name_prefix=thread_name_prefix)
 
     def _release(self, entry: _PrefetchedFeature) -> None:
         """Return capacity once the entry is neither indexed nor running."""
@@ -126,14 +126,12 @@ class ExternalMMFeaturePrefetcher:
             victims.append(entry)
             remaining_entries -= 1
             reservation = entry.reservation
-            if reservation is None:
-                remaining_tokens -= entry.num_tokens
-            else:
-                res_id = id(reservation)
-                left = remaining_by_res.get(res_id, reservation.remaining) - 1
-                remaining_by_res[res_id] = left
-                if left == 0:
-                    remaining_tokens -= reservation.tokens
+            assert reservation is not None
+            res_id = id(reservation)
+            left = remaining_by_res.get(res_id, reservation.remaining) - 1
+            remaining_by_res[res_id] = left
+            if left == 0:
+                remaining_tokens -= reservation.tokens
             if (
                 remaining_entries < self._max_retained_entries
                 and remaining_tokens + tokens <= self._max_retained_tokens

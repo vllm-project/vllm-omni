@@ -112,10 +112,6 @@ class _Endpoint(EncoderEndpoint):
         self._sessions: set[Any] = set()
         super().__init__(*args, prepare_ipc=prepare_ipc, **kwargs)
 
-    def _open(self, *, restore_ipc: bool = False):
-        self._sessions = set()
-        return super()._open(restore_ipc=restore_ipc)
-
     def _disconnect(self):
         self._sessions.clear()
         super()._disconnect()

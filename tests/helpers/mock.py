@@ -49,3 +49,23 @@ def patch_hf_snapshot_download(
         monkeypatch.setattr(hub_constants, "default_cache_path", hub_cache)
         monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", hub_cache)
         monkeypatch.setattr(hub_constants, "HUGGINGFACE_HUB_CACHE", hub_cache)
+
+
+def make_encoder_client(endpoints, *, tp_group=None):
+    """Build an encoder client around test endpoints without starting a server."""
+    from contextlib import ExitStack
+
+    from vllm_omni.distributed.ec_transfer.client import EncoderClient
+
+    client = EncoderClient.__new__(EncoderClient)
+    client.tp_group = tp_group
+    client.endpoint_count = len(endpoints) or 1
+    client.main = list(endpoints)
+    client.early = []
+    client.capabilities = tuple(getattr(ep, "capabilities", True) for ep in endpoints)
+    client._stateless_cursor = 0
+    client._prefetch_cursor = 0
+    client._resources = ExitStack()
+    client._teardowns = []
+    client._closed = False
+    return client

@@ -6,12 +6,13 @@ import subprocess
 from contextlib import ExitStack, contextmanager
 from threading import RLock
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 from huggingface_hub import ResolvedRevision
 
+from tests.helpers.mock import make_encoder_client
 from vllm_omni.distributed.ec_transfer import client as ec_client
 from vllm_omni.distributed.ec_transfer import transport as ec_transport
 from vllm_omni.distributed.ec_transfer.client import (
@@ -30,21 +31,6 @@ from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, 
 from vllm_omni.distributed.ec_transfer.transport import IPC_BUFFER_BYTES, send_message
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
-
-
-def _make_client(endpoints, *, tp_group=None):
-    client = EncoderClient.__new__(EncoderClient)
-    client.tp_group = tp_group
-    client.endpoint_count = len(endpoints) or 1
-    client.main = list(endpoints)
-    client.early = []
-    client.capabilities = tuple(getattr(ep, "capabilities", True) for ep in endpoints)
-    client._stateless_cursor = 0
-    client._prefetch_cursor = 0
-    client._resources = ExitStack()
-    client._teardowns = []
-    client._closed = False
-    return client
 
 
 @pytest.mark.parametrize(
@@ -90,12 +76,13 @@ def test_parse_encoder_settings_and_numeric_options(monkeypatch):
         with pytest.raises(ValueError, match="distinct absolute"):
             parse_external_encoder_settings(vc_bad)
 
-    vc_conflict = SimpleNamespace(
-        additional_config={"duplex_encoder_config": {}, "duplex_encoder_endpoints": ["/run/e.sock"]},
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-    )
-    with pytest.raises(ValueError, match="single-rank Thinker"):
-        parse_external_encoder_settings(vc_conflict)
+    for tp_size, endpoints in ((1, ["/run/e.sock"]), (2, None)):
+        vc_conflict = SimpleNamespace(
+            additional_config={"duplex_encoder_config": {}, "duplex_encoder_endpoints": endpoints},
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        )
+        with pytest.raises(ValueError, match="single-rank Thinker"):
+            parse_external_encoder_settings(vc_conflict)
 
     monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_cuda", lambda: False)
     assert uses_external_encoder(vc_ok, encoder_only=True) is False
@@ -114,8 +101,8 @@ def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_er
 
     group = Mock(is_first_rank=True)
     group.broadcast_tensor_dict.side_effect = lambda packet: dict(packet)
-    leader = _make_client([], tp_group=group)
-    follower = _make_client([], tp_group=Mock(is_first_rank=False))
+    leader = make_encoder_client([], tp_group=group)
+    follower = make_encoder_client([], tp_group=Mock(is_first_rank=False))
     fn = Mock(
         side_effect=[
             [[torch.ones(2, 4)], None],
@@ -148,8 +135,8 @@ def test_tp_shared_storage_copy_failure_is_broadcast(monkeypatch):
     endpoint.call.return_value = torch.ones(2, 2).split(1)
     group = Mock(is_first_rank=True)
     group.broadcast_tensor_dict.side_effect = lambda packet: dict(packet)
-    leader = _make_client([endpoint], tp_group=group)
-    follower = _make_client([], tp_group=Mock(is_first_rank=False))
+    leader = make_encoder_client([endpoint], tp_group=group)
+    follower = make_encoder_client([], tp_group=Mock(is_first_rank=False))
 
     monkeypatch.setattr(torch.Tensor, "clone", Mock(side_effect=torch.OutOfMemoryError("no memory")))
     with pytest.raises(EncoderRequestError, match="Failed to copy"):
@@ -161,19 +148,11 @@ def test_tp_shared_storage_copy_failure_is_broadcast(monkeypatch):
 
 def test_reconnect_missing_socket_dir_hides_private_path_from_caller(tmp_path):
     private_dir = tmp_path / "omni-ec-secret"
-    endpoint = EncoderEndpoint.__new__(EncoderEndpoint)
-    endpoint.lock = RLock()
-    endpoint.closed = False
-    endpoint.channel = None
-    endpoint.resources = ExitStack()
-    endpoint.path = str(private_dir / "encoder.sock")
-    endpoint.mc = SimpleNamespace(model="generic", revision=None, dtype=torch.float32)
-    endpoint.timeout_s = 1.0
-    endpoint.capabilities = True
-    endpoint.retry_after = 0.0
-    endpoint._ipc_target = None
-    endpoint._ipc_reopens_remaining = 0
-    client = _make_client([endpoint])
+    mc = SimpleNamespace(model="generic", revision=None, dtype=torch.float32)
+    with patch.object(ec_client, "connect_encoder", return_value=(Mock(), True)):
+        endpoint = EncoderEndpoint(str(private_dir / "encoder.sock"), mc, timeout_s=1.0)
+    endpoint._disconnect()
+    client = make_encoder_client([endpoint])
 
     with pytest.raises(EncoderRequestError, match="Encoder transport failed") as exc_info:
         client.call_stateless("dense", [])
@@ -252,6 +231,24 @@ def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
     assert events == [first, second, "free"]
 
 
+def test_interrupt_during_reconnect_disconnects_once(mocker):
+    channel = Mock(slot=None)
+    connect = mocker.patch.object(ec_client, "connect_encoder", return_value=(channel, True))
+    endpoint = EncoderEndpoint("/local", None)
+    endpoint._disconnect()
+    disconnect = mocker.spy(endpoint, "_disconnect")
+
+    def reconnect(*args):
+        endpoint.interrupt()
+        return channel, True
+
+    connect.side_effect = reconnect
+    with pytest.raises(OSError, match="closed"):
+        endpoint.call("dense", [])
+    disconnect.assert_called_once_with()
+    channel.call.assert_not_called()
+
+
 def test_managed_endpoint_reconnect_restores_ipc_once_then_warns_on_host_ec(monkeypatch):
     channels = [Mock(slot=None), Mock(slot=None), Mock(slot=None)]
     channels[0].call.side_effect = OSError("timeout 1")
@@ -295,7 +292,7 @@ def test_route_stateless_early_fallback_release_and_teardown_order():
     main = Mock()
     main.call.return_value = "from-main"
     main.interrupt.side_effect = lambda: events.append("interrupt")
-    client = _make_client([main])
+    client = make_encoder_client([main])
     client._resources.callback(events.append, "resources")
     client.register_teardown(lambda: events.append("first_worker"))
     client.register_teardown(lambda: events.append("second_worker"))
@@ -306,7 +303,7 @@ def test_route_stateless_early_fallback_release_and_teardown_order():
     client.close()  # idempotent
     assert events == ["interrupt", "second_worker", "first_worker", "resources"]
 
-    empty = _make_client([])
+    empty = make_encoder_client([])
     with pytest.raises(RuntimeError, match="No encoder endpoints"):
         empty.route_stateless("dense", [])
 

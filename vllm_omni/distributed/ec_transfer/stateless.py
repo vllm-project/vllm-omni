@@ -171,7 +171,6 @@ class StatelessEncoderClient:
         device: torch.device | str,
     ) -> None:
         encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
-        self.spec = spec
         self.device = torch.device(device)
         extra = getattr(vllm_config, "additional_config", None) or {}
         timeout_s = parse_encoder_rpc_timeout(extra)

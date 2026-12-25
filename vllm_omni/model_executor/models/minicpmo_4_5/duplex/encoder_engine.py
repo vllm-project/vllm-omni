@@ -11,7 +11,6 @@ import torch
 from torch.utils._pytree import tree_map_only
 from transformers import BatchFeature
 from vllm.config import ECTransferConfig
-from vllm.logger import init_logger
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
@@ -29,8 +28,6 @@ from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
 from .encoder_inputs import _DEFAULT_ENCODER_TOKEN_BUDGET, _audio_rows, _mapped_vision_inputs
 from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45AudioEncodeRequest
-
-logger = init_logger(__name__)
 
 
 class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):

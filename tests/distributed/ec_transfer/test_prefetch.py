@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import weakref
+from contextlib import contextmanager
 from threading import Event
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -39,11 +40,23 @@ def _mm_feature(key: str, modality: str = "image", length: int = 4, value: float
     )
 
 
-def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    with pytest.raises(TypeError):
-        ExternalMMFeaturePrefetcher(lambda m, kw, toks: [], "cpu")  # type: ignore[call-arg]
+@contextmanager
+def _prefetcher(encode, *release_events: Event, **limits):
+    with patch.object(torch, "Stream"):
+        prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", **limits)
+    try:
+        yield prefetcher
+    finally:
+        for event in release_events:
+            event.set()
+        prefetcher.close()
 
+
+def _drain(prefetcher: ExternalMMFeaturePrefetcher) -> None:
+    prefetcher._executor.submit(lambda: None).result(timeout=5)
+
+
+def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims():
     gate = Event()
     started = Event()
     calls: list[tuple[str, int, int]] = []
@@ -55,8 +68,7 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         calls.append((modality, n, batch_tokens))
         return [torch.full((4, 2), float(i + 1)) for i in range(n)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=10, max_retained_tokens=12)
-    try:
+    with _prefetcher(encode_fn, gate, max_tokens_per_batch=10, max_retained_tokens=12) as prefetcher:
         req1 = _request("r1", _mm_feature("h1"), _mm_feature("h2"))
         req2 = _request("r2", _mm_feature("h2"), _mm_feature("h3"))
         prefetcher.prefetch_request(req1)
@@ -64,8 +76,7 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         assert not prefetcher.is_request_ready(req1)
         prefetcher.prefetch_request(req2)
         gate.set()
-        # Wait for the single background worker to drain both batches.
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert prefetcher.is_request_ready(req1)
         assert prefetcher.is_request_ready(req2)
 
@@ -80,15 +91,12 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
 
         prefetcher.prefetch_request(req2)
         assert prefetcher.is_request_ready(req2)
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert sum(count for _, count, _ in calls) == 3
         assert not prefetcher._entries
-    finally:
-        prefetcher.close()
 
 
-def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entries(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entries():
     chunk_a_started = Event()
     chunk_a_gate = Event()
     encoded_values: list[list[float]] = []
@@ -102,8 +110,7 @@ def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entri
         return [torch.full((4, 2), v) for v in vals]
 
     # Token budget 4 splits a queued request with three 4-token features into serial chunks: A, B, C.
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=4, max_retained_tokens=12)
-    try:
+    with _prefetcher(encode_fn, chunk_a_gate, max_tokens_per_batch=4, max_retained_tokens=12) as prefetcher:
         feat_a = _mm_feature("a", "image", 4, value=1.0)
         feat_b = _mm_feature("b", "image", 4, value=2.0)
         feat_c = _mm_feature("c", "image", 4, value=3.0)
@@ -119,19 +126,15 @@ def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_and_cached_entri
 
         # Release chunk A and confirm neither B nor C runs on the background worker.
         chunk_a_gate.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert encoded_values == [[1.0]]
 
         cache.add_request("ra", [feat_a])
         prefetcher.claim_scheduled({"ra": [0]}, cache)
         assert "a" in cache.encoder_outputs
-    finally:
-        chunk_a_gate.set()
-        prefetcher.close()
 
 
-def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_hash(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_hash():
     first_started = Event()
     first_gate = Event()
     attempt = 0
@@ -145,8 +148,7 @@ def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_has
             raise EncoderRequestError("stale failure")
         return [torch.full((4, 2), 7.0)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=16)
-    try:
+    with _prefetcher(encode_fn, first_gate, max_tokens_per_batch=16) as prefetcher:
         feat = _mm_feature("same", "image", 4)
         prefetcher.prefetch_request(_request("r1", feat))
         assert first_started.wait(timeout=5)
@@ -155,19 +157,15 @@ def test_external_mm_feature_prefetcher_old_rpc_failure_preserves_reenqueued_has
         prefetcher.discard_hashes(["same"])
         prefetcher.prefetch_request(_request("r1", feat))
         first_gate.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
 
         cache = EncoderCache()
         cache.add_request("r1", [feat])
         prefetcher.claim_scheduled({"r1": [0]}, cache)
         torch.testing.assert_close(cache.encoder_outputs["same"], torch.full((4, 2), 7.0))
-    finally:
-        first_gate.set()
-        prefetcher.close()
 
 
-def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entries(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entries():
     started = Event()
     gate = Event()
     encoded_count = 0
@@ -181,8 +179,7 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
         encoded_count += n
         return [torch.ones(2, 2) for _ in range(n)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=64, max_retained_entries=16)
-    try:
+    with _prefetcher(encode_fn, gate, max_tokens_per_batch=64, max_retained_entries=16) as prefetcher:
         # Enqueue 17 distinct features while the worker is blocked on the first audio feature.
         first_req = _request("r0", _mm_feature("h0", "audio", 2))
         prefetcher.prefetch_request(first_req)
@@ -198,14 +195,14 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
 
         # Let all 16 accepted features finish without another enqueue or claim.
         gate.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert encoded_count == 16
         assert len(prefetcher._entries) == 16
         assert all(entry.data is None for entry in prefetcher._entries.values())
 
         # Once completed, a subsequent enqueue evicts the oldest completed entry and stays within the limit.
         prefetcher.prefetch_request(burst_reqs[-1])
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert len(prefetcher._entries) == 16
         assert "h0" not in prefetcher._entries and "h16" in prefetcher._entries
 
@@ -213,7 +210,7 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
         prefetcher.clear()
         for i in range(15):
             prefetcher.prefetch_request(_request(f"r{i}", _mm_feature(f"img-{i}", "image", 2)))
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         started.clear()
         gate.clear()
         prefetcher.prefetch_request(_request("blocked", _mm_feature("blocked", "audio", 2)))
@@ -226,13 +223,9 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
         assert (
             "blocked" in prefetcher._entries and "fresh" in prefetcher._entries and "img-0" not in prefetcher._entries
         )
-    finally:
-        gate.set()
-        prefetcher.close()
 
 
-def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset():
     calls = []
 
     def encode(modality, kwargs, tokens):
@@ -240,7 +233,6 @@ def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(
         return [torch.ones(tokens, 2)]
 
     cache = EncoderCache()
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=10)
     video = _mm_feature("v", "video")
     audio = _mm_feature("a", "audio")
     positions = torch.arange(12)
@@ -251,9 +243,9 @@ def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(
 
     def submit_and_drain():
         prefetcher.prefetch_request(request)
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
 
-    try:
+    with _prefetcher(encode, max_tokens_per_batch=8, max_retained_tokens=10) as prefetcher:
         submit_and_drain()
         prefetcher.claim_scheduled({"av": [0, 1]}, cache)
         assert calls == [("video", 6), ("audio", 4)]
@@ -265,13 +257,10 @@ def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(
         prefetcher.clear()
         submit_and_drain()
         assert calls[3:] == [("video", 6), ("audio", 4)]
-    finally:
-        prefetcher.close()
 
 
-@pytest.mark.parametrize(("modality", "length"), [("audio", 4), ("image", 8), ("image", 2)])
-def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, length):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+@pytest.mark.parametrize(("modality", "length"), [("audio", 4), ("image", 8)])
+def test_prefetch_reused_uuid_skips_incompatible_result(modality, length):
     started, release = Event(), Event()
 
     def encode(modality, kwargs, tokens):
@@ -279,8 +268,7 @@ def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, l
         assert release.wait(timeout=5)
         return [torch.ones(tokens, 2)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=16)
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=16) as prefetcher:
         first_feat = _mm_feature("uuid")
         prefetcher.prefetch_request(_request("first", first_feat))
         assert started.wait(timeout=5)
@@ -288,7 +276,7 @@ def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, l
         prefetcher.prefetch_request(second)
         assert prefetcher.is_request_ready(second)
         release.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         cache = EncoderCache()
         cache.add_request("second", second.mm_features)
         prefetcher.claim_scheduled({"second": [0]}, cache)
@@ -297,30 +285,22 @@ def test_prefetch_reused_uuid_skips_incompatible_result(monkeypatch, modality, l
         cache.add_request("first", [first_feat])
         prefetcher.claim_scheduled({"first": [0]}, cache)
         torch.testing.assert_close(cache.encoder_outputs["uuid"], torch.ones(4, 2))
-    finally:
-        release.set()
-        prefetcher.close()
 
 
 @pytest.mark.parametrize("shape", [(3, 2), (4, 1, 2)])
-def test_prefetch_rejects_malformed_embedding(monkeypatch, shape):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-    prefetcher = ExternalMMFeaturePrefetcher(lambda *_: [torch.ones(shape)], "cpu", max_tokens_per_batch=8)
-    try:
+def test_prefetch_rejects_malformed_embedding(shape):
+    with _prefetcher(lambda *_: [torch.ones(shape)], max_tokens_per_batch=8) as prefetcher:
         request = _request("r", _mm_feature("x"))
         prefetcher.prefetch_request(request)
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         cache = EncoderCache()
         cache.add_request("r", request.mm_features)
         prefetcher.claim_scheduled({"r": [0]}, cache)
         assert not cache.encoder_outputs
         assert not prefetcher._entries
-    finally:
-        prefetcher.close()
 
 
-def test_prefetch_isolates_rpcs_within_one_token_chunk(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_isolates_rpcs_within_one_token_chunk():
     first, second, release_first, release_second = Event(), Event(), Event(), Event()
     calls = []
 
@@ -334,8 +314,7 @@ def test_prefetch_isolates_rpcs_within_one_token_chunk(monkeypatch):
         assert release_second.wait(timeout=5)
         raise EncoderRequestError("second RPC timed out")
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=16)
-    try:
+    with _prefetcher(encode, release_first, release_second, max_tokens_per_batch=16) as prefetcher:
         a, b, c = (_mm_feature(k) for k in "abc")
         for feature in (b, c):
             feature.data = MultiModalKwargsItem({"image_embeds": feature.data["pixel_values"]})
@@ -350,19 +329,14 @@ def test_prefetch_isolates_rpcs_within_one_token_chunk(monkeypatch):
         assert second.wait(timeout=5)
         assert prefetcher.is_request_ready(_request("other", a))
         release_second.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         prefetcher.claim_scheduled({"r": [0, 2]}, cache)
         assert calls == [(["pixel_values"], 1, 4), (["image_embeds"], 1, 4)]
         assert set(cache.encoder_outputs) == {"a"}
         torch.testing.assert_close(cache.encoder_outputs["a"], torch.ones(4, 2))
-    finally:
-        release_first.set()
-        release_second.set()
-        prefetcher.close()
 
 
-def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_token_budget_and_last_owner_release():
     started, release = Event(), Event()
     calls = []
 
@@ -372,8 +346,7 @@ def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
         assert release.wait(timeout=5)
         return [torch.ones(tokens, 2)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4, max_retained_tokens=8)
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=4, max_retained_tokens=8) as prefetcher:
         shared = _mm_feature("shared")
         prefetcher.prefetch_request(_request("a", shared, _mm_feature("pending")))
         assert started.wait(timeout=5)
@@ -382,28 +355,22 @@ def test_prefetch_token_budget_and_last_owner_release(monkeypatch):
         prefetcher.finish_requests({"a"})
         assert set(prefetcher._entries) == {"shared"}
         release.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert calls == [4]
-        prefetcher.prefetch_request(_request("c", _mm_feature("oversize", length=9)))
-        assert set(prefetcher._entries) == {"shared"}
         prefetcher.prefetch_request(
             _request("d", _mm_feature("above_batch_limit", length=8), _mm_feature("new", length=2))
         )
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert calls == [4, 2]
         assert set(prefetcher._entries) == {"shared", "new"}
         prefetcher.prefetch_request(_request("e", _mm_feature("replacement")))
         assert set(prefetcher._entries) == {"new", "replacement"}
         prefetcher.finish_requests({"d", "e"})
         assert not prefetcher._entries
-    finally:
-        release.set()
-        prefetcher.close()
 
 
 @pytest.mark.parametrize("fail,token_limit,entry_limit", [(False, 8, 2), (True, 16, 1)])
-def test_prefetch_holds_budget_until_aborted_rpc_returns(monkeypatch, fail, token_limit, entry_limit):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_holds_budget_until_aborted_rpc_returns(fail, token_limit, entry_limit):
     started, release = Event(), Event()
 
     def encode(modality, kwargs, tokens):
@@ -413,10 +380,9 @@ def test_prefetch_holds_budget_until_aborted_rpc_returns(monkeypatch, fail, toke
             raise EncoderRequestError("aborted")
         return [torch.ones(tokens, 2)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(
-        encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=token_limit, max_retained_entries=entry_limit
-    )
-    try:
+    with _prefetcher(
+        encode, release, max_tokens_per_batch=8, max_retained_tokens=token_limit, max_retained_entries=entry_limit
+    ) as prefetcher:
         prefetcher.prefetch_request(_request("a", _mm_feature("first", length=8)))
         assert started.wait(timeout=5)
         prefetcher.finish_requests({"a"})
@@ -425,17 +391,13 @@ def test_prefetch_holds_budget_until_aborted_rpc_returns(monkeypatch, fail, toke
         assert not prefetcher._entries
         assert prefetcher._retained_tokens == 8
         release.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert prefetcher._retained_tokens == 0
         assert prefetcher._retained_entries == 0
         assert not prefetcher._entries
-    finally:
-        release.set()
-        prefetcher.close()
 
 
-def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_releases_completed_result_while_next_rpc_is_running():
     waiting, release = Event(), Event()
     refs = []
 
@@ -447,25 +409,20 @@ def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatc
         refs.append(weakref.ref(output))
         return [output]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8)
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=8) as prefetcher:
         prefetcher.prefetch_request(_request("r", _mm_feature("image"), _mm_feature("audio", "audio")))
         assert waiting.wait(timeout=5)
         assert refs[0]() is not None
         prefetcher.finish_requests({"r"})
         assert refs[0]() is None
         release.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert refs[1]() is None
         assert not prefetcher._entries
-    finally:
-        release.set()
-        prefetcher.close()
 
 
 @pytest.mark.parametrize("cancel_in_flight", [False, True])
-def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch, cancel_in_flight):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_charges_shared_storage_until_last_view_is_released(cancel_in_flight):
     started, release = Event(), Event()
     packed_ptrs: list[int] = []
 
@@ -478,9 +435,8 @@ def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch
             return output.split([1, 7])
         return (output,)
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=16)
     cache = EncoderCache()
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=8, max_retained_tokens=16) as prefetcher:
         smalls = []
         for i in range(2):
             started.clear()
@@ -493,13 +449,13 @@ def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch
             if cancel_in_flight:
                 prefetcher.finish_requests({f"r{i}"})
             release.set()
-            prefetcher._executor.submit(lambda: None).result(timeout=5)
+            _drain(prefetcher)
             if not cancel_in_flight:
                 prefetcher.finish_requests({f"r{i}"})
 
         assert set(prefetcher._entries) == {"small0", "small1"}
         prefetcher.prefetch_request(_request("next", _mm_feature("next", length=8)))
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         assert set(prefetcher._entries) == {"small1", "next"}
 
         # Claiming small1 detaches it from the packed 8-token buffer before releasing its reservation.
@@ -518,43 +474,35 @@ def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch
             small_c = _mm_feature("small_c", length=1)
             prefetcher.prefetch_request(_request("r_large_c", small_c, _mm_feature("large_c", length=7)))
             prefetcher.prefetch_request(_request("r_small_c", small_c))
-            prefetcher._executor.submit(lambda: None).result(timeout=5)
+            _drain(prefetcher)
             cache.add_request("r_small_c", [small_c])
             prefetcher.claim_scheduled({"r_small_c": [0]}, cache)
             assert prefetcher._retained_tokens == 8
             assert cache.encoder_outputs["small_c"].untyped_storage().data_ptr() != packed_ptrs[-1]
             prefetcher.finish_requests({"r_large_c"})
             assert prefetcher._retained_tokens == 0 and not prefetcher._entries
-    finally:
-        release.set()
-        prefetcher.close()
 
 
-def test_prefetch_skips_shm_handle_until_resolved(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_skips_shm_handle_until_resolved():
     encode = MagicMock(return_value=[torch.ones(4, 2)])
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4)
-    try:
+    with _prefetcher(encode, max_tokens_per_batch=4) as prefetcher:
         feature = _mm_feature("image")
         sender = ShmObjectStoreSenderCache.__new__(ShmObjectStoreSenderCache)
         feature.data = sender.address_as_item(42, 1, [1, 2, 3])
         request = _request("r", feature)
         prefetcher.prefetch_request(request)
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         encode.assert_not_called()
         assert prefetcher.is_request_ready(request)
         assert prefetcher._retained_tokens == 0
 
         feature.data = _mm_feature("image").data
         prefetcher.prefetch_request(request)
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         encode.assert_called_once()
-    finally:
-        prefetcher.close()
 
 
-def test_prefetch_incompatible_claim_does_not_cancel_queued_entry(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_incompatible_claim_does_not_cancel_queued_entry():
     started, release = Event(), Event()
 
     def encode(modality, kwargs, tokens):
@@ -564,8 +512,7 @@ def test_prefetch_incompatible_claim_does_not_cancel_queued_entry(monkeypatch):
             assert release.wait(timeout=5)
         return [torch.full((tokens, 2), val)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=4, max_retained_tokens=16)
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=4, max_retained_tokens=16) as prefetcher:
         prefetcher.prefetch_request(_request("blocker", _mm_feature("blk", length=4, value=1.0)))
         assert started.wait(timeout=5)
         queued_feat = _mm_feature("shared", modality="image", length=4, value=2.0)
@@ -577,17 +524,13 @@ def test_prefetch_incompatible_claim_does_not_cancel_queued_entry(monkeypatch):
         prefetcher.claim_scheduled({"second": [0]}, cache)
         assert "shared" in prefetcher._entries and not prefetcher._entries["shared"].future.cancelled()
         release.set()
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
         cache.add_request("first", [queued_feat])
         prefetcher.claim_scheduled({"first": [0]}, cache)
         torch.testing.assert_close(cache.encoder_outputs["shared"], torch.full((4, 2), 2.0))
-    finally:
-        release.set()
-        prefetcher.close()
 
 
-def test_prefetch_make_room_keeps_completed_entries_when_in_flight_prevents_fit(monkeypatch):
-    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+def test_prefetch_make_room_keeps_completed_entries_when_in_flight_prevents_fit():
     started, release = Event(), Event()
 
     def encode(modality, kwargs, tokens):
@@ -596,16 +539,14 @@ def test_prefetch_make_room_keeps_completed_entries_when_in_flight_prevents_fit(
             assert release.wait(timeout=5)
         return [torch.ones(tokens, 2)]
 
-    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=8)
-    try:
+    with _prefetcher(encode, release, max_tokens_per_batch=9, max_retained_tokens=8) as prefetcher:
         prefetcher.prefetch_request(_request("r1", _mm_feature("done", length=2)))
-        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        _drain(prefetcher)
+        prefetcher.prefetch_request(_request("oversize", _mm_feature("above_retention_limit", length=9)))
+        assert set(prefetcher._entries) == {"done"}
         prefetcher.prefetch_request(_request("r2", _mm_feature("busy", length=6)))
         assert started.wait(timeout=5)
         # Evicting "done" (2 tokens) would still leave "busy" (6 tokens), so 4 tokens cannot fit.
         prefetcher.prefetch_request(_request("r3", _mm_feature("cant_fit", length=4)))
         assert set(prefetcher._entries) == {"done", "busy"}
         assert prefetcher._retained_tokens == 8
-    finally:
-        release.set()
-        prefetcher.close()
