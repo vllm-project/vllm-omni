@@ -52,7 +52,7 @@ from vllm_omni.model_executor.models.ming_tts.patch_emission import (
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
 from vllm_omni.utils.device_copy import index_to_device
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 from .config_ming3_tts import resolve_latent_chunk_sizes
 from .constants import KEY_DECODE_LIMIT_REACHED

@@ -822,6 +822,8 @@ class StageDeployConfig:
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
+    vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     vae_spatial_temporal_chunk_size: int | None = None
@@ -1770,21 +1772,42 @@ def validate_stage_runner_overrides(stage_id: int, overrides: Mapping[str, Any])
             )
 
 
-def resolve_stage_runner_args(deploy: DeployConfig, ps: StagePipelineConfig) -> dict[str, bool]:
+def resolve_stage_runner_args(
+    deploy: DeployConfig,
+    ps: StagePipelineConfig,
+    stage: StageDeployConfig | None = None,
+    *,
+    has_downstream_stages: bool = False,
+) -> dict[str, bool]:
     """Resolve the stage's runner and transport capabilities for both config projections."""
     if ps.unsupported_runner_reason:
         raise ValueError(f"stage {ps.stage_id} ({ps.model_stage}): {ps.unsupported_runner_reason}")
-    validate_native_mrv2_session(deploy, ps)
+    use_mrv2 = ps.execution_type is not StageExecutionType.DIFFUSION
+    streaming = use_mrv2 and resolve_stage_async_chunk(deploy, stage)
+    validate_native_mrv2_session(deploy, ps, streaming=streaming)
+    if (
+        use_mrv2
+        and not streaming
+        and not ps.supports_native_mrv2_data_plane
+        and (
+            (has_downstream_stages and ps.custom_process_next_stage_input_func)
+            or (bool(ps.input_sources) and ps.requires_full_payload_input)
+        )
+    ):
+        raise ValueError(
+            f"stage {ps.stage_id} ({ps.model_stage}): non-streaming worker connector transport "
+            "requires supports_native_mrv2_data_plane=True (or enable async_chunk: true)"
+        )
     return {
-        "use_v2_model_runner": ps.execution_type is not StageExecutionType.DIFFUSION,
-        "supports_native_mrv2_data_plane": ps.supports_native_mrv2_data_plane,
+        "use_v2_model_runner": use_mrv2,
+        "supports_native_mrv2_data_plane": streaming or ps.supports_native_mrv2_data_plane,
         "supports_resumable_speech": ps.supports_resumable_speech,
     }
 
 
-def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig) -> None:
+def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig, *, streaming: bool = False) -> None:
     """Reject session modes a downstream MRv2 native-data-plane stage lacks."""
-    if not ps.supports_native_mrv2_data_plane or not ps.input_sources:
+    if not (streaming or ps.supports_native_mrv2_data_plane) or not ps.input_sources:
         return
     if deploy.session_mode == "duplex" and ps.supports_duplex_mrv2:
         return
@@ -1921,18 +1944,16 @@ def _build_engine_args(
     # silently veto or force it per stage.
     if ds is not None:
         validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
-    engine_args.update(resolve_stage_runner_args(deploy, ps))
+    engine_args.update(
+        resolve_stage_runner_args(
+            deploy,
+            ps,
+            ds,
+            has_downstream_stages=bool(engine_args["has_downstream_stages"]),
+        )
+    )
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
     engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
-    if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
-        logger.warning(
-            "Stage %s (%s) uses Model Runner V2 without declaring "
-            "supports_native_mrv2_data_plane. It will use the legacy transport path; "
-            "MRV2 support for this pipeline has not been validated. "
-            "Validate its V2 hooks before deployment.",
-            ps.stage_id,
-            ps.model_arch or pipeline.model_arch or pipeline.model_type,
-        )
     if ps.omni_kv_config:
         engine_args["omni_kv_config"] = dict(ps.omni_kv_config)
     engine_args["requires_full_payload_input"] = ps.requires_full_payload_input

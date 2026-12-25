@@ -1,6 +1,5 @@
 # CUDA CI L3 (`advanced_model` e2e).
-# Uploaded by Upload Merge Pipeline: PR label `merge-test`, or post-merge on main
-# (both diff-aware via source_file_dependencies).
+# Uploaded after release-line pushes, filtered by source_file_dependencies.
 # L1 CPU Simple Test stays in test-ready.yml.
 #
 # Directory sweeps set `automatic_shard: true`. The uploader reads a per-step

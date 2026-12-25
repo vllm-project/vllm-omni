@@ -17,24 +17,23 @@ import torch
 from filelock import FileLock
 from vllm.logger import init_logger
 
+from ..utils import cuda_capability
+
 logger = init_logger(__name__)
 
 _SM90_MODULE: Any = None
 
 
-def _is_nvidia_cuda(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.version.cuda is not None and getattr(torch.version, "hip", None) is None
-
-
 def sm90_int8_supported(device: torch.device) -> bool:
     """Return True when the device is an NVIDIA SM90 CUDA GPU."""
-    return _is_nvidia_cuda(device) and torch.cuda.get_device_capability(device) == (9, 0)
+    return cuda_capability(device) == (9, 0)
 
 
 def fp8_linear_supported(device: torch.device) -> bool:
     """Return True on NVIDIA SM89+ CUDA GPUs and on ROCm gfx942 (MI300 series, e4m3fnuz)."""
-    if _is_nvidia_cuda(device):
-        return torch.cuda.get_device_capability(device) >= (8, 9)
+    capability = cuda_capability(device)
+    if capability is not None:
+        return capability >= (8, 9)
     from vllm_omni.platforms import current_omni_platform
 
     return (
