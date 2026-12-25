@@ -1866,10 +1866,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
             if stream_online_quant_to_cpu:
                 weights = self._stream_online_quant_weights_to_cpu(model, weights)
-            # closing(): if load_weights raises, the suspended staging generator
-            # (and its pinned pool) must not be kept alive by the traceback.
-            with contextlib.closing(weights) as all_weights:
-                loaded_weights = model.load_weights(all_weights)
+            try:
+                loaded_weights = model.load_weights(weights)
+            finally:
+                # If the wrapper is a generator (e.g. filter/quant stream),
+                # close it too so a suspended staging generator and its pinned
+                # pool are not kept alive by a traceback.
+                if weights is not reader and (close := getattr(weights, "close", None)):
+                    close()
         finally:
             if close := getattr(reader, "close", None):
                 close()

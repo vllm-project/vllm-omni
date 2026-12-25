@@ -1978,8 +1978,20 @@ def test_load_model_gives_the_loader_the_parent_prewarm_cache(monkeypatch):
         enable_layerwise_offload=False,
         diffusion_attention_schedule=None,
     )
+
+    class _DummyMemoryProfiler:
+        consumed_memory = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            del exc_type, exc, tb
+            return False
+
     monkeypatch.setattr(model_runner_module, "LoadConfig", _LoadConfig)
     monkeypatch.setattr(model_runner_module, "DiffusersPipelineLoader", _Loader)
+    monkeypatch.setattr(model_runner_module, "DeviceMemoryProfiler", _DummyMemoryProfiler)
 
     with pytest.raises(RuntimeError, match="stop after cache dir is wired"):
         DiffusionModelRunner.load_model(runner)

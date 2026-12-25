@@ -230,7 +230,11 @@ def test_refiner_load_forwards_pipeline_download_dir(monkeypatch):
     monkeypatch.setattr(loader_module, "DiffusersPipelineLoader", _FakeLoader)
     monkeypatch.setattr(sr_package, "Kandinsky6SRRefiner", _FakeRefiner)
 
-    pipeline = SimpleNamespace(od_config=SimpleNamespace(download_dir="/custom-hf-cache"))
+    class _Pipeline:
+        def __init__(self):
+            self.od_config = SimpleNamespace(download_dir="/custom-hf-cache")
+
+    pipeline = _Pipeline()
     super_resolution = module.Kandinsky6SuperResolution(pipeline)
     refiner = super_resolution._load_refiner("sr-model")
 
