@@ -76,7 +76,7 @@ RUN python3 tools/prepare_ci_telemetry.py --check-runtime && rm -rf /tmp/gradio-
 # cuDNN 9.24 causes the original Qwen-Image 2.1 pixel gate to fail under
 # Torch 2.14. Keep Torch's declared Python dependencies and load the verified
 # NVIDIA 9.25.1 wheel in a private target outside Python's import path.
-RUN uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
+RUN UV_OVERRIDE="" uv pip install --target /opt/vllm-omni-cudnn --no-deps --only-binary=:all: \
     --require-hashes -r requirements/cudnn-runtime.txt
 ENV LD_PRELOAD="/opt/vllm-omni-cudnn/nvidia/cudnn/lib/libcudnn.so.9 ${LD_PRELOAD:-}"
 ENV LD_LIBRARY_PATH="/opt/vllm-omni-cudnn/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-/usr/local/nvidia/lib:/usr/local/nvidia/lib64}"
