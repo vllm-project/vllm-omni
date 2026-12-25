@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -211,8 +212,10 @@ def test_pipeline_loads_native_adapter_without_distilled_schedule(
 
 
 @pytest.mark.parametrize("place", ["manifest.json", "ref2va/manifest.json", "fl2va/manifest.json"])
-@pytest.mark.parametrize("manifest", [b"{not json", b"\xff\xfe", b'{"model": "other"}'])
-def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path, transformer, manifest, place):
+@pytest.mark.parametrize("manifest", [b"{not json", b"\xff\xfe", b'{"model": "other"}', None])
+def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(
+    tmp_path, transformer, monkeypatch, manifest, place
+):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.models.minimax_h3.pika import read_startup_pika_spec
@@ -226,7 +229,16 @@ def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path,
         tmp_path / "adapter.safetensors",
     )
     (tmp_path / place).parent.mkdir(exist_ok=True)
-    (tmp_path / place).write_bytes(manifest)
+    (tmp_path / place).write_bytes(manifest or b'{"model": "pika-flex"}')
+    if manifest is None:
+        read_bytes = Path.read_bytes
+
+        def unreadable(self):
+            if self.name == "manifest.json":
+                raise PermissionError(13, "Permission denied", str(self))
+            return read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable)
     assert read_startup_pika_spec(str(tmp_path)) is None
     config = OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline", lora_path=str(tmp_path), step_execution=True)
     assert get_diffusion_pre_process_func(config) is None

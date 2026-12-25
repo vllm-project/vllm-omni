@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import regex as re
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.sampler import RenoiseNoiseSource
 from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
@@ -32,6 +33,8 @@ from .packed_tokens import minimax_h3_patchify_video_latent
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+logger = init_logger(__name__)
 
 PIKA_BASE_REPO = "MiniMaxAI/MiniMax-H3"
 PIKA_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
@@ -220,12 +223,14 @@ def _require(manifest: Mapping[str, object], key: str, expected: object) -> None
 def read_pika_spec(path: str | Path) -> PikaSpec | None:
     """Return the spec of the Pika H3 Flex adapter at ``path``, or ``None`` when no Pika manifest claims it.
 
-    ``path`` is the ``ref2va/`` or ``fl2va/`` adapter directory or its ``adapter.safetensors``; a sibling
-    ``manifest.json`` whose ``model`` is not ``pika-flex``, or one removed before it is read, returns ``None``.
-    Raises ``ValueError`` for a repository root whose ``ref2va/`` or ``fl2va/`` manifest names ``pika-flex``, a
-    manifest next to ``adapter.safetensors`` that cannot be read or names ``pika-flex`` but does not parse, a field
-    that differs from the release contract, a malformed digest, a path other than the sibling
-    ``adapter.safetensors``, or missing weights. The weights' hash is checked when they load, not here.
+    Only the ``ref2va/`` or ``fl2va/`` adapter directory or its ``adapter.safetensors`` can be a Pika adapter; any
+    other weights file is not, whatever its sibling ``manifest.json`` says. That manifest claims the adapter when
+    its ``model`` is ``pika-flex`` (in its raw bytes when it does not parse). One that is missing, removed before it
+    is read or names another model returns ``None``, and so does one that cannot be read, with a warning: the
+    weights then load as a plain LoRA. Raises ``ValueError`` for a repository root whose ``ref2va/`` or ``fl2va/``
+    manifest names ``pika-flex`` and, once a manifest claims the adapter, for one that does not parse next to
+    ``adapter.safetensors``, a field that differs from the release contract, a malformed digest or missing weights.
+    The weights' hash is checked when they load, not here.
     """
     path = Path(path)
     root = path if path.is_dir() else path.parent
@@ -235,13 +240,17 @@ def read_pika_spec(path: str | Path) -> PikaSpec | None:
             raise ValueError("Select the Pika ref2va/ (or fl2va/) adapter directory, not the repository root")
         return None
     weights = root / "adapter.safetensors"
+    if not path.is_dir() and path != weights:
+        return None
     try:
         raw = manifest_path.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as exc:
         if weights.is_file():
-            raise ValueError(f"Cannot read manifest.json next to adapter.safetensors: {manifest_path}: {exc}") from exc
+            logger.warning(
+                "Cannot read %s (%s); %s loads as a plain LoRA, not as Pika H3 Flex", manifest_path, exc, path
+            )
         return None
     try:
         manifest = json.loads(raw.decode("utf-8"))
@@ -275,8 +284,6 @@ def read_pika_spec(path: str | Path) -> PikaSpec | None:
     digest = manifest.get("sha256", "")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise ValueError("Pika manifest must include a lowercase hex SHA-256 digest")
-    if not path.is_dir() and path != weights:
-        raise ValueError("A Pika manifest applies only to its sibling adapter.safetensors")
     if not weights.is_file():
         raise ValueError(f"Pika adapter weights not found: {weights}")
     return PikaSpec(

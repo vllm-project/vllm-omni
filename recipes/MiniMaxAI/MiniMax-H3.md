@@ -1904,7 +1904,8 @@ vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb65
 ```
 
 - The manifest and the adapter's SHA-256 are checked at startup. The adapter is the server's fixed dynamic LoRA at
-  scale 1, so requests carry no `lora` field.
+  scale 1, so requests carry no `lora` field. An `adapter.safetensors` whose `manifest.json` cannot be read loads
+  as a plain LoRA, with a warning.
 - Each request runs six transformer forwards on the release's knots `1000/750/500/250/100/40/0`, shifted by 12
   (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and

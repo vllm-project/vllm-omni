@@ -22,6 +22,7 @@ from safetensors.torch import save_file
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import lora as lora_module
+from vllm_omni.diffusion.models.minimax_h3 import pika as pika_module
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 from vllm_omni.diffusion.models.minimax_h3.lora import load_pika_h3_lora
@@ -825,7 +826,7 @@ def test_pika_logs_its_release_contract_at_startup_load_and_bind(tmp_path, monke
     ]
 
 
-def test_pika_unreadable_pika_manifest_is_an_error_and_an_unrelated_one_is_not(tmp_path, monkeypatch):
+def test_an_unparsable_pika_manifest_is_an_error_and_an_unreadable_or_unrelated_one_is_not(tmp_path, monkeypatch):
     _artifact(tmp_path)
     manifest_path = tmp_path / "manifest.json"
     manifest = manifest_path.read_text()
@@ -841,8 +842,13 @@ def test_pika_unreadable_pika_manifest_is_an_error_and_an_unrelated_one_is_not(t
         raise PermissionError(13, "Permission denied", str(self))
 
     monkeypatch.setattr(type(manifest_path), "read_bytes", unreadable)
-    with pytest.raises(ValueError, match="Cannot read manifest.json next to adapter.safetensors"):
-        read_pika_spec(tmp_path)
+    warnings = []
+    monkeypatch.setattr(pika_module.logger, "warning", lambda message, *args: warnings.append(message % args))
+    assert read_pika_spec(tmp_path) is None
+    assert warnings == [
+        f"Cannot read {manifest_path} ([Errno 13] Permission denied: '{manifest_path}'); "
+        f"{tmp_path} loads as a plain LoRA, not as Pika H3 Flex"
+    ]
 
     def removed(self):
         raise FileNotFoundError(2, "No such file or directory", str(self))
@@ -860,8 +866,7 @@ def test_pika_unreadable_pika_manifest_is_an_error_and_an_unrelated_one_is_not(t
 def test_pika_manifest_applies_only_to_its_sibling_adapter(tmp_path):
     _artifact(tmp_path)
     save_file({"x": torch.ones(1)}, str(tmp_path / "other.safetensors"))
-    with pytest.raises(ValueError, match="only to its sibling adapter.safetensors"):
-        read_pika_spec(tmp_path / "other.safetensors")
+    assert read_pika_spec(tmp_path / "other.safetensors") is None
     (tmp_path / "adapter.safetensors").unlink()
     with pytest.raises(ValueError, match="weights not found"):
         read_pika_spec(tmp_path)
