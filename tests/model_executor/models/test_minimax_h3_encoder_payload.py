@@ -4,7 +4,7 @@
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock, call
 
 import pytest
 import torch
@@ -306,25 +306,21 @@ def test_video_leader_policy_skips_nonleader(monkeypatch, tmp_path) -> None:
     )
 
 
-def test_encoder_runs_video_and_audio_components_on_ar_model() -> None:
+@pytest.mark.parametrize("offload_vae", [False, True])
+def test_encoder_runs_video_and_audio_components_on_ar_model(offload_vae: bool) -> None:
     from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
 
-    class VideoVAE:
-        def encode_image(self, _image):
-            return torch.ones(1, 96)
-
-        def encode_video(self, _frames):
-            return torch.full((1, 96), 2.0), (1, 2, 2)
-
-    class AudioVAE:
-        def encode_waveform(self, waveform, _sample_rate):
-            return torch.ones(160, 32), waveform.shape[-1] // 800
+    vaes = Mock()
+    vaes.video.encode_image.return_value = torch.ones(1, 96)
+    vaes.video.encode_video.return_value = torch.full((1, 96), 2.0), (1, 2, 2)
+    vaes.audio.encode_waveform.side_effect = lambda waveform, _: (torch.ones(160, 32), waveform.shape[-1] // 800)
 
     model = MiniMaxH3Encoder.__new__(MiniMaxH3Encoder)
     torch.nn.Module.__init__(model)
     model._component_leader = True
-    model.video_vae = VideoVAE()
-    model.audio_vae = AudioVAE()
+    model._offload_vae = offload_vae
+    model.video_vae = vaes.video
+    model.audio_vae = vaes.audio
     media = MiniMaxH3EncoderMediaInput(
         task="ref2va",
         height=32,
@@ -339,6 +335,22 @@ def test_encoder_runs_video_and_audio_components_on_ar_model() -> None:
 
     conditioning = model._encode_media(media)
 
+    if offload_vae:
+        assert vaes.mock_calls == [
+            call.video.load_to_device(),
+            call.video.encode_image(ANY),
+            call.video.encode_video(ANY),
+            call.video.offload_to_cpu(),
+            call.audio.load_to_device(),
+            call.audio.encode_waveform(ANY, 32_000),
+            call.audio.offload_to_cpu(),
+        ]
+    else:
+        assert vaes.mock_calls == [
+            call.video.encode_image(ANY),
+            call.video.encode_video(ANY),
+            call.audio.encode_waveform(ANY, 32_000),
+        ]
     assert conditioning is not None
     assert conditioning.visual_condition_shapes == ((1, 2, 2), (1, 2, 2))
     assert conditioning.audio_condition_lengths == (80,)
