@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -13,11 +14,13 @@ import torch.distributed as dist
 from torch import nn
 
 from vllm_omni.diffusion.distributed import mh_moe_head_groups as mhg
-from vllm_omni.diffusion.hooks.base import ModelHook
+from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     Magi2MultiHeadMoE,
     Magi2MultiHeadMoEConfig,
 )
+from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
+from vllm_omni.diffusion.offloader.layerwise_backend import LayerwiseOffloadHook
 from vllm_omni.diffusion.offloader.tensor_utils import set_tensor_storage
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -436,7 +439,7 @@ def test_scheduler_binds_and_restores_shard_references(monkeypatch: pytest.Monke
     shard_ptrs = {name: mhg._resolve_parameter(moe, name).data_ptr() for name in mhg.SHARDED_MOE_PARAMETER_NAMES}
 
     scheduler.issue_gather(moe)
-    slot = scheduler.slot
+    slot = scheduler.slot_for(moe)
     assert slot.state == "ready"
     assert scheduler_env.events[-1].recorded_stream is scheduler_env.comm_stream
 
@@ -445,7 +448,7 @@ def test_scheduler_binds_and_restores_shard_references(monkeypatch: pytest.Monke
     slot_ptrs = {buffer.data_ptr() for buffer in slot.buffers.values()}
     for name in mhg.SHARDED_MOE_PARAMETER_NAMES:
         assert mhg._resolve_parameter(moe, name).data_ptr() in slot_ptrs
-    original_gate = scheduler._current_refs["gate"]
+    original_gate = slot.refs["gate"]
     assert torch.equal(moe.gate.data, original_gate.repeat(2, 1))
 
     scheduler.restore_weights(moe)
@@ -475,11 +478,10 @@ def test_scheduler_self_heals_after_aborted_forward(monkeypatch: pytest.MonkeyPa
     scheduler = _make_scheduler(monkeypatch)
     moe = _FakeMoE(rows=2, head_dim=2, expert_dim=3)
     scheduler.install(_FakeModel([True], rows=2, head_dim=2, expert_dim=3))
-    slot = scheduler.slot
     shard_ptrs = {name: mhg._resolve_parameter(moe, name).data_ptr() for name in mhg.SHARDED_MOE_PARAMETER_NAMES}
 
     scheduler.issue_gather(moe)
-    slot = scheduler.slot
+    slot = scheduler.slot_for(moe)
     scheduler.bind_weights(moe)
     assert slot.state == "in_use"
 
@@ -503,7 +505,7 @@ def test_hooked_forward_round_trips_tokens(monkeypatch: pytest.MonkeyPatch, sche
     hidden = torch.randn(5, 4 * 2)
     output = model(hidden)
     assert output.shape == hidden.shape
-    assert scheduler.slot.state == "free"
+    assert all(scheduler.slot_for(moe) is None for moe in scheduler._moe_modules), "every slot is free"
     for moe in scheduler._moe_modules:
         for name in mhg.SHARDED_MOE_PARAMETER_NAMES:
             assert mhg._resolve_parameter(moe, name).shape[0] == 2
@@ -585,6 +587,339 @@ def test_meta_constructed_moe_registers_head_group_slice() -> None:
         mhg._moe_ep_group = None
 
 
-def test_gather_hook_names_sort_after_offload_hooks() -> None:
-    assert mhg._HOOK_NAME_LAYER > "distributed_layerwise_offload"
-    assert mhg._HOOK_NAME_MOE > "distributed_layerwise_offload"
+@pytest.mark.parametrize("offload_hook_name", ["distributed_layerwise_offload", "layerwise_offload"])
+def test_gather_hook_names_sort_after_offload_hooks(offload_hook_name: str) -> None:
+    assert mhg._HOOK_NAME_LAYER > offload_hook_name
+    assert mhg._HOOK_NAME_MOE > offload_hook_name
+
+
+def _make_overlap_scheduler(overlap_layers: int = 1) -> mhg.GatherScheduler:
+    layout = mhg.resolve_layout(4, 2, 4, 2)
+    return mhg.GatherScheduler(
+        layout,
+        mhg.HeadGroupProcesses(gather_group=SimpleNamespace(), exchange_group=SimpleNamespace()),
+        overlap_layers=overlap_layers,
+    )
+
+
+def _blocks_with_layer_hook(model: nn.Module) -> list[int]:
+    hooked: list[int] = []
+    for index, block in enumerate(model.blocks):
+        registry = getattr(block, "_hook_registry", None)
+        if registry is not None and mhg._HOOK_NAME_LAYER in registry._hooks:
+            hooked.append(index)
+    return hooked
+
+
+def _layer_hook_for(scheduler: mhg.GatherScheduler, block: nn.Module) -> Any:
+    return next(hook for hook in scheduler._layer_hooks if hook.block is block)
+
+
+def _shard_ptrs(moe: nn.Module) -> dict[str, int]:
+    return {name: mhg._resolve_parameter(moe, name).data_ptr() for name in mhg.SHARDED_MOE_PARAMETER_NAMES}
+
+
+@pytest.mark.parametrize("overlap_layers", [2, -1, True, "1", 1.0])
+def test_scheduler_rejects_unsupported_overlap_layers(overlap_layers) -> None:
+    layout = mhg.resolve_layout(4, 2, 4, 2)
+    processes = mhg.HeadGroupProcesses(gather_group=SimpleNamespace(), exchange_group=SimpleNamespace())
+    with pytest.raises(ValueError, match="mh_moe_prefetch_overlap_layers must be one of"):
+        mhg.GatherScheduler(layout, processes, overlap_layers=overlap_layers)
+
+
+@pytest.mark.parametrize(
+    "block_specs,overlap_layers,expected",
+    [
+        ([False, True, True, False, False, True], 0, [1, 2, 5]),
+        ([False, True, True, False, False, True], 1, [0, 1, 2, 4, 5]),
+        ([True, False], 0, [0]),
+        ([True, False], 1, [0, 1]),
+    ],
+)
+def test_install_places_layer_hooks_by_overlap_mode(scheduler_env, block_specs, overlap_layers, expected) -> None:
+    scheduler = _make_overlap_scheduler(overlap_layers)
+    model = _FakeModel(block_specs, rows=2, head_dim=2, expert_dim=3)
+    installed = scheduler.install(model)
+
+    assert _blocks_with_layer_hook(model) == expected
+    assert len(scheduler._layer_hooks) == len(expected)
+    if overlap_layers == 1:
+        assert scheduler._layer_hooks[-1].next_block is model.blocks[0]
+
+    scheduler.remove(installed)
+    assert _blocks_with_layer_hook(model) == []
+    for _, moe in installed:
+        assert mhg._HOOK_NAME_MOE not in moe._hook_registry._hooks
+
+
+def test_overlap_zero_keeps_a_single_slot(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(0)
+    model = _FakeModel([True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    first, second = scheduler._moe_modules
+
+    scheduler.before_layer(_layer_hook_for(scheduler, model.blocks[0]))
+
+    assert scheduler.slot_for(first).state == "ready"
+    assert scheduler.slot_for(second) is None
+    assert scheduler._acquire_slot(second) is None
+    assert len(scheduler._slots) == 1
+
+
+def test_overlap_one_issues_next_gather_into_second_slot(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([True, True, False], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    first, second = scheduler._moe_modules
+
+    scheduler.before_layer(_layer_hook_for(scheduler, model.blocks[0]))
+
+    own, ahead = scheduler.slot_for(first), scheduler.slot_for(second)
+    assert own is not None and ahead is not None and own is not ahead
+    assert own.state == "ready" and ahead.state == "ready"
+    assert len(scheduler._slots) == 2
+    assert scheduler._acquire_slot(first) is None, "both slots busy: no third one is allocated"
+    assert scheduler_env.comm_stream.waited_events == [], "shard already on device: nothing to wait for"
+    issued_event = ahead.done_event
+
+    scheduler.bind_weights(first)
+    scheduler.restore_weights(first)
+    assert own.state == "free"
+
+    scheduler.before_layer(_layer_hook_for(scheduler, model.blocks[1]))
+    assert scheduler.slot_for(second) is ahead
+    assert ahead.done_event is issued_event
+    assert len(scheduler._slots) == 2
+
+
+def test_bind_weights_gathers_when_nothing_was_issued(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    moe = _FakeMoE(rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(_FakeModel([True], rows=2, head_dim=2, expert_dim=3))
+
+    scheduler.bind_weights(moe)
+
+    slot = scheduler.slot_for(moe)
+    assert slot is not None and slot.state == "in_use"
+    assert scheduler_env.main_stream.waited_events[-1] is slot.done_event
+    scheduler.restore_weights(moe)
+    assert slot.state == "free"
+
+
+def test_overlap_one_recovers_slot_left_in_use(scheduler_env, caplog) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    first, second = scheduler._moe_modules
+    first_shards = _shard_ptrs(first)
+    scheduler.before_layer(_layer_hook_for(scheduler, model.blocks[0]))
+    scheduler.bind_weights(first)
+
+    with caplog.at_level(logging.WARNING):
+        scheduler.bind_weights(first)
+
+    slot = scheduler.slot_for(first)
+    assert slot is not None and slot.state == "in_use"
+    assert any("aborted forward" in record.message for record in caplog.records)
+    assert set(_shard_ptrs(first).values()) == {buffer.data_ptr() for buffer in slot.buffers.values()}
+    assert scheduler.slot_for(second).state == "ready", "the other slot is untouched"
+
+    scheduler.restore_weights(first)
+    assert _shard_ptrs(first) == first_shards
+
+
+def test_slots_restore_their_own_shard_references(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    first, second = scheduler._moe_modules
+    first_shards, second_shards = _shard_ptrs(first), _shard_ptrs(second)
+    scheduler.before_layer(_layer_hook_for(scheduler, model.blocks[0]))
+    scheduler.bind_weights(first)
+    scheduler.bind_weights(second)
+    assert scheduler.slot_for(first).state == "in_use"
+    assert scheduler.slot_for(second).state == "in_use"
+
+    scheduler.restore_weights(second)
+
+    assert _shard_ptrs(second) == second_shards
+    first_slot = scheduler.slot_for(first)
+    assert first_slot is not None and first_slot.state == "in_use"
+    assert set(_shard_ptrs(first).values()) == {buffer.data_ptr() for buffer in first_slot.buffers.values()}
+    scheduler.restore_weights(first)
+    assert _shard_ptrs(first) == first_shards
+
+
+class _FakePrefetchHook(ModelHook):
+    """Stands in for a hook that prefetches the weights of ``next_block``; only what the interface reads."""
+
+    def __init__(self, next_block: nn.Module | None, ready_event: object) -> None:
+        self.next_block = next_block
+        self._ready_event = ready_event
+
+    def prefetch_ready_event(self) -> object:
+        return self._ready_event
+
+
+def _register_prefetch_hook(block: nn.Module, hook: ModelHook) -> None:
+    HookRegistry.get_or_create(block).register_hook("fake_weight_prefetch", hook)
+
+
+def test_shard_ready_event_waits_for_any_hook_prefetching_next_block(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    current, following, target = model.blocks[1], model.blocks[2], scheduler._moe_modules[1]
+    event = object()
+    _register_prefetch_hook(current, _FakePrefetchHook(next_block=following, ready_event=event))
+
+    assert scheduler._shard_ready_event(current, following, target) is event
+
+    scheduler.before_layer(_layer_hook_for(scheduler, current))
+    assert scheduler_env.comm_stream.waited_events == [event], "the comm stream waits for the prefetch first"
+    assert scheduler.slot_for(target).state == "ready"
+
+
+def test_overlap_one_waits_for_the_layerwise_offload_hook(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    current, following, target = model.blocks[1], model.blocks[2], scheduler._moe_modules[1]
+    offload_hook = LayerwiseOffloadHook(
+        next_block=following,
+        device=torch.device("cpu"),
+        stream=_FakeStream(),
+        pin_memory=False,
+    )
+    HookRegistry.get_or_create(current).register_hook(LayerwiseOffloadHook._HOOK_NAME, offload_hook)
+    offload_hook.pre_forward(current)
+
+    assert scheduler._shard_ready_event(current, following, target) is offload_hook.prefetch_ready_event()
+
+    scheduler.before_layer(_layer_hook_for(scheduler, current))
+    assert scheduler_env.comm_stream.waited_events == [offload_hook.prefetch_ready_event()]
+    assert scheduler.slot_for(target).state == "ready"
+
+
+def test_overlap_one_waits_for_the_distributed_layerwise_offload_hook(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    current, following, target = model.blocks[1], model.blocks[2], scheduler._moe_modules[1]
+    offload_hook = DistributedLayerwiseOffloadHook(
+        next_block=following,
+        device=torch.device("cpu"),
+        dp_group=None,
+        dp_size=1,
+        rank=0,
+        pin_memory=False,
+    )
+    HookRegistry.get_or_create(current).register_hook(DistributedLayerwiseOffloadHook._HOOK_NAME, offload_hook)
+    offload_hook.pre_forward(current)
+
+    assert scheduler._shard_ready_event(current, following, target) is offload_hook.prefetch_ready_event()
+
+    scheduler.before_layer(_layer_hook_for(scheduler, current))
+    assert scheduler_env.comm_stream.waited_events == [offload_hook.prefetch_ready_event()]
+    assert scheduler.slot_for(target).state == "ready"
+
+
+def test_shard_ready_event_gathers_when_nothing_prefetches_next_block(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+
+    assert scheduler._shard_ready_event(model.blocks[1], model.blocks[2], scheduler._moe_modules[1]) is None
+
+
+def test_shard_ready_event_ignores_prefetch_of_another_block(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    model = _FakeModel([False, True, True, False], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    current, following, target = model.blocks[1], model.blocks[2], scheduler._moe_modules[1]
+    _register_prefetch_hook(current, _FakePrefetchHook(next_block=model.blocks[3], ready_event=object()))
+
+    assert scheduler._shard_ready_event(current, following, target) is None
+
+
+def test_shard_ready_event_defers_while_prefetch_has_not_started(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    with torch.device("meta"):
+        model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+    current, following, target = model.blocks[1], model.blocks[2], scheduler._moe_modules[1]
+    _register_prefetch_hook(current, _FakePrefetchHook(next_block=following, ready_event=None))
+
+    assert scheduler._shard_ready_event(current, following, target) is mhg._DEFER
+
+    scheduler.before_layer(_layer_hook_for(scheduler, current))
+    assert scheduler.slot_for(target) is None, "gathered later, at the target block's own start"
+    assert len(scheduler._slots) == 1
+
+
+def test_shard_ready_event_defers_when_shard_is_not_on_device(scheduler_env) -> None:
+    scheduler = _make_overlap_scheduler(1)
+    with torch.device("meta"):
+        model = _FakeModel([False, True, True], rows=2, head_dim=2, expert_dim=3)
+    scheduler.install(model)
+
+    assert scheduler._shard_ready_event(model.blocks[1], model.blocks[2], scheduler._moe_modules[1]) is mhg._DEFER
+
+
+def test_hooked_forward_matches_across_overlap_modes(monkeypatch: pytest.MonkeyPatch, scheduler_env) -> None:
+    gathers: list[int] = []
+    gate_ptrs_during_forward: list[int] = []
+
+    def counting_all_gather_into_tensor(output: torch.Tensor, shard: torch.Tensor, group=None) -> None:
+        gathers.append(shard.data_ptr())
+        cards = output.shape[0] // shard.shape[0]
+        output.view(cards, *shard.shape).copy_(shard.unsqueeze(0))
+
+    def recording_forward(self: _FakeMoE, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate_ptrs_during_forward.append(self.gate.data_ptr())
+        return hidden_states
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", counting_all_gather_into_tensor)
+    monkeypatch.setattr(_FakeMoE, "forward", recording_forward)
+
+    hidden = torch.randn(5, 4 * 2)
+    template = _FakeModel([False, True, True, False, True], rows=2, head_dim=2, expert_dim=3)
+    outputs, slot_counts, gather_counts = [], [], []
+    for overlap_layers in (0, 1):
+        scheduler = _make_overlap_scheduler(overlap_layers)
+        model = copy.deepcopy(template)
+        scheduler.install(model)
+        shard_ptrs = {ptr for moe in scheduler._moe_modules for ptr in _shard_ptrs(moe).values()}
+        gathers.clear()
+        gate_ptrs_during_forward.clear()
+
+        outputs.append(model(hidden))
+
+        slot_ptrs = {buffer.data_ptr() for slot in scheduler._slots for buffer in slot.buffers.values()}
+        assert len(gate_ptrs_during_forward) == 3
+        assert set(gate_ptrs_during_forward) <= slot_ptrs
+        assert not set(gate_ptrs_during_forward) & shard_ptrs
+        assert len(gathers) == 3 * len(mhg.SHARDED_MOE_PARAMETER_NAMES)
+        assert all(slot.state == "free" for slot in scheduler._slots)
+        for moe in scheduler._moe_modules:
+            assert mhg._resolve_parameter(moe, "gate").shape[0] == 2
+        slot_counts.append(len(scheduler._slots))
+        gather_counts.append(len(gathers))
+
+    assert torch.equal(outputs[0], outputs[1])
+    assert slot_counts == [1, 2]
+    assert gather_counts == [18, 18]
+
+
+def test_enable_cross_card_experts_reads_overlap_layers(monkeypatch: pytest.MonkeyPatch, scheduler_env) -> None:
+    monkeypatch.setattr(mhg, "_head_group_layout", mhg.resolve_layout(4, 2, 4, 2))
+    monkeypatch.setattr(mhg, "_head_group_processes", mhg.HeadGroupProcesses(SimpleNamespace(), SimpleNamespace()))
+
+    def hooked_blocks(od_config: SimpleNamespace) -> list[int]:
+        model = _FakeModel([False, True], rows=2, head_dim=2, expert_dim=3)
+        mhg.enable_cross_card_experts(od_config, model)
+        return _blocks_with_layer_hook(model)
+
+    assert hooked_blocks(SimpleNamespace(mh_moe_num_head_groups=2, mh_moe_prefetch_overlap_layers=1)) == [0, 1]
+    assert hooked_blocks(SimpleNamespace(mh_moe_num_head_groups=2)) == [1], "option absent: overlap 0"
+    assert hooked_blocks(SimpleNamespace(mh_moe_num_head_groups=0, mh_moe_prefetch_overlap_layers=1)) == []
