@@ -22,13 +22,15 @@ from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.events import AudioDelta, OutputAudioCleared, SessionClosed, SessionCreated
 from vllm_omni.engine.duplex.messages import DuplexControlResultMessage, DuplexSessionError, DuplexSessionEventMessage
 from vllm_omni.engine.duplex.process_engine import (
+    _EVENT_TYPES,
     _QUEUE_BYTES,
     ProcessDuplexEngineClient,
     ProcessDuplexStageMetadata,
     _DuplexProcessWorker,
     _MessageSocket,
 )
-from vllm_omni.protocol.duplex.events import InputProcessed
+from vllm_omni.protocol.duplex import events as protocol_events
+from vllm_omni.protocol.duplex.events import InputProcessed, InputUnitDone
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 SPAWN_INIT_TIMEOUT_S = 180
@@ -83,6 +85,16 @@ class FakeEngine:
                     audio_end_ms=1000,
                     unit_end_ms=1000,
                     units=({"end_ms": 1000, "decision": "listen"},),
+                )
+            )
+        elif isinstance(command, AppendAudio) and command.event_id == "receipted-frame":
+            buffer.put(
+                InputUnitDone(
+                    session_id=session_id,
+                    audio_end_us=0,
+                    decision="listen",
+                    modality="vision",
+                    request_event_id=command.event_id,
                 )
             )
         elif isinstance(command, AppendAudio):
@@ -326,6 +338,41 @@ def test_spawned_client_delivers_input_processed_event():
             assert ack.trigger == AppendAudio.wire_type
             assert ack.audio_end_ms == ack.unit_end_ms == 1000
             assert ack.units == ({"end_ms": 1000, "decision": "listen"},)
+            await client.check_health_async()
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_process_event_table_covers_every_wire_event():
+    event_classes: list[type[protocol_events.DuplexEvent]] = [
+        value
+        for value in vars(protocol_events).values()
+        if isinstance(value, type) and issubclass(value, protocol_events.DuplexEvent)
+    ]
+    wire_events = {cls for cls in event_classes if cls.wire_type}
+    assert wire_events - set(_EVENT_TYPES.values()) == set()
+
+
+def test_spawned_client_delivers_unit_receipt_event():
+    async def run():
+        client = make_client()
+        buffer = DuplexOutputBuffer(max_bytes=1024, max_events=8)
+        try:
+            await client.open_session_async("s", DuplexSessionConfig(), output_buffer=buffer)
+            assert isinstance(await asyncio.wait_for(buffer.get(), 5), SessionCreated)
+            frame = AppendAudio(audio=b"", video_frames=("frame",), event_id="receipted-frame")
+            await client.submit_command_async("s", frame)
+
+            receipt = await asyncio.wait_for(buffer.get(), 5)
+            assert isinstance(receipt, InputUnitDone)
+            assert (receipt.audio_end_us, receipt.decision, receipt.modality, receipt.request_event_id) == (
+                0,
+                "listen",
+                "vision",
+                "receipted-frame",
+            )
             await client.check_health_async()
         finally:
             await client.aclose()
