@@ -23,7 +23,9 @@ def _require_cuda():
 
 
 def _ttirs(jit_fn):
-    return [ck.asm["ttir"] for cache in jit_fn.device_caches.values() for ck in cache[0].values()]
+    ttirs = [ck.asm["ttir"] for cache in jit_fn.device_caches.values() for ck in cache[0].values()]
+    assert ttirs, f"no compiled Triton kernel found for {jit_fn}"
+    return ttirs
 
 
 def _assert_no_32bit_offset_mul(ir, allow=()):
@@ -89,23 +91,44 @@ def test_situ_and_rotate_parity_and_width():
         _assert_no_32bit_offset_mul(ir)
 
 
-def test_rms_and_qk_norm_rope_width(monkeypatch):
+@pytest.mark.parametrize(
+    "dim,kernel_name,allow",
+    [
+        # _rms_full_kernel computes `offset = base + chunk * 128 + lane * 4`;
+        # `lane * 4` is a lane-local constant product (lane < 32, so <= 124)
+        # independent of program_id, while the pointer base is int64.
+        (128, "_rms_full_kernel", ("tensor<1x32xi32>",)),
+        (1024, "_rms_tail_kernel", ()),
+    ],
+)
+def test_rms_norm_parity_and_width(monkeypatch, dim, kernel_name, allow):
     _require_cuda()
     from vllm_omni.diffusion.models.mossimage import ops
 
     monkeypatch.setattr(ops, "_MATCHED_REDUCTION", True)
-    B, S, H, D = 2, 16, 4, 128
+    B, S = 2, 16
     torch.manual_seed(0)
-    x = torch.randn(B, S, 1024, dtype=torch.bfloat16, device="cuda")
-    w = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(B, S, dim, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(dim, dtype=torch.bfloat16, device="cuda")
     with torch.no_grad():
         out = ops.try_rms_norm(x, w)
     assert out is not None
     xf = x.float()
     ref = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16) * w
     torch.testing.assert_close(out.float(), ref.float(), atol=0.05, rtol=0.02)
-    for ir in _ttirs(ops._rms_full_kernel):
-        _assert_no_32bit_offset_mul(ir)
+    # _ttirs asserts the expected kernel actually compiled (no empty-pass), so
+    # D=128 inspects _rms_full_kernel and D=1024 inspects _rms_tail_kernel.
+    for ir in _ttirs(getattr(ops, kernel_name)):
+        _assert_no_32bit_offset_mul(ir, allow=allow)
+
+
+def test_qk_norm_rope_parity_and_width(monkeypatch):
+    _require_cuda()
+    from vllm_omni.diffusion.models.mossimage import ops
+
+    monkeypatch.setattr(ops, "_MATCHED_REDUCTION", True)
+    B, S, H, D = 2, 16, 4, 128
+    torch.manual_seed(0)
 
     q = torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda")
     k = torch.randn_like(q)
