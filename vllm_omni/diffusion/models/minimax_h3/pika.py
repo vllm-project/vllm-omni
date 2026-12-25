@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from Pika-Labs/Pika-H3-Flex f961d7e (Apache-2.0), Copyright © 2026 Mellis, Inc.
+"""Pika H3 Flex six-step adapter contract for MiniMax-H3 Ref2VA serving.
+
+:func:`read_pika_spec` and :func:`read_startup_pika_spec` recognise and validate an adapter directory by its
+``manifest.json``, :func:`verify_pika_weights` checks its SHA-256 and :func:`mismatched_base_revision` compares the
+served base checkpoint with the pinned one. :class:`PikaSpec` holds the request checks and the fixed six-step
+schedule (:func:`pika_sigmas`), :func:`pika_tier` and :func:`pika_reference_sizing` size references by the release
+tiers, and :class:`PikaNoise` supplies the seeded initial, condition-augmentation and re-noise draws. Factor loading
+lives in ``lora.load_pika_h3_lora``, the sampler in ``vllm_omni.diffusion.sampler.sample_renoise`` and the
+server-mode checks in the pipeline.
+"""
 
 from __future__ import annotations
 
@@ -48,29 +58,44 @@ PIKA_TIERS = (
 
 
 def pika_sigmas(shift: float) -> list[float]:
+    """Return the seven release knots ``s = knot / 1000`` shifted by ``shift``, from 1.0 down to 0.0.
+
+    The shift ``shift * s / (1 + (shift - 1) * s)`` is computed in float64 and each sigma rounded to a float32 value.
+    """
     base = torch.tensor(PIKA_KNOTS, dtype=torch.float64) / 1000
     return (shift * base / (1 + (shift - 1) * base)).float().tolist()
 
 
 def pika_reference_short_edge(height: int, width: int) -> int:
+    """Return the image-reference short edge for a canvas: 1024 up to a 544-pixel short side, 2048 above."""
     return 1024 if min(height, width) <= 544 else 2048
 
 
 def pika_tier(height: int, width: int) -> tuple[int, int]:
+    """Return the smallest ``(short_edge, max_pixels)`` tier covering the canvas short side, else the largest."""
     return next((tier for tier in PIKA_TIERS if tier[0] >= min(height, width)), PIKA_TIERS[-1])
 
 
 def pika_reference_sizing(height: int, width: int) -> tuple[int, tuple[int, int]]:
+    """Return ``(image short edge, video tier)`` for a canvas, the sizing ``prepare_encoder_inputs`` takes."""
     return pika_reference_short_edge(height, width), pika_tier(height, width)
 
 
 def describe_pika_sigmas() -> str:
+    """Format the video and audio sigma schedules to eight decimals for the startup log."""
     video, audio = pika_sigmas(PIKA_VIDEO_SHIFT), pika_sigmas(PIKA_AUDIO_SHIFT)
     return "video=" + ",".join(f"{s:.8f}" for s in video) + " audio=" + ",".join(f"{s:.8f}" for s in audio)
 
 
 @dataclass(frozen=True)
 class PikaSpec:
+    """A validated Pika H3 Flex adapter manifest and its ``adapter.safetensors`` path (frozen).
+
+    ``sha256`` is the manifest's digest of ``weights_path``; it is checked when the weights load
+    (:func:`verify_pika_weights`). The sampling contract (the knots, the shifts and ``denoise_steps`` = 6
+    transformer forwards) is the release's and the same for every spec.
+    """
+
     task: str
     sha256: str
     release_id: str
@@ -82,22 +107,39 @@ class PikaSpec:
 
     @property
     def base_schedule(self) -> tuple[float, ...]:
+        """Release knots as rectified-flow positions (``knot / 1000``), from 1.0 down to 0.0."""
         return tuple(knot / 1000 for knot in PIKA_KNOTS)
 
     @property
     def video_sigmas(self) -> list[float]:
+        """Video sigmas: the knots shifted by ``PIKA_VIDEO_SHIFT``."""
         return pika_sigmas(PIKA_VIDEO_SHIFT)
 
     @property
     def audio_sigmas(self) -> list[float]:
+        """Audio sigmas: the knots shifted by ``PIKA_AUDIO_SHIFT``."""
         return pika_sigmas(PIKA_AUDIO_SHIFT)
 
     def fill_request_defaults(self, request: OmniDiffusionRequest) -> OmniDiffusionRequest:
+        """Set an omitted ``num_inference_steps`` to ``denoise_steps`` in place and return ``request``.
+
+        The engine applies it to every request before admission (``get_minimax_h3_pre_process_func``).
+        """
         if request.sampling_params.num_inference_steps is None:
             request.sampling_params.num_inference_steps = self.denoise_steps
         return request
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
+        """Refuse a request the release does not serve.
+
+        The request must target ``self.task`` and leave sampling to the release: ``num_inference_steps``,
+        ``flow_shift`` and ``audio_flow_shift`` omitted or equal to the release values; no timesteps, sigmas,
+        sampler, request LoRA, regenerate, keep_steps or reference_resize_mode; one full-mode window without
+        continuation prompts, ``continue_from`` or ``continue_into``; native audio; no ``quality=high``; and one
+        output per request. Control, timeline guides, latent-mask edits and ``latent_refine`` are refused by the
+        pipeline, not here. Raises ``ValueError`` naming the field, or ``TypeError`` for a ``num_inference_steps``
+        of the wrong type.
+        """
         if task != self.task:
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
         steps = sampling.num_inference_steps
@@ -154,6 +196,10 @@ _PIKA_MODEL_FIELD = re.compile(rb'"model"\s*:\s*"pika-flex"')
 
 
 def _names_pika(manifest_path: Path) -> bool:
+    """Return whether ``manifest_path`` is a readable manifest naming ``"model": "pika-flex"``.
+
+    A manifest that is not UTF-8 JSON counts when that field appears in its raw bytes.
+    """
     try:
         raw = manifest_path.read_bytes()
     except OSError:
@@ -166,11 +212,21 @@ def _names_pika(manifest_path: Path) -> bool:
 
 
 def _require(manifest: Mapping[str, object], key: str, expected: object) -> None:
+    """Raise ``ValueError`` unless ``manifest.get(key) == expected``."""
     if manifest.get(key) != expected:
         raise ValueError(f"Unsupported Pika manifest {key}: expected {expected!r}, got {manifest.get(key)!r}")
 
 
 def read_pika_spec(path: str | Path) -> PikaSpec | None:
+    """Return the spec of the Pika H3 Flex adapter at ``path``, or ``None`` when no Pika manifest claims it.
+
+    ``path`` is the ``ref2va/`` or ``fl2va/`` adapter directory or its ``adapter.safetensors``; a sibling
+    ``manifest.json`` whose ``model`` is not ``pika-flex``, or one removed before it is read, returns ``None``.
+    Raises ``ValueError`` for a repository root whose ``ref2va/`` or ``fl2va/`` manifest names ``pika-flex``, a
+    manifest next to ``adapter.safetensors`` that cannot be read or names ``pika-flex`` but does not parse, a field
+    that differs from the release contract, a malformed digest, a path other than the sibling
+    ``adapter.safetensors``, or missing weights. The weights' hash is checked when they load, not here.
+    """
     path = Path(path)
     root = path if path.is_dir() else path.parent
     manifest_path = root / "manifest.json"
@@ -233,6 +289,11 @@ def read_pika_spec(path: str | Path) -> PikaSpec | None:
 
 
 def read_startup_pika_spec(lora_path: str | list[str] | None) -> PikaSpec | None:
+    """Return the Pika spec of the server's ``--lora-path``, or ``None`` when it is unset or not a Pika adapter.
+
+    A one-element list is unwrapped. A list of any other length returns ``None`` unless it contains a Pika adapter,
+    which raises ``ValueError``, as do the errors of :func:`read_pika_spec`.
+    """
     if isinstance(lora_path, (list, tuple)):
         if len(lora_path) != 1:
             if any(read_pika_spec(path) is not None for path in lora_path):
@@ -242,18 +303,30 @@ def read_startup_pika_spec(lora_path: str | list[str] | None) -> PikaSpec | None
     return read_pika_spec(lora_path) if lora_path else None
 
 
-def mismatched_base_revision(revision: str | None, model: str | None) -> str | None:
+def mismatched_base_revision(revision: str | None, model_root: str | None) -> str | None:
+    """Return the served base revision when it is a commit other than ``PIKA_BASE_REVISION``, else ``None``.
+
+    ``model_root`` is the base checkpoint directory the server loads, or its ``--model`` value. When it is a
+    Hugging Face cache ``models--<org>--<name>/snapshots/<commit>`` directory, that commit is the one loaded and wins
+    over ``revision``, which may be a branch, a tag or a short sha; otherwise ``revision`` is used. Only 7- to
+    40-character hex ids are compared, as prefixes of the pinned commit, so a branch or tag name outside the Hub
+    cache returns ``None``.
+    """
     served = revision
-    if served is None and model:
-        parts = Path(model).parts
-        if "snapshots" in parts[:-1]:
-            served = parts[parts.index("snapshots") + 1]
+    if model_root:
+        parts = Path(model_root).parts
+        if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3].startswith("models--"):
+            served = parts[-1]
     if served is None or not 7 <= len(served) <= 40 or any(c not in "0123456789abcdef" for c in served.lower()):
         return None
     return None if PIKA_BASE_REVISION.startswith(served.lower()) else served
 
 
 def verify_pika_weights(spec: PikaSpec) -> None:
+    """Raise ``ValueError`` unless the SHA-256 of ``spec.weights_path`` equals ``spec.sha256``.
+
+    The whole file is read in 16 MiB chunks.
+    """
     digest = hashlib.sha256()
     with open(spec.weights_path, "rb") as handle:
         for chunk in iter(lambda: handle.read(16 * 1024 * 1024), b""):
@@ -263,6 +336,15 @@ def verify_pika_weights(spec: PikaSpec) -> None:
 
 
 class PikaNoise(RenoiseNoiseSource):
+    """Seeded Pika H3 Flex noise for one request, carried as the re-noise sampler's ``SamplingState.history``.
+
+    Three generators on ``device``, seeded ``seed``, ``seed + PIKA_RENOISE_SEED_OFFSET`` and
+    ``seed + PIKA_AUGMENTATION_SEED_OFFSET``, draw the initial rows, the per-step re-noise and the condition
+    augmentation. Noise is drawn in fp32 in the release's ``(1, T, 24, H, W)`` video and ``(1, T, 64)`` audio
+    layouts, sized by ``latent_t``/``latent_h``/``latent_w`` and ``audio_t``, and returned as packed H3 rows. Every
+    draw advances its generator, so call order is part of the contract.
+    """
+
     def __init__(
         self,
         *,
@@ -282,22 +364,32 @@ class PikaNoise(RenoiseNoiseSource):
         self.augmentation = torch.Generator(device=self.device).manual_seed(self.seed + PIKA_AUGMENTATION_SEED_OFFSET)
 
     def video(self, generator: torch.Generator, shape: Sequence[int] | None = None) -> torch.Tensor:
+        """Draw fp32 video noise of ``shape`` (default: the target latent) from ``generator`` as packed H3 rows."""
         noise = torch.randn(
             tuple(shape or self.video_shape), generator=generator, device=self.device, dtype=torch.float32
         )
         return minimax_h3_patchify_video_latent(noise.permute(0, 2, 1, 3, 4), patch_size=(1, 2, 2))
 
     def audio(self, generator: torch.Generator) -> torch.Tensor:
+        """Draw fp32 audio noise of the target length from ``generator`` as ``(2 * T, 32)`` H3 audio rows."""
         noise = torch.randn(self.audio_shape, generator=generator, device=self.device, dtype=torch.float32)
         steps = self.audio_shape[1]
         return noise.reshape(steps, 2, 32).permute(1, 0, 2).reshape(2 * steps, 32).contiguous()
 
     def initial_rows(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the initial ``(video_rows, audio_rows)`` from the initial generator, video drawn first."""
         video = self.video(self.initial)
         audio = self.audio(self.initial)
         return video, audio
 
     def visual_anchor(self, rows: torch.Tensor, shapes: Sequence[Sequence[int]]) -> torch.Tensor:
+        """Noise-augment packed visual condition rows at the release's fixed condition timestep.
+
+        ``shapes`` lists each condition's latent ``(T, H, W)`` in packed order; each block becomes
+        ``PIKA_CONDITION_NOISE_AUG * rows + (1 - PIKA_CONDITION_NOISE_AUG) * noise`` with noise from the
+        augmentation generator. Returns fp32 rows on this source's device; raises ``ValueError`` when ``shapes``
+        cover fewer rows than ``rows`` holds.
+        """
         rows = rows.to(device=self.device, dtype=torch.float32)
         output = []
         offset = 0
@@ -314,6 +406,12 @@ class PikaNoise(RenoiseNoiseSource):
         return torch.cat(output)
 
     def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]:
+        """Draw one step's re-noise, video then audio, from the re-noise generator, skipping ``None`` streams.
+
+        ``step_index`` is unused: the re-noise generator is sequential, so draws must arrive once per step, in
+        order. Each draw is moved to its ``like`` entry's device. Raises ``ValueError`` unless ``like`` has two
+        (video, audio) entries and each draw matches its entry's shape.
+        """
         if len(like) != 2:
             raise ValueError("Pika re-noising expects (video, audio) streams")
         out: list[torch.Tensor | None] = []

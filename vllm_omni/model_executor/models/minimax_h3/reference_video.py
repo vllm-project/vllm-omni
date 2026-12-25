@@ -318,7 +318,13 @@ def validate_reference_audio_waveforms(values: list[tuple[torch.Tensor, int]]) -
 
 
 def _reference_video_shape(width: int, height: int, tier: tuple[int, int] | None = None) -> tuple[int, int]:
-    """Fit large references to the video canvas without enlarging small inputs."""
+    """Return the reference canvas ``(width, height)``, rounded to the canvas multiple.
+
+    Without ``tier``, large references fit the base short edge and pixel budget and smaller inputs keep their own
+    size. A ``(short_edge, max_pixels)`` ``tier`` replaces both bounds and always sizes to its canvas, enlarging
+    small inputs. Raises ``OmniClientError`` for a side outside [256, 5760] pixels or an aspect ratio outside
+    [0.4, 2.5].
+    """
     if (
         min(width, height) < MINIMAX_H3_MIN_REFERENCE_DIMENSION
         or max(width, height) > MINIMAX_H3_MAX_REFERENCE_DIMENSION
@@ -362,6 +368,14 @@ def _transcode_reference_video(
     cover: bool = False,
     encoder_threads: int | None = None,
 ) -> str:
+    """Transcode ``source`` into a lossless RGB ``prepared.mp4`` in ``workdir`` and return its path.
+
+    The clip is resampled to the H3 frame rate and ``target_width`` x ``target_height`` from ``start_time_seconds``,
+    for at most ``duration_seconds`` and, when positive, ``target_frame_count`` frames. ``cover`` fills and
+    centre-crops instead of stretching, ``pad_last_frame`` clones the last frame up to ``target_frame_count``, and
+    ``encoder_threads`` caps the encoder threads (``None``: ffmpeg's default). Raises
+    ``subprocess.CalledProcessError`` when ffmpeg fails.
+    """
     output = str(Path(workdir) / "prepared.mp4")
     duration_args = ["-t", f"{float(duration_seconds):.6f}"] if duration_seconds is not None else []
     frame_count_args = ["-frames:v", str(int(target_frame_count))] if target_frame_count > 0 else []
@@ -448,6 +462,20 @@ class _FrameProtocolError(RuntimeError): ...
 
 
 class ReferenceVideoFrames:
+    """Decode a reference video into a uint8 ``(frame_count, H, W, 3)`` tensor in the background.
+
+    ``workers`` ffmpeg processes each scale every ``workers``-th frame to ``width`` x ``height`` and write it into
+    the shared tensor; with ``resize=(w, h)`` each frame is then Lanczos-resized as it arrives, so the tensor has
+    the resized shape. :meth:`result` joins the readers and returns the frames, decoding again in one process
+    (``resize`` included) when the split decode misbehaves; :meth:`cancel` stops them.
+
+    ``start_time_seconds`` and ``duration_seconds`` select the decoded span of the source. ``stream_count`` is the
+    source's number of streams; when it is not 1, split readers start the 24 fps grid at time 0, repeating the first
+    frame over a late video start.
+    :meth:`result` raises ``subprocess.CalledProcessError`` when an ffmpeg reader fails and ``OmniClientError``
+    when the video decodes to no frames.
+    """
+
     def __init__(
         self,
         source: str,
@@ -535,6 +563,10 @@ class ReferenceVideoFrames:
         return [*command, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
     def _read(self, worker: int, pipe: io.RawIOBase, frames: np.ndarray) -> None:
+        """Reader thread: copy ``worker``'s frames from ``pipe`` into ``frames``, resized when ``resize`` is set.
+
+        Records the frame count and any error for :meth:`result` instead of raising.
+        """
         count = 0
         resize = self._options["resize"]
         try:
@@ -679,6 +711,18 @@ def prepare_reference_videos(
     frame_workers: int = 0,
     tier: tuple[int, int] | None = None,
 ) -> list[dict[str, Any]]:
+    """Validate Ref2VA reference videos and start preparing them for ``target_frame_count`` output frames.
+
+    ``values`` is a path or a non-empty list of paths or of dicts with ``path``/``video_path``/``video_url`` and an
+    optional ``start_time_seconds``; ``start_time_seconds`` is one value or one per video. Each item records its
+    canvas from :func:`_reference_video_shape` (the canvas of ``tier`` = ``(short_edge, max_pixels)`` when given),
+    its start and durations, and either background ``frames`` (:class:`ReferenceVideoFrames`, when ``frame_workers``
+    and ``target_frame_count`` are positive and direct decoding is supported) or a lossless ``prepared_path`` under
+    ``workdir``. A tiered canvas other than the source size is decoded at source size and Lanczos-resized per frame:
+    in ``frames``, or later by :func:`load_video_frames` through the item's ``resize``. Raises ``OmniClientError``
+    for invalid inputs or start times or more than 15 seconds in total; started decoders are cancelled on any
+    failure.
+    """
     if isinstance(values, (str, os.PathLike)):
         values = [values]
     if not isinstance(values, (list, tuple)) or not values:
@@ -791,10 +835,18 @@ _SOURCE_SIZE_ENCODER_THREADS = 8
 
 
 def _resize_reference_frame(frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Lanczos-resize one RGB uint8 frame to ``size`` = ``(width, height)`` with PIL."""
     return np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.LANCZOS))
 
 
 def load_video_frames(path: str, *, resize: tuple[int, int] | None = None) -> np.ndarray:
+    """Decode every frame of ``path`` as a uint8 ``(T, H, W, 3)`` RGB array, with decord when installed, else ffmpeg.
+
+    With ``resize=(width, height)`` each frame is Lanczos-resized as it is decoded (decord in chunks of
+    ``_RESIZE_DECODE_CHUNK`` frames, ffmpeg one frame at a time), so the full-size clip is never held at once.
+    Raises ``OmniClientError`` for a clip without frames or an incomplete ffmpeg stream, and
+    ``subprocess.CalledProcessError`` when ffmpeg fails.
+    """
     try:
         import decord
     except ImportError:
@@ -821,11 +873,13 @@ def load_video_frames(path: str, *, resize: tuple[int, int] | None = None) -> np
 
 
 def _decord_array(frames: object) -> np.ndarray:
+    """Return a decord frame batch as a NumPy array."""
     asnumpy = getattr(frames, "asnumpy", None)
     return asnumpy() if asnumpy is not None else np.asarray(frames)
 
 
 def _rgb_frames_command(path: str, frame_count: int, indices: list[int] | None = None) -> list[str]:
+    """Build the ffmpeg command writing ``frame_count`` RGB24 frames of ``path`` (or only ``indices``) to stdout."""
     command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "0", "-i", path, "-map", "0:v:0", "-an"]
     if indices is not None:
         select = "+".join(f"eq(n\\,{index})" for index in indices)
@@ -836,6 +890,12 @@ def _rgb_frames_command(path: str, frame_count: int, indices: list[int] | None =
 def _decode_resized_video_frames_ffmpeg(
     path: str, *, frame_count: int, width: int, height: int, size: tuple[int, int]
 ) -> np.ndarray:
+    """Stream ``frame_count`` ``width`` x ``height`` RGB frames from ffmpeg, Lanczos-resizing each to ``size``.
+
+    Holds one source frame at a time and kills ffmpeg if decoding is interrupted. Raises ``OmniClientError`` for
+    an invalid request or a stream that is not exactly ``frame_count`` frames, and ``subprocess.CalledProcessError``
+    when ffmpeg exits non-zero.
+    """
     _check_decode_request(path, frame_count, width, height)
     resized = np.empty((frame_count, size[1], size[0], 3), dtype=np.uint8)
     source = np.empty((height, width, 3), dtype=np.uint8)
@@ -864,6 +924,7 @@ def _decode_resized_video_frames_ffmpeg(
 
 
 def _check_decode_request(path: str, frame_count: int, width: int, height: int) -> None:
+    """Raise ``OmniClientError`` for a non-positive frame count or frame size."""
     if frame_count <= 0:
         raise OmniClientError(f"video has no frames: {path}")
     if width <= 0 or height <= 0:

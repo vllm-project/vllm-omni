@@ -233,7 +233,7 @@ def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path,
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.partition = "ref2va"
-    pipeline.od_config = SimpleNamespace(enable_distributed_layerwise_offload=False)
+    pipeline.od_config = config
     pipeline.transformer = transformer
     pipeline._turbo_lora_specs = {}
     pipeline._native_lora_specs = {}

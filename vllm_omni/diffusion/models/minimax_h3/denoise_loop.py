@@ -516,6 +516,10 @@ def minimax_h3_denoise_loop(
     running target rows onto the image-only ``base`` branch and continues with
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
+
+    ``noise_source`` is required exactly when ``sampler`` is the re-noise sampler
+    (``ValueError`` otherwise). It becomes the sampling state's history, and the
+    model adapter then takes x0 at the grid sigmas, which rules out latent edits.
     """
     if (sampler == RENOISE_SAMPLER) != (noise_source is not None):
         raise ValueError("the renoise sampler requires a request noise source, and only it uses one")

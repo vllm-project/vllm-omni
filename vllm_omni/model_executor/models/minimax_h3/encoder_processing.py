@@ -305,6 +305,15 @@ def _prepare_encoder_images(
     reference_resize_mode: str | None = None,
     reference_short_edge: int = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
 ) -> list[Any]:
+    """Resize the request's condition images for ``task`` with Lanczos.
+
+    Ref2VA references follow :func:`resolve_minimax_h3_reference_image_shape` with ``reference_resize_mode`` and
+    ``reference_short_edge``, capped to the output area when ``guided``; FL2VA keyframes are resized to the
+    ``width`` x ``height`` canvas; other tasks pass through.
+
+    Raises:
+        OmniClientError: a Ref2VA reference outside the image bounds, or an unknown ``reference_resize_mode``.
+    """
     if not images:
         return []
     if task == "ref2va":
@@ -595,7 +604,12 @@ def prepare_encoder_inputs(
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
 ) -> PreparedEncoderInputs:
-    """Decode references once and prepare the shared text/codec presentation."""
+    """Decode references once and prepare the shared text/codec presentation.
+
+    ``reference_sizing_for_canvas(height, width)`` returns ``(image short edge, (video short edge, max pixels))``
+    for the output canvas. When given, Ref2VA image references resize in ``diffusers`` mode to that short edge,
+    whatever the request's ``reference_resize_mode``, and the reference videos prepared here use that tier.
+    """
     if isinstance(prompt, str):
         prompt = {"prompt": prompt}
     if not isinstance(prompt, dict):

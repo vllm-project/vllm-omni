@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
+import types
 
 import numpy as np
 import psutil
@@ -372,7 +372,9 @@ def test_a_resized_decord_load_reads_at_most_four_frames_at_a_time(monkeypatch):
             batches.append(list(indices))
             return frames[indices]
 
-    monkeypatch.setitem(sys.modules, "decord", SimpleNamespace(VideoReader=Reader))
+    decord = types.ModuleType("decord")
+    setattr(decord, "VideoReader", Reader)
+    monkeypatch.setitem(sys.modules, "decord", decord)
     resized = reference_video.load_video_frames("clip.mp4", resize=(4, 3))
     assert batches == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
     assert np.array_equal(resized, _lanczos(frames, (4, 3)))

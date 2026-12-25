@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Pika H3 Flex serving on CPU without a checkpoint.
+
+Covers the manifest and weight checks, the startup and request contracts, reference sizing, the release noise,
+the re-noise sampler and grid-sigma x0, in request and step execution.
+"""
+
 from __future__ import annotations
 
 import hashlib
 import json
 from contextlib import contextmanager
 from datetime import timedelta
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 import torch
@@ -470,10 +476,20 @@ _PLAIN_ONLY = [
     ({pipeline_module.MINIMAX_H3_TIMELINE_GUIDES_KEY: [{"frame_index": 0}]}, {}, "plain Ref2VA requests only"),
     ({"source_video": "clip.mp4", "video_noise_mask": 0.0}, {}, "plain Ref2VA requests only"),
     ({"source_audio": "clip.wav", "audio_noise_mask": 0.0}, {}, "plain Ref2VA requests only"),
+    ({"source_video": "clip.mp4", "video_noise_mask": 1.0}, {}, "plain Ref2VA requests only"),
+    ({"source_audio": "clip.wav", "audio_noise_mask": 1.0}, {}, "plain Ref2VA requests only"),
     ({}, {"canny": {}}, "plain Ref2VA requests only"),
     ({}, {"latent_refine": 0.4}, "latent_refine is unsupported"),
 ]
-_PLAIN_ONLY_IDS = ["timeline_guides", "video_latent_edit", "audio_latent_edit", "control", "latent_refine"]
+_PLAIN_ONLY_IDS = [
+    "timeline_guides",
+    "video_latent_edit",
+    "audio_latent_edit",
+    "video_latent_edit_all_ones",
+    "audio_latent_edit_all_ones",
+    "control",
+    "latent_refine",
+]
 
 
 @pytest.mark.parametrize(("media", "extra", "match"), _PLAIN_ONLY, ids=_PLAIN_ONLY_IDS)
@@ -486,6 +502,17 @@ def test_pika_refuses_guides_control_edits_and_refine_before_encoding(monkeypatc
     with pytest.raises(OmniClientError, match=match):
         pipe._prepare_local_conditioning(prompt, _sampling(extra_args={"task": "ref2va", **extra}), request_context={})
     assert not encoded
+
+
+@pytest.mark.parametrize("value", [False, None, {"strength": None}])
+def test_pika_accepts_a_latent_refine_opt_out(monkeypatch, value):
+    def encode(*args, **kwargs):
+        raise RuntimeError("encoding")
+
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", encode)
+    sampling = _sampling(extra_args={"task": "ref2va", "latent_refine": value})
+    with pytest.raises(RuntimeError, match="encoding"):
+        _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
 
 
 @pytest.mark.parametrize(("media", "extra"), [case[:2] for case in _PLAIN_ONLY], ids=_PLAIN_ONLY_IDS)
@@ -609,6 +636,9 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
                 OmniDiffusionConfig(lora_path=str(tmp_path), lora_scale=1.0, additional_config={"latent_refine": 0.4}),
                 modular=False,
             )
+        for opt_out in (False, {"strength": None}):
+            config = OmniDiffusionConfig(lora_path=str(tmp_path), additional_config={"latent_refine": opt_out})
+            assert _startup_pipe()._resolve_startup_pika(config, modular=False) is not None
         assert (
             _startup_pipe()._resolve_startup_pika(
                 OmniDiffusionConfig(lora_path=str(tmp_path), lora_scale=[1.0]), modular=False
@@ -729,8 +759,11 @@ def test_pika_refuses_a_separate_encoder_stage_and_the_fl2va_adapter(tmp_path):
         ("a" * 41, None, None),
         (None, f"/hub/models--MiniMaxAI--MiniMax-H3/snapshots/{PIKA_BASE_REVISION}", None),
         (None, "/hub/models--MiniMaxAI--MiniMax-H3/snapshots/" + "a" * 40, "a" * 40),
-        ("main", "/hub/models--MiniMaxAI--MiniMax-H3/snapshots/" + "a" * 40, None),
+        ("main", "/hub/models--MiniMaxAI--MiniMax-H3/snapshots/" + "a" * 40, "a" * 40),
+        ("v1", f"/hub/models--MiniMaxAI--MiniMax-H3/snapshots/{PIKA_BASE_REVISION}", None),
         (None, "/hub/models--MiniMaxAI--MiniMax-H3/snapshots", None),
+        ("0919fb68", "/mnt/snapshots/MiniMax-H3", "0919fb68"),
+        (None, f"/hub/models--MiniMaxAI--MiniMax-H3/snapshots/{'a' * 40}/Ref2VA", None),
     ],
 )
 def test_pika_base_revision_mismatch_is_detected(revision, model, mismatch):
@@ -749,6 +782,24 @@ def test_pika_server_warns_when_it_loads_another_base_revision(tmp_path, monkeyp
         f"this server loads revision {revision}"
     )
     assert warnings == ([expected] if warned else [])
+
+
+@pytest.mark.parametrize("revision", [None, "main"])
+def test_pika_server_warns_for_the_hub_snapshot_it_loads(tmp_path, monkeypatch, _restore_tf32, revision):
+    _artifact(tmp_path)
+    warnings = []
+    monkeypatch.setattr(pipeline_module.logger, "warning", lambda message, *args: warnings.append(message % args))
+    config = OmniDiffusionConfig(lora_path=str(tmp_path), revision=revision)
+    served = "0919fb68" + "0" * 32
+    snapshots = Path("/hub/models--MiniMaxAI--MiniMax-H3/snapshots")
+    assert _startup_pipe()._resolve_startup_pika(config, modular=False, model_root=snapshots / served) is not None
+    assert len(warnings) == 1 and warnings[0].endswith(f"this server loads revision {served}")
+    warnings.clear()
+    assert (
+        _startup_pipe()._resolve_startup_pika(config, modular=False, model_root=snapshots / PIKA_BASE_REVISION)
+        is not None
+    )
+    assert warnings == []
 
 
 def test_pika_logs_its_release_contract_at_startup_load_and_bind(tmp_path, monkeypatch, _restore_tf32):
@@ -792,6 +843,13 @@ def test_pika_unreadable_pika_manifest_is_an_error_and_an_unrelated_one_is_not(t
     monkeypatch.setattr(type(manifest_path), "read_bytes", unreadable)
     with pytest.raises(ValueError, match="Cannot read manifest.json next to adapter.safetensors"):
         read_pika_spec(tmp_path)
+
+    def removed(self):
+        raise FileNotFoundError(2, "No such file or directory", str(self))
+
+    monkeypatch.setattr(type(manifest_path), "read_bytes", removed)
+    assert read_pika_spec(tmp_path) is None
+    monkeypatch.setattr(type(manifest_path), "read_bytes", unreadable)
     (tmp_path / "adapter.safetensors").unlink()
     assert read_pika_spec(tmp_path) is None
     monkeypatch.undo()
@@ -1709,8 +1767,8 @@ def _noise_failure_worker(rank, rendezvous):
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
     )
     try:
-        world = SimpleNamespace(device_group=dist.group.WORLD, cpu_group=dist.group.WORLD)
-        pipeline_module.get_world_group = lambda: world
+        pipeline_module._dit_rank_world = lambda: (dist.group.WORLD, rank, 2)
+        pipeline_module._dit_cpu_rank_world = lambda: (dist.group.WORLD, rank, 2)
         if rank == 1:
 
             def fail(self):

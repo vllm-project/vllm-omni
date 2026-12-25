@@ -1898,7 +1898,8 @@ files stay at rank 96.
 `--lora-path` names the `ref2va/` directory runs the release's own sampling contract for every request:
 
 ```bash
-vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
+vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --omni --task-type ref2va --trust-remote-code \
   --lora-backend peft --lora-path /models/Pika-H3-Flex/ref2va
 ```
 
@@ -1920,9 +1921,9 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
 - Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which
   are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
-- The release encodes references in upload order. When comparing an image + video request with it, upload the image
-  references first, in the same order, to the release and to this server; both then encode the references in that
-  order.
+- The release encodes references in upload order; this server packs them as described for Ref2VA references above.
+  When comparing a request with the release, upload the references to the release in the order this server packs
+  them.
 - The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
   (PyTorch's defaults) for the whole diffusion worker process, and encodes image references with cuDNN TF32
   allowed.

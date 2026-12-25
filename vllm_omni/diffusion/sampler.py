@@ -433,11 +433,28 @@ RENOISE_SAMPLER = "renoise"
 
 
 class RenoiseNoiseSource(ABC):
+    """Request-owned noise for :func:`sample_renoise`, carried as ``SamplingState.history``.
+
+    ``draw(step_index, like)`` is called once per sampler step, in step order, before the step is committed;
+    entries of ``like`` that are ``None`` (terminal sigma) get ``None`` back. An implementation may advance its own
+    RNG state, so unlike the immutable multistep histories a re-noise step whose commit fails cannot be retried
+    with the same source; :func:`sample_renoise` never retries.
+    """
+
     @abstractmethod
-    def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]: ...
+    def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]:
+        """Return step ``step_index``'s noise per latent stream, shaped like the matching ``like`` entry.
+
+        ``like`` holds the step's x0 predictions, with ``None`` for streams whose next sigma is 0.
+        """
 
 
 def renoise_step(denoised: torch.Tensor, noise: torch.Tensor | None, *, sigma_next: float) -> torch.Tensor:
+    """Re-noise an x0 prediction to ``sigma_next``: ``(1 - sigma_next) * denoised + sigma_next * noise``.
+
+    Computed in fp32 and cast back to ``denoised.dtype``; returns ``denoised`` itself at ``sigma_next == 0``.
+    Raises ``ValueError`` for a non-finite ``sigma_next`` or one outside [0, 1], or for missing or wrongly shaped noise.
+    """
     sigma_next = _validate_sigma(sigma_next, "sigma_next")
     if sigma_next > 1.0:
         raise ValueError("sigma_next must be in [0, 1]")
@@ -457,6 +474,12 @@ def sample_renoise(
     callback: SampleCallback | None = None,
     step_context: StepContext | None = None,
 ) -> None:
+    """Few-step re-noising: predict x0, then re-noise it to the next sigma with fresh noise; one model call per step.
+
+    Each state's history must be a :class:`RenoiseNoiseSource` (``ValueError`` before the step's model call
+    otherwise) that returns one entry per stream (``ValueError`` otherwise). Streams that reach sigma 0 take no
+    draw, so the last step keeps the prediction itself.
+    """
     for active in _sampling_steps(states, num_steps):
         with step_context(active) if step_context else nullcontext():
             sources = []
@@ -521,6 +544,11 @@ class KSAMPLER(Sampler):
 
 
 def sampler_object(name: str | None = None) -> KSAMPLER:
+    """Return the KSAMPLER for ``name`` (``None`` selects Euler).
+
+    Also accepts ``RENOISE_SAMPLER``, which :func:`resolve_sampler_name` rejects so requests cannot select it;
+    other unknown names raise ``ValueError``.
+    """
     if name == RENOISE_SAMPLER:
         return KSAMPLER(sample_renoise)
     functions = {

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Load MiniMax-H3 Turbo and native H3 LoRA adapters."""
+"""Load MiniMax-H3 Turbo, native H3 and Pika H3 Flex LoRA adapters."""
 
 from __future__ import annotations
 
@@ -483,6 +483,14 @@ def load_pika_h3_lora(
     dtype: torch.dtype,
     unsupported_offload_mode: str | None = None,
 ) -> tuple[LoRAModel, PEFTHelper]:
+    """Load a Pika H3 Flex adapter as a BF16 dynamic LoRA at rank = alpha = 128 (scale 1).
+
+    Verifies the weights against ``spec.sha256``, maps the Diffusers-layout factor pairs like a Turbo artifact and
+    packs fc1 for the fused gate/up projection. Returns a CPU ``LoRAModel`` with id ``lora_request.lora_int_id``
+    and its ``PEFTHelper``. Raises ``ValueError`` when ``unsupported_offload_mode`` names an active DiT offload,
+    ``dtype`` is not BF16, the checksum differs, or the tensors carry per-target alpha or AdaLN pairs or do not
+    form a valid factor set.
+    """
     if unsupported_offload_mode is not None:
         raise ValueError(f"Pika dynamic LoRA does not support {unsupported_offload_mode}")
     if dtype != torch.bfloat16:

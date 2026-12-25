@@ -68,6 +68,12 @@ def _minimax_h3_keyframe_encode_context(
     *,
     cudnn_tf32: bool | None = None,
 ) -> Iterator[None]:
+    """Set the cuDNN flags for one keyframe image encode on a CUDA ``device``; other devices are left unchanged.
+
+    ``cudnn_tf32=None`` keeps the default policy: deterministic algorithms on CUDA (not ROCm), without TF32 on
+    compute capability 9.x. A bool enables cuDNN with benchmark and deterministic mode off and
+    ``allow_tf32=cudnn_tf32``.
+    """
     if device.type != "cuda":
         yield
         return
@@ -404,7 +410,11 @@ class _VideoVAEPartProxy(nn.Module):
 
 
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
-    """Adapter around the checkpoint's native parallel-tiled video VAE."""
+    """Adapter around the checkpoint's native parallel-tiled video VAE.
+
+    ``keyframe_encode_cudnn_tf32`` sets the cuDNN TF32 flag of keyframe image encodes; ``None`` keeps the
+    default policy of ``_minimax_h3_keyframe_encode_context``.
+    """
 
     decode_dtype: torch.dtype = torch.float16
     keyframe_encode_cudnn_tf32: bool | None = None

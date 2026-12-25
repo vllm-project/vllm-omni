@@ -11,7 +11,7 @@ import math
 import os
 import time
 import weakref
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
@@ -271,6 +271,7 @@ from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
@@ -597,7 +598,15 @@ def get_minimax_h3_post_process_func(od_config: OmniDiffusionConfig):
     return _minimax_h3_post_process
 
 
-def get_minimax_h3_pre_process_func(od_config: OmniDiffusionConfig):
+def get_minimax_h3_pre_process_func(
+    od_config: OmniDiffusionConfig,
+) -> Callable[[OmniDiffusionRequest], OmniDiffusionRequest] | None:
+    """Return the request pre-processor for this server, or ``None`` when it needs none.
+
+    A Pika H3 Flex ``--lora-path`` installs :meth:`PikaSpec.fill_request_defaults`, so every request that omits
+    ``num_inference_steps`` reaches admission with the release step count. The manifest is read in the engine
+    process; an invalid Pika path raises the ``ValueError`` of :func:`read_startup_pika_spec`.
+    """
     spec = read_startup_pika_spec(od_config.lora_path)
     return None if spec is None else spec.fill_request_defaults
 
@@ -661,12 +670,19 @@ def _minimax_h3_output_seeds(seed: int, num_outputs: int) -> list[int]:
 
 
 def _replication_fingerprint(*tensors: torch.Tensor) -> torch.Tensor | None:
+    """Return per-tensor int64 sums of the float32 bit patterns of ``tensors``, or ``None`` on a single DiT rank."""
     if _dit_rank_world()[2] == 1:
         return None
     return torch.stack([tensor.float().contiguous().view(torch.int32).long().sum() for tensor in tensors])
 
 
 def _check_replicated_across_dit_ranks(fingerprint: torch.Tensor | None, *, what: str) -> None:
+    """Raise ``RuntimeError`` unless every DiT rank computed the same ``fingerprint``.
+
+    A collective (MAX and MIN all-reduce over the DiT device group), so every rank must call it, after
+    :func:`_publish_any_rank_exception` has ruled out a failed rank; a ``None`` fingerprint (single rank) skips it.
+    ``what`` names the checked value in the error.
+    """
     if fingerprint is None:
         return
     group, _, world_size = _dit_rank_world()
@@ -1048,6 +1064,14 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
+        """Load ``lora_path`` with the first MiniMax-H3 loader that claims it, or return ``None`` for the shared loader.
+
+        Loaders run in order: the startup Pika H3 Flex adapter, Turbo, PDD, native distilled, then native-layout
+        adapters. Every load first drops the specs recorded under ``lora_request.lora_int_id``, which a new adapter
+        may reuse. A Pika adapter loads only as this server's startup ``--lora-path``; any other Pika path raises
+        ``ValueError``, as does a loader that refuses the adapter or the active offload or execution mode.
+        ``OmniClientError`` is raised when the DiT cannot take runtime LoRA.
+        """
         self._validate_diffusion_lora_load()
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
@@ -1182,6 +1206,10 @@ class MiniMaxH3Pipeline(
         lora_model: LoRAModel,
         bound_lora_names: frozenset[str],
     ) -> None:
+        """Require every factor of a Pika H3 Flex, Turbo, PDD or native distilled adapter to bind to a module.
+
+        Other adapters are not checked. Raises ``ValueError`` listing up to five unbound modules.
+        """
         if lora_model.id == self._pika_lora_id:
             missing = sorted(set(lora_model.loras) - bound_lora_names)
             if missing:
@@ -1212,7 +1240,19 @@ class MiniMaxH3Pipeline(
                 f"bound={len(bound_lora_names)}/{len(lora_model.loras)}, missing={missing[:5]}"
             )
 
-    def _resolve_startup_pika(self, od_config: OmniDiffusionConfig, *, modular: bool) -> PikaSpec | None:
+    def _resolve_startup_pika(
+        self, od_config: OmniDiffusionConfig, *, modular: bool, model_root: Path | None = None
+    ) -> PikaSpec | None:
+        """Return the startup Pika H3 Flex spec after checking that this server can run it, or ``None`` without one.
+
+        The adapter task must be served (``ref2va``) and match the partition; the server must load the original
+        (non-distilled, non-modular) base, encode locally without the VAE encoder fast path, and run uncached with
+        no ``latent_refine`` default and dynamic PEFT LoRA at scale 1. Anything else raises ``ValueError``.
+        ``model_root`` is the base checkpoint directory the server loads (``od_config.model`` when omitted); a Hub
+        snapshot of another commit, or otherwise another hex ``--revision``, only logs a warning
+        (:func:`mismatched_base_revision`). On success it pins the startup adapter for every request
+        (``diffusion_lora_fixed_adapter``) and sets the process-wide TF32 flags (matmul off, cuDNN on).
+        """
         spec = read_startup_pika_spec(od_config.lora_path)
         if spec is None:
             return None
@@ -1258,7 +1298,9 @@ class MiniMaxH3Pipeline(
         lora_backend = od_config.lora_backend
         if lora_backend is not None and str(getattr(lora_backend, "value", lora_backend)).lower() != "peft":
             raise ValueError("Pika H3 Flex requires lora_backend=peft (dynamic LoRA)")
-        served_revision = mismatched_base_revision(od_config.revision, od_config.model)
+        served_revision = mismatched_base_revision(
+            od_config.revision, str(model_root) if model_root is not None else od_config.model
+        )
         if served_revision is not None:
             logger.warning(
                 "%s %s was released for %s@%s; this server loads revision %s",
@@ -1286,6 +1328,7 @@ class MiniMaxH3Pipeline(
         return spec
 
     def _check_pika_is_exclusive(self) -> None:
+        """Raise ``ValueError`` when a Pika server also loaded VDN, Open-H3-Regenerate or a FastH3 weight fusion."""
         if self._pika_spec is None:
             return
         claimed = [
@@ -1301,6 +1344,10 @@ class MiniMaxH3Pipeline(
             raise ValueError(f"Pika H3 Flex cannot be combined with {' or '.join(claimed)}")
 
     def _validate_pika_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> PikaSpec | None:
+        """Return the server's Pika spec once ``sampling`` passes its checks for ``task``, or ``None`` without one.
+
+        Raises ``OmniClientError`` for a request the release does not serve.
+        """
         spec = self._pika_spec
         if spec is None:
             return None
@@ -1720,7 +1767,7 @@ class MiniMaxH3Pipeline(
         self._base_schedule_by_partition = {expected_partition: _read_base_schedule(release)}
         if ref2va_model_path is not None:
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
-        self._pika_spec = self._resolve_startup_pika(od_config, modular=modular)
+        self._pika_spec = self._resolve_startup_pika(od_config, modular=modular, model_root=model_root)
 
         encoder_model_path = (
             vae_model_path
@@ -2965,6 +3012,14 @@ class MiniMaxH3Pipeline(
         ``init_latents`` and ``refine`` turn the pass into a second, partial
         one: the rows start from those latents re-noised to the schedule
         position ``refine`` selects, and the returned schedules begin there.
+
+        On a Pika H3 Flex server the release sigmas, the re-noise sampler and a
+        request :class:`PikaNoise` replace ``sampler``, ``num_steps``, the shifts,
+        ``base_schedule``, the refinement noise and the precomputed noise; the noise
+        source draws the initial rows and the visual condition augmentation and is
+        returned as ``noise_source`` (``None`` elsewhere). Building it is collective
+        over the DiT ranks: a rank that fails raises on every rank, and noise that
+        differs across ranks raises ``RuntimeError``.
         """
         pika = self._pika_spec
         noise_source: PikaNoise | None = None
@@ -4288,6 +4343,10 @@ class MiniMaxH3Pipeline(
 
         Returns initial conditioning and optional request-owned window embeddings.
         Invalid continuation prompts are broadcast before any encoder collective.
+        On a Pika H3 Flex server, requests the release does not serve (its sampling
+        checks, control, timeline guides, latent-mask sources, latent_refine) fail
+        with ``OmniClientError`` before encoding, references are sized by the
+        release tiers, and no base-model initial noise is precomputed.
         """
         _, rank, _ = _dit_cpu_rank_world()
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
@@ -4619,6 +4678,15 @@ class MiniMaxH3Pipeline(
         sampling: Any,
         control_media: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Validate one request against this server and build its denoise context from its encoder conditioning.
+
+        The request's adapter heads are bound only once every check has passed; an Open-H3-Regenerate request
+        returns the context of :meth:`_prepare_regenerate_inputs` instead.
+
+        Raises:
+            OmniClientError, InvalidAttentionScheduleError, ValueError: a request this server cannot serve, or
+                invalid values or combinations.
+        """
         # Adapter heads are bound once this request has passed every check below. Until then the
         # DiT projects with its own, so a rejected request or one that takes the Regenerate path
         # never leaves or inherits another request's heads.
