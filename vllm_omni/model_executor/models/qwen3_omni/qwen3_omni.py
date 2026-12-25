@@ -2051,7 +2051,6 @@ class Qwen3OmniMoeForConditionalGeneration(
             # Move mask to device once (lazy), then reuse every step
             if self.suppressed_tokens.device != logits.device:
                 self.suppressed_tokens = self.suppressed_tokens.to(logits.device)
-            # Keep the existing finite sentinel where representable. FP16 bottoms out at -65504.
             mask_value = max(-1e9, torch.finfo(logits.dtype).min)
             logits.masked_fill_(self.suppressed_tokens.unsqueeze(0), mask_value)
         return logits

@@ -126,7 +126,6 @@ def test_talker_suppression_is_finite_and_preserves_unmasked_logits(dtype):
 def test_talker_prefill_uses_projection_dtype(dtype, token, merged):
     model = _make_model(dtype)
     ids = [_IM_START, _USER, token, _IM_START, _ASSISTANT, 10, 11, 12]
-    # This value is exactly representable in FP16 but rounds to 1 in BF16.
     words = torch.full((len(ids), _HIDDEN), 1 + 2**-10)
     hidden = torch.full_like(words, 2)
     tts = words[:1].unsqueeze(0)
