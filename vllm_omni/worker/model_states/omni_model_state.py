@@ -736,12 +736,28 @@ class OmniModelState(DefaultModelState):
         if input_ids is None:
             input_ids = input_batch.input_ids
 
+        req_indices = np.asarray(input_batch.idx_mapping_np[: input_batch.num_reqs]).tolist()
+        settled = self._mtp_state.settled if self._has_mtp else None
+        settled_rows: list[tuple[int, int, int, str]] = []
+        replay_rows: list[tuple[int, int, str, bool]] = []
+        # Declared identity decode has no per-row updates or hook work.
+        skip_decode_rows = self._decode_preprocess_is_identity and not self._has_mtp
+        is_prefilling_np = getattr(input_batch, "is_prefilling_np", None) if skip_decode_rows else None
+        rows: Iterable[tuple[int, int]] = enumerate(req_indices)
+        all_settled_decode = False
+        if settled is not None and is_prefilling_np is None and not self._mtp_state.has_pending_replay():
+            split = self._split_settled_rows(input_batch, req_indices, settled)
+            if split is not None:
+                settled_rows, rows = split
+                all_settled_decode = len(settled_rows) == input_batch.num_reqs and not rows
+
         embeds = model_inputs.get("inputs_embeds")
         if embeds is None:
             embeds = self.model.embed_input_ids(input_batch.input_ids[: input_batch.num_tokens])
             model_inputs["inputs_embeds"] = embeds
         elif (
-            not self.preprocess_keeps_mm_inputs
+            not all_settled_decode
+            and not self.preprocess_keeps_mm_inputs
             and self._static_inputs_embeds is not None
             and embeds.data_ptr() == self._static_inputs_embeds.data_ptr()
         ):
@@ -757,21 +773,10 @@ class OmniModelState(DefaultModelState):
         decode_mtp_rows: list[tuple[int, int]] = []
         text_step_batches: list[torch.Tensor] = []
 
-        req_indices = np.asarray(input_batch.idx_mapping_np[: input_batch.num_reqs]).tolist()
-        self._stage_batched_preprocess_inputs(req_indices, embeds.device)
+        if not all_settled_decode:
+            self._stage_batched_preprocess_inputs(req_indices, embeds.device)
 
         preprocess_entries: list[tuple[int, int, int, int, dict[str, Any], bool]] = []
-        settled = self._mtp_state.settled if self._has_mtp else None
-        settled_rows: list[tuple[int, int, int, str]] = []
-        replay_rows: list[tuple[int, int, str, bool]] = []
-        # Declared identity decode has no per-row updates or hook work.
-        skip_decode_rows = self._decode_preprocess_is_identity and not self._has_mtp
-        is_prefilling_np = getattr(input_batch, "is_prefilling_np", None) if skip_decode_rows else None
-        rows: Iterable[tuple[int, int]] = enumerate(req_indices)
-        if settled is not None and is_prefilling_np is None and not self._mtp_state.has_pending_replay():
-            split = self._split_settled_rows(input_batch, req_indices, settled)
-            if split is not None:
-                settled_rows, rows = split
         for i, req_idx in rows:
             if is_prefilling_np is not None and not is_prefilling_np[i]:
                 continue
