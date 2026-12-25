@@ -94,10 +94,6 @@ class ExternalEncoderModelState(OmniModelState):
                 prefetcher.finish_requests(scheduler_output.finished_req_ids)
             if scheduler_output.free_encoder_mm_hashes:
                 prefetcher.discard_hashes(scheduler_output.free_encoder_mm_hashes)
-            for new_req in scheduler_output.scheduled_new_reqs:
-                num_computed = getattr(new_req, "num_computed_tokens", 0)
-                if isinstance(num_computed, int) and num_computed > 0 and new_req.mm_features:
-                    prefetcher.release_request_features(new_req.req_id, new_req.mm_features, num_computed)
 
         missing = self._missing_cache_keys
         if not missing:

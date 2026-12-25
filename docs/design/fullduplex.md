@@ -141,8 +141,7 @@ even when different fields split a single modality into multiple RPCs.
 
 The prefetcher skips resident encoder cache keys and shared memory handles
 that the worker has yet to resolve. It shares a pending result only when
-the identifier, modality and embedding count match. For repeated media,
-a prefix hit releases the request's share only when it covers every occurrence.
+the identifier, modality and embedding count match.
 Queued, running and completed unclaimed features share a token budget equal
 to the scheduler's `encoder_cache_size`, with a separate limit of 512 entries.
 A feature larger than `duplex_encoder_prefetch_batch_tokens` bypasses prefetch
@@ -151,9 +150,9 @@ does for features that cannot fit after eviction.
 Finishing or aborting the last request immediately removes its unclaimed
 features from lookup. A running RPC keeps its reservation until it returns,
 including when it fails. The engine prefers model hooks for request
-prefetch, readiness, prefix release and completion. It uses the corresponding
-prefetcher method for each missing hook. With prefetch disabled, the generic
-client installs no readiness or prefix-release hooks on the scheduler.
+prefetch, readiness and completion. It uses the corresponding prefetcher
+method for each missing hook. With prefetch disabled, the generic client
+installs no readiness hook on the scheduler.
 Because the items in one RPC can share a packed tensor, the prefetcher
 keeps the full RPC charge until it releases or transfers the last item.
 A claimed feature stays visible until its result enters the cache. Eviction

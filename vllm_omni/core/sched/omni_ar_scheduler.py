@@ -7,7 +7,7 @@ import math
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -196,7 +196,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     request_input_ready: Callable[[Request], bool] | None = None
     input_defer_seconds: float = 0.0
     flush_encoder_inputs: Callable[[], None] | None = None
-    release_encoder_prefix_features: Callable[[str, Sequence[Any], int], None] | None = None
 
     def _encoder_input_ready_for_admission(self, request: Request) -> bool:
         """Return False while a local encoder is still preparing *request* within its deferral bound."""
@@ -310,25 +309,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             )
 
         self.kv_cache_manager.allocate_slots = allocate_slots  # type: ignore[method-assign]
-
-    def _prefix_cached_tokens(self, request: Request) -> int:
-        kv_mgr = self.kv_cache_manager
-        lookup_enabled = getattr(kv_mgr, "prefix_cache_lookup_enabled", None)
-        if callable(lookup_enabled):
-            if not lookup_enabled(request):
-                return 0
-        elif not getattr(kv_mgr, "enable_caching", False) or getattr(request, "skip_reading_prefix_cache", False):
-            return 0
-        get_max_hit = getattr(request, "get_max_cache_hit_length", None)
-        max_hit = int(get_max_hit()) if callable(get_max_hit) else request.num_tokens - 1
-        block_hashes = getattr(request, "block_hashes", None)
-        coordinator = getattr(kv_mgr, "coordinator", None)
-        find_hit = getattr(coordinator, "find_longest_cache_hit", None)
-        if max_hit <= 0 or not block_hashes or not callable(find_hit):
-            return 0
-        # Read-only lookup: avoid get_computed_blocks(), which may emit KV cache events.
-        hit = find_hit(block_hashes, max_hit)
-        return int(hit[1]) if hit else 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -508,16 +488,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         return
         is_initial = request.request_id not in self.requests
         super().add_request(request)
-        release_prefix = self.release_encoder_prefix_features
-        if (
-            release_prefix is not None
-            and is_initial
-            and self.requests.get(request.request_id) is request
-            and request.has_encoder_inputs
-        ):
-            computed = max(request.num_computed_tokens, self._prefix_cached_tokens(request))
-            if computed > 0:
-                release_prefix(request.request_id, request.mm_features, computed)
         # A streaming update may still be queued behind the current prefill.
         # Only _update_request_as_session may arm the save for that update.
         if ckpt_coord is not None and is_initial and self.requests.get(request.request_id) is request:

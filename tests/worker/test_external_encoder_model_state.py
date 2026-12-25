@@ -275,18 +275,12 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
 
     client.prefetcher.discard_hashes.assert_called_once_with(["sync"])
     client.prefetcher.discard_hashes.reset_mock()
-    hit_features = [_image("h_hit")]
     step = SchedulerOutput.make_empty()
     step.finished_req_ids = {"cancelled"}
     step.free_encoder_mm_hashes = ["prefetched"]
-    step.scheduled_new_reqs = [
-        Mock(spec=NewRequestData, req_id="r_hit", mm_features=hit_features, num_computed_tokens=4),
-        Mock(spec=NewRequestData, req_id="r_miss", mm_features=[_image("h_miss")], num_computed_tokens=0),
-    ]
     state.get_request_lifecycle(step)
     client.prefetcher.discard_hashes.assert_called_once_with(["prefetched"])
     client.prefetcher.finish_requests.assert_called_once_with({"cancelled"})
-    client.prefetcher.release_request_features.assert_called_once_with("r_hit", hit_features, 4)
 
     step2 = SchedulerOutput.make_empty()
     step2.encoder_cache_epoch = state._encoder_cache_epoch + 1

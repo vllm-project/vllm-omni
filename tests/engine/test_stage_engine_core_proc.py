@@ -368,7 +368,6 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
             request_input_ready=None,
             input_defer_seconds=0.0,
             flush_encoder_inputs=None,
-            release_encoder_prefix_features=None,
             finish_requests=Mock(),
         )
 
@@ -413,7 +412,7 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     state = SimpleNamespace(external_encoder_client=ext_client)
     disabled, scheduler = make_proc(SimpleNamespace(), state)
     assert disabled._early_request_prefetch is disabled._finish_request_prefetch is None
-    assert scheduler.request_input_ready is scheduler.release_encoder_prefix_features is None
+    assert scheduler.request_input_ready is None
     assert scheduler.input_defer_seconds == 0
 
     prefetcher = ext_client.prefetcher = Mock()
@@ -422,21 +421,18 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
     assert proc2._finish_request_prefetch is prefetcher.finish_requests
     assert scheduler2.request_input_ready is prefetcher.is_request_ready
     assert scheduler2.input_defer_seconds == pytest.approx(0.080)
-    assert scheduler2.release_encoder_prefix_features is prefetcher.release_request_features
 
     overrides = Mock(
         spec=[
             "early_request_prefetch",
             "finish_request_prefetch",
             "request_input_ready",
-            "release_encoder_prefix_features",
         ]
     )
     custom, scheduler3 = make_proc(overrides, state)
     assert custom._early_request_prefetch is overrides.early_request_prefetch
     assert custom._finish_request_prefetch is overrides.finish_request_prefetch
     assert scheduler3.request_input_ready is overrides.request_input_ready
-    assert scheduler3.release_encoder_prefix_features is overrides.release_encoder_prefix_features
 
     proc2._handle_client_request(EngineCoreRequestType.ABORT, ["r1", "r2"])
     prefetcher.finish_requests.assert_called_once_with({"r1", "r2"})

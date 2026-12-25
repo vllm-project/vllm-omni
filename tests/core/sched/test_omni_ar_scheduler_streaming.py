@@ -2550,55 +2550,6 @@ def test_external_encoder_publishes_only_successful_prefixes(
     assert [call.args[1] for call in publish.call_args_list] == ([8, prompt_len] if remaining > 8 else [prompt_len])
 
 
-def test_add_request_releases_prefix_covered_encoder_features_without_side_effects(route_scheduler_factory, mocker):
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-
-    init_none_hash(sha256)
-    scheduler = route_scheduler_factory(async_scheduling=False, external_encoder=True)
-    scheduler.max_num_encoder_input_tokens = 16
-    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=16)
-
-    def make_req(req_id, *, trailing_token=99):
-        prefix_mm = MultiModalFeatureSpec(
-            data=MultiModalKwargsItem({}),
-            modality="image",
-            identifier="prefix_img",
-            mm_position=PlaceholderRange(0, 4),
-        )
-        suffix_mm = MultiModalFeatureSpec(
-            data=MultiModalKwargsItem({}),
-            modality="image",
-            identifier="suffix_img",
-            mm_position=PlaceholderRange(8, 4),
-        )
-        return Request(
-            req_id,
-            [*range(8), trailing_token, 100, 101, 102],
-            SamplingParams(max_tokens=1),
-            None,
-            mm_features=[prefix_mm, suffix_mm],
-            block_hasher=get_request_block_hasher(4, sha256),
-        )
-
-    seed = make_req("seed", trailing_token=90)
-    scheduler.add_request(seed)
-    while not seed.is_finished():
-        _complete_route_step(scheduler, scheduler.schedule())
-
-    release_hook = MagicMock()
-    scheduler.release_encoder_prefix_features = release_hook
-    get_computed_spy = mocker.spy(scheduler.kv_cache_manager, "get_computed_blocks")
-
-    second = make_req("second", trailing_token=91)
-    scheduler.add_request(second)
-
-    release_hook.assert_called_once_with("second", second.mm_features, 8)
-    get_computed_spy.assert_not_called()
-
-
 def test_encoder_prefix_cache_guard_accepts_positional_allocate_slots(route_scheduler_factory):
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
     from vllm.utils.hashing import sha256

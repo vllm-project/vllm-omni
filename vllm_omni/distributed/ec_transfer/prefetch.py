@@ -189,15 +189,13 @@ class ExternalMMFeaturePrefetcher:
         mm_features = getattr(request, "mm_features", None)
         if not mm_features:
             return True
-        req_id = getattr(request, "request_id", None)
         with self._lock:
             for feature in mm_features:
                 if feature.identifier in self._cached_hashes:
                     continue
                 entry = self._entries.get(feature.identifier)
                 if entry is not None and not entry.future.done() and entry.matches(feature):
-                    if req_id is None or req_id in entry.owners:
-                        return False
+                    return False
         return True
 
     @torch.inference_mode()
@@ -319,32 +317,6 @@ class ExternalMMFeaturePrefetcher:
             with self._lock:
                 if self._entries.get(mm_hash) is entry:
                     encoder_cache.encoder_outputs[mm_hash] = owned
-                    self._remove(entry)
-
-    def release_request_features(self, request_id: str, mm_features: Sequence[Any], num_computed_tokens: int) -> None:
-        """Drop *request_id*'s ownership of features covered by computed/cached prefix tokens."""
-        if num_computed_tokens <= 0 or not mm_features:
-            return
-        uncovered = {
-            feature.identifier
-            for feature in mm_features
-            if feature.mm_position.offset + feature.mm_position.length > num_computed_tokens
-        }
-        covered = {
-            feature.identifier
-            for feature in mm_features
-            if feature.mm_position.offset + feature.mm_position.length <= num_computed_tokens
-            and feature.identifier not in uncovered
-        }
-        if not covered:
-            return
-        with self._lock:
-            for mm_hash in covered:
-                entry = self._entries.get(mm_hash)
-                if entry is None:
-                    continue
-                entry.owners.discard(request_id)
-                if not entry.owners:
                     self._remove(entry)
 
     def finish_requests(self, request_ids: set[str]) -> None:
