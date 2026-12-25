@@ -282,9 +282,9 @@ def pack_embeddings(output):
     if not tensors:
         return None, layout, [None] * len(leaves)
     first = tensors[0]
-    if len(tensors) == 1 and first.ndim > 0:
+    if len(tensors) == 1 and first.ndim == 2:
         return first.contiguous(), layout, [None if t is None else t.shape[0] for t in leaves]
-    if first.ndim > 0 and all(t.dtype == first.dtype and t.shape[1:] == first.shape[1:] for t in tensors[1:]):
+    if first.ndim == 2 and all(t.dtype == first.dtype and t.shape[1:] == first.shape[1:] for t in tensors[1:]):
         return torch.cat(tensors), layout, [None if t is None else t.shape[0] for t in leaves]
     packed, meta = _pack_heterogeneous(leaves, tensors)
     return packed, layout, meta

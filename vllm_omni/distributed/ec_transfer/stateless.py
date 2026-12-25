@@ -287,7 +287,9 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
                     num_tokens = raw_tokens
             if not isinstance(work.payload, dict):
                 raise ValueError(f"Expected mapping payload for encoder operation {work.operation!r}")
-            rows = num_tokens if num_tokens is not None and num_tokens > 0 else 1
+            if num_tokens is None or num_tokens <= 0:
+                num_tokens = 1 if work.exclusive else budget
+                work.exclusive = True
             preferred = "audio" if work.operation == "audio" else "image"
             if not allowed_modalities:
                 modality = preferred
@@ -297,7 +299,7 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
                 modality = preferred
             else:
                 modality = allowed_modalities[0]
-            return work.request(index, modality, rows, budget)
+            return work.request(index, modality, num_tokens, budget)
 
         def dispatch_encoder_work(self, operation: str, payload: dict[str, Any]):
             device = self._encoder_device

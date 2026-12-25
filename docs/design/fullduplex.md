@@ -120,7 +120,16 @@ before joining its workers, stopping the managed E and freeing IPC memory.
 The [Qwen3-Omni stateless encoder](../serving/full_duplex_api.md#run-a-separate-qwen3-omni-encoder)
 groups inputs by modality and charges each item for its embedding rows. For
 interleaved audio and video, each modality counts only its own positions.
-The generic producer splits a batched 3D tensor into one 2D view per item.
+Calls without a known row count, including profiling, run alone. When
+other work is submitted in the same batch, they reserve the full token
+budget. The server drains earlier requests before submitting an uncounted
+request and waits for it to finish before admitting more work. This keeps
+it isolated even when vLLM increases the encoder compute budget to fit a
+large media item. A sole request needs only one placeholder token.
+
+The generic producer splits a batched 3D tensor into one 2D
+view per item. The transport always presents a 2D tensor to vLLM and
+preserves each item's original shape for validation on the worker.
 The worker checks the item count, rank and expected embedding rows before
 publishing each RPC. A later timeout leaves earlier successful RPCs usable,
 even when different fields split a single modality into multiple RPCs.

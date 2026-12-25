@@ -60,6 +60,7 @@ class EncoderWork:
     error: str | None = None
     slot: IpcSlot | None = None
     spans: list[tuple[int, int]] | None = None
+    exclusive: bool = False
 
     def reply(self, ok: bool, value: object) -> None:
         if self.slot is not None:
@@ -222,22 +223,8 @@ def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[Enc
         work.reply(False, reason)
 
     waiting: dict[str, EncoderWork] = {}
-    try:
-        for work in batch:
-            if work.operation == "release":
-                model.discard_state(work)
-                continue
-            if work.slot is not None:
-                work.slot.received.wait()
-            try:
-                request = model.prepare_request(work, len(pending), budget)
-                engine.add_request(request)
-            except Exception as exc:  # noqa: BLE001
-                fail(work, str(exc) or type(exc).__name__)
-                continue
-            pending.append(work)
-            pending_by_key[work.key] = work
-            waiting[work.key] = work
+
+    def drain() -> None:
         while waiting:
             outputs, executed = engine.step()
             engine.post_step(executed)
@@ -256,6 +243,33 @@ def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[Enc
                         work.reply(True, work.descriptor)
             if not executed and waiting:
                 raise RuntimeError("Encoder scheduler made no progress")
+
+    try:
+        for work in batch:
+            if work.operation == "release":
+                model.discard_state(work)
+                continue
+            if work.slot is not None:
+                work.slot.received.wait()
+            try:
+                work.exclusive = len(batch) == 1
+                request = model.prepare_request(work, len(pending), budget)
+            except Exception as exc:  # noqa: BLE001
+                fail(work, str(exc) or type(exc).__name__)
+                continue
+            if work.exclusive:
+                drain()
+            try:
+                engine.add_request(request)
+            except Exception as exc:  # noqa: BLE001
+                fail(work, str(exc) or type(exc).__name__)
+                continue
+            pending.append(work)
+            pending_by_key[work.key] = work
+            waiting[work.key] = work
+            if work.exclusive:
+                drain()
+        drain()
     finally:
         if waiting:
             abort = getattr(engine, "abort_requests", None)

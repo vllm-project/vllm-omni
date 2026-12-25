@@ -186,6 +186,8 @@ class ExternalEncoderModelState(OmniModelState):
 
     def execute_mm_encoder(self, scheduled_encoder_inputs: dict[str, list[int]]) -> None:
         """Publish each successful RPC before starting the next multimodal batch."""
+        if not scheduled_encoder_inputs:
+            return
         client = self._external_encoder_client
         cached = set(self.encoder_cache.encoder_outputs)
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
@@ -218,6 +220,7 @@ class ExternalEncoderModelState(OmniModelState):
                     batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=sum(rows))
                 validate_mm_embeddings(batch_outputs, rows)
                 owned_outputs = [detach_shared_storage(tensor) for tensor in batch_outputs]
+                del batch_outputs
                 self.encoder_cache.encoder_outputs.update(zip(batch_hashes, owned_outputs, strict=True))
                 if client is not None and client.prefetcher is not None:
                     client.prefetcher.discard_hashes(batch_hashes)
