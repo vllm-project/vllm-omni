@@ -39,6 +39,8 @@ CROSSFADE_SECONDS = 0.015
 HARD_CUT_CROSSFADE_SECONDS = 0.03
 LOSSLESS_CLIPS = {"crf": "0", "preset": "ultrafast", "threads": "0"}
 ASPECT_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
+DEFAULT_BASE_URL = "http://localhost:8091"
 
 
 class RequestRefusedError(RuntimeError):
@@ -136,13 +138,12 @@ def splice(out_dir: Path) -> Path:
     manifest = load_manifest(out_dir)
     unmade = unmade_hops(manifest)
     if unmade:
-        raise ValueError(f"no clip yet for hop {', '.join(map(str, unmade))}: finish the film with run --resume")
+        raise ValueError(f"no up-to-date clip for hop {', '.join(map(str, unmade))}: finish the film with run --resume")
     plan = manifest["plan"]
     pieces = planner.splice_pieces(plan, planner.Geometry(**manifest["geometry"]))
     clips = [out_dir / manifest["hops"][piece["hop"]]["file"] for piece in pieces]
     sample_rate = int(probe(clips[0]).get("audio", {}).get("sample_rate", 48000))
     wav = out_dir / "film.wav"
-    write_wav(wav, film_audio(plan, pieces, clips, sample_rate), sample_rate)
     inputs = [arg for clip in clips for arg in ("-i", str(clip))]
     graph = ";".join(
         f"[{j}:v]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS[v{j}]"
@@ -150,20 +151,36 @@ def splice(out_dir: Path) -> Path:
     )
     graph += ";" + "".join(f"[v{j}]" for j in range(len(pieces))) + f"concat=n={len(pieces)}:v=1:a=0[v]"
     film = out_dir / manifest["film"]
+    partial = film.with_name(f"{film.stem}.partial{film.suffix}")
     fps = plan["geometry"]["fps"]
     video = ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps)]
     audio = ["-c:a", "aac", "-b:a", "192k"]
     maps = ["-filter_complex", graph, "-map", "[v]", "-map", f"{len(pieces)}:a"]
-    ffmpeg(*inputs, "-i", str(wav), *maps, *video, *audio, str(film))
-    wav.unlink()
-    frames = video_frames(film)
-    if frames != plan["film_frames"]:
-        raise RuntimeError(f"{film} has {frames} frames, the plan has {plan['film_frames']}")
+    try:
+        write_wav(wav, film_audio(plan, pieces, clips, sample_rate), sample_rate)
+        ffmpeg(*inputs, "-i", str(wav), *maps, *video, *audio, str(partial))
+        frames = video_frames(partial)
+        if frames != plan["film_frames"]:
+            raise RuntimeError(f"{film} has {frames} frames, the plan has {plan['film_frames']}")
+        partial.replace(film)
+    finally:
+        wav.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
     return film
 
 
 def unmade_hops(manifest: dict) -> list[int]:
-    return [index for index, entry in enumerate(manifest["hops"]) if not entry.get("file")]
+    entries, unmade = manifest["hops"], []
+    for index, entry in enumerate(entries):
+        parent = manifest["plan"]["hops"][index]["parent"]
+        current = (
+            parent is None
+            or entry.get("continue_from") == entries[parent].get("video_id")
+            or entries[parent].get("continue_into") == entry.get("video_id")
+        )
+        if not entry.get("file") or parent in unmade or not current:
+            unmade.append(index)
+    return unmade
 
 
 def load_manifest(out_dir: Path) -> dict:
@@ -254,6 +271,25 @@ def download(base_url: str, video_id: str, path: Path) -> None:
                 out.write(chunk)
 
 
+def reference_slice(out_dir: Path, manifest: dict, index: int) -> Path:
+    plan, request = manifest["plan"], manifest["request"]
+    path = out_dir / "refs" / f"hop_{index:03d}.mp4"
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        partial = path.with_name(f"{path.stem}.partial.mp4")
+        start, end = planner.reference_span(plan, index, request["reference_frames"])
+        frames = plan["hops"][index]["reference"]["frames"]
+        cut_reference(out_dir / request["reference"], partial, start, end, frames, plan["geometry"]["fps"])
+        partial.replace(path)
+    size = path.stat().st_size
+    if size > MAX_REFERENCE_VIDEO_BYTES:
+        raise ValueError(
+            f"{path} is {size / 2**20:.1f} MiB, over the server's {MAX_REFERENCE_VIDEO_BYTES >> 20} MiB reference "
+            "video limit: scale the reference video down and run again in a new --out-dir"
+        )
+    return path
+
+
 def missing_source(message: str, extra: dict) -> tuple[str, str] | None:
     for key in ("continue_from", "continue_into"):
         source = extra.get(key)
@@ -274,6 +310,7 @@ def generate(
     prompt: str | None,
     regenerate: bool,
     window: int | None = None,
+    resume: str = "run --resume",
 ) -> dict:
     plan, request = manifest["plan"], manifest["request"]
     hop = plan["hops"][index]
@@ -289,13 +326,7 @@ def generate(
         window=window,
         continue_into=manifest["geometry"]["continue_into"],
     )
-    files = []
-    if hop["reference"] is not None:
-        files.append(out_dir / "refs" / f"hop_{index:03d}.mp4")
-        if not files[0].exists():
-            files[0].parent.mkdir(exist_ok=True)
-            start, end = planner.reference_span(plan, index, request["reference_frames"])
-            cut_reference(out_dir / request["reference"], files[0], start, end, hop["reference"]["frames"], fps)
+    files = [] if hop["reference"] is None else [reference_slice(out_dir, manifest, index)]
     extra = request["extra_params"]
     if extra.get("task") == "fl2va" and index:
         extra = {**extra, "task": "t2va"}
@@ -309,10 +340,29 @@ def generate(
         "seed": str(body["seed"]),
         "extra_params": json.dumps({**extra, **body["extra_params"]}),
     }
+    pending = manifest["hops"][index].get("pending")
+    entry = {key: value for key, value in manifest["hops"][index].items() if key != "pending"}
+    job = {"base_url": manifest["base_url"], "fields": fields}
     try:
-        video_id = submit(manifest["base_url"], fields, files)
+        if pending is not None and {key: pending[key] for key in job} == job:
+            video_id = pending["video_id"]
+        else:
+            video_id = submit(manifest["base_url"], fields, files)
+            manifest["hops"][index] = {**entry, "pending": {"video_id": video_id, **job}}
+            save_manifest(out_dir, manifest)
         print(f"hop {index}: {video_id} ({body['num_frames']} frames, seed {body['seed']})", flush=True)
-        wait(manifest["base_url"], video_id, args.poll_seconds, args.timeout)
+        try:
+            wait(manifest["base_url"], video_id, args.poll_seconds, args.timeout)
+        except BaseException as exc:
+            gone = isinstance(exc, requests.HTTPError) and getattr(exc.response, "status_code", None) == 404
+            if not gone and isinstance(exc, (TimeoutError, KeyboardInterrupt, requests.RequestException)):
+                print(
+                    f"{video_id} keeps running: {resume} waits for it instead of submitting it again", file=sys.stderr
+                )
+            else:
+                manifest["hops"][index] = entry
+                save_manifest(out_dir, manifest)
+            raise
     except RequestRefusedError as exc:
         missing = missing_source(str(exc), body["extra_params"])
         if missing is not None:
@@ -341,7 +391,17 @@ def generate(
         if body["extra_params"].get("continue_return_overlap") and frames == hop["num_frames"]:
             hint = "; the server trimmed the overlap, so plan this film with --no-return-overlap"
         raise RuntimeError(f"hop {index}: {video_id} returned {frames} frames, the plan expects {expected}{hint}")
-    return {"video_id": video_id, "file": name, "reroll": reroll, "prompt": body["prompt"]}
+    manifest["hops"][index] = entry
+    sources = {
+        key: body["extra_params"][key] for key in ("continue_from", "continue_into") if key in body["extra_params"]
+    }
+    return {"video_id": video_id, "file": name, "reroll": reroll, "prompt": body["prompt"], **sources}
+
+
+def replaced(old: dict, new: dict) -> dict:
+    if old.get("file"):
+        new["history"] = [*old.get("history", []), {key: old[key] for key in ("video_id", "file", "reroll", "prompt")}]
+    return new
 
 
 def job_task(args: argparse.Namespace) -> str:
@@ -358,6 +418,13 @@ def check_first_frame(plan: dict, request: dict) -> None:
         return
     if len(request["images"]) != 1 or {"frame_index", "frame_indices"} & set(extra):
         raise ValueError("an FL2VA plan of several hops takes one first-frame image; later hops continue as T2VA")
+    later_shot = any(hop["parent"] is None for hop in plan["hops"][1:])
+    sized = {"width", "height"} <= set(request["fields"])
+    if not sized and (later_shot or "aspect_ratio" in {**request["fields"], **extra}):
+        raise ValueError(
+            "an FL2VA plan of several hops needs --size when it has a later shot or an aspect_ratio: "
+            "those T2VA hops may not get the canvas of the first frame"
+        )
 
 
 def make_plan(args: argparse.Namespace, work: Path, geometry: planner.Geometry) -> tuple[dict, Path | None, int | None]:
@@ -448,11 +515,14 @@ def cmd_run(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     if args.resume:
         manifest = load_manifest(out_dir)
+        if args.base_url:
+            manifest["base_url"] = args.base_url.rstrip("/")
+            save_manifest(out_dir, manifest)
     elif (out_dir / "manifest.json").exists():
         raise SystemExit(f"{out_dir / 'manifest.json'} exists: pass --resume or use another --out-dir")
     else:
         request = request_template(args)
-        base_url = args.base_url.rstrip("/")
+        base_url = (args.base_url or DEFAULT_BASE_URL).rstrip("/")
         geometry = server_geometry(base_url)
         out_dir.mkdir(parents=True, exist_ok=True)
         plan, reference, reference_frames = make_plan(args, out_dir, geometry)
@@ -470,9 +540,16 @@ def cmd_run(args: argparse.Namespace) -> None:
             "film": "film.mp4",
         }
         save_manifest(out_dir, manifest)
-    for index, entry in enumerate(manifest["hops"]):
-        if not entry.get("file"):
-            manifest["hops"][index] = generate(out_dir, manifest, index, args, reroll=0, prompt=None, regenerate=False)
+    for index, hop in enumerate(manifest["plan"]["hops"]):
+        if hop["reference"] is not None:
+            reference_slice(out_dir, manifest, index)
+    for index in range(len(manifest["hops"])):
+        if index in unmade_hops(manifest):
+            old = manifest["hops"][index]
+            new = generate(
+                out_dir, manifest, index, args, reroll=next_reroll(old), prompt=old.get("prompt"), regenerate=False
+            )
+            manifest["hops"][index] = replaced(old, new)
             save_manifest(out_dir, manifest)
     print(splice(out_dir))
 
@@ -484,9 +561,17 @@ def next_reroll(entry: dict) -> int:
 def cmd_regen(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     manifest = load_manifest(out_dir)
+    if args.base_url:
+        manifest["base_url"] = args.base_url.rstrip("/")
+        save_manifest(out_dir, manifest)
     hops = manifest["plan"]["hops"]
     if not 0 <= args.hop < len(hops):
         raise ValueError(f"--hop {args.hop} is outside the plan's hops 0 to {len(hops) - 1}")
+    if hops[args.hop]["parent"] in unmade_hops(manifest):
+        raise ValueError(
+            f"hop {args.hop} continues hop {hops[args.hop]['parent']}, which has no up-to-date clip: "
+            "finish the film with run --resume first"
+        )
     end = args.hop + 1
     while args.onward and end < len(hops) and hops[end]["parent"] == end - 1:
         end += 1
@@ -508,18 +593,16 @@ def cmd_regen(args: argparse.Namespace) -> None:
             prompt=args.prompt if first and args.prompt is not None else old.get("prompt"),
             regenerate=not args.onward,
             window=args.window if first else None,
+            resume="the same regen" if first else "run --resume",
         )
-        if old.get("file"):
-            new["history"] = [
-                *old.get("history", []),
-                {key: old[key] for key in ("video_id", "file", "reroll", "prompt")},
-            ]
-        manifest["hops"][index] = new
+        manifest["hops"][index] = replaced(old, new)
         save_manifest(out_dir, manifest)
     unmade = unmade_hops(manifest)
     if unmade and not args.no_splice:
         hops_left = ", ".join(map(str, unmade))
-        print(f"not spliced: no clip yet for hop {hops_left}; finish the film with run --resume", file=sys.stderr)
+        print(
+            f"not spliced: no up-to-date clip for hop {hops_left}; finish the film with run --resume", file=sys.stderr
+        )
     elif not args.no_splice:
         print(splice(out_dir))
 
@@ -578,9 +661,15 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="Generate every hop and splice the film")
     add_planner_args(run)
     add_server_args(run)
-    run.add_argument("--base-url", default="http://localhost:8091")
+    run.add_argument(
+        "--base-url", help=f"Server URL (default {DEFAULT_BASE_URL}); with --resume, replaces the manifest's"
+    )
     run.add_argument("--out-dir", required=True)
-    run.add_argument("--resume", action="store_true", help="Continue the hops missing from an existing manifest")
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        help="Make the hops an existing manifest lacks or that continue a replaced clip, waiting for recorded jobs",
+    )
     run.add_argument(
         "--image", action="append", default=[], help="Ref2VA reference image for every hop, or the FL2VA first frame"
     )
@@ -591,6 +680,7 @@ def main(argv: list[str] | None = None) -> None:
     regen = sub.add_parser("regen", help="Regenerate one hop in place and splice again")
     add_server_args(regen)
     regen.add_argument("--out-dir", required=True)
+    regen.add_argument("--base-url", help="Replaces the manifest's server URL")
     regen.add_argument("--hop", type=int, required=True)
     regen.add_argument("--prompt")
     regen.add_argument(

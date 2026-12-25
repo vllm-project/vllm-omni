@@ -693,7 +693,13 @@ def test_generate_sends_one_request_per_hop(lv, client, server, tmp_path):
         manifest["hops"][index] = client.generate(
             tmp_path, manifest, index, args, reroll=0, prompt=None, regenerate=False
         )
-    assert manifest["hops"][1] == {"video_id": "v1", "file": "hop_001_r0.mp4", "reroll": 0, "prompt": "p"}
+    assert manifest["hops"][1] == {
+        "video_id": "v1",
+        "file": "hop_001_r0.mp4",
+        "reroll": 0,
+        "prompt": "p",
+        "continue_from": "v0",
+    }
     post = server.posts[1]
     assert post["url"] == "http://server/v1/videos"
     assert post["uploads"] == [("input_references", "character.png", b"png", "image/png")]
@@ -1005,10 +1011,15 @@ def test_regen_onward_in_an_unfinished_multi_shot_film_leaves_later_shots_to_res
     assert all(hops[index].get("file") for index in range(starts[1]))
     assert not any(hops[index].get("file") for index in range(starts[1], len(hops)))
     unmade = ", ".join(map(str, range(starts[1], len(hops))))
-    assert f"not spliced: no clip yet for hop {unmade}; finish the film with run --resume" in capsys.readouterr().err
+    assert (
+        f"not spliced: no up-to-date clip for hop {unmade}; finish the film with run --resume"
+        in capsys.readouterr().err
+    )
     assert spliced == []
     monkeypatch.setattr(client, "splice", real_splice)
-    with pytest.raises(SystemExit, match=f"^error: no clip yet for hop {unmade}: finish the film with run --resume$"):
+    with pytest.raises(
+        SystemExit, match=f"^error: no up-to-date clip for hop {unmade}: finish the film with run --resume$"
+    ):
         client.main(["splice", "--out-dir", str(out)])
     monkeypatch.setattr(client, "splice", fake_splice)
     client.main(["run", "--out-dir", str(out), "--resume"])
@@ -1277,3 +1288,214 @@ def test_cut_reference_pads_past_the_source_end(client, tmp_path):
     audio = client.decode_audio(out, 48000)
     assert np.abs(audio[:, : 48000 * 36 // 24 - 2048]).max() > 0.3
     assert np.abs(audio[:, 48000 * 36 // 24 + 2048 :]).max() < 0.01
+
+
+def test_an_fl2va_plan_needs_a_size_for_a_later_shot_or_an_aspect_ratio(lv, client, server, monkeypatch, tmp_path):
+    image = str(tmp_path / "first.png")
+    one_shot = lv.plan(480, prompt="p", task="fl2va")
+    two_shots = lv.plan(None, prompt="", segments=segments((10, "a"), (8, "b")), task="fl2va")
+    assert any(hop["parent"] is None for hop in two_shots["hops"][1:])
+    extra = {"task": "fl2va"}
+    client.check_first_frame(one_shot, {"fields": {}, "extra_params": extra, "images": [image]})
+    client.check_first_frame(
+        two_shots, {"fields": {"width": "960", "height": "768"}, "extra_params": extra, "images": [image]}
+    )
+    for plan, fields in ((two_shots, {}), (two_shots, {"width": "960"}), (one_shot, {"aspect_ratio": "4:3"})):
+        with pytest.raises(ValueError, match="needs --size when it has a later shot or an aspect_ratio"):
+            client.check_first_frame(plan, {"fields": fields, "extra_params": extra, "images": [image]})
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
+    board = tmp_path / "board.json"
+    board.write_text(json.dumps({"type": "segments", "segments": segments((10, "a"), (8, "b"))}))
+    argv = ["run", "--base-url", "http://server", "--out-dir", str(tmp_path / "job"), "--storyboard", str(board)]
+    with pytest.raises(SystemExit, match="needs --size"):
+        client.main([*argv, "--image", image])
+    assert server.posts == []
+
+
+def test_a_regen_onward_that_fails_part_way_leaves_the_rest_of_the_shot_to_resume(
+    client, server, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
+    real_splice = client.splice
+    monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
+    out = tmp_path / "job"
+    flags = "--base-url http://server --frames 640 --prompt p --size 1344x768".split()
+    client.main(["run", "--out-dir", str(out), *flags])
+    assert [entry["video_id"] for entry in client.load_manifest(out)["hops"]] == ["v0", "v1", "v2"]
+
+    def stall(base_url, video_id, poll_seconds, timeout):
+        if video_id == "v4":
+            raise TimeoutError(f"{video_id} is still in_progress after {timeout:g} s")
+
+    monkeypatch.setattr(client, "wait", stall)
+    with pytest.raises(SystemExit, match="^error: v4 is still in_progress"):
+        client.main(["regen", "--out-dir", str(out), "--hop", "0", "--onward"])
+    assert "v4 keeps running: run --resume waits for it instead of submitting it again" in capsys.readouterr().err
+    manifest = client.load_manifest(out)
+    assert [entry["video_id"] for entry in manifest["hops"]] == ["v3", "v1", "v2"]
+    assert client.unmade_hops(manifest) == [1, 2]
+    with pytest.raises(SystemExit, match="^error: hop 2 continues hop 1, which has no up-to-date clip"):
+        client.main(["regen", "--out-dir", str(out), "--hop", "2"])
+    assert len(server.posts) == 5
+    with pytest.raises(ValueError, match="^no up-to-date clip for hop 1, 2: finish the film with run --resume$"):
+        real_splice(out)
+    monkeypatch.setattr(client, "wait", lambda *args: None)
+    client.main(["run", "--out-dir", str(out), "--resume"])
+    hops = client.load_manifest(out)["hops"]
+    assert [entry["video_id"] for entry in hops] == ["v3", "v4", "v5"]
+    assert [post["extra_params"].get("continue_from") for post in server.posts[3:]] == [None, "v3", "v4"]
+    assert [old["video_id"] for old in hops[1]["history"]] == ["v1"] and hops[2]["reroll"] == 1
+
+    def stall_v6(base_url, video_id, poll_seconds, timeout):
+        if video_id == "v6":
+            raise TimeoutError(f"{video_id} is still in_progress after {timeout:g} s")
+
+    monkeypatch.setattr(client, "wait", stall_v6)
+    with pytest.raises(SystemExit, match="v6 is still in_progress"):
+        client.main(["regen", "--out-dir", str(out), "--hop", "2"])
+    assert "v6 keeps running: the same regen waits for it instead of submitting it again" in capsys.readouterr().err
+
+
+def test_resume_waits_for_a_job_left_running_and_submits_a_failed_job_again(
+    client, server, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
+    monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
+    flags = "--base-url http://server --frames 640 --prompt p --size 1344x768".split()
+
+    def fail(video_id, error):
+        def wait(base_url, job, poll_seconds, timeout):
+            if job == video_id:
+                raise error
+
+        return wait
+
+    def ids(out):
+        return [entry.get("video_id") for entry in client.load_manifest(out)["hops"]]
+
+    left = tmp_path / "left"
+    monkeypatch.setattr(client, "wait", fail("v1", TimeoutError("v1 is still queued after 1 s")))
+    with pytest.raises(SystemExit, match="^error: v1 is still queued after 1 s$"):
+        client.main(["run", "--out-dir", str(left), *flags])
+    assert client.load_manifest(left)["hops"][1]["pending"]["video_id"] == "v1"
+    assert "v1 keeps running: run --resume waits for it instead of submitting it again" in capsys.readouterr().err
+    monkeypatch.setattr(client, "wait", lambda *args: None)
+    client.main(["run", "--out-dir", str(left), "--resume"])
+    assert ids(left) == ["v0", "v1", "v2"] and len(server.posts) == 3
+
+    gone = tmp_path / "gone"
+    monkeypatch.setattr(client, "wait", fail("v4", TimeoutError("v4 is still queued after 1 s")))
+    with pytest.raises(SystemExit, match="v4 is still queued"):
+        client.main(["run", "--out-dir", str(gone), *flags])
+    monkeypatch.setattr(
+        client, "wait", fail("v4", requests.HTTPError("502 Server Error", response=http_response(502, {})))
+    )
+    with pytest.raises(SystemExit, match="502 Server Error"):
+        client.main(["run", "--out-dir", str(gone), "--resume"])
+    assert client.load_manifest(gone)["hops"][1]["pending"]["video_id"] == "v4" and len(server.posts) == 5
+    monkeypatch.setattr(
+        client, "wait", fail("v4", requests.HTTPError("404 Client Error: Not Found", response=http_response(404, {})))
+    )
+    with pytest.raises(SystemExit, match="404 Client Error"):
+        client.main(["run", "--out-dir", str(gone), "--resume"])
+    assert "pending" not in client.load_manifest(gone)["hops"][1] and len(server.posts) == 5
+    monkeypatch.setattr(client, "wait", lambda *args: None)
+    client.main(["run", "--out-dir", str(gone), "--resume"])
+    assert ids(gone) == ["v3", "v5", "v6"]
+
+    moved = tmp_path / "moved"
+    monkeypatch.setattr(client, "wait", fail("v8", TimeoutError("v8 is still queued after 1 s")))
+    with pytest.raises(SystemExit, match="v8 is still queued"):
+        client.main(["run", "--out-dir", str(moved), *flags])
+    monkeypatch.setattr(client, "wait", lambda *args: None)
+    client.main(["run", "--out-dir", str(moved), "--resume", "--base-url", "http://other/"])
+    manifest = client.load_manifest(moved)
+    assert ids(moved) == ["v7", "v9", "v10"] and manifest["base_url"] == "http://other"
+    assert [post["url"] for post in server.posts[7:]] == ["http://server/v1/videos"] * 2 + [
+        "http://other/v1/videos"
+    ] * 2
+
+    failed = tmp_path / "failed"
+    monkeypatch.setattr(client, "wait", fail("v12", client.RequestRefusedError("v12 failed (400): refused")))
+    with pytest.raises(SystemExit, match="refused"):
+        client.main(["run", "--out-dir", str(failed), *flags])
+    assert "pending" not in client.load_manifest(failed)["hops"][1]
+    monkeypatch.setattr(client, "wait", lambda *args: None)
+    client.main(["run", "--out-dir", str(failed), "--resume"])
+    assert ids(failed) == ["v11", "v13", "v14"]
+    client.main(["regen", "--out-dir", str(failed), "--hop", "1", "--base-url", "http://third"])
+    assert server.posts[-1]["url"] == "http://third/v1/videos"
+    assert server.posts[-1]["extra_params"]["continue_into"] == "v14"
+    assert client.unmade_hops(client.load_manifest(failed)) == []
+
+
+def test_reference_slices_are_cut_before_the_first_request(client, server, monkeypatch, tmp_path):
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
+    monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
+    monkeypatch.setattr(client, "normalize_reference", lambda src, dst, fps: dst.write_bytes(b"reference") and 300)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    cut = []
+
+    def interrupted(src, dst, start, end, frames, fps):
+        cut.append(dst.name)
+        dst.write_bytes(b"partial")
+        if dst.name == "hop_001.partial.mp4":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(client, "cut_reference", interrupted)
+    out = tmp_path / "job"
+    argv = ["run", "--base-url", "http://server", "--out-dir", str(out), "--reference-video", str(source)]
+    with pytest.raises(KeyboardInterrupt):
+        client.main([*argv, "--prompt", "p"])
+    assert cut == ["hop_000.partial.mp4", "hop_001.partial.mp4"] and server.posts == []
+    assert (out / "refs" / "hop_000.mp4").exists() and not (out / "refs" / "hop_001.mp4").exists()
+    hops = len(client.load_manifest(out)["plan"]["hops"])
+    assert hops >= 3
+
+    def sized(src, dst, start, end, frames, fps):
+        cut.append(dst.name)
+        dst.write_bytes(b"x" * (9 if dst.name == "hop_002.partial.mp4" else 8))
+
+    monkeypatch.setattr(client, "cut_reference", sized)
+    monkeypatch.setattr(client, "MAX_REFERENCE_VIDEO_BYTES", 8)
+    with pytest.raises(SystemExit, match="hop_002.mp4 is 0.0 MiB, over the server's 0 MiB reference video limit"):
+        client.main(["run", "--out-dir", str(out), "--resume"])
+    assert server.posts == []
+    monkeypatch.setattr(client, "MAX_REFERENCE_VIDEO_BYTES", 9)
+    client.main(["run", "--out-dir", str(out), "--resume"])
+    assert len(server.posts) == hops
+    assert cut[2:] == [f"hop_{index:03d}.partial.mp4" for index in range(1, hops)]
+
+
+def test_the_reference_video_limit_is_the_servers(client):
+    from vllm_omni.entrypoints.openai.video.generation.helpers import MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES
+
+    assert client.MAX_REFERENCE_VIDEO_BYTES == MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES
+
+
+@needs_ffmpeg
+def test_a_failed_splice_keeps_the_previous_film(lv, client, monkeypatch, tmp_path):
+    plan = lv.plan(500, prompt="p")
+    hops = []
+    for hop, color in zip(plan["hops"], ("red", "blue")):
+        hops.append({"file": f"hop_{hop['index']:03d}_r0.mp4"})
+        synthetic_clip(client, tmp_path / hops[-1]["file"], hop["window"], color, hop["global_start"])
+    client.save_manifest(
+        tmp_path, {"plan": plan, "hops": hops, "film": "film.mp4", "geometry": dataclasses.asdict(lv.Geometry())}
+    )
+    film = client.splice(tmp_path)
+    before = film.read_bytes()
+    real_ffmpeg = client.ffmpeg
+
+    def fail_the_film(*args):
+        if args[-1].endswith("film.partial.mp4"):
+            Path(args[-1]).write_bytes(b"truncated")
+            raise client.subprocess.CalledProcessError(1, "ffmpeg")
+        return real_ffmpeg(*args)
+
+    monkeypatch.setattr(client, "ffmpeg", fail_the_film)
+    with pytest.raises(client.subprocess.CalledProcessError):
+        client.splice(tmp_path)
+    assert film.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.glob("film*")) == ["film.mp4"]

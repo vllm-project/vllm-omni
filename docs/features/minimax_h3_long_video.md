@@ -59,8 +59,10 @@ python tools/minimax_h3/long_video.py run --base-url http://localhost:8091 --out
 ```
 
 A reference video that drives the motion (video edit, character replacement)
-is sliced per hop. The film length defaults to the reference length, and
-`--detect-cuts` adds its scene cuts:
+is sliced per hop, every slice before the first request. A slice larger than
+the server's 50 MiB reference video limit stops the run before it starts;
+scale such a reference down. The film length defaults to the reference
+length, and `--detect-cuts` adds its scene cuts:
 
 ```bash
 python tools/minimax_h3/long_video.py run --base-url http://localhost:8091 --out-dir replace \
@@ -69,9 +71,20 @@ python tools/minimax_h3/long_video.py run --base-url http://localhost:8091 --out
 ```
 
 `run` writes `manifest.json` (the server geometry, the plan, the request
-template and each hop's job id, re-roll and clip file), one clip per hop, and
-`film.mp4`. `run --resume` continues the hops the manifest is missing; `splice`
-rebuilds `film.mp4`.
+template and each hop's job id, the clips it continues, re-roll and clip file),
+one clip per hop, and `film.mp4`. It records a job id as soon as the server
+accepts the request. After a timeout, an interrupt or a lost connection the
+job keeps running: `run --resume` waits for it instead of submitting it again,
+and so does the same `regen` for the hop it regenerates
+(`DELETE /v1/videos/{id}` cancels the job). A recorded job that failed, or that
+the server no longer knows (404: deleted, or lost in a restart), is dropped,
+and the next run submits it again. `regen` refuses a hop whose previous hop
+has no up-to-date clip; `run --resume` makes that one first. `run --resume` makes the hops the manifest is
+missing and the hops that continue a clip that has since been replaced. With
+`--base-url`, it and `regen` use another server, which must hold the latents
+of the clips they continue, for example in a shared `latent_cache_dir`.
+`splice` rebuilds `film.mp4` and replaces the old film only once the new one
+is complete.
 
 ## How hops map onto requests
 
@@ -102,7 +115,9 @@ Ref2VA `--image` references go with every hop. An FL2VA `--image` is the
 film's first frame, so only the plan's first hop sends it with `task: fl2va`.
 Every later hop, the first hop of a later shot included, is a T2VA request
 without it, as later in-request FL2VA windows drop the keyframe. A plan of
-several hops therefore takes exactly one FL2VA image.
+several hops therefore takes exactly one FL2VA image, and needs `--size` when
+it has a later shot or an `aspect_ratio`: those T2VA hops cannot take the
+canvas of the first frame.
 
 A continued hop returns its window when it sends `continue_return_overlap`
 (the overlap, then its new frames) and only its new frames otherwise. A
@@ -269,11 +284,13 @@ there, so use `--onward`.
 ordinary continuations, without `continue_into`. Use it when the server refuses
 `continue_into`, or no longer holds hop k+1. Hops of the shot after k that have
 no clip yet, as when `run --resume` stopped at a clip the server no longer
-holds, are generated as well. While a hop still has no clip, `regen` does not
-splice the film and says which hops `run --resume` has to make, and `splice`
-refuses with the same message.
-If it fails part-way, the manifest keeps the hops already regenerated, and
-rerunning `regen --hop k --onward` from the failed hop resumes.
+holds, are generated as well. While a hop has no up-to-date clip, `regen` does
+not splice the film and says which hops `run --resume` has to make, and
+`splice` refuses with the same message.
+If it fails part-way, the manifest keeps the hops already regenerated; the
+later hops of the shot still continue the replaced clips, so `splice` refuses
+them and `run --resume`, or `regen --hop k --onward` from the failed hop,
+makes them again.
 
 ## Splicing
 
