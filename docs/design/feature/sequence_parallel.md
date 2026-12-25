@@ -411,6 +411,7 @@ NOTE: be careful to test adequately when refactoring classes that take this styl
 
 With `clone_shard=True`, memory savings require callers to drop their references to the full tensor.
 Other references to the same storage also keep the full allocation alive.
+With multiple SP ranks, a platform that returns `False` from `supports_strided_sp_shards()` forces a contiguous copy even when `clone_shard=False`. Single-rank inputs are unchanged.
 
 **SequenceParallelOutput Parameters:**
 
