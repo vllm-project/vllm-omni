@@ -37,9 +37,7 @@ def run_fused_moe(layer, x: torch.Tensor, weights: torch.Tensor, indices: torch.
             w13_weight_scale=up.scale,
             w2_weight_scale=down.scale,
         )
-    nz = getattr(up, "gelu_nz", False)
     n = layer.router.gate.out_features
-    # Vidu has already gathered the input and owns the final reduction.
     return get_fused_moe()(
         hidden_states=x,
         router_logits=weights[:, :1].expand(-1, n),
@@ -47,8 +45,8 @@ def run_fused_moe(layer, x: torch.Tensor, weights: torch.Tensor, indices: torch.
         top_k=indices.shape[1],
         w13_weight=w1,
         w2_weight=w2,
-        activation="gelu_tanh" if nz else "gelu",
-        use_fused_op=nz,
+        activation="gelu",
+        use_fused_op=False,
         custom_routing_function=lambda **_: (weights, indices),
         tp_group=None if layer.expert_parallel else layer.tp_group,
         ep_group=layer.tp_group if layer.expert_parallel else None,

@@ -140,9 +140,7 @@ four-device validation with the full checkpoint. Online MXFP8 requires A5.
 With online MXFP8, TP quantizes the same projections as native TP.
 In EP mode, only the experts are quantized.
 Attention and dense projections stay in BF16. Keep FC1 and FC2 at the
-same precision. On A5, `VIDU_MOE_NZ=1` optionally packs the 4096 × 1920
-MXFP8 FC1 weights in NZ format and selects the tanh approximation to
-GELU. Leave it unset for exact GELU.
+same precision. Both layouts use exact GELU.
 
 ## Start the server
 

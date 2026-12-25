@@ -86,15 +86,15 @@ def test_tp_experts_keep_ffn_shards(monkeypatch):
     assert model.experts.linear_fc2.weight.shape == (8, 4, 8)
 
 
-@pytest.mark.parametrize("ep,nz", [(False, False), (True, False), (True, True)])
-def test_mindiesd_mxfp8_scales_and_activation(monkeypatch, ep, nz):
+@pytest.mark.parametrize("ep", [False, True])
+def test_mindiesd_mxfp8_scales_and_activation(monkeypatch, ep):
     fused = Mock()
     monkeypatch.setattr(vidu_s3_moe, "get_fused_moe", lambda: fused)
     monkeypatch.setitem(sys.modules, "mindiesd.quantization.config", SimpleNamespace(QuantConfig=dict))
     monkeypatch.setitem(
         sys.modules, "mindiesd.quantization.mode", SimpleNamespace(QuantAlgorithm=SimpleNamespace(W8A8_MXFP8="mx"))
     )
-    up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn), scale=object(), gelu_nz=nz)
+    up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn), scale=object())
     down = SimpleNamespace(weight=torch.empty(2, 4, 8, dtype=torch.float8_e4m3fn), scale=object())
     layer = SimpleNamespace(
         experts=SimpleNamespace(linear_fc1=up, linear_fc2=down),
@@ -108,8 +108,8 @@ def test_mindiesd_mxfp8_scales_and_activation(monkeypatch, ep, nz):
     assert args["ep_group" if ep else "tp_group"] is layer.tp_group
     assert args["quant_config"] == {"quant_algo": "mx"}
     assert args["w13_weight_scale"] is up.scale and args["w2_weight_scale"] is down.scale
-    assert args["activation"] == ("gelu_tanh" if nz else "gelu")
-    assert args["use_fused_op"] is nz
+    assert args["activation"] == "gelu"
+    assert args["use_fused_op"] is False
     down.weight = down.weight.bfloat16()
     with pytest.raises(ValueError, match="precision pair"):
         vidu_s3_moe.run_fused_moe(layer, x, torch.rand(1, 2), torch.tensor([[1, 3]]))
