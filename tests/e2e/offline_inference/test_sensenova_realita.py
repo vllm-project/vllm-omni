@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Offline E2E test for SenseNova-Realita V1.0 RefA2V through the registered pipeline.
 
-Set ``SENSENOVA_REALITA_MODEL`` to run against a local copy of the checkpoint.
+Set ``SENSENOVA_REALITA_MODEL`` to run against a local copy of the checkpoint. The request has two one-chunk
+segments: 17 frames, then 17 frames plus the 5-frame tail.
 """
 
 import os
@@ -20,7 +21,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 MODEL = os.environ.get("SENSENOVA_REALITA_MODEL", "sensenova/SenseNova-Realita-V1.0")
 HEIGHT = 384
 WIDTH = 384
-# Two one-chunk segments: 17 frames, then 17 frames plus the 5-frame tail.
 SEGMENTS = [
     {"end_frame": 16, "motion_text": "The person looks at the camera and starts speaking."},
     {"end_frame": 38, "motion_text": "The person nods while speaking."},

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
-# sensenova_realita/streaming.py; only the imports and formatting differ.
+# sensenova_realita/streaming.py; only the imports and formatting differ, and comments moved into docstrings.
 from __future__ import annotations
 
 import math
@@ -277,7 +277,7 @@ class StreamingPlan:
         return tuple(sorted(history))
 
     def recent_audio_indices(self, chunk: int) -> range:
-        # Keep audio history across switches for use after the first chunk.
+        """Audio history kept across segment switches, for use after the first chunk."""
         return range(max(0, chunk - self.policy.audio_latest_chunk_num + 1), chunk)
 
     def _history_keys(self, chunk: int, segment: int) -> tuple[CacheKey, ...]:

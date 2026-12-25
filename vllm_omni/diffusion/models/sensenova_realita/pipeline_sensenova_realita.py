@@ -108,6 +108,12 @@ class PreparedInput:
 
 
 class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
+    """Offline RefA2V: a reference image, driving speech and per-segment motion prompts to a talking video.
+
+    The VAEs live in ``codecs`` rather than ``vae`` because the ROCm worker swaps the GroupNorm in
+    ``pipeline.vae`` for AITER's, which the official reference-image encoding does not use.
+    """
+
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
 
@@ -138,8 +144,6 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                 load_model=True,
                 encoder_group=SimpleNamespace(rank_in_group=0, world_size=1),
             )
-            # Not ``vae``: the ROCm worker swaps GroupNorm in ``pipeline.vae`` for AITER's, which the
-            # official reference-image encoding does not use.
             self.codecs = VAEHandler(str(root), self.device)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
@@ -170,7 +174,7 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         self.text_encoder.eval().requires_grad_(False).to(self.device)
         return None
 
-    def _request(self, req: DiffusionRequestBatch) -> tuple[dict[str, Any], int, int]:
+    def _request(self, req: DiffusionRequestBatch) -> tuple[dict[str, Any], torch.Generator | int, int]:
         """Mirror the official manifest reader: the segment schedule, cut to the driving audio."""
         entry = req.prompts[0] if req.prompts else None
         if not isinstance(entry, dict):
@@ -227,9 +231,15 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
             "reference": reference,
             "audio": target_audio,
         }
-        seed = params.seed if params.seed is not None else 42
-        steps = params.num_inference_steps or NUM_INFERENCE_STEPS
-        return batch, int(seed), int(steps)
+        steps = int(params.num_inference_steps or NUM_INFERENCE_STEPS)
+        generator = params.generator
+        if isinstance(generator, list):
+            if len(generator) != 1:
+                raise OmniClientError(f"SenseNova-Realita takes one generator, got {len(generator)}")
+            generator = generator[0]
+        if generator is not None:
+            return batch, generator, steps
+        return batch, int(params.seed if params.seed is not None else 42), steps
 
     def _encode(
         self,
@@ -321,6 +331,10 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         )
 
     def _noise_state(self, prepared: PreparedInput, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw the reference and video noise on the generator's device.
+
+        The audio noise is drawn and discarded only to keep the generator in step with the official runtime.
+        """
         reference_noise = []
         for reference in prepared.references:
             noise = torch.randn(
@@ -332,18 +346,19 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
                     reference.latent_width,
                 ),
                 generator=generator,
-                device=self.device,
+                device=generator.device,
             )
-            reference_noise.append(patchify_video_latents(noise))
+            reference_noise.append(patchify_video_latents(noise.to(self.device)))
         condition_noise = torch.cat(reference_noise)[None]
         condition = (
             REFERENCE_NOISE_AUGMENTATION * prepared.clean_reference_video
             + (1.0 - REFERENCE_NOISE_AUGMENTATION) * condition_noise
         )
         nlf, height, width, audio = map(int, prepared.geometry.tolist())
-        video = torch.randn((1, VIDEO_LATENT_CHANNELS, nlf, height, width), generator=generator, device=self.device)
-        # The audio noise is drawn only to keep the generator in step with the official runtime.
-        torch.randn((1, 2 * audio, AUDIO_LATENT_CHANNELS), generator=generator, device=self.device)
+        video = torch.randn(
+            (1, VIDEO_LATENT_CHANNELS, nlf, height, width), generator=generator, device=generator.device
+        )
+        torch.randn((1, 2 * audio, AUDIO_LATENT_CHANNELS), generator=generator, device=generator.device)
         return patchify_video_latents(video)[None].cpu(), condition
 
     def _layout_to_device(self, layout: PackedSequence) -> PackedSequence:
@@ -437,14 +452,19 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
         return H3State(video=-video, audio=-audio)
 
     @torch.no_grad()
-    def generate(self, prepared: PreparedInput, seed: int, num_steps: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the video [1, 3, T, H, W] in [0, 1] and the decoded stereo audio [1, 2, S]."""
+    def generate(
+        self, prepared: PreparedInput, rng: torch.Generator | int, num_steps: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the video [1, 3, T, H, W] in [0, 1] and the decoded stereo audio [1, 2, S].
+
+        ``rng`` is the caller's generator, or a seed for a new generator on the pipeline's device.
+        """
         plan = self._plan(prepared)
         lengths = tuple(tags.numel() for tags in prepared.tag_blocks)
         blocks = torch.split(prepared.prompt_embeds, lengths, dim=1)
         empty_prompt = blocks[0][:, :0]
         cache = KVCache(num_blocks=self.transformer.num_blocks, plan=plan)
-        generator = torch.Generator(self.device).manual_seed(seed)
+        generator = rng if isinstance(rng, torch.Generator) else torch.Generator(self.device).manual_seed(rng)
         noise_video, condition_video = self._noise_state(prepared, generator)
         scheduler = RenoiseScheduler(video_shift=VIDEO_FLOW_SHIFT, audio_shift=AUDIO_FLOW_SHIFT)
         scheduler.set_timesteps(num_steps, self.device)
@@ -523,8 +543,8 @@ class SenseNovaRealitaPipeline(nn.Module, SupportImageInput, SupportAudioInput):
     def forward(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
         if req.is_dummy_run():
             return [DiffusionOutput(output=torch.zeros(1, 3, 1, 8, 8))]
-        batch, seed, steps = self._request(req)
-        video, audio = self.generate(self.preprocess(batch), seed, steps)
+        batch, rng, steps = self._request(req)
+        video, audio = self.generate(self.preprocess(batch), rng, steps)
         samples = round(video.shape[2] * AUDIO_SAMPLE_RATE / FPS)
         waveform = audio[0, :, :samples].float()
         if waveform.shape[-1] < samples:

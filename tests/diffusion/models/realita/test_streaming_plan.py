@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""SenseNova-Realita streaming plan: prompt switching, segment sinks and rolling windows of a three-segment request."""
+"""SenseNova-Realita streaming plan: prompt switching, segment sinks and rolling windows of a three-segment request.
+
+The request is ``27_refa2v`` with its first three segments (end_frame 84, 169, 254): 243 frames of a 768x1344
+portrait, which is 14 chunks of 17 frames plus a tail chunk carrying the last 5 frames (2 latent frames).
+"""
 
 import pytest
 import torch
@@ -22,7 +26,6 @@ from vllm_omni.diffusion.models.sensenova_realita.streaming import (
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-# 27_refa2v with its first three segments (end_frame 84, 169, 254): 243 frames of a 768x1344 portrait.
 NUM_FRAMES = 243
 LATENT_HEIGHT, LATENT_WIDTH = 84, 48
 SEGMENT_STARTS = (0, 5, 10)
@@ -46,7 +49,6 @@ def _plan(builder=build_streaming_plan, policy=None, geometry=ImageReferenceGeom
 
 def test_prompt_switches_at_segment_starts():
     plan = _plan()
-    # 14 chunks of 17 frames plus a tail chunk carrying the last 5 frames (2 latent frames).
     assert plan.num_chunks == 15
     assert [plan.segment_index(c) for c in range(15)] == [0] * 5 + [1] * 5 + [2] * 5
 

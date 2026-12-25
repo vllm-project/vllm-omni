@@ -12,16 +12,37 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MINIMAX_H3_ADALN_MODALITY_NUM
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.physis.h3.transformer import _reference_mlp, _reference_norm
 
 from .kv_cache import KVCache
 
+DIT_ATTENTION_ROLE = "minimax_h3.dit"
+
+
+def reject_attention_overrides(attention: AttentionConfig) -> None:
+    """Fail on an explicit DiT attention selection other than SDPA.
+
+    The DiT blocks attend over the streaming K/V cache prefix with SDPA, so any other backend selected for
+    them would be ignored during generation.
+    """
+    if attention.strategy is not None:
+        raise ValueError("SenseNova-Realita does not support attention strategies")
+    spec, source = attention.resolve_with_source(DIT_ATTENTION_ROLE, "self")
+    backend = getattr(spec, "backend", None)
+    if backend is not None and backend.upper() != "SDPA":
+        raise ValueError(
+            "SenseNova-Realita runs its DiT attention with SDPA over the streaming K/V cache; "
+            f"{source} selects {backend}"
+        )
+
 
 class RealitaTransformer(nn.Module):
     def __init__(self, od_config, transformer_config):
         super().__init__()
+        reject_attention_overrides(od_config.diffusion_attention_config)
         local_config = copy(od_config)
         local_config.tf_model_config = transformer_config
         self.backbone = MiniMaxH3DiTModel(local_config, diffusers_weights=True)
@@ -40,7 +61,7 @@ class RealitaTransformer(nn.Module):
         return loaded
 
     def _time_embedding(self, timestep):
-        # The released model embeds time in BF16; the native embedder computes it in FP32.
+        """Embed time in BF16 as the released model does; the native embedder computes it in FP32."""
         embedder = self.backbone.time_embedder
         device = timestep.device
         half = embedder.frequency_embedding_size // 2

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Ported from OpenSenseNova/SenseNova-Realita (Apache-2.0) at a1441c2c15a4f2fae312bacb2f58ed23d1605ebc,
-# sensenova_realita/models/kv_cache.py; only the imports and formatting differ.
+# sensenova_realita/models/kv_cache.py; only the imports and formatting differ, and comments moved into docstrings.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -86,7 +86,9 @@ class KVCache:
 
         With an empty prefix, return the inputs directly. For a nonempty prefix,
         clone the returned workspace views if needed after the next call.
-        Persisted entries have storage independent of the workspaces.
+        Persisted entries have storage independent of the workspaces: workspace-backed
+        inputs are copied before either workspace is reused, so a stored slice holds
+        only its own allocation.
         """
         if key.ndim != 4 or key.shape != value.shape:
             raise ValueError("KV tensors must have matching [B,L,H,D] shapes")
@@ -99,8 +101,6 @@ class KVCache:
         prefix_value = [block[item][1] for item in self._prefix_keys]
         start = sum(item.shape[1] for item in prefix_key)
 
-        # Copy workspace-backed inputs before reusing either workspace, so a
-        # stored slice holds only its own allocation.
         stable_key = self._independent_input(key)
         stable_value = self._independent_input(value)
         if self._persist:
