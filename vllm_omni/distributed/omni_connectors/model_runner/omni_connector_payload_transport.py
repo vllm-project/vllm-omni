@@ -66,6 +66,7 @@ if TYPE_CHECKING:
 class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     """Own payload caching, full/chunk transport, and connector I/O."""
 
+    _STAGE_PAYLOAD_RETRY_S = 2.0
     _full_payload_replace_keys_cached: frozenset[str]
     # request_id -> (client_index, reason), drained into OmniConnectorOutput.
     _permanent_send_failures: dict[str, tuple[int, str]]
@@ -346,7 +347,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         *,
         sender_info: Any = None,
         handle: dict[str, Any] | None = None,
-        retry_seconds: float = 2.0,
+        retry_seconds: float = _STAGE_PAYLOAD_RETRY_S,
     ) -> Any:
         """Synchronously receive one payload, then fan out on the model thread.
 

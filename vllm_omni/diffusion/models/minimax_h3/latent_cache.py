@@ -11,8 +11,8 @@ Everything else in that request -- references, timeline guides, latent edits,
 driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
-Every DiT rank runs the same forward on identical inputs, so each rank stores
-an identical copy and nothing is broadcast.
+DiT ranks serving the same request store identical copies. Independent DLO
+requests disable this cache because a later request can run on another rank.
 """
 
 from __future__ import annotations

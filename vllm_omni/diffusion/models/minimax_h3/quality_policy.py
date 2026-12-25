@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Model-owned request quality policy for MiniMax H3."""
 
@@ -13,6 +13,8 @@ from typing import Any
 from vllm_omni.diffusion.cache.cachedit import CacheDiTRequestSpec
 from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.errors import OmniClientError
+
+from .dlo import _dlo_conditioning_layout
 
 MINIMAX_H3_GENERIC_CACHE_KEY = "minimax_h3.generic"
 MINIMAX_H3_HIGH_CACHE_KEY = "minimax_h3.high"
@@ -156,6 +158,13 @@ class MiniMaxH3QualityPolicy:
             if _has_force_refresh_args(extra_args):
                 raise OmniClientError("MiniMax H3 force-refresh arguments require an active Cache-DiT request target")
             return MiniMaxH3QualityPlan(cache_dit=None)
+
+        if _dlo_conditioning_layout(self._od_config) in ("rank_local", "shared_multi_rank_dit"):
+            raise OmniClientError(
+                "MiniMax H3 Cache-DiT quality profiles with DLO AllGather across data-parallel ranks "
+                "require one DiT rank per replica and shared request conditioning. "
+                "Use quality=lossless or rank-local weight transfer."
+            )
 
         force_refresh = _resolve_force_refresh(
             extra_args,

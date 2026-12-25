@@ -28,6 +28,7 @@ from vllm_omni.diffusion.forward_context import (
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.sampler import SamplingState, sampler_object
+from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
@@ -497,6 +498,7 @@ def minimax_h3_denoise_loop(
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     begin_step: Callable[[int, int], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
+    before_forward: Callable[[], None] | None = None,
     sampler: str = "euler",
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
@@ -515,6 +517,10 @@ def minimax_h3_denoise_loop(
     running target rows onto the image-only ``base`` branch and continues with
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
+
+    For independent DP requests, ``before_forward`` checks cancellation after
+    all ranks agree to enter each model evaluation, including Heun corrections.
+    An earlier cancellation collective could strand a peer reporting an error.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -568,9 +574,9 @@ def minimax_h3_denoise_loop(
     reference_isolation = None
     if reference_isolation_enabled(getattr(model, "od_config", None)):
         if base is not None:
-            raise ValueError("--kv-isolate does not support keep_steps reference-layout switching")
+            raise OmniClientError("--kv-isolate does not support keep_steps reference-layout switching")
         if video_edit is not None or audio_edit is not None:
-            raise ValueError("--kv-isolate does not support latent editing")
+            raise OmniClientError("--kv-isolate does not support latent editing")
         reference_isolation = MiniMaxH3ReferenceIsolation(
             positive.img_pos[~positive.update_mask],
             sequence_rows=positive.seq_len,
@@ -629,10 +635,12 @@ def minimax_h3_denoise_loop(
                 adapter.model_rows = (switched.clone(), adapter.model_rows[1])
             if update_progress is not None:
                 update_progress(state.step_index - 1, video_rows, audio_rows)
-            check_request_cancellation(synchronize=True)
+            if before_forward is None:
+                check_request_cancellation(synchronize=True)
 
         def step_context(states):
-            check_request_cancellation()
+            if before_forward is None:
+                check_request_cancellation()
             step = states[0].step_index
             if begin_step is not None:
                 begin_step(step, num_steps - step)
@@ -640,7 +648,7 @@ def minimax_h3_denoise_loop(
 
         with torch.inference_mode():
             sampler_object(sampler).sample(
-                MiniMaxH3ModelBatch({state: adapter}),
+                MiniMaxH3ModelBatch({state: adapter}, before_forward=before_forward),
                 [state],
                 callback=write_back_and_update_progress,
                 step_context=step_context,

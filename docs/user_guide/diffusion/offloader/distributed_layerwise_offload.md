@@ -490,6 +490,16 @@ to the same denoise schedule, so every request must provide the same explicit
 `num_inference_steps`. Pipeline defaults are rejected because different request
 modes can resolve the same `None` value to different schedules.
 
+For MiniMax-H3 request execution, keep each DiT replica, text encoder and VAE
+on a single rank and use `rank-local` transfer for any offloaded text encoder.
+This lets compatible prompts share a wave without sharing conditioning.
+With text encoder AllGather, a sharded encoder or VAE, or a multi-rank DiT,
+the scheduler runs one request per wave. Independent requests require
+`quality=lossless` and cannot use `continue_from`. In-request continuation
+can share a wave when the window boundaries match. On this layout, supplied
+text embeddings must contain at least one token even when only one request
+is queued. Empty text would skip the token refiner's weight collectives.
+
 ## Limitations
 
 - Direct checkpoint mmap currently requires TP1. TP greater than one is

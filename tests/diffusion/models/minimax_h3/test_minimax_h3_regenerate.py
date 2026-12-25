@@ -451,7 +451,8 @@ def test_draft_is_upscaled_once_for_every_output_seed():
         upscaled.append(torch.ones(1, 24, 2, 8, 12))
         return upscaled[-1]
 
-    def refine(video_latent, audio_latent, *, context, seed):
+    def refine(video_latent, audio_latent, *, context, seed, wave):
+        assert wave is None
         assert video_latent is upscaled[0] and audio_latent is silence
         refined.append(seed)
         return video_latent + seed, audio_latent

@@ -428,17 +428,20 @@ def test_hidden_prefix_packs_with_references_user_guides_and_keyframes(task):
 
 def test_encoder_samples_the_returned_clip_behind_the_hidden_overlap():
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
-        _resolve_task,
         continuation_inherits_source_canvas,
+        prepare_encoder_inputs,
         resolve_minimax_h3_shape,
     )
 
     sampling = SimpleNamespace(extra_args={"continue_from": "v"}, num_frames=124, fps=24, height=768, width=1344)
     assert resolve_minimax_h3_shape("ref2va", sampling, None)[2:4] == (141, _video_t(141))
     assert resolve_minimax_h3_shape("ref2va", sampling, None, continuation_window=False)[2] == 124
-    # Task inference is the request's own; a continuation changes nothing about it.
-    assert _resolve_task({"continue_from": "v"}, {}) == _resolve_task({}, {}) == "t2va"
-    assert _resolve_task({"continue_from": "v"}, {"image": "first.png"}) == "fl2va"
+    new_clip_sampling = SimpleNamespace(**(vars(sampling) | {"extra_args": {"aspect_ratio": "16:9"}}))
+    prompt = "the scene continues"
+    assert prepare_encoder_inputs(prompt, new_clip_sampling).media.task == "t2va"
+    assert prepare_encoder_inputs(prompt, sampling).media.task == "t2va"
+    keyframe_prompt = {"prompt": prompt, "multi_modal_data": {"image": Image.new("RGB", (512, 288))}}
+    assert prepare_encoder_inputs(keyframe_prompt, sampling).media.task == "fl2va"
     # A T2VA continuation keeps its source's canvas, so it needs no aspect ratio of its own.
     unsized = SimpleNamespace(extra_args={"continue_from": "v"}, num_frames=124, fps=24, height=None, width=None)
     assert resolve_minimax_h3_shape("t2va", unsized, None)[:2] == (768, 1344)

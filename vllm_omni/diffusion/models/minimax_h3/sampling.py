@@ -152,9 +152,16 @@ class MiniMaxH3Model:
 class MiniMaxH3ModelBatch:
     """Callable x0 model; pack compatible evaluations without advancing samplers."""
 
-    def __init__(self, models: dict[SamplingState, MiniMaxH3Model], packed_supported: Callable = lambda _: False):
+    def __init__(
+        self,
+        models: dict[SamplingState, MiniMaxH3Model],
+        packed_supported: Callable = lambda _: False,
+        *,
+        before_forward: Callable[[], None] | None = None,
+    ):
         self.models = models
         self.packed_supported = packed_supported
+        self.before_forward = before_forward
 
     def _unpacked_reason(
         self, models: list[MiniMaxH3Model], *, pdd: bool, scheduled: bool, uniform_progress: bool
@@ -213,7 +220,8 @@ class MiniMaxH3ModelBatch:
 
         if not evaluations:
             return []
-        check_request_cancellation()
+        if self.before_forward is None:
+            check_request_cancellation()
         models = [self.models[e.state] for e in evaluations]
         request_progress = [(e.state.step_index, e.sigmas[0], len(e.state.sigmas[0]) - 1) for e in evaluations]
         uniform_progress = len(set(request_progress)) == 1
@@ -273,12 +281,15 @@ class MiniMaxH3ModelBatch:
                     evaluation.sigmas[0],
                     evaluation.state.sigmas[0][evaluation.state.step_index + 1],
                 )
-            video, audio = models[0].transformer(**kwargs)
+            if self.before_forward is not None:
+                self.before_forward()
+            video, audio = transformer(**kwargs)
             if scheduled:
                 record_attention_schedule_step(*(model.attention_schedule_trace for model in models))
             if reference_kv_state is not None:
                 reference_kv_state.end_step()
-            check_request_cancellation()
+            if self.before_forward is None:
+                check_request_cancellation()
             video_parts = video.split([m.rows[0].shape[0] for m in models])
             audio_parts = audio.split([m.rows[1].shape[0] for m in models])
             return [
