@@ -984,7 +984,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: Any = None,
+        sampling_metadata: object = None,
     ) -> torch.Tensor:
         """Sampler-compatible logits tensor.
 
@@ -1340,7 +1340,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         self,
         sampler_output: SamplerOutput,
         hidden: torch.Tensor | None,
-        sampling_metadata: Any | None,
+        sampling_metadata: object | None,
         *,
         request_ids: list[str] | None = None,
     ) -> SamplerOutput:
@@ -1550,7 +1550,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         cb_logits: torch.Tensor,
         audio_row_indices: list[int],
         request_ids: list[str] | None,
-        sampling_metadata: Any | None,
+        sampling_metadata: object | None,
     ) -> torch.Tensor:
         # (PyTorch align): Repetition-Aware Sampling (RAS). Upstream
         # ``HiggsAudioModel._sample_audio_tokens`` re-samples any codebook
@@ -1733,7 +1733,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
     def _apply_audio_mode_bias(
         self,
         logits: torch.Tensor,
-        sampling_metadata: Any | None,
+        sampling_metadata: object | None,
         *,
         request_ids: list[str] | None = None,
         row_prev_tokens: list[int] | None = None,

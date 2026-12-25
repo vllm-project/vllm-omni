@@ -37,8 +37,7 @@ The module also re-exports the class under the upstream name because vLLM's
 ``kv_connector="LMCacheConnectorV1"`` while the factory picks up this subclass.
 """
 
-from typing import Any
-
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
     LMCacheConnectorV1 as _UpstreamLMCacheConnectorV1,
 )
@@ -60,12 +59,12 @@ class _CachedReqsWithResumedIds:
 
     __slots__ = ("_inner", _RESUMED_FIELD)
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: object) -> None:
         self._inner = inner
         # Empty by construction: see the module docstring for the upstream contract.
         self.resumed_req_ids: frozenset[str] = frozenset()
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         # Only reached for attributes the view does not define itself.
         return getattr(self._inner, name)
 
@@ -73,7 +72,7 @@ class _CachedReqsWithResumedIds:
         return f"{type(self).__name__}({self._inner!r})"
 
 
-def _needs_resumed_ids_bridge(cached_reqs: Any) -> bool:
+def _needs_resumed_ids_bridge(cached_reqs: object) -> bool:
     """Whether lmcache would raise on this cached-request batch."""
     if cached_reqs is None or isinstance(cached_reqs, list):
         # Old list-shaped batches carry per-request flags; nothing to bridge.
@@ -89,7 +88,7 @@ class OmniLMCacheConnectorV1(_UpstreamLMCacheConnectorV1):
     preemption" when the pinned vLLM no longer exposes that information.
     """
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> Any:
+    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         cached_reqs = getattr(scheduler_output, "scheduled_cached_reqs", None)
         if not _needs_resumed_ids_bridge(cached_reqs):
             return super().build_connector_meta(scheduler_output)

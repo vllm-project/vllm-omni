@@ -400,7 +400,7 @@ class MingLLMModel(nn.Module):
             self._request_generators.pop(request_id, None)
             self._pending_postprocess_updates.pop(request_id, None)
 
-    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: Any) -> torch.Tensor | None:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: object) -> torch.Tensor | None:
         del sampling_metadata
         if self._last_text_mode:
             return (

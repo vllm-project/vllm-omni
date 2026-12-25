@@ -1030,7 +1030,7 @@ class CosyVoice3Model(
 
     def _cosyvoice3_ras_enabled(
         self,
-        sampling_metadata: Any,
+        sampling_metadata: object,
         per_req_sampling_params: Sequence[SamplingParams] | None = None,
     ) -> bool:
         if self.model_stage != "cosyvoice3_talker":
@@ -1057,7 +1057,7 @@ class CosyVoice3Model(
     def _ras_sample_batch(
         self,
         logits: torch.Tensor,
-        sampling_metadata: Any,
+        sampling_metadata: object,
         *,
         default_top_p: float,
         default_top_k: int,

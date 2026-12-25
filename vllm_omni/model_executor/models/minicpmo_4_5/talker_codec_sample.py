@@ -315,6 +315,7 @@ def draw_seeded_codec_ids(
     # All-greedy steps must not advance the request generators.
     if host_greedy.all():
         return processed_logits.argmax(dim=-1)
+    # apply_top_k_top_p mutates logits in place; preserve processed_logits for greedy rows below.
     filtered = apply_top_k_top_p(processed_logits.clone(), top_k, top_p)
     sampled = random_sample(filtered.softmax(dim=-1, dtype=torch.float32), generators, use_fp64_gumbel)
     if host_greedy.any():

@@ -1008,7 +1008,7 @@ def _apply_renderer_chat_template_config(
     through a per-stage renderer when a request enters at a later stage, so the
     same settings are applied to those as well.
     """
-    renderers: list[Any] = []
+    renderers: list[object] = []
     frontend_renderer = getattr(engine_client, "renderer", None)
     if frontend_renderer is not None:
         renderers.append(frontend_renderer)
@@ -1018,7 +1018,7 @@ def _apply_renderer_chat_template_config(
         for stage_id in range(num_stages):
             try:
                 stage_renderer = get_stage_renderer(stage_id)
-            except Exception:
+            except (KeyError, IndexError, AttributeError):
                 logger.debug("Could not resolve renderer for stage %s", stage_id, exc_info=True)
                 continue
             if stage_renderer is not None and not any(stage_renderer is known for known in renderers):

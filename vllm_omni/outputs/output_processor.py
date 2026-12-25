@@ -71,7 +71,7 @@ def _modality_to_type_string(modality: OutputModality) -> str:
     return "text"
 
 
-def _logprobs_rows(carrier: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+def _logprobs_rows(carrier: object) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Return a logprobs carrier's ``(token_ids, logprobs, ranks)`` rows as numpy.
 
     Accepts both shapes that reach the omni output processor: upstream's
@@ -79,14 +79,13 @@ def _logprobs_rows(carrier: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray] | 
     what omni's schedulers attach per output. Returns ``None`` when the carrier
     is missing or does not expose the three leading arrays.
     """
-    if carrier is None:
+    if carrier is None or not isinstance(carrier, tuple | list):
         return None
-    try:
-        token_ids, logprobs, ranks = carrier[0], carrier[1], carrier[2]
-    except (TypeError, IndexError, KeyError):
+    if len(carrier) < 3:
         return None
+    token_ids, logprobs, ranks = carrier[0], carrier[1], carrier[2]
 
-    def _as_numpy(value: Any) -> np.ndarray:
+    def _as_numpy(value: object) -> np.ndarray:
         if isinstance(value, torch.Tensor):
             return value.detach().cpu().numpy()
         return np.asarray(value)

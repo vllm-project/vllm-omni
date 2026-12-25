@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -59,17 +60,39 @@ def _native_kv_cache_config():
     )
 
 
-def _native_vllm_config():
+@dataclass(frozen=True)
+class _NativeParallelConfig:
+    pipeline_parallel_size: int = 1
+
+
+@dataclass(frozen=True)
+class _NativeVllmConfig:
+    kv_transfer_config: KVTransferConfig
+    model_config: object = None
+    parallel_config: _NativeParallelConfig = field(default_factory=_NativeParallelConfig)
+
+
+@dataclass(frozen=True)
+class _FakeOdConfig:
+    kv_transfer_config: KVTransferConfig
+
+
+@dataclass
+class _FakeDiffusionKVBackend:
+    initialize_kv_cache: object
+    kv_cache_config: KVCacheConfig
+    kv_caches_by_layer: dict[str, torch.Tensor]
+
+
+def _native_vllm_config() -> _NativeVllmConfig:
     """The config fields the pinned ActiveKVConnector reads on construction."""
-    return SimpleNamespace(
+    return _NativeVllmConfig(
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeConnector",
             kv_role="kv_consumer",
             engine_id="prefetch-test",
             kv_connector_extra_config={"mooncake_protocol": "tcp"},
         ),
-        model_config=None,
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
 
 
@@ -739,10 +762,10 @@ def test_model_runner_builds_the_native_connector_from_its_installed_cache(monke
     runner = object.__new__(DiffusionModelRunner)
     runner.vllm_config = _native_vllm_config()
     runner.device = torch.device("cpu")
-    runner.od_config = SimpleNamespace(kv_transfer_config=runner.vllm_config.kv_transfer_config)
+    runner.od_config = _FakeOdConfig(kv_transfer_config=runner.vllm_config.kv_transfer_config)
     runner._kv_connector = None
     runner._kv_output_copy_stream = None
-    runner.diffusion_kv_backend = SimpleNamespace(
+    runner.diffusion_kv_backend = _FakeDiffusionKVBackend(
         initialize_kv_cache=installed.append,
         kv_cache_config=backend_kv_cache_config,
         kv_caches_by_layer=kv_caches,

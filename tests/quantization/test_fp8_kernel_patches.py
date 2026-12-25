@@ -6,7 +6,7 @@ The patches skip themselves on ImportError, so an upstream module rename
 disables them silently.
 """
 
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -16,6 +16,17 @@ from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearKernel
 import vllm_omni.patch  # noqa: F401  # Installs the patches.
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@dataclass(frozen=True)
+class _FakeKernelConfig:
+    out_dtype: torch.dtype | None = None
+
+
+@dataclass(frozen=True)
+class _FakeLinearLayer:
+    weight: torch.Tensor
+    weight_scale: torch.Tensor
 
 
 class _EchoKernel(Fp8LinearKernel):
@@ -38,11 +49,11 @@ class _EchoKernel(Fp8LinearKernel):
 
 def test_fp8_linear_accepts_non_contiguous_batched_activation() -> None:
     kernel = object.__new__(_EchoKernel)
-    kernel.config = SimpleNamespace(out_dtype=None)
+    kernel.config = _FakeKernelConfig()
     kernel.fp8_dtype = torch.float8_e4m3fn
     kernel.layer_param_names = ("weight", "weight_scale", "input_scale", "input_scale_ub")
     kernel.quant_fp8 = lambda x, scale, scale_ub: (x, scale)
-    layer = SimpleNamespace(weight=torch.zeros(4, 4), weight_scale=torch.ones(1))
+    layer = _FakeLinearLayer(weight=torch.zeros(4, 4), weight_scale=torch.ones(1))
     x = torch.arange(24.0).reshape(3, 2, 4).transpose(0, 1)
     assert not x.is_contiguous()
 

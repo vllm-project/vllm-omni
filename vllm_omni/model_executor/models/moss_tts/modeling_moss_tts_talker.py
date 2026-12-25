@@ -239,7 +239,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Return text-head logits with delay-pattern constraints applied.
 
@@ -910,7 +910,7 @@ class MossTTSRealtimeTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 
@@ -1445,7 +1445,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 

@@ -806,7 +806,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         generate_audio: bool = True,
         voice_type: str = DEFAULT_SPEAKER,
         codec: torch.Tensor | None = None,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         runtime_additional_information: list[dict[str, Any]] | None = None,
         **kwargs: object,
@@ -2008,7 +2008,7 @@ class Qwen3OmniMoeForConditionalGeneration(
 
     # ==================== Logits and Sampling ====================
 
-    def _warn_talker_sampling_temperature(self, sampling_metadata: Any):
+    def _warn_talker_sampling_temperature(self, sampling_metadata: object):
         warning_parts = []
         if sampling_metadata.temperature is None:
             warning_parts.append(
@@ -2034,7 +2034,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any = None,
+        sampling_metadata: object = None,
     ) -> torch.Tensor | None:
         """Compute logits from hidden states."""
         # Handle OmniOutput type
@@ -2063,7 +2063,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: Any,
+        sampling_metadata: object,
     ) -> SamplerOutput | None:
         """Sample from logits."""
         return self.model.sample(logits, sampling_metadata)
