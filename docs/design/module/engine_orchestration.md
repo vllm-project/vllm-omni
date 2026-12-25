@@ -207,6 +207,8 @@ so an unread entry can affect later requests. Examples:
   becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
   and a value of 0 or less turns the cleanup off.
 
+[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks releasing unread entries on these connectors.
+
 The source reply is complete at this point, as it is for a text-only request.
 If a stop string ended it at the first token and the engine finishes or fails it in
 a later batch, that output is ignored because the request has already ended. See
