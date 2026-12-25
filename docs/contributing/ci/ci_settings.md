@@ -85,7 +85,12 @@ declaration, both forms of the Ready command apply the same platform skip
 rules and changed-file filtering as the Ready label. The command supplies the
 Ready trigger even if the PR has no `ready` label. This also applies when
 declarations are disabled or only match an earlier commit.
-A declaration with an invalid job selector fails the build. A new commit requires a declaration with its SHA.
+If any declared key or label is missing from the checked-out Ready YAML,
+the uploader logs the missing job, discards the entire selection and applies
+regular Ready filtering. This can happen when a job is renamed on the base
+branch after a review. Explicit job commands still fail on a missing job.
+Ambiguous matches and explicit non-Ready tier prefixes in declarations still
+fail the build. A new commit requires a declaration with its SHA.
 A build triggered by the Ready label combination reports the normal platform commit status,
 so the declared jobs are its merge gate. A slash comment build reports the
 comment status. When declarations are enabled, the bootstrap queue needs
