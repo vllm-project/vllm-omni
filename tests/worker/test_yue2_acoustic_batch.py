@@ -172,7 +172,7 @@ def test_paged_conditioning_reuses_ar_pages_and_matches_contiguous_solver(tiny_m
 
 def test_paged_ready_event_can_recycle_after_wait_submission(mocker):
     event = mocker.Mock()
-    pool = []
+    pool: list[torch.cuda.Event] = []
     layers = [(torch.empty(2, 4, 1, 2), torch.empty(2, 4, 1, 2))]
     view = yue2.PagedAcousticKV.bind(layers, [0, 1], 2, 2, mocker.Mock(), 2, event)
     view.ready_event_pool = pool
@@ -190,7 +190,7 @@ def test_paged_ready_event_can_recycle_after_wait_submission(mocker):
 
 
 def test_audio_completion_event_is_reused_after_result_is_ready(mocker):
-    pool = []
+    pool: list[torch.cuda.Event] = []
     stream = mocker.Mock()
     event = mocker.patch.object(torch.cuda, "Event").return_value
     event.query.return_value = True
@@ -786,7 +786,7 @@ def test_fixed_batch_tick_handles_paged_and_contiguous_requests(tiny_model, mock
     )
     velocity = mocker.spy(batched_nar.BatchedCachedNAR, "velocity")
     wait_ready = mocker.spy(yue2.PagedAcousticKV, "wait_ready")
-    engines = []
+    engines: list[yue2.CachedNAR] = []
     work = queue._denoise(engines)
     next(work)  # Contiguous prefill.
     if cancel_paged:
@@ -950,7 +950,7 @@ def test_cuda_paged_cohorts_capture_exact_shapes(cuda_model):
 def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker, path, finish):
     from vllm_omni.model_executor.models.yue2 import batched_synthesis as module
 
-    ready, engines, decoded, recorded = [False], [], [], []
+    ready, decoded, recorded = [False], [], []
 
     class Event:
         def record(self, *args):
@@ -981,6 +981,8 @@ def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker
             assert ready[0]
             self.keys = self.values = None
             self.closed += 1
+
+    engines: list[NAR] = []
 
     def decode(vae, latents, *args):
         assert engines and all(e.closed == 1 and e.keys is None for e in engines)
