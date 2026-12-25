@@ -112,7 +112,9 @@ from vllm_omni.diffusion.worker.utils import (
     _vae_tile_runtime_of,
     _vae_tile_submission,
 )
+from vllm_omni.engine.stage_client import WEIGHT_TRANSFER_RPC_METHODS
 from vllm_omni.engine.stage_init_utils import set_death_signal
+from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
@@ -481,6 +483,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    rank_vote_methods = WEIGHT_TRANSFER_RPC_METHODS
+    _weight_update_id: str | None = None
     _async_output_drain: Callable[[float | None], bool] | None = None
     _vae_tile_update_closure: GateClosure | None = None
     _vae_tile_sleeping_pools: frozenset[str] = frozenset()
@@ -1222,6 +1226,8 @@ class DiffusionWorker:
             init_info: Dictionary containing backend-specific initialization info
         """
         engine = self._get_weight_transfer_engine()
+        if hasattr(init_info, "init_info"):
+            init_info = init_info.init_info
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
@@ -1279,6 +1285,15 @@ class DiffusionWorker:
             self._vae_tile_restore_pending = True
             _resume_vae_tiles(self)
 
+    def _supports_inplace_weight_reload(self, engine: WeightTransferEngine) -> bool:
+        """Packed transfers and merged adapters need their engine's full lifecycle."""
+        from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+        if isinstance(engine, MergedLoRAIPCWeightTransferEngine) or getattr(engine, "packed", False) is True:
+            return False
+        pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
+        return getattr(pipeline, "supports_inplace_weight_reload", False) is True
+
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
         engine = self._get_weight_transfer_engine()
@@ -1288,17 +1303,19 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        inplace = self._supports_inplace_weight_reload(engine)
         self._begin_vae_tile_weight_mutation("weight_update")
         try:
-            if update_id is not None:
-                from vllm_omni.lora.weight_transfer import _accepts_update_id
+            if not inplace:
+                if update_id is not None:
+                    from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                    if _accepts_update_id(engine.start_weight_update):
+                        engine.start_weight_update(update_id=update_id)
+                    else:
+                        engine.start_weight_update()
                 else:
                     engine.start_weight_update()
-            else:
-                engine.start_weight_update()
         except BaseException:
             try:
                 engine.reset_weight_update_target()
@@ -1310,7 +1327,7 @@ class DiffusionWorker:
             self._end_vae_tile_weight_mutation()
             raise
         self._weight_update_active = True
-        self._weight_update_id: str | None = update_id
+        self._weight_update_id = update_id
 
     def start_weight_update_with_id(self, update_id: str) -> None:
         """Start a weight update session tagged with a caller-supplied ``update_id``."""
@@ -1354,8 +1371,10 @@ class DiffusionWorker:
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
         committed = False
+        inplace = self._supports_inplace_weight_reload(engine)
         try:
-            engine.finish_weight_update()
+            if not inplace:
+                engine.finish_weight_update()
             committed = True
         finally:
             self._weight_update_active = False
@@ -1372,31 +1391,36 @@ class DiffusionWorker:
             finally:
                 self._end_vae_tile_weight_mutation(committed=committed)
 
-    def abort_weight_update(self, update_id: str | None = None) -> bool:
-        """Abort an active weight update session without committing staged tensors."""
+    def finish_weight_update_with_id(self, update_id: str) -> None:
+        """Validate ownership before touching the worker's active session."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        if not self._weight_update_active or self._weight_update_id != update_id:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session on this worker")
+        self.finish_weight_update()
+
+    def abort_weight_update(self, update_id: str | None = None) -> bool | None:
+        """Return False on ID conflict, True for untouched weights, None if uncertain."""
         engine = self._get_weight_transfer_engine()
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
         if not self._weight_update_active:
-            return False
-        if update_id is not None and getattr(self, "_weight_update_id", None) != update_id:
+            return None
+        if self._weight_update_id != update_id:
             return False
         self._weight_update_active = False
         self._weight_update_id = None
         abort_fn = getattr(engine, "abort_weight_update", None)
         try:
             if callable(abort_fn):
-                abort_fn()
-            else:
-                engine.reset_weight_update_target()
+                return True if abort_fn() is True else None
+            engine.reset_weight_update_target()
+            return None
         except Exception:
-            logger.warning(
-                "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
-                exc_info=True,
-            )
+            logger.warning("Failed to abort diffusion weight update.", exc_info=True)
+            return None
         finally:
             self._end_vae_tile_weight_mutation()
-        return True
 
     def _attention_strategy_runners(self):
         from vllm_omni.diffusion.attention.strategy import iter_attention_strategy_runners
@@ -2520,6 +2544,7 @@ class WorkerProc:
             "bool_result": None,
         }
 
+        rank_vote = collect_rank_status and method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
                 raise TimeoutError("Diffusion async outputs did not drain before pause")
@@ -2529,6 +2554,8 @@ class WorkerProc:
                 self._video_shm.discard()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
+                if rank_vote and result is not None and not isinstance(result, bool):
+                    raise TypeError(f"{method} returned an invalid rank vote: {type(result).__name__}")
             if self._video_shm is not None and isinstance(result, BatchRunnerOutput):
                 steps = result.runner_outputs
                 if not steps or any(step.finished and step.result is None for step in steps):
@@ -2559,7 +2586,10 @@ class WorkerProc:
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)
             if should_reply:
-                if method == CONTROL_METHOD:
+                if rank_vote:
+                    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+                    result = [item["bool_result"] for item in rank_statuses] if len(rank_statuses) == world_size else []
+                elif method == CONTROL_METHOD:
                     result = {RANK_RESULTS_KEY: [item[RANK_RESULTS_KEY] for item in rank_statuses]}
                 return (
                     {
