@@ -68,6 +68,56 @@ def resolve_history_sizes(history_sizes: list[int], keep_first_frame: bool) -> i
     return sum(history_sizes)
 
 
+def _resolve_helios_request_params(
+    sampling: Any,
+    extra: Mapping[str, Any],
+    *,
+    height: int = 384,
+    width: int = 640,
+    num_inference_steps: int = 50,
+    guidance_scale: float = 5.0,
+    frame_num: int = 132,
+    output_type: str | None = "np",
+    history_sizes: list[int] | None = None,
+    num_latent_frames_per_chunk: int = DEFAULT_NUM_LATENT_FRAMES_PER_CHUNK,
+    keep_first_frame: bool = True,
+) -> dict[str, Any]:
+    """Resolve shared request options for request-mode and stepwise execution."""
+    resolved_history_sizes = extra.get("history_sizes", history_sizes if history_sizes is not None else [16, 2, 1])
+    resolved_height = round_down(
+        int(getattr(sampling, "height", None) or extra.get("height", height)),
+        REQUEST_RESOLUTION_ALIGNMENT,
+    )
+    resolved_width = round_down(
+        int(getattr(sampling, "width", None) or extra.get("width", width)),
+        REQUEST_RESOLUTION_ALIGNMENT,
+    )
+    resolved_frame_num = int(extra.get("frame_num", frame_num))
+    resolved_num_frames = max(int(getattr(sampling, "num_frames", None) or resolved_frame_num), 1)
+    resolved_num_steps = int(
+        getattr(sampling, "num_inference_steps", None) or extra.get("num_inference_steps", num_inference_steps)
+    )
+    resolved_guidance_scale = float(extra.get("guidance_scale", guidance_scale))
+    if getattr(sampling, "guidance_scale_provided", False) and getattr(sampling, "guidance_scale", None) is not None:
+        resolved_guidance_scale = float(sampling.guidance_scale)
+    resolved_output_type = (
+        getattr(sampling, "output_type", None) or extra.get("output_type") or output_type or "np"
+    )
+    return {
+        "height": resolved_height,
+        "width": resolved_width,
+        "num_frames": resolved_num_frames,
+        "num_inference_steps": resolved_num_steps,
+        "guidance_scale": resolved_guidance_scale,
+        "output_type": resolved_output_type,
+        "history_sizes": sorted(resolved_history_sizes, reverse=True),
+        "num_latent_frames_per_chunk": int(
+            extra.get("num_latent_frames_per_chunk", num_latent_frames_per_chunk)
+        ),
+        "keep_first_frame": bool(extra.get("keep_first_frame", keep_first_frame)),
+    }
+
+
 def optimized_scale(positive_flat, negative_flat):
     positive_flat = positive_flat.float()
     negative_flat = negative_flat.float()
@@ -291,7 +341,10 @@ def get_helios_post_process_func(
     def post_process_func(
         video: torch.Tensor,
         output_type: str = "np",
+        sampling_params: Any | None = None,
     ):
+        if sampling_params is not None and getattr(sampling_params, "output_type", None) is not None:
+            output_type = sampling_params.output_type
         if output_type == "latent":
             return video
         return video_processor.postprocess_video(video, output_type=output_type)
@@ -457,15 +510,16 @@ class HeliosPipeline(
         )
         extra = getattr(state.sampling, "extra_args", {}) or {}
 
-        history_sizes = sorted(extra.get("history_sizes", [16, 2, 1]), reverse=True)
-        num_latent_frames_per_chunk = int(extra.get("num_latent_frames_per_chunk", DEFAULT_NUM_LATENT_FRAMES_PER_CHUNK))
-        keep_first_frame = bool(extra.get("keep_first_frame", True))
-        frame_num = int(extra.get("frame_num", 132))
-        height = round_down(int(state.sampling.height or extra.get("height", 384)), REQUEST_RESOLUTION_ALIGNMENT)
-        width = round_down(int(state.sampling.width or extra.get("width", 640)), REQUEST_RESOLUTION_ALIGNMENT)
-        num_frames = max(int(state.sampling.num_frames or frame_num), 1)
-        num_steps = int(state.sampling.num_inference_steps or extra.get("num_inference_steps", 50))
-        output_type = extra.get("output_type", "np")
+        resolved = _resolve_helios_request_params(state.sampling, extra)
+        history_sizes = resolved["history_sizes"]
+        num_latent_frames_per_chunk = resolved["num_latent_frames_per_chunk"]
+        keep_first_frame = resolved["keep_first_frame"]
+        height = resolved["height"]
+        width = resolved["width"]
+        num_frames = resolved["num_frames"]
+        num_steps = resolved["num_inference_steps"]
+        output_type = resolved["output_type"]
+        guidance_scale = resolved["guidance_scale"]
 
         image = extra.get("image")
         video = extra.get("video")
@@ -482,9 +536,6 @@ class HeliosPipeline(
         if prompt is None:
             raise ValueError("Prompt is required for Helios generation.")
 
-        guidance_scale = float(extra.get("guidance_scale", 5.0))
-        if state.sampling.guidance_scale_provided:
-            guidance_scale = state.sampling.guidance_scale
         self._guidance_scale = guidance_scale
 
         device = self.device
@@ -1047,18 +1098,19 @@ class HeliosPipeline(
         extra["total_generated_latent_frames"] += state.latents.shape[2]
         extra["history_latents"] = torch.cat([extra["history_latents"], state.latents], dim=2)
         real_history_latents = extra["history_latents"][:, :, -extra["total_generated_latent_frames"] :]
-        current_latents = (
-            real_history_latents[:, :, -extra["num_latent_frames_per_chunk"] :].to(extra["vae_dtype"])
-            / extra["latents_std"]
-            + extra["latents_mean"]
-        )
-        current_video = self.vae.decode(current_latents, return_dict=False)[0]
-        if extra["history_video"] is None:
-            extra["history_video"] = current_video
+        latent_chunk = real_history_latents[:, :, -extra["num_latent_frames_per_chunk"] :]
+        if extra["output_type"] == "latent":
+            output = latent_chunk
         else:
-            extra["history_video"] = torch.cat([extra["history_video"], current_video], dim=2)
-
-        output = current_latents if extra["output_type"] == "latent" else current_video
+            current_latents = (
+                latent_chunk.to(extra["vae_dtype"]) / extra["latents_std"] + extra["latents_mean"]
+            )
+            current_video = self.vae.decode(current_latents, return_dict=False)[0]
+            if extra["history_video"] is None:
+                extra["history_video"] = current_video
+            else:
+                extra["history_video"] = torch.cat([extra["history_video"], current_video], dim=2)
+            output = current_video
         completed_chunk_index = state.chunk_index
         state.chunk_index += 1
         finished = state.request_denoise_completed
@@ -1121,8 +1173,6 @@ class HeliosPipeline(
     ) -> DiffusionOutput:
         if pyramid_num_inference_steps_list is None:
             pyramid_num_inference_steps_list = [10, 10, 10]
-        if history_sizes is None:
-            history_sizes = [16, 2, 1]
 
         # Read Helios-specific params from extra_args
         extra = getattr(req.sampling_params, "extra_args", {}) or {}
@@ -1158,19 +1208,30 @@ class HeliosPipeline(
         if prompt is None and prompt_embeds is None:
             raise ValueError("Prompt or prompt_embeds is required for Helios generation.")
 
-        height = req.sampling_params.height or height
-        width = req.sampling_params.width or width
-        num_frames = req.sampling_params.num_frames if req.sampling_params.num_frames else frame_num
-        num_steps = req.sampling_params.num_inference_steps or num_inference_steps
-
-        if req.sampling_params.guidance_scale_provided:
-            guidance_scale = req.sampling_params.guidance_scale
+        resolved = _resolve_helios_request_params(
+            req.sampling_params,
+            extra,
+            height=height,
+            width=width,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            frame_num=frame_num,
+            output_type=output_type,
+            history_sizes=history_sizes,
+            num_latent_frames_per_chunk=num_latent_frames_per_chunk,
+            keep_first_frame=keep_first_frame,
+        )
+        height = resolved["height"]
+        width = resolved["width"]
+        num_frames = resolved["num_frames"]
+        num_steps = resolved["num_inference_steps"]
+        guidance_scale = resolved["guidance_scale"]
+        output_type = resolved["output_type"]
+        history_sizes = resolved["history_sizes"]
+        num_latent_frames_per_chunk = resolved["num_latent_frames_per_chunk"]
+        keep_first_frame = resolved["keep_first_frame"]
 
         self._guidance_scale = guidance_scale
-
-        height = round_down(height, REQUEST_RESOLUTION_ALIGNMENT)
-        width = round_down(width, REQUEST_RESOLUTION_ALIGNMENT)
-        num_frames = max(num_frames, 1)
 
         device = self.device
         dtype = self.transformer.dtype
@@ -1197,8 +1258,6 @@ class HeliosPipeline(
                 negative_prompt_embeds = negative_prompt_embeds.to(device=device, dtype=dtype)
 
         batch_size = prompt_embeds.shape[0]
-
-        history_sizes = sorted(history_sizes, reverse=True)
 
         latents_mean = (
             torch.tensor(self.vae.config.latents_mean)
@@ -1459,13 +1518,14 @@ class HeliosPipeline(
                 slice(-num_latent_frames_per_chunk, None),
             )
 
-            current_latents = real_history_latents[index_slice].to(vae_dtype) / latents_std + latents_mean
-            current_video = self.vae.decode(current_latents, return_dict=False)[0]
+            if output_type != "latent":
+                current_latents = real_history_latents[index_slice].to(vae_dtype) / latents_std + latents_mean
+                current_video = self.vae.decode(current_latents, return_dict=False)[0]
 
-            if history_video is None:
-                history_video = current_video
-            else:
-                history_video = torch.cat([history_video, current_video], dim=2)
+                if history_video is None:
+                    history_video = current_video
+                else:
+                    history_video = torch.cat([history_video, current_video], dim=2)
 
         if current_omni_platform.is_available():
             current_omni_platform.empty_cache()
