@@ -55,6 +55,17 @@ existing `get_diffusion_attn_backend_cls()` implementation. It must:
 - account for head size and other platform-visible constraints; and
 - return a qualified class path implementing `AttentionBackend`.
 
+Model metadata `default_attention_backends` keys match either a CUDA compute
+capability major or a non-CUDA platform name from
+`OmniPlatform.get_platform_name()` (such as `"npu"`), with `None` as the
+cross-platform default. Platforms enforce hardware restrictions through
+`validate_diffusion_attn_backend()` (for example, Ascend 310P rejects
+`FLASH_ATTN` so model defaults fall back to the platform `TORCH_SDPA` path).
+On supported Ascend NPUs, `FlashAttentionImpl.forward_fa_npu` runs native
+`torch_npu.npu_fusion_attention` in `BSND` layout for unmasked, noncausal 4D
+dense calls when `mindiesd` is absent, while retaining
+`mindiesd.attention_forward` when `mindiesd` is installed.
+
 Hub preflight and execution share the same version resolver. FlashAttention 2
 tries versions 1, 2, then 3 so Torch stable-ABI builds remain available when
 older per-Torch builds do not match. An explicit selection still fails when
@@ -67,7 +78,9 @@ The selector must not duplicate device capability or package-availability
 policy that belongs to the platform.
 
 For `method="block_sparse"`, the platform requires an explicit provider and
-checks the shared method's CUDA requirement before loading it. It resolves the
+checks that the shared method is on a supported platform (CUDA or XPU) before
+loading it. Provider adapters own their own platform and dependency checks; see
+[shared block-sparse attention on XPU](xpu_block_sparse.md). It resolves the
 registered backend and calls its adapter's `validate_selection()` with the
 unchanged implementation ID and head size (`-1` for capability queries).
 Dense availability and head-size checks do not establish sparse support and
@@ -81,6 +94,28 @@ For model-facing capability queries, the selected-block method exposes
 execution adapter and any strict Ulysses wrapper establish the actual prepared
 execution path. Scheduling must preserve that distinction; see the
 [proposed composition with RFC #8382](fa4_subblock_poc.md#composition-with-scheduling-and-sparse-plugins).
+
+### Declared mask fallback
+
+A backend whose kernel takes no mask may declare, through
+`AttentionBackend.get_mask_fallback_backend()`, the backend that serves its
+masked calls. The `Attention` layer then routes every local call that carries
+an `attn_mask` or `full_attn_spans` to that backend's implementation and keeps
+every other call on the selected backend. A dense 4D mask that the fallback
+backend reports it cannot consume is not routed there; it follows the normal
+dense-4D routing and fail-closed contract. This is an opt-in by the backend, not
+a runtime substitution by the layer:
+
+- the named backend must support both masks and piecewise spans;
+- the declaring backend reports the resulting capability from
+  `supports_attention_mask()` / `supports_piecewise_spans`, which models and
+  parallel strategies probe to choose an attention path;
+- its user guide documents the fallback and its performance and quality effect;
+- a backend that declares nothing keeps the default contract and raises at its
+  first masked call.
+
+Ring attention never takes masks, so the fallback applies to local and
+post-Ulysses calls only. `SAGE_ATTN_3` on XPU declares `FLASH_ATTN`.
 
 ## Typed backend options
 
@@ -105,6 +140,25 @@ compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
 without a matching selected precision are rejected for default, per-role and
 scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
+
+For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
+dense BSHD inputs with head dimensions 96, 128, 192, 256.
+It uses separate scalar descales for Q, K and V
+and restores the caller's dtype before projection. Causal attention requires
+at least as many keys as queries. The bottom-right mask allows query `i`
+to attend to keys `j <= i + kv_len - q_len` with zero-based indices.
+For 128 queries and 192 keys, the first query can attend to keys 0 through 64
+and the last query can attend to all 192 keys.
+D128 uses separate rotation and quantization so that the per-tensor scale
+comes from the stored BF16 or FP16 values supplied to the quantizer. AITER's
+`quantize_fp8_rotated` computes partial maxima during rotation. Before switching
+to that helper, compare its FP8 values and scales with the two-step path on
+both supported architectures and input dtypes.
+The Triton v3 route preserves the logical head dimension and softmax scale.
+Triton reads adjacent head scales with unit stride. Materialize each scalar
+as a contiguous batch-by-KV-head tensor with identical values.
+Unsupported metadata must not silently switch a quantized call to SDPA.
+See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 
 ## Model integration contract
 

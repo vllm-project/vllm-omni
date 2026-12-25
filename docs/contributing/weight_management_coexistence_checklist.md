@@ -1,6 +1,6 @@
 # Weight Management Coexistence Review Checklist
 
-Follow this checklist for PRs adding or updating unified weight-stack branches
+Follow this checklist for PRs adding or updating unified weight backend branches
 during legacy/unified coexistence (RFC #9874 section 9.5):
 
 - Identify the coexistence row ID (`C01`-`C19` or `D01`-`D05`, or a new `NEW_ROW`)
@@ -9,7 +9,7 @@ during legacy/unified coexistence (RFC #9874 section 9.5):
 - Preserve existing test files and `tests/diffusion/weight_management/coexistence/registry.py`;
   add new tests covering unified behavior.
 - Model code reads the selector only through
-  `weight_management.components.is_unified_stack()` or the structure-construction
+  `weight_management.components.using_unified_weights()` or the structure-construction
   context query, without direct `od_config.weight_backend` access.
 - Add a site file under `tests/diffusion/weight_management/coexistence/sites/`
   recording one `path::qualified_name` entry per selector or context call. Repeat

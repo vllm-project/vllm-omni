@@ -23,6 +23,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
         pytest.param("cuda", True, False, 17, torch.bfloat16, False, "token", id="cuda-compiled"),
         pytest.param("cuda", False, False, 17, torch.bfloat16, True, "per-tensor", id="cuda-strided"),
         pytest.param("rocm", False, False, 17, torch.bfloat16, False, "eager", id="other-platform"),
+        pytest.param("rdna4", False, False, 17, torch.bfloat16, False, "token", id="rdna4-token"),
+        pytest.param("rdna4", False, False, 17, torch.bfloat16, True, "per-tensor", id="rdna4-strided"),
         pytest.param("maca", False, True, 17, torch.bfloat16, False, "eager", id="maca-interleaved"),
         pytest.param("maca", False, False, 0, torch.bfloat16, False, "token", id="maca-zero-tokens"),
         pytest.param("maca", False, False, 17, torch.float32, False, "eager", id="maca-fp32"),
@@ -31,10 +33,20 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def test_half_split_qk_rope_dispatch(monkeypatch, platform, compiling, interleaved, tokens, dtype, strided, path):
     monkeypatch.setattr(ops, "HAS_TRITON", True)
     monkeypatch.setattr(
-        ops, "current_platform", SimpleNamespace(device_name=platform, is_cuda=lambda: platform == "cuda")
+        ops,
+        "current_platform",
+        SimpleNamespace(
+            device_name=platform, is_cuda=lambda: platform == "cuda", is_rocm=lambda: platform in ("rocm", "rdna4")
+        ),
     )
     monkeypatch.setattr(ops, "current_omni_platform", SimpleNamespace(is_npu=lambda: False))
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+
+    monkeypatch.setattr(ops, "_on_rocm_rdna4", lambda: platform == "rdna4")
+    if platform in ("rocm", "rdna4"):
+        for pairing in (False, True):
+            available = ops.fused_qk_norm_rope_available(torch.device("cuda"), dtype, 128, 96, interleaved=pairing)
+            assert available is (platform == "rdna4")
 
     custom_op = Mock(side_effect=ops._fused_qk_norm_rope_impl)
     launch_token = Mock(side_effect=lambda q, k, *_: (q, k))

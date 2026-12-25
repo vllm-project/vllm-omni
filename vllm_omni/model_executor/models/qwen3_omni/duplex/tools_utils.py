@@ -27,21 +27,6 @@ _parser = Hermes2ProToolParser(cast(object, object()))
 _PARSE_REQUEST = cast(ChatCompletionRequest, object())
 
 
-def splice_tool_turns(messages, waiting):
-    pending = sorted(waiting, key=lambda turn: turn["history_len"])
-    spliced = []
-    for message in messages:
-        src = message.get("_src")
-        src_index = src if isinstance(src, int) else 10**9
-        while pending and pending[0]["history_len"] <= src_index:
-            spliced.extend(pending.pop(0)["messages"])
-        cleaned = {key: value for key, value in message.items() if key != "_src"}
-        spliced.append(cleaned)
-    for turn in pending:
-        spliced.extend(turn["messages"])
-    return spliced
-
-
 def chat_template_tools(tools: object) -> list[dict[str, object]]:
     """Map Realtime ``tools`` objects onto the chat-template shape.
 

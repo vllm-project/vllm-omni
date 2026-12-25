@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import gc
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.nn as nn
@@ -19,6 +20,27 @@ from vllm.utils.torch_utils import is_torch_equal_or_newer
 logger = init_logger(__name__)
 
 
+class RingKVComm(Protocol):
+    """The per-step K/V transport the ring attention loop drives (``RingComm`` and platform relays).
+
+    Each step calls ``send_recv(k)``, ``send_recv(v)``, ``commit()``, runs attention, then ``wait()``.
+    """
+
+    rank: int
+    world_size: int
+
+    def send_recv(self, to_send: torch.Tensor) -> torch.Tensor: ...
+
+    def commit(self) -> None: ...
+
+    def wait(self) -> None: ...
+
+
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_was_enabled = False
+
+
 @contextmanager
 def pause_gc_during_capture() -> Iterator[None]:
     """Keep automatic garbage collection out of a device-graph capture.
@@ -27,14 +49,26 @@ def pause_gc_during_capture() -> Iterator[None]:
     cycle can still own captured graphs. If an automatic collection frees one
     mid-capture, destroying it invalidates the capture. The garbage is
     collected after capture instead.
+
+    A process-wide counter under a lock keeps automatic GC disabled across
+    nested or concurrent captures until the last capture finishes.
     """
-    was_enabled = gc.isenabled()
-    gc.disable()
+    global _gc_pause_depth, _gc_was_enabled
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_was_enabled = gc.isenabled()
+        gc.disable()
+        _gc_pause_depth += 1
     try:
         yield
     finally:
-        if was_enabled:
-            gc.enable()
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0:
+                should_enable = _gc_was_enabled
+                _gc_was_enabled = False
+                if should_enable:
+                    gc.enable()
 
 
 if TYPE_CHECKING:
@@ -94,6 +128,11 @@ class OmniPlatform(Platform):
 
     def is_out_of_tree(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.OOT
+
+    @classmethod
+    def get_platform_name(cls) -> str:
+        """Return the stable lowercase identifier for this Omni platform."""
+        return cls._omni_enum.value
 
     @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
@@ -223,10 +262,8 @@ class OmniPlatform(Platform):
             raise ValueError(f"Unknown diffusion attention method: {method}")
         if selected_backend is None:
             raise ValueError("block_sparse requires an explicit backend")
-        # The current shared selector/orchestration requires CUDA, independently
-        # of which provider executes its selected blocks.
-        if cls._omni_enum != OmniPlatformEnum.CUDA:
-            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+        if cls._omni_enum not in (OmniPlatformEnum.CUDA, OmniPlatformEnum.XPU):
+            raise ValueError(f"block_sparse requires CUDA or XPU; current platform is {cls._omni_enum.value}")
 
         from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 
@@ -234,6 +271,12 @@ class OmniPlatform(Platform):
         adapter_cls = backend.get_class().get_block_sparse_adapter()
         if adapter_cls is None:
             raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_platforms = getattr(adapter_cls, "supported_platforms", ("cuda",))
+        if cls._omni_enum.value not in adapter_platforms:
+            raise ValueError(
+                f"{backend.name}: the shared block-sparse adapter supports {', '.join(adapter_platforms)} only, "
+                f"but the current platform is {cls._omni_enum.value}"
+            )
         adapter_cls.validate_selection(implementation, head_size)
         return backend.get_path()
 
@@ -282,6 +325,70 @@ class OmniPlatform(Platform):
     def supports_torch_inductor(cls) -> bool:
         """Check if the platform supports torch.compile with inductor backend."""
         raise NotImplementedError
+
+    @classmethod
+    def get_attn_backend_impl_path(cls, backend_name: str) -> str | None:
+        """Class path of this platform's implementation of diffusion attention backend ``backend_name``.
+
+        ``DiffusionAttentionBackendEnum.get_path`` consults it after user overrides
+        (``register_diffusion_backend``) and before the enum's default path, so a platform can serve a
+        backend name (e.g. ``SAGE_ATTN_3``) with its own kernels. None keeps the default class.
+        """
+        del backend_name
+        return None
+
+    @classmethod
+    def supports_ring_attention_backend(cls, backend_name: str) -> bool:
+        """Whether a local-only attention backend preference (e.g. ``sage_attn``) has a ring kernel here.
+
+        False keeps the generic rule: such a preference raises if explicit, else runs the SDPA ring.
+        Evaluated inside compiled transformer blocks, so overrides must be constant for a process.
+        """
+        del backend_name
+        return False
+
+    @classmethod
+    def get_ring_attention_impl(
+        cls,
+        key: torch.Tensor,
+        attn_metadata: object | None,
+        sp_group: object,
+        layer_idx: int | None = None,
+    ) -> Callable[..., torch.Tensor] | None:
+        """A platform ring-attention kernel for this call, or None for the generic ring selection.
+
+        The callable takes ``(query, key, value, *, softmax_scale, causal, group)`` and returns the
+        attention output.
+        """
+        return None
+
+    @classmethod
+    def supports_padded_ring_attention(cls) -> bool:
+        """Whether the platform ring kernel takes per-rank valid K/V lengths for padded SP shards.
+
+        True lets sequence parallelism pad a sequence that does not divide the ring degree; False keeps
+        such sequences an error under ring attention.
+        """
+        return False
+
+    @classmethod
+    def get_ring_kv_comm(cls, group: torch.distributed.ProcessGroup | None) -> RingKVComm | None:
+        """A platform K/V transport for the ring loop (the ``RingComm`` interface), or None for ``RingComm``."""
+        del group
+        return None
+
+    @classmethod
+    def release_ring_kv_comms(cls) -> None:
+        """Release every transport ``get_ring_kv_comm`` created. Collective: every rank calls it at teardown."""
+        return None
+
+    @classmethod
+    def eager_device_communicator_init(cls) -> bool:
+        """Whether workers create every multi-rank group's device communicator at startup.
+
+        False keeps the backend's lazy creation at a group's first collective.
+        """
+        return False
 
     @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:
