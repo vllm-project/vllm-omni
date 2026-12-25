@@ -1180,7 +1180,7 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_minicpmo_duplex_recognition_contract.py
     - tests/e2e/online_serving/helpers/minicpmo_duplex_recognition.py
     - examples/online_serving/minicpmo/realtime_duplex_demo.py
-    - tests/e2e/online_serving/test_duplex_client_live.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py
     - tests/e2e/online_serving/test_minicpmo_realtime_duplex_drivers.py
     - tests/e2e/online_serving/helpers/minicpmo_realtime_duplex_scenarios.py
     - tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py
@@ -1519,6 +1519,22 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/moss_tts/
     - vllm_omni/model_executor/stage_input_processors/moss_tts.py
     - vllm_omni/outputs/
+
+  tts_audex_s2s_weekly:
+    - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
+    - tests/e2e/offline_inference/test_audex_s2s.py
+    - tests/helpers/media.py
+    - tests/helpers/runtime.py
+    - tests/helpers/stage_config.py
+    - vllm_omni/config/
+    - vllm_omni/deploy/audex_s2s.yaml
+    - vllm_omni/engine/
+    - vllm_omni/entrypoints/omni_base.py
+    - vllm_omni/metrics/utils.py
+    - vllm_omni/model_executor/models/audex/
+    - vllm_omni/model_executor/stage_input_processors/audex.py
+    - vllm_omni/outputs/
+    - vllm_omni/worker/
 
   tts_minimax_music3_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
