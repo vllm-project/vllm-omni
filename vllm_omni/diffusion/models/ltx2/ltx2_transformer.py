@@ -634,8 +634,6 @@ class LTX2Attention(torch.nn.Module):
         sequence_parallel_mode: str = "local",
     ):
         super().__init__()
-        # LTX-2 uses "rms_norm_across_heads", LTX-2.3 uses "rms_norm" -- both
-        # map to the same RMSNorm implementation applied across Q/K heads.
         if qk_norm not in ("rms_norm_across_heads", "rms_norm"):
             raise NotImplementedError(
                 f"Only 'rms_norm_across_heads' and 'rms_norm' are supported for `qk_norm`, got {qk_norm!r}."
@@ -705,11 +703,7 @@ class LTX2Attention(torch.nn.Module):
 
         self.heads = self.query_num_heads
         tp_size = get_tensor_model_parallel_world_size()
-        # At TP > 1 with rms_norm_across_heads, use TensorParallelRMSNorm
-        # which all-reduces squared sums to match global RMS statistics.
-        # At TP=1, use torch.nn.RMSNorm which is numerically identical to
-        # the diffusers reference (verified via hook-based comparison).
-        if tp_size > 1 and qk_norm == "rms_norm_across_heads":
+        if tp_size > 1:
             self.norm_q = TensorParallelRMSNorm(
                 dim_head * self.query_num_heads,
                 eps=norm_eps,
