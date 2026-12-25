@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ import torch
 
 import vllm_omni.diffusion.ipc as diffusion_ipc
 import vllm_omni.diffusion.postprocess.device_reduction as device_reduction
+import vllm_omni.platforms as omni_platforms
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, VideoOutputTransportConfig
 from vllm_omni.diffusion.ipc import pack_diffusion_output_shm, unpack_diffusion_output_shm
 from vllm_omni.diffusion.media import (
@@ -27,6 +30,7 @@ from vllm_omni.diffusion.media import (
 )
 from vllm_omni.diffusion.postprocess.device_reduction import prepare_diffusion_media_for_transport
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.platforms.interface import OmniPlatform, UnspecifiedOmniPlatform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -458,3 +462,108 @@ def test_prepared_media_rejects_non_compact_request_storage() -> None:
 
     with pytest.raises(ValueError, match="request-local storage"):
         media.validate()
+
+
+class _NoRecordStreamPlatform(OmniPlatform):
+    @classmethod
+    def supports_record_stream(cls) -> bool:
+        return False
+
+
+class _FakeDeviceTensor:
+    def __init__(self, *, supports_record_stream: bool) -> None:
+        self.device = SimpleNamespace(type="fake_accelerator")
+        self.recorded_streams: list[object] = []
+        self._supports_record_stream = supports_record_stream
+
+    def record_stream(self, stream: object) -> None:
+        if not self._supports_record_stream:
+            raise RuntimeError("operator 'aten::record_stream' is not implemented")
+        self.recorded_streams.append(stream)
+
+
+def test_default_platform_supports_record_stream() -> None:
+    assert OmniPlatform.supports_record_stream() is True, "OmniPlatform should support record_stream by default"
+    assert UnspecifiedOmniPlatform.supports_record_stream() is True, (
+        "UnspecifiedOmniPlatform should support record_stream by default"
+    )
+
+
+def test_wait_device_ready_records_consumer_stream_after_device_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", UnspecifiedOmniPlatform, raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device=None: "consumer-stream")
+    event = Mock()
+    tensor = _FakeDeviceTensor(supports_record_stream=True)
+    output = DiffusionOutput()
+    output._ready_event = event
+    output._ready_tensors = (tensor,)  # type: ignore[assignment]
+
+    output._wait_device_ready()
+
+    event.wait.assert_called_once_with()
+    assert tensor.recorded_streams == ["consumer-stream"], "expected record_stream on consumer stream"
+    assert output._ready_event is None, "expected _ready_event to be cleared"
+    assert output._ready_tensors == (), "expected _ready_tensors to be cleared"
+
+
+def test_wait_device_ready_skips_record_stream_when_platform_opts_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", _NoRecordStreamPlatform, raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device=None: "consumer-stream")
+    tensor = _FakeDeviceTensor(supports_record_stream=False)
+    output = DiffusionOutput()
+    output._ready_tensors = (tensor,)  # type: ignore[assignment]
+
+    output._wait_device_ready()
+
+    assert tensor.recorded_streams == [], "record_stream should be skipped when platform opts out"
+    assert output._ready_event is None, "expected _ready_event to be cleared"
+    assert output._ready_tensors == (), "expected _ready_tensors to be cleared"
+
+
+def test_record_device_ready_synchronizes_without_device_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    platform = Mock()
+    platform.record_device_event.return_value = None
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", platform, raising=False)
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "fake_accelerator"
+    output = DiffusionOutput()
+    output.output = tensor
+
+    output._record_device_ready()
+
+    assert output._ready_tensors == (tensor,), "expected output tensor in _ready_tensors"
+    assert output._ready_event is None, "expected _ready_event to be None"
+    platform.record_device_event.assert_called_once_with()
+    platform.synchronize.assert_called_once_with()
+
+
+def test_device_ready_handoff_records_consumer_stream_when_event_recording_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sync = Mock()
+
+    class _TransientEventFailurePlatform(OmniPlatform):
+        @classmethod
+        def record_device_event(cls) -> None:
+            return None
+
+        synchronize = staticmethod(sync)  # type: ignore[assignment]
+
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", _TransientEventFailurePlatform, raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device=None: "consumer-stream")
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device = SimpleNamespace(type="fake_accelerator")
+    output = DiffusionOutput()
+    output.output = tensor
+
+    output._record_device_ready()
+
+    sync.assert_called_once_with()
+    assert output._ready_event is None, "expected _ready_event to be None when event recording returns None"
+    assert output._ready_tensors == (tensor,), "expected output tensor to stay tracked in _ready_tensors"
+
+    output._wait_device_ready()
+
+    tensor.record_stream.assert_called_once_with("consumer-stream")
+    assert output._ready_event is None, "expected _ready_event to be cleared after _wait_device_ready"
+    assert output._ready_tensors == (), "expected _ready_tensors to be cleared after _wait_device_ready"
