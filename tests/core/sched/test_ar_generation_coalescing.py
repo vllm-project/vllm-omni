@@ -13,7 +13,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import RequestStatus
 
-from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
+from tests.core.sched.test_generation_scheduler_atomic_chunk import _make_request
 from tests.core.sched.test_generation_scheduler_init import _config
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
@@ -32,14 +32,13 @@ def _init_policies(s):
     s._init_generation_coalescing(extra)
 
 
-def scheduler(*, native=False, extras=None, population=4, async_scheduling=False):
+def scheduler(*, extras=None, population=4, async_scheduling=False):
     scheduler_cls = OmniARAsyncScheduler if async_scheduling else OmniARScheduler
     s = scheduler_cls.__new__(scheduler_cls)
-    s.vllm_config = _config(native=native, extras=extras)
+    s.vllm_config = _config(extras=extras)
     s.max_num_running_reqs = 128
-    s._native_data_plane = native
-    s.chunk_transfer_adapter = None if native else FakeAdapter()
-    s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True) if native else None
+    s._native_data_plane = True
+    s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     s._pause_state = PauseState.UNPAUSED
     s.requests = {str(i): _make_request(str(i), 8) for i in range(population)}
     s.running = []
@@ -62,9 +61,8 @@ def knobs(**overrides):
     return {"generation_min_batch_size": 4, "generation_max_wait_ms": 12, **overrides}
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("policy", ["generation", "admission", "conflict"])
-def test_constructor_initializes_both_policies(monkeypatch, mocker, native, policy):
+def test_constructor_initializes_both_policies(monkeypatch, mocker, policy):
     def upstream_init(self, config):
         self.vllm_config = config
         self.max_num_running_reqs = config.scheduler_config.max_num_seqs
@@ -72,11 +70,10 @@ def test_constructor_initializes_both_policies(monkeypatch, mocker, native, poli
 
     monkeypatch.setattr(VLLMScheduler, "__init__", upstream_init)
     mocker.patch("vllm_omni.core.sched.omni_ar_scheduler.install_decode_allocate_fast_path")
-    mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.OmniChunkTransferAdapter", return_value=FakeAdapter())
     extras = knobs() if policy != "admission" else {}
     if policy != "generation":
         extras.update(ar_prefill_admission_min_batch=4, ar_prefill_admission_max_wait_ms=12)
-    config = _config(native=native, extras=extras)
+    config = _config(extras=extras)
     if policy == "conflict":
         with pytest.raises(ValueError, match="cannot be enabled together"):
             OmniARScheduler(config)
@@ -86,9 +83,8 @@ def test_constructor_initializes_both_policies(monkeypatch, mocker, native, poli
         assert s._prefill_admission_min_batch == (4 if policy == "admission" else 0)
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_configuration_supports_both_transports_and_additional_config(native):
-    s = scheduler(native=native)
+def test_configuration_supports_additional_config():
+    s = scheduler()
     s.vllm_config.additional_config = knobs()
     _init_policies(s)
     assert s._generation_min_batch_size == 4
@@ -171,10 +167,8 @@ def test_rejects_combining_admission_and_execution_coalescing(old_knobs):
         scheduler(extras=knobs(**old_knobs))
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_inactive_admission_knobs_do_not_conflict(native):
+def test_inactive_admission_knobs_do_not_conflict():
     s = scheduler(
-        native=native,
         extras=knobs(ar_prefill_admission_max_wait_ms=12, ar_prefill_admission_min_running=2),
     )
     assert s._generation_max_wait_s == 0.012
@@ -202,7 +196,7 @@ def test_talker_refill_is_allowed_when_execution_coalescing_is_disabled(target, 
 )
 def test_ascend_kstep_refill_requires_opt_in_and_defers_one_near_full_step(monkeypatch, extras, expected):
     capacity = 16
-    s = scheduler(native=True, extras=extras)
+    s = scheduler(extras=extras)
     s.vllm_config.device_config = SimpleNamespace(device_type="npu")
     s.vllm_config.model_config.model_stage = "tts"
     s.vllm_config.speculative_config = SimpleNamespace(method="ngram", num_speculative_tokens=15)
@@ -260,10 +254,9 @@ def test_batch_target_policy(always_wait, population, ready, wait):
     assert s._should_defer_ar_generation({str(i) for i in range(ready)}) is wait
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_candidates_combine_input_prefill_and_continuation_without_duplicates(native):
-    s = scheduler(native=native, extras=knobs(), population=7)
-    receiver = s.input_coordinator if native else s.chunk_transfer_adapter
+def test_candidates_combine_input_prefill_and_continuation_without_duplicates():
+    s = scheduler(extras=knobs(), population=7)
+    receiver = s.input_coordinator
     receiver.requests_with_ready_chunks.update({"0", "1", "4", "5", "gone"})
     # The same stream appears in the input set and waiting queue.
     s.waiting.add_request(s.requests["0"])
@@ -290,7 +283,7 @@ def prepare_schedule_boundary(monkeypatch, s, *, fail=False):
     for name in (
         "_process_pending_omni_inputs",
         "_resync_streaming_input_counter",
-        "_postprocess_omni_schedule_output",
+        "_rewrap_scheduled_new_reqs",
     ):
         monkeypatch.setattr(s, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(s, "get_finished_requests_needing_kv_transfer", lambda: {})
@@ -312,11 +305,10 @@ def prepare_schedule_boundary(monkeypatch, s, *, fail=False):
     return budgets
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("client_seed", [False, True])
-def test_only_client_seeded_isolation_bypasses_execution_wait(monkeypatch, native, client_seed):
+def test_only_client_seeded_isolation_bypasses_execution_wait(monkeypatch, client_seed):
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: 10.0)
-    s = scheduler(native=native, extras=knobs())
+    s = scheduler(extras=knobs())
     request = s.requests["0"]
     request.sampling_params.seed = 42
     request.sampling_params.extra_args = {"omni_user_seed": True} if client_seed else {}
@@ -347,14 +339,13 @@ def test_seeded_admission_drain_keeps_running_work_moving(monkeypatch):
     assert list(s.waiting) == [seeded]
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_text_starved_request_does_not_fill_batch_and_is_restored(monkeypatch, native):
-    s = scheduler(native=native, extras=knobs(generation_min_batch_size=2))
+def test_text_starved_request_does_not_fill_batch_and_is_restored(monkeypatch):
+    s = scheduler(extras=knobs(generation_min_batch_size=2))
     s.waiting.add_request(s.requests["0"])
     blocked = s.requests["1"]
     blocked.status = RequestStatus.RUNNING
     s.running.append(blocked)
-    receiver = s.input_coordinator if native else s.chunk_transfer_adapter
+    receiver = s.input_coordinator
     receiver.requests_with_ready_chunks.add("1")
     s._model_input_streams["1"] = SimpleNamespace(is_ready=lambda request: False, wait_started_at=None)
     budgets = prepare_schedule_boundary(monkeypatch, s)
@@ -364,11 +355,10 @@ def test_text_starved_request_does_not_fill_batch_and_is_restored(monkeypatch, n
     assert s.max_num_running_reqs == s.max_num_active_reqs == 128
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_schedule_defers_before_allocation_and_preserves_control_output(monkeypatch, native):
+def test_schedule_defers_before_allocation_and_preserves_control_output(monkeypatch):
     clock = [10.0]
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: clock[0])
-    s = scheduler(native=native, extras=knobs())
+    s = scheduler(extras=knobs())
     s.waiting.add_request(s.requests["0"])
     budgets = prepare_schedule_boundary(monkeypatch, s)
     assert s.schedule().finished_req_ids == {"finished"}
@@ -390,9 +380,8 @@ def test_schedule_restores_budget_on_upstream_exception(monkeypatch):
     assert s.max_num_scheduled_tokens == 128
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_deferred_step_wraps_commits_cleanup_and_window_operations(monkeypatch, native):
-    s = scheduler(native=native, extras=knobs())
+def test_deferred_step_wraps_commits_cleanup_and_window_operations(monkeypatch):
+    s = scheduler(extras=knobs())
     s.waiting.add_request(s.requests["0"])
     wrap_output = s._wrap_omni_scheduler_output
     budgets = prepare_schedule_boundary(monkeypatch, s)
@@ -427,12 +416,10 @@ def test_rejects_unsupported_topology(tp, pp):
         _init_policies(s)
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_unsupported_input_source_disables_waiting(native):
-    s = scheduler(native=native)
+def test_unsupported_input_source_disables_waiting():
+    s = scheduler()
     s.vllm_config.additional_config = knobs()
-    s.chunk_transfer_adapter = None
-    s.input_coordinator = OmniSchedulingCoordinator(stage_id=0, async_chunk=True) if native else None
+    s.input_coordinator = OmniSchedulingCoordinator(stage_id=0, async_chunk=True)
     _init_policies(s)
     assert s._generation_max_wait_s == 0
 
@@ -467,11 +454,10 @@ def test_disabled_coalescing_keeps_normal_budget(monkeypatch, extras):
     assert budgets == [128]
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_new_ready_requests_release_before_deadline(monkeypatch, native):
+def test_new_ready_requests_release_before_deadline(monkeypatch):
     clock = [10.0]
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: clock[0])
-    s = scheduler(native=native, extras=knobs())
+    s = scheduler(extras=knobs())
     s.waiting.add_request(s.requests["0"])
     budgets = prepare_schedule_boundary(monkeypatch, s)
     s.schedule()
@@ -484,9 +470,8 @@ def test_new_ready_requests_release_before_deadline(monkeypatch, native):
     assert clock[0] == 10.003
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_cancellation_during_wait_releases_remaining_request(monkeypatch, native):
-    s = scheduler(native=native, extras=knobs())
+def test_cancellation_during_wait_releases_remaining_request(monkeypatch):
+    s = scheduler(extras=knobs())
     s.waiting.add_request(s.requests["0"])
     s.waiting.add_request(s.requests["1"])
     budgets = prepare_schedule_boundary(monkeypatch, s)
@@ -500,7 +485,7 @@ def test_cancellation_during_wait_releases_remaining_request(monkeypatch, native
 
 
 def test_native_notifications_update_readiness_before_gate(monkeypatch):
-    s = scheduler(native=True, extras=knobs())
+    s = scheduler(extras=knobs())
     s._init_omni_connector_output_inbox()
     s._latest_omni_connector_output = None
     s._outputs_awaiting_stage_payload = {}
@@ -529,7 +514,6 @@ def test_orchestrator_readiness_enables_ar_gate(monkeypatch, source):
         monkeypatch.setattr(s, "_get_coalescing_ready_request_ids", lambda: ready.copy())
     else:
         s.vllm_config.model_config.stage_id = 0
-    s.chunk_transfer_adapter = None
     s.vllm_config.additional_config = knobs()
     _init_policies(s)
     assert s._generation_max_wait_s == 0.012
@@ -545,19 +529,16 @@ def test_orchestrator_readiness_enables_ar_gate(monkeypatch, source):
     assert budgets == [0]
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
-    monkeypatch, mocker, native, async_scheduling
-):
+def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(monkeypatch, mocker, async_scheduling):
     clock = [10.0]
     monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: clock[0])
-    s = scheduler(native=native, extras=knobs(), async_scheduling=async_scheduling)
+    s = scheduler(extras=knobs(), async_scheduling=async_scheduling)
     s.waiting.add_request(s.requests["0"])
     # Isolate input transport and output packaging, retaining upstream schedule
     # and accounting. Cache allocations must never run on a deferred step.
     monkeypatch.setattr(s, "_process_pending_omni_inputs", lambda model_mode: None)
-    monkeypatch.setattr(s, "_postprocess_omni_schedule_output", lambda *args, **kwargs: None)
+    monkeypatch.setattr(s, "_rewrap_scheduled_new_reqs", lambda *args, **kwargs: None)
     monkeypatch.setattr(s, "get_finished_requests_needing_kv_transfer", lambda: {})
     monkeypatch.setattr(s, "_wrap_omni_scheduler_output", lambda output, **kwargs: output)
     # __new__ skips Scheduler.__init__: the state below is what it leaves on a

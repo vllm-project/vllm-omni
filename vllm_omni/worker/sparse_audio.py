@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Sparse-audio output protocol: marker classification and payload routing.
 
 A step's per-request `multimodal_outputs` lists may cover only a SUBSET of
@@ -23,14 +23,7 @@ with an unusable ``meta.req_id``) FAILS CLOSED: it most likely belongs to a
 producer that INTENDED sparse output, and falling back to dense would
 batch-index-assign its payloads to the WRONG requests. `InvalidSparseDeclarationError`
 is raised by the classifiers and caught INSIDE this module by
-`resolve_sparse_mm_routing`, which routes no payload for the affected step —
-the exception never crosses the module boundary, so it can never escape a
-v1 runner (which does not catch per-request exceptions).
-
-This module is the single home of the contract until the model-state
-refactor series (G9-C2.6) turns the marker into a typed bool resolved at
-one adapter site and unifies the nested/flattened encodings. The NPU runner
-still carries a tolerant pre-enforcement copy — NPU-track handoff item.
+`resolve_sparse_mm_routing`, which routes no payload for the affected step.
 """
 
 import threading
@@ -199,13 +192,12 @@ def resolve_sparse_mm_req_ids(multimodal_outputs: Any) -> list[str] | None:
 def resolve_sparse_mm_routing(
     *,
     engine_output_type: str,
-    req_ids_output_copy: list[str],
-    downstream_req_ids: list[str],
     multimodal_outputs: Any,
-) -> tuple[list[str], dict[str, int], bool]:
-    """Resolve `(downstream_req_ids, sparse_mm_index, audio_sparse_output)`.
+) -> dict[str, int] | None:
+    """Return the declared row index, or None for dense routing.
 
-    The only entry point runners use; all protocol errors are absorbed here.
+    An empty dict is a sparse step with no deliverable rows, including
+    malformed declarations. It must never fall back to dense routing.
     """
     try:
         sparse_mm_req_ids = resolve_sparse_mm_req_ids(multimodal_outputs)
@@ -213,7 +205,7 @@ def resolve_sparse_mm_routing(
         if engine_output_type != "audio":
             # Non-audio pipelines never consult sparse routing; the carrier
             # error is already logged by the classifier.
-            return downstream_req_ids, {}, False
+            return None
         # FAIL CLOSED: a present-but-invalid sparse declaration most likely
         # belongs to a producer that INTENDED sparse output; routing it as
         # dense would batch-index-assign its payloads to the WRONG requests.
@@ -222,11 +214,7 @@ def resolve_sparse_mm_routing(
         # already-exercised path: the zero-audio sparse step ships
         # req_id=[] through the same shape.)
         _error_fail_closed_rate_limited(str(exc))
-        return [], {}, True
-    sparse_mm_index = {rid: i for i, rid in enumerate(sparse_mm_req_ids or [])}
+        return {}
     if engine_output_type != "audio" or sparse_mm_req_ids is None:
-        return downstream_req_ids, sparse_mm_index, False
-
-    sparse_req_id_set = set(sparse_mm_req_ids)
-    sparse_downstream_req_ids = [rid for rid in req_ids_output_copy if rid in sparse_req_id_set]
-    return sparse_downstream_req_ids, sparse_mm_index, True
+        return None
+    return {rid: i for i, rid in enumerate(sparse_mm_req_ids)}

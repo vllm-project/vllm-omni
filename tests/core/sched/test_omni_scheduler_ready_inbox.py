@@ -25,7 +25,7 @@ def test_ready_inbox_coalesces_live_events_and_drops_cancelled(mocker, native_re
     scheduler.kv_holding_waiting = []
     scheduler._is_blocked_waiting_status = OmniARScheduler._is_blocked_waiting_status
     coordinator = SimpleNamespace(
-        _async_chunk=True,
+        streams_chunks=True,
         receives_chunks=True,
         update_request_metadata=mocker.Mock(),
         process_pending_chunks=mocker.Mock(),
@@ -68,7 +68,6 @@ def test_native_input_gate_parks_and_restores_kv_holders(policy, async_chunk):
     scheduler.deferred_waiting = set()
     scheduler._outputs_awaiting_stage_payload = {}
     scheduler.running = []
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = OmniSchedulingCoordinator(
         stage_id=1, scheduler_max_num_seqs=2, async_chunk=async_chunk
     )
@@ -164,7 +163,7 @@ def test_native_resume_prompt_replacement_clears_token_buffer(mocker, input_term
     scheduler._reset_streaming_session_replacement_state = mocker.Mock()
     scheduler.input_coordinator = SimpleNamespace(
         receives_chunks=True,
-        _async_chunk=True,
+        streams_chunks=True,
         update_request_metadata=mocker.Mock(),
         process_pending_chunks=mocker.Mock(),
     )
@@ -221,7 +220,7 @@ def test_ready_connector_prompt_respects_stage_context_limit(monkeypatch, mocker
     scheduler._outputs_awaiting_stage_payload = {}
     scheduler.finished_req_ids_dict = defaultdict(set)
     scheduler.input_coordinator = SimpleNamespace(
-        _async_chunk=True,
+        streams_chunks=True,
         receives_chunks=True,
         update_request_metadata=mocker.Mock(),
         process_pending_chunks=mocker.Mock(),
@@ -270,7 +269,7 @@ def test_connector_metadata_rejects_oversized_prompt_without_blocking_peer(mocke
     scheduler.waiting, scheduler.running = [], []
     scheduler._outputs_awaiting_stage_payload = {}
     scheduler.input_coordinator = SimpleNamespace(
-        _async_chunk=True,
+        streams_chunks=True,
         receives_chunks=True,
         update_request_metadata=mocker.Mock(),
         process_pending_chunks=mocker.Mock(),
