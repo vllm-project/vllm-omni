@@ -82,6 +82,60 @@ def test_dit_checkpoints_layers_only_when_gradients_are_enabled(monkeypatch):
         assert calls == []
 
 
+@pytest.mark.parametrize("differential", [False, True])
+def test_self_attention_rope_is_shared_only_within_one_forward(differential, monkeypatch):
+    from collections import Counter
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm_omni.diffusion.models.stable_audio_3 import stable_audio_3_transformer as dit
+
+    class CountTrig(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (torch.ops.aten.sin.default, torch.ops.aten.cos.default):
+                calls[func] += 1
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(dit, "flash_attn_func", None)
+    model = dit.ContinuousTransformer(
+        dim=64,
+        depth=2,
+        dim_heads=64,
+        num_memory_tokens=1,
+        zero_init_branch_outputs=False,
+        attn_kwargs={"differential": differential},
+    )
+    x = torch.randn(2, 7, 64, requires_grad=True)
+    for length in (7, 7, 3):
+        expected = model(x[:, :length], use_checkpointing=False)
+        expected.sum().backward()
+        assert torch.isfinite(x.grad).all()
+        with torch.no_grad():
+            calls: Counter[torch._ops.OpOverload] = Counter()
+            with CountTrig():
+                actual = model(x[:, :length])
+            assert calls == {torch.ops.aten.sin.default: 1, torch.ops.aten.cos.default: 1}
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            model.rotary_pos_emb.inv_freq.mul_(0.5)
+
+
+@pytest.mark.parametrize("separate_key_freqs", [False, True])
+def test_equal_length_cross_attention_ignores_prepared_self_attention_rope(separate_key_freqs, monkeypatch):
+    from vllm_omni.diffusion.models.stable_audio_3 import stable_audio_3_transformer as dit
+
+    monkeypatch.setattr(dit, "flash_attn_func", None)
+    attention = dit.Attention(64, dim_context=64, zero_init_output=False)
+    x, context = torch.randn(2, 1, 5, 64)
+    freqs = torch.randn(5, 32)
+    key_emb = (freqs * 0.5, 1.0) if separate_key_freqs else None
+    unused = torch.full_like(freqs, float("nan"))
+    with torch.no_grad():
+        kwargs = dict(context=context, rotary_pos_emb=(freqs, 1.0), rotary_pos_emb_k=key_emb)
+        expected = attention(x, **kwargs)
+        actual = attention(x, self_attn_rope=(unused, unused), **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _write_model_config(directory, conditioner_type, *, native_layout=True):
     model = {"conditioning": {"configs": [{"id": "prompt", "type": conditioner_type, "config": {}}]}}
     if native_layout:

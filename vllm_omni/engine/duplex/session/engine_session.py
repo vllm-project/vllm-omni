@@ -1048,7 +1048,6 @@ class DuplexEngineSession:
         """Drop processed input reservations, not appends still queued in the mailbox."""
         cancelled = {"text_chunks": 0, "audio_chunks": 0}
         self.release_buffered_input_bytes()
-        self._input.pending_turns = 0
         self.turn_state = DuplexTurnState.IDLE
         return cancelled
 

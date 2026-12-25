@@ -63,7 +63,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
 from vllm_omni.diffusion.distributed.member_batch import BatchMember, ExecutionBatch
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
 from vllm_omni.diffusion.forward_context import bind_attention_schedule, set_forward_context
-from vllm_omni.diffusion.graph import warn_if_denoise_graph_unsupported
+from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs, warn_if_denoise_graph_unsupported
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.types import InteractionPayload
 from vllm_omni.diffusion.mixfusion.scheduling import fits_chunk_budget
@@ -300,6 +300,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         payload_transfer_manager = OmniKVTransferManager.from_od_config(od_config)
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
+        connector_config = payload_transfer_manager.config.connector_config or {}
+        if connector_config.get("type") == "SharedMemoryConnector" and self.is_data_transfer_rank():
+            connector = payload_transfer_manager.connector
+            if connector is None or connector.health()["status"] != "healthy":
+                payload_transfer_manager.close()
+                stage_id = connector_config.get("stage_id", payload_transfer_manager.config.stage_id)
+                raise RuntimeError(f"Failed to initialize SharedMemoryConnector for diffusion stage {stage_id}")
         self._kv_connector = None
         # Device-to-host stream owned by the native KV connector, created with
         # it in ``set_kv_cache_config``.
@@ -440,7 +447,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
 
         if self.cache_backend is not None:
-            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
+            # A pipeline listed as cache-incompatible may still opt into Cache-DiT
+            # when it has its own prefix-KV handling across skipped blocks. Other
+            # backends (for example TeaCache) stay disabled for that model.
+            cache_dit_opt_in = isinstance(self.cache_backend, CacheDiTBackend) and bool(
+                getattr(self.pipeline, "supports_cache_dit", False)
+            )
+            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION and not cache_dit_opt_in:
                 logger.warning(
                     "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
                     self.od_config.cache_backend,
@@ -935,18 +948,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.prompt_embed_cache.clear()
 
     def release_captured_graphs(self) -> None:
-        """Drop every CUDA graph held for this model, wherever it is kept.
+        """Drop this model's graphs after the worker drains and before freeing weights.
 
-        Sleep level 2 discards the memory a capture was recorded against, so a
-        graph that outlives it replays over freed storage. The runner owns
-        compilation and execution resources, so it owns the release: a pipeline
-        that captures graphs of its own implements ``release_captured_graphs``
-        and is collected here, instead of every caller having to know which
-        pipelines have one.
+        Release the pipeline's standard denoise runner here. Its optional
+        ``release_captured_graphs`` hook handles any additional graphs.
         """
         runners = getattr(self, "graph_runners", None)
         if runners is not None:
             runners.clear()
+        release_pipeline_denoise_graphs(self.pipeline)
         release = getattr(self.pipeline, "release_captured_graphs", None)
         if callable(release):
             release()

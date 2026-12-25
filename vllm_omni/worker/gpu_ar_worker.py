@@ -20,9 +20,9 @@ from vllm_omni.worker.base import OmniGPUWorkerBase
 from vllm_omni.worker.memory_utils import request_memory_tolerant
 from vllm_omni.worker.mixins import OmniWorkerMixin
 from vllm_omni.worker.moe_prefill_warmup import warm_up_moe_prefill_kernels
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 from vllm_omni.worker.sampler_warmup import register_top_k_top_p_warmup
 from vllm_omni.worker.triton_attention_warmup import warm_up_triton_attention_prefill
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 logger = init_logger(__name__)
 
@@ -47,7 +47,7 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             )
         super().extend_kv_cache(num_blocks)
         if mooncake and self.model_runner.omni_prefix_cache is not None:
-            from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+            from vllm_omni.worker.mooncake_capture import bind_mooncake_prefix_cache
 
             bind_mooncake_prefix_cache(self.model_runner)
 

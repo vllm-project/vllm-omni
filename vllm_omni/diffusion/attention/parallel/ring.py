@@ -26,6 +26,7 @@ from vllm_omni.diffusion.attention.parallel.base import (
     # ParallelAttentionStrategy, # Not used in type hint below currently
 )
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -153,8 +154,13 @@ class RingParallelAttention:
         attn_metadata: AttentionMetadata | None,
         softmax_scale: float | None = None,
         causal: bool = False,
+        layer_idx: int | None = None,
     ) -> torch.Tensor:
-        """Run the actual Ring Attention kernel."""
+        """Run the actual Ring Attention kernel.
+
+        ``layer_idx`` is the transformer block index, passed to the platform's ring kernel
+        (``current_omni_platform.get_ring_attention_impl``), which may treat some blocks differently.
+        """
         if softmax_scale is None:
             softmax_scale = query.shape[-1] ** -0.5
 
@@ -210,7 +216,9 @@ class RingParallelAttention:
         }
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
-        if backend_pref in _non_ring_prefs:
+        # Local-only backends may still have a ring kernel on the current platform.
+        platform_ring = backend_pref is not None and current_omni_platform.supports_ring_attention_backend(backend_pref)
+        if backend_pref in _non_ring_prefs and not platform_ring:
             if self.attn_backend_explicit:
                 raise ValueError(
                     f"{self.attn_backend_pref} was explicitly selected, but ring sequence parallelism "
@@ -225,6 +233,18 @@ class RingParallelAttention:
                     "but its ring kernel does not support float32. Select TORCH_SDPA or use a supported dtype."
                 )
             return _run_sdpa()
+
+        # A platform ring kernel (None: the generic selection below runs).
+        platform_impl = current_omni_platform.get_ring_attention_impl(key, attn_metadata, self._sp_group, layer_idx)
+        if platform_impl is not None:
+            return platform_impl(
+                query,
+                key,
+                value,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                group=self._sp_group.ring_group,
+            )
 
         # SAIL's CUDA-compatible device type must not enable NVIDIA kernels.
         can_use_vllm_fa = not IS_PPU and _can_use_vllm_flash_attn(query.device)
