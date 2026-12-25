@@ -4,6 +4,7 @@
 # its metadata upper bounds use cuda-telemetry-overrides.txt.
 accelerate==1.13.0
 av==16.1.0
+datasets==5.2.0
 dill==0.4.1
 einops==0.8.1
 filelock==4.2.6

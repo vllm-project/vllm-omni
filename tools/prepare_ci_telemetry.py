@@ -91,10 +91,10 @@ def check_runtime() -> None:
                 waived.add(name)
                 continue
         if re.fullmatch(
-            r"The package `datasets` requires `dill>=0\.3\.0,<0\.3\.9`, but `0\.4\.1` is installed",
+            r"The package `(?:voxcpm|vllm-omni)` requires `datasets(?:>=3,<4|==3\.3\.0)`, but `5\.2\.0` is installed",
             line,
         ):
-            base_waived.add("datasets-dill")
+            base_waived.add("datasets-py314")
             continue
         if re.fullmatch(
             r"The package `torch` requires `nvidia-nccl-cu13==2\.30\.7 ; sys_platform == 'linux'`, "
