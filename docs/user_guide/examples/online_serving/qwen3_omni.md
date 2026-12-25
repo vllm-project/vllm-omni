@@ -73,6 +73,9 @@ reduce memory fragmentation as batch sizes change. The duplex and single-H200
 profiles inherit this setting. It replaces the same shell variable in each stage.
 To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
 
+For a three-NPU launch and a speech round trip, see the
+[Qwen3-Omni recipe for Ascend A5 (950DT)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-Omni-NPU-950DT.md).
+
 The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
 The duplex profile inherits this setting. It takes precedence over the shell environment
 for the Thinker at any tensor parallel size. To use another mode, change the value in
