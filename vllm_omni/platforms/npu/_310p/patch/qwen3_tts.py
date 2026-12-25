@@ -367,11 +367,18 @@ class _Qwen3TTSTalkerCodePredictor310P(
         top_p: float = 1.0,
         generator: torch.Generator | None = None,
         generators: Sequence[torch.Generator | None] | None = None,
+        sample_uniforms: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz = int(layer0_code.shape[0])
         if generators is not None and len(generators) != bsz:
             raise ValueError(f"generators must have one entry per row: got {len(generators)} for batch {bsz}")
         num_groups = self._num_groups
+        if sample_uniforms is not None:
+            expected_shape = (bsz, num_groups - 1, int(self.config.vocab_size))
+            if tuple(sample_uniforms.shape) != expected_shape:
+                raise ValueError(
+                    f"sample_uniforms must have shape {expected_shape}, got {tuple(sample_uniforms.shape)}"
+                )
         device = layer0_code.device
 
         self._setup_compile()
@@ -419,17 +426,13 @@ class _Qwen3TTSTalkerCodePredictor310P(
         top_k_tensor = None
         top_p_tensor = None
         if stored_mode:
-            top_k_hint = s_top_k if s_top_k > 0 else None
             if s_top_k > 0:
                 top_k_tensor = torch.full((bsz,), s_top_k, dtype=torch.int32, device=device)
             if s_top_p < 1.0:
                 top_p_tensor = torch.full((bsz,), s_top_p, dtype=dtype, device=device)
         elif use_sampling:
-            top_k_hint = top_k if top_k > 0 else None
             if top_k > 0:
                 top_k_tensor = torch.full((bsz,), top_k, dtype=torch.int32, device=device)
-        else:
-            top_k_hint = None
 
         all_codes = torch.empty(bsz, num_groups, dtype=torch.long, device=device)
         all_codes[:, 0] = layer0_code.reshape(bsz)
@@ -459,27 +462,34 @@ class _Qwen3TTSTalkerCodePredictor310P(
                 hidden_out = model_fwd(proj_buf[:padded_bsz, :seq_len, :], pos_ids)
 
             logits = lm_heads[step - 1](hidden_out[:bsz, step, :])
+            step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None
 
             if stored_mode:
                 if top_k_tensor is not None or top_p_tensor is not None:
-                    logits = apply_top_k_top_p(logits, p=top_p_tensor, k=top_k_tensor, top_k=top_k_hint)
+                    logits = apply_top_k_top_p(logits, p=top_p_tensor, k=top_k_tensor)
                 candidate_indices = None
                 if isinstance(logits, tuple):
                     logits, candidate_indices = logits
-                probs = F.softmax(logits, dim=-1, dtype=torch.float32)
-                code = random_sample(probs, npu_generators)
+                if step_uniforms is not None:
+                    code = (logits.float() - torch.log(-torch.log(step_uniforms))).argmax(dim=-1, keepdim=True)
+                else:
+                    probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+                    code = random_sample(probs, npu_generators)
                 if candidate_indices is not None:
                     code = candidate_indices.gather(1, code.unsqueeze(1)).squeeze(1)
             else:
                 if use_sampling:
                     scaled = logits * inv_temperature
                     if top_k_tensor is not None:
-                        scaled = apply_top_k_top_p(scaled, p=None, k=top_k_tensor, top_k=top_k_hint)
+                        scaled = apply_top_k_top_p(scaled, p=None, k=top_k_tensor)
                     candidate_indices = None
                     if isinstance(scaled, tuple):
                         scaled, candidate_indices = scaled
-                    probs = F.softmax(scaled, dim=-1, dtype=torch.float32)
-                    code = random_sample(probs, npu_generators)
+                    if step_uniforms is not None:
+                        code = (scaled.float() - torch.log(-torch.log(step_uniforms))).argmax(dim=-1, keepdim=True)
+                    else:
+                        probs = F.softmax(scaled, dim=-1, dtype=torch.float32)
+                        code = random_sample(probs, npu_generators)
                     if candidate_indices is not None:
                         code = candidate_indices.gather(1, code.unsqueeze(1)).squeeze(1)
                 else:
