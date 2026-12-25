@@ -212,12 +212,41 @@ def test_output_tokens_preserves_stage0_finish_reason():
     res.metrics["stage_metrics"]["0"]["finish_reason"] = "length"
     acc.observe(res)
     assert acc.stage0_finish_reason == "length"
+    assert acc.prompt_total() == 110
+    assert acc.entry_total() == 128
+    assert acc.entry_finish_reason == "length"
 
 
 def test_output_tokens_takes_max_across_stages():
     acc = SpeechOutputTokenCounter()
     acc.observe(_final_res(stage0_out=42, stage1_out=0))
     assert acc.total() == 42
+
+
+def test_merged_stage_metrics_preserve_chat_usage_for_bypassed_entry_stage():
+    from vllm_omni.metrics.stats import OrchestratorAggregator, StageRequestStats, StageStats
+
+    event = StageRequestStats(
+        batch_id=1,
+        batch_size=1,
+        num_tokens_in=30,
+        num_tokens_out=16,
+        stage_gen_time_ms=1.0,
+        rx_transfer_bytes=0,
+        rx_decode_time_ms=0.0,
+        rx_in_flight_time_ms=0.0,
+        stage_stats=StageStats(),
+        stage_id=1,
+        finish_reason="length",
+    )
+    merged = OrchestratorAggregator._merge_stage_metric_event(None, event, collect_stage_metrics=False)
+    acc = SpeechOutputTokenCounter()
+    acc.observe(_FakeRes(metrics={"stage_metrics": {"1": merged}}))
+
+    assert acc.prompt_total() == 30
+    assert acc.entry_total() == 16
+    assert acc.entry_finish_reason == "length"
+    assert acc.stage0_finish_reason is None
 
 
 def test_output_tokens_zero_without_metrics():

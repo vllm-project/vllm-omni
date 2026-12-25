@@ -94,6 +94,33 @@ def test_build_and_log_summary_e2e_only() -> None:
     assert stage_entry["stages"] == []
 
 
+def test_aggregator_counts_prompt_tokens_from_bypassed_entry_stage() -> None:
+    agg = OrchestratorAggregator(num_stages=2, log_stats=True, wall_start_ts=0.0, final_stage_id_for_e2e=1)
+    agg.stage_first_ts[1] = 0.0
+    agg.stage_last_ts[1] = 0.02
+    agg.on_stage_metrics(
+        1,
+        "r-bypass",
+        StageRequestStats(
+            batch_id=1,
+            batch_size=1,
+            num_tokens_in=30,
+            num_tokens_out=16,
+            stage_gen_time_ms=20.0,
+            rx_transfer_bytes=0,
+            rx_decode_time_ms=0.0,
+            rx_in_flight_time_ms=0.0,
+            stage_stats=StageStats(),
+        ),
+    )
+    agg.on_finalize_request(1, "r-bypass", req_start_ts=0.0)
+
+    assert agg.stage_total_tokens[0] == 0
+    assert agg.stage_total_tokens[1] == 46
+    summary = agg.build_and_log_summary()
+    assert _get_request_entry(summary["e2e_table"], "r-bypass")["e2e_total_tokens"] == 46
+
+
 def test_build_and_log_summary_multiple_requests() -> None:
     agg = OrchestratorAggregator(
         num_stages=2, log_stats=True, wall_start_ts=0.0, final_stage_id_for_e2e={"r1": 1, "r2": 0}

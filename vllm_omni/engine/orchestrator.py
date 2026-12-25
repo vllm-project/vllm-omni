@@ -2017,6 +2017,7 @@ class OrchestratorBase:
             request_timestamp=req_state.request_timestamp,
             replica_id=replica_id,
             sampling_params=req_state.sampling_params_list[stage_id],
+            entry_stage_id=req_state.entry_stage_id,
         )
         wait_ms = stage_metrics.scheduler_queue_wait_ms
         if wait_ms is not None:

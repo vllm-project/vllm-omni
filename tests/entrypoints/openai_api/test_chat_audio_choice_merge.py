@@ -27,6 +27,7 @@ from tests.helpers.serving_chat import (
     collect_stream,
     make_request,
     make_text_omni_output,
+    mock_audio_choices,
     parse_sse_chunks,
 )
 from vllm_omni.entrypoints.openai.protocol.audio import AudioChunkMetadata
@@ -35,6 +36,7 @@ from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionResponseChoice,
 )
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -147,6 +149,286 @@ async def test_full_response_skips_only_matching_audio_index(mocker):
     silent, audible = response.choices
     assert silent.index == 0 and silent.message.audio is None
     assert audible.index == 1 and audible.message.audio.data
+
+
+def _audio_only_output(finish_reason: str) -> OmniRequestOutput:
+    output = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+    output.final_output_type = "audio"
+    output.outputs[0].multimodal_output = {"audio": torch.ones(240)}
+    output.metrics = {
+        "stage_metrics": {
+            "0": {"num_tokens_in": 30, "num_tokens_out": 16, "finish_reason": finish_reason},
+            "1": {"num_tokens_in": 0, "num_tokens_out": 353, "finish_reason": "stop"},
+        }
+    }
+    return output
+
+
+def _bypassed_audio_only_output() -> OmniRequestOutput:
+    output = _audio_only_output("length")
+    output.metrics = {
+        "stage_metrics": {
+            "1": {"num_tokens_in": 30, "num_tokens_out": 16, "finish_reason": "length"},
+            "2": {"num_tokens_in": 0, "num_tokens_out": 353, "finish_reason": "stop"},
+        }
+    }
+    return output
+
+
+def _audio_only_n2_output() -> OmniRequestOutput:
+    output = _audio_only_output("length")
+    second = make_text_omni_output(text="", token_ids=[], finish_reason="stop", index=1).outputs[0]
+    second.multimodal_output = {"audio": torch.ones(240)}
+    output.outputs.append(second)
+    return output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+async def test_full_audio_only_response_uses_stage0_usage_and_finish_reason(mocker, finish_reason):
+    serving = build_serving_chat()
+    serving.enable_prompt_tokens_details = True
+    del serving._create_audio_choice
+    request = make_request(modalities=["audio"], stream=False)
+    output = _audio_only_output(finish_reason)
+
+    async def results():
+        yield output
+
+    response = await serving.chat_completion_full_generator(
+        request,
+        results(),
+        "test-req",
+        "test-model",
+        [],
+        mocker.Mock(),
+        mocker.Mock(),
+        mm_token_counts={"image": 7},
+    )
+
+    assert isinstance(response, OmniChatCompletionResponse)
+    assert response.usage.prompt_tokens == 30
+    assert response.usage.completion_tokens == 16
+    assert response.usage.total_tokens == 46
+    assert response.usage.prompt_tokens_details is not None
+    assert response.usage.prompt_tokens_details.multimodal_tokens == {"image": 7}
+    assert response.choices[0].finish_reason == finish_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+async def test_stream_audio_only_response_uses_stage0_usage_and_finish_reason(mocker, finish_reason):
+    serving = build_serving_chat()
+    request = make_request(modalities=["audio"], stream=True, include_usage=True)
+    output = _audio_only_output(finish_reason)
+
+    async def results():
+        yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    finishes = [
+        choice["finish_reason"]
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    assert finishes == [finish_reason]
+    usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
+    assert usage["prompt_tokens"] == 30
+    assert usage["completion_tokens"] == 16
+    assert usage["total_tokens"] == 46
+    assert all("usage" not in chunk for chunk in chunks if chunk.get("choices"))
+
+
+@pytest.mark.asyncio
+async def test_stream_audio_only_omits_usage_without_usage_option(mocker):
+    serving = build_serving_chat()
+    request = make_request(modalities=["audio"], stream=True, include_usage=False)
+    output = _audio_only_output("stop")
+
+    async def results():
+        yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+
+    chunks = parse_sse_chunks(lines)
+    assert chunks
+    assert all("usage" not in chunk for chunk in chunks)
+
+
+@pytest.mark.asyncio
+async def test_stream_audio_only_continuous_usage_and_middleware_totals(mocker):
+    serving = build_serving_chat()
+
+    def audio_choices(omni_res, role, request, stream=False, wav_header_sent=None):
+        choices = mock_audio_choices(index=omni_res.outputs[0].index, role=role)
+        if not omni_res.finished:
+            choices[0].finish_reason = None
+        return choices, set()
+
+    serving._create_audio_choice.side_effect = audio_choices
+    request = make_request(modalities=["audio"], stream=True, include_usage=True)
+    request.stream_options.continuous_usage_stats = True
+    request_metadata = mocker.Mock()
+    first = _audio_only_output("stop")
+    first.finished = False
+    first.metrics = {}
+    output = _audio_only_output("length")
+
+    async def results():
+        yield first
+        yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=request_metadata,
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    content_chunks = [chunk for chunk in chunks if chunk.get("choices")]
+    assert "usage" not in content_chunks[0]
+    assert content_chunks[1]["usage"] == {"prompt_tokens": 30, "completion_tokens": 16, "total_tokens": 46}
+    final_usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
+    assert final_usage == {"prompt_tokens": 30, "completion_tokens": 16, "total_tokens": 46}
+    middleware_usage = request_metadata.final_usage_info
+    assert (
+        middleware_usage.prompt_tokens,
+        middleware_usage.completion_tokens,
+        middleware_usage.total_tokens,
+    ) == (30, 16, 46)
+
+
+@pytest.mark.asyncio
+async def test_full_audio_only_response_uses_bypassed_entry_stage_usage(mocker):
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    request = make_request(modalities=["audio"], stream=False)
+    output = _bypassed_audio_only_output()
+
+    async def results():
+        yield output
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock()
+    )
+
+    assert isinstance(response, OmniChatCompletionResponse)
+    assert response.choices[0].finish_reason == "length"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (30, 16, 46)
+
+
+@pytest.mark.asyncio
+async def test_stream_audio_only_response_uses_bypassed_entry_stage_usage(mocker):
+    serving = build_serving_chat()
+    request = make_request(modalities=["audio"], stream=True, include_usage=True)
+    output = _bypassed_audio_only_output()
+
+    async def results():
+        yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    finishes = [
+        choice["finish_reason"]
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    assert finishes == ["length"]
+    usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
+    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (30, 16, 46)
+
+
+@pytest.mark.asyncio
+async def test_full_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(mocker):
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    request = make_request(modalities=["audio"], n=2, stream=False)
+    output = _audio_only_n2_output()
+
+    async def results():
+        yield output
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock()
+    )
+
+    assert isinstance(response, OmniChatCompletionResponse)
+    assert [choice.finish_reason for choice in response.choices] == ["stop", "stop"]
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_stream_audio_only_n_gt_1_keeps_existing_usage_and_finish_reason(mocker):
+    serving = build_serving_chat()
+    serving._create_audio_choice.side_effect = lambda omni_res, role, request, stream=False, wav_header_sent=None: (
+        [mock_audio_choices(index=output.index, role=role)[0] for output in omni_res.outputs],
+        set(),
+    )
+    request = make_request(modalities=["audio"], n=2, stream=True, include_usage=True)
+    output = _audio_only_n2_output()
+
+    async def results():
+        yield output
+
+    lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=request,
+            result_generator=results(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=object(),
+            request_metadata=mocker.Mock(),
+        )
+    )
+    chunks = parse_sse_chunks(lines)
+    finishes = [
+        (choice["index"], choice["finish_reason"])
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    assert finishes == [(0, "stop"), (1, "stop")]
+    usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
+    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (0, 0, 0)
 
 
 def _text_choice(index: int, content: str) -> ChatCompletionResponseChoice:

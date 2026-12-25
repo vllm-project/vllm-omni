@@ -319,6 +319,54 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
     assert output.outputs == [pooling_output]
 
 
+def test_prometheus_counts_prompt_tokens_from_bypassed_entry_stage(mocker):
+    base = _make_base()
+    base.collect_stage_metrics = False
+    base._enable_ar_profiler = False
+    base.engine.get_stage_metadata.return_value = _stage_meta(
+        stage_type="llm", final_output=True, final_output_type="audio"
+    )
+    base.prom_metrics = mocker.Mock()
+    base.mod_metrics = mocker.Mock()
+    base._publish_request_gauges = mocker.Mock()
+    mocker.patch("vllm_omni.entrypoints.omni_base.observe_modality_at_finalize")
+    metrics = OrchestratorAggregator(2, False, 0.0, 1)
+    metrics.on_stage_metrics(
+        1,
+        "req-bypass",
+        StageRequestStats(
+            batch_id=1,
+            batch_size=1,
+            num_tokens_in=30,
+            num_tokens_out=16,
+            stage_gen_time_ms=20.0,
+            rx_transfer_bytes=0,
+            rx_decode_time_ms=0.0,
+            rx_in_flight_time_ms=0.0,
+            stage_stats=StageStats(),
+            stage_id=1,
+        ),
+        "audio",
+    )
+    result = SimpleNamespace(
+        request_id="req-bypass",
+        stage_id=1,
+        replica_id=0,
+        stage_submit_ts=1.0,
+        metrics=None,
+        engine_outputs=OmniRequestOutput(
+            request_id="req-bypass",
+            outputs=[],
+            finished=True,
+            final_output_type="audio",
+        ),
+    )
+
+    base._process_single_result(result, 1, metrics, {}, 0.0, 1)
+
+    base.prom_metrics.observe_tokens.assert_called_once_with(30, 16)
+
+
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
 def test_resolve_sampling_params_list_preserves_stage_constraints(typed):
     from vllm_omni.config.omni_config import VllmOmniARStageConfig

@@ -158,10 +158,19 @@ class SpeechOutputTokenCounter:
     stage has a non-zero ``num_tokens_out`` (code2wav reports 0), so we take the
     max across stages. Tracking the max is safe because the metrics appear on
     the terminal output (intermediate outputs carry empty metrics).
+
+    The earliest executed stage also carries ``num_tokens_in``,
+    ``num_tokens_out``, and ``finish_reason``. They are retained for chat
+    audio-only responses, whose entrypoint otherwise has no text output from
+    which to derive usage or a truncated termination.
     """
 
     output_tokens: int = 0
     stage0_finish_reason: str | None = None
+    entry_stage_id: int | None = None
+    entry_input_tokens: int = 0
+    entry_output_tokens: int = 0
+    entry_finish_reason: str | None = None
 
     def observe(self, res: Any) -> None:
         metrics = getattr(res, "metrics", None)
@@ -175,13 +184,45 @@ class SpeechOutputTokenCounter:
             reason = stage0.get("finish_reason")
             if reason is not None:
                 self.stage0_finish_reason = str(reason)
-        for stage in stage_metrics.values():
+        executed_stages: list[tuple[int, dict]] = []
+        for raw_stage_id, stage in stage_metrics.items():
             if not isinstance(stage, dict):
                 continue
+            try:
+                stage_id = int(raw_stage_id)
+            except (TypeError, ValueError):
+                continue
+            executed_stages.append((stage_id, stage))
             n = stage.get("num_tokens_out")
             if isinstance(n, int) and n > self.output_tokens:
                 self.output_tokens = n
+        if not executed_stages:
+            return
+        entry_stage_id, entry_stage = min(executed_stages, key=lambda item: item[0])
+        if self.entry_stage_id is None or entry_stage_id < self.entry_stage_id:
+            self.entry_stage_id = entry_stage_id
+            self.entry_input_tokens = 0
+            self.entry_output_tokens = 0
+            self.entry_finish_reason = None
+        if entry_stage_id == self.entry_stage_id:
+            n_in = entry_stage.get("num_tokens_in")
+            if isinstance(n_in, int) and n_in > self.entry_input_tokens:
+                self.entry_input_tokens = n_in
+            n_out = entry_stage.get("num_tokens_out")
+            if isinstance(n_out, int) and n_out > self.entry_output_tokens:
+                self.entry_output_tokens = n_out
+            reason = entry_stage.get("finish_reason")
+            if reason is not None:
+                self.entry_finish_reason = str(reason)
 
     def total(self) -> int:
         """Generated codec/audio token count (max stage ``num_tokens_out``)."""
         return self.output_tokens
+
+    def prompt_total(self) -> int:
+        """Prompt token count reported by the earliest executed stage."""
+        return self.entry_input_tokens
+
+    def entry_total(self) -> int:
+        """Generated output token count reported by the earliest executed stage."""
+        return self.entry_output_tokens

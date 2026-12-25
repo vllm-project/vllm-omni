@@ -149,6 +149,7 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     ImageEditImageChunk,
     ImageEditStreamError,
 )
+from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -1803,6 +1804,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         stop_reason_emitted: list[bool] = [False] * num_choices
         wav_header_sent: set[int] = set()
         text_finish_reason: list[str | None] = [None] * num_choices
+        audio_only = set(request.modalities) == {"audio"} and num_choices == 1
+        audio_usage = SpeechOutputTokenCounter()
         num_prompt_tokens = 0
         num_cached_tokens = None
         num_cache_creation_tokens = None
@@ -1873,6 +1876,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if final_output_type not in first_iteration_dict:
                     logger.warning(f"final output type: {final_output_type} is not needed by the request")
                     continue
+                if audio_only and final_output_type == "audio":
+                    audio_usage.observe(omni_res)
+                    num_prompt_tokens = max(num_prompt_tokens, audio_usage.prompt_total())
 
                 # Track which modalities have actually appeared in the stream.
                 # This is used to determine when all *produced* modalities have
@@ -2578,7 +2584,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if text_finish_reason[choice.index] == "length":
+                            if text_finish_reason[choice.index] == "length" or (
+                                audio_only and audio_usage.entry_finish_reason == "length"
+                            ):
                                 choice.finish_reason = "length"
                             elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
                                 None,
@@ -2601,11 +2609,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         modality=final_output_type,
                         metrics=self._filter_stage_metrics_detail(omni_res.metrics, request),
                     )
-                    chunk.usage = UsageInfo(
-                        prompt_tokens=num_prompt_tokens,
-                        completion_tokens=0,
-                        total_tokens=num_prompt_tokens,
-                    )
+                    if include_continuous_usage and (not audio_only or audio_usage.entry_stage_id is not None):
+                        chunk.usage = UsageInfo(
+                            prompt_tokens=num_prompt_tokens,
+                            completion_tokens=audio_usage.entry_total() if audio_only else 0,
+                            total_tokens=num_prompt_tokens + (audio_usage.entry_total() if audio_only else 0),
+                        )
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {data}\n\n"
 
@@ -2701,6 +2710,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             # is sent, send the usage
             if include_usage:
                 completion_tokens = sum(previous_num_tokens)
+                if audio_only:
+                    completion_tokens = max(completion_tokens, audio_usage.entry_total())
                 final_usage = UsageInfo(
                     prompt_tokens=num_prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -2727,6 +2738,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # report to FastAPI middleware aggregate usage across all choices
             num_completion_tokens = sum(previous_num_tokens)
+            if audio_only:
+                num_completion_tokens = max(num_completion_tokens, audio_usage.entry_total())
             request_metadata.final_usage_info = UsageInfo(
                 prompt_tokens=num_prompt_tokens,
                 completion_tokens=num_completion_tokens,
@@ -2819,6 +2832,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         requested_modalities = (
             set(request.modalities) if hasattr(request, "modalities") and request.modalities else None
         )
+        audio_only = requested_modalities == {"audio"} and (request.n or 1) == 1
+        audio_usage = SpeechOutputTokenCounter()
 
         for omni_outputs in final_outputs:
             choices_data = []
@@ -2864,6 +2879,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         )
                     ]
             elif omni_outputs.final_output_type == "audio":
+                if audio_only:
+                    audio_usage.observe(omni_outputs)
                 # Audio may arrive before the corresponding text/tool result.
                 active_audio = []
                 for output in omni_outputs.outputs:
@@ -2878,6 +2895,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 audio_data, _ = self._create_audio_choice(omni_outputs, role, request, stream=False)
                 if isinstance(audio_data, ErrorResponse):
                     return audio_data
+                if audio_only and audio_usage.entry_finish_reason == "length":
+                    for audio_choice in audio_data:
+                        audio_choice.finish_reason = "length"
                 pending_audio_choices.extend(audio_data)
                 choices_data = []
             elif omni_outputs.final_output_type == "image":
@@ -2904,6 +2924,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
             choices = self._merge_audio_choices(choices, pending_audio_choices)
+        if audio_only:
+            prompt_tokens = max(audio_usage.prompt_total(), usage.prompt_tokens)
+            completion_tokens = audio_usage.entry_total()
+            if prompt_tokens or completion_tokens:
+                usage = UsageInfo(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                )
+                usage.prompt_tokens_details = _make_prompt_tokens_details(
+                    self.enable_prompt_tokens_details,
+                    None,
+                    None,
+                    mm_token_counts,
+                )
 
         response_metrics = self._filter_stage_metrics_detail(response_metrics, request)
 

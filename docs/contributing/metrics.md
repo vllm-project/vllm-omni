@@ -99,7 +99,7 @@ For **online inference** (serving mode), the summary is always per-request. `e2e
 |---------------------------|----------------------------------------------------------------------------------------------|
 | `e2e_requests`            | Number of completed requests.                                                                |
 | `e2e_wall_time_ms`        | Wall-clock time span from run start to last completion, in ms.                               |
-| `e2e_total_tokens`        | Total tokens counted across all completed requests (stage0 input + all stage outputs).       |
+| `e2e_total_tokens`        | Total tokens counted across all completed requests (entry-stage input + all stage outputs).  |
 | `e2e_avg_time_per_request_ms` | Average wall time per request: `e2e_wall_time_ms / e2e_requests`.                        |
 | `e2e_avg_tokens_per_s`    | Average token throughput over wall time: `e2e_total_tokens * 1000 / e2e_wall_time_ms`.      |
 | `e2e_stage_{i}_wall_time_ms` | Wall-clock time span for stage i, in ms. Each stage's wall time is reported as a separate field, e.g., `e2e_stage_0_wall_time_ms`, `e2e_stage_1_wall_time_ms`, etc. |
@@ -111,7 +111,7 @@ For **online inference** (serving mode), the summary is always per-request. `e2e
 | Field                     | Meaning                                                               |
 |---------------------------|-----------------------------------------------------------------------|
 | `e2e_total_ms`            | End-to-end latency in ms.                                             |
-| `e2e_total_tokens`        | Total tokens for the request (stage0 input + all stage outputs).      |
+| `e2e_total_tokens`        | Total tokens for the request (entry-stage input + all stage outputs). |
 | `transfers_total_time_ms` | Sum of transfer edge `total_time_ms` for this request.                |
 | `transfers_total_kbytes`  | Sum of transfer kbytes for this request.                              |
 
@@ -147,7 +147,7 @@ For **online inference** (serving mode), the summary is always per-request. `e2e
 
 **Formulas:**
 
-- `e2e_total_tokens = Stage0's num_tokens_in + sum(all stages' num_tokens_out)`
+- `e2e_total_tokens = entry stage's num_tokens_in + sum(all stages' num_tokens_out)`
 
 - `transfers_total_time_ms = sum(tx_time_ms + rx_decode_time_ms + in_flight_time_ms)` for every edge
 
@@ -155,7 +155,7 @@ For **online inference** (serving mode), the summary is always per-request. `e2e
 
 **e2e_total_tokens**
 
-- Stage0's `num_tokens_in`: **4,860**
+- Entry stage's `num_tokens_in` (stage 0 in this example): **4,860**
 - Stage0's `num_tokens_out`: **67**
 - Stage1's `num_tokens_out`: **275**
 - Stage2's `num_tokens_out`: **0**
