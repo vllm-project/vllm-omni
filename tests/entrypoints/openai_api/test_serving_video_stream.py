@@ -2025,11 +2025,21 @@ async def test_soft_interrupt_latches_even_if_event_cleared_during_drain(monkeyp
 @pytest.mark.parametrize(
     ("async_chunk_mode", "pause_on_event"),
     [
+        ("off", "video.frames.consumed"),
+        ("on", "video.frames.consumed"),
         ("off", "response.text.done"),
+        ("on", "response.text.done"),
         ("off", "response.output_audio.delta"),
         ("on", "response.output_audio.done"),
     ],
-    ids=["off-pause-text-done", "off-pause-audio-delta", "on-pause-audio-done"],
+    ids=[
+        "off-pause-frames-consumed",
+        "on-pause-frames-consumed",
+        "off-pause-text-done",
+        "on-pause-text-done",
+        "off-pause-audio-delta",
+        "on-pause-audio-done",
+    ],
 )
 async def test_soft_interrupt_during_completion_send_skips_remaining_events_and_history(
     monkeypatch,
@@ -2082,6 +2092,7 @@ async def test_soft_interrupt_during_completion_send_skips_remaining_events_and_
             "req-pause-completion",
             interrupt_event,
             {},
+            frame_metadata=[{"frame_id": "frame-0", "pts_ms": 100}],
         )
     )
     await asyncio.wait_for(send_paused.wait(), timeout=2.0)
@@ -2091,7 +2102,12 @@ async def test_soft_interrupt_during_completion_send_skips_remaining_events_and_
 
     sent_types = [msg["type"] for msg in ws.sent]
     assert pause_on_event in sent_types
-    if pause_on_event == "response.text.done":
+    if pause_on_event == "video.frames.consumed":
+        assert "response.text.delta" not in sent_types
+        assert "response.text.done" not in sent_types
+        assert "response.output_audio.delta" not in sent_types
+        assert "response.output_audio.done" not in sent_types
+    elif pause_on_event == "response.text.done":
         assert "response.output_audio.delta" not in sent_types
         assert "response.output_audio.done" not in sent_types
     elif pause_on_event == "response.output_audio.delta":

@@ -1057,6 +1057,9 @@ class OmniStreamingVideoHandler:
                             }
                         )
                         frames_consumed_sent = True
+                        if _is_interrupted():
+                            logger.info("Generation interrupted — draining")
+                            continue
 
                     out_type = getattr(output, "final_output_type", "text")
 
@@ -1065,6 +1068,9 @@ class OmniStreamingVideoHandler:
                             full_text = "".join(text_parts)
                             await websocket.send_json({"type": "response.text.done", "text": full_text})
                             text_done_sent = True
+                            if _is_interrupted():
+                                logger.info("Generation interrupted — draining")
+                                continue
 
                         if t_first_audio is None:
                             t_first_audio = _time.monotonic()
