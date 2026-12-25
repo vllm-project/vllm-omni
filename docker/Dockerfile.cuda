@@ -1,6 +1,5 @@
-# Keep the digest-pinned v0.34.0 base for its Python 3.12 environment.
-# Replace the bundled vLLM with the pinned v0.36.0 wheel below.
-ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+# Probe switching CUDA runtime base directly to vllm/vllm-openai:v0.36.0 (Python 3.14).
+ARG BASE_IMAGE=vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
 FROM ${BASE_IMAGE}
 # The base's optional EFA NCCL override conflicts with Torch 2.14 metadata.
 # Use the official wheel's declared NCCL dependency for the Omni runtime.

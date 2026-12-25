@@ -1,5 +1,4 @@
-# Keep the digest-pinned v0.34.0 base for its Python 3.12 environment.
-# Replace the bundled vLLM with the pinned v0.36.0 wheel below.
+# Probe switching CUDA CI base directly to vllm/vllm-openai:v0.36.0 (Python 3.14).
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
 ARG VLLM_VERSION=0.36.0
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
@@ -9,7 +8,7 @@ ARG VLLM_CUDA_WHEEL_VARIANT=cu132
 # The Torch index supplies the release wheel's matching Torch dependencies.
 ARG TORCH_BACKEND=cu132
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai
-ARG VLLM_BASE_TAG=v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+ARG VLLM_BASE_TAG=v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
 
 FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
 
