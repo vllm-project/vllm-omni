@@ -112,10 +112,13 @@ def _configure_pinned_host_allocator() -> None:
         torch._C._accelerator_setAllocatorSettings(",".join(filter(None, [user_conf, *settings])))
 
 
-# Collective backends do not support E8M0 scales or packed FP4 as element
-# types. Both are byte-addressable and bit-preserving under a uint8 view, so
-# collect the underlying bytes and view the output back to the original dtype.
-_BYTE_VIEW_ALLGATHER_DTYPES = frozenset({torch.float8_e8m0fnu, torch.float4_e2m1fn_x2})
+# Collective backends do not support E8M0 scales, packed FP4 or INT8 weights as
+# element types. They are byte-addressable and bit-preserving under a uint8
+# view, so collect the underlying bytes and view the output back to the
+# original dtype.
+_BYTE_VIEW_ALLGATHER_DTYPES = frozenset(
+    {torch.float8_e8m0fnu, torch.float4_e2m1fn_x2, torch.int8, torch.uint8}
+)
 
 
 def _all_gather_shard(

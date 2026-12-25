@@ -1008,9 +1008,12 @@ class MiniMaxH3DiTModel(nn.Module):
             if diffusers_weights is None
             else diffusers_weights
         )
+        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
+
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
+        self._serialized_convrot = isinstance(quant_config, SerializedConvRotInt8Config)
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
@@ -1425,6 +1428,8 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         strict_offline = getattr(self, "_strict_offline_loading", False)
+        curve_checkpoint = bool(getattr(self.arch, "adaln_curve", False))
+        comfy_layout = curve_checkpoint or bool(getattr(self, "_serialized_convrot", False))
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
@@ -1500,9 +1505,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.
-                if self.arch.adaln_curve or (name.endswith(".weight_scale") and loaded_weight.numel() == 1):
-                    # ComfyUI pruned checkpoints already store the runtime
-                    # [Q-all, K-all, V-all] row layout.
+                # ComfyUI pruned and serialized-ConvRot checkpoints already
+                # store the runtime [Q-all, K-all, V-all] row layout.
+                if comfy_layout:
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     loaded_weight = _reorder_grouped_qkv_to_qkv(
@@ -1540,9 +1547,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 ).T.contiguous()
                 weight_loader(param, loaded_weight)
             elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")):
-                if self.arch.adaln_curve or (name.endswith(".weight_scale") and loaded_weight.numel() == 1):
-                    # ComfyUI pruned checkpoints already store fc1 in the fused
-                    # runtime layout.
+                if comfy_layout:
+                    # ComfyUI pruned and serialized-ConvRot checkpoints already
+                    # store [gate, up] in one tensor, and an int8 weight_scale
+                    # is [2*FFN, 1]. Load the full tensor; the fused
+                    # ColumnParallelLinear owns it.
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     if loaded_weight.shape[0] % 2:
