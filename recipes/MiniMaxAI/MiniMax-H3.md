@@ -1909,11 +1909,13 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
   `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
   `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
-  latent-mask editing, `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused.
+  latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`,
+  `long_video_mode=continuation`, `continue_from` and `continue_into` are refused.
   A request with `long_video: true` must also send `long_video_mode: full`.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
   stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
-  Leave `--cache-backend` at `none` and do not set `--lora-scale`.
+  Leave `--cache-backend` at `none`, and set neither `--lora-scale` nor a `latent_refine` default in
+  `--additional-config`.
 - Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
   2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
 - Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which

@@ -466,6 +466,41 @@ def test_pika_refuses_latent_continuation_before_encoding(monkeypatch, key):
     assert not encoded
 
 
+_PLAIN_ONLY = [
+    ({pipeline_module.MINIMAX_H3_TIMELINE_GUIDES_KEY: [{"frame_index": 0}]}, {}, "plain Ref2VA requests only"),
+    ({"source_video": "clip.mp4", "video_noise_mask": 0.0}, {}, "plain Ref2VA requests only"),
+    ({"source_audio": "clip.wav", "audio_noise_mask": 0.0}, {}, "plain Ref2VA requests only"),
+    ({}, {"canny": {}}, "plain Ref2VA requests only"),
+    ({}, {"latent_refine": 0.4}, "latent_refine is unsupported"),
+]
+_PLAIN_ONLY_IDS = ["timeline_guides", "video_latent_edit", "audio_latent_edit", "control", "latent_refine"]
+
+
+@pytest.mark.parametrize(("media", "extra", "match"), _PLAIN_ONLY, ids=_PLAIN_ONLY_IDS)
+def test_pika_refuses_guides_control_edits_and_refine_before_encoding(monkeypatch, media, extra, match):
+    encoded = []
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", lambda *args, **kwargs: encoded.append(args))
+    pipe = _local_pipe()
+    pipe.load_vae_encoder = True
+    prompt = {"prompt": "reference", "multi_modal_data": media}
+    with pytest.raises(OmniClientError, match=match):
+        pipe._prepare_local_conditioning(prompt, _sampling(extra_args={"task": "ref2va", **extra}), request_context={})
+    assert not encoded
+
+
+@pytest.mark.parametrize(("media", "extra"), [case[:2] for case in _PLAIN_ONLY], ids=_PLAIN_ONLY_IDS)
+def test_a_server_without_pika_reaches_encoding_with_those_requests(monkeypatch, media, extra):
+    def encode(*args, **kwargs):
+        raise RuntimeError("encoding")
+
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", encode)
+    pipe = _local_pipe(pika=False)
+    pipe.load_vae_encoder = True
+    prompt = {"prompt": "reference", "multi_modal_data": media}
+    with pytest.raises(RuntimeError, match="encoding"):
+        pipe._prepare_local_conditioning(prompt, _sampling(extra_args={"task": "ref2va", **extra}), request_context={})
+
+
 @pytest.mark.parametrize(
     ("height", "width", "video", "expected"),
     [
@@ -541,11 +576,24 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
         assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == (False, True)
         base = _startup_pipe()
         assert base._resolve_startup_pika(OmniDiffusionConfig(lora_path=None), modular=False) is None
+        refine_default = {"latent_refine": 0.4}
+        assert (
+            base._resolve_startup_pika(
+                OmniDiffusionConfig(lora_path=None, additional_config=refine_default), modular=False
+            )
+            is None
+        )
         assert not hasattr(base, "diffusion_lora_fixed_adapter") or base.diffusion_lora_fixed_adapter is not True
         other = tmp_path / "other"
         other.mkdir()
         save_file({"x": torch.ones(1)}, str(other / "adapter.safetensors"))
         assert base._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(other)), modular=False) is None
+        assert (
+            base._resolve_startup_pika(
+                OmniDiffusionConfig(lora_path=str(other), additional_config=refine_default), modular=False
+            )
+            is None
+        )
         with pytest.raises(ValueError, match="task-type"):
             _startup_pipe("fl2va")._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(tmp_path)), modular=False)
         with pytest.raises(ValueError, match="scale"):
@@ -555,6 +603,11 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
         with pytest.raises(ValueError, match="scale"):
             _startup_pipe()._resolve_startup_pika(
                 OmniDiffusionConfig(lora_path=str(tmp_path), lora_scale=[1.0, 1.0]), modular=False
+            )
+        with pytest.raises(ValueError, match="remove latent_refine"):
+            _startup_pipe()._resolve_startup_pika(
+                OmniDiffusionConfig(lora_path=str(tmp_path), lora_scale=1.0, additional_config={"latent_refine": 0.4}),
+                modular=False,
             )
         assert (
             _startup_pipe()._resolve_startup_pika(
@@ -1615,7 +1668,6 @@ def test_pika_refuses_latent_continuation(key):
         ({"flow_shift": 6.0}, "flow_shift=12"),
         ({"keep_steps": 2}, "keep_steps"),
         ({"audio_mode": "lock_source"}, "audio_mode=native"),
-        ({"latent_refine": 0.4}, "latent_refine"),
     ],
 )
 def test_pika_pipeline_requests_refuse_other_sampling(extra, match):
@@ -1624,42 +1676,6 @@ def test_pika_pipeline_requests_refuse_other_sampling(extra, match):
     pipeline, calls = _pika_pipeline()
     with pytest.raises(OmniClientError, match=match):
         _run_pika(pipeline, _conditioning("ref2va", 124), extra)
-    assert not calls
-
-
-@pytest.mark.parametrize(
-    "media,extra,control_media",
-    [
-        (
-            {
-                "guide_blocks": ({"kind": "image", "frame_index": 0, "latent_h": 4, "latent_w": 6},),
-                "guide_visual_condition": torch.zeros(6, 96),
-            },
-            {},
-            None,
-        ),
-        ({"video_edit_clean_rows": torch.zeros(12, 96), "video_edit_mask": torch.ones(2, 4, 6)}, {}, None),
-        (
-            {
-                "audio_edit_clean_rows": torch.zeros(6, 32),
-                "audio_edit_mask": torch.ones(2, 3),
-                "audio_edit_source_t": 3,
-            },
-            {},
-            None,
-        ),
-        ({}, {"canny": {}}, {"control_path": "/unused/control.mp4"}),
-    ],
-    ids=["timeline_guides", "video_latent_edit", "audio_latent_edit", "control"],
-)
-def test_pika_pipeline_requests_refuse_guides_control_and_latent_edits(media, extra, control_media):
-    from .test_minimax_h3_latent_cache import _conditioning
-
-    pipeline, calls = _pika_pipeline()
-    pipeline.partition = "ref2va"
-    pipeline.od_config.controlnet_model_path = "/unused/controlnet"
-    with pytest.raises(OmniClientError, match="plain Ref2VA requests only"):
-        _run_pika(pipeline, _conditioning("ref2va", 124, **media), extra, control_media)
     assert not calls
 
 

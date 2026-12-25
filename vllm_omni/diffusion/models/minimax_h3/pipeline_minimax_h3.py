@@ -156,7 +156,13 @@ from .continuation import (
     resolve_continuation,
     window_args,
 )
-from .controlnet import MINIMAX_H3_CONTROL_MEDIA_KEY, build_control_rows, load_control_pixels, parse_control
+from .controlnet import (
+    CONTROL_TYPES,
+    MINIMAX_H3_CONTROL_MEDIA_KEY,
+    build_control_rows,
+    load_control_pixels,
+    parse_control,
+)
 from .denoise_loop import (
     MiniMaxH3DenoiseBranch,
     minimax_h3_denoise_loop,
@@ -1235,6 +1241,10 @@ class MiniMaxH3Pipeline(
         if cache_backend != "none":
             raise ValueError(
                 f"Pika H3 Flex runs all six forwards uncached; start it with --cache-backend none, got {cache_backend}"
+            )
+        if parse_minimax_h3_latent_refine_request((od_config.additional_config or {}).get("latent_refine")) is not None:
+            raise ValueError(
+                "Pika H3 Flex runs its full released schedule; remove latent_refine from --additional-config"
             )
         lora_scale = od_config.lora_scale
         if isinstance(lora_scale, (list, tuple)):
@@ -4306,7 +4316,20 @@ class MiniMaxH3Pipeline(
                     self._validate_turbo_sampling(sampling, turbo_spec)
                 if native_spec is not None:
                     self._validate_native_sampling(sampling, task=task)
-                self._validate_pika_request(sampling, task)
+                pika = self._validate_pika_request(sampling, task)
+                if pika is not None and (
+                    CONTROL_TYPES.intersection(sampling.extra_args or {})
+                    or any(
+                        multi_modal_data.get(key) is not None
+                        for key in (MINIMAX_H3_TIMELINE_GUIDES_KEY, "source_video", "source_audio")
+                    )
+                ):
+                    raise OmniClientError(
+                        f"{pika.name} supports plain Ref2VA requests only: "
+                        "no control, timeline guides or latent-mask editing"
+                    )
+                if pika is not None and self._resolve_latent_refine(sampling.extra_args or {}) is not None:
+                    raise OmniClientError(f"{pika.name} runs its full released schedule; latent_refine is unsupported")
                 if self._fasth3 is not None:
                     self._fasth3.check_request(
                         sampling,
@@ -4678,15 +4701,6 @@ class MiniMaxH3Pipeline(
         if self._vdn is not None:
             self._vdn.check_request(sampling, task)
         pika = self._validate_pika_request(sampling, task)
-        if pika is not None and (
-            control is not None
-            or conditioning.guide_blocks
-            or conditioning.video_edit_clean_rows is not None
-            or conditioning.audio_edit_clean_rows is not None
-        ):
-            raise OmniClientError(
-                f"{pika.name} supports plain Ref2VA requests only: no control, timeline guides or latent-mask editing"
-            )
 
         if conditioning.height % 32 or conditioning.width % 32:
             raise OmniClientError(
@@ -4962,8 +4976,6 @@ class MiniMaxH3Pipeline(
             extra, latent_h=conditioning.height // 16, latent_w=conditioning.width // 16
         )
         latent_refine = self._resolve_latent_refine(extra)
-        if pika is not None and latent_refine is not None:
-            raise OmniClientError(f"{pika.name} runs its full released schedule; latent_refine is unsupported")
         if latent_refine is not None:
             if (
                 control_rows is not None
