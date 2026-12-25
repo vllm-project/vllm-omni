@@ -299,12 +299,6 @@ class StagePool:
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
         model_config = getattr(stage_vllm_config, "model_config", None)
-        self._has_chunk_transfer_adapter = bool(getattr(model_config, "async_chunk", False))
-        # The MRv2 native data plane also publishes inter-stage payloads
-        # through shared memory without async chunk (e.g. the Thinker's full
-        # payload for the Talker), so those stages hold transfer resources
-        # that need the same release RPC. Reuse the scheduler's predicate so
-        # the two gates cannot drift apart.
         self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
@@ -2318,7 +2312,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not (self._has_chunk_transfer_adapter or self._has_native_mrv2_data_plane):
+        if not request_ids or not self._has_native_mrv2_data_plane:
             return
         try:
             loop = asyncio.get_running_loop()

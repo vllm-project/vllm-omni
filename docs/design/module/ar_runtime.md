@@ -24,17 +24,23 @@ validation_paths:
 upstream_refs:
   - vllm.v1.core
   - vllm.v1.worker
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-23
 ---
 
 # Autoregressive runtime
 
 The AR runtime extends vLLM scheduling and worker execution for omni-stage
 inputs and outputs while preserving vLLM scheduling and cache semantics.
-Omni workers use Model Runner V2; the retired GPU, NPU and XPU V1 runner
-implementations and their exclusive helpers are removed. Shared utilities under
-`worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
-does not select Model Runner V1.
+The `vllm_omni/worker/` package contains the stage workers, Model Runner V2
+implementations and their shared utilities. The AR and generation workers
+construct `OmniARModelRunner` and `OmniGenerationModelRunner`, respectively.
+The upstream `vllm.v1` package name does not select Model Runner V1.
+
+For multi-frame Talker decode, a request near the context limit can force a
+uniform single-frame step on static backends. Dropping drafts lets the normal
+length cap deliver the final chunk. Finishing the request early can leave the
+downstream stage waiting for that chunk. The runner reserves new draft slots
+when all rows have codec state again.
 
 Cross-stage KV export consumes one bound cache per logical attention layer.
 Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
@@ -87,6 +93,13 @@ state or full-batch row spans can expose `compute_prompt_logits(hidden_states)`
 for stateless prompt chunks and the startup sampler profiling pass. The runner
 otherwise falls back to `compute_logits`; real sampling keeps the model's normal
 request-state validation and updates.
+
+An async stage may declare `omni_client_multimodal_output_keys` for small
+client-visible side channels, such as Nemotron's function tokens, tool-result
+ownership acknowledgements and fast-path state. MRv2 preserves request alignment
+when publishing these fields alongside the normal client outputs, while keeping
+the complete inter-stage payload available to the connector. Undeclared latent
+fields remain off the client channel.
 
 Request-batched MTP uses its own FULL graph wrapper. Capture and replay select
 the same FULL descriptor from the MTP capture sizes, bounded by
@@ -141,6 +154,41 @@ native kernels explicitly. AR workers also warm the existing fused-MoE prefill
 batch sizes on the V2 runner before CUDA graph capture and JIT
 monitoring. These startup passes leave EPLB load recording disabled.
 
+## MiniCPM-o native duplex phase rotation
+
+The boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+`vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
+MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
+steps. The [single-GPU CUDA duplex deployment](../fullduplex.md#minicpm-o-encoder-placement)
+enables it by default. It defaults to false elsewhere. Enabling it on turn
+mode, Talker, or other models logs a warning once and leaves normal scheduling active.
+Because admission is shared, an ordinary chat request in the running list
+or any of the three waiting queues bypasses rotation for the entire step.
+Seeded isolation (`solo`, `drain`, or deferred admission steps) also bypasses
+rotation. The next native-only step retains the previous phase preference.
+Admission and preemption replay count as prefill, including a one-token
+append. A preempted request with undrained deliverable stale output cannot
+claim a prefill turn until its in-flight output drains. A decode step closes
+new admission when holding back a ready prefill or when a pending grammar
+future could resolve during booking, while leaving admission open on empty or
+non-grammar decode-only steps so upstream refreshes `prefill_capacity_bound`.
+A pending or failed grammar cannot claim a prefill turn. A failed grammar is
+skipped during probing so any ready prefill behind it still stays separated
+from decode; when no ready prefill follows, upstream records the error while
+decode continues. Single-phase steps update the
+next-phase preference so newly arriving work is not delayed by a redundant
+same-phase turn. Pause state, upstream prefill throttling, context space for
+the sampled token and the output limit across all in-flight steps still
+constrain scheduling. Before holding a ready decode, the rotator checks
+local KV capacity including the watermark for the first prefill chunk (plus
+speculative padding/lookahead) and, when full-input reservation is enabled,
+the full input. AR generation coalescing runs ahead of rotation on combined
+prefill/decode readiness. Deferred requests retain queue and KV ownership.
+The rotator restores their eligibility and admission limits in `finally` and
+commits the next phase preference only when scheduling succeeds.
+See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the
+regressions in `tests/core/sched/test_pd_phase_rotation.py`.
+
 ## Full-payload input scheduling
 
 For a downstream, non-async stage with `requires_full_payload_input`,
@@ -155,8 +203,7 @@ The receive flow is
 `recv_full_payload_inputs()` -> `SchedulingMetadataAdapter.extract()` ->
 `OmniConnectorOutput` -> `update_request_metadata()`. Native MRV2 async
 receive also uses this coordinator and typed updates, with the built-in
-metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
-ownership of chunk transfer and request updates.
+metadata adapter. The runner owns chunk transfer on every streaming edge.
 
 ## Admission on stages that cannot replay preemption
 
@@ -236,10 +283,10 @@ hidden states can set `omni_pooler_payload_include_hidden = False`. Hidden
 states remain available for logits and sampling; prefill conditioning and
 other required multimodal outputs still cross the stage boundary.
 
-A chunk processor that needs IDs on steps without a tensor payload declares
-`requires_token_updates = True`. The scheduler then enqueues nonempty sampled
-IDs while preserving final-stage exclusions and the processor's EOF handling.
-Processors without this declaration retain their tensor-payload trigger.
+A processor that needs cumulative sampled IDs on steps without a tensor payload
+declares `_requires_full_token_history = True`. The runner preserves the prefix
+through the final flush. Other processors receive a snapshot with the latest
+token and count after the first chunk.
 
 When hidden and multimodal payloads are absent, the shared runner skips empty
 per-request payload construction. Prefix-cache merges and pending model

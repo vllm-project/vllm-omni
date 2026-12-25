@@ -6,55 +6,97 @@ For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_o
 
 ## Run CUDA or NPU CI from a PR comment
 
-In the PR conversation, a commenter trusted by Buildkite can post one command
-on one line. Matching is case-sensitive. The comment selects the tier or job
-without requiring the matching PR label. A whole-tier comment build still
-applies the same changed-file filter as a PR-label upload of that tier. A
-single-job comment still skips that changed-file filter, because the comment
-names that one job. Both pipelines continue to handle their regular label and
-schedule triggers. Retry/rebuild of an earlier Buildkite build is not
-supported from comments.
+In the PR conversation, a commenter trusted by Buildkite can request one or more jobs
+on one line. Matching is case-sensitive. `/ci-cuda ready` and `/ci-npu ready` are
+aliases for `/ci-cuda` and `/ci-npu`, respectively. Both forms use the same Ready
+declaration lookup and changed-file filtering. Other whole-tier commands
+(`merge`, `nightly`, `weekly` and their `-test` aliases) are rejected.
+Explicit job selections bypass changed-file filtering.
+Retry/rebuild of an earlier Buildkite build is not supported from comments.
 
-### Whole tier
-
-Post the platform command plus a tier name. The comment build uploads the
-required CI image builds and that tier's `Upload … Pipeline` step. The
-comment stands in for the tier label: that upload step is kept even when the
-skip decision would disable the tier, including a docs-only skip.
-Scheduled-only conditions on that upload step and its CI image builds do
-not block the comment build. The upload step then applies the same
-changed-file filter as a PR-label upload, and that filter can still leave
-the tier with no jobs.
-
-| Comment | Uploads |
-| --- | --- |
-| `/ci-cuda ready` | CUDA Ready (L2) |
-| `/ci-cuda merge-test` or `/ci-cuda merge` | CUDA Merge (L3) |
-| `/ci-cuda nightly-test` or `/ci-cuda nightly` | CUDA Nightly (L4) PR jobs |
-| `/ci-cuda weekly-test` or `/ci-cuda weekly` | CUDA Weekly (L5) PR jobs |
-| `/ci-npu ready` | NPU Ready (L2) |
-| `/ci-npu nightly-test` or `/ci-npu nightly` | NPU Nightly (L4) PR jobs |
-
-NPU has no merge or weekly pipeline; those selectors are rejected. Scheduled-only
-steps that a PR with the tier label would not run are omitted. Examples: CUDA
-nightly `Simple · CPU Coverage Test` and `:email: Nightly Collection & Email`
-(gated only on `NIGHTLY=1`), and the CUDA weekly E2E group gated only on
-`NON_CRITICAL=1`. Child steps that still require another label (for example NPU
-LingBot jobs gated on `npu-test`) keep that gate.
-
-### Single job
+### Selected jobs
 
 Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
 or in NPU ready or nightly. If a label is shared across tiers, prefix it with
-the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Scheduled-only steps
-and steps that require other test jobs are rejected.
+the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni E2E Test`. Steps with their own `if` or `skip` condition and steps that require
+other test jobs are rejected. Group schedule conditions do not prevent selecting
+an independent job from that group.
 
 The comment build runs the selected step for the PR commit, including its CI
 image prerequisite, and uploads one test step. If that step uses automatic
 sharding, the same shard planner determines how many parallel jobs to run. Each
 shard keeps the step's timeout and hardware configuration. NPU builds only the
 image used by the selected job.
+
+Select multiple jobs on the same platform with ` | ` between selectors, as in
+`/ci-cuda Simple Test | merge/Distributed Test`. The build uploads the selected
+steps together and builds each required image once. Each step retains its own
+automatic sharding. All selectors must resolve before the pipeline is uploaded.
+Use a separate comment for each platform.
+
+### Choose Ready jobs for CUDA and NPU comments and labels
+
+In each pipeline's Buildkite **Settings → Steps** editor, set
+`OMNI_CI_DECLARATION_USER_IDS` in the top-level `env` alongside `steps` so the
+dynamically uploaded `upload-ci-pipeline` step receives it.
+Use a comma-separated list of numeric GitHub user IDs. For example, replace
+the sample IDs below with the accounts authorized to select Ready jobs.
+
+```yaml
+env:
+  OMNI_CI_DECLARATION_USER_IDS: "123456,789012"
+```
+
+An unset, empty, or entirely invalid list disables declarations. Buildkite
+controls who can trigger slash commands separately. The uploader runs from
+the checked-out revision, so enforcing this rule against changes to the
+uploader itself requires a trusted bootstrap outside the PR.
+
+To choose the Ready tests for subsequent builds, post one declaration per line
+in a PR conversation comment or the body of a submitted pull request review.
+CUDA and NPU declarations can share a single body. Headings and explanations
+can appear on other lines. To accept a review bot's declarations, include its
+numeric GitHub user ID in the same allowlist. A review alone does not start CI.
+Pending and dismissed reviews and inline code comments are ignored.
+Only standalone declaration lines count. Inline mentions and Markdown blockquotes
+are ignored. If multiple lines match the same platform and commit, the last one
+wins. Use the full PR head SHA even when Buildkite checks out a temporary merge commit.
+
+```text
+ci-cuda 0123456789abcdef0123456789abcdef01234567 Simple Test | Diffusion · Cache Test
+ci-npu 0123456789abcdef0123456789abcdef01234567 ready-platforms-test | ready-npu-ipc-weight-sharing
+```
+
+The declaration starts with `ci-cuda` or `ci-npu` without a slash. Add the `ready`
+label or post the corresponding `/ci-cuda` or `/ci-npu` command after posting it.
+When the PR has `ready`, adding a hardware label (`cuda-test`, `npu-test`,
+`amd-test`, or `intel-test`) can also start a Ready build. Each CUDA or NPU
+pipeline that Buildkite starts uses its own declaration, even when a different
+hardware label triggered the build.
+Each uploader uses the latest declaration from a listed GitHub user for its
+own platform and the PR head SHA. It compares review submission times with
+comment creation times. Edits do not change precedence. A conversation comment
+wins a tie with a review published in the same second. Job selectors are restricted
+to the platform's Ready YAML, including selectors with the optional `ready/`
+prefix. Slash commands naming one or more jobs run those jobs directly and skip
+the declaration lookup, even when a declaration exists. Without a matching
+declaration, both forms of the Ready command apply the same platform skip
+rules and changed-file filtering as the Ready label. The command supplies the
+Ready trigger even if the PR has no `ready` label. This also applies when
+declarations are disabled or only match an earlier commit.
+A declaration with an invalid job selector fails the build. A new commit requires a declaration with its SHA.
+A build triggered by the Ready label combination reports the normal platform commit status,
+so the declared jobs are its merge gate. A slash comment build reports the
+comment status. When declarations are enabled, the bootstrap queue needs
+access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
+to read both PR reviews and conversation comments can be supplied to avoid the anonymous rate limit.
+
+The uploader reads both sources in pages of 100. It retries a failed page up to
+twice for network errors, HTTP 408, 429 and 5xx. The delays are one and two
+seconds, extended for numeric `Retry-After` values up to 15 seconds. Longer or
+non-numeric retry instructions stop the lookup. If a page cannot be read,
+the build fails without uploading a partial selection or the default pipeline.
 
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
@@ -64,6 +106,8 @@ Enable **Issue comments** and **Pull requests** on the GitHub webhook. To allow
 multiple targeted runs on one PR head, disable **Skip when pull request has
 existing build for commit and branch**. The existing bootstrap reads the
 original webhook body from Buildkite build metadata for `issue_comment` events.
+With duplicate-build skipping disabled, adding a tier label after a comment
+can start another build on the same commit and repeat overlapping tests.
 
 Before enabling the comment trigger, switch off **Update commit statuses** for
 each pipeline and add a top-level `notify` block to its existing Buildkite
@@ -105,8 +149,7 @@ Canonical layout (prefer these paths for new changes):
 │   ├── test-ready.yml               # L2
 │   ├── test-merge.yml               # L3
 │   ├── test-nightly.yml             # L4
-│   ├── test-weekly.yml              # L5
-│   └── rebase-pipeline.yml
+│   └── test-weekly.yml              # L5
 ├── npu/
 │   ├── pipeline-npu.yml             # Bootstrap entry (hook upload)
 │   ├── bootstrap-upload-steps.yml   # Bootstrap child steps (upload_pipeline --upload)
@@ -161,15 +204,15 @@ Canonical layout (prefer these paths for new changes):
     | CI level | File | Typical trigger |
     | -------- | ---- | ----------------- |
     | L2 | `cuda/test-ready.yml` | `ready` label |
-    | L3 | `cuda/test-merge.yml` | `merge-test` label / direct release-line push (`main`, or non-PR `release/vX.Y.Z`) |
-    | L4 | `cuda/test-nightly.yml` | `nightly-test` label or `NIGHTLY=1` |
-    | L5 | `cuda/test-weekly.yml` | `weekly-test` label, `WEEKLY=1`, or `NON_CRITICAL=1` (see step `if`s below) |
+    | L3 | `cuda/test-merge.yml` | direct release-line push (`main`, or non-PR `release/vX.Y.Z`) |
+    | L4 | `cuda/test-nightly.yml` | release-line `NIGHTLY=1` |
+    | L5 | `cuda/test-weekly.yml` | release-line `WEEKLY=1` or `NON_CRITICAL=1` (see step `if`s below) |
 
-    A pull request whose source branch is `release/vX.Y.Z` is not a release-line push: `build.branch` is the PR head, so that build still needs a label. Direct pushes to `release/vX.Y.Z` keep the release-line gates. `main` is still matched by branch name alone.
+    A pull request whose source branch is `release/vX.Y.Z` is not a release-line push: `build.branch` is the PR head, so it does not run scheduled or post-merge tiers; use `ready` or select a single job. Direct pushes to `release/vX.Y.Z` keep the release-line gates. `main` is still matched by branch name alone.
 
     On scheduled release-line builds (`main` or non-PR `release/vX.Y.Z`), `test-weekly.yml` is uploaded when **`WEEKLY=1` or `NON_CRITICAL=1`**. Inside that file:
 
-    - **Reliability** / **Perf Test** → `WEEKLY=1` (or PR label `weekly-test`). Pipeline upload for scheduled env vars still requires a release line: `main` or a branch named `release/vX.Y.Z` (for example `release/v0.30.0`).
+    - **Reliability** / **Perf Test** → `WEEKLY=1`. Pipeline upload for scheduled env vars still requires a release line: `main` or a branch named `release/vX.Y.Z` (for example `release/v0.30.0`).
     - **E2E Tests** group (slow Omni/TTS/Diffusion sweeps) → `NON_CRITICAL=1`
 
     **Simple · CPU Coverage Test** is in `test-nightly.yml` and runs when `NIGHTLY=1`.
@@ -234,7 +277,7 @@ Canonical layout (prefer these paths for new changes):
     - A5: `a5_npu_2`, `a5_npu_4`, `a5_npu_8`, `a5_npu_16`
     - 310P: `310p_npu_1`, `310p_npu_2`, `310p_npu_4`
 
-    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, and to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
+    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test` only. Nightly jobs have no source-file gates and cannot be triggered by PR tier labels. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
 
     **Conventions**
 
@@ -595,7 +638,7 @@ PR diffs drive **two independent skip layers**. Both read changed files from git
 | Release-line push (`main`, or non-PR `release/vX.Y.Z`) | `git diff --name-only <commit>^..<commit>` |
 | Local dry-run / non-PR | Diff unavailable → bootstrap and step filter both keep all steps; uploader-only keys are still stripped |
 
-Label triggers (`ready`, `merge-test`) are unchanged—diff-aware logic only reduces what runs **after** a pipeline is already scheduled.
+CUDA/NPU retain the `ready` label trigger; `merge-test`, `nightly-test`, and `weekly-test` no longer trigger a tier. AMD label triggers are unchanged—diff-aware logic only reduces what runs **after** a pipeline is already scheduled.
 
 #### Bootstrap skip {#bootstrap-skip}
 
@@ -612,9 +655,9 @@ Label triggers (`ready`, `merge-test`) are unchanged—diff-aware logic only red
 | Non-qualifying skip-mark and no CI YAML | normal CI | all on |
 | Diff unavailable | normal CI | all on |
 
-**`skip_all` exceptions:** For CUDA/NPU, PR labels (`nightly-test`, `merge-test`, `weekly-test`, `ready`, …) do **not** revive jobs under `skip_all`; on a release line (`main` or `release/vX.Y.Z`), scheduled `NIGHTLY=1` still builds the image and uploads L4, while `WEEKLY=1` or `NON_CRITICAL=1` still builds the image and uploads L5 (CUDA). `WEEKLY=1` on a release line also uploads L2/L3 with `--e2e`. AMD applies `skip_ci.py gate` only to selected ready/merge specs. An explicitly selected AMD nightly spec (`nightly-test`, `NIGHTLY=1`, or a nightly debug override) remains runnable even for a docs-only diff. AMD weekly remains runnable for a scheduled release line (`main` or `release/vX.Y.Z`) + `WEEKLY=1`; a PR `weekly-test` selection still honors `skip_all`.
+**`skip_all` exceptions:** For CUDA/NPU, `ready` does **not** revive jobs under `skip_all`; other tier labels do not upload their pipelines; on a release line (`main` or `release/vX.Y.Z`), scheduled `NIGHTLY=1` still builds the image and uploads L4, while `WEEKLY=1` or `NON_CRITICAL=1` still builds the image and uploads L5 (CUDA). `WEEKLY=1` on a release line also uploads L2/L3 with `--e2e`. AMD applies `skip_ci.py gate` only to selected ready/merge specs. An explicitly selected AMD nightly spec (`nightly-test`, `NIGHTLY=1`, or a nightly debug override) remains runnable even for a docs-only diff. AMD weekly remains runnable for a scheduled release line (`main` or `release/vX.Y.Z`) + `WEEKLY=1`; a PR `weekly-test` selection still honors `skip_all`.
 
-**Yaml-gated nightly/weekly:** L4/L5 upload steps keep their normal label / `NIGHTLY` / `WEEKLY` / `NON_CRITICAL` conditions (for example PR `nightly-test` still uploads nightly). Only L2/L3 upload steps are matrix-gated.
+**Scheduled nightly/weekly:** CUDA/NPU L4/L5 upload steps use release-line `NIGHTLY` / `WEEKLY` / `NON_CRITICAL` conditions only. Tier labels do not upload these pipelines. Only L2/L3 upload steps are matrix-gated.
 
 ##### Whitelisted CI YAML → platform
 
@@ -679,9 +722,9 @@ Unit coverage: `tests/buildkite/test_skip_ci.py`.
 
 #### Step filtering {#step-filtering}
 
-CUDA **L2** (`.buildkite/cuda/test-ready.yml`), **L3** (`.buildkite/cuda/test-merge.yml`), **L4** (`.buildkite/cuda/test-nightly.yml`), **L5** (`.buildkite/cuda/test-weekly.yml`), and NPU **L4** (`.buildkite/npu/test-npu-nightly.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
+CUDA **L2** (`.buildkite/cuda/test-ready.yml`) and **L3** (`.buildkite/cuda/test-merge.yml`), plus NPU **L2** (`.buildkite/npu/test-npu-ready.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
 
-**When filtering applies:** **PR label** uploads (`ready`, `merge-test`, `nightly-test`, `weekly-test`) and **post-merge release-line L3** (`main` or `release/vX.Y.Z`, `test-merge.yml`). Scheduled **release-line + env** uploads that pass `--all` (`NIGHTLY=1`, `WEEKLY=1` / `NON_CRITICAL=1`) or `--e2e` (`WEEKLY=1` on L2/L3) keep every selected job and still strip the key. If **no** job-key prefix matches the diff, a change to the pipeline YAML being uploaded, or any path under the `source_filter_fallback` key in `ci_source_file_dependencies.yml`, keeps every job in that upload. `source_filter_fallback` is not a job key — do not attach it to a step. When any job-key prefix already matches, normal filtering wins (the fallback does not expand the selection).
+**When filtering applies:** **Ready-label** uploads and **post-merge release-line L3** (`main` or `release/vX.Y.Z`, `test-merge.yml`). Scheduled **release-line + env** uploads that pass `--all` (`NIGHTLY=1`, `WEEKLY=1` / `NON_CRITICAL=1`) or `--e2e` (`WEEKLY=1` on L2/L3) keep every selected job and still strip the key. If **no** job-key prefix matches the diff, a change to the pipeline YAML being uploaded, or any path under the `source_filter_fallback` key in `ci_source_file_dependencies.yml`, keeps every job in that upload. `source_filter_fallback` is not a job key — do not attach it to a step. When any job-key prefix already matches, normal filtering wins (the fallback does not expand the selection).
 
 **Uploader-only keys** — removed before Buildkite sees the YAML; never used at runtime on agents:
 
@@ -705,7 +748,7 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 ### Policy
 
 - **Always uploaded** (no key): L2 **Simple Test** except **Simple · ROCm R2-01 Collection Count**, plus L2/L3 groups outside **E2E Test** (Diffusion unit tests, Engine/Model Executor, Distributed, Custom Pipeline, Entrypoints on L2, LoRA / Entrypoints on L3).
-- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
+- **Diff-gated**: every **E2E Test** leaf job in L2/L3 and the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job). CUDA/NPU nightly and weekly jobs no longer carry source-file gates. Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
 
 Nightly model evaluations combine the model's own files with shared execution,
 test infrastructure and platform dependencies. For example, a change to
@@ -723,7 +766,7 @@ does not select unrelated model evaluations.
 | `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
 | `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
 
-The shared AR scheduler imports `worker_v2/ngram_adapter.py` on all three
+The shared AR scheduler imports `worker/ngram_adapter.py` on all three
 platforms. Keeping it in `omni_workers` selects the CUDA MiniCPM-o Turn
 Seed-TTS job even when the same change also touches a Wan model.
 

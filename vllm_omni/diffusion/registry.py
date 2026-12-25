@@ -167,6 +167,11 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3_image",
         "MiniMaxH3ImagePipeline",
     ),
+    "PH3ImageModularPipeline": (
+        "p_image_oss",
+        "pipeline_p_image_oss",
+        "PImageOSSPipeline",
+    ),
     "AuKPipeline": (
         "auk",
         "pipeline_auk",
@@ -632,6 +637,7 @@ _NO_CACHE_ACCELERATION = {
     "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
     "TaoMateR1Pipeline",
+    "PH3ImageModularPipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
     "CausVidWanPipeline",
@@ -640,8 +646,10 @@ _NO_CACHE_ACCELERATION = {
     "PhysisLTXPipeline",
     "ABotWorldCausalPipeline",
     # Qwen-Image 2.1's transformer carries its own prefix KV cache (keyed by CFG
-    # branch) across denoising steps, which conflicts with cache_dit / tea_cache
-    # step-skipping hooks.
+    # branch) across denoising steps.  Cache-DiT is allowed through the run
+    # pipeline's explicit supports_cache_dit opt-in (the KV cache is preserved
+    # across skipped blocks); TeaCache and other step-skipping backends remain
+    # disabled.
     "QwenImage21Pipeline",
     # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
     "Cosmos3NanoSimAutoPipeline",
@@ -895,6 +903,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",
+    "PH3ImageModularPipeline": "get_p_image_oss_post_process_func",
     "AuKPipeline": "get_auk_post_process_func",
     "StableAudioPipeline": "get_stable_audio_post_process_func",
     "StableAudio3Pipeline": "get_stable_audio_3_post_process_func",
