@@ -98,6 +98,7 @@ class ViduS3DenseRefiner(nn.Module):
         gemm_backend: str | None = None,
         quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
+        external_upscaler: bool = False,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
     ) -> None:
@@ -168,9 +169,11 @@ class ViduS3DenseRefiner(nn.Module):
                 for _ in range(depth)
             )
             self.final_layer = FinalLayer(hidden, channels)
-            self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+            upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+        self.upscaler = None if external_upscaler else upscaler
+        unused = {f"upscaler.{name}" for name in upscaler.state_dict()} if external_upscaler else set()
         projections.check_overrides(name for name, layer in self.named_modules() if isinstance(layer, Int8Linear))
-        load_weights(self, self.path)
+        load_weights(self, self.path, unused_checkpoint_keys=unused)
         if quant_config is not None:
             self._convert_int8_projections(projections)
         prepare_quantized_weights(self, self.device)
@@ -220,11 +223,20 @@ class ViduS3DenseRefiner(nn.Module):
             audio = dac if self.dac_tail is None else torch.cat((self.dac_tail, dac), dim=-1)
 
         video = video.to(self.device, torch.float32)
-        window = video if first else torch.cat((previous, video), dim=2)
+        prepared = request.upscaled_latent if isinstance(request, ViduS3AvatarRefinerRequest) else None
         first_new = start + int(avatar and first)
         noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
-            state = self.upscaler(window)
+            if prepared is None:
+                if self.upscaler is None:
+                    raise ValueError("Staged Avatar refinement requires an upscaled latent")
+                window = video if previous is None else torch.cat((previous, video), dim=2)
+                state = self.upscaler(window)
+            else:
+                expected = (1, channels, frames + int(not first), 2 * height, 2 * width)
+                if prepared.shape != expected or prepared.dtype != torch.float32 or prepared.device != self.device:
+                    raise ValueError("Precomputed upscaler output must match the Refiner window")
+                state = prepared
             if reference is not None:
                 state[:, :, :1] = reference.to(self.device, torch.float32)
             new = state[:, :, prefix:]
@@ -542,6 +554,15 @@ class SpatialUpsampler(nn.Module):
 
 
 class LatentUpscaler(nn.Module):
+    @classmethod
+    def from_checkpoint(cls, path: Path, device: torch.device) -> LatentUpscaler:
+        """Load the Refiner's FP32 upscaler on the Backbone leader."""
+        config, weights_path = resolve_checkpoint(path)
+        with torch.device("meta"):
+            model = cls(config["video_channels"], config["upscaler_channels"], config["upscaler_blocks"]).float()
+        load_weights(model, weights_path, checkpoint_prefix="upscaler.")
+        return model.to(device).eval().requires_grad_(False)
+
     def __init__(self, in_channels: int, channels: int, blocks: int):
         super().__init__()
         self.initial_conv = nn.Conv3d(in_channels, channels, 3, padding=1)

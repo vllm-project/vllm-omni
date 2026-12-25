@@ -284,6 +284,7 @@ class ViduS3AvatarRefinerRequest:
     reference_latent: Tensor | None = None
     latent_start: int = 0
     seed: int = 0
+    upscaled_latent: Tensor | None = None
 
 
 @dataclass
