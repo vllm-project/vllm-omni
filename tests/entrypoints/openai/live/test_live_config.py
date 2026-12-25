@@ -37,6 +37,13 @@ def test_deploy_config_from_dict():
 
 
 @pytest.mark.parametrize("key", list(_DEPLOY))
+def test_deploy_config_accepts_arbitrarily_large_integer(key):
+    config = LiveSessionDeployConfig.from_dict({**_DEPLOY, key: 10**400})
+
+    assert getattr(config, key) == 10**400
+
+
+@pytest.mark.parametrize("key", list(_DEPLOY))
 def test_deploy_config_requires_every_key(key):
     raw = {name: value for name, value in _DEPLOY.items() if name != key}
 
