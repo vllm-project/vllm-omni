@@ -84,8 +84,8 @@ To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
 | A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a5` |
 | 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-310p` |
 
-The installer upgrades vLLM to `0.36.0rc1` and updates three version checks in the
-installed Ascend plugin so RC1 uses the same KV cache and RoPE APIs as RC0.
+The installer upgrades vLLM to `0.36.0` and updates three version checks in the
+installed Ascend plugin so `0.36.0` uses the same KV cache and RoPE APIs as `0.36.0rc0`.
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
@@ -222,8 +222,8 @@ cd vllm-omni
 ```
 
 Both NPU Dockerfiles retain the published vLLM-Ascend `v0.36.0rc0` base for
-its device plugin, CANN and PyTorch. They install vLLM `0.36.0rc1` from the
-[RC1 source commit](https://github.com/vllm-project/vllm/commit/89a179d9749db0b58f34f7e2fc4e230d5a7051de)
+its device plugin, CANN and PyTorch. They install vLLM `0.36.0` from the
+[`v0.36.0` source commit](https://github.com/vllm-project/vllm/commit/770a0d5eab903ce8c34f7fd24334cb190dabae94)
 after checking the archive SHA-256. The build verifies the imported runtime,
 package metadata and KV planning API after installing the Omni dependencies.
 Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
