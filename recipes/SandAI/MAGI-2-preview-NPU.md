@@ -174,6 +174,19 @@ steady-state performance, or GPU-runtime claim is made by this NPU recipe.
 Generated output is a functional example, not an independent ground-truth
 reference. Unqualified profiles remain outside this recipe's support claim.
 
+## Optional full-block attention on Ascend 950
+
+Set `MAGI2_NPU_BSA=1` before starting the server to try MindIE-SD block
+sparse attention (BSA) in eager BF16 inference. Leave it unset to use
+fused infer attention (FIA). This experiment requires MindIE-SD with TND
+BSA and softmax LSE support, plus Triton Ascend.
+
+MAGI-2 selects all valid blocks within each packed sequence. It skips no
+valid tokens and needs no user mask. For learned sinks, a Triton kernel
+rescales the output using the softmax LSE and the per-head sink logits.
+Positive softcap still uses the native implementation. Compare latency
+and output quality for your workload before enabling this path in production.
+
 ## Optional fused QKV post-processing on Ascend 950
 
 Set `MAGI2_NORM_ROPE=1` before starting the server to try the built-in Triton Ascend
