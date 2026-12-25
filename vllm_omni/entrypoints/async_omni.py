@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -42,9 +43,9 @@ from vllm_omni.engine.messages import (
     raise_for_collective_rpc_failure,
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
-from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
+from vllm_omni.entrypoints.async_omni_base import _SHUTDOWN_REASON, ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
-from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.omni_base import OmniEngineDeadError, OmniServerShuttingDownError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import OmniClientError, client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
@@ -214,6 +215,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         if (
             self._idle_timeout_s is None
             or any(busy)
+            or self.is_shutting_down
             or self.request_states
             or bool(getattr(self, "_admitting", 0))
             or self._paused
@@ -319,18 +321,25 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         if self._idle_transition is not None:
             self._idle_transition.cancel()
 
-    def shutdown(self, timeout: float | None = None) -> None:
-        if self._idle_timeout_s is not None:
-            self._idle_closed = True
-            loop = self._idle_loop
+    def _close_idle_sleep(self) -> None:
+        """Stop automatic idle transitions once shutdown finishes draining."""
+        if self._idle_timeout_s is None:
+            return
+        self._idle_closed = True
+        loop = self._idle_loop
+        with suppress(RuntimeError):
+            if loop is None or asyncio.get_running_loop() is loop:
+                self._cancel_idle_sleep()
+                loop = None
+        if loop is not None and not loop.is_closed():
             with suppress(RuntimeError):
-                if loop is None or asyncio.get_running_loop() is loop:
-                    self._cancel_idle_sleep()
-                    loop = None
-            if loop is not None and not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(self._cancel_idle_sleep)
-        super().shutdown(timeout)
+                loop.call_soon_threadsafe(self._cancel_idle_sleep)
+
+    def _on_drain_end(self) -> None:
+        # Keep automatic idle sleep open during the drain so control RPCs (such
+        # as streaming-output releases of draining requests) and health probes
+        # are not rejected as dead before draining finishes.
+        self._close_idle_sleep()
 
     # ==================== Generate Method ====================
 
@@ -493,6 +502,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             )
             req_state.metrics = metrics
             req_state.request_arrival_ts = wall_start_ts
+            req_state.reports_start = any(
+                isinstance(params, OmniDiffusionSamplingParams) and params.emit_request_lifecycle
+                for params in sampling_params_list
+            )
             self.request_states[request_id] = req_state
 
             # PD disaggregation: modify prefill-stage sampling params per request
@@ -621,16 +634,35 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
+        return self._streaming_submit_ready()
+
+    def _streaming_submit_ready(self) -> bool:
+        # A registered stream can still owe its first ADD, updates or EOS during drain.
+        if self._frontend_shutting_down:
+            raise OmniServerShuttingDownError(_SHUTDOWN_REASON)
         return (
             not self._paused
             and not getattr(self, "_sleeping_tags", None)
             and not getattr(self, "_pending_level2_sleeps", None)
         )
 
-    def _on_frontend_shutdown(self) -> None:
+    def _wake_admission_waiters(self) -> None:
+        if not hasattr(self, "_pause_cond"):
+            return
         loop = self._output_loop
         if loop is not None and loop.is_running():
             loop.create_task(self._notify_generation_waiters())
+
+    def _on_drain_start(self) -> None:
+        idle_timer = getattr(self, "_idle_timer", None)
+        if idle_timer is not None:
+            idle_timer.cancel()
+            self._idle_timer = None
+        self._wake_admission_waiters()
+
+    def _on_frontend_shutdown(self) -> None:
+        self._cancel_pending_submits()
+        self._wake_admission_waiters()
 
     async def _notify_generation_waiters(self) -> None:
         async with self._pause_cond:
@@ -694,7 +726,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 async with self._pause_cond:
                     # Same full-wake condition as generate()'s gate: streaming
                     # ADDs must not race a partially-asleep engine either (#8678).
-                    await self._pause_cond.wait_for(self._generation_admission_ready)
+                    await self._pause_cond.wait_for(self._streaming_submit_ready)
                     self._admitting = getattr(self, "_admitting", 0) + 1
             try:
                 await submit_factory()
@@ -735,6 +767,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         exactly that way); a CancelledError instead would mark the caller
         task cancelled and kill a ``gather`` over the rollout batch.
         """
+        if self._frontend_shutting_down:
+            return
         self._record_request_failure_once(request_id, reason="client_abort")
         await self._enqueue_synthetic_abort(request_id)
 
@@ -779,11 +813,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if input_error_reported:
                 return
             input_error_reported = True
-            status_code, error_type = client_error_metadata(error)
+            shutdown = isinstance(error, OmniServerShuttingDownError)
+            status_code, error_type = (
+                (HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError")
+                if shutdown
+                else client_error_metadata(error)
+            )
             await req_state.queue.put(
                 ErrorMessage(
                     request_id=request_id,
                     error=str(error),
+                    fatal=shutdown,
                     status_code=status_code,
                     error_type=error_type,
                 )
@@ -1004,6 +1044,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             raise
         finally:
             self.request_states.pop(request_id, None)
+            self._notify_drain_if_idle()
 
     async def _stage_response(self, req_state: ClientRequestState) -> NextStageInputMessage | OutputMessage:
         """Wait for a stage call's response: the next stage input, or the finished output.
@@ -1014,9 +1055,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         while True:
             response = await req_state.queue.get()
             if isinstance(response, ErrorMessage):
-                if response.fatal:
-                    raise OmniEngineDeadError(response.error, error_stage_id=response.stage_id)
-                self._raise_nonfatal_error_message(response)
+                self._raise_error_message(response)
             if not isinstance(response, OutputMessage) or response.finished:
                 return response
 

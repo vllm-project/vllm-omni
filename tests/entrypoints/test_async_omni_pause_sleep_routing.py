@@ -1661,7 +1661,8 @@ def test_sleep_aborts_tracked_streaming_submit():
 
 
 @pytest.mark.cpu
-def test_pump_stops_after_revoked_first_chunk(mocker):
+@pytest.mark.parametrize("draining", [False, True])
+def test_pump_stops_after_revoked_first_chunk(mocker, draining):
     """After a revoke closes the request, the streaming pump must stop: no
     further chunk submits and no final empty update for an already-aborted
     request (the synthetic abort output already ended it)."""
@@ -1719,6 +1720,7 @@ def test_pump_stops_after_revoked_first_chunk(mocker):
         assert len(omni._pending_submits) == 1
 
         # pause_generation(mode="abort")/sleep() revokes the parked first ADD.
+        omni._draining = draining
         for pending in list(omni._pending_submits.values()):
             pending.cancel()
         # The wrapper returns as soon as the pump task is created; the pump

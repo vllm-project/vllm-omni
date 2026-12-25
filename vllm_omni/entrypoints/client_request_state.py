@@ -25,6 +25,11 @@ class ClientRequestState:
         self.metrics: OrchestratorAggregator | None = None
         self.input_stream_task: asyncio.Task | None = None
         self.first_chunk_submitted: asyncio.Future[None] | None = None
+        # Whether the engine reports this request's start (a diffusion lifecycle
+        # event), and whether any output arrived yet: a shutdown drain ends
+        # unstarted requests that report their start with 503 immediately.
+        self.reports_start = False
+        self.started = False
         # Request-scoped idempotency guard for Prometheus failure counters.
         self.failure_recorded = False
         self.failure_reason: str | None = None
