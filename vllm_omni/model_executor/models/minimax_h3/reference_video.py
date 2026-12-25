@@ -463,7 +463,10 @@ class _FrameProtocolError(RuntimeError): ...
 
 
 class ReferenceVideoFrames:
-    """Decode a reference video into a uint8 ``(frame_count, H, W, 3)`` tensor in the background.
+    """Decode a reference video into a uint8 ``(frames, H, W, 3)`` tensor in the background.
+
+    The tensor holds ``frame_count`` frames, or fewer when ``duration_seconds`` spans fewer 24 fps frames, so a
+    short reference of a long request takes only its own frames.
 
     ``workers`` ffmpeg processes each scale every ``workers``-th frame to ``width`` x ``height`` and write it into
     the shared tensor; with ``resize=(w, h)`` each frame is then Lanczos-resized as it arrives, so the tensor has
@@ -502,14 +505,13 @@ class ReferenceVideoFrames:
             "resize": resize,
         }
         self._repeat_late_start = stream_count != 1
-        frame_limit = frame_count
-        if self._repeat_late_start:
-            micros = round(float(f"{duration_seconds:.6f}") * 1_000_000)
-            frame_limit = min(frame_count, -(-micros * int(MINIMAX_H3_FPS) // 1_000_000))
-        self.workers = max(1, min(workers, frame_limit))
-        self._frame_limit = frame_limit if self.workers > 1 else frame_count
+        micros = round(float(f"{duration_seconds:.6f}") * 1_000_000)
+        self._frame_limit = min(frame_count, -(-micros * int(MINIMAX_H3_FPS) // 1_000_000))
+        self.workers = max(1, min(workers, self._frame_limit))
         out_width, out_height = resize or (width, height)
-        self._frames: torch.Tensor | None = torch.empty((frame_count, out_height, out_width, 3), dtype=torch.uint8)
+        self._frames: torch.Tensor | None = torch.empty(
+            (self._frame_limit, out_height, out_width, 3), dtype=torch.uint8
+        )
         self._counts = [0] * self.workers
         self._errors: list[BaseException | None] = [None] * self.workers
         self._error_logs: list[deque[bytes]] = [deque(maxlen=32) for _ in range(self.workers)]
@@ -577,7 +579,7 @@ class ReferenceVideoFrames:
                 source = None
                 if resize is not None:
                     source = np.empty((self._options["height"], self._options["width"], 3), dtype=np.uint8)
-                for index in range(worker, self.frame_count, self.workers):
+                for index in range(worker, len(frames), self.workers):
                     view = memoryview(frames[index] if source is None else source).cast("B")
                     filled = 0
                     while filled < len(view) and (size := pipe.readinto(view[filled:])):
@@ -660,7 +662,7 @@ class ReferenceVideoFrames:
             raise errors[0]
         if not total:
             raise OmniClientError(f"video has no frames: {self.source}")
-        return frames if total == self.frame_count else frames[:total].clone()
+        return frames if total == len(frames) else frames[:total].clone()
 
 
 def prepare_edit_video(

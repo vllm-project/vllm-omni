@@ -416,31 +416,45 @@ def test_a_tiered_fallback_bounds_the_source_size_encode(monkeypatch, tmp_path, 
     assert frame_jobs == []
 
 
+class _SilentProcess:
+    def __init__(self, command, **kwargs):
+        self.args, self.returncode = command, None
+        self.stdout = io.BytesIO()
+        self.stderr = io.BytesIO() if kwargs.get("stderr") is not None else None
+
+    def kill(self):
+        pass
+
+    def wait(self):
+        self.returncode = 0
+        return 0
+
+
 def test_tiered_reference_frames_are_allocated_at_the_resized_shape(monkeypatch, tmp_path, frame_jobs):
-    class Process:
-        def __init__(self, command, **kwargs):
-            self.args, self.returncode = command, None
-            self.stdout = io.BytesIO()
-            self.stderr = io.BytesIO() if kwargs.get("stderr") is not None else None
-
-        def kill(self):
-            pass
-
-        def wait(self):
-            self.returncode = 0
-            return 0
-
     tier = (480, 832 * 480)
     large = {**META, "width": 5760, "height": 5760, "duration": 15.0, "frame_count": 360}
     monkeypatch.setattr(reference_video, "_probe_video", lambda path: large)
     monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: True)
-    monkeypatch.setattr(reference_video.subprocess, "Popen", Process)
+    monkeypatch.setattr(reference_video.subprocess, "Popen", _SilentProcess)
     prepared = reference_video.prepare_reference_videos(
         ["large.mp4"], target_frame_count=345, workdir=str(tmp_path), frame_workers=8, tier=tier
     )
     width, height = prepared[0]["width"], prepared[0]["height"]
     assert (width, height) == reference_video._reference_video_shape(5760, 5760, tier)
     assert [tuple(job._frames.shape) for job in frame_jobs] == [(345, height, width, 3)]
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_a_short_reference_video_takes_only_its_own_frames(monkeypatch, tmp_path, frame_jobs, workers):
+    monkeypatch.setattr(reference_video, "_probe_video", lambda path: {**META, "duration": 2.0, "frame_count": 48})
+    monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: True)
+    monkeypatch.setattr(reference_video.subprocess, "Popen", _SilentProcess)
+    reference_video.prepare_reference_videos(
+        ["short.mp4"], target_frame_count=362, workdir=str(tmp_path), frame_workers=workers
+    )
+    (job,) = frame_jobs
+    assert job._frames.shape[0] == 48
+    assert sum(int(p.args[p.args.index("-frames:v") + 1]) for p in job._processes) == 48
 
 
 def test_prepare_reference_videos_validates_every_video_before_decoding(monkeypatch, tmp_path, frame_jobs):
@@ -587,6 +601,7 @@ def test_single_process_command_is_the_transcode_with_raw_output(monkeypatch, tm
         with pytest.raises(OSError, match="not started"):
             _job("in.mp4", start=0.37, duration=4.52, workers=workers)
     expected = [arg for arg in transcodes[0][: transcodes[0].index("-metadata:s:v:0")] if arg != "-y"]
+    expected[expected.index("-frames:v") + 1] = "109"
     assert direct[0] == ([*expected, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], None)
     split, split_stderr = direct[1]
     assert " ".join(split[:7]) == "ffmpeg -nostdin -loglevel level+verbose -filter_threads 1 -ss"
