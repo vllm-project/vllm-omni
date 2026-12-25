@@ -1621,19 +1621,6 @@ class HeliosPipeline(
 
         for i_s in range(pyramid_num_stages):
             patch_size = self.transformer.config.patch_size
-            image_seq_len = (latents.shape[-1] * latents.shape[-2] * latents.shape[-3]) // (
-                patch_size[0] * patch_size[1] * patch_size[2]
-            )
-            mu = calculate_shift(image_seq_len)
-            self.scheduler.set_timesteps(
-                pyramid_num_inference_steps_list[i_s],
-                stage_index=i_s,
-                device=device,
-                mu=mu,
-                is_amplify_first_chunk=is_amplify_first_chunk,
-            )
-            timesteps = self.scheduler.timesteps
-
             if i_s > 0:
                 # Upsample latents to next pyramid level
                 height *= 2
@@ -1661,6 +1648,21 @@ class HeliosPipeline(
 
                 if self.is_distilled and start_point_list is not None:
                     start_point_list.append(latents)
+
+            # Dynamic shifting uses the current stage resolution, so compute
+            # it after the pyramid upsample above.
+            image_seq_len = (latents.shape[-1] * latents.shape[-2] * latents.shape[-3]) // (
+                patch_size[0] * patch_size[1] * patch_size[2]
+            )
+            mu = calculate_shift(image_seq_len)
+            self.scheduler.set_timesteps(
+                pyramid_num_inference_steps_list[i_s],
+                stage_index=i_s,
+                device=device,
+                mu=mu,
+                is_amplify_first_chunk=is_amplify_first_chunk,
+            )
+            timesteps = self.scheduler.timesteps
 
             with self.progress_bar(total=len(timesteps)) as pbar:
                 for idx, t in enumerate(timesteps):
