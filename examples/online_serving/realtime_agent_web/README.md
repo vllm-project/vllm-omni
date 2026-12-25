@@ -1,9 +1,10 @@
 # Realtime agent test bench
 
-A page for trying the "keep clicking the blue target" loop from
-[#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a Mac. It shows four squares on a canvas.
-You say which one to click, and every hit moves all of them. The model sees the canvas, hears your microphone and
-clicks inside the page. It cannot touch anything else on your computer.
+A page for trying a realtime model that sees a screen, hears you and acts, without installing anything on your computer.
+It is the first piece of [#12856](https://github.com/vllm-project/vllm-omni/issues/12856), and its first task is the
+"keep clicking the blue target" loop from [#12492](https://github.com/vllm-project/vllm-omni/issues/12492). It shows four
+squares on a canvas. You say which one to click, and every hit moves all of them. The model sees the canvas, hears your
+microphone and clicks inside the page. It cannot touch anything else on your computer.
 
 This version drives Qwen3-Omni with server VAD.
 
@@ -45,6 +46,19 @@ the model calls its `wait` tool, for example because you told it to stop, unless
 end](#when-the-clicking-ends). It also pauses after three answers in a row that hit no square, unless the model is
 [stuck on one click](#limits). A new screenshot is sent only while no response is running, so that it never lands
 between a click call and its result.
+
+## What belongs to the model
+
+`agent.mjs` is the loop. It hears the server, checks and applies the clicks, and writes the trace. What is special about
+one model is in a file of its own, so far only `qwen3_omni.mjs`:
+
+| In the model's file | What it decides |
+| --- | --- |
+| `session` | The settings of the realtime session. |
+| `refuses` | Whether the page can work with what the server says it can do. |
+| `wantsScreenshot` | When the model gets a new screenshot. Qwen3-Omni gets one with every request, and one between two answers when the screen has changed. |
+| `screenshot` | How the screenshot is sent. |
+| `Help` | What the page does because this model often fails without it, see the next section. The loop runs without it too. |
 
 ## When the clicking ends
 
@@ -90,7 +104,9 @@ end. It is still told how many squares it has clicked. The `session_ready` row o
 ## Save trace
 
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
-browser's clock. It holds no audio or images, but it does hold what the model wrote. `since_change_ms` on a click
+browser's clock. It holds no audio or images, but it does hold what the model wrote. Every click and `wait` of the model
+names its tool call in `call_id`, and in `screenshot` the screenshot the model had when it chose, by the `id` of that
+`screenshot` row. `since_change_ms` on a click
 counts from the moment the squares moved, or from the moment the server reported the end of your speech. Speech rows
 with `replayed: true` are your last request, sent again by the page. A `request` row holds the kind of request in `asks`
 and the time until that answer came in `ms`. A `restart` row says why the page opened a new conversation: after a `wait`

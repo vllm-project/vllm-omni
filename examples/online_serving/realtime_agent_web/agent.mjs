@@ -94,8 +94,8 @@ export class Agent {
   #replayedMs = 0;
   #replayed = false;
   #replay = null;
-  #admitted = null;
-  #seen = null;
+  #admitted = { layout: null };
+  #seen = { layout: null };
 
   constructor({ model, screen, send, screenshot, note, end, restart, help = true }) {
     Object.assign(this, { model, screen, send, screenshot, note, end, restart });
@@ -154,7 +154,7 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_started':
         this.#speaking = true;
-        this.#seen = null;
+        this.#seen = { ...this.#seen, layout: null };
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
@@ -162,7 +162,7 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
-        this.#seen = null;
+        this.#seen = { ...this.#seen, layout: null };
         if (!this.#replayed) this.#clicked = [];
         this.#help?.heard({ replayed: this.#replayed });
         this.#waited = false;
@@ -213,7 +213,7 @@ export class Agent {
     else if (this.#help?.finished(this.#clicked)) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
     else if (!point) outcome = 'invalid';
-    else if (this.#seen?.layout !== this.screen.layout) outcome = 'stale';
+    else if (this.#seen.layout !== this.screen.layout) outcome = 'stale';
     else {
       colour = this.screen.click(point.x, point.y);
       outcome = colour ? 'hit' : 'empty';
