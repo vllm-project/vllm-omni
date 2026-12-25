@@ -775,7 +775,7 @@ def test_explicit_a5_sp8_profile_keeps_dense_control(deploy):
     parallel = stage.engine_extras["parallel_config"]
     assert parallel["ulysses_degree"] == parallel["sequence_parallel_size"] == 8
     model = stage.engine_extras["model_config"]
-    assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (768, 1280)
+    assert (model["ar_diffusion_height"], model["ar_diffusion_width"]) == (480, 832)
     assert model["lingbot_max_pixel_area"] == 768 * 1280
     assert model["lingbot_reuse_last_step_kv"] is False
     assert "lingbot_bsa_keep_ratio" not in model

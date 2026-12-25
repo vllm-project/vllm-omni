@@ -196,8 +196,6 @@ platforms:
         stages:
           - <<: *npu_sp8_stage
             model_config:
-              ar_diffusion_height: 768
-              ar_diffusion_width: 1280
               lingbot_max_pixel_area: 983040
               ar_diffusion_kv_config:
                 gpu_memory_fraction: 0.1

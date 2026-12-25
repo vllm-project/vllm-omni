@@ -133,18 +133,18 @@ width-sharded decoder runs without the CUDA optimizations.
 ## Experimental Ascend A5 block-sparse attention
 
 On eight Ascend A5 devices, explicitly select `a5_sp8` for eager BF16
-stepwise inference at 1280×768. The profile uses dense self-attention by
-default. To enable MindIE-SD block-sparse attention (BSA), run:
+stepwise inference. The profile keeps 832x480 and dense self-attention by
+default. To enable MindIE-SD block-sparse attention (BSA) at 1280×768, run:
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
   --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml \
-  --stage-overrides '{"0":{"lingbot_profile":"a5_sp8","model_config":{"lingbot_bsa_keep_ratio":0.5}}}'
+  --stage-overrides '{"0":{"lingbot_profile":"a5_sp8","model_config":{"ar_diffusion_width":1280,"ar_diffusion_height":768,"lingbot_bsa_keep_ratio":0.5}}}'
 ```
 
 Send requests with explicit width and height matching the stage. For a
-matched dense control, omit the nested `model_config` override or set
-`lingbot_bsa_keep_ratio` to `1.0`. The ratio is the fraction of **all**
+matched dense control at the same resolution, keep the width and height
+and set `lingbot_bsa_keep_ratio` to `1.0`. The ratio is the fraction of **all**
 128-token KV blocks to keep, in `(0, 1]`. At 1280×768, a full window holds
 540 blocks. A ratio of 0.5 keeps 120 mandatory blocks and selects 150 more
 per query block and head. The first latent frame and the entire current
@@ -157,15 +157,26 @@ requirements with MindIE-SD's explicit block-mask operator. Keep WorldKV,
 first-block sharing, last-step reuse, superpages and leased post-attention
 off, and use native pixel output.
 
+Enable BSA only at resolutions above 480p. Dense attention cost grows with
+the square of the tokens per chunk, so its share of a chunk rises with
+resolution. The selector adds block-level scoring and mask work instead,
+and still reads every valid KV page. At 832x480 that overhead exceeds the
+attention it removes: in a four-case A5 run, median chunk latency averaged
+over the cases rose from 724.6 ms to 795.2 ms, so keep dense attention
+there. At 1280×768 the same run lowered it from 2,250.6 ms to 1,583.1 ms,
+a 29.7% reduction. Start with a ratio of 0.5 at 1280x720, 1920x1080 or
+1920x1088 and measure each shape.
+
 To change resolution, set `ar_diffusion_width` and `ar_diffusion_height`
 in the same stage's `model_config` and restart the worker. For example,
-set them to 832 and 480 for the smaller workload. The deployment-only
-`lingbot_max_pixel_area` defaults to 399360 and is 983040 in `a5_sp8`.
-Raising this ceiling requires A5 BF16 eager SP8 TP1 step execution.
-The implicit aspect-ratio sizing and offline area limit stay unchanged.
-Use multiples of 16, ensure the three-frame token count divides evenly
-across eight ranks, and check memory admission, operator support, quality
-and steady chunk latency separately for each shape and ratio.
+set them to 1280 and 768. The deployment-only `lingbot_max_pixel_area`
+defaults to 399360 and is 983040 in `a5_sp8`. Raise it together with the
+resolution for larger shapes. Raising this ceiling requires A5 BF16 eager
+SP8 TP1 step execution. The implicit aspect-ratio sizing and offline area
+limit stay unchanged. Use multiples of 16, ensure the three-frame token
+count divides evenly across eight ranks, and check memory admission,
+operator support, quality and steady chunk latency separately for each
+shape and ratio.
 
 ## Experimental KV writeback reuse
 
