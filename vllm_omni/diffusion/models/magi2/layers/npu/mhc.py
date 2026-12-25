@@ -1,342 +1,199 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-
-"""Fused four-stream MAGI-2 Preview mHC operations for Ascend."""
+"""Opt-in four-stream mHC for MAGI-2 Preview on Ascend 950."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+import regex as re
 import torch
-import torch.distributed as dist
+from vllm.logger import init_logger
 
-from vllm_omni.diffusion.layers.mhc import (
-    _FAILED_MHC_KERNELS,
-    _cache_mhc_kernel_failure,
-    _is_mhc_oom_error,
-    _mhc_kernel_key,
-    sinkhorn_knopp,
-)
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.diffusion.layers.mhc import _is_mhc_oom_error
+from vllm_omni.platforms.npu import is_a5
 
-from ...common_layers import MHCFusedPre, MHCTensorTuple, sinkhorn_epsilon_supported
-from ...configuration_magi2 import Magi2NpuOptions
-from ...sinkhorn_check import sinkhorn_result_usable
-from ..native.mhc import MHCHandler as NativeMHCHandler
+from ...common_layers import MHCWeights
 
 if TYPE_CHECKING:
     from ...modeling_magi2 import Magi2TransformerLayer
 
-if current_omni_platform.is_npu():
-    import torch_npu
+
+logger = init_logger(__name__)
 
 
-def is_contiguous_nd(tensor: torch.Tensor) -> bool:
-    return tensor.is_contiguous() and torch_npu.get_npu_format(tensor) == 2
-
-
-def try_mhc_post_op(
-    streams: torch.Tensor,
-    branch_output: torch.Tensor,
-    post_coefficients: torch.Tensor,
-    residual_matrix: torch.Tensor,
-) -> torch.Tensor | None:
-    tensors = (streams, branch_output, post_coefficients, residual_matrix)
-    device = streams.device
-    if (
-        device.type != "npu"
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled(device.type)
-        or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
-        or streams.ndim != 3
-        or streams.shape[1] != 4
-        or streams.numel() == 0
-        or branch_output.shape != (streams.shape[0], streams.shape[2])
-        or post_coefficients.shape != streams.shape[:2]
-        or residual_matrix.shape != (streams.shape[0], 4, 4)
-        or streams.dtype not in (torch.bfloat16, torch.float16)
-        or any(t.dtype != streams.dtype for t in tensors)
-        or not all(is_contiguous_nd(t) for t in tensors)
+def _unsupported(error: RuntimeError | TypeError) -> bool:
+    """Allow legacy operator schemas to fall back while propagating execution and allocation failures."""
+    if _is_mhc_oom_error(error):
+        return False
+    message = str(error).lower()
+    op = r"\w+::npu_mhc_(?:pre|sinkhorn|post)"
+    if re.match(rf"unknown keyword argument '[^']+' for operator '{op}'", message) or re.match(
+        rf"{op}\(\) expected at most \d+ argument\(s\) but received \d+ argument\(s\)", message
     ):
-        return None
-
-    failure_key = _mhc_kernel_key(streams, "magi2_npu_op_mhc_post")
-    if failure_key in _FAILED_MHC_KERNELS:
-        return None
-
-    h_res = residual_matrix.float().transpose(-2, -1).contiguous()
-    h_post = post_coefficients.float()
-    try:
-        return torch_npu.npu_mhc_post(streams, h_res, branch_output, h_post)
-    except Exception as error:
-        if _is_mhc_oom_error(error):
-            raise
-        _cache_mhc_kernel_failure(failure_key, error)
-        return None
-
-
-def _post_residual_shapes_ok(
-    post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual
-) -> bool:
-    """Shape/stride guards shared by the split post-residual paths."""
-    return (
-        post_logits.ndim == 2
-        and post_logits.shape[1] == 4
-        and post_logits.shape[0] > 0
-        and post_logits.stride(1) == 1
-        and residual_logits.shape == (post_logits.shape[0], 4, 4)
-        and residual_logits.stride()[1:] == (4, 1)
-        and alpha_post.numel() == 1
-        and alpha_residual.numel() == 1
-        and bias_post.shape == (4,)
-        and bias_residual.shape == (4, 4)
-        and bias_post.is_contiguous()
-        and bias_residual.is_contiguous()
+        return True
+    return isinstance(error, NotImplementedError) or any(
+        reason in message for reason in ("unexpected keyword argument", "not implemented for", "unsupported operator")
     )
 
 
-def try_mhc_sinkhorn(
-    gated: torch.Tensor,
-    *,
-    iterations: int,
-    epsilon: float,
-) -> torch.Tensor | None:
-    """Run transposed zero-damping Sinkhorn and check its output for NaN or infinity."""
-    if (
-        gated.device.type != "npu"
-        or not sinkhorn_epsilon_supported(epsilon)
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled(gated.device.type)
-        or (torch.is_grad_enabled() and gated.requires_grad)
-        or gated.dtype != torch.float32
-        or gated.ndim != 3
-        or gated.shape[1:] != (4, 4)
-        or gated.shape[0] == 0
-        or not 1 <= iterations <= 100
-        or not is_contiguous_nd(gated)
-    ):
-        return None
+class PreviewMHC:
+    """Run Pre, Sinkhorn and Post together for eligible four-stream branches."""
 
-    failure_key = _mhc_kernel_key(gated, "magi2_npu_op_mhc_sinkhorn")
-    if failure_key in _FAILED_MHC_KERNELS:
-        return None
+    def __init__(self) -> None:
+        import torch_npu
 
-    try:
-        gated_t = gated.transpose(-1, -2).contiguous()
-        result_t = torch_npu.npu_mhc_sinkhorn(
-            gated_t,
-            eps=0.0,
-            num_iters=int(iterations),
-            out_flag=0,
-        )[0]
-    except Exception as error:
-        if _is_mhc_oom_error(error):
-            raise
-        _cache_mhc_kernel_failure(failure_key, error)
-        return None
+        self._ops = torch_npu
 
-    if not sinkhorn_result_usable(result_t):
-        return None
-    return result_t.transpose(-1, -2).contiguous()
-
-
-def _checked_eager_sinkhorn(gated: torch.Tensor, iterations: int, epsilon: float) -> torch.Tensor:
-    result = sinkhorn_knopp(gated, iterations, epsilon)
-    if not sinkhorn_result_usable(result):
-        message = "MAGI-2 Sinkhorn produced non-finite values after eager fallback"
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            raise SystemExit(message)
-        raise FloatingPointError(message)
-    return result
-
-
-def try_mhc_post_residual_split(
-    post: MHCTensorTuple,
-    residual: MHCTensorTuple,
-    *,
-    scale: float,
-    iterations: int,
-    epsilon: float,
-    out_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Eager gating, then SK-op Sinkhorn projection (``MAGI2_NPU_MHC_SINKHORN=1``).
-
-    The op stage falls back to eager when unavailable; returns ``None`` only
-    when the tensors are ineligible.
-    """
-    alpha_post, bias_post, post_logits = post
-    alpha_residual, bias_residual, residual_logits = residual
-    device = post_logits.device
-    tensors = (post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual)
-
-    if (
-        device.type != "npu"
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled(device.type)
-        or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
-        or post_logits.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-        or any(t.dtype != post_logits.dtype for t in tensors)
-        or not _post_residual_shapes_ok(
-            post_logits, residual_logits, alpha_post, bias_post, alpha_residual, bias_residual
-        )
-    ):
-        return None
-
-    post = 2.0 * torch.sigmoid(alpha_post * scale * post_logits + bias_post.unsqueeze(0))
-    gated = alpha_residual * scale * residual_logits.float() + bias_residual.unsqueeze(0).float()
-
-    residual = try_mhc_sinkhorn(gated, iterations=iterations, epsilon=epsilon)
-    if residual is not None:
-        return post.to(out_dtype), residual.to(out_dtype)
-    return post.to(out_dtype), _checked_eager_sinkhorn(gated, iterations, epsilon).to(out_dtype)
-
-
-class MHCHandler(NativeMHCHandler):
-    """Select the eligible Ascend operations once per Preview layer."""
-
-    options = Magi2NpuOptions()
-
-    def configure_pre(
-        self, options: Magi2NpuOptions, num_modality: int
-    ) -> Callable[[Magi2TransformerLayer, torch.Tensor, str], MHCFusedPre | None] | None:
-        self.options = options
-        self._pre_projections: dict[str, torch.Tensor] = {}
-        if not options.mhc_pre or num_modality != 1 or self.num_streams != 4:
-            return None
-        return self.try_pre_op
-
-    def clear_pre_cache(self) -> None:
-        self._pre_projections.clear()
-
-    def _can_use_pre(self, streams: torch.Tensor) -> bool:
+    def _has_ops(self) -> bool:
         return (
-            not self.fp32_stream_contractions
-            and streams.device.type == "npu"
-            and not torch.compiler.is_compiling()
-            and not torch.is_autocast_enabled(streams.device.type)
-            and not (torch.is_grad_enabled() and streams.requires_grad)
-            and streams.dtype == torch.bfloat16
-            and streams.ndim == 3
-            and streams.shape[0] > 0
-            and streams.shape[1:] == (4, self.hidden_size)
-            and hasattr(torch_npu, "npu_mhc_pre")
-            and is_contiguous_nd(streams)
+            callable(getattr(self._ops, "get_npu_format", None))
+            and callable(getattr(self._ops, "npu_mhc_pre", None))
+            and callable(getattr(self._ops, "npu_mhc_sinkhorn", None))
+            and callable(getattr(self._ops, "npu_mhc_post", None))
         )
 
-    def try_pre_op(self, layer: Magi2TransformerLayer, streams: torch.Tensor, branch: str) -> MHCFusedPre | None:
-        if not self._can_use_pre(streams):
-            return None
-        failure_key = _mhc_kernel_key(streams, "magi2_npu_op_mhc_pre")
-        if failure_key in _FAILED_MHC_KERNELS:
-            return None
+    def _eligible(self, layer: Magi2TransformerLayer, x: torch.Tensor) -> bool:
+        norm, handler = layer.mhc_norm, layer.mhc_handler
+        return (
+            not torch.is_grad_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+            and is_a5(x.device)
+            and self._has_ops()
+            and not torch.is_autocast_enabled(x.device.type)
+            and x.ndim == 3
+            and x.size(0) > 0
+            and x.shape[1:] == (4, 3072)
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and self._ops.get_npu_format(x) == 2
+            and norm.num_modality == norm.num_patterns == 1
+            and norm.dim == 12288
+            and norm.eps == 1e-6
+            and norm.out_dtype == handler.dtype == torch.float32
+            and handler.sinkhorn_iterations == 20
+            and handler.sinkhorn_epsilon == 1e-12
+        )
 
-        phi = self._pre_projections.get(branch)
-        if phi is None:
-            phi = getattr(layer, f"mhc_phi_fused_{branch}").detach().t().contiguous()
-        gamma = (layer.mhc_norm.weight + 1.0).view(self.num_streams, self.hidden_size)
-        alpha = (
-            torch.cat(
-                [
-                    getattr(layer, f"mhc_alpha_pre_{branch}").reshape(1),
-                    getattr(layer, f"mhc_alpha_post_{branch}").reshape(1),
-                    getattr(layer, f"mhc_alpha_res_{branch}").reshape(1),
-                ]
-            )
-            * self.matmul_scale
-        )
-        bias = torch.cat(
-            [
-                getattr(layer, f"mhc_bias_pre_{branch}").reshape(-1),
-                getattr(layer, f"mhc_bias_post_{branch}").reshape(-1),
-                getattr(layer, f"mhc_bias_res_{branch}").reshape(-1),
-            ]
-        )
+    def _pre(
+        self, layer: Magi2TransformerLayer, x: torch.Tensor, branch: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Read the current layer's parameters because DLO can reuse storage across layers.
+
+        Use output 5 to round the read gate to BF16 before contraction. Output 0 mixes in FP32.
+        """
+        names = ("pre", "post", "res")
+        alphas = tuple(getattr(layer, f"mhc_alpha_{name}_{branch}") for name in names)
+        biases = tuple(getattr(layer, f"mhc_bias_{name}_{branch}") for name in names)
+        phi = getattr(layer, f"mhc_phi_fused_{branch}")
+        weight = layer.mhc_norm.weight
         if (
-            (torch.is_grad_enabled() and any(t.requires_grad for t in (alpha, bias, gamma)))
-            or phi.dtype != torch.float32
-            or phi.shape != (24, self.num_streams * self.hidden_size)
-            or bias.shape != (24,)
-            or gamma.dtype != torch.float32
-            or not all(is_contiguous_nd(t) for t in (phi, alpha, bias, gamma))
+            phi.shape != (12288, 24)
+            or weight.shape != (12288,)
+            or any(a.shape != (1,) for a in alphas)
+            or tuple(b.shape for b in biases) != ((4,), (4,), (4, 4))
+            or any(t.device != x.device or t.dtype != torch.float32 for t in (phi, weight, *alphas, *biases))
         ):
             return None
 
-        try:
-            result = torch_npu.npu_mhc_pre(
-                streams,
-                phi,
-                alpha,
-                bias,
-                gamma=gamma,
-                norm_eps=layer.mhc_norm.eps,
-                hc_eps=0.0,
-                out_flag=0,
-            )
-            hin, hpost, hres = result[0], result[1], result[2]
-        except Exception as error:
-            if _is_mhc_oom_error(error):
-                raise
-            _cache_mhc_kernel_failure(failure_key, error)
+        result = self._ops.npu_mhc_pre(
+            x,
+            phi.T.contiguous(),
+            torch.cat(alphas) * layer.mhc_handler.matmul_scale,
+            torch.cat([b.flatten() for b in biases]),
+            gamma=(weight + 1.0).view(4, 3072),
+            norm_eps=layer.mhc_norm.eps,
+            hc_eps=0.0,
+            out_flag=1,
+            inner_precise=0,
+        )
+        if (
+            not isinstance(result, (tuple, list))
+            or len(result) < 6
+            or not all(isinstance(result[i], torch.Tensor) for i in (1, 2, 5))
+        ):
             return None
-        self._pre_projections[branch] = phi
-        return MHCFusedPre(branch_input=hin, post_coefficients=hpost, gated_residual=hres)
+        read, post, gated = result[5], result[1], result[2]
+        if (
+            read.shape != x.shape[:2]
+            or post.shape != x.shape[:2]
+            or gated.shape != (x.size(0), 4, 4)
+            or any(t.dtype != torch.float32 or t.device != x.device for t in (read, post, gated))
+        ):
+            return None
+        return read, post, gated
 
-    def compute_post_residual_from_gates(
-        self,
-        post_coefficients: torch.Tensor,
-        gated_residual: torch.Tensor,
-        *,
-        out_dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Assemble the post/residual pair from ``npu_mhc_pre`` outputs
-        (gating already applied); honors ``MAGI2_NPU_MHC_SINKHORN`` like the
-        split path.
-        """
-        if not torch.compiler.is_compiling() and self.options.sinkhorn:
-            residual = try_mhc_sinkhorn(
-                gated_residual, iterations=self.sinkhorn_iterations, epsilon=self.sinkhorn_epsilon
-            )
-            if residual is None:
-                residual = _checked_eager_sinkhorn(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
-        else:
-            residual = sinkhorn_knopp(gated_residual, self.sinkhorn_iterations, self.sinkhorn_epsilon)
-        return post_coefficients.to(out_dtype), residual.to(out_dtype)
+    def _sinkhorn(self, gated: torch.Tensor, iterations: int) -> torch.Tensor | None:
+        """Transpose for CANN's opposite first axis and check the zero-epsilon result in prepare."""
+        outputs = self._ops.npu_mhc_sinkhorn(
+            gated.transpose(1, 2).contiguous(), eps=0.0, num_iters=iterations, out_flag=0
+        )
+        if not isinstance(outputs, (tuple, list)) or not outputs:
+            return None
+        matrix = outputs[0]
+        if (
+            not isinstance(matrix, torch.Tensor)
+            or matrix.shape != gated.shape
+            or matrix.dtype != gated.dtype
+            or matrix.device != gated.device
+        ):
+            return None
+        return matrix.transpose(1, 2).contiguous()
 
-    def compute_post_residual(
-        self,
-        post: MHCTensorTuple,
-        residual: MHCTensorTuple,
-        *,
-        out_dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not torch.compiler.is_compiling():
-            if self.options.sinkhorn:
-                output = try_mhc_post_residual_split(
-                    post,
-                    residual,
-                    scale=self.matmul_scale,
-                    iterations=self.sinkhorn_iterations,
-                    epsilon=self.sinkhorn_epsilon,
-                    out_dtype=out_dtype,
-                )
-                if output is not None:
-                    return output
-        return super().compute_post_residual(post, residual, out_dtype=out_dtype)
+    def prepare(
+        self, layer: Magi2TransformerLayer, x: torch.Tensor, branch: str
+    ) -> tuple[MHCWeights, torch.Tensor] | None:
+        """Check all gates in one scalar decision so the rank can retry before the next collective."""
+        if not self._eligible(layer, x):
+            return None
+        try:
+            values = self._pre(layer, x, branch)
+            if values is None:
+                return None
+            read, post, gated = values
+            matrix = self._sinkhorn(gated, layer.mhc_handler.sinkhorn_iterations)
+        except (RuntimeError, TypeError) as error:
+            if not _unsupported(error):
+                raise
+            logger.warning_once("Incompatible Ascend mHC preparation, using native MAGI-2 ops: %s", str(error))
+            return None
+        if matrix is None:
+            return None
 
-    def hyper_connect(
-        self,
-        residual_streams: torch.Tensor,
-        branch_output: torch.Tensor,
-        post_coefficients: torch.Tensor,
-        residual_matrix: torch.Tensor,
+        read, post, matrix = read.to(x.dtype), post.to(x.dtype), matrix.to(x.dtype)
+        if not (torch.isfinite(read).all() & torch.isfinite(post).all() & torch.isfinite(matrix).all()):
+            logger.warning_once("Non-finite Ascend mHC coefficients, recomputing the branch with native MAGI-2 ops")
+            return None
+        hin = torch.einsum("tn,tnc->tc", read, x)
+        return MHCWeights(post, matrix), hin
+
+    def connect(
+        self, layer: Magi2TransformerLayer, x: torch.Tensor, y: torch.Tensor, weights: MHCWeights
     ) -> torch.Tensor:
-        if not torch.compiler.is_compiling() and self.options.mhc_post:
-            self._check_multi(residual_streams)
-            output = try_mhc_post_op(residual_streams, branch_output, post_coefficients, residual_matrix)
-            if output is not None:
-                return output
-        return super().hyper_connect(residual_streams, branch_output, post_coefficients, residual_matrix)
-
-
-__all__ = ["MHCHandler"]
+        """Pass BF16-rounded coefficients to CANN in FP32 with the residual matrix transposed."""
+        post, matrix = weights
+        if (
+            y.shape != (x.size(0), 3072)
+            or y.dtype != x.dtype
+            or y.device != x.device
+            or self._ops.get_npu_format(y) != 2
+        ):
+            return layer.mhc_handler.hyper_connect(x, y, post, matrix)
+        try:
+            output = self._ops.npu_mhc_post(
+                x, matrix.float().transpose(1, 2).contiguous(), y.contiguous(), post.float()
+            )
+        except (RuntimeError, TypeError) as error:
+            if not _unsupported(error):
+                raise
+            logger.warning_once("Incompatible Ascend mHC Post, using native MAGI-2 stream mix: %s", str(error))
+            return layer.mhc_handler.hyper_connect(x, y, post, matrix)
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.shape != x.shape
+            or output.dtype != x.dtype
+            or output.device != x.device
+        ):
+            logger.warning_once("Unexpected Ascend mHC Post output, using native MAGI-2 stream mix")
+            return layer.mhc_handler.hyper_connect(x, y, post, matrix)
+        return output

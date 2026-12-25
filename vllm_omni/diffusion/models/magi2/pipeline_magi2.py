@@ -66,6 +66,14 @@ from .configuration_magi2 import (
     MAGI2_PREVIEW_CONFIG,
     Magi2NpuOptions,
 )
+from .magi_compile_integration import (
+    ensure_magi2_compiler_available,
+    install_magi2_preload_cpu_guard,
+    invalidate_magi2_graphs,
+    is_magi2_whole_block_enabled,
+    maybe_compile_magi2_transformer,
+    resolve_magi2_compiler_settings,
+)
 from .parallel import Magi2ParallelGroup, get_magi2_replica_group
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
@@ -166,9 +174,7 @@ def _config_value(
     return os.environ.get(env_key, default)
 
 
-def _npu_options(
-    config: OmniDiffusionConfig, group: Magi2ParallelGroup, device: str, *, mmap_dlo: bool = False
-) -> Magi2NpuOptions:
+def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device: str) -> Magi2NpuOptions:
     """Resolve the same configuration on every participating rank before model construction."""
 
     def flag(key: str, env: str) -> int:
@@ -180,10 +186,6 @@ def _npu_options(
         return -1
 
     flags = {f.name: flag(f.name, f.metadata["env"]) for f in fields(Magi2NpuOptions)}
-    if mmap_dlo and flags["mhc_pre"] == 1:
-        flags["mhc_pre"] = -2
-    if mmap_dlo and flags["sinkhorn"] == 1:
-        flags["sinkhorn"] = -2
     if flags["ulysses_overlap"] == 1 and config.parallel_config.ulysses_degree < 2:
         flags["ulysses_overlap"] = -2
     if group.world_size > 1:
@@ -192,16 +194,6 @@ def _npu_options(
         dist.all_gather(gathered, local, group=group.group)
         if not torch.stack(gathered).eq(local).all().item():
             raise ValueError("MAGI-2 NPU settings must agree across ranks")
-    if flags["mhc_pre"] == -2:
-        raise ValueError(
-            "MAGI-2 AllGather DLO cannot evict the mHC PRE projection cache. "
-            "Disable mhc_pre (MAGI2_NPU_MHC_PRE=0) or use resident weights."
-        )
-    if flags["sinkhorn"] == -2:
-        raise ValueError(
-            "MAGI-2 AllGather DLO requires all replicas to enter the same weight collectives. "
-            "Disable sinkhorn (MAGI2_NPU_MHC_SINKHORN=0) or use resident weights."
-        )
     if flags["ulysses_overlap"] == -2:
         raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
     for key, value in flags.items():
@@ -354,6 +346,28 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
     strategy = resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
     distributed_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    magi_settings = resolve_magi2_compiler_settings(od_config)
+    magi_cpu_offload = magi_settings.cpu_offload
+    magi_whole_block = is_magi2_whole_block_enabled(magi_settings, od_config)
+    raw_cache_backend = str(getattr(od_config, "cache_backend", "none") or "none").strip().lower()
+    if (magi_cpu_offload or magi_whole_block) and raw_cache_backend != "none":
+        raise ValueError(
+            "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
+            f"cache_backend={getattr(od_config, 'cache_backend', None)!r}"
+        )
+    if (magi_cpu_offload or magi_whole_block) and strategy is not OffloadStrategy.NONE:
+        raise ValueError(
+            "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
+            "vLLM-Omni offload strategies"
+        )
+    if (magi_cpu_offload or magi_whole_block) and getattr(parallel, "use_hsdp", False):
+        raise ValueError("MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with HSDP")
+    if magi_cpu_offload or magi_settings.backend == "magi":
+        if not current_omni_platform.supports_torch_inductor():
+            raise ValueError(
+                "MAGI-2 MagiCompiler compilation and CPU offload require a TorchInductor-capable platform."
+            )
+        ensure_magi2_compiler_available(magi_settings)
     if strategy is OffloadStrategy.MODEL_LEVEL:
         raise ValueError(
             "MAGI-2 already stages its auxiliary components from CPU, while "
@@ -406,7 +420,13 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
     )
     supported_single_worker = layerwise_offload and configured_world_size == 1
-    if configured_world_size not in {4, 8} and not supported_single_worker and not allow_unsupported:
+    supported_magi_offload = magi_cpu_offload and configured_world_size in {1, 2, 4, 8}
+    if (
+        configured_world_size not in {4, 8}
+        and not supported_single_worker
+        and not supported_magi_offload
+        and not allow_unsupported
+    ):
         raise ValueError(
             "MAGI-2 Preview is qualified for one worker with ordinary layerwise "
             "offload, or four/eight workers; got "
@@ -629,6 +649,8 @@ class Magi2Pipeline(
         self._offload_aux_after_use = True
         self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
+        self._magi_compiler_settings = resolve_magi2_compiler_settings(od_config)
+        self._transformer_is_magi_offloaded = self._magi_compiler_settings.cpu_offload
         self._distributed_video_decode = int(od_config.parallel_config.vae_patch_parallel_size) > 1
 
         # Importing here keeps config-only model detection light.  The class is
@@ -641,13 +663,10 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
-        startup_group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
-        options = (
-            _npu_options(od_config, startup_group, self.device_str, mmap_dlo=mmap_dlo)
-            if current_omni_platform.is_npu()
-            else Magi2NpuOptions()
-        )
-        model_config = replace(MAGI2_PREVIEW_CONFIG, npu=options)
+        model_config = MAGI2_PREVIEW_CONFIG
+        if current_omni_platform.is_npu():
+            group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
+            model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
@@ -658,6 +677,13 @@ class Magi2Pipeline(
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
+        elif self._transformer_is_magi_offloaded:
+            ensure_magi2_compiler_available(self._magi_compiler_settings)
+            with torch.device("cpu"):
+                self.transformer = Magi2PreviewTransformer(model_config)
+            self.transformer.pre_adapter.to(self.device_str)
+            self.transformer.post_adapter.to(self.device_str)
+            install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = Magi2PreviewTransformer(model_config)
         self.data_proxy = Magi2DataProxy()
@@ -666,8 +692,6 @@ class Magi2Pipeline(
             self.data_proxy,
             device=self.device_str,
             dtype=self.dtype,
-            sinkhorn_group=self._parallel_group,
-            sinkhorn_enabled=options.sinkhorn,
         )
 
         root = Path(self.checkpoint_root)
@@ -773,10 +797,23 @@ class Magi2Pipeline(
 
         # The mHC connections chain bf16 ops that eager rounds after every op.
         # Emulating those casts keeps the compiled rounding boundaries equal.
+        compile_dynamic = self.od_config.diffusion_compile_dynamic
+        compile_options: dict[str, object] = {"emulate_precision_casts": True}
+        settings = resolve_magi2_compiler_settings(self.od_config)
+        self._magi_compiler_settings = settings
+        if maybe_compile_magi2_transformer(
+            self.transformer,
+            settings=settings,
+            od_config=self.od_config,
+            target_device=getattr(self, "device_str", None),
+            dynamic=compile_dynamic,
+            options=compile_options,
+        ):
+            return
         self.transformer.compile_regions(
             fullgraph=True,
-            dynamic=self.od_config.diffusion_compile_dynamic,
-            options={"emulate_precision_casts": True},
+            dynamic=compile_dynamic,
+            options=compile_options,
         )
 
     def load_weights(
@@ -794,6 +831,8 @@ class Magi2Pipeline(
         if not hasattr(self.transformer, "load_weights"):
             raise RuntimeError("Native MAGI-2 transformer has no strict weight loader")
         loaded = self.transformer.load_weights(stripped_weights())
+        if getattr(self, "_transformer_is_magi_offloaded", False):
+            self.setup_compile()
         return {prefix + name for name in loaded}
 
     @contextmanager
@@ -813,14 +852,18 @@ class Magi2Pipeline(
         the qualified devices.  Layerwise offloading already keeps the DiT on
         the host; otherwise stage the output rank's shard to CPU for the two
         prompt encodes and restore it before any model collective begins.
+        Captured collectives must be recaptured on every rank after staging.
         """
 
-        stage_transformer = (
-            self._is_output_rank
-            and not self._transformer_is_layerwise_offloaded
+        stages_output_shard = (
+            not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
+            and not getattr(self, "_transformer_is_magi_offloaded", False)
             and self._text_encoder_tp == 1
         )
+        if stages_output_shard:
+            invalidate_magi2_graphs(self.transformer)
+        stage_transformer = self._is_output_rank and stages_output_shard
         if stage_transformer:
             self.transformer.to("cpu")
             torch.accelerator.empty_cache()
@@ -980,6 +1023,10 @@ class Magi2Pipeline(
         height: int,
         num_inference_steps: int,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if getattr(self, "_transformer_is_magi_offloaded", False) and not getattr(
+            self.transformer.block, "_magi2_cpu_offload_compiled", False
+        ):
+            raise RuntimeError("MAGI-2 MagiCompiler CPU offload was not initialized during startup.")
         ref_image_feat = None
         ref_image_feat_len = None
         if image is not None:

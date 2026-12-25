@@ -26,110 +26,6 @@ below. It does not expand the qualification scope of the separate
 | Deployment | Four devices; TP=1, SP=4; BF16; `--enforce-eager` |
 | Refiner | The separate 1080p refiner is not included |
 
-## Optional Ascend optimizations
-
-These options target the released MAGI-2 Preview checkpoint. Its mHC
-blocks use four streams and 4×4 residual gates. Fused PRE additionally
-requires a single modality. BF16 RMSNorm and Ulysses overlap depend on
-dtype and attention layout, respectively. Other MAGI-2 variants have
-not been qualified. The separate QKV post-processing option below is
-read at import time.
-
-Settings are resolved once at pipeline construction. The five boolean
-options in table order are `mhc_pre`, `sinkhorn`, `mhc_post`, `rms_norm_bf16`
-and `ulysses_overlap`. Set them in `custom_pipeline_args` or `additional_config`
-(in that order of precedence). The environment variables below are startup
-fallbacks. All ranks in a replica must agree.
-
-All paths below default to off. Start with the resident BF16 eager profile
-above (TP1, DP1, CFG1, Ulysses SP4). Enable one path at a time and compare
-latency, video and audio against the same revision with all five options off.
-
-**Quality warning.** Treat mHC PRE, mHC POST and Sinkhorn as experimental
-approximations. Each can change both the generated video and the soundtrack.
-Keep all three off for quality-sensitive deployments until you have evaluated
-representative prompts and seeds. Neither lossless output nor perceptual
-equivalence has been established. Closer agreement with FP64 for individual
-PRE and POST operations does not establish end-to-end quality.
-
-Across three test prompts, none of the 12 comparisons against all-off
-(PRE alone, POST alone, Sinkhorn alone or all five together) met all three
-exploratory signal thresholds. These thresholds measure similarity and cannot
-determine which output people prefer. BF16 RMSNorm alone and Ulysses overlap
-alone each reproduced the all-off MP4 byte for byte on these three prompts.
-That observation is limited to the tested inputs and software stack.
-
-| Startup setting | Effect and prerequisites |
-| --- | --- |
-| `MAGI2_NPU_MHC_PRE=1` | Fuse four-stream projection and gating for single-modality BF16 layers. The transposed projection cache is retained only after a successful PRE call. |
-| `MAGI2_NPU_MHC_SINKHORN=1` | Use the FP32 4×4 Sinkhorn operator with either PRE or ordinary gating. See the numerical checks below. |
-| `MAGI2_NPU_MHC_POST=1` | Fuse the four-stream residual mix independently of PRE and Sinkhorn. |
-| `MAGI2_NPU_RMS_NORM_BF16=1` | Use BF16 inputs for eligible BF16 RMSNorm outputs. The default uses FP32 inputs. |
-| `MAGI2_ULYSSES_OVERLAP=1` | Split attention into two head chunks, overlap QKV communication with computation, request CCU when supported and validate each layout on first use. |
-
-Leave `MAGI2_ULYSSES_OVERLAP` unset or set it to `0` for ordinary unchunked
-attention. Enabling it requires a Ulysses degree greater than one. Each Q/K/V
-head count must be divisible by twice the Ulysses group size. Unsupported
-layouts use ordinary attention. Allow memory for both outputs on first use.
-
-**Sinkhorn accuracy trade-off.** Leave `MAGI2_NPU_MHC_SINKHORN` unset or
-set it to `0` to use eager normalization with the configured epsilon.
-Setting it to `1` opts into the Ascend operator for eligible inputs with
-finite epsilon in `[0, 1e-9]`, including the model default of `1e-12`.
-The operator runs with `eps=0` even when the configured epsilon is positive.
-Other epsilon values use the eager path.
-
-Set the switch consistently on every participating rank. The sampler
-accumulates non-finite output flags on device during each transformer
-forward. All participating ranks vote once before consuming the prediction,
-including ranks that used eager fallback. A NaN or infinity fails the
-request on all ranks before the schedulers advance. Intermediate values
-can be affected within the forward. Standalone calls without a step check
-retry non-finite operator outputs eagerly and fail if the retry is invalid.
-
-If input packing, the transformer or output type validation raises before
-the distributed vote, the failing worker exits without starting another
-collective. Setup and vote errors also retire the worker. Unpacking starts
-only after a successful vote. An unpacking error retires the worker before
-peers can be left waiting in the next step.
-The executor shuts down the replica. Restart it before serving again.
-A 60-second Python watchdog guards teardown only on failure. A completed
-vote reporting NaN or infinity rejects just that request.
-
-There is no near-zero denominator check. Finite outputs can differ
-substantially from eager on underflowing rows or columns. Leave the switch
-off if you require eager normalization.
-
-**Overlap validation.** The first check for each Ulysses group and layout
-starts a 60-second Python watchdog before the overlapped exchange. It covers
-the reference computation, group vote and cache update. A mismatch on any
-rank selects ordinary attention for that layout across the group. Validated
-layouts skip the reference, validation vote and watchdog on subsequent calls.
-A partial exchange retires the worker without a recovery collective, even
-after validation and with Sinkhorn disabled. Restart the replica after a
-worker failure. The watchdog needs the Python GIL to run, so keep backend
-timeouts enabled.
-
-Overlap automatically requests CCU when Ulysses spans the full world.
-Subgroups and graph capture use the original communicator. If any rank
-cannot prepare CCU options, the group keeps the original communicator and
-still overlaps the two chunks. If communicator creation fails, resolve the
-HCCL error or turn off overlap before restarting the replica.
-The optional paths above are scoped to this
-resident profile. DP4 and DP2/SP2 AllGather offload are tested with flags off.
-
-At startup, MAGI-2 on NPU rejects mHC PRE with AllGather distributed layer-wise
-offload (DLO). The FP32 projection cache lives outside the offloaded parameters
-and can remain on device after layer eviction. Set `mhc_pre` to false in the
-pipeline configuration or unset `MAGI2_NPU_MHC_PRE` if using environment
-variables. Use resident weights to enable PRE.
-
-AllGather DLO also requires fused Sinkhorn to be off. A world-wide vote would
-reject unrelated requests, while a replica exiting alone could strand peers
-at the next weight AllGather. Set `sinkhorn` to false or unset
-`MAGI2_NPU_MHC_SINKHORN` when using environment variables. The resident
-path still checks fused outputs once per transformer forward.
-
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)
@@ -278,6 +174,27 @@ steady-state performance, or GPU-runtime claim is made by this NPU recipe.
 Generated output is a functional example, not an independent ground-truth
 reference. Unqualified profiles remain outside this recipe's support claim.
 
+## Optional BF16 RMSNorm and Ulysses overlap
+
+Both options default to off. Set them consistently on all NPU ranks before
+startup. Pipeline settings take precedence over additional configuration
+and then environment variables.
+
+| Environment variable | Pipeline key | Effect when enabled |
+| --- | --- | --- |
+| `MAGI2_NPU_RMS_NORM_BF16=1` | `rms_norm_bf16` | Pass BF16 inputs directly to NPU RMSNorm when the output is also BF16. Gamma stays FP32. |
+| `MAGI2_ULYSSES_OVERLAP=1` | `ulysses_overlap` | Split eligible QKV heads into two chunks and overlap the second exchange with attention on the first. Requires Ulysses degree greater than one. |
+
+Overlap requires contiguous packed QKV with head counts divisible by twice
+the Ulysses group size. Unsupported layouts and graph capture use the
+ordinary path. On first use, ranks compare with the synchronous result
+and disable overlap for that layout on any mismatch. A full-world group
+uses CCU when HCCL supports the required options. Subgroups retain their
+original communicator. A partial communication failure retires the worker.
+
+These options are independent of the existing QKV and mHC fusion switches.
+Unset the variables and remove pipeline overrides to restore the defaults.
+
 ## Optional fused QKV post-processing on Ascend 950
 
 Set `MAGI2_NORM_ROPE=1` before starting the server to try the built-in Triton Ascend
@@ -292,3 +209,36 @@ This path requires 24 Q and KV heads, FP32 norm weights and angles, and
 Triton Ascend with CANN slice intrinsics. Unsupported layouts, deterministic
 mode and installations without those intrinsics use the existing operators.
 Validate generated audio and video for the target workload before deployment.
+
+## Optional mHC fusion on Ascend 950
+
+Set `MAGI2_MHC_FUSION=1` on every rank **before starting the server** to
+enable the three mHC operators together. The default is off. Unset the
+variable and restart to return to native mHC. This switch is independent
+of QKV fusion and does not change attention, MoE routing or communication.
+
+The fast path targets eager BF16 inference with four residual streams and
+3,072 features per stream. It covers both attention and MLP branches of the
+shared layers (2–37 in Preview). The first and last two layers keep their
+modality-specific weights and native operations. Compiled regions,
+deterministic algorithms, unsupported layouts and missing operators use
+the native path.
+
+- `npu_mhc_pre` computes the gates. The read gate is rounded to BF16 before
+  mixing the four streams, matching the native rounding point.
+- `npu_mhc_sinkhorn` normalizes the transposed 4 × 4 matrix for 20 iterations.
+  Its zero epsilon approximates the native denominator epsilon of 1e-12.
+  The adapter checks the small coefficients before use. This scalar check
+  synchronizes the device once per eligible branch. Non-finite coefficients
+  trigger native recomputation of the branch preparation.
+- `npu_mhc_post` combines the branch output and residual streams in FP32
+  before the final BF16 cast. Native mHC rounds both terms separately.
+  An unsupported Post interface or incompatible output layout uses the
+  native mix with the prepared coefficients.
+
+The adapter requires `torch_npu` with the optional Pre read gate
+(`out_flag=1`), Sinkhorn and Post interfaces. Device execution failures and
+out-of-memory errors propagate. The fused and native paths can generate
+different motion, image details and audio even with a fixed seed. Compare
+generated clips and request latency with the switch unset and enabled
+using the same prompt, seed, hardware and serving settings before deployment.

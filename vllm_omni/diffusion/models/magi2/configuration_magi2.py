@@ -49,11 +49,8 @@ class Magi2MoEConfig:
 
 @dataclass(frozen=True)
 class Magi2NpuOptions:
-    """Startup options for MAGI-2 Preview. Fused mHC assumes four streams and 4x4 residual gates."""
+    """Startup options for MAGI-2 Preview."""
 
-    mhc_pre: bool = field(default=False, metadata={"env": "MAGI2_NPU_MHC_PRE"})
-    mhc_post: bool = field(default=False, metadata={"env": "MAGI2_NPU_MHC_POST"})
-    sinkhorn: bool = field(default=False, metadata={"env": "MAGI2_NPU_MHC_SINKHORN"})
     rms_norm_bf16: bool = field(default=False, metadata={"env": "MAGI2_NPU_RMS_NORM_BF16"})
     ulysses_overlap: bool = field(default=False, metadata={"env": "MAGI2_ULYSSES_OVERLAP"})
 

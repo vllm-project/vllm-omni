@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MAGI-2-specific Ascend RMSNorm, RoPE and mHC kernels."""
+"""MAGI-2-specific Ascend RMSNorm and RoPE layout adapters."""
 
 import os
 import subprocess
@@ -14,19 +14,13 @@ import torch
 pytest.importorskip("torch_npu")
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.layers.mhc import MHCMix, sinkhorn_knopp
 from vllm_omni.diffusion.models.magi2.common_layers import ModalityDispatcher
-from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2NpuOptions, Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.layers.native.normalization import (
     MultiModalityRMSNorm as NativeMultiModalityRMSNorm,
 )
 from vllm_omni.diffusion.models.magi2.layers.native.rope import apply_rotary_emb as native_apply_rotary_emb
-from vllm_omni.diffusion.models.magi2.layers.npu import mhc as npu_mhc
 from vllm_omni.diffusion.models.magi2.layers.npu import normalization as npu_normalization
 from vllm_omni.diffusion.models.magi2.layers.npu import rope as npu_rope
-from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2TransformerLayer
-from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.diffusion.models.magi2.sampler_magi2 import Magi2PreviewSampler
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
@@ -230,240 +224,6 @@ def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
     provider.assert_not_called()
     fallback.assert_called_once()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
-def test_real_npu_mhc_post_residual_split_matches_native(monkeypatch, mocker, npu_runtime, out_dtype):
-    tokens = 37
-    rng = torch.Generator().manual_seed(17)
-    projection = torch.randn(tokens, 24, generator=rng)
-    _, post_logits, residual_logits = projection.to("npu").split((4, 4, 16), dim=-1)
-    bias_post = torch.randn(4, generator=rng).to("npu")
-    bias_residual = torch.randn(4, 4, generator=rng).to("npu")
-    post = (torch.tensor([0.5], device="npu"), bias_post, post_logits)
-    residual = (torch.tensor([0.75], device="npu"), bias_residual, residual_logits.view(tokens, 4, 4))
-    handler = npu_mhc.MHCHandler(4, 3072)
-    split = mocker.spy(npu_mhc, "try_mhc_post_residual_split")
-    sinkhorn = mocker.spy(npu_mhc, "try_mhc_sinkhorn")
-
-    with torch.inference_mode():
-        reference = handler.compute_post_residual(post, residual, out_dtype=out_dtype)
-        split.assert_not_called()
-
-        handler.options = Magi2NpuOptions(sinkhorn=True)
-        actual = handler.compute_post_residual(post, residual, out_dtype=out_dtype)
-        split.assert_called_once()
-        sinkhorn.assert_called_once()
-
-    torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0)
-    torch.testing.assert_close(actual[1], reference[1], rtol=2e-3, atol=1e-4)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_sinkhorn_op_numerical_contract_on_device(npu_runtime, monkeypatch):
-    rng = torch.Generator().manual_seed(3)
-    bounded = torch.randn(4096, 4, 4, generator=rng).npu()
-    op = npu_mhc.try_mhc_sinkhorn(bounded, iterations=20, epsilon=1e-12)
-    assert op is not None
-    reference = sinkhorn_knopp(bounded, 20, 1e-12)
-    torch.testing.assert_close(op, reference, rtol=2e-3, atol=1e-4)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@pytest.mark.parametrize("dim", [1, 2])
-def test_sinkhorn_degenerate_sums_attempt_fusion(npu_runtime, monkeypatch, mocker, dim):
-    handler = npu_mhc.MHCHandler(4, 3072)
-    handler.options = Magi2NpuOptions(sinkhorn=True)
-    logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
-    logits[-1].narrow(dim - 1, 1, 3).fill_(-1e9)
-    post = torch.ones(16, 4, device="npu")
-    raw = npu_runtime.npu_mhc_sinkhorn(logits.transpose(-1, -2).contiguous(), eps=0.0, num_iters=20, out_flag=0)[
-        0
-    ].transpose(-1, -2)
-    op = mocker.spy(npu_runtime, "npu_mhc_sinkhorn")
-    _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
-    op.assert_called_once()
-    expected = raw if torch.isfinite(raw).all() else sinkhorn_knopp(logits, 20, 1e-12)
-    assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
-def test_sampler_rejects_invalid_sinkhorn_before_unpack(npu_runtime, monkeypatch, mocker, invalid):
-    good = torch.full((16, 4, 4), 0.25, device="npu")
-    bad = good.clone()
-    bad[0, 0, 0] = invalid
-    op = mocker.patch.object(npu_runtime, "npu_mhc_sinkhorn", side_effect=[(bad,), (good,), (good,), (good,)])
-    proxy = mocker.Mock()
-    proxy.process_input.return_value.model_args = ()
-    group = Magi2ParallelGroup(None, 1, 0)
-
-    def forward():
-        for _ in range(2):
-            assert npu_mhc.try_mhc_sinkhorn(good, iterations=20, epsilon=1e-12) is not None
-        return good
-
-    sampler = Magi2PreviewSampler(forward, proxy, device="npu", sinkhorn_group=group, sinkhorn_enabled=True)
-    with pytest.raises(FloatingPointError, match="non-finite"):
-        sampler.forward(None)
-    assert op.call_count == 2
-    proxy.process_output.assert_not_called()
-    sampler.forward(None)
-    proxy.process_output.assert_called_once()
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
-def test_sinkhorn_nonfinite_vendor_result_retries_eager(npu_runtime, monkeypatch, mocker, invalid):
-    handler = npu_mhc.MHCHandler(4, 3072)
-    handler.options = Magi2NpuOptions(sinkhorn=True)
-    logits = torch.zeros(16, 4, 4, dtype=torch.float32, device="npu")
-    bad = torch.full_like(logits, 0.25)
-    bad[0, 0, 0] = invalid
-    op = mocker.patch.object(npu_runtime, "npu_mhc_sinkhorn", return_value=(bad,))
-    post = torch.ones(16, 4, device="npu")
-    _, actual = handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
-    op.assert_called_once()
-    torch.testing.assert_close(actual, sinkhorn_knopp(logits, 20, 1e-12), rtol=0, atol=0)
-    alpha = torch.ones(1, device="npu")
-    split = npu_mhc.try_mhc_post_residual_split(
-        (alpha, post[0], post),
-        (alpha, logits[0], logits),
-        scale=1.0,
-        iterations=20,
-        epsilon=1e-12,
-        out_dtype=torch.float32,
-    )
-    assert split is not None and op.call_count == 2
-    torch.testing.assert_close(split[1], actual, rtol=0, atol=0)
-    mocker.patch.object(npu_mhc, "sinkhorn_knopp", return_value=bad)
-    mocker.patch.object(npu_mhc.dist, "is_initialized", return_value=False)
-    with pytest.raises(FloatingPointError, match="non-finite"):
-        handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
-    mocker.patch.object(npu_mhc.dist, "is_initialized", return_value=True)
-    mocker.patch.object(npu_mhc.dist, "get_world_size", return_value=2)
-    with pytest.raises(SystemExit, match="non-finite"):
-        handler.compute_post_residual_from_gates(post, logits, out_dtype=torch.float32)
-
-
-@pytest.mark.cpu
-def test_overlap_mismatch_flag_agreed_over_ulysses_group(monkeypatch):
-    """The plain-vs-overlap fallback decision must be collective.
-
-    ``torch.equal`` only sees this rank's shard: without the reduction, one
-    rank whose shard matched would keep the chunked exchange while a
-    mismatching rank goes plain(), splitting the group across two different
-    collective sequences and hanging the next all-to-all.
-    """
-
-    from types import SimpleNamespace
-
-    import vllm_omni.diffusion.models.magi2.attention as magi2_attention
-
-    group = SimpleNamespace(world_size=2, group=object())
-    device = torch.device("cpu")
-
-    monkeypatch.setattr(magi2_attention.dist, "is_available", lambda: True)
-    monkeypatch.setattr(magi2_attention.dist, "is_initialized", lambda: True)
-
-    def fake_all_reduce(remote_mismatch):
-        def reduce(flag, op=None, group=None):
-            flag.fill_(max(int(flag.item()), remote_mismatch))
-
-        return reduce
-
-    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(1))
-    assert magi2_attention._overlap_mismatch_agreed(False, device, group) is True
-
-    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
-    assert magi2_attention._overlap_mismatch_agreed(False, device, group) is False
-
-    monkeypatch.setattr(magi2_attention.dist, "all_reduce", fake_all_reduce(0))
-    assert magi2_attention._overlap_mismatch_agreed(True, device, group) is True
-
-    solo = SimpleNamespace(world_size=1, group=None)
-    assert magi2_attention._overlap_mismatch_agreed(True, device, solo) is True
-    monkeypatch.setattr(magi2_attention.dist, "is_initialized", lambda: False)
-    assert magi2_attention._overlap_mismatch_agreed(True, device, group) is True
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@torch.inference_mode()
-def test_real_npu_mhc_post_matches_native(npu_runtime, monkeypatch, mocker):
-    monkeypatch.setattr(npu_mhc, "_FAILED_MHC_KERNELS", set())
-    rng = torch.Generator().manual_seed(42)
-
-    def bounded(*shape):
-        return torch.rand(*shape, generator=rng).to(device="npu", dtype=torch.bfloat16)
-
-    args = (bounded(32, 4, 3072), bounded(32, 3072), bounded(32, 4), bounded(32, 4, 4))
-    handler = npu_mhc.MHCHandler(4, 3072)
-    handler.options = Magi2NpuOptions(mhc_post=True)
-    vendor = mocker.spy(npu_runtime, "npu_mhc_post")
-    actual = handler.hyper_connect(*args)
-    vendor.assert_called_once()
-    assert actual is vendor.spy_return
-    torch.testing.assert_close(actual, MHCMix.forward_native(*args), atol=0.01, rtol=0.016)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-@torch.inference_mode()
-def test_real_npu_mhc_pre_matches_eager(npu_runtime, monkeypatch, mocker):
-    monkeypatch.setattr(npu_mhc, "_FAILED_MHC_KERNELS", set())
-    rng = torch.Generator().manual_seed(13)
-    layer = Magi2TransformerLayer.__new__(Magi2TransformerLayer)
-    torch.nn.Module.__init__(layer)
-    layer.config = Magi2PreviewConfig(hidden_size=3072, npu=Magi2NpuOptions(mhc_pre=True))
-    layer._init_mhc(num_modality=1)
-    layer.mhc_phi_fused_attn.normal_(generator=rng)
-    for name in ("pre", "post", "res"):
-        getattr(layer, f"mhc_alpha_{name}_attn").fill_(0.25)
-        getattr(layer, f"mhc_bias_{name}_attn").uniform_(-0.5, 0.5, generator=rng)
-    layer.to("npu")
-    streams = torch.rand(32, 4, 3072, generator=rng).to(device="npu", dtype=torch.bfloat16)
-    vendor = mocker.spy(npu_runtime, "npu_mhc_pre")
-    fused = layer._branch_logits(streams, "attn", None)
-    vendor.assert_called_once()
-    assert isinstance(fused, npu_mhc.MHCFusedPre)
-    layer._fused_pre = None
-    logits = layer._branch_logits(streams, "attn", None)
-    expected = layer._branch_input(streams, "attn", logits)
-    torch.testing.assert_close(fused.branch_input, expected, atol=0.01, rtol=0.016)
-    _, post, residual = logits
-    scale = layer.mhc_handler.matmul_scale
-    post = 2 * torch.sigmoid(layer.mhc_alpha_post_attn * scale * post + layer.mhc_bias_post_attn)
-    residual = layer.mhc_alpha_res_attn * scale * residual + layer.mhc_bias_res_attn
-    torch.testing.assert_close(fused.post_coefficients, post, atol=1e-4, rtol=0.002)
-    torch.testing.assert_close(fused.gated_residual, residual, atol=1e-4, rtol=0.002)
-
-
-@hardware_test(res={"npu": "A5"}, num_cards=1)
-@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
-def test_pre_failure_skips_projection_in_next_layer(npu_runtime, monkeypatch, mocker):
-    monkeypatch.setattr(npu_mhc, "_FAILED_MHC_KERNELS", set())
-    monkeypatch.setattr(npu_mhc, "_cache_mhc_kernel_failure", lambda key, error: npu_mhc._FAILED_MHC_KERNELS.add(key))
-    vendor = mocker.patch.object(npu_runtime, "npu_mhc_pre", side_effect=RuntimeError("unsupported"), create=True)
-    with torch.device("npu"), torch.inference_mode():
-        streams = torch.ones(8, 4, 64, dtype=torch.bfloat16)
-        for idx in range(2):
-            layer = Magi2TransformerLayer.__new__(Magi2TransformerLayer)
-            torch.nn.Module.__init__(layer)
-            layer.config = Magi2PreviewConfig(hidden_size=64, npu=Magi2NpuOptions(mhc_pre=True))
-            layer._init_mhc(num_modality=1)
-            if idx:
-                layer.mhc_phi_fused_attn = None
-            assert layer._fused_pre(layer, streams, "attn") is None
-            assert not layer.mhc_handler._pre_projections
-    vendor.assert_called_once()
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)

@@ -27,7 +27,6 @@ from .parallel import (
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
-from .sinkhorn_check import retire_magi2_worker
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +157,13 @@ def _overlap_mismatch_agreed(mismatch: bool, device: torch.device, group: Magi2P
     return bool(flag.item())
 
 
+def _start_overlap_watchdog() -> threading.Timer:
+    watchdog = threading.Timer(_OVERLAP_CHECK_TIMEOUT_S, os._exit, args=(124,))
+    watchdog.daemon = True
+    watchdog.start()
+    return watchdog
+
+
 @contextmanager
 def _overlap_check_deadline(group: Magi2ParallelGroup) -> Iterator[None]:
     """Cover the first exchange, reference, vote and cache update with one deadline."""
@@ -165,10 +171,8 @@ def _overlap_check_deadline(group: Magi2ParallelGroup) -> Iterator[None]:
         yield
         return
 
-    watchdog = threading.Timer(_OVERLAP_CHECK_TIMEOUT_S, os._exit, args=(124,))
-    watchdog.daemon = True
+    watchdog = _start_overlap_watchdog()
     try:
-        watchdog.start()
         yield
     except Exception as exc:
         logger.exception("MAGI-2 distributed overlap validation failed on rank %d", group.rank)
@@ -199,7 +203,7 @@ def _overlap_layout(
 
     if chunks <= 1 or group.world_size <= 1:
         return None
-    if q.device.type != "npu":
+    if q.device.type != "npu" or torch.compiler.is_compiling() or torch.npu.is_current_stream_capturing():
         return None
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         return None
@@ -362,7 +366,9 @@ def ulysses_packed_attention_with_sink(
         except Exception as exc:
             if group.world_size <= 1:
                 raise
-            retire_magi2_worker(group, exc)
+            _start_overlap_watchdog()
+            logger.exception("MAGI-2 overlap exchange failed on rank %d", group.rank)
+            raise SystemExit(70) from exc
 
     with _overlap_check_deadline(group):
         output = overlap()
