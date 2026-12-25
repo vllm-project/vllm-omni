@@ -32,6 +32,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader as _Vllm_AutoWeig
 from vllm.model_executor.models.utils import WeightsMapper as _Vllm_WeightsMapper
 from vllm.model_executor.models.utils import init_vllm_registered_model as _vllm_init_vllm_registered_model
 from vllm.model_executor.models.utils import maybe_prefix as _vllm_maybe_prefix
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 
@@ -171,6 +172,32 @@ class Qwen2_5_OmniAdaLayerNormZero_Final(nn.Module):
         return hidden_states
 
 
+def _cache_bf16_weight(layer: nn.Module) -> None:
+    weight = layer.weight
+    cached = weight.detach().bfloat16() if weight.is_cuda and weight.dtype == torch.float32 else None
+    layer.register_buffer("_dit_bf16_weight", cached, persistent=False)
+
+
+def _project(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    weight = getattr(layer, "_dit_bf16_weight", None)
+    if (
+        weight is None
+        or torch.is_grad_enabled()
+        or x.dtype != torch.float32
+        or not x.is_cuda
+        or weight.device != x.device
+        or weight.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.numel() < 64 * x.shape[-1]
+    ):
+        return layer(x)
+
+    y = torch.mm(x.view(-1, x.shape[-1]).bfloat16(), weight.T, out_dtype=torch.float32)
+    if layer.bias is not None:
+        y.add_(layer.bias)
+    return y.view(*x.shape[:-1], -1)
+
+
 # FeedForward
 class DiTMLP(nn.Module):
     def __init__(self, dim, mult=4, dropout=0.0):
@@ -187,9 +214,8 @@ class DiTMLP(nn.Module):
         )
 
     def forward(self, hidden_states):
-        for layer in self.ff:
-            hidden_states = layer(hidden_states)
-        return hidden_states
+        up, activation, dropout, down = self.ff
+        return _project(down, dropout(activation(_project(up, hidden_states))))
 
 
 # Modified from Llama with a different rotate function, will fixed in next release
@@ -339,7 +365,7 @@ class DiTAttention(nn.Module):
     ) -> torch.Tensor:
         batch_size = hidden_states.shape[0]
 
-        qkv = self.qkv_proj(hidden_states)
+        qkv = _project(self.qkv_proj, hidden_states)
         query, key, value = qkv.split([self.inner_dim, self.inner_dim, self.inner_dim], dim=-1)
 
         # attention
@@ -369,7 +395,7 @@ class DiTAttention(nn.Module):
         attention_weights = attention_weights.to(query.dtype)
 
         # linear proj
-        attention_output = self.to_out[0](attention_weights)
+        attention_output = _project(self.to_out[0], attention_weights)
         attention_output = self.to_out[1](attention_output)
 
         return attention_output
@@ -1207,6 +1233,13 @@ class Qwen2_5OmniToken2WavForConditionalGenerationVLLM(nn.Module, SupportsPP):
             architectures=["Qwen2_5OmniToken2WavDiTModel"],
         )
 
+        use_bf16 = vllm_config.additional_config.get("qwen25_dit_bf16", False)
+        if not isinstance(use_bf16, bool):
+            raise ValueError("qwen25_dit_bf16 must be a boolean")
+        self.use_bf16_projections = (
+            use_bf16 and current_platform.is_cuda() and current_platform.has_device_capability(80)
+        )
+
         # Provide placeholder to align with vLLM runner expectations
         def _empty_intermediate_tensors():
             return None
@@ -1259,6 +1292,10 @@ class Qwen2_5OmniToken2WavForConditionalGenerationVLLM(nn.Module, SupportsPP):
     def load_weights_without_buffers(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = _Vllm_AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if self.use_bf16_projections:
+            for block in self.token2wav.code2wav_dit_model.transformer_blocks:
+                for layer in (block.attn.qkv_proj, block.attn.to_out[0], block.ff.ff[0], block.ff.ff[3]):
+                    _cache_bf16_weight(layer)
         # Log load summary
         try:
             total_bytes = 0
