@@ -2042,14 +2042,21 @@ async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
     active = connection.session.active_response
     assert active is not None and active.closing, "response should be in its closing phase"
 
-    # The cancel lands while the closing events are still being sent.
-    await connection._handle_response_cancel(
-        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+    # The cancel lands while the closing events are still being sent; the
+    # handler waits for them instead of tearing the item out.
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+        )
     )
+    await asyncio.sleep(0.2)
+    assert not connection._response_cancel_event.is_set()
+    assert connection.session.active_response is active
 
     # The closing events complete: response.done carries the full output...
     websocket.gate.set()
     await asyncio.wait_for(connection._response_task, timeout=30.0)
+    await asyncio.wait_for(cancel_task, timeout=30.0)
     events = _websocket_events(websocket)
     done = [event for event in events if event["type"] == "response.done"]
     assert [event["response"]["status"] for event in done] == ["completed"]
@@ -2100,3 +2107,84 @@ async def test_response_cancel_during_generation_still_cancels() -> None:
     assert [event["response"]["status"] for event in done] == ["cancelled"]
     # A mid-generation cancel keeps the (empty) item in the conversation.
     assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+
+
+@pytest.mark.asyncio
+async def test_response_create_during_closing_waits_for_the_closing_task() -> None:
+    """#13056 follow-up: a response.create landing while the closing events are
+    still being sent must wait for them instead of replacing active_response
+    mid-flight.
+
+    Without the wait, the old task's _mark_terminal_response no longer
+    matches (first response.done lost), its exit clears active_response from
+    under the new response (second response never starts; later cancels hit
+    response_cancel_not_active), and the new prompt is built before the
+    finished item's content is committed.
+    """
+
+    class _SlowCloseWebSocket(_FakeWebSocket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "response.output_text.done":
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _SlowCloseWebSocket()
+    connection = _make_run_connection(websocket)
+    first_task = asyncio.create_task(
+        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
+    )
+    connection._response_task = first_task
+
+    # Let generation finish and the closing events reach the blocking send.
+    await asyncio.sleep(0.2)
+    first_active = connection.session.active_response
+    assert first_active is not None and first_active.closing, "response should be in its closing phase"
+
+    # A new response.create lands inside the window; it must park on the
+    # closing task instead of replacing active_response.
+    connection.session.config.output_modalities = ["text"]
+    second_prompts: list[Any] = []
+
+    async def generate_second(**kwargs):
+        second_prompts.append(kwargs.get("prompt_token_ids"))
+        yield _text_output("Second reply", [2], finish_reason="stop")
+
+    create_task = asyncio.create_task(
+        connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_create2", response=None)
+        )
+    )
+    # While the create is parked, the old response must still be the active
+    # one and no response.created may have been sent for the new response.
+    await asyncio.sleep(0.2)
+    assert connection.session.active_response is first_active
+    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
+    connection.engine.generate = generate_second
+
+    # The closing events complete; the create proceeds only afterwards.
+    websocket.gate.set()
+    await asyncio.wait_for(first_task, timeout=30.0)
+    await asyncio.wait_for(create_task, timeout=30.0)
+    assert connection._response_task is not first_task
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    # Both responses get their terminal event, in order, with full output.
+    assert [event["response"]["status"] for event in done] == ["completed", "completed"]
+    assert done[0]["response"]["output"], done[0]["response"]
+    assert done[1]["response"]["output"], done[1]["response"]
+    assert len({event["response"]["id"] for event in done}) == 2
+    # The finished item stays in the conversation and the session is clean.
+    assert first_active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+    assert connection.session.active_response is None
+    # The new response's prompt was built after the closing events, so it
+    # contains the finished first reply.
+    renderer_conversation = connection.chat_handler.renderer.conversations[-1]
+    assert any("Hello world" in text for text in _prompt_texts(renderer_conversation)), renderer_conversation
+    assert second_prompts, "the second response never generated"

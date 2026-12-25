@@ -2035,12 +2035,27 @@ class OpenAIFullDuplexConnection:
         if active.closing and self._connected:
             # Generation already finished and only the closing events are
             # being sent (#12880): cancelling now would tear the finished
-            # item out of the conversation. Let the closing events finish;
-            # response.done (with the full output) follows momentarily.
-            # This guard covers all cancellation entry points: explicit
-            # response.cancel, a new response.create supplanting this one,
-            # and server-VAD turns, so the shared boundary enforces the
-            # closing state uniformly.
+            # item out of the conversation. Instead of cancelling, wait for
+            # the closing task to finish on its own. Returning immediately
+            # is not enough for a response.create that lands in this
+            # window: it would replace active_response while the closing
+            # events are still being sent, so the old task's
+            # _mark_terminal_response no longer matches (first
+            # response.done lost) and its exit clears active_response
+            # from under the new response (second response never starts,
+            # response.cancel_not_active, prompt missing the finished
+            # item). shield() keeps the closing task running even if the
+            # enclosing dispatch itself is cancelled; a disconnect takes
+            # _cleanup's path instead, where _connected is already False.
+            task = self._response_task
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    # _run_response already logged its own failure; a
+                    # failed closing task must not take the new response
+                    # down with it.
+                    pass
             return
         self._response_cancel_event.set()
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
