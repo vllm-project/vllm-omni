@@ -7,9 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm_omni.diffusion.layers import fused_moe
 from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
 from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -108,8 +110,8 @@ def test_tp_experts_keep_ffn_shards(monkeypatch):
     assert model.experts.linear_fc2.weight.shape == (8, 4, 8)
 
 
-@pytest.mark.parametrize("ep", [False, True])
-def test_mindiesd_mxfp8_scales_and_activation(monkeypatch, ep, backend):
+@pytest.fixture
+def mxfp8_backend(monkeypatch, backend):
     monkeypatch.setitem(sys.modules, "mindiesd.quantization.config", SimpleNamespace(QuantConfig=dict))
     monkeypatch.setitem(
         sys.modules, "mindiesd.quantization.mode", SimpleNamespace(QuantAlgorithm=SimpleNamespace(W8A8_MXFP8="mx"))
@@ -117,6 +119,62 @@ def test_mindiesd_mxfp8_scales_and_activation(monkeypatch, ep, backend):
     monkeypatch.setitem(
         sys.modules, "mindiesd.utils.get_platform", SimpleNamespace(get_npu_device=lambda: SimpleNamespace(name="A5"))
     )
+    return backend
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_backend, rank):
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    def quantize(matrix, mode):
+        assert mode == "mxfp8"
+        return matrix.to(torch.float8_e4m3fn), matrix[:, ::32].to(torch.uint8)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.platforms.npu.layers.moe.expert_weight_quantization",
+        SimpleNamespace(quantize_expert_weight=quantize),
+    )
+    model = moe_backbone.MoE(
+        64,
+        8,
+        128,
+        2,
+        object(),
+        quantized=False,
+        parallel_mode="ep",
+        projections=ViduProjections(config=DiffusionMXFP8Config(), prefix="block.x_mlp"),
+    )
+    generator = torch.Generator().manual_seed(42)
+    up = torch.randint(0, 9, (8, 64, 128), generator=generator).bfloat16()
+    down = torch.randint(0, 9, (8, 128, 64), generator=generator).bfloat16()
+    path = tmp_path / "experts.safetensors"
+    save_file(
+        {
+            "linear_fc1.weight": torch.stack(up.chunk(4, dim=2)),
+            "linear_fc2.weight": torch.stack(down.chunk(4, dim=1)),
+        },
+        path,
+    )
+    load_weights(model.experts, path, tp_rank=rank, tp_size=4)
+    model.runner.forward_routed(torch.zeros(1, 64, dtype=torch.bfloat16), torch.ones(1, 2), torch.tensor([[0, 1]]))
+    args = mxfp8_backend.call_args.kwargs
+    for key, projection, full in (
+        ("w13_weight", model.experts.linear_fc1, up),
+        ("w2_weight", model.experts.linear_fc2, down),
+    ):
+        local = full.chunk(4)[rank]
+        scales = local[:, ::32].reshape(2, -1, 2, local.size(2)).transpose(2, 3)
+        assert args[key] is projection.weight
+        assert args[key + "_scale"] is projection.scale
+        torch.testing.assert_close(args[key].float(), local.float(), rtol=0, atol=0)
+        torch.testing.assert_close(args[key + "_scale"], scales.to(torch.uint8))
+
+
+@pytest.mark.parametrize("ep", [False, True])
+def test_mindiesd_mxfp8_scales_and_activation(ep, mxfp8_backend):
+    backend = mxfp8_backend
     group = object()
     up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn), scale=object())
     down = SimpleNamespace(weight=torch.empty(2, 4, 8, dtype=torch.float8_e4m3fn), scale=object())

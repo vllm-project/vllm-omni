@@ -200,6 +200,20 @@ class MindIESDFusedMoE(nn.Module):
     make_token_layout = MindIESDMoELayout
     local_weights: LocalExpertWeights | None = None
 
+    @staticmethod
+    def validate_local_weights(activation: str) -> None:
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        if MoEActivation.from_str(activation) != MoEActivation.GELU_NO_MUL:
+            raise ValueError("Local FC1/FC2 weights require activation='gelu_no_mul'")
+        try:
+            from mindiesd import fused_moe
+        except ImportError as exc:
+            raise ImportError("Install MindIE-SD with non-gated GELU support (!1108 or newer)") from exc
+
+        if "activation" not in inspect.signature(fused_moe).parameters:
+            raise RuntimeError("Install MindIE-SD with non-gated GELU support (!1108 or newer)")
+
     def __init__(
         self,
         *,
@@ -226,29 +240,20 @@ class MindIESDFusedMoE(nn.Module):
         super().__init__()
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-        act = MoEActivation.from_str(activation)
         self.local_weights = local_weights
         self.num_experts = num_experts
         self.top_k = top_k
         if local_weights is not None:
-            if act != MoEActivation.GELU_NO_MUL:
-                raise ValueError("Local FC1/FC2 weights require activation='gelu_no_mul'")
+            self.validate_local_weights(activation)
             if quant_config is not None or enable_eplb or num_redundant_experts or routed_scaling_factor != 1.0:
                 raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
             if reduce_results or shared_experts is not None or custom_routing_function is not None:
                 raise ValueError("Pre-routed local experts require external routing and output reduction")
             if hasattr(local_weights.up, "scale") != hasattr(local_weights.down, "scale"):
                 raise ValueError("Both local expert projections must use the same precision")
-            try:
-                from mindiesd import fused_moe
-            except ImportError as exc:
-                raise ImportError("Install MindIE-SD with non-gated GELU support (!1108 or newer)") from exc
-
-            if "activation" not in inspect.signature(fused_moe).parameters:
-                raise RuntimeError("Install MindIE-SD with non-gated GELU support (!1108 or newer)")
             self.local_method = MindIESDExpertMethod("mxfp8" if hasattr(local_weights.up, "scale") else None, prefix)
             return
-        if act != MoEActivation.SILU:
+        if MoEActivation.from_str(activation) != MoEActivation.SILU:
             raise ValueError(f"MindIE-SD MoE requires activation='silu' without local_weights, got {activation!r}")
         parallel = get_current_vllm_config().parallel_config
         if enable_eplb or parallel.enable_eplb or num_redundant_experts:

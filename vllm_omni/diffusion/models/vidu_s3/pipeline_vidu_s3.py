@@ -395,6 +395,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.moe_backend == "fused":
             if backbone_precision not in (None, "bf16"):
                 raise ValueError("FusedMoE requires backbone_precision='bf16'")
+            current_omni_platform.validate_diffusion_moe_local_weights(activation="gelu_no_mul")
             backbone_precision = "bf16"
         if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
             raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
