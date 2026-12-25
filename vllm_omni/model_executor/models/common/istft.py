@@ -208,8 +208,20 @@ def _get_or_compute_envelope(
     cache_by_window_ptr: bool,
     window_cache_key: object | None,
 ) -> torch.Tensor:
+    if not cache_by_window_ptr and window_cache_key is None:
+        return compute_istft_envelope(
+            effective_window,
+            n_fft,
+            hop_length,
+            n_frames,
+            padding=padding,
+            win_length=win_length,
+            length=length,
+            check_nola=check_nola,
+        )
+
     cache = _SHARED_ENVELOPE_CACHE if envelopes is None else envelopes
-    window_key: object = window.data_ptr() if cache_by_window_ptr else window_cache_key
+    window_key: object = ("ptr", window.data_ptr()) if cache_by_window_ptr else ("key", window_cache_key)
     key = (
         n_frames,
         n_fft,
@@ -286,7 +298,9 @@ def overlap_add_istft(
     is cached, subsequent calls reuse it without device-to-host
     synchronization. In-place window mutations are detected automatically for
     versioned (non-inference-mode) tensors; callers using inference-mode
-    windows should replace the tensor or clear their cache on reload.
+    windows should replace the tensor or clear their cache on reload. When
+    ``cache_by_window_ptr=False`` and ``window_cache_key=None``, envelope
+    caching is bypassed so distinct windows never collide.
     """
     if spec.ndim not in (2, 3):
         raise ValueError(f"Expected 2D or 3D spectrogram, got shape {tuple(spec.shape)}")

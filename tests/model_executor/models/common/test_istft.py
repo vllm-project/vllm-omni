@@ -215,3 +215,32 @@ def test_inference_mode_window_reload_and_replacement() -> None:
             length=orig_len + hop // 2,
         )[:, :orig_len]
         torch.testing.assert_close(replaced, expected_ace, atol=1e-6, rtol=1e-5)
+
+
+def test_non_pointer_mode_bypasses_cache_without_explicit_key() -> None:
+    torch.manual_seed(6)
+    n_fft, hop, frames = 4, 2, 3
+    spec = torch.randn(1, n_fft // 2 + 1, frames, dtype=torch.complex64)
+    ones = torch.ones(n_fft)
+    twos = torch.full((n_fft,), 2.0)
+    envelopes: dict[tuple, object] = {}
+
+    out_ones = overlap_add_istft(spec, n_fft, hop, ones, envelopes=envelopes, cache_by_window_ptr=False)
+    out_twos = overlap_add_istft(spec, n_fft, hop, twos, envelopes=envelopes, cache_by_window_ptr=False)
+    ref_ones = torch.istft(spec, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=ones, center=True)
+    ref_twos = torch.istft(spec, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=twos, center=True)
+
+    torch.testing.assert_close(out_ones, ref_ones, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_twos, ref_twos, atol=1e-6, rtol=1e-5)
+    assert len(envelopes) == 0
+
+    # Supplying distinct explicit keys caches each window independently without collision.
+    cached_ones = overlap_add_istft(
+        spec, n_fft, hop, ones, envelopes=envelopes, cache_by_window_ptr=False, window_cache_key="ones"
+    )
+    cached_twos = overlap_add_istft(
+        spec, n_fft, hop, twos, envelopes=envelopes, cache_by_window_ptr=False, window_cache_key="twos"
+    )
+    torch.testing.assert_close(cached_ones, ref_ones, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(cached_twos, ref_twos, atol=1e-6, rtol=1e-5)
+    assert len(envelopes) == 2
