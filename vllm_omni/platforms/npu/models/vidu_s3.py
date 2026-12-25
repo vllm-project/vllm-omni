@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from functools import cache, wraps
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -204,14 +204,18 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     return total + (product_error + sum_error)
 
 
-@cache
+_warned_missing_ascend_triton = False
+
+
 def has_ascend_triton() -> bool:
     try:
         from vllm.triton_utils import HAS_TRITON, triton
-
-        return HAS_TRITON and triton.runtime.driver.active.get_current_target().backend in ("ascend", "npu")
-    except (AttributeError, ImportError, OSError, RuntimeError):
+    except (AttributeError, ImportError, OSError):
         return False
+    if not HAS_TRITON:
+        return False
+    backends = getattr(getattr(triton, "backends", None), "backends", None)
+    return isinstance(backends, dict) and ("ascend" in backends or "npu" in backends)
 
 
 def apply_grouped_rotary(
@@ -253,13 +257,20 @@ def apply_grouped_rotary(
         and cosine.shape == sine.shape == (tokens, 64)
         and cosine.device == sine.device == x.device
         and tokens > 0
-        and has_ascend_triton()
     ):
-        from .vidu_s3_rotary import video_rotary_bf16
+        if has_ascend_triton():
+            from .vidu_s3_rotary import video_rotary_bf16
 
-        if x.ndim == 3:
-            return video_rotary_bf16(x.transpose(0, 1).unsqueeze(0), cosine, sine)[0].transpose(0, 1).contiguous()
-        return video_rotary_bf16(x, cosine, sine)
+            if x.ndim == 3:
+                return video_rotary_bf16(x.transpose(0, 1).unsqueeze(0), cosine, sine)[0].transpose(0, 1).contiguous()
+            return video_rotary_bf16(x, cosine, sine)
+        global _warned_missing_ascend_triton
+        if not _warned_missing_ascend_triton:
+            _warned_missing_ascend_triton = True
+            logger.warning(
+                "Vidu S3 tiled video RoPE requested on Ascend, but Triton Ascend backend is unavailable; "
+                "falling back to grouped rotary."
+            )
     if x.ndim == 3:
         cosine, sine = cosine[:, None, :], sine[:, None, :]
     rotated: list[Tensor] = []
