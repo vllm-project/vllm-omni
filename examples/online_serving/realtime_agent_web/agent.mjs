@@ -21,11 +21,11 @@ const HOW_TO_ACT = `Always click with the click tool. ${COORDINATES} Do not desc
 const CLICK_TOOL = {
   type: 'function',
   name: 'click',
-  description: `Click the screen at x, y. ${COORDINATES}`,
+  description: `Click the screen at one point, [x, y]. ${COORDINATES}`,
   parameters: {
     type: 'object',
-    properties: { x: { type: 'integer' }, y: { type: 'integer' } },
-    required: ['x', 'y'],
+    properties: { coordinate: { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 } },
+    required: ['coordinate'],
   },
 };
 
@@ -48,7 +48,7 @@ const ACTIONS = {
     tool: CLICK_TOOL,
     parse: parsePoint,
     apply: (screen, { x, y }) => screen.click(x, y),
-    needs: `click needs x and y as two numbers from 0 to ${RANGE}`,
+    needs: `click needs coordinate as [x, y], two numbers from 0 to ${RANGE}`,
   },
   type_text: {
     tool: TYPE_TOOL,
@@ -103,8 +103,8 @@ function parseJson(text) {
 export function parsePoint(json) {
   const point = parseJson(json);
   const valid = (value) => Number.isFinite(value) && value >= 0 && value <= RANGE;
-  const pair = Array.isArray(point?.x) && !('y' in point) ? point.x : [point?.x, point?.y];
-  if (pair.length !== 2 || !pair.every(valid)) return null;
+  const pair = point?.coordinate;
+  if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(valid)) return null;
   return { x: (pair[0] * WIDTH) / RANGE, y: (pair[1] * HEIGHT) / RANGE };
 }
 
@@ -306,6 +306,7 @@ export class Agent {
       outcome,
       [this.task.target]: target,
       ...input,
+      ...(outcome === 'invalid' ? { wrote: item.arguments } : null),
       call_id: item.call_id,
       ...this.#seen,
     });
