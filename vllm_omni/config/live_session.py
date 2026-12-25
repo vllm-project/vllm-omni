@@ -81,7 +81,9 @@ class LiveSessionDeployConfig:
     def __post_init__(self) -> None:
         for name in ("session_lifetime_s", "max_sessions", "max_input_backlog_s"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"live_session_config.{name} must be a finite positive number, got {value!r}")
+            if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"live_session_config.{name} must be a finite positive number, got {value!r}")
         for name in ("session_lifetime_s", "max_sessions"):
             value = getattr(self, name)
