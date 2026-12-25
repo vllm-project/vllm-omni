@@ -382,6 +382,21 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
         self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
         backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if self.moe_parallel_mode not in ("tp", "ep"):
+            raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        default_backend = "mindiesd" if self.moe_parallel_mode == "ep" else "native"
+        self.moe_backend = cfg.get("moe_backend", default_backend)
+        if self.moe_backend not in ("native", "mindiesd"):
+            raise ValueError("Vidu S3 moe_backend must be 'native' or 'mindiesd'")
+        if self.moe_parallel_mode == "ep" and self.moe_backend != "mindiesd":
+            raise ValueError("Vidu S3 EP requires moe_backend='mindiesd'")
+        if self.moe_backend == "mindiesd":
+            if backbone_precision not in (None, "bf16"):
+                raise ValueError("MindIE-SD FusedMoE requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
         if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
             raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
         if self.backbone_quant_config is not None:
@@ -402,6 +417,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
+        if self.moe_backend == "mindiesd" and not current_omni_platform.is_npu():
+            raise ValueError("Vidu S3 MindIE-SD FusedMoE requires Ascend NPUs")
 
         raw_dac_device = cfg.get("dac_device")
         if raw_dac_device is None:
@@ -709,6 +726,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
+                    moe_parallel_mode=self.moe_parallel_mode,
+                    use_mindiesd=self.moe_backend == "mindiesd",
                 )
             if (
                 self.expert_int8_weights

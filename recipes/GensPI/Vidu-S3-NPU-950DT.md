@@ -109,6 +109,41 @@ Offline Pro reloads and converts stage weights on each request by
 default. Set `model_config.keep_models_resident` to `true` to reuse
 the converted stages between requests if they fit in device memory.
 
+## MindIE-SD FusedMoE for Pro
+
+Avatar Pro and Editing Pro keep TP4 for attention and the text encoder.
+The default TP expert backend is native and does not require MindIE-SD.
+To use [MindIE-SD with non-gated GELU support](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1108)
+on four Ascend devices, install it and update the Pro stage as follows:
+
+```yaml
+tensor_parallel_size: 4
+model_config:
+  model_variant: avatar-pro
+  moe_parallel_mode: tp
+  moe_backend: mindiesd
+  backbone_precision: bf16
+```
+
+Use `editing-pro` for Editing. TP keeps all experts on each rank and splits
+their intermediate width four ways. For EP, change `moe_parallel_mode` to
+`ep`. EP always uses MindIE-SD, even when `moe_backend` is omitted. Each
+rank loads one quarter of the experts and joins their four FFN shards.
+
+Both MindIE-SD modes select BF16 source weights by default and reject W4A8.
+They reuse Vidu's top-k scores and perform the output reduction once.
+
+BF16 uses the same MindIE-SD interface on Ascend NPUs. The 910B4 (A2)
+recipe uses native W4A8 experts by default. BF16 on 910B4 still needs
+four-device validation with the full checkpoint. Online MXFP8 requires A5.
+
+With online MXFP8, TP quantizes the same projections as native TP.
+In EP mode, only the experts are quantized.
+Attention and dense projections stay in BF16. Keep FC1 and FC2 at the
+same precision. On A5, `VIDU_MOE_NZ=1` optionally packs the 4096 × 1920
+MXFP8 FC1 weights in NZ format and selects the tanh approximation to
+GELU. Leave it unset for exact GELU.
+
 ## Start the server
 
 Run one of the following commands from the repository root. Replace
