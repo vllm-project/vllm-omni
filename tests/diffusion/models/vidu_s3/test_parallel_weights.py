@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 @pytest.mark.parametrize("rank", range(4))
 def test_merge_bf16_experts_along_ffn_dimension(tmp_path, monkeypatch, rank):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
+    monkeypatch.setattr("vllm_omni.diffusion.layers.fused_moe.FusedMoE", lambda **kwargs: nn.Identity())
     model = nn.Module()
     model.experts = MoE(4, 8, 8, 2, object(), quantized=False, parallel_mode="ep").experts
     fc1 = torch.arange(256).reshape(4, 8, 4, 2).bfloat16()

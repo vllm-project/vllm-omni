@@ -73,7 +73,7 @@ class ViduS3MoEBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
         moe_parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
+        moe_backend: str = "native",
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -83,7 +83,7 @@ class ViduS3MoEBackbone(nn.Module):
         self.task, self.dtype = task, torch.bfloat16
         self.device = resolve_gpu_device(device)
         validate_online_mxfp8(quant_config, self.device, "transformer")
-        projections = ViduProjections(quant_config, self.device, "transformer", experts_only=moe_parallel_mode == "ep")
+        projections = ViduProjections(quant_config, self.device, "transformer")
         avatar = task == "avatar"
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
@@ -122,12 +122,6 @@ class ViduS3MoEBackbone(nn.Module):
         tp_size = dist.get_world_size(tp_group) if tp_group is not None else 1
         if tp_size not in (1, 4) or heads % tp_size:
             raise ValueError("Pro supports a single device or TP4 with evenly divided attention heads")
-        if use_mindiesd or moe_parallel_mode == "ep":
-            if tp_size != 4 or backend != "bf16" or self.device.type != "npu":
-                raise ValueError("Vidu S3 MindIE-SD FusedMoE requires TP4 on Ascend with BF16 weights")
-            from vllm_omni.platforms.npu.models.vidu_s3_moe import get_fused_moe
-
-            get_fused_moe()
         self.tp_group = tp_group = tp_group if tp_size > 1 else None
         self.dac_channels = config["dac_channels"] if avatar else 0
         self.speech_channels = config["speech_channels"] if avatar else 0
@@ -178,7 +172,7 @@ class ViduS3MoEBackbone(nn.Module):
                     first=i == 0,
                     last=i == depth - 1,
                     moe_parallel_mode=moe_parallel_mode,
-                    use_mindiesd=use_mindiesd,
+                    moe_backend=moe_backend,
                     projections=projections.child(f"vidu_blocks.{i}"),
                     tp_group=tp_group,
                 )
@@ -847,28 +841,43 @@ class MoE(nn.Module):
         *,
         quantized: bool = True,
         parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
+        moe_backend: str = "native",
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
         self.expert_parallel = parallel_mode == "ep"
-        self.use_mindiesd = use_mindiesd or self.expert_parallel
+        fused = moe_backend == "fused" or self.expert_parallel
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
-        if self.use_mindiesd and (quantized or size != 4):
-            raise ValueError("MindIE-SD FusedMoE requires four ranks and BF16 source weights")
+        if fused and (quantized or size != 4):
+            raise ValueError("FusedMoE requires four ranks and BF16 source weights")
         if self.expert_parallel:
             if experts % size:
-                raise ValueError("MindIE-SD EP requires four ranks and evenly divisible experts")
+                raise ValueError("Static EP requires four ranks and evenly divisible experts")
             experts //= size
         elif tp_group is not None:
             expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
         self.experts = GroupedMLP(
             experts, hidden, expert_hidden, quantized=quantized, projections=projections.child("experts")
         )
-        if self.use_mindiesd and type(self.experts.linear_fc1) is not type(self.experts.linear_fc2):
-            raise ValueError("MindIE-SD FusedMoE requires matching FC1 and FC2 precision")
+        self.runner = None
+        if fused:
+            from vllm_omni.diffusion.layers.fused_moe import FusedMoE, LocalExpertWeights
+
+            up, down = self.experts.linear_fc1, self.experts.linear_fc2
+            if type(up) is not type(down):
+                raise ValueError("FusedMoE requires matching FC1 and FC2 precision")
+            self.runner = FusedMoE(
+                prefix=projections.prefix,
+                num_experts=self.router.gate.out_features,
+                top_k=top_k,
+                hidden_size=hidden,
+                intermediate_size=expert_hidden,
+                activation="gelu_no_mul",
+                reduce_results=False,
+                local_weights=LocalExpertWeights(up, down, tp_group, self.expert_parallel),
+            )
         if self.expert_parallel:
             self.experts.linear_fc1.ep_merge_axis = 2
             self.experts.linear_fc2.ep_merge_axis = 1
@@ -877,10 +886,8 @@ class MoE(nn.Module):
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        if self.use_mindiesd:
-            from vllm_omni.platforms.npu.models.vidu_s3_moe import run_fused_moe
-
-            return run_fused_moe(self, x, weights, indices)
+        if self.runner is not None:
+            return self.runner.forward_routed(x, weights, indices)
         routing = dispatch(indices, self.router.gate.out_features)
         values = self.experts(x, routing)
         output = values.new_empty((x.shape[0], values.shape[1]))
@@ -1296,7 +1303,7 @@ class MoEBlock(ViduS3BackboneBlock):
         tp_group=None,
         quantized: bool = True,
         moe_parallel_mode: str = "tp",
-        use_mindiesd: bool = False,
+        moe_backend: str = "native",
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
@@ -1330,7 +1337,7 @@ class MoEBlock(ViduS3BackboneBlock):
                 tp_group,
                 quantized=quantized,
                 parallel_mode=moe_parallel_mode,
-                use_mindiesd=use_mindiesd,
+                moe_backend=moe_backend,
                 projections=projections.child("x_mlp"),
             )
         self.c_mlp = (

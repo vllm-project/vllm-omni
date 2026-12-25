@@ -124,7 +124,6 @@ class ViduProjections:
     config: QuantizationConfig | None = None
     device: torch.device = torch.device("cpu")
     prefix: str = ""
-    experts_only: bool = False
     _targets: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def _resolve(self, prefix: str) -> QuantizationConfig | None:
@@ -146,7 +145,7 @@ class ViduProjections:
     def linear(
         self, name: str, native: type[nn.Module], inputs: int, outputs: int, *, dtype: torch.dtype | None
     ) -> nn.Module:
-        if self.config is None or self.experts_only:
+        if self.config is None:
             return native(inputs, outputs, bias=False, dtype=dtype)
         prefix = f"{self.prefix}.{name}"
         with torch.device(self.device):

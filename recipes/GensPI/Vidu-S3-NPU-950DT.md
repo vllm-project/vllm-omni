@@ -121,14 +121,18 @@ tensor_parallel_size: 4
 model_config:
   model_variant: avatar-pro
   moe_parallel_mode: tp
-  moe_backend: mindiesd
+  moe_backend: fused
   backbone_precision: bf16
 ```
 
 Use `editing-pro` for Editing. TP keeps all experts on each rank and splits
 their intermediate width four ways. For EP, change `moe_parallel_mode` to
-`ep`. EP always uses MindIE-SD, even when `moe_backend` is omitted. Each
+`ep`. EP defaults to `fused` when `moe_backend` is omitted. Each
 rank loads one quarter of the experts and joins their four FFN shards.
+
+The NPU platform selects the implementation through `additional_config.fused_moe.backend`.
+Keep the default `mindiesd` for these pre-routed weights. A backend without
+support for local weights raises an error before checkpoint loading.
 
 Both MindIE-SD modes select BF16 source weights by default and reject W4A8.
 They reuse Vidu's top-k scores and perform the output reduction once.
@@ -137,10 +141,10 @@ BF16 uses the same MindIE-SD interface on Ascend NPUs. The 910B4 (A2)
 recipe uses native W4A8 experts by default. BF16 on 910B4 still needs
 four-device validation with the full checkpoint. Online MXFP8 requires A5.
 
-With online MXFP8, TP quantizes the same projections as native TP.
-In EP mode, only the experts are quantized.
-Attention and dense projections stay in BF16. Keep FC1 and FC2 at the
-same precision. Both layouts use exact GELU.
+TP and EP use the same online MXFP8 layer selection for attention, dense
+projections and routed experts. Use the prefix overrides above or
+`transformer.ignored_layers` to exclude projections. Keep both expert
+projections at the same precision. Both layouts use exact non-gated GELU.
 
 ## Start the server
 
