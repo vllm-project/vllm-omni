@@ -314,6 +314,8 @@ class NixlConnector(OmniConnectorBase):
                 metadata["sender_host"] = self.host
                 metadata["sender_zmq_port"] = self._zmq_port
             with self._state_lock:
+                if self._closed or getattr(self, "_closing", False):
+                    raise RuntimeError("Cannot put data: NixlConnector is closed")
                 previous = self._pending.get(put_key)
                 if previous is not None and previous.claims:
                     raise RuntimeError(f"Cannot replace claimed NIXL payload {put_key}")
@@ -545,17 +547,19 @@ class NixlConnector(OmniConnectorBase):
                     return
 
     def _close_once(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            pending_ids = list(self._pending)
         # Keep completion ACKs available until the automatic closer drains ownership.
-        for request_id in list(self._pending):
+        for request_id in pending_ids:
             self.cleanup(request_id)
         with self._state_lock:
             if any(pending.claims for pending in self._pending.values()):
                 _RETAINED_PRODUCERS.add(self)
-                self._closed = False
                 self._closing = True
+                self._closed = False
                 if self._close_thread is None:
                     logger.warning("NIXL close deferred: remote READ claims still own source allocations")
                 return
@@ -571,15 +575,17 @@ class NixlConnector(OmniConnectorBase):
                 thread.join(timeout=5.0)
             if thread.is_alive():
                 _RETAINED_PRODUCERS.add(self)
-                self._closed = False
-                self._closing = True
+                with self._state_lock:
+                    self._closing = True
+                    self._closed = False
                 return
             setattr(self, thread_name, None)
         self._reap_deferred_transfers()
         if self._deferred_transfers or self._abandoned_queries:
             _RETAINED_PRODUCERS.add(self)
-            self._closed = False
-            self._closing = True
+            with self._state_lock:
+                self._closing = True
+                self._closed = False
             if self._close_thread is None:
                 logger.warning("NIXL close deferred: local DMA resources retained for automatic cleanup")
             return
