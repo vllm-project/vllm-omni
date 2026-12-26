@@ -150,12 +150,42 @@ def test_video_segmentation_rejects_bad_requests(files, data, message):
     assert message in response.text
 
 
-def test_video_segmentation_is_rejected_for_models_without_support():
+@pytest.mark.parametrize("model", [None, "sam-alias"])
+def test_video_segmentation_is_rejected_for_models_without_support(model):
     engine = FakeVideoSegmentationEngine(model_class_name="QwenImagePipeline")
-    response = _client(engine).post(
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="sam-alias", model_path="sam3"))
+    data = {"prompt": "x"}
+    if model is not None:
+        data["model"] = model
+    response = client.post(
         "/v1/videos/segmentations",
         files={"video": ("clip.mp4", b"x", "video/mp4")},
-        data={"prompt": "x"},
+        data=data,
     )
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert "does not support video segmentation" in response.text
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("model", [None, "auto", "facebook/sam3", "sam-alias", "missing-model"])
+def test_video_segmentation_served_model_names(model):
+    engine = FakeVideoSegmentationEngine()
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="sam-alias", model_path="sam3"))
+    data = {"prompt": "person"}
+    if model is not None:
+        data["model"] = model
+    response = client.post(
+        "/v1/videos/segmentations", files={"video": ("clip.mp4", b"video input", "video/mp4")}, data=data
+    )
+    if model == "missing-model":
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Model mismatch" in response.text
+        assert engine.captured_prompt is None
+    else:
+        assert response.status_code == HTTPStatus.OK, response.text
+        assert response.json()["num_frames"] == 3
+        assert engine.video_bytes == b"video input"
+        assert engine.captured_prompt is not None
+        assert not os.path.exists(engine.captured_prompt["multi_modal_data"]["video"])

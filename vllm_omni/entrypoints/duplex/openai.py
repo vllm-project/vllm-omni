@@ -64,6 +64,8 @@ class OpenAIRealtimeHandler:
         )
 
     async def handle_websocket(self, websocket: WebSocket) -> None:
+        from vllm_omni.entrypoints.openai.app_state import _is_served_model
+
         state = websocket.app.state
         if (
             getattr(state, "diffusion_engine", None) is not None
@@ -77,7 +79,7 @@ class OpenAIRealtimeHandler:
         # Some OpenAI-compatible clients always send ``model=`` even when the
         # caller leaves model selection to this single-model Omni server.
         requested_model = websocket.query_params.get("model")
-        if requested_model and requested_model != model_name:
+        if requested_model and not _is_served_model(websocket, requested_model, model_name):
             await reject_realtime_websocket(websocket, f"Model '{requested_model}' is not available")
             return
 
