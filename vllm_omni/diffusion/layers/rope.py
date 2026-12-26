@@ -3,8 +3,10 @@
 
 import ctypes
 import hashlib
+import hmac
 import json
 import os
+import threading
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
@@ -18,7 +20,37 @@ from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
+_NYTRO_ROTARY_LOCK = threading.Lock()
 _NYTRO_ROTARY_KERNELS: dict[tuple[str, str], object] = {}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_DIGITS for ch in value)
+    )
+
+
+def _resolve_nytro_artifact(base_dir: Path, filename: object) -> Path:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).is_absolute()
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid Nytro artifact filename: {filename!r}")
+    candidate = base_dir / filename
+    if candidate.is_symlink():
+        raise ValueError(f"Nytro artifact must not be a symlink: {filename!r}")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(base_dir) or not resolved.is_file():
+        raise ValueError(f"Nytro artifact escapes kernel directory: {filename!r}")
+    return resolved
 
 
 def _load_nytro_rotary(name: str = "rotary"):
@@ -26,35 +58,53 @@ def _load_nytro_rotary(name: str = "rotary"):
     raw_dir = os.environ.get("VLLM_OMNI_NYTRO_ROTARY_DIR", "").strip()
     if not raw_dir:
         return None
-    key = (raw_dir, name)
-    if key in _NYTRO_ROTARY_KERNELS:
-        return _NYTRO_ROTARY_KERNELS[key]
-    fn = None
-    try:
-        d = Path(raw_dir)
-        manifest = json.loads((d / f"{name}.native-manifest.json").read_text(encoding="utf-8"))
-        for field, filename in (
-            ("pyvir", f"{name}.pyvir"),
-            ("pyrcert", f"{name}.pyrcert"),
-            ("shared_lib", manifest["shared_lib"]),
-        ):
-            if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
-                _NYTRO_ROTARY_KERNELS[key] = None
-                return None
-        lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
-        fn = getattr(lib, f"{name}_{name}_rt")
-        fn.argtypes = [
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_int64),
-        ]
-        fn.restype = ctypes.c_int
-    except Exception:
+    d = Path(raw_dir).resolve()
+    key = (str(d), name)
+    with _NYTRO_ROTARY_LOCK:
+        if key in _NYTRO_ROTARY_KERNELS:
+            return _NYTRO_ROTARY_KERNELS[key]
         fn = None
-    _NYTRO_ROTARY_KERNELS[key] = fn
-    return fn
+        try:
+            manifest_path = _resolve_nytro_artifact(d, f"{name}.native-manifest.json")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Nytro manifest must be a JSON object")
+            if manifest.get("schema") != "nytro.native_lib.v1":
+                raise ValueError(f"Unsupported Nytro manifest schema: {manifest.get('schema')!r}")
+            if manifest.get("module") != name:
+                raise ValueError(
+                    f"Nytro manifest module mismatch: expected {name!r}, got {manifest.get('module')!r}"
+                )
+            shared_lib_name = manifest.get("shared_lib")
+            resolved_paths: dict[str, Path] = {}
+            for field, filename in (
+                ("pyvir", f"{name}.pyvir"),
+                ("pyrcert", f"{name}.pyrcert"),
+                ("shared_lib", shared_lib_name),
+            ):
+                expected_digest = manifest.get(f"{field}_sha256")
+                if not _is_sha256_hex(expected_digest):
+                    raise ValueError(f"Invalid SHA-256 digest for {field}")
+                artifact_path = _resolve_nytro_artifact(d, filename)
+                actual_digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+                if not hmac.compare_digest(actual_digest.lower(), expected_digest.lower()):
+                    raise ValueError(f"SHA-256 mismatch for {filename}")
+                resolved_paths[field] = artifact_path
+            lib = ctypes.CDLL(str(resolved_paths["shared_lib"]))
+            fn = getattr(lib, f"{name}_{name}_rt")
+            fn.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            fn.restype = ctypes.c_int
+        except Exception as exc:
+            logger.warning("Failed to load Nytro rotary kernel %r from %s: %s", name, d, exc)
+            fn = None
+        _NYTRO_ROTARY_KERNELS[key] = fn
+        return fn
 
 
 def rotate_half(x, interleaved=False):
@@ -75,32 +125,39 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     assert ro_dim <= x.shape[-1]
     if (
         x.device.type == "cpu"
+        and cos.device.type == "cpu"
+        and sin.device.type == "cpu"
         and x.dtype == torch.float32
         and cos.dtype == torch.float32
         and sin.dtype == torch.float32
         and not x.requires_grad
+        and not cos.requires_grad
+        and not sin.requires_grad
         and x.dim() == 4
         and cos.dim() == 2
         and sin.dim() == 2
+        and cos.shape == sin.shape
+        and cos.shape[0] == x.shape[1]
         and ro_dim == x.shape[-1]
         and x.is_contiguous()
         and cos.is_contiguous()
         and sin.is_contiguous()
     ):
-        kernel_name = "rotary_interleaved" if interleaved else "rotary"
-        nytro_fn = _load_nytro_rotary(kernel_name)
-        if nytro_fn is not None and x.numel() == 65536 and cos.numel() == 4096 and sin.numel() == 4096:
-            out = torch.empty_like(x)
-            ret = ctypes.c_int64()
-            rc = nytro_fn(
-                x.data_ptr(), x.numel(),
-                cos.data_ptr(), cos.numel(),
-                sin.data_ptr(), sin.numel(),
-                out.data_ptr(), out.numel(),
-                ctypes.byref(ret),
-            )
-            if rc == 0 and ret.value == out.numel():
-                return out
+        if x.shape == (1, 128, 8, 64) and cos.shape == (128, 32) and sin.shape == (128, 32):
+            kernel_name = "rotary_interleaved" if interleaved else "rotary"
+            nytro_fn = _load_nytro_rotary(kernel_name)
+            if nytro_fn is not None:
+                out = torch.empty_like(x)
+                ret = ctypes.c_int64()
+                rc = nytro_fn(
+                    x.data_ptr(), x.numel(),
+                    cos.data_ptr(), cos.numel(),
+                    sin.data_ptr(), sin.numel(),
+                    out.data_ptr(), out.numel(),
+                    ctypes.byref(ret),
+                )
+                if rc == 0 and ret.value == out.numel():
+                    return out
         # Broadcast cos/sin across heads without materializing repeated tables.
         c = cos.unsqueeze(-2)
         s = sin.unsqueeze(-2)
