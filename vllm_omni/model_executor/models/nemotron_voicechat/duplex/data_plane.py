@@ -56,6 +56,8 @@ class _RequestState:
     sentence_finished: bool = False
     quiet_audio_frames: int = 0
     last_voice_frame: int = 0
+    speech_started_frame: int | None = None
+    first_speech_text_frame: int | None = None
     silence_completed: bool = False
     function_response_generation: int = 0
     tool_pending: bool = False
@@ -177,6 +179,23 @@ def _observe_speech_audio(
         else:
             state.quiet_audio_frames = 0
             state.last_voice_frame = frame
+            if state.speech_started_frame is None:
+                state.speech_started_frame = frame
+
+
+def _rendered_speech_frames(state: _RequestState) -> int:
+    """Count codec frames after subtracting only codec warm-up lag.
+
+    Stage 0 and Stage 2 share a cumulative frame timeline. A reply may follow
+    listening PAD frames, so counting from the first audible codec frame would
+    subtract those listening frames as though they were warm-up lag. Pair the
+    first audible codec frame with the first non-PAD text frame and subtract
+    only the lag between those two boundaries.
+    """
+    if state.speech_started_frame is None or state.first_speech_text_frame is None:
+        return 0
+    lag = max(0, state.speech_started_frame - state.first_speech_text_frame)
+    return state.audio_frames - lag
 
 
 class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
@@ -331,6 +350,8 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             for token_id in text_ids[-1:]:
                 state.text_frames += 1
                 state.pad_frames = state.pad_frames + 1 if token_id == ids["pad"] else 0
+                if state.first_speech_text_frame is None and token_id != ids["pad"]:
+                    state.first_speech_text_frame = state.text_frames
                 # Bind suppression to the originating acoustic frame, not to
                 # the session's current call state when the codec catches up.
                 fast_path = _coerce_ints(metadata.get("nvc_function_fast_path"))[-1:]
@@ -339,7 +360,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                 if token_id == ids["eos"]:
                     if state.silence_completed:
                         state.suppressed_audio_frames.add(state.text_frames)
-                    elif state.audio_frames >= state.text_frames:
+                    elif _rendered_speech_frames(state) >= state.text_frames:
                         state.completed_through_frame = state.text_frames
                         self._finish_tool_reply(state, state.text_frames)
                         yield _speech_end_event(request_id)
@@ -428,7 +449,9 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             if wants_audio and audio is not None
             else None
         )
-        end_of_turn = bool(state.pending_speech_end_frames) and state.audio_frames >= state.pending_speech_end_frames[0]
+        end_of_turn = bool(
+            state.pending_speech_end_frames and _rendered_speech_frames(state) >= state.pending_speech_end_frames[0]
+        )
         if end_of_turn:
             state.completed_through_frame = state.pending_speech_end_frames.pop(0)
         elif (
