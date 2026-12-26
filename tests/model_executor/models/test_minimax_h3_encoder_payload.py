@@ -357,6 +357,56 @@ def test_encoder_runs_video_and_audio_components_on_ar_model(offload_vae: bool) 
     assert conditioning.ref_blocks[1]["kind"] == "video_audio"
 
 
+@pytest.mark.parametrize("decoded", [False, True], ids=["transcoded", "decoded"])
+def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos(monkeypatch, decoded) -> None:
+    from concurrent.futures import Future
+
+    import numpy as np
+    from PIL import Image
+
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
+
+    frames = torch.randint(0, 256, (3, 48, 80, 3), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+    frames = frames.numpy()
+    expected = np.stack([np.asarray(Image.fromarray(f).resize((64, 32), Image.Resampling.LANCZOS)) for f in frames])
+    sampled = []
+    monkeypatch.setattr(processing, "resolve_minimax_h3_shape", lambda *_args: (32, 32, 240, 60, 400))
+    item: dict[str, object] = {
+        "prepared_path": None if decoded else "prepared.mp4",
+        "original_path": "reference.mp4",
+        "input_has_audio": False,
+    }
+    requested = []
+    if decoded:
+        future: Future[torch.Tensor] = Future()
+        future.set_result(torch.from_numpy(expected.copy()))
+        item["frames"] = future
+    else:
+        item["resize"] = (64, 32)
+
+        def load(path, *, resize=None):
+            requested.append((path, resize))
+            return np.stack([np.asarray(Image.fromarray(f).resize(resize, Image.Resampling.LANCZOS)) for f in frames])
+
+        monkeypatch.setattr(processing, "load_video_frames", load)
+    monkeypatch.setattr(processing, "prepare_reference_videos", lambda *_args, **_kwargs: [item])
+
+    def sample(*_args, decoded_frames, **_kwargs):
+        sampled.append(decoded_frames)
+        return {"frames": [decoded_frames[0]], "block_timestamps": [[0.0]]}
+
+    monkeypatch.setattr(processing, "sample_reference_video_frames", sample)
+    prepared = processing.prepare_encoder_inputs(
+        {"prompt": "reference", "multi_modal_data": {"video": "reference.mp4"}},
+        OmniDiffusionSamplingParams(extra_args={"task": "ref2va"}),
+    )
+
+    assert np.array_equal(prepared.media.videos[0].numpy(), expected)
+    assert np.array_equal(sampled[0], expected)
+    assert requested == ([] if decoded else [("prepared.mp4", (64, 32))])
+
+
 def test_prepare_encoder_inputs_keeps_reference_audio_budgets_separate(monkeypatch) -> None:
     from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
 

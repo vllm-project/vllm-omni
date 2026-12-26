@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import contextlib
 import hashlib
+import io
 import os
 import shutil
 import subprocess
 import sys
+import types
 
 import numpy as np
 import psutil
@@ -173,6 +175,10 @@ def _job(source, *, frame_count=FRAMES, start=0.0, duration=5.0, workers=3, stre
     )
 
 
+def _lanczos(frames, size) -> np.ndarray:
+    return np.stack([np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.LANCZOS)) for frame in frames])
+
+
 def _probe(source, start=0.0, duration=None) -> tuple[float, int]:
     meta = reference_video._probe_video(source)
     return duration or float(meta["duration"]) - start, meta["stream_count"]
@@ -273,6 +279,182 @@ def test_prepare_reference_videos_splits_workers_and_matches_transcode(sources, 
     with pytest.raises(ValueError, match="no prepared video"):
         reference_video.serialize_prepared_reference_videos(direct, str(tmp_path))
     assert _ffmpeg_children() == []
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3])
+def test_tiered_reference_videos_resize_each_frame_as_it_is_decoded(sources, tmp_path, workers):
+    tier = (480, 832 * 480)
+    size = reference_video._reference_video_shape(384, 256, tier)
+    source = sources["s30_audio"]
+    prepared = reference_video.prepare_reference_videos(
+        [source], target_frame_count=FRAMES, workdir=str(tmp_path), frame_workers=workers, tier=tier
+    )
+    item = prepared[0]
+    assert "resize" not in item and (item["width"], item["height"]) == size != (384, 256)
+    resized = item.pop("frames").result()
+    duration, stream_count = _probe(source)
+    full = reference_video.ReferenceVideoFrames(
+        source,
+        width=384,
+        height=256,
+        frame_count=FRAMES,
+        start_time_seconds=0.0,
+        duration_seconds=duration,
+        workers=workers,
+        stream_count=stream_count,
+    ).result()
+    assert tuple(resized.shape) == (FRAMES, size[1], size[0], 3)
+    assert torch.equal(resized, torch.from_numpy(_lanczos(full.numpy(), size)))
+
+
+def test_a_tiered_reference_video_keeps_its_resize_through_the_one_process_retry(sources, frame_jobs):
+    duration, stream_count = _probe(sources["size_change"])
+    options = {
+        "width": WIDTH,
+        "height": HEIGHT,
+        "frame_count": FRAMES,
+        "start_time_seconds": 0.0,
+        "duration_seconds": duration,
+        "stream_count": stream_count,
+    }
+    full = reference_video.ReferenceVideoFrames(sources["size_change"], workers=1, **options).result()
+    frame_jobs.clear()
+    resized = reference_video.ReferenceVideoFrames(
+        sources["size_change"], workers=3, resize=(64, 48), **options
+    ).result()
+    assert [job.workers for job in frame_jobs] == [3, 1]
+    assert torch.equal(resized, torch.from_numpy(_lanczos(full.numpy(), (64, 48))))
+    _assert_reaped(*frame_jobs)
+
+
+def test_tiered_reference_videos_without_direct_decoding_resize_the_transcoded_clip(
+    sources, tmp_path, monkeypatch, frame_jobs
+):
+    tier = (480, 832 * 480)
+    size = reference_video._reference_video_shape(384, 256, tier)
+    monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: False)
+    (item,) = reference_video.prepare_reference_videos(
+        [sources["s30_audio"]], target_frame_count=FRAMES, workdir=str(tmp_path), frame_workers=2, tier=tier
+    )
+    assert item["resize"] == size and frame_jobs == []
+    frames = reference_video.load_video_frames(item["prepared_path"], resize=item["resize"])
+    assert frames.shape == (FRAMES, size[1], size[0], 3)
+    assert np.array_equal(frames, _lanczos(reference_video.load_video_frames(item["prepared_path"]), size))
+
+
+def test_prepared_reference_videos_resize_each_frame_like_a_full_decode(sources, tmp_path, legacy_decoder):
+    prepared = _transcode(sources["s30_audio"], tmp_path)
+    size = (64, 48)
+    full = reference_video.load_video_frames(prepared)
+    resized = reference_video.load_video_frames(prepared, resize=size)
+    assert resized.shape == (len(full), 48, 64, 3) and np.array_equal(resized, _lanczos(full, size))
+
+
+def test_a_resized_load_never_decodes_the_whole_clip_at_once(sources, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "decord", None)
+    prepared = _transcode(sources["s30_audio"], tmp_path)
+    monkeypatch.setattr(reference_video, "_decode_video_frames_ffmpeg", lambda *_args, **_kwargs: pytest.fail("whole"))
+    assert reference_video.load_video_frames(prepared, resize=(64, 48)).shape == (FRAMES, 48, 64, 3)
+
+
+def test_a_resized_decord_load_reads_at_most_four_frames_at_a_time(monkeypatch):
+    frames = np.random.default_rng(0).integers(0, 256, (10, 6, 8, 3), dtype=np.uint8)
+    batches = []
+
+    class Reader:
+        def __init__(self, path):
+            pass
+
+        def __len__(self):
+            return len(frames)
+
+        def get_batch(self, indices):
+            batches.append(list(indices))
+            return frames[indices]
+
+    decord = types.ModuleType("decord")
+    setattr(decord, "VideoReader", Reader)
+    monkeypatch.setitem(sys.modules, "decord", decord)
+    resized = reference_video.load_video_frames("clip.mp4", resize=(4, 3))
+    assert batches == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
+    assert np.array_equal(resized, _lanczos(frames, (4, 3)))
+
+
+def test_a_resized_ffmpeg_decode_refuses_a_short_stream(monkeypatch):
+    class Process:
+        def __init__(self, command, **kwargs):
+            self.stdout, self.returncode = io.BytesIO(bytes(4 * 2 * 3 + 5)), None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.returncode = 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(reference_video.subprocess, "Popen", Process)
+    with pytest.raises(OmniClientError, match="decoded 29 bytes from clip.mp4, expected 48"):
+        reference_video._decode_resized_video_frames_ffmpeg("clip.mp4", frame_count=2, width=4, height=2, size=(2, 1))
+
+
+def test_a_tiered_fallback_bounds_the_source_size_encode(monkeypatch, tmp_path, frame_jobs):
+    large = {**META, "width": 5760, "height": 5760, "duration": 15.0, "frame_count": 360}
+    commands = []
+    monkeypatch.setattr(reference_video, "_probe_video", lambda path: large)
+    monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: False)
+    monkeypatch.setattr(reference_video.subprocess, "run", lambda command, **kwargs: commands.append(command))
+    for index, tier in enumerate([(480, 832 * 480), None]):
+        reference_video.prepare_reference_videos(
+            ["large.mp4"], target_frame_count=345, workdir=str(tmp_path / str(index)), frame_workers=8, tier=tier
+        )
+    tiered, untiered = commands
+    assert "scale=5760:5760:flags=lanczos" in tiered[tiered.index("-vf") + 1]
+    assert tiered[tiered.index("-threads") + 1] == "8" and "-threads" not in untiered
+    assert tiered[tiered.index("-tune") + 1] == "zerolatency" and "-tune" not in untiered
+    assert frame_jobs == []
+
+
+class _SilentProcess:
+    def __init__(self, command, **kwargs):
+        self.args, self.returncode = command, None
+        self.stdout = io.BytesIO()
+        self.stderr = io.BytesIO() if kwargs.get("stderr") is not None else None
+
+    def kill(self):
+        pass
+
+    def wait(self):
+        self.returncode = 0
+        return 0
+
+
+def test_tiered_reference_frames_are_allocated_at_the_resized_shape(monkeypatch, tmp_path, frame_jobs):
+    tier = (480, 832 * 480)
+    large = {**META, "width": 5760, "height": 5760, "duration": 15.0, "frame_count": 360}
+    monkeypatch.setattr(reference_video, "_probe_video", lambda path: large)
+    monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: True)
+    monkeypatch.setattr(reference_video.subprocess, "Popen", _SilentProcess)
+    prepared = reference_video.prepare_reference_videos(
+        ["large.mp4"], target_frame_count=345, workdir=str(tmp_path), frame_workers=8, tier=tier
+    )
+    width, height = prepared[0]["width"], prepared[0]["height"]
+    assert (width, height) == reference_video._reference_video_shape(5760, 5760, tier)
+    assert [tuple(job._frames.shape) for job in frame_jobs] == [(345, height, width, 3)]
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_a_short_reference_video_takes_only_its_own_frames(monkeypatch, tmp_path, frame_jobs, workers):
+    monkeypatch.setattr(reference_video, "_probe_video", lambda path: {**META, "duration": 2.0, "frame_count": 48})
+    monkeypatch.setattr(reference_video, "direct_reference_decode_supported", lambda: True)
+    monkeypatch.setattr(reference_video.subprocess, "Popen", _SilentProcess)
+    reference_video.prepare_reference_videos(
+        ["short.mp4"], target_frame_count=362, workdir=str(tmp_path), frame_workers=workers
+    )
+    (job,) = frame_jobs
+    assert job._frames.shape[0] == 48
+    assert sum(int(p.args[p.args.index("-frames:v") + 1]) for p in job._processes) == 48
 
 
 def test_prepare_reference_videos_validates_every_video_before_decoding(monkeypatch, tmp_path, frame_jobs):
@@ -419,6 +601,7 @@ def test_single_process_command_is_the_transcode_with_raw_output(monkeypatch, tm
         with pytest.raises(OSError, match="not started"):
             _job("in.mp4", start=0.37, duration=4.52, workers=workers)
     expected = [arg for arg in transcodes[0][: transcodes[0].index("-metadata:s:v:0")] if arg != "-y"]
+    expected[expected.index("-frames:v") + 1] = "109"
     assert direct[0] == ([*expected, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], None)
     split, split_stderr = direct[1]
     assert " ".join(split[:7]) == "ffmpeg -nostdin -loglevel level+verbose -filter_threads 1 -ss"

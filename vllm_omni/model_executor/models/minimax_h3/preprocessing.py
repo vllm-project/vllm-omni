@@ -141,15 +141,21 @@ def resolve_minimax_h3_reference_image_shape(
     *,
     max_area: int | None = None,
     reference_resize_mode: str | None = None,
+    short_edge: int = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
 ) -> tuple[int, int]:
     """Preserve input size by default, then align both axes to 32 pixels.
 
-    ``max`` caps the short edge at 2048 without upscaling. ``diffusers``
-    scales the short edge to 2048 even for smaller references.
+    ``max`` caps the short edge at ``short_edge`` (default
+    ``MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE``, 2048) without upscaling;
+    ``diffusers`` scales the short edge to ``short_edge`` even for smaller
+    references.
 
     ``max_area`` scales the reference down, keeping its aspect ratio, so its
     pixel area does not exceed the output canvas. Timeline-guided requests use
     it because their references ride through every step next to the guides.
+
+    Raises ``OmniClientError`` for an aspect ratio outside [0.4, 2.5], an edge
+    outside [256, 5760] or an unknown ``reference_resize_mode``.
     """
     width, height = image.size
     ratio = width / height
@@ -161,7 +167,7 @@ def resolve_minimax_h3_reference_image_shape(
     if reference_resize_mode is not None:
         if reference_resize_mode not in ("max", "diffusers"):
             raise OmniClientError("MiniMax H3 reference_resize_mode must be 'max' or 'diffusers'")
-        scale = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
+        scale = short_edge / min(width, height)
         if reference_resize_mode == "max":
             scale = min(1.0, scale)
     if max_area is not None:

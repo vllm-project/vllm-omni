@@ -9,7 +9,7 @@ import torch
 
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
-from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows
+from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows, _PreparedEvaluation
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.sampler import SamplingState
 
@@ -154,7 +154,8 @@ def test_sampler_adapter_row_updates_do_not_synchronize() -> None:
         adapter.write_back(SamplingState(targets, ((1.0, 0.0), (1.0, 0.0))))
     finally:
         torch.cuda.set_sync_debug_mode("default")
-    denoised = adapter.to_denoised((rows, [(row, None) for row in rows], (0.3, 0.4), None), velocities)
+    prepared = _PreparedEvaluation(rows, [(row, None) for row in rows], (0.3, 0.4), (0.3, 0.4), (0.7, 0.6))
+    denoised = adapter.to_denoised(prepared, velocities)
     assert all(torch.equal(a, b) for a, b in zip(rows, expected_rows, strict=True))
     for row, mask, v, t, x0 in zip(rows, adapter.masks, velocities, (0.3, 0.4), denoised, strict=True):
         assert torch.equal(x0, minimax_h3_rf_v_to_x0(row[mask], v.float()[mask], row.new_tensor(t)))
