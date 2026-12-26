@@ -265,6 +265,44 @@ python text_to_image.py --model <your-model> --quantization fp8 --ignored-layers
 vllm serve <your-model> --omni --quantization fp8
 ```
 
+### Wan 2.2 self-attention with BF16 V (experimental)
+
+Use an ordinary BF16 Wan2.2-TI2V-5B Diffusers checkpoint and a CUDA GPU
+with native FP8 W8A8 support. In selected blocks, a single FP8 projection
+computes Q and K. A second GEMM uses the original BF16 hidden states, V
+weights and bias. Each forward runs only the selected path.
+
+For a paired experiment, restrict quantization to the self-attention QKV
+projections in both runs.
+
+```python
+from vllm_omni import Omni
+
+policy = {
+    "method": "fp8",
+    "ignored_layers": ["blocks.*.attn1.to_out", "blocks.*.attn2.*", "blocks.*.ffn.*"],
+    "wan_bf16_v_blocks": "all",
+}
+omni = Omni(
+    model="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    dtype="bfloat16",
+    quantization_config={"transformer": policy},
+)
+```
+
+Use a zero-based list such as `[0, 7]` to select individual blocks. Omit
+`wan_bf16_v_blocks` or set it to `[]` for the fused FP8 QKV control. Reload
+the model for each policy and use the same prompts, seeds, resolution,
+frame count and sampling settings. For a BF16 reference, omit the entire
+`quantization_config`. Removing V from the shared FP8 weight scale can
+also change Q and K, so compare their errors when interpreting V sensitivity.
+
+Keep selected `blocks.N.attn1.to_qkv` projections out of `ignored_layers`.
+The mixed path excludes serialized FP8 checkpoints, weight-only Marlin,
+`online_block_size` and `VLLM_BATCH_INVARIANT=1`. LoRA adapters have not
+been validated with this layout. Cross-attention, the attention kernel and
+KV-cache precision are unchanged by this option.
+
 ### Distributed layerwise offload
 
 Per-tensor online FP8 linears can be combined with DLO's default AllGather path:
@@ -293,6 +331,7 @@ weight and scale sharding contracts are qualified.
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | - | Quantization method (`"fp8"`) |
 | `ignored_layers` | list[str] | `[]` | Layer name patterns to keep in BF16 |
+| `wan_bf16_v_blocks` | list[int] \| `"all"` | `[]` | Wan self-attention blocks that keep V in BF16 and project Q/K in FP8 |
 | `activation_scheme` | str | `"dynamic"` | `"dynamic"` selects online activation scaling, or `"static"` when scales are available |
 | `weight_block_size` | list[int] \| None | `None` | Block size for block-wise weight quantization |
 | `online_block_size` | int \| None | `None` | ROCm-only online weight/activation group size (`32`, `64`, or `128`); see [Online FP8 Block Scaling](rocm_online_fp8.md) |

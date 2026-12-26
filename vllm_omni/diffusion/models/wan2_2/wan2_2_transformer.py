@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from diffusers.models.attention import FeedForward
 from diffusers.models.embeddings import PixArtAlphaTextProjection, TimestepEmbedding, Timesteps
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
+from vllm import envs
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -19,8 +20,15 @@ from vllm.distributed import (
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv3dLayer
-from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase, QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerTensorOnlineLinearMethod
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import (
@@ -387,18 +395,38 @@ class WanSelfAttention(nn.Module):
         self.head_dim = head_dim
         self.inner_dim = num_heads * head_dim
 
-        # Fused QKV projection using vLLM's optimized layer
-        self.to_qkv = QKVParallelLinear(
-            hidden_size=dim,
-            head_size=head_dim,
-            total_num_heads=num_heads,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_qkv" if prefix else "to_qkv",
-        )
-
-        self.num_heads = self.to_qkv.num_heads
-        self.num_kv_heads = self.to_qkv.num_kv_heads
+        qkv_prefix = f"{prefix}.to_qkv" if prefix else "to_qkv"
+        selected = getattr(quant_config, "wan_bf16_v_blocks", ())
+        self.bf16_v = selected == "all" or any(prefix == f"blocks.{i}.attn1" for i in selected)
+        if self.bf16_v:
+            tp_size = get_tensor_model_parallel_world_size()
+            if num_heads % tp_size:
+                raise ValueError("Wan attention heads must be divisible by tensor parallel size")
+            if torch.get_default_dtype() != torch.bfloat16:
+                raise ValueError("wan_bf16_v_blocks requires BF16 model dtype")
+            self.num_heads = self.num_kv_heads = num_heads // tp_size
+            # Match the original packed prefix, including ignored_layers and its shard checks.
+            self.to_qk = MergedColumnParallelLinear(
+                dim, [self.inner_dim, self.inner_dim], quant_config=quant_config, prefix=qkv_prefix, return_bias=False
+            )
+            method = self.to_qk.quant_method
+            if not isinstance(method, Fp8PerTensorOnlineLinearMethod) or method.use_marlin or envs.VLLM_BATCH_INVARIANT:
+                raise ValueError(
+                    f"wan_bf16_v_blocks requires online FP8 W8A8 for {qkv_prefix}. "
+                    "Check ignored_layers, FP8 hardware support and VLLM_BATCH_INVARIANT."
+                )
+            self.to_v = ColumnParallelLinear(dim, self.inner_dim, prefix=f"{prefix}.to_v", return_bias=False)
+        else:
+            self.to_qkv = QKVParallelLinear(
+                hidden_size=dim,
+                head_size=head_dim,
+                total_num_heads=num_heads,
+                bias=True,
+                quant_config=quant_config,
+                prefix=qkv_prefix,
+            )
+            self.num_heads = self.to_qkv.num_heads
+            self.num_kv_heads = self.to_qkv.num_kv_heads
         self.tp_inner_dim = self.num_heads * head_dim
 
         # QK normalization using vLLM's RMSNorm
@@ -457,18 +485,26 @@ class WanSelfAttention(nn.Module):
             # under a VSA baseline ignores the gate in its metadata and needs no check.
             self.attn.add_schedule_candidate_check(_reject_vsa_candidate_without_gate)
 
+    def _project_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.bf16_v:
+            if hidden_states.dtype != torch.bfloat16:
+                raise ValueError("wan_bf16_v_blocks requires BF16 hidden states")
+            query, key = self.to_qk(hidden_states).chunk(2, dim=-1)
+            value = self.to_v(hidden_states)
+        else:
+            qkv, _ = self.to_qkv(hidden_states)
+            q_size = self.num_heads * self.head_dim
+            kv_size = self.num_kv_heads * self.head_dim
+            query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        return query, key, value
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        # Fused QKV projection
-        qkv, _ = self.to_qkv(hidden_states)
-
-        q_size = self.num_heads * self.head_dim
-        kv_size = self.num_kv_heads * self.head_dim
-        query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        query, key, value = self._project_qkv(hidden_states)
 
         # Apply QK normalization
         query = self.norm_q(query)
@@ -1000,6 +1036,9 @@ class WanTransformer3DModel(nn.Module):
         # Bind it here so ignored_layers on to_q/to_k/to_v also cover the fused to_qkv.
         if quant_config is not None:
             configure_quant_config(quant_config, type(self))
+            requested = getattr(quant_config, "wan_bf16_v_blocks", ())
+            if requested != "all" and any(i >= num_layers for i in requested):
+                raise ValueError(f"wan_bf16_v_blocks must be below num_layers={num_layers}, got {requested}")
 
         # 3. Transformer blocks — partitioned across PP stages.
         def _make_block(prefix: str) -> WanTransformerBlock:
@@ -1259,7 +1298,7 @@ class WanTransformer3DModel(nn.Module):
         separate Q/K/V projections to fused QKV projections for self-attention.
 
         Diffusers weight names:
-        - blocks.N.attn1.to_q/to_k/to_v -> fused to blocks.N.attn1.to_qkv (self-attention)
+        - blocks.N.attn1.to_q/to_k/to_v -> to_qkv or to_qk and to_v (self-attention)
         - blocks.N.attn2.to_q/to_k/to_v -> kept separate (cross-attention)
         - blocks.N.attn1.norm_q/norm_k -> QK normalization for self-attention
 
@@ -1277,8 +1316,12 @@ class WanTransformer3DModel(nn.Module):
             (".attn1.to_qkv", ".attn1.to_k", "k"),
             (".attn1.to_qkv", ".attn1.to_v", "v"),
         ]
-        # Expose packed shard mappings for LoRA handling of fused projections.
-        self.stacked_params_mapping = stacked_params_mapping
+        # MergedColumnParallelLinear shards Q and K separately before packing
+        # each rank's rows. An unmerged V uses the ordinary column loader below.
+        qk_params_mapping = [
+            (".attn1.to_qk", ".attn1.to_q", 0),
+            (".attn1.to_qk", ".attn1.to_k", 1),
+        ]
 
         # Remap scale_shift_table to new module location
         weight_name_remapping = {
@@ -1286,11 +1329,17 @@ class WanTransformer3DModel(nn.Module):
         }
 
         params_dict = dict(self.named_parameters())
-        single_scale_prefixes = {
-            name
-            for name, module in self.named_modules()
-            if isinstance(getattr(module, "quant_method", None), NPUMxfp4LinearMethod)
-        }
+        single_scale_prefixes = set()
+        bf16_v_layers = set()
+        for name, module in self.named_modules():
+            if isinstance(getattr(module, "quant_method", None), NPUMxfp4LinearMethod):
+                single_scale_prefixes.add(name)
+            if isinstance(module, WanSelfAttention) and module.bf16_v:
+                bf16_v_layers.add(name)
+        # Expose both packed layouts when selected and unselected blocks coexist.
+        self.stacked_params_mapping = (
+            [*stacked_params_mapping, *qk_params_mapping] if bf16_v_layers else stacked_params_mapping
+        )
 
         def reject_dualscale_tensor(name: str) -> None:
             if name.endswith(".weight_dual_scale") and name.rsplit(".", 1)[0] in single_scale_prefixes:
@@ -1300,7 +1349,7 @@ class WanTransformer3DModel(nn.Module):
                 )
 
         loaded_params: set[str] = set()
-        loaded_qkv_shards: dict[str, set[str]] = {}
+        loaded_qkv_shards: dict[str, set[str | int]] = {}
         qkv_smooth_scales: dict[str, torch.Tensor] = {}
 
         for name, loaded_weight in weights:
@@ -1311,7 +1360,9 @@ class WanTransformer3DModel(nn.Module):
             # Handle QKV fusion for weight tensors (separate to_q/k/v → fused to_qkv).
             # Pre-fused to_qkv tensors (from offline MXFP8 merged checkpoint) fall
             # through to the else branch and are loaded directly.
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            split_v = bool(bf16_v_layers) and original_name.rsplit(".", 2)[0] in bf16_v_layers
+            mapping = qk_params_mapping if split_v else stacked_params_mapping
+            for param_name, weight_name, shard_id in mapping:
                 if f"{weight_name}." not in original_name:
                     continue
                 lookup_name = original_name.replace(f"{weight_name}.", f"{param_name}.", 1)
@@ -1336,7 +1387,7 @@ class WanTransformer3DModel(nn.Module):
                 else:
                     shards = loaded_qkv_shards.setdefault(lookup_name, set())
                     shards.add(shard_id)
-                    if shards == {"q", "k", "v"}:
+                    if shards == ({0, 1} if split_v else {"q", "k", "v"}):
                         loaded_params.add(lookup_name)
                 break
             else:

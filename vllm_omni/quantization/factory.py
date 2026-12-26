@@ -96,6 +96,8 @@ def _get_quantization_config(method: str) -> type[QuantizationConfig]:
 
 
 def _build_fp8(**kw: Any) -> QuantizationConfig:
+    if kw.get("wan_bf16_v_blocks") and (kw.get("is_checkpoint_fp8_serialized") or kw.get("weight_scheme")):
+        raise ValueError("wan_bf16_v_blocks requires an ordinary BF16 checkpoint")
     if kw.get("online_block_size") is not None:
         if kw.get("weight_scheme") is not None:
             raise ValueError("online_block_size requires ordinary BF16/FP16 checkpoint weights")
@@ -641,6 +643,10 @@ def resolve_quant_config_from_disk(
         qc_kwargs["require_smooth_scale"] = quant_config.require_smooth_scale or disk_requires_smooth
 
     disk_marks_serialized = _disk_marks_serialized(qc_kwargs, quant_config)
+    if active_method == "fp8" and getattr(quant_config, "wan_bf16_v_blocks", None):
+        if disk_marks_serialized or qc_kwargs.get("weight_scheme"):
+            raise ValueError("wan_bf16_v_blocks requires an ordinary BF16 checkpoint")
+        qc_kwargs["wan_bf16_v_blocks"] = quant_config.wan_bf16_v_blocks
     if (
         not disk_marks_serialized
         and qc_kwargs.get("weight_block_size") is None
