@@ -1733,6 +1733,11 @@ class OpenAIFullDuplexConnection:
                 except Exception:
                     logger.debug("Error closing generator for %s", active.request_id, exc_info=True)
 
+        # Generation is over; everything below only *sends* the closing
+        # events. Mark the response as closing so a response.cancel that
+        # lands in this window does not cancel the task and drop the
+        # finished item from the conversation (#12880).
+        active.closing = True
         if self._response_cancel_event.is_set():
             cancelled = True
 
@@ -2020,6 +2025,12 @@ class OpenAIFullDuplexConnection:
                 RESPONSE_CANCEL_NOT_ACTIVE,
                 event_id=event.event_id,
             )
+            return
+        if active.closing:
+            # Generation already finished and only the closing events are
+            # being sent (#12880): cancelling now would tear the finished
+            # item out of the conversation. Let the closing events finish;
+            # response.done (with the full output) follows momentarily.
             return
         await self._cancel_active_response()
 

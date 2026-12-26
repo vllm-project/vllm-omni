@@ -2007,3 +2007,181 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
+    """#12880: a cancel landing while the closing events are still being sent
+    must not tear the finished item out of the conversation.
+
+    A websocket whose send blocks on the first closing event simulates the
+    slow-client window; the cancel handler sees the response as closing and
+    lets the remaining events finish, so response.done carries the full
+    output and the item stays in the session.
+    """
+
+    class _SlowCloseWebSocket(_FakeWebSocket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "response.output_text.done":
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _SlowCloseWebSocket()
+    connection = _make_run_connection(websocket)
+    connection._response_task = asyncio.create_task(
+        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
+    )
+
+    # Let generation finish and the closing events reach the blocking send.
+    await asyncio.sleep(0.2)
+    active = connection.session.active_response
+    assert active is not None and active.closing, "response should be in its closing phase"
+
+    # The cancel lands while the closing events are still being sent.
+    await connection._handle_response_cancel(
+        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+    )
+
+    # The closing events complete: response.done carries the full output...
+    websocket.gate.set()
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["completed"]
+    assert done[0]["response"]["output"], done[0]["response"]
+    # ...and the finished item stays in the conversation.
+    assert [
+        getattr(item, "id", None) for item in connection.session.items if getattr(item, "id", None) == active.item_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_during_generation_still_cancels() -> None:
+    """Control: a cancel while generation is still running keeps today's semantics."""
+    started = asyncio.Event()
+
+    async def generate(**kwargs):
+        started.set()
+        await asyncio.Event().wait()  # stays in the generation loop
+        yield _text_output("never", [1])
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+        reasoning_effort=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(started.wait(), timeout=30.0)
+    assert not active.closing
+
+    await connection._handle_response_cancel(
+        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+    )
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["cancelled"]
+    # A mid-generation cancel keeps the (empty) item in the conversation.
+    assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+
+
+@pytest.mark.asyncio
+async def test_item_create_rejects_undecodable_image_up_front() -> None:
+    """#13006: a bad input_image is rejected at item.create and never enters
+    the conversation, so later requests are not poisoned."""
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    bad_png = "data:image/png;base64," + base64.b64encode(b"not an image").decode("ascii")
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": bad_png}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    errors = [event for event in events if event["type"] == "error"]
+    assert errors and errors[0]["error"]["type"] == "invalid_request_error"
+    assert "decoded" in errors[0]["error"]["message"]
+    # The rejected item never entered the conversation.
+    assert connection.session.items == []
+
+
+@pytest.mark.asyncio
+async def test_item_create_accepts_decodable_image() -> None:
+    """Control: a valid 1x1 PNG passes the up-front probe."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1, 1), color="red").save(buf, format="PNG")
+    good_png = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": good_png}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    assert [event["type"] for event in events if event["type"] == "conversation.item.added"]
+    assert len(connection.session.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_item_create_rejects_unsupported_image_scheme() -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": "ftp://example.com/img.png"}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    errors = [event for event in events if event["type"] == "error"]
+    assert errors and errors[0]["error"]["type"] == "invalid_request_error"
+    assert connection.session.items == []
