@@ -463,8 +463,9 @@ def init_distributed_environment(
             world_size=world_size,
             rank=rank,
         )
-        device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
-        current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
+        if current_omni_platform.device_type != "cpu":
+            device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
+            current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
     # set the local rank
     # local_rank is not available in torch ProcessGroup,
     # see https://github.com/pytorch/pytorch/issues/122816

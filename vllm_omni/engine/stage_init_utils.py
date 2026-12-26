@@ -52,7 +52,7 @@ from vllm_omni.config.omni_config import (
     BaseVllmOmniStageConfig,
     VllmOmniDiffusionStageConfig,
 )
-from vllm_omni.config.stage_config import StageType
+from vllm_omni.config.stage_config import DiffusionStageRole, StageType, resolve_diffusion_stage_role
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.distributed.omni_connectors.utils.config import (
@@ -418,6 +418,30 @@ def _get_attr_or_item(obj: Any, key: str, default: Any = None) -> Any:
     if hasattr(obj, "get"):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def is_cpu_runtime_devices(runtime_cfg: Any) -> bool:
+    devices = _get_attr_or_item(runtime_cfg, "devices", None)
+    return isinstance(devices, str) and devices.strip().lower() == "cpu"
+
+
+def is_cpu_diffusion_encode_replica(replica: ReplicaInitPlan) -> bool:
+    metadata = replica.metadata
+    if getattr(metadata, "stage_type", None) != "diffusion":
+        return False
+    if not is_cpu_runtime_devices(getattr(metadata, "runtime_cfg", None)):
+        return False
+    stage_cfg = replica.stage_cfg
+    engine_args = getattr(stage_cfg, "engine_args", None)
+    stage_role = getattr(stage_cfg, "stage_role", None)
+    if stage_role is None and engine_args is not None:
+        stage_role = _get_attr_or_item(engine_args, "stage_role", None)
+    model_stage = getattr(metadata, "model_stage", None)
+    if model_stage is None:
+        model_stage = getattr(stage_cfg, "model_stage", None)
+    if model_stage is None and engine_args is not None:
+        model_stage = _get_attr_or_item(engine_args, "model_stage", None)
+    return resolve_diffusion_stage_role(stage_role, model_stage) == DiffusionStageRole.ENCODE
 
 
 def _tp_size_for_stage(stage_configs: Sequence[Any], stage_id: Any) -> int | None:
@@ -903,6 +927,11 @@ def split_devices_for_replicas(
         return [devices_str]
 
     device_list = [d.strip() for d in devices_str.split(",") if d.strip()]
+    if any(d.lower() == "cpu" for d in device_list):
+        raise ValueError(
+            f"Stage {stage_id}: CPU execution does not support multiple local replicas "
+            f"(got num_replicas={num_replicas} with devices={devices_str!r})."
+        )
 
     if len(device_list) == num_replicas * devices_per_replica:
         return [
@@ -2186,6 +2215,43 @@ def build_diffusion_config(
         include_engine_adapter_metadata=True,
     )
     od_config = OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
+    runtime_cfg = getattr(metadata, "runtime_cfg", None)
+
+    if is_cpu_runtime_devices(runtime_cfg):
+        stage_role = resolve_diffusion_stage_role(
+            od_config.stage_role,
+            getattr(od_config, "model_stage", None),
+        )
+        if stage_role != DiffusionStageRole.ENCODE:
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which is currently supported only for "
+                f"diffusion encode stages; got stage_role={stage_role.value!r}"
+            )
+        if od_config.parallel_config.world_size != 1:
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which currently requires world_size=1; "
+                f"got {od_config.parallel_config.world_size}"
+            )
+        if od_config.distributed_executor_backend is None:
+            od_config.distributed_executor_backend = "mp"
+        elif od_config.distributed_executor_backend != "mp":
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which only supports "
+                f"distributed_executor_backend='mp'; got {od_config.distributed_executor_backend!r}"
+            )
+        if getattr(od_config, "enable_sleep_mode", False):
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which does not support enable_sleep_mode=True"
+            )
+        from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
+
+        diffusion_kv_mode = getattr(od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
+        if is_scheduler_paged_kv_mode(diffusion_kv_mode):
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which does not support paged diffusion KV cache "
+                f"(diffusion_kv_mode={diffusion_kv_mode!r})"
+            )
+        od_config.execution_device = "cpu"
 
     for dimension in ("height", "width"):
         value = getattr(metadata.default_sampling_params, dimension, None)
@@ -2193,10 +2259,16 @@ def build_diffusion_config(
             od_config.additional_config.setdefault(f"diffusion_kv_profile_{dimension}", value)
 
     if od_config.distributed_executor_backend == "ray":
-        runtime_env = _to_dict(_get_attr_or_item(metadata.runtime_cfg, "env", {}) or {})
+        runtime_env = _to_dict(_get_attr_or_item(runtime_cfg, "env", {}) or {})
         od_config.ray_worker_env = {str(key): str(value) for key, value in runtime_env.items()}
 
     num_devices_per_stage = od_config.parallel_config.world_size
+    if od_config.execution_device == "cpu":
+        od_config.num_gpus = num_devices_per_stage
+        if metadata.cfg_kv_collect_func is not None:
+            od_config.cfg_kv_collect_func = metadata.cfg_kv_collect_func
+        return od_config
+
     device_control_env = current_omni_platform.device_control_env_var
     visible_devices_str = os.environ.get(device_control_env) if device_control_env else None
     physical_devices: list[str | int]

@@ -1,0 +1,43 @@
+pipeline: wan2_2_eg
+async_chunk: false
+
+trust_remote_code: true
+distributed_executor_backend: "mp"
+
+connectors:
+  wan_encode_connector:
+    name: NixlConnector
+    extra:
+      host: "auto"
+      zmq_port: 50091
+      backends: ["UCX"]
+      lease_seconds: 300
+      transfer_timeout_s: 300
+
+stages:
+  - stage_id: 0
+    devices: "cpu"
+    num_replicas: 1
+    max_num_seqs: 1
+    enforce_eager: true
+    tensor_parallel_size: 1
+    output_connectors:
+      to_stage_1: wan_encode_connector
+    default_sampling_params:
+      seed: 42
+
+  - stage_id: 1
+    devices: "0,1,2,3"
+    num_replicas: 2
+    max_num_seqs: 1
+    enforce_eager: true
+    tensor_parallel_size: 4
+    boundary_ratio: 0.875
+    flow_shift: 5.0
+    vae_use_slicing: true
+    vae_use_tiling: true
+    vae_fast_path: "off"
+    input_connectors:
+      from_stage_0: wan_encode_connector
+    default_sampling_params:
+      seed: 42

@@ -1047,6 +1047,8 @@ class OmniDiffusionConfig:
     # Model and path configuration (for convenience)
     stage_id: int = 0
 
+    execution_device: str | None = field(default=None, init=False, repr=False)
+
     model: str | None = None
 
     model_class_name: str | None = None
