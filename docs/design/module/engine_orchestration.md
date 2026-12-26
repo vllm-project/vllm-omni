@@ -207,7 +207,7 @@ so an unread entry can affect later requests. Examples:
   becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
   and a value of 0 or less turns the cleanup off.
 
-[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks releasing unread entries on these connectors.
+[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the NIXL case.
 
 The source reply is complete at this point, as it is for a text-only request.
 If a stop string ended it at the first token and the engine finishes or fails it in
@@ -308,7 +308,7 @@ entry, or the full payload if the engine finished first.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
 request is released. Other connectors don't get that release, as for a
 [source reply with no next-stage input](#source-reply-with-no-next-stage-input), and
-[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the missing release.
+[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the NIXL case.
 
 When the engine finished first, a next stage that ran would have read the full
 payload and let the connector free it. Skipping that stage leaves the payload to the
