@@ -15,7 +15,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from tests.model_executor.models.bagel import test_bagel_request_rng as cpu_cases
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"})]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"})]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
