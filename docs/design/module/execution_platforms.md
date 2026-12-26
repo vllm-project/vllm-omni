@@ -70,6 +70,15 @@ capability detection and MUST fail clearly when unsupported.
 **Rule:** Platform-neutral modules MUST NOT import a vendor implementation
 directly when a common selection interface exists.
 
+**Enforcement:** `tests/platforms/test_platform_import_boundary.py` enforces
+this rule and one more: platform classes import implementation bodies lazily.
+It rejects any new import of a concrete `vllm_omni.platforms.<backend>` module
+from neutral code and any platform class that eagerly imports model, layer,
+quantization, or connector bodies. The remaining violations are listed there as
+named migration debt: each entry names the RFC #6691 group or follow-up that
+retires it, or records that no RFC #6691 group covers it yet. The list only
+shrinks.
+
 ### PLATFORM-INV-003: Overrides are minimal
 
 **Rule:** A platform implementation SHOULD override only behavior that differs
