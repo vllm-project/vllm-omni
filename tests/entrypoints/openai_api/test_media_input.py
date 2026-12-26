@@ -60,11 +60,16 @@ def test_decode_base64_media_rejects_inserted_invalid_characters(position, char,
         )
 
 
+class _NoWhitespaceRemoval(str):
+    def translate(self, table):
+        raise AssertionError("whitespace was removed before the ASCII check")
+
+
 @pytest.mark.parametrize("payload", ["QUJ\u00a0", "\u2028QUJ"])
 def test_decode_base64_media_rejects_non_ascii_before_decode(payload, mocker):
     decode = mocker.spy(media_input.base64, "b64decode")
     with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
-        media_input.decode_base64_media(payload, max_bytes=None, source="test")
+        media_input.decode_base64_media(_NoWhitespaceRemoval(payload), max_bytes=None, source="test")
     decode.assert_not_called()
 
 
