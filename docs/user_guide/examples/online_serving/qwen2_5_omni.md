@@ -101,6 +101,13 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
+A reply has no speech when it has at most one token, for example with `"max_tokens": 1` or a `stop` string that matches the first token. The end-of-sequence token counts, so a one-token word followed by it is eligible for speech. The request then ends without starting the Talker. Like any speech request, it fails if no Talker replica is attached. Otherwise the reply is:
+
+- Non-streaming: `message.content` has the text and `message.audio` is `null`. With `["audio"]` there is no text to return, so the request gets a 400 error, `Audio generation completed but no audio was produced.` Request `["text", "audio"]` to get the text.
+- Streaming: the text, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
+
+With `--forced-aligner`, a request for audio that ends at the timestamps stage, such as one without `modalities`, gets the same response. In its stream, the `finish_reason` comes in an extra chunk without content after the empty audio chunk. A stream for `["text", "timestamps"]` has no audio chunk, only the text and the `finish_reason`.
+
 If a `stop` string ends the reply before the Thinker reports that it has finished, the frontend requests an abort of the Thinker and the request skips speech:
 
 - Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`. With `["audio"]` there is no text to return, so the request gets a 400 error, `Audio generation completed but no audio was produced.` Request `["text", "audio"]` to get the text.
