@@ -370,7 +370,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         )
         from .duplex_ingress_fbank_prefetch import IngressFbankPrefetch
 
-        self._ingress = IngressFbankPrefetch() if colocated_npu_duplex else None
+        self._ingress = None
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         self._cube = None
@@ -391,6 +391,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         ):
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            if colocated_npu_duplex and self._vision_prefetch_workers:
+                pool = _frame_preprocess_pool(self._vision_prefetch_workers, prefetch=True)
+                if pool is not None:
+                    self._ingress = IngressFbankPrefetch(pool)
             # Keep the scheduled pool bounded by the visible CPU quota even when
             # early prefetch falls back below the 4-core threshold.
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
@@ -2068,7 +2072,12 @@ class MiniCPMO45Stage0DuplexRuntime:
                                 exc_info=True,
                             )
                         else:
-                            logger.info("MiniCPM-o paged Whisper graphs ready: %s", graph.runner.stats)
+                            logger.info(
+                                "MiniCPM-o paged Whisper graphs ready: %s, pool=%.1f MiB, workspaces=%d",
+                                graph.runner.stats,
+                                pool.storage.nbytes / (1 << 20),
+                                len({id(work) for work, _, _ in graph._workspaces.values()}),
+                            )
 
                             def encoder(chunks):
                                 if not pool.accepts(chunks):

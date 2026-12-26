@@ -346,14 +346,12 @@ def test_ingress_fbank_worker_cannot_mutate_live_audio():
     extractor = SimpleNamespace(filters=np.ones(2))
     mel = SimpleNamespace(buffer=np.ones(8), feature_extractor=extractor)
     processor = SimpleNamespace(_streaming_mel_processor=mel, audio_processor=extractor)
-    snapshot = _fork(processor)
-    worker = _fork(snapshot)
+    worker = _fork(processor)
     assert worker.audio_processor is worker._streaming_mel_processor.feature_extractor
     assert not np.shares_memory(worker._streaming_mel_processor.buffer, mel.buffer)
     worker._streaming_mel_processor.buffer.fill(0)
     worker.audio_processor.filters.fill(0)
     assert mel.buffer.all() and extractor.filters.all()
-    assert snapshot._streaming_mel_processor.buffer.all()
 
 
 def test_bf16_reload_retires_vision_and_whisper_graphs():
@@ -392,9 +390,9 @@ def test_w8a8_warns_when_placement_is_ineligible(mocker):
     assert "enable_prefill_w8a8" in warn.call_args.args[0]
 
 
-@pytest.mark.parametrize("hit", [1, 2, 17])
+@pytest.mark.parametrize(("hit", "offset"), [(1, 1), (2, 1), (17, 1), (1, 2)])
 @torch.inference_mode()
-def test_fixed_grid_mismatch_retries_current_and_next_frame_with_stock_encoder(monkeypatch, hit):
+def test_fixed_grid_mismatch_retries_current_and_next_frame_with_stock_encoder(monkeypatch, hit, offset):
     import sys
 
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
@@ -431,7 +429,8 @@ def test_fixed_grid_mismatch_retries_current_and_next_frame_with_stock_encoder(m
     grouped = vision._encoder_graph = Mock(return_value=stock + 1)
     vision._grouped_vision_weights = object()
     runner = Mock(stats={"hits": hit})
-    runner.run.return_value = (stock + 2,)
+    # A shared error in both optimized paths must still fail qualification.
+    runner.run.return_value = (stock + offset,)
     if hit == 1:
         monkeypatch.setattr("vllm_omni.platforms.npu.graph_tools.NPUExactGraphRunner", Mock(return_value=runner))
         monkeypatch.setitem(
@@ -446,7 +445,7 @@ def test_fixed_grid_mismatch_retries_current_and_next_frame_with_stock_encoder(m
     current = Thinker.get_vision_hidden_states(model, data)
     following = Thinker.get_vision_hidden_states(model, data)
     assert runner.run.call_count == (2 if hit == 1 else 1)
-    grouped.assert_called_once()
+    grouped.assert_not_called()
     assert model._fixed_grid_runner is vision._encoder_graph is vision._grouped_vision_weights is None
     assert torch.equal(current, stock)
     assert torch.equal(following, stock)

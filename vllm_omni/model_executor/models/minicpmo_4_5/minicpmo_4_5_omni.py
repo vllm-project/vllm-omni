@@ -2677,6 +2677,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         return loaded_weights
 
     @torch.inference_mode()
+    def prepare_duplex_audio_before_kv_sizing(self) -> int:
+        """Keep the actual pool, packed projections and replay buffers in the model budget."""
+        if not self._colocated_npu_duplex or getattr(self.thinker, "uses_encoder_engine", False):
+            return 0
+        device = self._module_device(self.thinker)
+        before = torch.npu.memory_allocated(device)
+        self._duplex_data_plane_helper()._batched_audio_encoder()
+        allocated = max(0, torch.npu.memory_allocated(device) - before)
+        logger.info("MiniCPM-o duplex preparation before KV sizing: %.1f MiB", allocated / (1 << 20))
+        return allocated
+
+    @torch.inference_mode()
     def capture_auxiliary_graphs(self) -> None:
         if not self._colocated_npu_duplex:
             return
@@ -2698,6 +2710,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         allocated = torch.npu.memory_allocated(weight.device)
         reserved = torch.npu.memory_reserved(weight.device)
         batches = (1,) if thinker.config.vision_batch_size <= 1 or thinker.resampler_max_frames == 1 else (1, 2)
+        # Fixed-grid replay already covers the single-frame encoder and resampler.
+        if getattr(vision, "_grouped_vision_weights", None) is not None:
+            batches = batches[1:]
+            if not batches:
+                return
         shapes = tuple((batch, 1032) for batch in batches)
         captures = graph.precapture_unmasked(weight, vision.config.hidden_size, shapes)
         logger.info(

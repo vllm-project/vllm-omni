@@ -68,8 +68,8 @@ def prepare(runtime, processor, payload, snapshot):
 class IngressFbankPrefetch:
     """Only the runner may commit work prepared from a private snapshot."""
 
-    def __init__(self, max_workers=4):
-        self.pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="minicpmo45-ingress-fbank")
+    def __init__(self, pool: ThreadPoolExecutor):
+        self.pool = pool
         self.lock = Lock()
         self.snapshots = OrderedDict()
         self.pending = OrderedDict()
@@ -125,7 +125,8 @@ class IngressFbankPrefetch:
                 if done is None:
                     return
                 del self.pending[done]
-            processor = _fork(snapshot.fork)
+            # Transfer the private fork once, even if submit fails after queueing.
+            processor = self.snapshots.pop(session).fork
             audio_payload = {"audio": audio, "format": payload.get("format")}
             try:
                 work = self.pool.submit(prepare, runtime, processor, audio_payload, snapshot)

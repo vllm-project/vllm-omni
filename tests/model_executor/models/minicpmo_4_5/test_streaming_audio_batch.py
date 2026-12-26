@@ -543,6 +543,8 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
 
 @pytest.mark.cpu
 def test_finished_request_releases_paged_history_and_ingress():
+    from unittest.mock import Mock
+
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import IngressFbankPrefetch
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperHistory
 
@@ -550,7 +552,7 @@ def test_finished_request_releases_paged_history_and_ingress():
     old = pool.new_session()
     runtime = stage0_vision_runtime()
     runtime.sessions = {"s": _MiniCPMO45Stage0SessionState(session_id="s", audio_past_key_values=old)}
-    runtime._ingress = IngressFbankPrefetch()
+    runtime._ingress = IngressFbankPrefetch(Mock())
     runtime._ingress.snapshots.update({"s": object(), "other": object()})
     model = SimpleNamespace(
         model=None, _minicpmo45_duplex_request_sessions={"r": "s"}, _minicpmo45_duplex_data_plane_helper=runtime

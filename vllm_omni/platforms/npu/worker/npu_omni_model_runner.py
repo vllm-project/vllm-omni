@@ -394,6 +394,10 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
                 f"metadata; {type(self.model_state).__name__} does not. Provide "
                 "an NPU-compatible model state before enabling this stage."
             )
+        # Ascend uses model_memory_usage as the persistent component of the KV budget.
+        prepare = getattr(self.model, "prepare_duplex_audio_before_kv_sizing", None)
+        if callable(prepare):
+            self.model_memory_usage += prepare()
         logger.info(
             "NPU Model Runner V2 loaded %s with Ascend attention metadata.",
             type(self.model).__name__,

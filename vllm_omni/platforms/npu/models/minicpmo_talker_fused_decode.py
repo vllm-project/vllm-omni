@@ -214,6 +214,7 @@ class TalkerFusedGraph:
             self.metadata.append(dict.fromkeys(live.metadata, metadata))
         self.graph = None
         self.qualified: bool | None = None
+        self.native_attempts = 0
         self.desc = BatchDescriptor(num_tokens=1)
 
     def bind(self, live):
@@ -411,7 +412,6 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
         return baseline()
 
     native = live.info.get("native_duplex") is True
-    attempts = getattr(runner, "_native_fused_shadow_attempts", 0)
     capacity = CAPACITY
     lengths = getattr(batch, "seq_lens_np", None)
     if lengths is not None and len(lengths) >= 1 and runner.vllm_config.cache_config.block_size == 128:
@@ -437,16 +437,17 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
         return baseline()
     if native:
         shadow = native_checks < 2
-        if shadow and attempts >= 16:
+        if shadow and graph.native_attempts >= 16:
             return baseline()
     else:
         shadow = graph.qualified is None
     if tuple(live.metadata) != graph.layer_names:
         return baseline()
     if native and shadow:
-        runner._native_fused_shadow_attempts = attempts + 1
+        graph.native_attempts += 1
         logger.info_once("[talker-native-shadow] eligible 16-frame duplex decode reached")
     graph.bind(live)
+    # Native guard and replay failures must undo speculative KV writes before fallback.
     saved = graph.snapshot_kv() if shadow or native else None
     try:
         hidden, packed = graph.run()

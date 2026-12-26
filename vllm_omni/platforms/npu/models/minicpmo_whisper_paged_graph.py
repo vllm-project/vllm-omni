@@ -46,6 +46,56 @@ class WhisperPagedTransformerGraph:
             cap: torch.arange(cap, dtype=torch.int32, device=history.storage.device) for cap in PAGED_GRAPH_CAPS
         }
 
+    def _attention_mask(self, width, cap, kv_lengths):
+        blocked = self._columns[cap].view(1, 1, 1, cap) >= kv_lengths.view(width, 1, 1, 1)
+        return blocked.expand(width, 1, _STEADY_UNIT_LENGTH, cap).contiguous()
+
+    def _attention_kwargs(self, width, cap, query, key_cache, value_cache, page_table, query_ends, mask) -> dict:
+        heads = self.history.num_heads
+        return dict(
+            query=query,
+            key=key_cache.flatten(2),
+            value=value_cache.flatten(2),
+            block_table=page_table,
+            input_layout="TND",
+            block_size=BLOCK_SIZE,
+            actual_seq_lengths=query_ends,
+            actual_seq_lengths_kv=[cap] * width,
+            atten_mask=mask,
+            num_heads=heads,
+            num_key_value_heads=heads,
+            scale=1.0,
+            sparse_mode=0,
+            pre_tokens=65535,
+            next_tokens=65535,
+            inner_precise=0,
+        )
+
+    def _size_shared_workspace(self, shapes) -> None:
+        """Allocate one workspace large enough for the largest captured shape."""
+        if not self.encoder.layers:
+            return
+        device = self.history.storage.device
+        dtype = self.history.storage.dtype
+        key_cache, value_cache = self.history.layer_storage(0)
+        workspace = self._shared_workspace
+        for width, cap in shapes:
+            blocks = cap // BLOCK_SIZE
+            page_table = torch.zeros((width, blocks), dtype=torch.int32, device=device)
+            query_ends = [_STEADY_UNIT_LENGTH * i for i in range(1, width + 1)]
+            kv_lengths = torch.full((width,), cap, dtype=torch.int32, device=device)
+            mask = self._attention_mask(width, cap, kv_lengths)
+            query = torch.empty(
+                (width * _STEADY_UNIT_LENGTH, self.history.num_heads, self.history.head_dim),
+                dtype=dtype,
+                device=device,
+            )
+            kwargs = self._attention_kwargs(width, cap, query, key_cache, value_cache, page_table, query_ends, mask)
+            required = torch_npu._npu_fused_infer_attention_score_get_max_workspace(**kwargs)
+            if workspace is None or (required.dtype == workspace.dtype and required.numel() > workspace.numel()):
+                workspace = required
+        self._shared_workspace = workspace
+
     def run(self, hidden, lengths, batch):
         table, slots, query_ends, totals = batch
         longest = max(totals)
@@ -60,8 +110,7 @@ class WhisperPagedTransformerGraph:
         blocks = cap // BLOCK_SIZE
 
         def compute(states, page_table, slot_map, kv_lengths):
-            blocked = self._columns[cap].view(1, 1, 1, cap) >= kv_lengths.view(width, 1, 1, 1)
-            mask = blocked.expand(width, 1, _STEADY_UNIT_LENGTH, cap).contiguous()
+            mask = self._attention_mask(width, cap, kv_lengths)
             for index, layer in enumerate(self.encoder.layers):
                 key_cache, value_cache = self.history.layer_storage(index)
                 attention = layer.self_attn
@@ -72,24 +121,7 @@ class WhisperPagedTransformerGraph:
                 key = k.contiguous().view_as(query)
                 value = v.contiguous().view_as(query)
                 torch_npu.npu_scatter_pa_kv_cache(key, value, key_cache, value_cache, slot_map, cache_mode="Norm")
-                kwargs = dict(
-                    query=query,
-                    key=key_cache.flatten(2),
-                    value=value_cache.flatten(2),
-                    block_table=page_table,
-                    input_layout="TND",
-                    block_size=BLOCK_SIZE,
-                    actual_seq_lengths=query_ends,
-                    actual_seq_lengths_kv=[cap] * width,
-                    atten_mask=mask,
-                    num_heads=heads,
-                    num_key_value_heads=heads,
-                    scale=1.0,
-                    sparse_mode=0,
-                    pre_tokens=65535,
-                    next_tokens=65535,
-                    inner_precise=0,
-                )
+                kwargs = self._attention_kwargs(width, cap, query, key_cache, value_cache, page_table, query_ends, mask)
                 shape = width, cap
                 workspace = self._workspaces.get(shape)
                 if workspace is None:
@@ -119,9 +151,12 @@ class WhisperPagedTransformerGraph:
         if not self.runner.is_supported() or not hasattr(torch.npu, "graph_pool_handle"):
             return False
         self.history.storage.zero_()
+        shapes = tuple(shapes)
         for width, cap in shapes:
             if cap not in self._columns or not 0 < width <= self.history.slots:
                 raise ValueError(f"Unsupported paged Whisper graph shape {(width, cap)}")
+        self._size_shared_workspace(shapes)
+        for width, cap in shapes:
             sessions = [
                 SimpleNamespace(
                     cache=self.history.new_session(),

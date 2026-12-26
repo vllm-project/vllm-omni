@@ -57,3 +57,22 @@ def test_cube_frame_preserves_checkpoint_precision(mocker):
     result = cube.materialize(frame, mocker.Mock(type="npu"), torch.float32)
     assert result is wrapper.processor.process_image.return_value
     wrapper.process.assert_not_called()
+
+
+def test_cube_staging_selects_worker_device(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_cube_frame_preprocess import CubeFramePreprocessor
+
+    cube = CubeFramePreprocessor(None)
+    cube._device_index = 3
+    monkeypatch.setattr(cube, "_eligible", lambda *_: True)
+    select = MagicMock()
+    monkeypatch.setattr(torch.accelerator, "device_index", select)
+    pixels = torch.empty((2, 2, 3), dtype=torch.uint8)
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: pixels)
+    assert cube.stage(Image.new("RGB", (2, 2)), 1) is not None
+    select.assert_called_once_with(3)
+    select.return_value.__enter__.assert_called_once()

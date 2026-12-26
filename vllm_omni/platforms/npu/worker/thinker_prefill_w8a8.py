@@ -83,17 +83,19 @@ def enable_thinker_prefill_w8a8(model, parallel_config):
 
 @torch.inference_mode()
 def _pack_or_refresh(layers):
-    if hasattr(layers[0], "_minicpmo_bf16_forward"):
-        for layer in layers:
-            packed, scale = pack_gate_up(layer.mlp.gate_up_proj.weight)
-            layer._minicpmo_w8a8_gate_up.copy_(packed)
-            layer._minicpmo_w8a8_weight_scale.copy_(scale)
-        return len(layers)
+    reload = hasattr(layers[0], "_minicpmo_bf16_forward")
     try:
+        # Pack every layer before touching any buffer referenced by a captured graph.
         weights = [pack_gate_up(layer.mlp.gate_up_proj.weight) for layer in layers]
     except (RuntimeError, NotImplementedError):
+        if reload:
+            raise
         return 0
-    for layer, (packed, scale) in zip(layers, weights):
+    for layer, (packed, scale) in zip(layers, weights, strict=True):
+        if reload:
+            layer._minicpmo_w8a8_gate_up.copy_(packed)
+            layer._minicpmo_w8a8_weight_scale.copy_(scale)
+            continue
         layer.register_buffer("_minicpmo_w8a8_gate_up", packed, persistent=False)
         layer.register_buffer("_minicpmo_w8a8_weight_scale", scale, persistent=False)
         layer._minicpmo_bf16_forward = layer.forward

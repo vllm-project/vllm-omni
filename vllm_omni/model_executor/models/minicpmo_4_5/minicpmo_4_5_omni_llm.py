@@ -3757,12 +3757,23 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             and self.vpm._grouped_vision_weights is not None
         ):
             return self._vision_reference(data)
+
+        def stock_reference():
+            # Both replay paths can share a faulty grouped projection.
+            vpm = self.vpm
+            graph, grouped = vpm._encoder_graph, vpm._grouped_vision_weights
+            vpm._encoder_graph = vpm._grouped_vision_weights = None
+            try:
+                return self._vision_reference(data)
+            finally:
+                vpm._encoder_graph, vpm._grouped_vision_weights = graph, grouped
+
         if not hasattr(self, "_fixed_grid_runner"):
             from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
             from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import fixed_grid_body
 
             image = pixels[0]
-            reference = self._vision_reference(data)
+            reference = stock_reference()
             emb = self.vpm.embeddings
             pos = emb.position_embedding(emb.layout_position_ids(24, 43, image.device).view(1, -1))
             resample = fixed_grid_body(self.resampler, image.device, image.dtype)
@@ -3778,8 +3789,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             runner.run("visual", (patches,), (), compute)
             runner.freeze()
             test = runner.run("visual", (patches,), (), compute)[0]
-            # The reference may itself use grouped projections. On disagreement,
-            # let get_vision_hidden_states retire both paths and retry this frame.
+            # On disagreement, let get_vision_hidden_states retire both
+            # optimized paths and retry this frame.
             same = torch.equal(test, reference)
             logger.info("MiniCPM-o fixed-grid pixel-to-resampler qualified=%s stats=%s", same, runner.stats)
             if not same:
@@ -3793,7 +3804,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         result = runner.run("visual", (patches,), (), compute)[0]
         hits = runner.stats["hits"]
         if hits <= 17:
-            reference = self._vision_reference(data)
+            reference = stock_reference()
             if not torch.equal(result, reference):
                 raise ValueError("MiniCPM-o fixed-grid qualification mismatch")
         return result
