@@ -18,31 +18,31 @@ from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
-_NYTRO_ROTARY_FN = None
-_NYTRO_ROTARY_LOADED = False
+_NYTRO_ROTARY_KERNELS: dict[tuple[str, str], object] = {}
 
 
-def _load_nytro_rotary():
+def _load_nytro_rotary(name: str = "rotary"):
     """Optionally load a SHA-256-verified Nytro C11 rotary kernel."""
-    global _NYTRO_ROTARY_FN, _NYTRO_ROTARY_LOADED
-    if _NYTRO_ROTARY_LOADED:
-        return _NYTRO_ROTARY_FN
-    _NYTRO_ROTARY_LOADED = True
     raw_dir = os.environ.get("VLLM_OMNI_NYTRO_ROTARY_DIR", "").strip()
     if not raw_dir:
         return None
+    key = (raw_dir, name)
+    if key in _NYTRO_ROTARY_KERNELS:
+        return _NYTRO_ROTARY_KERNELS[key]
+    fn = None
     try:
         d = Path(raw_dir)
-        manifest = json.loads((d / "rotary.native-manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads((d / f"{name}.native-manifest.json").read_text(encoding="utf-8"))
         for field, filename in (
-            ("pyvir", "rotary.pyvir"),
-            ("pyrcert", "rotary.pyrcert"),
+            ("pyvir", f"{name}.pyvir"),
+            ("pyrcert", f"{name}.pyrcert"),
             ("shared_lib", manifest["shared_lib"]),
         ):
             if hashlib.sha256((d / filename).read_bytes()).hexdigest() != manifest[f"{field}_sha256"]:
+                _NYTRO_ROTARY_KERNELS[key] = None
                 return None
         lib = ctypes.CDLL(str(d / manifest["shared_lib"]))
-        fn = lib.rotary_rotary_rt
+        fn = getattr(lib, f"{name}_{name}_rt")
         fn.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t,
             ctypes.c_void_p, ctypes.c_size_t,
@@ -51,10 +51,10 @@ def _load_nytro_rotary():
             ctypes.POINTER(ctypes.c_int64),
         ]
         fn.restype = ctypes.c_int
-        _NYTRO_ROTARY_FN = fn
     except Exception:
-        _NYTRO_ROTARY_FN = None
-    return _NYTRO_ROTARY_FN
+        fn = None
+    _NYTRO_ROTARY_KERNELS[key] = fn
+    return fn
 
 
 def rotate_half(x, interleaved=False):
@@ -74,8 +74,7 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     ro_dim = cos.shape[-1] * 2
     assert ro_dim <= x.shape[-1]
     if (
-        not interleaved
-        and x.device.type == "cpu"
+        x.device.type == "cpu"
         and x.dtype == torch.float32
         and cos.dtype == torch.float32
         and sin.dtype == torch.float32
@@ -88,7 +87,8 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
         and cos.is_contiguous()
         and sin.is_contiguous()
     ):
-        nytro_fn = _load_nytro_rotary()
+        kernel_name = "rotary_interleaved" if interleaved else "rotary"
+        nytro_fn = _load_nytro_rotary(kernel_name)
         if nytro_fn is not None and x.numel() == 65536 and cos.numel() == 4096 and sin.numel() == 4096:
             out = torch.empty_like(x)
             ret = ctypes.c_int64()
@@ -102,10 +102,13 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
             if rc == 0 and ret.value == out.numel():
                 return out
         # Broadcast cos/sin across heads without materializing repeated tables.
-        x1, x2 = x.chunk(2, dim=-1)
         c = cos.unsqueeze(-2)
         s = sin.unsqueeze(-2)
-        return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+        if not interleaved:
+            x1, x2 = x.chunk(2, dim=-1)
+            return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+        x1, x2 = x[..., ::2], x[..., 1::2]
+        return torch.stack((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1).flatten(-2)
     cos = repeat(cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
     sin = repeat(sin, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
     return torch.cat(
