@@ -485,8 +485,6 @@ async def decode_input_reference(
     return None
 
 
-# RGB and RGBA. A trailing axis of this size is channels, even when a leading
-# axis has the same size; otherwise that leading axis is the channel axis.
 _VIDEO_CHANNEL_SIZES = (3, 4)
 
 
@@ -508,15 +506,15 @@ def _channel_last_video_permutation(shape: tuple[int, ...]) -> tuple[int, ...] |
 
 
 def _count_array_video_frames(video: np.ndarray | torch.Tensor) -> int:
-    """Frame count ``_coerce_video_to_frames`` emits for one tensor or array.
+    """Count the frames submitted to the streaming encoder.
 
-    Rank 3 is a single frame. Rank 4 counts the axis
+    A nonempty rank-3 input is a single frame. Rank 4 counts the axis
     :func:`_channel_last_video_permutation` moves into the frame position, so
     the count cannot drift from :func:`_normalize_single_video_array`.
     """
     shape = tuple(int(dim) for dim in video.shape)
     if len(shape) == 3:
-        return 1
+        return int(shape[0] > 0)
     permutation = _channel_last_video_permutation(shape)
     if permutation is None:
         return shape[0] if shape else 0
@@ -602,7 +600,7 @@ def _frames_from_normalized_array(video_array: np.ndarray) -> list[np.ndarray]:
     """Split one normalized video into frames.
 
     Rank 4 is ``(F, H, W, C)``. Rank 3 is one frame, for both ``(H, W, C)``
-    and ``(C, H, W)``. ``_count_array_video_frames`` must report this length.
+    and ``(C, H, W)``.
     """
     if video_array.ndim == 4:
         return list(video_array)
@@ -1155,7 +1153,7 @@ StreamingVideoFormat = Literal["m4s"]
 
 def _has_frames(video: Any) -> bool:
     if isinstance(video, (np.ndarray, torch.Tensor)):
-        return video.ndim >= 1 and int(video.shape[0]) > 0
+        return _count_array_video_frames(video) > 0
     if isinstance(video, list):
         return len(video) > 0
     return video is not None

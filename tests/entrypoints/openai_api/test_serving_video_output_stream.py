@@ -2256,6 +2256,31 @@ def test_num_video_frames_matches_encoded_layout(
     assert metadata["kind"] == "media"
 
 
+@pytest.mark.parametrize("kind", ["numpy", "torch"])
+@pytest.mark.parametrize("shape", [(0, 16, 3), (3, 0, 16, 16)], ids=["empty-hwc", "empty-cthw"])
+def test_empty_video_chunk_with_real_encoder(mocker: MockerFixture, shape: tuple[int, ...], kind: str) -> None:
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="empty",
+            images=[],
+            multimodal_output={"video": _video_payload(shape, kind)},
+            final_output_type="video",
+            finished=True,
+        )
+
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+    engine.streaming_encoder_factory.side_effect = video_api_utils.create_streaming_video_encoder
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "A forest."})
+        assert ws.receive_json()["type"] == "video.start"
+        metadata, chunk = _receive_video_chunk(ws)
+        assert metadata["kind"] == "media"
+        assert metadata["num_frames"] == metadata["byte_length"] == 0
+        assert chunk == b""
+        assert ws.receive_json()["type"] == "session.done"
+
+
 def test_num_video_frames_counts_a_frame_list() -> None:
     frames = [np.zeros((4, 4, 3), dtype=np.uint8) for _ in range(5)]
 
