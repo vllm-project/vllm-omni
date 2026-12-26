@@ -9,7 +9,7 @@
 set +x
 set -eo pipefail
 
-TAG_PREFIX="nightly-"
+TAG_PREFIX="${2:-nightly-}"
 REPO="${1:-vllm/vllm-omni}"
 REPO_API_URL="https://hub.docker.com/v2/namespaces/${REPO%/*}/repositories/${REPO#*/}/tags"
 
