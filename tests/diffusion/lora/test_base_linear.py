@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.lora.layers.base_linear import DiffusionBaseLinearLayerWithLoRA
+from vllm_omni.lora.layers.column_parallel_linear import OmniMergedColumnParallelLinearWithLoRA
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -424,3 +425,79 @@ def test_h3_lora_configure_install_gate(monkeypatch, tp, soc, automatic, expecte
     )
     lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"), automatic=automatic)
     assert vars(projection).get("_omni_lora_expand") is (getattr(lora_expand, expected) if expected else None)
+
+
+@pytest.fixture
+def merged_lora():
+    layer = OmniMergedColumnParallelLinearWithLoRA.__new__(OmniMergedColumnParallelLinearWithLoRA)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = 1
+    layer.n_slices = 2
+    layer.output_slices = (4, 4)
+    layer.lora_a_stacked = tuple(torch.zeros(1, 1, 2, 3, dtype=torch.bfloat16) for _ in range(2))
+    layer.lora_b_stacked = tuple(torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16) for _ in range(2))
+    return layer
+
+
+@torch.inference_mode()
+def test_shared_a_merged_update_and_adapter_switch(merged_lora, mocker):
+    mocker.patch("vllm_omni.lora.layers.column_parallel_linear.current_platform", device_type="npu")
+    layer = merged_lora
+    a = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+    gate = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)
+    up = -gate * 0.5
+    x = torch.arange(15, dtype=torch.bfloat16).reshape(5, 3)
+    base = torch.ones(5, 8, dtype=torch.bfloat16)
+    addmm = mocker.spy(torch, "addmm")
+
+    def compare(expected_calls):
+        expected = DiffusionBaseLinearLayerWithLoRA._add_lora_delta(layer, x, base.clone())
+        addmm.reset_mock()
+        result = base.clone()
+        actual = layer._add_lora_delta(x, result)
+        assert addmm.call_count == expected_calls
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    layer.set_lora(0, [a, a], [gate, up])
+    compare(1)
+    layer.suspend_lora()
+    compare(0)
+    layer.resume_lora()
+    compare(1)
+    layer.set_lora(0, [a, a.clone()], [gate, up])
+    compare(2)
+    layer.set_lora(0, [a, -a], [gate, up])
+    compare(2)
+    layer.set_lora(0, [a, a], [gate, None])
+    compare(1)
+    layer.reset_lora(0)
+    compare(0)
+
+
+@torch.inference_mode()
+def test_shared_a_keeps_per_slice_updates_off_npu(merged_lora, mocker):
+    mocker.patch("vllm_omni.lora.layers.column_parallel_linear.current_platform", device_type="cpu")
+    a = torch.ones(2, 3, dtype=torch.bfloat16)
+    b = torch.ones(4, 2, dtype=torch.bfloat16)
+    merged_lora.set_lora(0, [a, a], [b, b])
+    addmm = mocker.spy(torch, "addmm")
+    output = merged_lora._add_lora_delta(torch.ones(1, 3, dtype=a.dtype), torch.zeros(1, 8, dtype=a.dtype))
+    assert addmm.call_count == 2
+    assert torch.equal(output, torch.full_like(output, 6))
+
+
+@torch.inference_mode()
+def test_shared_a_respects_configured_expand(merged_lora, mocker):
+    from vllm_omni.diffusion.models.minimax_h3.npu import lora_expand
+
+    mocker.patch("vllm_omni.lora.layers.column_parallel_linear.current_platform", device_type="npu")
+    mocker.patch.object(lora_expand, "_eligible_layout", return_value=True)
+    expand = mocker.spy(lora_expand, "expand_default")
+    merged_lora._omni_lora_expand = expand
+    a = torch.ones(2, 3, dtype=torch.bfloat16)
+    b = torch.ones(4, 2, dtype=torch.bfloat16)
+    merged_lora.set_lora(0, [a, a], [b, -b])
+    output = merged_lora._add_lora_delta(torch.ones(4256, 3, dtype=a.dtype), torch.zeros(4256, 8, dtype=a.dtype))
+
+    assert expand.call_count == 2
+    assert torch.equal(output, torch.tensor([[6] * 4 + [-6] * 4], dtype=a.dtype).expand_as(output))

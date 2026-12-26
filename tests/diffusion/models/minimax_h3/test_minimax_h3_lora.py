@@ -705,6 +705,37 @@ def _load_v1_2(tmp_path, **kwargs):
     )
 
 
+@torch.inference_mode()
+def test_turbo_fc1_shares_shrink_through_runtime_binding(tmp_path, mocker):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.lora import LoRAConfig
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from vllm_omni.lora.binding import from_layer
+
+    for module in (linear, parameter):
+        mocker.patch.object(module, "get_tensor_model_parallel_world_size", return_value=1)
+        mocker.patch.object(module, "get_tensor_model_parallel_rank", return_value=0)
+    model, _, _ = _load_v1_2(tmp_path)
+    name = "blocks.0.mlp.fc1"
+    model.loras = {name: model.get_lora(name)}
+    with set_current_vllm_config(VllmConfig()):
+        base = linear.MergedColumnParallelLinear(2, [2, 2], bias=False, params_dtype=torch.bfloat16)
+        config = LoRAConfig(max_lora_rank=128, lora_dtype=torch.bfloat16)
+        layer = from_layer(base, 1, config, ["gate", "up"])
+    manager = object.__new__(DiffusionLoRAManager)
+    manager.pipeline = torch.nn.Module()
+    manager._lora_modules = {name: layer}
+    mocker.patch("vllm_omni.lora.layers.column_parallel_linear.current_platform", device_type="npu")
+    mocker.patch.object(base.quant_method, "apply", return_value=torch.zeros(1, 4, dtype=torch.bfloat16))
+    manager._bind_adapter_weights(model, scale=0.5)
+    addmm = mocker.spy(torch, "addmm")
+    result = layer.apply(torch.ones(1, 2, dtype=torch.bfloat16))
+    assert addmm.call_count == 1
+    assert torch.equal(result, torch.tensor([[256, 256, 128, 128]], dtype=torch.bfloat16))
+
+
 def test_h3_turbo_loads_the_eight_step_v1_2_layout(tmp_path):
     """``8step_v1.2`` adds per-target alphas and 51 lower-rank AdaLN pairs."""
     import regex as re
