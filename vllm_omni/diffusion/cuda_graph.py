@@ -227,6 +227,9 @@ class GraphedForward:
 
     # -- public --------------------------------------------------------------
 
+    def _entry_key(self, kwargs: dict[str, Any], variant: Any) -> Any:
+        return (kwargs_signature(variant), kwargs_signature(kwargs))
+
     def __call__(
         self, *, variant: Any = None, keep_alive: tuple[Any, ...] = (), pin: bool = False, **kwargs: Any
     ) -> Any:
@@ -248,7 +251,7 @@ class GraphedForward:
         if not self.enabled:
             self.eager_calls += 1
             return self.module(**kwargs)
-        key = (kwargs_signature(variant), kwargs_signature(kwargs))
+        key = self._entry_key(kwargs, variant)
         entry = self._entries.get(key)
         if entry is None:
             entry = self._capture(key, kwargs, keep_alive, variant, pin=pin)
@@ -266,7 +269,7 @@ class GraphedForward:
 
     def replay_snapshot(self, kwargs: dict[str, Any], *, variant: Any = None) -> GraphReplaySnapshot | None:
         """Inspect one input signature between calls, without touching LRU order or synchronizing."""
-        entry = self._entries.get((kwargs_signature(variant), kwargs_signature(kwargs)))
+        entry = self._entries.get(self._entry_key(kwargs, variant))
         if entry is None:
             return None
         return GraphReplaySnapshot(entry.lifetime, entry.launches, self.eager_calls)
