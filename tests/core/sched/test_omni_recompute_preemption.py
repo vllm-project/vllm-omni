@@ -559,7 +559,12 @@ def _async_load_connector(matched_tokens):
     connector.requires_kv_delivery = False
     connector.has_pending_block_frees.return_value = False
     connector.get_num_new_matched_tokens.side_effect = matched_tokens
-    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    # The pin resolves the restored groups at the adopted prefix endpoint,
+    # before block allocation (`skip_zeroing_group_ids` in `allocate_slots`).
+    # Every scheduler here owns one full-attention group, id 0, and a load that
+    # reports matched tokens restores it.
+    connector.get_loaded_kv_cache_group_ids.return_value = (0,)
+    connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = (0,)
     connector.request_finished.return_value = (False, None)
     connector.build_connector_meta.return_value = None
     connector.take_events.return_value = ()

@@ -1698,6 +1698,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and getattr(self, "kv_checksum", None) is not None:
+            # Adds the loads that fail verification to failed_recving.
+            self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and getattr(kv_connector_output, "failed_recving", None):
             # Upstream d43bb2f37f (HiSparse #53781): a receive failure is
             # reported per request identity, so hybrid / multi-pool layouts
@@ -1709,12 +1712,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
             # count to trigger recomputation of the invalid blocks.
-            failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    num_scheduled_tokens,
-                )
-            )
+            failed_kv_load_req_ids.update(self._handle_invalid_blocks(kv_connector_output.invalid_block_ids))
 
         # Pre-process KV extraction acks so that the per-request loop below
         # can see up-to-date active_kv_transfers state and emit kv_ready

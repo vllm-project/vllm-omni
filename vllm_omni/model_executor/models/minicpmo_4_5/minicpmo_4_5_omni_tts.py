@@ -1150,9 +1150,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed = logits if logits.dtype == torch.float32 else logits.float()
             sampler.sampling_states.apply_temperature(processed, expanded, idx_np)
             sampler.sampling_states.apply_min_p(processed, expanded, idx_np)
-        top_k, top_p, has_topp_only_rows = sampler.sampling_states.get_top_k_top_p(
-            expanded, idx_np, processed.shape[-1]
-        )
+        top_k, top_p = sampler.sampling_states.get_top_k_top_p(expanded, idx_np)
         temperature = sampler.sampling_states.temperature.gpu.index_select(0, expanded.long())
         # One logit row per request here, so expanded_idx_mapping equals the
         # host-side idx_mapping_np and the slot ids need no device read.
@@ -1177,7 +1175,6 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed,
             top_k=top_k,
             top_p=top_p,
-            has_topp_only_rows=has_topp_only_rows,
             temperature=temperature,
             # The host copy is the source of temperature.gpu. Only add_request
             # writes it, before this step's apply_staged_writes, and the next

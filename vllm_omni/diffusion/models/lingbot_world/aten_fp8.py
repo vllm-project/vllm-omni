@@ -57,7 +57,7 @@ def install(transformer) -> int:
             if (
                 layer.tp_size != 1
                 or type(method).__name__ != "Fp8PerTensorOnlineLinearMethod"
-                or type(kernel).__name__ != "CutlassFP8ScaledMMLinearKernel"
+                or type(kernel).__name__ != "CutlassFp8LinearKernel"
                 or kernel.config.activation_quant_key != kFp8DynamicTokenSym
                 or getattr(layer, "input_scale", None) is not None
                 or not layer.weight.is_cuda

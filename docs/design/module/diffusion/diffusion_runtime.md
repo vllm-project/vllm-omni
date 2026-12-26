@@ -466,6 +466,13 @@ to the first real request. If all warmups are skipped, no synchronization RPC
 is needed. If warmup or synchronization fails, the engine closes and propagates
 the error.
 
+### Verifying reuse of a warmed entry
+
+Take `replay_snapshot(kwargs, variant=...)` before and after an isolated
+request, then pass the two snapshots to `evaluate_graph_replay_window(before,
+after)`. Snapshots are process-local and must not be serialized or compared
+across processes.
+
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy
 run. The engine validates them before starting workers. Each profile goes

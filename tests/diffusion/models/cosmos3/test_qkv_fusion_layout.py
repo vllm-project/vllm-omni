@@ -82,10 +82,11 @@ def test_qkv_policy_dense_disabled_and_partial_exclusion():
     assert resolver(_GEN, None) == "packed"
     quant = ModelOptFp8Config("FP8", True, None, [f"{_GEN}.to_k"])
     assert resolver(_GEN, quant) == "split"
-    # Even when every shard is dense, ModelOpt's packed-name lookup rejects a
-    # mixture of exact and wildcard exclusions. Keep these linears separate.
-    quant = ModelOptFp8Config("FP8", True, None, [f"{_GEN}.to_k", f"{_GEN}.to_*"])
-    assert resolver(_GEN, quant) == "split"
+    # Neither rule matches to_qkv on its own.
+    # Together they exclude all three shards, so RC0 keeps the fused projection dense.
+    quant = ModelOptFp8Config("FP8", True, None, [f"{_GEN}.to_k", f"{_GEN}.to_[qv]"])
+    assert resolver(_GEN, quant) == "packed"
+    assert quant.is_layer_excluded(f"{_GEN}.to_qkv")
 
 
 def test_mixed_unlisted_and_excluded_shards():
