@@ -882,8 +882,8 @@ audio and the next unit's step emits the first piece.
 response's model turn whose stage-0 output carried speech to the next stage. `session.stats` records it per turn as
 `speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin implements
 `output_carries_speech` record it (MiniCPM-o 4.5 and Sage); other pipelines get no key. Unlike the server key it also
-counts the plugin's prompt preparation for that append. OmniInteract, Omni-DuplexEval and the
-long-video runner report it; the Seed-TTS per-turn stats do not.
+counts the plugin's prompt preparation for that append. OmniInteract, Omni-DuplexEval, Full-Duplex-Bench and
+the long-video runner report it; the Seed-TTS per-turn stats do not.
 
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
 audio and vision dispatch intervals of prefetched embeddings used by the turn.
