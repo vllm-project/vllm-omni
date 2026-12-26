@@ -38,6 +38,7 @@ def sp_shard(
         tensor: The tensor to shard.
         dim: The dimension along which to split.
         validate: If True, validate that the tensor size is divisible by world_size.
+            If False, allow uneven shards: earlier ranks receive the remainder.
 
     Returns:
         The shard for this rank.
@@ -68,7 +69,7 @@ def sp_shard(
             f"Tensor size along dim {dim} ({size}) must be >= world_size ({world_size}). Tensor shape: {tensor.shape}"
         )
 
-    return tensor.chunk(world_size, dim=dim)[rank]
+    return tensor.tensor_split(world_size, dim=dim)[rank]
 
 
 def sp_gather(
@@ -83,7 +84,8 @@ def sp_gather(
     Args:
         tensor: The local shard to gather.
         dim: The dimension along which to gather.
-        validate: If True, validate tensor consistency (currently unused).
+        validate: If True, shards are expected to have equal sizes. If False,
+            gather uneven shards as produced by ``sp_shard(..., validate=False)``.
 
     Returns:
         The full tensor gathered from all ranks.
@@ -98,7 +100,30 @@ def sp_gather(
         return tensor
 
     sp_group = get_sp_group()
-    return sp_group.all_gather(tensor, dim=dim)
+    if validate:
+        return sp_group.all_gather(tensor, dim=dim)
+
+    local_size = tensor.size(dim)
+    size_tensor = torch.tensor([local_size], dtype=torch.long, device=tensor.device)
+    shard_sizes = sp_group.all_gather(size_tensor, dim=0).tolist()
+    max_size = max(shard_sizes)
+    if local_size < max_size:
+        pad_shape = list(tensor.shape)
+        pad_shape[dim] = max_size - local_size
+        padding = tensor.new_zeros(pad_shape)
+        tensor = torch.cat((tensor, padding), dim=dim)
+
+    gathered = sp_group.all_gather(tensor, dim=dim)
+    if all(size == max_size for size in shard_sizes):
+        return gathered
+
+    return torch.cat(
+        [
+            shard.narrow(dim, 0, size)
+            for shard, size in zip(gathered.split(max_size, dim=dim), shard_sizes, strict=True)
+        ],
+        dim=dim,
+    )
 
 
 def sp_shard_with_padding(
