@@ -120,6 +120,13 @@ def test_resolve_transcript_uses_configured_primary_model(monkeypatch):
     assert captured["language"] == "zh"
 
 
+@pytest.mark.parametrize("audio_bytes", [None, b""])
+def test_speech_rejects_empty_audio(audio_bytes):
+    response = OmniResponse(success=True, audio_bytes=audio_bytes, audio_format="audio/wav")
+    with pytest.raises(AssertionError, match="Expected non-empty audio bytes"):
+        assert_audio_speech_response(response, {"response_format": "wav"}, "core_model")
+
+
 @pytest.mark.parametrize(
     ("request_config", "expected_text"),
     [
