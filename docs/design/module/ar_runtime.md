@@ -204,6 +204,11 @@ The receive flow is
 receive also uses this coordinator and typed updates, with the built-in
 metadata adapter. The runner owns chunk transfer on every streaming edge.
 
+After receipt, the generation scheduler must run a full payload in one step.
+If it fits a fresh step but exceeds the remaining token budget, the scheduler
+defers it intact. If it exceeds `max_num_scheduled_tokens`, the scheduler
+fails only that request before the base scheduler can split or stall it.
+
 ## Admission on stages that cannot replay preemption
 
 On a stage with `recompute_preemption: fail`, a preempted request ends with
