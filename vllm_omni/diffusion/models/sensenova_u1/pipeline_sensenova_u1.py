@@ -49,6 +49,7 @@ from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.transformers_utils.configs.sensenova_u1 import (
     SenseNovaU1Config,
@@ -222,6 +223,21 @@ def _apply_rotary_emb_1d(x, cos_cached, sin_cached, positions):
     return out
 
 
+def _adaptive_vision_rope_dtype(cfg_scale) -> torch.dtype | None:
+    """Per-request vision RoPE dtype; ``None`` keeps the upstream fp32 path.
+
+    On Ascend NPU, fp32 element-wise rounding in the vision RoPE differs from
+    CUDA and the delta is amplified by the diffusion loop. Running the RoPE in
+    bf16 under guidance (cfg_scale != 1) measurably improves output quality
+    there, while bf16 at cfg_scale == 1 is worse than fp32. The measurement
+    is NPU-specific, so on every other platform the dtype is left untouched
+    and behaviour is identical to before.
+    """
+    if cfg_scale != 1 and current_omni_platform.is_npu():
+        return torch.bfloat16
+    return None
+
+
 def _build_abs_positions_from_grid_hw(grid_hw, device=None):
     device = grid_hw.device
     B = grid_hw.shape[0]
@@ -280,7 +296,9 @@ class NEOVisionEmbeddings(nn.Module):
         self.register_buffer("cos_cached_y", cos_y, persistent=False)
         self.register_buffer("sin_cached_y", sin_y, persistent=False)
 
-    def forward(self, pixel_values, grid_hw=None, grid: VisionGrid | None = None):
+    def forward(
+        self, pixel_values, grid_hw=None, grid: VisionGrid | None = None, rope_dtype: torch.dtype | None = None
+    ):
         pixel_values = pixel_values.view(-1, 3, self.patch_size, self.patch_size)
         patch_embeds = self.gelu(self.patch_embedding(pixel_values)).view(-1, self.embed_dim)
 
@@ -289,16 +307,23 @@ class NEOVisionEmbeddings(nn.Module):
             grid = VisionGrid.from_tensor(grid_hw)
         abs_x, abs_y = grid.positions
         dim_half = self.embed_dim // 2
+        # Adaptive RoPE precision: rope_dtype arrives per call (bf16 under
+        # guidance, fp32 otherwise; see _forward_it2i / _run_denoising_loop).
+        # see _adaptive_vision_rope_dtype). None -> fp32, i.e. identical to
+        # the upstream path. The dtype is never stored on the module, so one
+        # request cannot inherit the dtype of a previous request on the same
+        # pipeline instance.
+        cast = rope_dtype if rope_dtype is not None else torch.float32
         p1 = _apply_rotary_emb_1d(
-            patch_embeds[:, :dim_half].float(),
-            self.cos_cached_x.to(patch_embeds.device),
-            self.sin_cached_x.to(patch_embeds.device),
+            patch_embeds[:, :dim_half].to(cast),
+            self.cos_cached_x.to(device=patch_embeds.device, dtype=cast),
+            self.sin_cached_x.to(device=patch_embeds.device, dtype=cast),
             abs_x,
         )
         p2 = _apply_rotary_emb_1d(
-            patch_embeds[:, dim_half:].float(),
-            self.cos_cached_y.to(patch_embeds.device),
-            self.sin_cached_y.to(patch_embeds.device),
+            patch_embeds[:, dim_half:].to(cast),
+            self.cos_cached_y.to(device=patch_embeds.device, dtype=cast),
+            self.sin_cached_y.to(device=patch_embeds.device, dtype=cast),
             abs_y,
         )
         patch_embeds = torch.cat([p1, p2], dim=-1).to(self.patch_embedding.weight.dtype)
@@ -319,8 +344,15 @@ class NEOVisionModel(nn.Module):
         super().__init__()
         self.embeddings = NEOVisionEmbeddings(config)
 
-    def forward(self, pixel_values=None, grid_hw=None, grid: VisionGrid | None = None, **_kwargs):
-        return self.embeddings(pixel_values, grid_hw=grid_hw, grid=grid)
+    def forward(
+        self,
+        pixel_values=None,
+        grid_hw=None,
+        grid: VisionGrid | None = None,
+        rope_dtype: torch.dtype | None = None,
+        **_kwargs,
+    ):
+        return self.embeddings(pixel_values, grid_hw=grid_hw, grid=grid, rope_dtype=rope_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -623,10 +655,19 @@ class SenseNovaU1Pipeline(
                 "Use BF16 without quantization for distilled LoRA, or omit the LoRA options for online FP8."
             )
 
-    def _extract_feature(self, pixel_values, gen_model=False, grid_hw=None, grid: VisionGrid | None = None):
+    def _extract_feature(
+        self,
+        pixel_values,
+        gen_model=False,
+        grid_hw=None,
+        grid: VisionGrid | None = None,
+        rope_dtype: torch.dtype | None = None,
+    ):
         if gen_model:
-            return self.fm_modules["vision_model_mot_gen"](pixel_values=pixel_values, grid_hw=grid_hw, grid=grid)
-        return self.vision_model(pixel_values=pixel_values, grid_hw=grid_hw)
+            return self.fm_modules["vision_model_mot_gen"](
+                pixel_values=pixel_values, grid_hw=grid_hw, grid=grid, rope_dtype=rope_dtype
+            )
+        return self.vision_model(pixel_values=pixel_values, grid_hw=grid_hw, rope_dtype=rope_dtype)
 
     def _build_t2i_text_inputs(self, query):
         model_inputs = self.tokenizer(query, return_tensors="pt")
@@ -665,7 +706,7 @@ class SenseNovaU1Pipeline(
                 w_indexes[selected] = abs_w.to(t_indexes.device, t_indexes.dtype)
         return torch.stack([t_indexes, h_indexes, w_indexes], dim=0)
 
-    def _build_it2i_inputs(self, query, pixel_values=None, grid_hw=None):
+    def _build_it2i_inputs(self, query, pixel_values=None, grid_hw=None, rope_dtype: torch.dtype | None = None):
         """Tokenize *query*, inject ViT features at ``<IMG_CONTEXT>`` positions,
         and return ``(input_embeds, indexes, attention_mask)``."""
         model_inputs = self.tokenizer(query, return_tensors="pt")
@@ -676,7 +717,7 @@ class SenseNovaU1Pipeline(
         input_embeds = self.language_model(input_ids=input_ids, embed_only=True).inputs_embeds
         B, N, C = input_embeds.shape
         if pixel_values is not None:
-            vit_embeds = self._extract_feature(pixel_values, grid_hw=grid_hw)
+            vit_embeds = self._extract_feature(pixel_values, grid_hw=grid_hw, rope_dtype=rope_dtype)
             input_embeds = input_embeds.reshape(B * N, C)
             flat_ids = input_ids.reshape(B * N)
             selected = flat_ids == self.img_context_token_id
@@ -1401,9 +1442,17 @@ class SenseNovaU1Pipeline(
         needs_img_cond = needs_cfg and (p.img_cfg_scale == 1 or p.cfg_scale != p.img_cfg_scale)
         needs_uncond = needs_cfg and p.img_cfg_scale != 1
 
+        # Adaptive RoPE precision, per request (server-side; client unchanged):
+        # bf16 under guidance (measured +0.055 base / +0.098 LoRA at cfg=4 on
+        # Ascend NPU), fp32 when cfg_scale == 1 (bf16 measured -0.042/-0.079
+        # there) and on every non-NPU platform. The dtype is threaded through
+        # the calls below and through _run_denoising_loop; nothing is stored
+        # on the shared vision modules.
+        rope_dtype = _adaptive_vision_rope_dtype(p.cfg_scale)
+
         # --- Condition query: full prompt + images ---
         query_cond = self._build_it2i_query(p.prompt, images_info, p.think_mode)
-        embeds_cond, idx_cond, mask_cond = self._build_it2i_inputs(query_cond, pixel_values, grid_hw)
+        embeds_cond, idx_cond, mask_cond = self._build_it2i_inputs(query_cond, pixel_values, grid_hw, rope_dtype)
 
         # --- Image-only condition: just "<image>" placeholders + pixel values ---
         if needs_img_cond:
@@ -1419,6 +1468,7 @@ class SenseNovaU1Pipeline(
                 query_img_cond,
                 pixel_values,
                 grid_hw,
+                rope_dtype,
             )
         else:
             embeds_img_cond = idx_img_cond = mask_img_cond = None
@@ -1509,6 +1559,8 @@ class SenseNovaU1Pipeline(
         """Shared denoising loop for both T2I and IT2I."""
         merge_size = self.merge_size
         image_prediction = ns.image_prediction
+        # Adaptive RoPE precision, per request (same rule as _forward_it2i).
+        rope_dtype = _adaptive_vision_rope_dtype(p.cfg_scale)
         grid = VisionGrid.from_tensor(ns.grid_hw)
         times = ns.timesteps[:-1]
         if is_it2i:
@@ -1542,6 +1594,7 @@ class SenseNovaU1Pipeline(
                 gen_model=True,
                 grid_hw=ns.grid_hw,
                 grid=grid,
+                rope_dtype=rope_dtype,
             ).view(p.batch_size, ns.token_h * ns.token_w, -1)
 
             t_expanded = t.expand(p.batch_size * ns.token_h * ns.token_w)
