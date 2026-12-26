@@ -31,6 +31,11 @@ conversation content without authorization.
 module/feature contract and user guide/example, or explain why unchanged.
 Use existing pages; a draft invariant is not an automatic blocker. -->
 
+<!-- For a new user-facing performance optimization, what runs by default on
+the tested deployment, when does it fall back, and where can users reproduce
+the comparison? If opt-in, explain the trade-off and link the recipe, deploy
+YAML, or user guide. -->
+
 ## Test Plan
 
 **vLLM Version:**
