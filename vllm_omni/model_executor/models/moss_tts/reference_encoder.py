@@ -30,6 +30,7 @@ import hashlib
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from functools import lru_cache
@@ -394,8 +395,16 @@ class MossReferenceEncoder:
         self._local_stream: torch.cuda.Stream | None = None
         self._gpu_prep = os.environ.get(_REF_ENCODE_GPU_PREP_ENV, "0") == "1"
         self._gpu_resamplers: dict[torch.device, torch.nn.Module] = {}
+        encoder_ref = weakref.ref(self)
+
+        def _encode_batch(payload: list[tuple[_Waveform, int]]) -> list:
+            encoder = encoder_ref()
+            if encoder is None:
+                raise RuntimeError("MossReferenceEncoder has been collected")
+            return encoder._encode_batch_sync(payload)
+
         self._batcher = _RefEncodeBatcher(
-            self._encode_batch_sync, window_ms=window_ms, max_batch=max_batch, max_inflight=inflight
+            _encode_batch, window_ms=window_ms, max_batch=max_batch, max_inflight=inflight
         )
 
     def _make_cache_key(self, name: str, created_at: int) -> tuple:
