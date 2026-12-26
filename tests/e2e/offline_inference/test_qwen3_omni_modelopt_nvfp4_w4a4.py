@@ -27,7 +27,7 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
 pytestmark = [
-    pytest.mark.full_model,
+    pytest.mark.slow,
     pytest.mark.omni,
 ]
 
@@ -54,9 +54,9 @@ def _qwen3_omni_env():
 
 def _stage_config():
     # enforce_eager=True here to keep CI memory + warm-up time bounded for the
-    # smoke test, matching the existing Qwen3-Omni e2e pattern (see
-    # test_qwen3_omni_autoround_w4a16_expansion.py). The throughput claims in
-    # the PR body are from explicit no-enforce-eager runs, not from this test.
+    # smoke test, matching the existing Qwen3-Omni e2e pattern. The throughput
+    # claims in the PR body are from explicit no-enforce-eager runs, not from
+    # this test.
     #
     # TODO: the production code path uses FULL_AND_PIECEWISE CUDA graphs.
     # The NaN clamp itself is graph-mode-independent so this enforce-eager

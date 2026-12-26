@@ -84,8 +84,6 @@ NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
     "Qwen3-TTS CustomVoice Full-Model Expansion",
-    "MiniCPM-o Offline Full-Model Modalities",
-    "MiniCPM-o Online Full-Model Modalities",
 )
 TINY_DIFFUSION_PATH = "tests/model_tests/diffusion/test_common_offline.py"
 TINY_DIFFUSION_STABLE_4GPU_CASES = (
@@ -1634,10 +1632,10 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "14",
+                "6",
                 "omni",
                 "rocm-omni-full-model-additions",
-                "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
                 "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
