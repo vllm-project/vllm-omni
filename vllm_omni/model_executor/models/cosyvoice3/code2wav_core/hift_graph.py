@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm_omni.model_executor.models.common.istft import retain_istft_tensors
+
 
 @dataclass
 class _DecodeGraph:
@@ -20,6 +22,7 @@ class _DecodeGraph:
     mel: torch.Tensor
     source: torch.Tensor
     output: torch.Tensor
+    retained_istft_tensors: tuple[torch.Tensor, ...] = ()
 
 
 class HiFTDecodeGraphs:
@@ -72,11 +75,12 @@ class HiFTDecodeGraphs:
                 self.decode(static_mel, static_source, finalize=finalize)
             torch.cuda.current_stream(mel.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.pool):
-                output = self.decode(static_mel, static_source, finalize=finalize)
+            with retain_istft_tensors() as captured_tensors:
+                with torch.cuda.graph(graph, pool=self.pool):
+                    output = self.decode(static_mel, static_source, finalize=finalize)
             if self.pool is None:
                 self.pool = graph.pool()
-            state = _DecodeGraph(graph, static_mel, static_source, output)
+            state = _DecodeGraph(graph, static_mel, static_source, output, tuple(captured_tensors))
             self.graphs[key] = state
         state.mel.copy_(mel)
         state.source.copy_(source)

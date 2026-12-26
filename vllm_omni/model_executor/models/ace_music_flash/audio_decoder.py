@@ -23,6 +23,8 @@ from torch.nn import functional as F
 from torch.nn.utils.parametrizations import weight_norm
 from torch.nn.utils.parametrize import remove_parametrizations
 
+from vllm_omni.model_executor.models.common.istft import overlap_add_istft
+
 
 def istft_center_true(
     x: Tensor,
@@ -35,15 +37,14 @@ def istft_center_true(
     """Reconstruct audio from centered complex spectrogram ``(B, n_fft//2+1, T)``."""
     pad_right = hop_length // 2
     istft_length = original_length + pad_right
-    wav = torch.istft(
+    wav = overlap_add_istft(
         x,
-        n_fft=n_fft,
-        hop_length=hop_length,
+        n_fft,
+        hop_length,
+        window,
         win_length=win_length,
-        window=window,
-        center=True,
+        padding="center",
         length=istft_length,
-        onesided=True,
     )
     return wav[:, :original_length]
 

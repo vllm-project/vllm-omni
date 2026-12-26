@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -27,6 +28,8 @@ import torch
 from omegaconf import DictConfig
 from torch import Tensor, nn
 from torch.nn import functional as F
+
+from vllm_omni.model_executor.models.common.istft import get_cached_window, overlap_add_istft
 
 
 @contextmanager
@@ -204,54 +207,18 @@ def spec_to_wav(
         if window_fn != torch.hann_window:
             raise ValueError(f"`window_fn` should be 'torch.hann_window', but got '{window_fn}'.")
 
-        # Calculate padding and number of frames
-        pad = (win_length - hop_length) // 2
-        T = spec.size(-1)
-        window = window_fn(win_length, device=spec.device)
-
-        # 1. Inverse FFT
-        # Convert from frequency domain back to time domain for each frame.
-        ifft = torch.fft.irfft(spec, n=n_fft, dim=-2, norm="backward")
-        window_unsqz = window.unsqueeze(-1)
-
-        # 2. Optionally constrain values
-        if constrain_value_range:
-            ifft = torch.where(
-                ifft >= 0,
-                torch.minimum(ifft, window_unsqz),
-                torch.maximum(ifft, -window_unsqz),
-            )
-
-        # 3. Apply window to the IFFT result
-        ifft = ifft * window_unsqz
-
-        # 4. Overlap and Add
-        # Use `torch.nn.functional.fold` to perform the overlap-add operation efficiently.
-        # This reconstructs the continuous signal from the windowed frames.
-        output_size = (T - 1) * hop_length + win_length
-        wav = F.fold(
-            ifft,
-            output_size=(1, output_size),
-            kernel_size=(1, win_length),
-            stride=(1, hop_length),
-        )[..., 0, 0, pad:-pad]
-
-        # 5. Calculate the window envelope for normalization
-        # This is necessary to correct for the energy added by overlapping windows.
-        window_sq = window.square().expand(T, -1).transpose(0, 1)
-        window_envelope = F.fold(
-            window_sq,
-            output_size=(1, output_size),
-            kernel_size=(1, win_length),
-            stride=(1, hop_length),
-        ).squeeze()[pad:-pad]
-
-        # 6. Normalize the waveform
-        # Divide by the window envelope to get the final reconstructed signal.
-        assert (window_envelope > 1e-11).all(), "Window envelope has zero values, cannot normalize."
-        wav = wav / window_envelope
-
-        return wav
+        window = get_cached_window(win_length, window_fn, spec.device, torch.float32)
+        return overlap_add_istft(
+            spec,
+            n_fft,
+            hop_length,
+            window,
+            win_length=win_length,
+            padding="same",
+            constrain_value_range=constrain_value_range,
+            cache_by_window_ptr=False,
+            window_cache_key=window_fn,
+        )
 
 
 # ==============================================================================
