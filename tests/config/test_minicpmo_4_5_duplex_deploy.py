@@ -425,14 +425,22 @@ def test_npu_deploy_disables_fused_batch_decode_by_default(monkeypatch, deploy_n
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is False
 
 
-def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None:
+def test_npu_deploy_can_enable_stage_optimizations(monkeypatch, tmp_path) -> None:
     profile = {
         "base_config": get_deploy_config_path(_DEPLOY),
-        "platforms": {"npu": {"stages": [{"stage_id": 1, "additional_config": {"fused_batch_decode": True}}]}},
+        "platforms": {
+            "npu": {
+                "stages": [
+                    {"stage_id": 0, "additional_config": {"enable_prefill_w8a8": True}},
+                    {"stage_id": 1, "additional_config": {"fused_batch_decode": True}},
+                ]
+            }
+        },
     }
     path = tmp_path / "derived.yaml"
     path.write_text(yaml.safe_dump(profile))
     _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    assert stages[0].yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is True
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
 
 
@@ -442,6 +450,7 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER
+    assert thinker.yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is False
     assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
     assert thinker.yaml_engine_args["additional_config"]["ngram_single_token_graphs"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
@@ -823,6 +832,10 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "cli_spec", True),
+        ("npu", _DEPLOY, {}, "yaml_spec", True),
+        ("npu", _DEPLOY, {}, "yaml_inherited", True),
+        ("npu", _DEPLOY, {}, "yaml_shadowed", True),
         ("npu", _DEPLOY, {}, "unsupported", True),
         ("npu", _DEPLOY, {}, "yaml_cap", True),
         ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
@@ -856,12 +869,21 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         lambda device: device == 0 and deployment != "unsupported",
     )
     path = Path(get_deploy_config_path(deploy_name))
-    if deployment == "yaml_cap":
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        stage = next(s for s in raw["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
-        stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
+    spec = {"method": "ngram", "num_speculative_tokens": 7, "prompt_lookup_min": 1, "prompt_lookup_max": 1}
+    if deployment == "cli_spec":
+        cli_overrides = {"stage_0_speculative_config": spec.copy()}
+    elif deployment.startswith("yaml_"):
+        overlay: dict = {"base_config": str(path)}
+        if deployment == "yaml_shadowed":
+            overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
+        elif deployment == "yaml_spec":
+            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
+        elif deployment == "yaml_cap":
+            overlay = yaml.safe_load(path.read_text(encoding="utf-8"))
+            stage = next(s for s in overlay["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
+            stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
         path = tmp_path / deploy_name
-        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
     deploy = load_deploy_config(path)
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
@@ -880,6 +902,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
     if deployment == "mr1":
         code2wav.model_config.use_v2_model_runner = False
+    original_spec = deepcopy(thinker.speculative_config)
     original_modes = {stage.stage_id: stage.compilation_config for stage in engine.stage_configs}
     engine._initialize_stages(stage_init_timeout=1)
 
@@ -899,7 +922,14 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.max_prefill_cudagraph_capture_tokens == 128
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
-    use_full_profile = prepared and deployment == "default"
+    explicit_spec = deployment in ("cli_spec", "yaml_spec")
+    use_full_profile = prepared and (explicit_spec or deployment in ("default", "yaml_inherited", "yaml_shadowed"))
+    if deployment == "yaml_shadowed":
+        assert original_spec == spec
+    if explicit_spec:
+        assert engine_args["speculative_config"] == spec
+    else:
+        assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
     if use_full_profile:
         assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
         assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]

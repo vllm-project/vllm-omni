@@ -15,9 +15,11 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import has_colocated_npu_duplex_placement
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
     HISTORY_WINDOW,
     _codec_int_param,
+    _native_duplex_output_metadata,
     _request_key,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -54,9 +56,17 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
-def prepare_request(talker, info, row):
-    if not isinstance(info, dict) or info.get("native_duplex") or info.get("_omni_is_prefill"):
+def prepare_request(talker, info, row, *, runner=None):
+    if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
+    if info.get("native_duplex"):
+        if (
+            runner is None
+            or runner.vllm_config.model_config.enforce_eager
+            or not has_colocated_npu_duplex_placement(getattr(runner.vllm_config, "additional_config", None) or {})
+        ):
+            return None
+        talker._flush_deferred_cleanup()
     request_id = _request_key(info, row)
     state = talker._request_audio_states.get(request_id)
     sampler = getattr(talker, "_request_host_codec_states", {}).get(request_id)
@@ -97,7 +107,7 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     infos = model_inputs.get("model_intermediate_buffer", ())
     if len(infos) != 1:
         return None
-    live = prepare_request(talker, infos[0], 0)
+    live = prepare_request(talker, infos[0], 0, runner=runner)
     if live is None:
         return None
     metadata = runner.model_state.attn_metadata
@@ -159,6 +169,8 @@ class TalkerFusedGraph:
         self.capacity = capacity
         self.talker = talker
         self.eos = talker._codec_eos_id
+        self.native_checks = 0
+        self.native_failed = False
         device = live.embeds.device
         self.embeds = torch.empty_like(live.embeds[:1])
         self.positions = torch.empty_like(live.positions[:WIDTH])
@@ -202,6 +214,7 @@ class TalkerFusedGraph:
             self.metadata.append(dict.fromkeys(live.metadata, metadata))
         self.graph = None
         self.qualified: bool | None = None
+        self.native_attempts = 0
         self.desc = BatchDescriptor(num_tokens=1)
 
     def bind(self, live):
@@ -382,13 +395,13 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     def baseline():
         return runner._run_kstep_frames(model_inputs, batch, run_model=run_model)
 
+    length = None
     if getattr(runner, "_talker_fused_disabled", False):
         return baseline()
     model_len = runner.model_config.max_model_len
     hybrid = hybrid_enabled(runner)
     if model_len != CAPACITY and not hybrid:
         return baseline()
-    length = None
     if hybrid and batch.num_reqs == 1:
         length = scheduled_length(batch, 1, WIDTH)
         if length is None or length > CAPACITY:
@@ -398,6 +411,7 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if live is None:
         return baseline()
 
+    native = live.info.get("native_duplex") is True
     capacity = CAPACITY
     lengths = getattr(batch, "seq_lens_np", None)
     if lengths is not None and len(lengths) >= 1 and runner.vllm_config.cache_config.block_size == 128:
@@ -413,39 +427,67 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             graph = graphs[capacity] = TalkerFusedGraph(runner, talker, live, capacity=capacity)
         except ValueError:
             runner._talker_fused_disabled = True
+            graphs.clear()
             logger.exception("[talker-fused-decode] graph setup declined")
             return baseline()
-    if graph.qualified is False:
+    if graph.qualified is False and not native:
         return baseline()
-    shadow = graph.qualified is None
+    native_checks = getattr(graph, "native_checks", 0)
+    if native and getattr(graph, "native_failed", False):
+        return baseline()
+    if native:
+        shadow = native_checks < 2
+        if shadow and graph.native_attempts >= 16:
+            return baseline()
+    else:
+        shadow = graph.qualified is None
     if tuple(live.metadata) != graph.layer_names:
         return baseline()
+    if native and shadow:
+        graph.native_attempts += 1
+        logger.info_once("[talker-native-shadow] eligible 16-frame duplex decode reached")
     graph.bind(live)
-    saved = graph.snapshot_kv() if shadow else None
+    # Native guard and replay failures must undo speculative KV writes before fallback.
+    saved = graph.snapshot_kv() if shadow or native else None
     try:
         hidden, packed = graph.run()
         codes, stops, guard, draws = summarize(packed)
-        if not shadow:
-            if guard:
-                # Every speculative write belongs to this step's reserved
-                # range. The baseline overwrites the consumed prefix and
-                # the scheduler drops the remainder on EOS.
-                logger.info("[talker-fused-decode] numeric fallback req=%s", live.request_id)
-                return baseline()
-            runner._kstep_ran_last = True
-            return commit(talker, live, hidden, packed, codes, stops, draws)
-        assert saved is not None
-        slots = saved[0]
-        shadow_kv = [cache.index_select(0, slots) for cache in graph.kv]
+        if shadow:
+            assert saved is not None
+            slots = saved[0]
+            shadow_kv = [cache.index_select(0, slots) for cache in graph.kv]
     except (RuntimeError, TypeError, AttributeError):
         runner._talker_fused_disabled = True
+        graphs.clear()
         logger.exception("[talker-fused-decode] capture or replay failed")
         if saved is not None:
             graph.restore_kv(saved)
         return baseline()
+    if not shadow:
+        if guard:
+            logger.info("[talker-fused-decode] numeric fallback req=%s", live.request_id)
+            if native:
+                assert saved is not None
+                graph.restore_kv(saved)
+            return baseline()
+        metadata = _native_duplex_output_metadata([live.info]) if native else None
+        result = commit(talker, live, hidden, packed, codes, stops, draws)
+        if metadata is not None:
+            result.multimodal_outputs["meta"].update(metadata)
+            logger.debug("[talker-native-fused] committed ordinary step: codes=%d capacity=%d", len(codes), capacity)
+        runner._kstep_ran_last = True
+        return result
     graph.restore_kv(saved)
     result = baseline()
     ok = check_shadow(talker, result, live, packed, shadow_kv, slots, graph)
+    if native:
+        logger.debug("[talker-native-shadow] parity=%s guard=%s capacity=%d", ok, guard, capacity)
+        if not guard:
+            if ok:
+                graph.native_checks = native_checks + 1
+            else:
+                graph.native_failed = True
+        return result
     if not guard:
         graph.qualified = ok
         if not ok:

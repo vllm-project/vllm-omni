@@ -234,6 +234,7 @@ def encode_streaming_audio_batch(
     pool_step: int,
     page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
     native_cache: bool = False,
+    paged_graph=None,
 ) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | EncoderDecoderCache | None]]:
     """Encode one streaming unit per session, optionally retaining Ascend's native session caches.
 
@@ -243,7 +244,6 @@ def encode_streaming_audio_batch(
     weight = encoder.conv1.weight
     dtype, device = weight.dtype, weight.device
     max_positions = int(encoder.embed_positions.weight.shape[0])
-    embed_dim, num_heads = int(encoder.config.d_model), int(encoder.config.encoder_attention_heads)
 
     outputs: list[torch.Tensor | None] = [None] * len(chunks)
     caches = [chunk.cache for chunk in chunks]
@@ -265,7 +265,11 @@ def encode_streaming_audio_batch(
         feature_length = frames if chunk.feature_length is None else int(chunk.feature_length)
         pooled_length = ((feature_length - 1) // 2 + 1 - pool_step) // pool_step + 1
         cache = chunk.cache
-        if native_cache:
+        if paged_graph is not None:
+            if cache is None or cache.length + length >= max_positions:
+                cache = paged_graph.history.new_session()
+            row = _Row(index, frames, prefix, length, pooled_length, cache, past=cache.length)
+        elif native_cache:
             assert cache is None or isinstance(cache, EncoderDecoderCache)
             past = 0 if cache is None else int(cache.self_attention_cache.get_seq_length())
             if past + length >= max_positions:
@@ -305,48 +309,16 @@ def encode_streaming_audio_batch(
     hidden = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
     hidden = hidden + _position_rows(encoder, rows)
 
-    # Every per-row view is built once here, not per layer: at batch sizes
-    # that matter the host cost of view ops, not the GPU, bounds this loop.
-    views = []
-    for row in rows:
-        if isinstance(row.cache, StreamingAudioKVCache):
-            row.cache.reserve(row.total, dtype=dtype, device=device)
-            views.append(row.cache.layer_views(row.past, row.total))
-    lengths = [row.length for row in rows]
-    total_rows = sum(lengths)
-    head_dim = embed_dim // num_heads
-    if native_cache:
-        # Transformers converts the all-zero additive mask to bool on Ascend before calling SDPA.
-        masks = [torch.ones((1, 1, row.length, row.total), dtype=torch.bool, device=device) for row in rows]
+    if paged_graph is not None:
+        batch = paged_graph.history.prepare(rows)
+        replay = paged_graph.run(hidden, [row.length for row in rows], batch)
+        hidden = (
+            replay
+            if replay is not None
+            else _encode_layers(encoder, rows, hidden, native_cache, implementation, paged_graph.history, batch)
+        )
     else:
-        masks = [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
-    for layer_index, layer in enumerate(encoder.layers):
-        attention = layer.self_attn
-        residual = hidden
-        normed = layer.self_attn_layer_norm(hidden)
-        query = attention.q_proj(normed) * attention.scaling
-        key, value = attention.k_proj(normed), attention.v_proj(normed)
-        queries = query.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
-        if native_cache:
-            keys = key.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
-            values = value.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
-            attended = [
-                _attend_native_cache(row, layer_index, q.contiguous(), k.contiguous(), v.contiguous(), mask)
-                for row, q, k, v, mask in zip(rows, queries, keys, values, masks, strict=True)
-            ]
-        else:
-            destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
-            torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
-            attended = [
-                _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
-                for row_query, view, mask in zip(queries, views, masks, strict=True)
-            ]
-        # [1, heads, rows, head_dim] per row -> packed [rows, embed_dim].
-        attended_rows = (attended[0] if len(attended) == 1 else torch.cat(attended, dim=2)).transpose(1, 2)
-        hidden = residual + attention.out_proj(attended_rows.reshape(total_rows, embed_dim))
-        residual = hidden
-        hidden = layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden)))
-        hidden = residual + layer.fc2(hidden)
+        hidden = _encode_layers(encoder, rows, hidden, native_cache, implementation)
     hidden = encoder.layer_norm(hidden)
     embeds = projection(hidden)
     if all(row.length % pool_step == 0 for row in rows):
@@ -366,6 +338,58 @@ def encode_streaming_audio_batch(
             row.cache.length = row.total
         caches[row.index] = row.cache
     return outputs, caches
+
+
+def _encode_layers(encoder, rows, hidden, native_cache, implementation, history=None, batch=None):
+    dtype, device = hidden.dtype, hidden.device
+    embed_dim, num_heads = int(encoder.config.d_model), int(encoder.config.encoder_attention_heads)
+    # Every per-row view is built once here, not per layer: at batch sizes
+    # that matter the host cost of view ops, not the GPU, bounds this loop.
+    views = []
+    for row in rows:
+        if history is None and isinstance(row.cache, StreamingAudioKVCache):
+            row.cache.reserve(row.total, dtype=dtype, device=device)
+            views.append(row.cache.layer_views(row.past, row.total))
+    lengths = [row.length for row in rows]
+    total_rows = sum(lengths)
+    head_dim = embed_dim // num_heads
+    if history is not None:
+        masks = []
+    elif native_cache:
+        # Transformers converts the all-zero additive mask to bool on Ascend before calling SDPA.
+        masks = [torch.ones((1, 1, row.length, row.total), dtype=torch.bool, device=device) for row in rows]
+    else:
+        masks = [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
+    for layer_index, layer in enumerate(encoder.layers):
+        attention = layer.self_attn
+        residual = hidden
+        normed = layer.self_attn_layer_norm(hidden)
+        query = attention.q_proj(normed) * attention.scaling
+        key, value = attention.k_proj(normed), attention.v_proj(normed)
+        if history is not None:
+            attended_rows = history.attend(layer_index, query, key, value, batch)
+        else:
+            queries = query.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+            if native_cache:
+                keys = key.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+                values = value.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+                attended = [
+                    _attend_native_cache(row, layer_index, q.contiguous(), k.contiguous(), v.contiguous(), mask)
+                    for row, q, k, v, mask in zip(rows, queries, keys, values, masks, strict=True)
+                ]
+            else:
+                destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
+                torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
+                attended = [
+                    _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
+                    for row_query, view, mask in zip(queries, views, masks, strict=True)
+                ]
+            attended_rows = (attended[0] if len(attended) == 1 else torch.cat(attended, dim=2)).transpose(1, 2)
+        hidden = residual + attention.out_proj(attended_rows.reshape(total_rows, embed_dim))
+        residual = hidden
+        hidden = layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden)))
+        hidden = residual + layer.fc2(hidden)
+    return hidden
 
 
 _NEG_INF = float("-inf")

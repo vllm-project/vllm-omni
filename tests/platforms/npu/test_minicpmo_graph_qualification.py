@@ -283,6 +283,29 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches, mode, ro
     assert graph.run.call_count == (2 if matches else 1)
 
 
+def test_native_fused_shadow_attempts_are_per_capacity(monkeypatch):
+    graphs = {
+        cap: Mock(layer_names=("layer",), native_failed=False, native_checks=0, native_attempts=0) for cap in (128, 256)
+    }
+    graphs[128].native_attempts = 16
+    graphs[256].run.side_effect = RuntimeError("capture failed")
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        model=object(),
+        _talker_fused_graphs=graphs.copy(),
+        _run_kstep_frames=Mock(return_value="reference"),
+    )
+    live = SimpleNamespace(info={"native_duplex": True}, metadata={"layer": object()})
+    monkeypatch.setattr(talker_fused_decode, "prepare_step", lambda *args: live)
+    for length in (64, 192):
+        batch = SimpleNamespace(seq_lens_np=np.array([length]))
+        assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
+    graphs[128].run.assert_not_called()
+    graphs[256].run.assert_called_once()
+    assert graphs[256].native_attempts == 1
+
+
 def _make_fused_batch():
     rows, width = 2, talker_fused_batch.WIDTH
     size = rows * width
@@ -604,3 +627,84 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
 )
 def test_talker_prefill_bucket_rounds_live_lengths(length, bucket):
     assert prefill_graph.talker_prefill_bucket(length) == bucket
+
+
+def test_prefill_reload_keeps_graph_addresses_and_original_forward(monkeypatch):
+    from vllm_omni.platforms.npu.worker import thinker_prefill_w8a8 as prefill
+
+    layer = torch.nn.Linear(2, 2)
+    layer.mlp = SimpleNamespace(gate_up_proj=layer)
+    original = layer.forward
+    monkeypatch.setattr(prefill, "pack_gate_up", lambda w: (w.clone(), w.sum(1)))
+    assert prefill._pack_or_refresh([layer]) == 1
+    packed, scale = layer._minicpmo_w8a8_gate_up, layer._minicpmo_w8a8_weight_scale
+    with torch.no_grad():
+        layer.weight.fill_(7)
+    assert prefill._pack_or_refresh([layer]) == 1
+    assert layer._minicpmo_bf16_forward == original
+    assert layer._minicpmo_w8a8_gate_up is packed and layer._minicpmo_w8a8_weight_scale is scale
+    torch.testing.assert_close(packed, layer.weight)
+    torch.testing.assert_close(scale, layer.weight.sum(1))
+
+
+def test_prefill_failed_repack_does_not_publish_partial_weights(monkeypatch):
+    from vllm_omni.platforms.npu.worker import thinker_prefill_w8a8 as prefill
+
+    layers = [torch.nn.Linear(2, 2) for _ in range(2)]
+    for layer in layers:
+        layer.mlp = SimpleNamespace(gate_up_proj=layer)
+    monkeypatch.setattr(prefill, "pack_gate_up", lambda w: (w.clone(), w.sum(1)))
+    assert prefill._pack_or_refresh(layers) == 2
+    first = layers[0]
+    before = first._minicpmo_w8a8_gate_up.clone()
+
+    def pack(weight):
+        if weight is layers[1].weight:
+            raise RuntimeError("failed to pack second layer")
+        return weight + 1, weight.sum(1)
+
+    monkeypatch.setattr(prefill, "pack_gate_up", pack)
+    with pytest.raises(RuntimeError, match="second layer"):
+        prefill._pack_or_refresh(layers)
+    torch.testing.assert_close(first._minicpmo_w8a8_gate_up, before)
+
+
+@pytest.mark.parametrize("setup_failure", [True, False])
+def test_disabled_fused_decode_releases_cached_graphs(monkeypatch, setup_failure):
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        model=object(),
+        _talker_fused_graphs={256: object()},
+        _run_kstep_frames=Mock(return_value="reference"),
+    )
+    live = SimpleNamespace(info={"native_duplex": True}, metadata={"layer": object()})
+    monkeypatch.setattr(talker_fused_decode, "prepare_step", lambda *args: live)
+    graph = Mock(layer_names=("layer",), native_failed=False, native_checks=0, native_attempts=0)
+    graph.run.side_effect = RuntimeError("capture failed")
+    factory = Mock(return_value=graph, side_effect=ValueError("setup failed") if setup_failure else None)
+    monkeypatch.setattr(talker_fused_decode, "TalkerFusedGraph", factory)
+    batch = SimpleNamespace(seq_lens_np=np.array([64]))
+    assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
+    assert runner._talker_fused_disabled
+    assert not runner._talker_fused_graphs
+    if not setup_failure:
+        graph.restore_kv.assert_called_once_with(graph.snapshot_kv.return_value)
+
+
+def test_whisper_workspace_uses_largest_query_not_last_bucket(monkeypatch):
+    from vllm_omni.platforms.npu.models import minicpmo_whisper_paged_graph as paged
+
+    cache = torch.empty(2, 128, 1, 8)
+    graph = object.__new__(paged.WhisperPagedTransformerGraph)
+    graph.encoder = SimpleNamespace(layers=[object()])
+    graph.history = SimpleNamespace(storage=cache, num_heads=1, head_dim=8, layer_storage=lambda _: (cache, cache))
+    graph._columns = {cap: torch.arange(cap) for cap in paged.PAGED_GRAPH_CAPS}
+    graph._shared_workspace = None
+    sizes = [1, 2, 8, 4, 5, 6, 7, 3]
+    query = Mock(side_effect=[torch.empty(n) for n in sizes])
+    monkeypatch.setattr(paged.torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", query)
+    graph._size_shared_workspace([(b, c) for b in paged.PAGED_GRAPH_BATCHES for c in paged.PAGED_GRAPH_CAPS])
+    assert query.call_count == 8
+    assert graph._shared_workspace is not None
+    assert graph._shared_workspace.numel() == max(sizes)

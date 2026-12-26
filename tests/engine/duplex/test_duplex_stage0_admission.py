@@ -227,3 +227,25 @@ class _RunnerTable:
         if req_id in self._ids:
             self._ids.remove(req_id)
             self._free += 1
+
+
+def test_queued_append_releases_stage0_row_before_peer_resumes(tmp_path: Path) -> None:
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, max_num_seqs=1)
+    sched.add_request(duplex_append("fresh", 4))
+    engine_step(sched)
+    sched.add_request(duplex_append("busy", 4))
+    first = sched.schedule()
+    assert "busy" in first.num_scheduled_tokens
+    sched.add_request(duplex_append("fresh", 4))
+    sched.add_request(duplex_append("busy", 4))
+    sched.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["busy"], sampled_token_ids=[[3]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
+        ),
+    )
+    assert sched.requests["busy"].status == RequestStatus.WAITING
+    second = sched.schedule()
+    assert "fresh" in second.num_scheduled_tokens
+    assert "busy" in second.preempted_req_ids
+    assert sched.requests["busy"].num_computed_tokens > 0
