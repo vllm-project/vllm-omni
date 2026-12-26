@@ -269,6 +269,28 @@ def test_expert_tile_propagates_other_errors(monkeypatch, expert_launch):
     assert not kernels._RESOLVED_BLOCK_CONFIG
 
 
+def scatter_case(device="cpu"):
+    """Three heads of four experts with uneven and empty experts, so several slots land on one (token, head)."""
+
+    generator = torch.Generator().manual_seed(11)
+    lengths = torch.tensor([3, 0, 2, 1, 0, 0, 4, 1, 2, 2, 0, 1])
+    offsets = torch.cat([torch.zeros(1, dtype=torch.long), lengths.cumsum(0)])
+    gather_ids = torch.randint(0, 5, (int(offsets[-1]),), generator=generator, dtype=torch.int32)
+    sorted_output = torch.randn(int(offsets[-1]), 8, generator=generator)
+    reference = torch.empty(5, 3, 8)
+    expected = torch.zeros_like(reference)
+    for expert in range(lengths.numel()):
+        for slot in range(int(offsets[expert]), int(offsets[expert + 1])):
+            expected[gather_ids[slot], expert // 4] += sorted_output[slot]
+    tensors = (sorted_output, reference, gather_ids, offsets)
+    return tuple(tensor.to(device) for tensor in tensors), expected
+
+
+def test_deterministic_scatter_sums_each_slot_into_its_token_and_head():
+    args, expected = scatter_case()
+    torch.testing.assert_close(kernels._deterministic_scatter(*args), expected)
+
+
 @pytest.mark.parametrize("major", [None, 8, 9, 10])
 def test_expert_tile_candidates_use_requested_device(monkeypatch, major):
     def capability(device_id):

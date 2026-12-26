@@ -5,6 +5,8 @@
 
 Run it on each checkout with the same arguments to compare them. ``--save-output`` on one checkout and
 ``--compare`` on the other report the relative L2 between their step outputs for the same weights and inputs.
+``--attention native`` and ``--moe native`` replace one platform layer with the native reference, so the
+platform layers' latency can be attributed one at a time on the same checkout.
 """
 
 import argparse
@@ -16,8 +18,10 @@ from pathlib import Path
 import torch
 
 from vllm_omni.diffusion.models.magi2 import attention as magi_attention
+from vllm_omni.diffusion.models.magi2 import modeling_magi2
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2MoEConfig, Magi2PreviewConfig
-from vllm_omni.diffusion.models.magi2.layers import Magi2MultiHeadMoE, MultiModalityRMSNorm
+from vllm_omni.diffusion.models.magi2.layers import MultiModalityRMSNorm
+from vllm_omni.diffusion.models.magi2.layers.native import varlen_attention_with_sink as native_attention
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoE as NativeMoE
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransformer
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import Magi2DataProxy, Magi2PreviewDataProxyConfig
@@ -97,8 +101,14 @@ def main() -> None:
     parser.add_argument("--save-output", type=Path, help="Save the untimed step output of each shape here")
     parser.add_argument("--compare", type=Path, help="Directory of another checkout's --save-output")
     parser.add_argument("--json", type=Path, help="Write the result record here as well")
+    parser.add_argument("--attention", choices=["platform", "native"], default="platform")
+    parser.add_argument("--moe", choices=["platform", "native"], default="platform")
     args = parser.parse_args()
 
+    if args.attention == "native":
+        magi_attention.varlen_attention_with_sink = native_attention
+    if args.moe == "native":
+        modeling_magi2.Magi2MultiHeadMoE = NativeMoE
     device = torch.device(torch.accelerator.current_accelerator().type, 0)
     model = build_model(args.layers, args.seed, device)
     compile_model(model, args.mode, args.cache_dir)
@@ -110,7 +120,7 @@ def main() -> None:
         "torch": torch.__version__,
         "device": torch.accelerator.current_accelerator().type,
         "attention": magi_attention.varlen_attention_with_sink.__module__,
-        "moe": Magi2MultiHeadMoE.__module__,
+        "moe": modeling_magi2.Magi2MultiHeadMoE.__module__,
         "shapes": {},
     }
     for shape in args.shape:

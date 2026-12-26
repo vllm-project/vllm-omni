@@ -11,6 +11,8 @@ stop pointing into it.
 """
 
 import copy
+import gc
+import weakref
 
 import pytest
 import torch
@@ -146,6 +148,24 @@ def test_packed_w13_falls_back_to_copy_when_not_owned():
         module.d_head,
     )
     assert module._get_owned_w13() is None
+
+
+@pytest.mark.cpu
+def test_unowned_fallback_keeps_no_packed_copy_and_follows_updates():
+    """Under layerwise offload every streamed block is unowned, so a kept copy would stay resident per block."""
+
+    module = make_module()
+    packed = module._get_bf16_packed_w13()
+    released = weakref.ref(packed)
+    del packed
+    gc.collect()
+    assert released() is None
+
+    with torch.no_grad():
+        module.W_gate.add_(1)
+    expected = copy.deepcopy(module)
+    expected._rebind_w13_to_owned_bank()
+    assert torch.equal(module._get_bf16_packed_w13(), expected._get_owned_w13())
 
 
 @pytest.mark.cpu
