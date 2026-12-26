@@ -165,7 +165,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     requires_raw_input_tokens = True
     preprocess_keeps_mm_inputs = True
     use_async_omni_output = True
-    supports_mrv2_prefix_cache_outputs = False
+    supports_prefix_cache_outputs = False
     supports_encoder_tp_data = True
     _colocated_npu_duplex = False
     talker = None

@@ -72,10 +72,26 @@ def test_output_cache_legacy_opt_in_and_explicit_opt_out():
     class DisabledModel(LegacyModel):
         supports_prefix_cache_outputs = None
 
+    class CanonicalOptInBase:
+        supports_prefix_cache_outputs = True
+
+    class LegacyOptOutChild(CanonicalOptInBase):
+        supports_mrv2_prefix_cache_outputs = False
+
+    class CanonicalOptOutBase:
+        supports_prefix_cache_outputs = False
+
+    class LegacyOptInChild(CanonicalOptOutBase):
+        supports_mrv2_prefix_cache_outputs = True
+
     assert ModelCachePolicy.for_stage(DisabledModel()).native_kv_cache_only
     assert ModelCachePolicy.for_stage(object()).native_kv_cache_only
     assert ModelCachePolicy.for_stage(LegacyModel()).needs_full_hidden_states
     assert ModelCachePolicy.for_stage(NativeOnlyModel()).native_kv_cache_only
+    assert ModelCachePolicy.for_stage(LegacyOptOutChild()).native_kv_cache_only
+    assert not ModelCachePolicy.for_stage(LegacyOptOutChild()).needs_full_hidden_states
+    assert not ModelCachePolicy.for_stage(LegacyOptInChild()).native_kv_cache_only
+    assert ModelCachePolicy.for_stage(LegacyOptInChild()).needs_full_hidden_states
 
 
 def test_shutdown_releases_cache_after_runner_resources(monkeypatch):

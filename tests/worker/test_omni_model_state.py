@@ -2170,12 +2170,17 @@ def test_positions_updated_before_graph_replay_and_padding_untouched():
         assert all("canvas_positions" not in row for row in buffers)
 
 
-def test_positions_updated_after_prepare_prefill_batch_on_mixed_batch():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_positions_updated_after_prepare_prefill_batch_on_mixed_batch(legacy):
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import apply_canvas_positions
 
     state = _make_state(has_preprocess=True)
     _fill_buffers(state, "first", "second")
-    state.model.prepare_input_positions = apply_canvas_positions
+    if legacy:
+        del state.model.prepare_input_positions
+        state.model.prepare_positions_mrv2 = apply_canvas_positions
+    else:
+        state.model.prepare_input_positions = apply_canvas_positions
     batched_reqs: list[str] = []
 
     def preprocess_batch(*, req_infos, device):
