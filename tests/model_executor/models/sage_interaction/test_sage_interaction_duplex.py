@@ -152,6 +152,61 @@ def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     assert 151645 not in ids[1:-1]
 
 
+@pytest.mark.parametrize(
+    ("output", "content"),
+    [
+        ('{"content":0,"unit":"C"}', '{"content":0,"unit":"C"}'),
+        ('{"content":"rows","query":"SELECT 1","task_id":"job-7"}', None),
+        ('{"event":"concert","seats":0}', None),
+        ('{"type":"reading","content":0}', None),
+        pytest.param('{"value":' + "1" * 5000 + "}", None, id="integer-beyond-the-python-digit-limit"),
+        ('{"content":0}', "0"),
+        ('{"content":false}', "false"),
+        ('{"content":null}', ""),
+        ('{"content":{"temp":0}}', '{"temp":0}'),
+        ('{"content":"Sunny"}', "Sunny"),
+        ('{"type":"delegate_result","content":0}', "0"),
+    ],
+)
+def test_tool_result_reaches_the_model_with_its_data_and_original_call(output: str, content: str | None) -> None:
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers[""] = tok
+
+    updated = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="internlm/Sage-Interaction"),
+        {},
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": output},
+    )
+
+    (pending,) = updated[SAGE_PENDING_TOOL_RESULTS_KEY]
+    assert json.loads(tok.decode(pending["token_ids"]).removeprefix("tool\n")) == {
+        "type": "delegate_result",
+        "task_id": "call_1",
+        "status": "ok",
+        "query": "check weather",
+        "content": output if content is None else content,
+    }
+
+
+def test_delegate_envelope_keeps_the_original_call_identity() -> None:
+    envelope = {
+        "type": "delegate_result",
+        "task_id": "job-7",
+        "query": "from the backend",
+        "status": "error",
+        "content": "Timed out",
+        "event": "time_up",
+        "event_id": "evt_1",
+    }
+
+    payload = format_delegate_result_payload(
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": json.dumps(envelope)}
+    )
+
+    assert payload == {**envelope, "task_id": "call_1", "query": "check weather"}
+
+
 def test_capabilities_and_tool_validation() -> None:
     plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
     caps = plugin.capabilities(max_sessions=4)

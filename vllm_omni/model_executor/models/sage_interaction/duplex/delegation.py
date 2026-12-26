@@ -116,8 +116,23 @@ def extract_delegate_query(raw_text: str) -> str | None:
     return cleaned
 
 
+def _result_content(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def format_delegate_result_payload(item: Mapping[str, object]) -> dict[str, object]:
-    """Build the upstream ``delegate_result`` JSON body from a function_call_output item."""
+    """Build the upstream ``delegate_result`` JSON body from a function_call_output item.
+
+    A JSON object in ``output`` is unwrapped only when it declares
+    ``"type": "delegate_result"`` or is exactly ``{"content": ...}``, the reply
+    shape of the upstream backend. Any other JSON is tool data and is passed on
+    unchanged as ``content``. ``task_id`` and ``query`` always come from the
+    original call.
+    """
     call_id = str(item.get("call_id") or "").strip()
     raw_output = item.get("output")
     raw_arguments = item.get("arguments")
@@ -133,43 +148,35 @@ def format_delegate_result_payload(item: Mapping[str, object]) -> dict[str, obje
     elif isinstance(raw_arguments, Mapping) and isinstance(raw_arguments.get("query"), str):
         query = str(raw_arguments["query"])
 
-    # If the client already sent a structured JSON delegate_result envelope in
-    # `output`, preserve its recognized fields (status, content, event, event_id,
-    # query, task_id) instead of double-wrapping it.
     if isinstance(raw_output, str):
         stripped = raw_output.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
                 parsed = json.loads(stripped)
-            except json.JSONDecodeError:
+            except ValueError:
                 parsed = None
             if isinstance(parsed, Mapping) and (
-                parsed.get("type") == "delegate_result" or "content" in parsed or "event" in parsed
+                parsed.get("type") == "delegate_result" or parsed.keys() == {"content"}
             ):
                 payload: dict[str, object] = {
                     "type": "delegate_result",
-                    "task_id": str(parsed.get("task_id") or call_id),
+                    "task_id": call_id,
                     "status": str(parsed.get("status") or "ok"),
-                    "query": str(parsed.get("query") or query),
-                    "content": str(parsed.get("content") or ""),
+                    "query": query,
+                    "content": _result_content(parsed.get("content")),
                 }
                 if parsed.get("event") is not None:
                     payload["event"] = str(parsed["event"])
                 if parsed.get("event_id") is not None:
                     payload["event_id"] = str(parsed["event_id"])
                 return payload
-        content = raw_output
-    elif raw_output is None:
-        content = ""
-    else:
-        content = json.dumps(raw_output, ensure_ascii=False, separators=(",", ":"))
 
     return {
         "type": "delegate_result",
         "task_id": call_id,
         "status": "ok",
         "query": query,
-        "content": content,
+        "content": _result_content(raw_output),
     }
 
 
