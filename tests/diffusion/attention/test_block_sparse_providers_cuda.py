@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Triton/cuDNN sparse attention against an independent FP32 token oracle."""
+"""Sparse attention providers against an independent FP32 token oracle."""
 
 import pytest
 import torch
@@ -8,6 +8,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.ops.block_sparse import block_sparse_attn_bshd
 from vllm_omni.diffusion.attention.ops.cudnn_block_sparse import require_cudnn_sparse
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -18,6 +19,9 @@ def runtime(provider):
         pytest.skip("requires SM80+")
     if provider == "triton":
         pytest.importorskip("fastvideo_kernel.block_sparse_attn")
+    elif provider == "clustervsa":
+        if current_omni_platform.get_device_capability() != (12, 0):
+            pytest.skip("requires SM120")
     else:
         if torch.cuda.get_device_capability()[0] not in (9, 10, 11, 12):
             pytest.skip("requires a cuDNN BSA supported GPU")
@@ -35,6 +39,7 @@ def runtime(provider):
     [
         pytest.param("triton", 0.02, marks=hardware_marks(res={"cuda": ["L4", "H100", "RTX5090"]}), id="triton"),
         pytest.param("cudnn", 0.01, marks=hardware_marks(res={"cuda": ["H100", "B200", "RTX5090"]}), id="cudnn"),
+        pytest.param("clustervsa", 0.01, marks=hardware_marks(res={"cuda": "RTX5090"}), id="clustervsa"),
     ],
 )
 @pytest.mark.parametrize("tile", [64, 128])
@@ -71,7 +76,9 @@ def test_sparse_ragged_tiles_and_graph_replay(provider, tolerance, tile, batch, 
         return (probs @ v.float().transpose(1, 2)).transpose(1, 2)
 
     def run():
-        return block_sparse_attn_bshd(q, k, v, mask, sizes, 128**-0.5, provider=provider, block_size=tile)
+        return block_sparse_attn_bshd(
+            q, k, v, mask, sizes, 128**-0.5, provider=provider, block_size=tile, prefix_blocks=1
+        )
 
     actual = run()
     assert torch.isfinite(actual).all()
