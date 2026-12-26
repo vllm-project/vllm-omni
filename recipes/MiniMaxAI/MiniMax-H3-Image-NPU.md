@@ -268,6 +268,42 @@ vllm serve "${MODEL}" --omni \
   --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}'
 ```
 
+#### 2 npus
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+vllm serve "${MODEL}" --omni \
+  --host 127.0.0.1 --port 18089 \
+  --served-model-name MiniMaxAI/MiniMax-H3-Image \
+  --enforce-eager --num-gpus 2 --usp 2 --text-encoder-tp-size 2 \
+  --diffusion-offload-config '{"mode":"layer","components":["dit"],"layer_options":{"dit":{"weight_transfer":"allgather"}}}'
+```
+
+On an Atlas 800T A3 this is one card (2 dies): the text encoder stays
+resident with TP2 and only the DiT is offloaded with AllGather.
+
+Two constraints are specific to this profile:
+
+* Keep `weight_transfer` at `allgather` for the DiT. Setting
+  `"weight_transfer":"rank-local"` for DiT on a single-card 2-die A3 fails at
+  startup with `Orchestrator initialization failed`.
+* Keep `resident_layers` at 0 for this profile. `resident_layers` is only
+  accepted together with DiT `weight_transfer: "rank-local"`, and that
+  combination fails on a single-card 2-die A3: the rank-local layout does not
+  initialize (see above), and the tested rank-local + 24-resident-layer
+  configuration failed with NPU OOM (58.73 GiB of the 61.27 GiB budget already
+  allocated, 114 MiB requested). No non-zero value was tested with AllGather
+  (the configuration validator rejects it), so 0 remains the measured
+  configuration.
+
+With the offload policy active the full text encoder (about 51.5 GB in BF16)
+is materialized in host memory before it moves to the device; see #12213 for
+containers with a smaller host-memory limit.
+
 #### 8 npus
 
 ```bash
@@ -432,6 +468,26 @@ minus the per-chip total sampled just before the server started.
 
 The 1024² rows are not cheaper than the 2048² rows: the canvas floor makes
 both generate at 2048², and the only difference is the final resize.
+
+#### Phase breakdown (2 dies)
+
+With `--enable-diffusion-pipeline-profiler`, a T2I 4096² request shows a
+pipeline `forward` time of 24.8 s, of which the six-step denoise stage is the
+largest measured stage at 18.55 s, followed by VAE decode at 6.0 s
+(tile-parallel over both dies) and text encoding at 0.17 s. These are stage
+timers: the denoise figure covers the whole stage and is not a
+compute-versus-transfer breakdown. A whole-configuration comparison that
+replaces Ulysses SP2 + DiT DLO with resident DiT TP2 and also moves text
+encoding to offload measured about 0.8 s less end-to-end for the same
+request; that 0.8 s is a difference between those two configurations as a
+whole, not an isolated measurement of the DiT transfer cost.
+
+An independent run of the `2 npus` command above on one Atlas 800T A3 card
+(vLLM 0.33.0 + vLLM-Omni 0.1.dev1+geb8b991ff.npu) measured 24.78 s mean
+client-side end-to-end over two 4096² prompts (24.892 s / 24.667 s),
+consistent with the 24.01 s value in the table. Raw timings, profiler output,
+image checksums and the two 4096² PNGs:
+https://github.com/WSY435/h3-image-a3-2die-evidence
 
 ### Atlas 800I A2 performance
 
