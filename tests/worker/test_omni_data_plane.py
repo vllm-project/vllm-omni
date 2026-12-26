@@ -1715,6 +1715,14 @@ def test_native_snapshot_distinguishes_fresh_samples_from_ledger_tail(plane):
     assert first.sampled_token_ids == [2150]
 
 
+def test_release_skips_connectors_without_prefix_cleanup(plane):
+    plane._omni_connector = SimpleNamespace()
+    plane._request_ids_mapping = {}
+    plane.register_request(_new_request())
+    assert plane.release_shm_resources(["internal", "unknown"]) == 0
+    assert not plane._deferred_shm_releases
+
+
 @pytest.fixture
 def mooncake_plane(plane, mocker, request):
     engine = mocker.patch.object(mooncake, "TransferEngine").return_value
