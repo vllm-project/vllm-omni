@@ -15,12 +15,14 @@ if TYPE_CHECKING:
     MASTER_PORT: int | None = None
     CUDA_HOME: str | None = None
     LOCAL_RANK: int = 0
+    VLLM_OMNI_NPU_JOINT_QK_ROPE: bool = False
     VLLM_OMNI_PACKED_QKV: bool = False
     VLLM_OMNI_ROCM_FUSED_QKV_PACK: bool = False
     VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS: str | None = None
     VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_OMNI_NPU_JOINT_QK_ROPE": lambda: os.environ.get("VLLM_OMNI_NPU_JOINT_QK_ROPE", "0") == "1",
     # ================== Runtime Env Vars ==================
     # used in distributed environment to determine the master address
     "MASTER_ADDR": lambda: os.getenv("MASTER_ADDR", ""),
