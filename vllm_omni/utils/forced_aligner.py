@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_DIRECT_ROW_MIN_BYTES = 16 * 1024
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "deploy" / "qwen3_tts_forced_aligner.yaml"
 
 
@@ -174,6 +175,11 @@ def _decode_timestamps(
     ``words`` must be the exact segmentation used to build the prompt (see
     :func:`qwen3_force_align_processor.segment_words`); each word owns two
     consecutive markers.
+
+    The direct path avoids a copy for wide, contiguous rows. In a local
+    FP32 sweep with 1,356 markers, direct reads first beat a copy between
+    512 and 1,024 columns. The conservative 16 KiB cutoff limits this path
+    to large copies, including the 5,000-class FP32 workload.
     """
     arr = logits.detach().cpu().numpy() if hasattr(logits, "detach") else np.asarray(logits)
     if arr.ndim != 2:
@@ -195,8 +201,13 @@ def _decode_timestamps(
         )
         return []
 
-    marker_logits = arr[timestamp_positions, :]
-    bin_idx = marker_logits.argmax(axis=-1)
+    if arr.strides[1] == arr.itemsize and arr.shape[1] * arr.itemsize >= _DIRECT_ROW_MIN_BYTES:
+        bin_idx = np.fromiter(
+            (arr[pos].argmax() for pos in timestamp_positions), dtype=np.intp, count=len(timestamp_positions)
+        )
+    else:
+        marker_logits = arr[timestamp_positions, :]
+        bin_idx = marker_logits.argmax(axis=-1)
     bin_size_ms = (
         float(timestamp_segment_time_ms)
         if timestamp_segment_time_ms is not None
