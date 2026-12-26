@@ -1144,6 +1144,7 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         suffix_attention_mask: torch.Tensor | None = None,
         *,
         trim_first_audio: bool = False,
+        suffix_only: bool = False,
     ) -> torch.Tensor:
         # The CUDA graph path may left-pad a shorter request prefix to the
         # captured sliding-window length.  Keep the decoder's physical layout
@@ -1198,6 +1199,13 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         if trim_first_audio:
             wav = self._conv_decode(hidden, keep=self.compute_first_frame_conv_lengths())
             return wav[..., -self.total_upsample :].clamp(min=-1, max=1)
+        if suffix_only and self._time_major_stack is not None:
+            frames = codes.shape[-1] - prefix_frames
+            conv_frames = None
+            if tuple(self.config.upsample_rates) == (8, 5, 4, 3) and tuple(self.config.upsampling_ratios) == (2, 2):
+                conv_frames = (frames + _DOWNSTREAM_CONTEXT_FRAME) * self.upsample_factor
+            wav = self._time_major_stack(hidden, conv_frames=conv_frames, output_samples=frames * self.total_upsample)
+            return wav.clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)
 
     def _decode_xvec_first_chunk(self, codes: torch.Tensor, caches: dict) -> torch.Tensor:
@@ -1305,9 +1313,13 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         hidden = torch.cat([caches["prefix_hidden"], suffix_hidden], dim=1)
 
         required_frames = min(hidden.shape[1], new_frames + _DOWNSTREAM_CONTEXT_FRAME)
-        wav = self._conv_decode(hidden[:, -required_frames:, :])
-        wav = wav[..., -new_frames * self.total_upsample :].clamp(min=-1, max=1)
-        return wav, next_quantized, next_conv
+        context = hidden[:, -required_frames:, :]
+        samples = new_frames * self.total_upsample
+        if self._time_major_stack is not None:
+            wav = self._time_major_stack(context, output_samples=samples)
+        else:
+            wav = self._conv_decode(context)[..., -samples:]
+        return wav.clamp(min=-1, max=1), next_quantized, next_conv
 
     def _is_suffix_cache_rolling(self, previous_suffix_frames: int, cached_frames: int) -> bool:
         suffix_cache_length = int(self.config.sliding_window)
