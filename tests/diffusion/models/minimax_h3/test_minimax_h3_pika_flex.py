@@ -1995,6 +1995,53 @@ def test_pika_pinned_continue_from_hop_is_the_same_in_request_and_step_execution
 
 
 @pytest.mark.parametrize(
+    "extra,next_start",
+    [
+        ({"continue_from": "h0", "continue_into": "h2", "continuation_pin": "video"}, 204),
+        ({"continue_into": "h2"}, 102),
+    ],
+)
+def test_pika_continue_into_request_holds_the_next_clip_head_on_its_last_latent_frames(extra, next_start):
+    from vllm_omni.diffusion.models.minimax_h3.continuation import _video_t
+    from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_patchify_video_latent
+
+    from .test_minimax_h3_continue_into import _random_clip
+    from .test_minimax_h3_latent_cache import _conditioning
+
+    pipeline, calls = _pika_pipeline()
+    previous, following = _random_clip(124, 0, 4, overlap=0), _random_clip(124, next_start, 5)
+    pipeline._latent_clip_cache.put("h0", previous)
+    pipeline._latent_clip_cache.put("h2", following)
+    _run_pika(pipeline, _conditioning("ref2va", 124), {**extra, "latent_cache_key": "h1"})
+    (kwargs,) = calls
+    model = _SegmentMeanModel()
+    pipeline.transformer = model
+    pipeline._transformer_for_task = lambda _task: model
+    build, built = pipeline._build_denoise_inputs, []
+
+    def capture(**inputs):
+        built.append(build(**inputs))
+        return built[-1]
+
+    pipeline._build_denoise_inputs = capture
+    del pipeline.diffuse
+    pipeline._cache_dit_runtime = None
+    video, _ = pipeline.diffuse(**kwargs)
+    (inputs,) = built
+    assert inputs["video_edit"] is None and inputs["audio_edit"] is None
+    (rows, held), audio_pin = inputs["pins"]
+    overlap_t = _video_t(following.overlap_frames)
+    spans = [(kwargs["latent_t"] - overlap_t, following.video[:, :, :overlap_t])]
+    if "continuation_pin" in extra:
+        spans.insert(0, (0, previous.video[:, :, -overlap_t:]))
+    tokens = kwargs["latent_h"] * kwargs["latent_w"] // 4
+    expected = torch.cat([torch.arange(start * tokens, (start + overlap_t) * tokens) for start, _ in spans])
+    clean = torch.cat([minimax_h3_patchify_video_latent(latents, patch_size=(1, 2, 2)) for _, latents in spans])
+    assert audio_pin is None and torch.equal(rows, expected) and torch.equal(held, clean)
+    assert torch.equal(minimax_h3_patchify_video_latent(video, patch_size=(1, 2, 2))[rows], held)
+
+
+@pytest.mark.parametrize(
     "extra,match",
     [
         ({"long_video_mode": "continuation", "long_video": True}, "one window per request"),
