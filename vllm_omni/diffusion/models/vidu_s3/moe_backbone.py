@@ -1033,10 +1033,16 @@ class MoEAttention(nn.Module):
     tp4_exchange = False
 
     def _video_qkv(self, video: Tensor, counts: tuple[int, ...]) -> Tensor:
+        if not self.tp4_exchange:
+            return self.x_qkv(gather_sequence(video, counts, self.tp_group))
+        cpu_group = get_world_group().cpu_group
+        with rank_local(cpu_group, "backbone video QKV"):
+            return self._tp4_video_qkv(video, counts, cpu_group)
+
+    def _tp4_video_qkv(self, video: Tensor, counts: tuple[int, ...], cpu_group: dist.ProcessGroup) -> Tensor:
         proj = self.x_qkv
         if not (
-            self.tp4_exchange
-            and self.tp_group is not None
+            self.tp_group is not None
             and len(counts) == 4
             and min(counts) >= 128
             and video.is_cuda
@@ -1054,7 +1060,7 @@ class MoEAttention(nn.Module):
                 lambda: gemm._w4a8_quantize_rows(video.contiguous(), proj.inv_smooth),
                 counts,
                 self.tp_group,
-                cpu_group=get_world_group().cpu_group,
+                cpu_group=cpu_group,
             )
             out = video.new_empty((sum(counts), proj.weight.size(0)))
             gemm.int8_weight_product(q, scale.flatten(), proj.weight, proj.channel_scale, out)
@@ -1135,8 +1141,7 @@ class MoEAttention(nn.Module):
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
         if self.tp4_exchange:
-            with rank_local(get_world_group().cpu_group, "Avatar video QKV"):
-                qkv = self._video_qkv(video, video_counts)
+            qkv = self._video_qkv(video, video_counts)
         else:
             video = gather_sequence(video, video_counts, self.tp_group)
         audio = gather_sequence(audio, audio_counts, self.tp_group)

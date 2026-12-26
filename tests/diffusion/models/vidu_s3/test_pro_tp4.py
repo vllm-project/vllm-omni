@@ -208,7 +208,7 @@ def _avatar(rank, group, cpu_group):
             return result
 
         for stage, module in (
-            ("Avatar video QKV", attn.x_qkv),
+            ("backbone video QKV", attn.x_qkv),
             ("Avatar video gather preparation", attn.x_proj),
             ("Avatar audio projection", attn.a_proj),
             ("Avatar audio preparation", attn),
@@ -223,6 +223,38 @@ def _avatar(rank, group, cpu_group):
                 with _failure(rank, stage):
                     body()
             torch.testing.assert_close(body(), regular, rtol=0, atol=0)
+
+
+def _refiner_qkv(rank, group, cpu_group):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    def project(q, scales, weight, weight_scale, out, *, autotune):
+        out.copy_(q[:, : out.size(1)])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ref, "get_world_group", lambda: SimpleNamespace(cpu_group=cpu_group))
+        patch.setattr(ref, "current_omni_platform", SimpleNamespace(device=nullcontext))
+        patch.setattr(ref, "build_vidu_attention", lambda *args, **kwargs: nn.Identity())
+        patch.setattr(ref.gemm, "_quantize_rows", lambda x, size: (x.to(torch.int8), torch.ones(128, 4)))
+        patch.setattr(ref.gemm, "_int8_matmul", project)
+        block = ref.RefinerBlock(256, 4, 256, avatar=True, quantized=True, cp_group=group)
+        block.shard_avatar(1, rank)
+        attn = block.self_attention
+        attn.tp4_exchange = True
+        attn.x_qkv.autotune_int8 = True
+        video = torch.full((1, 128, 256), rank, dtype=torch.bfloat16)
+        audio = torch.full((1, 3, 256), rank, dtype=torch.bfloat16)
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(ref.gemm, "_int8_matmul", _fail)
+            with _failure(rank, "refiner video QKV"):
+                attn._gather_qkv(video, (128,) * 4, audio)
+        qkv, residual = attn._gather_qkv(video, (128,) * 4, audio)
+        assert torch.equal(residual, torch.zeros_like(audio))
+        for peer, rows in enumerate(qkv.chunk(4)):
+            assert torch.all(rows == peer)
 
 
 def _upload_errors(rank, group):
@@ -262,6 +294,7 @@ def _worker(rank, rendezvous):
             _packets(rank, dist.group.WORLD, cpu_group)
             _moe(rank, dist.group.WORLD, cpu_group)
             _avatar(rank, dist.group.WORLD, cpu_group)
+            _refiner_qkv(rank, dist.group.WORLD, cpu_group)
         finally:
             dist.destroy_process_group(cpu_group)
         _upload_errors(rank, dist.group.WORLD)

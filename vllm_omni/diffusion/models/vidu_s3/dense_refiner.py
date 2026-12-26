@@ -400,20 +400,22 @@ class RefinerAttention(nn.Module):
     ) -> tuple[Tensor, Tensor | None]:
         """Gather inputs for the local QKV heads, with the previous audio owner's residual."""
         proj = self.x_qkv
+        cpu_group = get_world_group().cpu_group
         shape = (sum(counts), self.local_heads, 1, 3, self.head_dim)
         if not self._can_exchange(proj, counts):
             if self.audio_source is not None and audio is not None:
                 audio = audio.contiguous()
                 dist.broadcast(audio, group=self.cp_group, group_src=self.audio_source)
             full = gather_sequence(video[0], counts, self.cp_group)
-            return proj(full).reshape(shape), audio
+            with rank_local(cpu_group, "refiner video QKV"):
+                return proj(full).reshape(shape), audio
 
-        with current_omni_platform.device(video.device):
+        with rank_local(cpu_group, "refiner video QKV"), current_omni_platform.device(video.device):
             q, scales, audio = gather_rows(
                 lambda: gemm._quantize_rows(video[0].contiguous(), 64),
                 counts,
                 self.cp_group,
-                cpu_group=get_world_group().cpu_group,
+                cpu_group=cpu_group,
                 audio=audio,
                 source=self.audio_source,
             )
@@ -424,7 +426,7 @@ class RefinerAttention(nn.Module):
             gemm._int8_matmul(
                 q, scales.t().contiguous(), proj.weight[band], proj.weight_scale[band], out, autotune=True
             )
-        return out.view(shape), audio
+            return out.view(shape), audio
 
     def project_qkv(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
         if self._can_exchange(projection, counts):
