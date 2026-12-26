@@ -22,15 +22,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from functools import cached_property
 from typing import Any, ClassVar
 
 import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
+from vllm_omni.diffusion.distributed.parallel_state import get_world_group, model_parallel_is_initialized
 from vllm_omni.diffusion.models.cosmos3.fixed_step_sde import fixed_step_sample, initial_noise
 from vllm_omni.diffusion.models.cosmos3.lidar_vae import Cosmos3LidarDecoder, Cosmos3LidarEncoder
 from vllm_omni.diffusion.models.cosmos3.multiview_maskless_attention import resolve_maskless_kernel
@@ -75,6 +80,7 @@ from vllm_omni.model_extras.cosmos3 import (
 )
 from vllm_omni.model_extras.cosmos3_lidar import load_lidar_frames
 
+from .camera_vae import agree_camera_vae_failure, distribute_camera_latents, gather_camera_video
 from .causal_plan import CausalMasklessPlan, build_causal_maskless_plan, causal_plan_key
 from .config import Cosmos3NanoSimAutoManifest, validate_sim_auto_parallel_config
 from .geometry import (
@@ -465,6 +471,20 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     def _view_value(view: Mapping[str, Any], field: str) -> Any:
         return view.get(f"{field}_path", view.get(field))
 
+    @cached_property
+    def _camera_vae_group(self) -> GroupCoordinator | None:
+        """Use WORLD only when its ranks share one TP × Ulysses rollout and local VAEs."""
+        parallel = self.od_config.parallel_config
+        ranks = parallel.tensor_parallel_size * parallel.ulysses_degree
+        if self.device.type != "cuda" or ranks <= 1 or parallel.hsdp_data_parallel:
+            return None
+        if not model_parallel_is_initialized():
+            return None
+        group = get_world_group()
+        if group.world_size != ranks or self.vae.is_distributed_enabled():
+            return None
+        return group
+
     def _encode_camera_major(
         self,
         views: Sequence[Mapping[str, Any]],
@@ -475,28 +495,85 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         num_frames: int,
     ) -> torch.Tensor:
         """Encode one media field of every camera independently: ``[1, C, V*T_lat, h, w]``."""
-        latents = []
+        values = []
         for view in views:
             value = self._view_value(view, field)
             if value is None:
                 raise ValueError(f"Camera {view['camera_key']!r} is missing {field} input.")
-            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
-            frames = _pad_multiview_view_video(frames, num_frames=num_frames, height=height, width=width)
-            latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype)))
+            values.append(value)
+
+        def encode(cameras: range) -> list[torch.Tensor]:
+            latents = self._encode_camera_inputs(
+                [values[camera] for camera in cameras], height=height, width=width, num_frames=num_frames
+            )
+            if field == "vision" and num_frames == 1:
+                # The causal VAE makes latent zero exact for a single RGB frame.
+                return [latent[:, :, :1] for latent in latents]
+            return latents
+
+        group = self._camera_vae_group
+        if group is not None and len(views) > 1:
+            shape = (
+                1,
+                self.transformer.latent_channel_size,
+                (num_frames - 1) // self.vae_scale_factor_temporal + 1,
+                height // self.vae_scale_factor_spatial,
+                width // self.vae_scale_factor_spatial,
+            )
+            return distribute_camera_latents(group, len(views), shape, self.sampling_dtype, encode)
+
+        latents = encode(range(len(views)))
         lengths = {int(latent.shape[2]) for latent in latents}
         if len(lengths) != 1:
             raise ValueError(f"Per-camera VAE encodes have unequal latent lengths: {lengths}.")
         return torch.cat(latents, dim=2)
 
+    def _encode_camera_inputs(
+        self, values: Sequence[Any], *, height: int, width: int, num_frames: int
+    ) -> list[torch.Tensor]:
+        """Encode the inputs assigned to this rank, with one camera prepared ahead."""
+        dtype = self.dtype
+
+        def prepare_pixels(value: Any) -> torch.Tensor:
+            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
+            frames = _pad_multiview_view_video(frames, num_frames=num_frames, height=height, width=width)
+            return uint8_cthw_to_normalized_5d(frames, dtype=dtype)
+
+        device = torch.device(self.device)
+        if (
+            device.type == "cuda"
+            and len(values) > 1
+            and all(not isinstance(value, torch.Tensor) or value.device.type == "cpu" for value in values)
+        ):
+            # Match multiview VAE preparation: FFmpeg must avoid preexec_fn
+            # when video paths are decoded from a background thread.
+            os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
+
+            @torch.inference_mode()
+            def prepare_pinned_pixels(value: Any) -> torch.Tensor:
+                pixels = prepare_pixels(value)
+                with torch.accelerator.device_index(device.index):
+                    return pixels.pin_memory()
+
+            # Keep one camera ahead and enqueue VAE work in order on the
+            # caller's stream. The pinned input enables nonblocking H2D.
+            latents = []
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sim_auto_pixels") as pool:
+                remaining = iter(values)
+                pending = pool.submit(prepare_pinned_pixels, next(remaining))
+                for value in remaining:
+                    pixels = pending.result()
+                    pending = pool.submit(prepare_pinned_pixels, value)
+                    latents.append(self._encode_video_tensor(pixels))
+                latents.append(self._encode_video_tensor(pending.result()))
+        else:
+            latents = [self._encode_video_tensor(prepare_pixels(value)) for value in values]
+
+        return latents
+
     def _encode_first_frames(self, views: Sequence[Mapping[str, Any]], *, height: int, width: int) -> torch.Tensor:
         """Latent 0 of every camera from its first RGB frame (the causal Wan encoder makes it exact)."""
-        latents = []
-        for view in views:
-            value = self._view_value(view, "vision")
-            frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=1)
-            frames = _pad_multiview_view_video(frames, num_frames=1, height=height, width=width)
-            latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype))[:, :, :1])
-        return torch.cat(latents, dim=2)
+        return self._encode_camera_major(views, field="vision", height=height, width=width, num_frames=1)
 
     def _encode_lidar_condition(self, frames: torch.Tensor, *, num_sweeps: int) -> torch.Tensor:
         assert self.lidar_encoder is not None
@@ -712,18 +789,21 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         state.fingerprint = fingerprint
         for chunk in state.schedule[state.next_chunk :]:
             self._run_chunk(state, chunk, bound)
-        payload, metadata = self._build_payload(
+        result = self._build_payload(
             state,
             lidar_request,
-            views,
             resolution,
             aspect_ratio,
             return_latents=as_bool(extra.get("return_latents"), False),
         )
         self._end_rollout(session_id, close_session=close_session, bound=bound)
+        stage_durations = getattr(self, "stage_durations", None)
+        if result is None:
+            return DiffusionOutput(stage_durations=stage_durations)
+        payload, metadata = result
         return DiffusionOutput(
             output={"payload": payload, "metadata": metadata},
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            stage_durations=stage_durations,
         )
 
     # -- preparation ------------------------------------------------------------
@@ -1249,20 +1329,36 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         self,
         state: Cosmos3NanoSimAutoSessionState,
         lidar_request: Mapping[str, Any] | None,
-        views: Sequence[Mapping[str, Any]],
         resolution: str,
         aspect_ratio: str,
         *,
         return_latents: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        assert state.rgb_target_latents is not None
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        group = self._camera_vae_group
+        decoded = self._decode_camera_video(state, group)
+        with agree_camera_vae_failure(group, "build output") if group is not None else nullcontext():
+            if decoded is None:
+                return None
+            return self._format_payload(state, decoded, lidar_request, resolution, aspect_ratio, return_latents)
+
+    def _decode_camera_video(
+        self, state: Cosmos3NanoSimAutoSessionState, group: GroupCoordinator | None
+    ) -> torch.Tensor | None:
+        latents = state.rgb_target_latents
+        assert latents is not None
         num_views = state.num_views
-        frames_per_view = state.rgb_target_latents.shape[2] // num_views
+        frames_per_view = latents.shape[2] // num_views
+
+        def decode(view: int) -> torch.Tensor:
+            return self._decode_latents(latents.narrow(2, view * frames_per_view, frames_per_view)).clamp_(-1, 1)
+
+        if group is not None:
+            shape = (1, 3, state.num_frames, state.height, state.width)
+            return gather_camera_video(group, num_views, shape, self.vae.dtype, decode)
+
         decoded = None
         for view in range(num_views):
-            clip = self._decode_latents(
-                state.rgb_target_latents.narrow(2, view * frames_per_view, frames_per_view)
-            ).clamp_(-1, 1)
+            clip = decode(view)
             if decoded is None:
                 decoded = torch.empty(
                     (clip.shape[0], clip.shape[1], num_views * clip.shape[2], *clip.shape[3:]),
@@ -1272,9 +1368,21 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             decoded.narrow(2, view * clip.shape[2], clip.shape[2]).copy_(clip)
             del clip
         assert decoded is not None
+        return decoded
+
+    def _format_payload(
+        self,
+        state: Cosmos3NanoSimAutoSessionState,
+        decoded: torch.Tensor,
+        lidar_request: Mapping[str, Any] | None,
+        resolution: str,
+        aspect_ratio: str,
+        return_latents: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         payload: dict[str, Any] = {"video": decoded}
         if return_latents:
             # Preserve sampling dtype and camera-major layout for reference comparisons.
+            assert state.rgb_target_latents is not None
             payload["latents"] = {"vision_latent": state.rgb_target_latents.detach().cpu().contiguous()}
             if state.lidar_target_latents is not None:
                 payload["latents"]["lidar_latent"] = state.lidar_target_latents.detach().cpu().contiguous()
