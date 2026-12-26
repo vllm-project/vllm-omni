@@ -283,6 +283,8 @@ platforms:
           additional_config:
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
             vision_resampler_max_frames: 16
+            # Native duplex drops Ngram drafts. Keep B2/B4/B8 one-token graphs on FA3.
+            ngram_single_token_graphs: true
         max_num_batched_tokens: 8192
         # Moved here from the platform-shared block; see the base stage note.
         # Duplex KV window (window_kv.py) requires prefix caching disabled.

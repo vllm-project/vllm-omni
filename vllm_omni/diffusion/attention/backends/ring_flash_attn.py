@@ -5,6 +5,7 @@
 
 
 import os
+from collections.abc import Callable
 
 import torch
 
@@ -14,6 +15,7 @@ from vllm_omni.diffusion.attention.backends.ring.ring_utils import (
     update_out_and_lse,
 )
 from vllm_omni.diffusion.distributed.comm import RingComm
+from vllm_omni.platforms import current_omni_platform
 
 
 def ring_flash_attn_forward(
@@ -28,7 +30,7 @@ def ring_flash_attn_forward(
     softcap=0.0,
     alibi_slopes=None,
     deterministic=False,
-    attn_type: AttnType = AttnType.FA,
+    attn_type: AttnType | Callable = AttnType.FA,
     attn_processor=None,
     joint_tensor_key=None,
     joint_tensor_value=None,
@@ -84,9 +86,14 @@ def ring_flash_attn_forward(
 
         # Opt-in copy-engine K/V transport; it returns None where it cannot run. It relies on the
         # loop below calling send_recv(k), send_recv(v), commit(), attention, wait() each step.
-        comm = maybe_ce_ring_comm(process_group, k, v) or RingComm(process_group)
+        comm = (
+            maybe_ce_ring_comm(process_group, k, v)
+            or current_omni_platform.get_ring_kv_comm(process_group)
+            or RingComm(process_group)
+        )
     else:
-        comm = RingComm(process_group)
+        # A platform may move the ring K/V on its own transport; None keeps RingComm.
+        comm = current_omni_platform.get_ring_kv_comm(process_group) or RingComm(process_group)
 
     try:
         for step in range(comm.world_size):
@@ -116,7 +123,12 @@ def ring_flash_attn_forward(
                         step_v = torch.cat([step_v, joint_tensor_value], dim=1)
 
                 if step_k.shape[1] > 0:
-                    fn = select_flash_attn_impl(attn_type, stage="fwd-only", attn_processor=attn_processor)
+                    # A callable is a platform-provided block kernel with the same signature.
+                    fn = (
+                        attn_type
+                        if callable(attn_type)
+                        else select_flash_attn_impl(attn_type, stage="fwd-only", attn_processor=attn_processor)
+                    )
                     block_out, block_lse = fn(
                         q,
                         step_k,
@@ -230,7 +242,7 @@ def ring_flash_attn_qkvpacked_func(
     deterministic=False,
     return_attn_probs=False,
     group=None,
-    attn_type: AttnType = AttnType.FA,
+    attn_type: AttnType | Callable = AttnType.FA,
 ):
     return RingFlashAttnFunc.apply(
         qkv[:, :, 0],
@@ -266,7 +278,7 @@ def ring_flash_attn_kvpacked_func(
     deterministic=False,
     return_attn_probs=False,
     group=None,
-    attn_type: AttnType = AttnType.FA,
+    attn_type: AttnType | Callable = AttnType.FA,
 ):
     return RingFlashAttnFunc.apply(
         q,
@@ -303,7 +315,7 @@ def ring_flash_attn_func(
     deterministic=False,
     return_attn_probs=False,
     group=None,
-    attn_type: AttnType = AttnType.FA,
+    attn_type: AttnType | Callable = AttnType.FA,
     attn_processor=None,
     joint_tensor_key=None,
     joint_tensor_value=None,
@@ -338,7 +350,8 @@ def ring_flash_attn_func(
             Defaults to False.
         group (ProcessGroup | None): Process group for ring communication.
             Defaults to None.
-        attn_type (AttnType): Flash Attention implementation type
+        attn_type (AttnType | Callable): Flash Attention implementation type, or a platform block
+            kernel with the signature of the ring_kernels functions
             (AttnType.FA, AttnType.FA3, etc.).
         attn_processor (Callable | None): Custom attention processor for sparse
             attention. Defaults to None.

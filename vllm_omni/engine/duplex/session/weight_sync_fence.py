@@ -42,6 +42,12 @@ class DuplexWeightSyncInProgressError(DuplexInputCapacityError):
 class DuplexWeightSyncFence:
     """Gate between the frontend's weight-sync calls and the sessions' stage submits."""
 
+    RECOVERY_MESSAGE = (
+        "A weight update failed. Check requires_recovery in the weight transfer status. "
+        "If true, recreate the rollout engine before calling start_weight_update, update_weights "
+        "or finish_weight_update again."
+    )
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._armed = 0
@@ -111,12 +117,7 @@ class DuplexWeightSyncFence:
 
     def _refusal(self) -> DuplexWeightSyncInProgressError | None:
         if self._failed:
-            return DuplexWeightSyncInProgressError(
-                "input refused: a weight update failed and the weights are mixed; "
-                "run update_weights and finish_weight_update to completion "
-                "(a retried start_weight_update is allowed and does not reopen input), "
-                "then send the input again"
-            )
+            return DuplexWeightSyncInProgressError(f"input refused: {self.RECOVERY_MESSAGE}")
         if self._updating or self._armed:
             return DuplexWeightSyncInProgressError(
                 "input refused: a weight update is in progress; send the input again after finish_weight_update"
