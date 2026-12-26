@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM4 with PagedAttention + fp32 RoPE/RMSNorm for VoxCPM2.
 
 Uses vllm Attention for KV cache, keeps fp32 precision ops from
@@ -8,8 +8,10 @@ minicpm4_hf_compat.py to match native VoxCPM2 numerics.
 
 from __future__ import annotations
 
+import inspect
 import math
-from collections.abc import Iterable
+import weakref
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -205,6 +207,40 @@ class _PagedMiniCPM4DecoderLayer(nn.Module):
 # ===================================================================
 
 
+def _compile_bound_forward(module: nn.Module) -> Callable[..., Any]:
+    """Compile ``module.forward`` without storing a strong self-reference cycle."""
+    forward = module.forward
+    if inspect.ismethod(forward) and forward.__self__ is module:
+        try:
+            module_ref = weakref.ref(module)
+        except TypeError:
+            module_ref = None
+        if module_ref is not None:
+            unbound = forward.__func__
+            compiled = torch.compile(unbound, mode="default", fullgraph=False)
+            module_name = type(module).__name__
+
+            def _compiled_forward(*args: Any, **kwargs: Any) -> Any:
+                target = module_ref()
+                if target is None:
+                    raise ReferenceError(f"{module_name} has been collected")
+                return compiled(target, *args, **kwargs)
+
+            def _eager_forward(*args: Any, **kwargs: Any) -> Any:
+                target = module_ref()
+                if target is None:
+                    raise ReferenceError(f"{module_name} has been collected")
+                return unbound(target, *args, **kwargs)
+
+            sig = inspect.signature(unbound)
+            params = list(sig.parameters.values())[1:]
+            _compiled_forward.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+            _eager_forward.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+            _compiled_forward._torchdynamo_orig_callable = _eager_forward  # type: ignore[attr-defined]
+            return _compiled_forward
+    return torch.compile(forward, mode="default", fullgraph=False)
+
+
 class MiniCPM4PagedForVoxCPM2(nn.Module):
     """PagedAttention base_lm (28 layers) for VoxCPM2 scaffold."""
 
@@ -329,7 +365,7 @@ class MiniCPM4PagedForVoxCPM2(nn.Module):
         # Null the fused-qkv caches so the compile sees the real weight layout.
         for layer in self.layers:
             layer.self_attn._fused_qkv_weight = None
-        self.forward = torch.compile(self.forward, mode="default", fullgraph=False)
+        self.forward = _compile_bound_forward(self)
         # Mark every layer as compiled so idempotent callers don't double-wrap.
         self._compiled_layers.update(range(len(self.layers)))
         return ["forward (whole model)"]
@@ -430,7 +466,7 @@ class MiniCPM4PagedResidualLM(nn.Module):
             return []
         for layer in self.layers:
             layer.self_attn._fused_qkv_weight = None
-        self.forward = torch.compile(self.forward, mode="default", fullgraph=False)
+        self.forward = _compile_bound_forward(self)
         self._compiled_layers.update(range(len(self.layers)))
         return ["forward (whole residual)"]
 
