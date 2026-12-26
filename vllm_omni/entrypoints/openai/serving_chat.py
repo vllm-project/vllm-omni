@@ -2932,9 +2932,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     response_metrics.update(extra)
             choices.extend(choices_data)
 
-        if skipped_audio_indexes and skipped_audio_indexes.difference(
-            choice.index for choice in choices if choice.message.content or choice.message.tool_calls
-        ):
+        if skipped_audio_indexes.difference(choice.index for choice in choices):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
             choices = self._merge_audio_choices(choices, pending_audio_choices)
