@@ -135,8 +135,8 @@ def _request_info(req_id, acoustic_seed=None, *, token_seed=None):
 
 
 def test_request_acoustic_stream_follows_request_across_batch_changes():
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = _make_voxtral_model()
     model.postprocess_requires_multimodal_outputs = True

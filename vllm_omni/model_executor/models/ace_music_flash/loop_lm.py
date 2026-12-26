@@ -172,7 +172,7 @@ def _build_model_state_cls() -> type[ModelState]:
         ``compute_logits()``, and ``speculator.propose()`` execute.
       * ``prepare_dummy_inputs`` unconditionally resets the flag to ``False``.
     """
-    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
     class AceMusicFlashModelState(OmniMambaHybridModelState):
         def __init__(
