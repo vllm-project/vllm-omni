@@ -826,6 +826,42 @@ def test_bootstrap_if_injected_by_step_key() -> None:
     assert isinstance(by_key["upload-nightly-pipeline"]["if"], str)
 
 
+@pytest.mark.parametrize(
+    ("changed_files", "expected"),
+    [
+        ([".buildkite/cuda/test-ready.yml", "tests/buildkite/test_upload_pipeline.py"], False),
+        (["docs/index.md", "tests/test_config.py"], False),
+        (["requirements/npu-test.txt"], False),
+        (["vllm_omni/benchmarks/realtime_video/client.py"], False),
+        (["vllm_omni/benchmarks/realtime_video/new.json"], True),
+        (["vllm_omni/benchmarks/realtime_video/nested/new.json"], False),
+        (["tests/vllm_omni/benchmarks/realtime_video/new.json"], False),
+        (["vllm_omni/model_executor/models/aura_omni/duplex/new.pcm"], True),
+        (["vllm_omni/model_executor/models/aura_omni/duplex/session.py"], False),
+        (["pyproject.toml", "tests/test_config.py"], True),
+        (["setup.py"], True),
+        (["requirements/common.txt"], True),
+        (["scripts/build_wheel.sh"], True),
+        (["tools/check_wheel_package_data.py"], True),
+        (["vllm_omni/deploy/model.yaml"], True),
+        (["vllm_omni/transformers_utils/chat_templates/new.jinja"], True),
+        (None, True),
+    ],
+)
+def test_wheel_validation_bootstrap(monkeypatch, changed_files, expected):
+    ctx = CiContext(decision=resolve_ci_decision(changed_files), changed_files=changed_files)
+    monkeypatch.setattr(upload_pipeline, "resolve_ci_context_from_git", lambda: ctx)
+    steps = yaml.safe_load(upload_pipeline._render_pipeline(CUDA_BOOTSTRAP_STEPS))["steps"]
+    wheel = next((step for step in steps if step.get("key") == "validate-wheel"), None)
+    assert (wheel is not None) == expected
+    if wheel is not None:
+        assert wheel["if"] == "build.pull_request.id != null"
+        assert wheel["agents"]["queue"] == "medium_cpu_queue_premerge"
+        assert wheel["matrix"] == ["3.11", "3.12"]
+        assert "depends_on" not in wheel
+        assert "source_file_dependencies" not in wheel
+
+
 def test_bootstrap_steps_loaded_from_file() -> None:
     steps = _load_bootstrap_steps(CUDA_BOOTSTRAP_STEPS)
     assert "key: image-build" in steps

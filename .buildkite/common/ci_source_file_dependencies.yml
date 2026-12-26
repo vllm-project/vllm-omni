@@ -1,4 +1,3 @@
-# Uploader-only path-prefix presets for CUDA L2–L5, AMD L4/L5, and NPU L4 test YAML.
 # Referenced as ``source_file_dependencies: omni_qwen3_omni_function`` (or a list of
 # keys) on a step; ``upload_pipeline.py`` expands the key(s) only.
 #
@@ -568,6 +567,36 @@ x-sparse-fa4: &sparse_fa4
 
 
 source_file_dependencies:
+  wheel_validation:
+    - pyproject.toml
+    - setup.py
+    - setup.cfg
+    - MANIFEST.in
+    - requirements/common.txt
+    - requirements/cpu.txt
+    - requirements/cuda.txt
+    - requirements/musa.txt
+    - requirements/npu.txt
+    - requirements/rocm.txt
+    - requirements/sail.txt
+    - requirements/xpu.txt
+    - scripts/build_wheel.sh
+    - .buildkite/cuda/scripts/validate-wheel.sh
+    - tools/check_wheel_package_data.py
+    - vllm_omni/py.typed
+    - vllm_omni/benchmarks/realtime_video/*.json
+    - vllm_omni/deploy/
+    - vllm_omni/diffusion/models/hy_nomas/camera_trajectories.json
+    - vllm_omni/diffusion/models/sam3d_body/sam_licensed/LICENSE
+    - vllm_omni/diffusion/models/sam3d_body/sam_licensed/NOTICE
+    - vllm_omni/model_executor/models/aura_omni/duplex/*.pcm
+    - vllm_omni/model_executor/models/covo_audio/speaker_prompt/
+    - vllm_omni/model_executor/models/ming_flash_omni/data/
+    - vllm_omni/model_executor/models/ming_flash_omni/LICENSE.Ming
+    - vllm_omni/model_executor/models/ming_flash_omni/NOTICE
+    - vllm_omni/model_executor/models/step_audio2/assets/
+    - vllm_omni/transformers_utils/chat_templates/
+
   lingbot_world_perf:
     - *test_infrastructure
     - *diffusion_runtime

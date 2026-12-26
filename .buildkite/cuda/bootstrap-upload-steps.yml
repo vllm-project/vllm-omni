@@ -1,6 +1,16 @@
 # Uploaded by upload_pipeline.py --upload (not the Buildkite hook).
 # ``if`` is injected by step ``key`` from skip-ci at upload time.
 steps:
+  - label: ":package: Validate wheel (Python {{matrix}})"
+    key: validate-wheel
+    if: build.pull_request.id != null
+    source_file_dependencies: wheel_validation
+    matrix: ["3.11", "3.12"]
+    commands:
+      - "bash .buildkite/cuda/scripts/validate-wheel.sh {{matrix}}"
+    agents:
+      queue: "medium_cpu_queue_premerge"
+
   - label: ":docker: Build image"
     key: image-build
     commands:
