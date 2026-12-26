@@ -764,7 +764,7 @@ Select one of these deployment profiles:
 
 | Profile | Runner | Code2Wav graph batches | Intended use |
 | --- | --- | --- | --- |
-| `qwen3_tts.yaml` | V2 | B1 | Shipped default; experimental |
+| `qwen3_tts.yaml` | V2 | B1–B8 (CUDA), B1 (others) | Default two-stage deployment |
 | `qwen3_tts_high_concurrency_b2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
 | `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
 | `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
@@ -780,10 +780,24 @@ vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
   --deploy-config vllm_omni/deploy/qwen3_tts.yaml
 ```
 
-The V2 profiles bound Talker prefill to 512 tokens per step and select the
-Talker AR runner and the Code2Wav generation
-runner together. Native inter-stage delivery carries codec payloads directly;
-request-owned snapshots preserve buffers through asynchronous completion and
+On CUDA, `qwen3_tts.yaml` raises the Talker prefill limit from 512 to 1024
+tokens per step and uses `TRITON_ATTN` with `FULL` CUDA graphs. It also
+requests [NVIDIA MPS](#experimental-mps-deployment) for both stages.
+
+The CUDA connector sets `decode_streaming: auto`. Code2Wav uses
+`StreamingCode2Wav` for asynchronous chunks and the standard decoder with
+`--no-async-chunk`. An explicit `true` requires CUDA and asynchronous chunks.
+Set `false` to use the standard decoder in either mode.
+
+The fixed `codec_chunk_ramp` of `[1, 1, 2, 4, 8, 16, 25]` frames takes
+precedence over the request's `initial_codec_chunk_frames`. Set
+`codec_chunk_ramp: null` to restore that control. Both `decode_streaming`
+and `codec_chunk_ramp` belong under
+`platforms.cuda.connectors.connector_of_shared_memory.extra` in a deploy overlay.
+
+Two-stage V2 profiles select the Talker AR runner and the Code2Wav generation
+runner together. Native inter-stage delivery carries codec payloads directly.
+Request-owned snapshots preserve buffers through asynchronous completion and
 CUDA graph reuse. Terminal completion waits for upstream stage metrics before
 releasing request state. Final-release XPU hardware qualification
 remains pending.
@@ -854,14 +868,13 @@ together. Single-stage prefix-cache reset with
 `reset_running_requests=True` returns `False` while requests are active;
 wait for completion or abort them before retrying.
 
-Reference-cloning context is selected independently by each profile. The
-single-stage profile explicitly uses 72 reference frames, matching the
-`qwen3_tts.yaml` context boundary. A shorter
-`additional_config.ref_code_context_frames` (for example 25) can change
-timbre continuity even when WER is similar;
-the throughput measurements for CustomVoice do not qualify Base voice
-cloning quality. Reference layout, grouping and priming are model hooks;
-the shared worker does not select Qwen's context length or codebook layout.
+The single-stage profile uses up to 72 reference frames. On CUDA the
+two-stage `qwen3_tts.yaml` limits the reference context for asynchronous
+cloning to the last 16 frames (`ref_code_context_frames: 16`). Shorter
+context can change timbre continuity even when WER is similar. Check Base
+voice cloning quality separately from CustomVoice throughput.
+Reference layout, grouping and priming are model hooks.
+The shared worker does not select Qwen's context length or codebook layout.
 
 ### Qwen3-TTS first-frame delivery and rollback
 
@@ -937,10 +950,9 @@ does not claim bitwise or quality equivalence.
 ### Experimental MPS deployment
 
 NVIDIA MPS lets colocated CUDA stage processes share GPU execution resources.
-It is disabled by default. The experimental
-`qwen3_tts_high_concurrency_single_gpu.yaml` profile sets `cuda_mps: true`,
-alongside cached residual prediction, fused sampling, time-major codec
-convolutions, first-frame delivery, and larger graph batches.
+The default `qwen3_tts.yaml` requests MPS on CUDA even when the two stages
+run on separate GPUs. Stages on one GPU share a private daemon. Stages on
+separate GPUs can start one private daemon per GPU.
 
 A missing `nvidia-cuda-mps-control` binary, an MPS daemon that fails to start
 or answer `get_server_list` (including an unreachable operator-managed
@@ -952,7 +964,19 @@ remaps it. When MPS does start, it uses a private daemon for each selected
 GPU and stops its own daemon after the stages exit. If
 `CUDA_MPS_PIPE_DIRECTORY` already names an operator-managed daemon, the runtime
 reuses it without stopping it. Diffusion and remote stages are unsupported.
-Set `cuda_mps: false` in a deploy overlay to disable automatic MPS management.
+
+For `qwen3_tts.yaml`, disable automatic MPS management in the CUDA section.
+A top-level setting alone would be overridden during platform selection.
+
+```yaml
+base_config: qwen3_tts.yaml
+platforms:
+  cuda:
+    cuda_mps: false
+```
+
+The experimental `qwen3_tts_high_concurrency_single_gpu.yaml` profile
+sets `cuda_mps: true` at the top level. Override it there for that profile.
 
 Stage `env.CUDA_MPS_PIPE_DIRECTORY` overrides the parent setting when selecting
 the daemon; an explicit empty string selects a private daemon. Stages sharing

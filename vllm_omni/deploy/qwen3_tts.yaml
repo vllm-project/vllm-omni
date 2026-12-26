@@ -1,29 +1,24 @@
 # Qwen3-TTS deploy: talker → code2wav via shared-memory chunk streaming.
-# Verified on 1x H100.
 #
 # See the Qwen3-TTS deployment settings in docs/configuration/stage_configs.md.
 #
 # Fields omitted from a stage fall back to StageDeployConfig defaults (see
 # vllm_omni/config/stage_config.py). Notable choices for this model:
-#   * Stage 0 (talker) sets max_num_batched_tokens=512 for async-chunk
-#     latency tuning (not correctness) — small per-step batches keep
-#     first-chunk latency low across the deployment profiles.
+#   * Stage 0 (talker) limits prefill to 1024 tokens on CUDA and 512 elsewhere.
 #   * Stage 1 (code2wav) sets max_num_batched_tokens=65536 for correctness:
 #     codec prefill length (Q * num_frames) exceeds the 32k default.
-#   * Stage 0 uses the existing platform graph defaults.
-#     Stage 1 defaults to false so Code2Wav can use its inner cudagraph;
-#     set true to disable that path in eager mode.
+#   * Stage 1 uses enforce_eager=false to allow inner Code2Wav graphs.
 async_chunk: true
 
 connectors:
   connector_of_shared_memory:
     name: SharedMemoryConnector
     extra:
-      # Opt in to the stateful streaming decoder on CUDA.
+      # The CUDA override selects stateful decoding for async chunks.
       # New ICL reference lengths trigger lazy graph capture and may increase
       # first-packet latency; warm up with representative references before measuring.
       # Continuous incremental history differs from legacy window recomputation
-      # and may change WER. Validate quality on your workload before enabling.
+      # and may change WER. Validate quality on your workload.
       decode_streaming: false
       talker_first_audio: true
       codec_streaming: true
@@ -35,8 +30,7 @@ connectors:
       codec_left_context_frames: 72
       # Emit only the first audio chunk early, then return to codec_chunk_frames.
       initial_codec_chunk_frames: 1
-      # Chunk ramp (opt-in): gradual size increase for first N chunks to
-      # eliminate the IC→steady cliff (1→25). Uncomment to enable.
+      # CUDA enables a gradual chunk ramp below.
       # Each entry is the size of that chunk index; indices past the table
       # fall back to codec_chunk_frames. When enabled, ramp overrides
       # initial_codec_chunk_frames (including the per-request API field).
@@ -62,7 +56,7 @@ connectors:
       #     decode_chunk_frames + decode_left_context_frames (325 by default).
       #     Extra stateless shapes may be added (union, not intersection) with:
       #       decode_cudagraph_capture_sizes: [97, 400]
-      # Graph batch size defaults to 1. Use [1, 2, 4] to cover batches up to
+      # Graph batch size defaults to 1 outside CUDA. Use [1, 2, 4] to cover batches up to
       # decode_batch_max_size (B3 pads to B4). Extra buckets increase warmup
       # time and graph memory for either backend.
       # decode_cudagraph_batch_sizes: [1, 2, 4]
@@ -147,6 +141,33 @@ stages:
       repetition_penalty: 1.0
 
 platforms:
+  cuda:
+    cuda_mps: true
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          # Follow --no-async-chunk. Explicit true requires async chunks.
+          decode_streaming: auto
+          ref_code_context_frames: 16
+          codec_chunk_ramp: [1, 1, 2, 4, 8, 16, 25]
+          code_predictor_kv_cache: true
+          code_predictor_fused_sampling: true
+          code_predictor_fused: true
+          decode_batch_max_size: 8
+          decode_cudagraph_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8]
+    stages:
+      - stage_id: 0
+        max_num_batched_tokens: 1024
+        attention_config:
+          backend: TRITON_ATTN
+        compilation_config:
+          cudagraph_mode: FULL
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 576, 640, 768, 896, 1024]
+          max_cudagraph_capture_size: 1024
+          pass_config:
+            enable_qk_norm_rope_fusion: true
+      - stage_id: 1
+        async_scheduling: false
   rocm:
     # Keep Code2Wav eager on ROCm.
     stages:
