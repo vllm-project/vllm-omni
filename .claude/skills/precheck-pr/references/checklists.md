@@ -114,13 +114,13 @@ that leave gaps, even when the summary shows no failures.
 ### Full (adds)
 
 - [ ] **Software versions:** torch, CUDA, vllm, vllm-omni versions under Details for agents
-- [ ] **Warmup stated:** "1 warmup + 3 measured" or equivalent
-- [ ] **Stddev or range:** not just a single best run. "average of 2 rounds" is minimum.
-- [ ] **VRAM measured:** peak GPU memory before and after
+- [ ] **Warmup stated:** "1 warmup + 3 measured" or equivalent under Details for agents
+- [ ] **Stddev or range:** not just a single best run. "average of 2 rounds" is minimum. Include under Details for agents.
+- [ ] **VRAM measured:** peak GPU memory before and after under Details for agents
 - [ ] **Benchmark script checked in:** under `tests/` or `examples/`, runnable by reviewer
-- [ ] **Exact command line in PR:** not pseudocode, not "run the benchmark"
-- [ ] Check [pytest evidence](#pytest-evidence).
-- [ ] **Config changes documented:** if `max_num_seqs`, `gpu_memory_utilization`, or deploy YAML changed, old and new values stated with reasoning
+- [ ] **Exact command line in PR:** under Details for agents; not pseudocode, not "run the benchmark"
+- [ ] Check [pytest evidence](#pytest-evidence) and include the evidence under Details for agents.
+- [ ] **Config changes documented:** if `max_num_seqs`, `gpu_memory_utilization`, or deploy YAML changed, old and new values stated with reasoning under Details for agents
 
 ---
 

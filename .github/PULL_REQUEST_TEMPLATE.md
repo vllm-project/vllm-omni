@@ -36,7 +36,7 @@ General: command or workflow exercising the affected behavior and its result. --
 
 </details>
 
-**BEFORE SUBMITTING** Read [CONTRIBUTING.md](https://github.com/vllm-project/vllm-omni/blob/main/CONTRIBUTING.md) and run the [precheck-pr skill](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) with the code agent. If a coding agent wrote or modified submitted code, tests, or documentation, include the independent pre-review score, reviewed base and head, and material validation gaps.
+**BEFORE SUBMITTING** Read [CONTRIBUTING.md](https://github.com/vllm-project/vllm-omni/blob/main/CONTRIBUTING.md) and run the [precheck-pr skill](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) with a coding agent. If a coding agent wrote or modified submitted code, tests, or documentation, include the independent pre-review score, reviewed base and head, and material validation gaps.
 
 > [!NOTE]
 > To avoid agent spam, vLLM-Omni limits contributors without write access to **5 open PRs**. If this blocks well-intentioned critical work, please contact a committer to request bypass list access.
