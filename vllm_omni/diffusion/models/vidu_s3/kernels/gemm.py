@@ -16,7 +16,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_tensor
+from ..utils import cuda_capability, is_accelerator_device, is_gpu_device, is_gpu_tensor, is_nvidia_cuda_device
 
 
 @triton.jit
@@ -213,14 +213,6 @@ INT8_TILES = [
 _SM120_INT8_BASELINE = triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=2)
 
 
-def cuda_capability(device: torch.device) -> tuple[int, int] | None:
-    """ROCm tensors also have device.type == "cuda". Keep them on the fixed path."""
-    if device.type != "cuda" or not current_omni_platform.is_cuda():
-        return None
-    capability = current_omni_platform.get_device_capability(device.index or 0)
-    return tuple(capability) if capability is not None else None
-
-
 # (BM, BN, warps, stages). The reduction tile follows the scale group.
 _INT8_TILES_BY_CAPABILITY = {
     (8, 0): {(128, 64, 4, 3), (64, 128, 4, 3), (64, 64, 4, 4)},
@@ -326,10 +318,6 @@ def _is_hopper(device: torch.device) -> bool:
     return cuda_capability(device) == (9, 0)
 
 
-def _is_sm89_tuned(group_size: int, device: torch.device) -> bool:
-    return group_size in (64, 128) and cuda_capability(device) == (8, 9)
-
-
 def _int8_tile(
     m: int, n: int, group_size: int, device: torch.device, pro_k: int | None = None
 ) -> tuple[int, int, int, int, int]:
@@ -367,24 +355,14 @@ def _int8_tile(
     return 128, 128, block_k, 8, stages
 
 
-def _int8_linear_sm90(flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor) -> bool:
-    from .int8_sm90 import get_sm90_module, transposed_weight_scale
-
-    n, groups = weight_scale.shape
-    k = weight.shape[-1]
-    group_size = k // groups
-    if output.dtype != torch.bfloat16 or group_size not in (64, 128) or k <= 0 or k % 128 or n <= 0 or n % 8:
-        return False
-    module = get_sm90_module(flat.device)
-    if module is None:
-        return False
-    quantized, scales_t = _quantize_rows(flat, group_size, transposed_scales=True)
-    module.group_gemm(output, quantized, scales_t, weight, transposed_weight_scale(weight_scale), group_size)
-    return True
-
-
-def _swiglu_int8_linear_sm90(
-    flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor, *, cast_intermediate: bool
+def _int8_linear_sm90(
+    flat: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    output: Tensor,
+    *,
+    swiglu: bool = False,
+    cast_intermediate: bool = True,
 ) -> bool:
     from .int8_sm90 import get_sm90_module, transposed_weight_scale
 
@@ -396,9 +374,12 @@ def _swiglu_int8_linear_sm90(
     module = get_sm90_module(flat.device)
     if module is None:
         return False
-    quantized, scales_t = _swiglu_quantize_rows(
-        flat, group_size, cast_intermediate=cast_intermediate, transposed_scales=True
-    )
+    if swiglu:
+        quantized, scales_t = _swiglu_quantize_rows(
+            flat, group_size, cast_intermediate=cast_intermediate, transposed_scales=True
+        )
+    else:
+        quantized, scales_t = _quantize_rows(flat, group_size, transposed_scales=True)
     module.group_gemm(output, quantized, scales_t, weight, transposed_weight_scale(weight_scale), group_size)
     return True
 
@@ -440,7 +421,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
             enable_fp_fusion=False,
         )
         return
-    sm89_tuned = _is_sm89_tuned(group_size, quantized.device)
+    sm89_tuned = group_size in (64, 128) and cuda_capability(quantized.device) == (8, 9)
     group_m = 8 if (not sm89_tuned) or (min(m, n) >= 128 and m * k > (1 << 25)) else 0
     unroll = 2 if sm89_tuned and group_size == 64 and groups >= 2 else 1
     grid_m = triton.cdiv(m, block_m)
@@ -513,8 +494,13 @@ def fused_w4a8_gelu_supported(x: Tensor, in_features: int) -> bool:
     return x.is_cuda and in_features <= 8192
 
 
+def supports_w4a8_int8_expansion(device: torch.device) -> bool:
+    """Return True when W4A8 layers benefit from cuBLAS INT8 expansion and tile warmup."""
+    return is_nvidia_cuda_device(device)
+
+
 def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale: Tensor) -> tuple[int, int]:
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
@@ -577,13 +563,9 @@ def swiglu_int8_linear(
         raise ValueError("SwiGLU INT8 linear requires an even positive last dimension")
     k = two_k // 2
     n, groups = _validate_int8_linear_inputs(gate_up, k, weight, weight_scale)
+    if not is_gpu_device(gate_up.device):
+        raise ValueError("SwiGLU INT8 linear requires a GPU tensor")
     out_dtype = output_dtype or gate_up.dtype
-    if gate_up.device.type == "npu":
-        gate, up = gate_up.chunk(2, dim=-1)
-        hidden = torch.nn.functional.silu(gate.float()) * up.float()
-        if cast_intermediate and gate_up.dtype != torch.float32:
-            hidden = hidden.to(gate_up.dtype)
-        return int8_linear(hidden.to(out_dtype), weight, weight_scale, use_sm90=use_sm90)
     flat = gate_up.reshape(-1, two_k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=gate_up.device, dtype=out_dtype)
@@ -591,7 +573,8 @@ def swiglu_int8_linear(
         do_cast = cast_intermediate and gate_up.dtype != torch.float32
         with current_omni_platform.device(gate_up.device):
             if not (
-                use_sm90 and _swiglu_int8_linear_sm90(flat, weight, weight_scale, output, cast_intermediate=do_cast)
+                use_sm90
+                and _int8_linear_sm90(flat, weight, weight_scale, output, swiglu=True, cast_intermediate=do_cast)
             ):
                 quantized, scales = _swiglu_quantize_rows(
                     flat,
@@ -669,12 +652,7 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
     """
     from vllm import _custom_ops as ops
 
-    if (
-        x.device.type != "cuda"
-        or torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or x.dtype not in (torch.float16, torch.bfloat16)
-    ):
+    if not is_nvidia_cuda_device(x.device) or x.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
     if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
         raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
@@ -1084,7 +1062,7 @@ def w4a8_linear(
             else x.new_empty((0, out_channels))
         )
         return out.reshape(*x.shape[:-1], out_channels)
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,

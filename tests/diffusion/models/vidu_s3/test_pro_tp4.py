@@ -107,6 +107,10 @@ def _avatar(rank, group, cpu_group):
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe
     from vllm_omni.diffusion.models.vidu_s3.utils import split_sequence
 
+    def attention(q, k, v):
+        out = nn.functional.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        return out.transpose(1, 2)
+
     def rope(n):
         return moe.RotaryPhases(torch.ones(n, 8), torch.zeros(n, 8), (16,))
 
@@ -119,7 +123,7 @@ def _avatar(rank, group, cpu_group):
     torch.manual_seed(42)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(moe, "get_world_group", lambda: SimpleNamespace(cpu_group=cpu_group))
-        patch.setattr(moe, "Attention", lambda *args, **kwargs: None)
+        patch.setattr(moe, "build_vidu_attention", lambda *args, **kwargs: attention)
         patch.setattr(moe, "apply_rotary", lambda x, *args, **kwargs: x)
         block = moe.MoEBlock(
             64,
@@ -228,7 +232,7 @@ def test_refiner_loads_local_heads_and_rotates_audio(tmp_path, monkeypatch, rank
 
     monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
     monkeypatch.setattr(dist, "get_rank", lambda group: rank)
-    monkeypatch.setattr(dense_refiner, "Attention", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(dense_refiner, "build_vidu_attention", lambda *args, **kwargs: nn.Identity())
     model = nn.Module()
     with torch.device("meta"):
         model.vidu_blocks = nn.ModuleList(
