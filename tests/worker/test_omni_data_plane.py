@@ -2212,6 +2212,56 @@ def _real_cleanup_plane(
     return plane
 
 
+def test_soprano_pending_predictors_follow_native_cleanup_and_id_reuse():
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.stage_input_processors.soprano import ar_to_decoder_async_chunk
+
+    plane = _real_cleanup_plane()
+    plane._custom_process_func = ar_to_decoder_async_chunk
+    plane._custom_process_batch_func = None
+    plane._omni_connector = SimpleNamespace(config={"soprano_chunk_size": 4})
+    emitted = []
+
+    def enqueue(snapshot, payload, **kw):
+        del kw
+        plane._put_req_chunk[snapshot.external_req_id] += 1
+        emitted.append(to_dict(payload))
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
+    old = _new_request("soprano-old", "same-external")
+    old.resumable = False
+    plane.register_request(old)
+    first = torch.arange(512, dtype=torch.float32).reshape(1, 512) + 1
+    _complete(plane, [{"hidden": first}], req=old.req_id)
+    assert plane.request_payload[old.external_req_id]["soprano"]["pending"]
+    assert emitted == []
+    plane.abort_requests({old.req_id})
+    assert old.external_req_id not in plane.request_payload
+    assert old.req_id not in plane._native_requests
+    emitted.clear()
+
+    replacement = _new_request("soprano-new", old.external_req_id)
+    replacement.resumable = False
+    replacement.sampling_params.stop_token_ids = [3]
+    plane.register_request(replacement)
+    expected = torch.cat([-first * i for i in range(1, 5)])
+    for row in expected:
+        _complete(plane, [{"hidden": row[None]}], req=replacement.req_id)
+    assert len(emitted) == 1
+    assert torch.equal(emitted[0]["hidden_states"]["output"], expected)
+    assert not bool(emitted[0]["meta"]["finished"])
+    # Complete the sampled EOS step, then deliver the scheduler's terminal
+    # snapshot separately. The full chunk must not be replayed by the flush.
+    _complete(plane, [{"hidden": first}], token=3, req=replacement.req_id)
+    plane.request_terminal({replacement.req_id})
+    assert len(emitted) == 2
+    assert emitted[1]["hidden_states"]["output"].shape == (0, 512)
+    assert bool(emitted[1]["meta"]["finished"])
+    assert not emitted[1]["additional_information"]["soprano_truncated"]
+    assert replacement.external_req_id not in plane.request_payload
+
+
 def test_scalar_omni_client_error_cleans_external_state_and_allows_retry():
     from vllm_omni.errors import OmniClientError
 
