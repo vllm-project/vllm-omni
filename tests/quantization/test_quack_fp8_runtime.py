@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU regressions for Quack compilation and warmup."""
 
 import gc
@@ -70,8 +70,8 @@ def quack_dispatch(monkeypatch):
     monkeypatch.setattr(quack_fp8, "logger", Mock())
     monkeypatch.setitem(
         sys.modules,
-        "vllm.model_executor.kernels.linear.scaled_mm.flashinfer",
-        SimpleNamespace(FlashInferFP8ScaledMMLinearKernel=FlashInferKernel),
+        "vllm.model_executor.kernels.linear.fp8.flashinfer",
+        SimpleNamespace(FlashInferFp8LinearKernel=FlashInferKernel),
     )
     monkeypatch.setitem(sys.modules, "vllm.utils.flashinfer", SimpleNamespace(flashinfer_scaled_fp8_mm=fallback_mock))
     quack_fp8.install_quack_fp8_patch()

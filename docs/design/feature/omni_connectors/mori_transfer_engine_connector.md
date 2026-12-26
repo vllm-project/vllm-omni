@@ -56,7 +56,7 @@ vllm-omni serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --log-stats \
 ```
 
 The yaml wires `MoriTransferEngineConnector` (with `backend_type: xgmi`) to
-the chunk_transfer_adapter path (`async_chunk: true`) so stage-to-stage
+the MRv2 data plane (`async_chunk: true`) so stage-to-stage
 hidden-state and codec-frame streams ship GPU-to-GPU over AMD Infinity
 Fabric instead of SHM.  Qwen2.5-Omni + Mori is not yet functional on
 the chunk path: it needs `thinker2talker_async_chunk` /

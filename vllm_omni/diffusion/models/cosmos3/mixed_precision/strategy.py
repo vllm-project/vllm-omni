@@ -120,11 +120,11 @@ class Fp8W8A8W8A16Strategy(Cosmos3PrecisionStrategy):
         if not isinstance(weight_scale, torch.Tensor) or weight_scale.numel() != num_shards:
             raise ValueError(f"{module_name} requires serialized tensorwise FP8 weights")
         fp8_kernel = getattr(method, "kernel", None)
-        from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
-            MarlinFP8ScaledMMLinearKernel,
+        from vllm.model_executor.kernels.linear.fp8.marlin import (
+            MarlinFp8LinearKernel,
         )
 
-        if isinstance(fp8_kernel, MarlinFP8ScaledMMLinearKernel):
+        if isinstance(fp8_kernel, MarlinFp8LinearKernel):
             raise ValueError(
                 f"{module_name} selected Marlin FP8, which repacks the only weight copy; "
                 "use a backend that retains canonical FP8 weights"

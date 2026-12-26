@@ -8,16 +8,16 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
 
-from vllm_omni.platforms.npu import is_a5
+from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
@@ -33,20 +33,52 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
-@contextmanager
-def fast_runtime_settings() -> Iterator[None]:
-    """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
+def _is_910b(device: torch.device) -> bool:
+    if device.type != "npu":
+        return False
     import torch_npu
 
-    with ExitStack() as restore:
-        # TorchNPU exposes the internal-format flag via a write-only property.
-        if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable":
-            restore.callback(setattr, torch.npu.config, "allow_internal_format", True)
-            torch.npu.config.allow_internal_format = False
-        if not torch.npu.is_jit_compile_false():
-            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
-            torch.npu.set_compile_mode(jit_compile=False)
-        yield
+    return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
+
+
+_RUNTIME_ENTRYPOINTS = (
+    "load_weights",
+    "forward",
+    "prepare_encode",
+    "encode_prompt",
+    "denoise_step",
+    "post_decode",
+)
+
+
+def _wrap_with_runtime_settings(fn: Any) -> Any:
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def apply_vidu_s3_patches(model: nn.Module, od_config: Any = None) -> None:
+    """Wrap Vidu S3 entrypoints with scoped TorchNPU runtime settings.
+
+    NPUOmniPlatform.set_device() enables allow_internal_format for quantized
+    LLM weights, which causes Vidu S3's DAC audio encoder, LightVAE, and
+    LatentUpscaler to hit slow or failing ACLOP paths on Ascend 910B.
+    Scoping the override to Vidu S3 calls restores the process-wide settings
+    on exit and exception.
+    """
+    del od_config
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    if not isinstance(model, ViduS3Pipeline) or getattr(model, "_vidu_npu_runtime_wrapped", False):
+        return
+    for name in _RUNTIME_ENTRYPOINTS:
+        original = getattr(model, name, None)
+        if callable(original):
+            setattr(model, name, _wrap_with_runtime_settings(original))
+    model._vidu_npu_runtime_wrapped = True
 
 
 def fused_swiglu(projected: Tensor) -> Tensor:
@@ -73,6 +105,7 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
 def _a5_groupwise_int8(
     quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
 ) -> None:
+    """Bound INT32 partials to 512 MiB and FP32 reduction tiles to 64 MiB when one group fits."""
     m, n = result.shape
     if m == 0 or n == 0:
         return
@@ -135,35 +168,6 @@ def groupwise_int8_linear(
             row_scale = activation_scale[row:end, start:stop].transpose(0, 1).unsqueeze(-1)
             result[row:end].add_((dot.float() * (row_scale * scale)).sum(dim=0))
     return result.to(flat.dtype)
-
-
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor, *, fast: bool = False) -> Tensor:
-    """Run unmasked BNSD attention with the Ascend fused operator."""
-    import torch_npu
-
-    if fast and query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535:
-        return torch_npu.npu_fused_infer_attention_score(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            num_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
-            input_layout="BNSD",
-            scale=query.shape[-1] ** -0.5,
-            pre_tokens=65535,
-            next_tokens=65535,
-        )[0]
-
-    return torch_npu.npu_fusion_attention(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
-        query.shape[1],
-        "BNSD",
-        scale=query.shape[-1] ** -0.5,
-        pre_tockens=2147483647,
-        next_tockens=2147483647,
-    )[0]
 
 
 def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
@@ -278,6 +282,52 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
     )[0]
 
 
+class ViduGroupedMXFP8Linear(nn.Module):
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+
+    def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
+        super().__init__()
+        self.load_device = device
+        weight = torch.empty((experts, inputs, outputs), dtype=torch.bfloat16, device="meta")
+        weight.weight_loader = self.load_weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", None)
+
+    def load_weight(self, target: Tensor, source: Tensor) -> None:
+        from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
+
+        experts, inputs, outputs = source.shape
+        weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
+        scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
+        for expert, matrix in enumerate(source.unbind()):
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
+            weight[expert].copy_(q.T)
+            scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.weight, self.scale = weight, scales
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.weight.shape[-1]))
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
+
+
 def dispatch_expert_routes(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -372,17 +422,44 @@ def shuffle_weighted_sum(
     output.copy_(total)
 
 
-def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int) -> Tensor:
+def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
+    """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
+    if not _is_910b(device):
+        return
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    for module in model.modules():
+        if (
+            isinstance(module, Int8Linear)
+            and module._native_weight_scale is None
+            and module.weight is not None
+            and module.weight_scale is not None
+            and module.group_size in (64, 128)
+            and module.weight.shape[0] % 32 == 0
+        ):
+            module._native_weight_t = module.weight.T.contiguous()
+            module._native_weight_scale = module.weight_scale.T.contiguous().bfloat16()
+            module.weight = None
+            module.weight_scale = None
+
+
+def native_int8_linear(x: Tensor, weight_t: Tensor, scale: Tensor, group_size: int) -> Tensor:
     """Use BF16 activations with pretransposed groupwise INT8 weights."""
+    if not x.numel():
+        return torch.empty((*x.shape[:-1], weight_t.shape[-1]), device=x.device, dtype=x.dtype)
     import torch_npu
 
     flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
-    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight, scale, antiquant_group_size=group_size)
-    return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
+    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight_t, scale, antiquant_group_size=group_size)
+    return output.reshape(*x.shape[:-1], weight_t.shape[-1]).to(x.dtype)
 
 
-def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int) -> None:
-    """Use the checkpoint's optional Ascend G16 cache when present."""
+def load_native_w4_cache(
+    model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int, device: torch.device
+) -> None:
+    """Use the checkpoint's optional Ascend G16 cache when present on 910B."""
+    if not _is_910b(device):
+        return
     root = checkpoint.parent / "ascend_g16"
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file():

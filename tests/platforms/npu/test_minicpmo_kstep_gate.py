@@ -15,7 +15,7 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.models import minicpmo_runner, minicpmo_talker_fused_batch, minicpmo_talker_fused_decode
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
@@ -93,6 +93,23 @@ def test_decode_width_outside_k_window_declines():
     infos = [{"req_id": str(i)} for i in range(8)]
     ns, input_batch, model_inputs = _make_runner(spans, infos)
     assert _run(ns, input_batch, model_inputs) is None
+
+
+def test_mixed_spec_warmup_declines_kstep():
+    req_ids = ["_warmup_0_", "_warmup_1_"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    ns._kstep_ran_last = True
+    assert _run(ns, batch, inputs) is None
+    assert ns._kstep_ran_last is False
+
+
+def test_mixed_spec_decode_with_live_request_raises():
+    req_ids = ["_warmup_0_", "live"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    with pytest.raises(RuntimeError, match="multi-token decode step"):
+        _run(ns, batch, inputs)
 
 
 def test_non_uniform_decode_spans_raise():

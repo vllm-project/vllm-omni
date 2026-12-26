@@ -1153,6 +1153,27 @@ def test_untyped_four_tuple_is_not_treated_as_encoded_frame_counts():
     assert _minimax_h3_post_process(output) is output
 
 
+def test_split_decoder_rejects_offline_vae_overrides(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as dec
+
+    for comp in ("video_vae", "audio_vae"):
+        od = OmniDiffusionConfig(
+            model=str(tmp_path), additional_config={"offline_quantization": {"components": {comp: str(tmp_path)}}}
+        )
+        with pytest.raises(ValueError, match="require the complete MiniMaxH3Pipeline"):
+            dec.MiniMaxH3DecoderPipeline(od_config=od)
+    monkeypatch.setattr(dec, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(dec, "resolve_minimax_h3_decoder_model_path", lambda *_a, **_kw: str(tmp_path))
+    monkeypatch.setattr(dec, "MiniMaxH3VideoVAE", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(dec, "MiniMaxH3AudioVAE", lambda *_a, **_kw: SimpleNamespace())
+    for cfg in ({"path": str(tmp_path)}, {"components": {"transformer": str(tmp_path)}}):
+        pipe = dec.MiniMaxH3DecoderPipeline(
+            od_config=OmniDiffusionConfig(model=str(tmp_path), additional_config={"offline_quantization": cfg})
+        )
+        assert hasattr(pipe, "video_vae") and hasattr(pipe, "audio_vae")
+
+
 @pytest.mark.parametrize("num_outputs", [1, 2])
 def test_decoder_stage_preserves_preencoded_frame_counts(monkeypatch, num_outputs):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
@@ -2519,6 +2540,7 @@ def test_no_offload_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2540,6 +2562,7 @@ def test_model_offload_uses_hooked_text_encoder_call():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=True,
         enable_layerwise_offload=False,
@@ -2566,6 +2589,7 @@ def test_legacy_layer_offload_preserves_minimax_stage_lifecycle(enable_layerwise
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         diffusion_offload_config=None,
         enable_cpu_offload=False,
@@ -2594,6 +2618,7 @@ def test_layerwise_encoder_selection_releases_text_encoder():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2619,6 +2644,7 @@ def test_layerwise_dit_only_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
