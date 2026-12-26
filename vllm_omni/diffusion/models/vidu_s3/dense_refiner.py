@@ -404,10 +404,11 @@ class RefinerAttention(nn.Module):
         shape = (sum(counts), self.local_heads, 1, 3, self.head_dim)
         if not self._can_exchange(proj, counts):
             if self.audio_source is not None and audio is not None:
-                audio = audio.contiguous()
+                with rank_local(cpu_group, "refiner audio broadcast preparation"):
+                    audio = audio.contiguous()
                 dist.broadcast(audio, group=self.cp_group, group_src=self.audio_source)
-            full = gather_sequence(video[0], counts, self.cp_group)
             with rank_local(cpu_group, "refiner video QKV"):
+                full = gather_sequence(video[0], counts, self.cp_group, cpu_group=cpu_group)
                 return proj(full).reshape(shape), audio
 
         with rank_local(cpu_group, "refiner video QKV"), current_omni_platform.device(video.device):
@@ -436,16 +437,17 @@ class RefinerAttention(nn.Module):
 
     def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
         if self._can_exchange(projection, counts):
-            with current_omni_platform.device(value.device):
+            cpu_group = get_world_group().cpu_group
+            with rank_local(cpu_group, "refiner output exchange"), current_omni_platform.device(value.device):
                 q, scales = exchange_heads(
                     lambda: gemm._quantize_rows(value.contiguous().view(sum(counts), -1), 64),
                     counts[0],
                     self.cp_group,
-                    cpu_group=get_world_group().cpu_group,
+                    cpu_group=cpu_group,
                 )
                 out = value.new_empty((counts[0], self.heads * self.head_dim))
                 gemm._int8_matmul(q, scales, projection.weight, projection.weight_scale, out, autotune=True)
-            return out.unsqueeze(0)
+                return out.unsqueeze(0)
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
@@ -461,10 +463,26 @@ class RefinerAttention(nn.Module):
         audio_rope: RotaryPhases | None,
         *,
         qkv: Tensor | None = None,
+        audio_scale: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         if qkv is None:
             qkv = self.project_qkv(video, self.x_qkv, video_counts)
+        cpu_group = get_world_group().cpu_group if self.local_qkv else None
+        with rank_local(cpu_group, "refiner local attention"):
+            if audio is not None and audio_scale is not None:
+                audio = refiner_affine(audio, audio_scale)
+            out = self._local_attention(qkv, audio, video_rope, audio_rope)
+        if audio is None:
+            return self.project_output(out, self.x_proj, video_counts), None
+        x_out, a_out = out.split((sum(video_counts), audio.size(1)))
+        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
+        video_out = self.project_output(x_out, self.x_proj, video_counts)
+        return video_out, a_local if self.local_qkv else self.a_proj(a_local)
+
+    def _local_attention(
+        self, qkv: Tensor, audio: Tensor | None, video_rope: RotaryPhases, audio_rope: RotaryPhases | None
+    ) -> Tensor:
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(
@@ -489,7 +507,6 @@ class RefinerAttention(nn.Module):
             if not self.local_qkv:
                 aqkv = aqkv[:, :, self.head_start : self.head_start + self.local_heads]
             aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
-            audio_tokens = audio.size(1)
             aq = apply_rotary(
                 aq,
                 audio_rope,
@@ -511,13 +528,7 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        out = self.attend(q, k, v)
-        if audio is None:
-            return self.project_output(out, self.x_proj, video_counts), None
-        x_out, a_out = out.split((sum(video_counts), audio_tokens))
-        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
-        video_out = self.project_output(x_out, self.x_proj, video_counts)
-        return video_out, a_local if self.local_qkv else self.a_proj(a_local)
+        return self.attend(q, k, v)
 
 
 class RefinerAdaLN(nn.Module):
@@ -608,18 +619,17 @@ class RefinerBlock(nn.Module):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
         video_input = refiner_affine(video, xs, selector=selector)
-        audio_input = None
-        qkv = None
         if audio is not None:
-            if self.self_attention.local_qkv:
-                counts = sequence_counts(video_rope.cos.size(0), self.self_attention.cp_group)
-                qkv, audio = self.self_attention._gather_qkv(video_input, counts, audio)
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
-        if qkv is None:
-            vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
+        if audio is not None and self.self_attention.local_qkv:
+            counts = sequence_counts(video_rope.cos.size(0), self.self_attention.cp_group)
+            qkv, audio = self.self_attention._gather_qkv(video_input, counts, audio)
+            vx, ax = self.self_attention(
+                video_input, audio, video_rope, audio_rope, qkv=qkv, audio_scale=audio_attn_scale
+            )
         else:
-            vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope, qkv=qkv)
+            audio_input = refiner_affine(audio, audio_attn_scale) if audio is not None else None
+            vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
         video = refiner_affine(vx, xg, video, selector=selector)
         video_input = refiner_affine(video, xms, selector=selector)
         video_update = self.x_mlp(video_input)

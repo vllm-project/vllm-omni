@@ -1182,7 +1182,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 if self._backbone_cache.experts:
                     self.stage_reached = True
                     backbone = self.load_backbone(defer_upload=True)
-            ready = torch.tensor([int(bool(self._backbone_cache.experts))], device="cpu")
+                ready = torch.tensor([int(bool(self._backbone_cache.experts))], device="cpu")
             torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
             if ready.item():
                 assert backbone is not None

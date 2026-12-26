@@ -128,6 +128,27 @@ def _moe(rank, group, cpu_group):
             retry(overlap)
 
 
+def _uneven_sequence(rank, group, cpu_group):
+    from vllm_omni.diffusion.models.vidu_s3.utils import gather_sequence, reduce_scatter_sequence
+
+    counts = (7, 6, 6, 6)
+    full = torch.arange(sum(counts) * 8).float().view(-1, 8)
+    local = full.split(counts)[rank]
+    for op, stage, value, expected in (
+        (gather_sequence, "sequence gather preparation", local, full),
+        (reduce_scatter_sequence, "sequence reduce-scatter preparation", full, local * 4),
+    ):
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(value, "new_zeros", _fail)
+            with _failure(rank, stage):
+                op(value, counts, group, cpu_group=cpu_group)
+        assert torch.equal(op(value, counts, group, cpu_group=cpu_group), expected)
+        with pytest.MonkeyPatch.context() as disabled:
+            disabled.setattr(dist, "all_reduce", _fail)
+            assert torch.equal(op(value, counts, group), expected)
+
+
 @torch.no_grad()
 def _avatar(rank, group, cpu_group):
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe
@@ -207,25 +228,31 @@ def _avatar(rank, group, cpu_group):
             inject.setattr(block.norm, "forward", _fail)
             return result
 
-        for stage, module in (
-            ("backbone video QKV", attn.x_qkv),
-            ("Avatar video gather preparation", attn.x_proj),
-            ("Avatar audio projection", attn.a_proj),
-            ("Avatar audio preparation", attn),
-            ("MoE router projection", block.x_mlp.router.proj),
+        for stage, module, method in (
+            ("backbone video QKV", attn.x_qkv, "forward"),
+            ("Avatar video gather preparation", attn.x_proj, "forward"),
+            ("Avatar audio projection", attn.a_proj, "forward"),
+            ("Avatar audio preparation", attn, "avatar"),
+            ("MoE router projection", block.x_mlp.router.proj, "forward"),
+            ("MoE expert selection", torch.Tensor, "topk"),
         ):
             with pytest.MonkeyPatch.context() as inject:
                 if rank == 2:
-                    if module is attn:
-                        inject.setattr(attn, "avatar", fail_after_attention)
-                    else:
-                        inject.setattr(module, "forward", _fail)
+                    inject.setattr(module, method, fail_after_attention if module is attn else _fail)
                 with _failure(rank, stage):
                     body()
             torch.testing.assert_close(body(), regular, rtol=0, atol=0)
 
+        expected = block.x_mlp(x, (6,) * 4)
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(block.x_mlp.router.proj, "forward", _fail)
+            with _failure(rank, "MoE router projection"):
+                block.x_mlp(x, (6,) * 4)
+        assert torch.equal(block.x_mlp(x, (6,) * 4), expected)
 
-def _refiner_qkv(rank, group, cpu_group):
+
+def _refiner(rank, group, cpu_group):
     from contextlib import nullcontext
 
     from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
@@ -233,11 +260,14 @@ def _refiner_qkv(rank, group, cpu_group):
     def project(q, scales, weight, weight_scale, out, *, autotune):
         out.copy_(q[:, : out.size(1)])
 
+    def quantize(x, size):
+        return x.to(torch.int8), torch.ones(x.size(0), x.size(1) // size)
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ref, "get_world_group", lambda: SimpleNamespace(cpu_group=cpu_group))
         patch.setattr(ref, "current_omni_platform", SimpleNamespace(device=nullcontext))
         patch.setattr(ref, "build_vidu_attention", lambda *args, **kwargs: nn.Identity())
-        patch.setattr(ref.gemm, "_quantize_rows", lambda x, size: (x.to(torch.int8), torch.ones(128, 4)))
+        patch.setattr(ref.gemm, "_quantize_rows", quantize)
         patch.setattr(ref.gemm, "_int8_matmul", project)
         block = ref.RefinerBlock(256, 4, 256, avatar=True, quantized=True, cp_group=group)
         block.shard_avatar(1, rank)
@@ -255,6 +285,46 @@ def _refiner_qkv(rank, group, cpu_group):
         assert torch.equal(residual, torch.zeros_like(audio))
         for peer, rows in enumerate(qkv.chunk(4)):
             assert torch.all(rows == peer)
+
+        attn.x_proj.autotune_int8 = True
+        heads = torch.arange(4).repeat_interleave(128) + 4 * rank
+        values = heads.bfloat16().view(512, 1, 1, 1).expand(-1, 1, 1, 64)
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(ref.gemm, "_int8_matmul", _fail)
+            with _failure(rank, "refiner output exchange"):
+                attn.project_output(values, attn.x_proj, (128,) * 4)
+        output = attn.project_output(values, attn.x_proj, (128,) * 4)
+        expected = (4 * torch.arange(4) + rank).repeat_interleave(64).bfloat16()
+        assert torch.equal(output, expected.expand(1, 128, 256))
+
+        patch.setattr(ref, "apply_rotary", lambda x, *args, **kwargs: x)
+        patch.setattr(ref, "refiner_affine", lambda x, scale: x * scale)
+        patch.setattr(attn.a_qkv, "forward", lambda x: x[:, :, :192])
+        patch.setattr(attn, "attend", lambda q, k, v: q.permute(2, 1, 0, 3))
+        rope = SimpleNamespace(cos=torch.empty(512))
+
+        def attention():
+            return attn(video, audio, rope, None, qkv=qkv, audio_scale=torch.tensor(2))
+
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(attn.a_qkv, "forward", _fail)
+            with _failure(rank, "refiner local attention"):
+                attention()
+        vx, ax = attention()
+        assert torch.equal(vx, video)
+        expected = (2 * torch.arange(4)).repeat_interleave(64).bfloat16()
+        assert torch.equal(ax, expected.expand(1, 3, 256))
+
+        attn.x_qkv = nn.Linear(256, 192, bias=False, dtype=torch.bfloat16)
+        with pytest.MonkeyPatch.context() as inject:
+            if rank == 2:
+                inject.setattr(audio, "contiguous", _fail)
+            with _failure(rank, "refiner audio broadcast preparation"):
+                attn._gather_qkv(video, (128,) * 4, audio)
+        _, residual = attn._gather_qkv(video, (128,) * 4, audio)
+        assert torch.equal(residual, torch.zeros_like(audio))
 
 
 def _upload_errors(rank, group):
@@ -292,9 +362,10 @@ def _worker(rank, rendezvous):
         cpu_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=30))
         try:
             _packets(rank, dist.group.WORLD, cpu_group)
+            _uneven_sequence(rank, dist.group.WORLD, cpu_group)
             _moe(rank, dist.group.WORLD, cpu_group)
             _avatar(rank, dist.group.WORLD, cpu_group)
-            _refiner_qkv(rank, dist.group.WORLD, cpu_group)
+            _refiner(rank, dist.group.WORLD, cpu_group)
         finally:
             dist.destroy_process_group(cpu_group)
         _upload_errors(rank, dist.group.WORLD)

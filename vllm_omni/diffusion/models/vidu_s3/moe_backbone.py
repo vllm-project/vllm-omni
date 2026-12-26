@@ -845,10 +845,11 @@ class Router(nn.Module):
             logits = F.linear(features.float(), self.gate.weight.float())
         if self.tp_group is not None:
             dist.all_reduce(logits, group=self.tp_group)
-        scores = logits.sigmoid()
-        indices = (scores + self.expert_bias).topk(self.top_k, dim=-1).indices
-        weights = scores.gather(-1, indices)
-        return weights / weights.sum(dim=-1, keepdim=True), indices
+        with rank_local(cpu_group, "MoE expert selection"):
+            scores = logits.sigmoid()
+            indices = (scores + self.expert_bias).topk(self.top_k, dim=-1).indices
+            weights = scores.gather(-1, indices)
+            return weights / weights.sum(dim=-1, keepdim=True), indices
 
 
 def _local_ffn_width(width: int, size: int, quantized: bool) -> int:
@@ -906,15 +907,14 @@ class MoE(nn.Module):
         return output
 
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
+        cpu_group = get_world_group().cpu_group if self.can_split(x, counts) else None
         if counts is not None:
-            x = gather_sequence(x, counts, self.tp_group)
+            x = gather_sequence(x, counts, self.tp_group, cpu_group=cpu_group)
         if len(x) == 0:
             return x
-        weights, indices = self.router(x)
-        if self.can_split(x, counts):
-            return split_experts(
-                self.run_experts, self.tp_group, x, weights, indices, cpu_group=get_world_group().cpu_group
-            )[0]
+        weights, indices = self.router(x, cpu_group=cpu_group)
+        if cpu_group is not None:
+            return split_experts(self.run_experts, self.tp_group, x, weights, indices, cpu_group=cpu_group)[0]
         partial = self.run_experts(x, weights, indices)
         if counts is not None:
             return reduce_scatter_sequence(partial, counts, self.tp_group)
@@ -1053,7 +1053,7 @@ class MoEAttention(nn.Module):
             and proj.weight.dtype == torch.int8
             and video.size(1) == proj.inv_smooth.numel() == proj.weight.size(1)
         ):
-            return proj(gather_sequence(video, counts, self.tp_group))
+            return proj(gather_sequence(video, counts, self.tp_group, cpu_group=cpu_group))
 
         with current_omni_platform.device(video.device):
             q, scale, _ = gather_rows(
@@ -1234,7 +1234,7 @@ class MoEAttention(nn.Module):
         with rank_local(cpu_group, "Avatar audio projection"):
             out = self._attention(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
             projected = self.a_proj(out[0].flatten(1))
-        audio_out = reduce_scatter_sequence(projected, audio_counts, self.tp_group)
+        audio_out = reduce_scatter_sequence(projected, audio_counts, self.tp_group, cpu_group=cpu_group)
         caption_out = None
         if self.c_proj is not None and caption_kv is None:
             out = self._attention(cq[None], ck[None], cv[None])
@@ -1486,8 +1486,9 @@ class MoEBlock(ViduS3BackboneBlock):
                 audio=(audio_in, audio_counts, self.a_mlp.project),
             )
             assert partial is not None
+            audio_out = reduce_scatter_sequence(partial, audio_counts, self.tp_group, cpu_group=cpu_group)
             video = updated + self.norm(out) * xmg
-            audio = audio + self.norm(reduce_scatter_sequence(partial, audio_counts, self.tp_group)) * amg
+            audio = audio + self.norm(audio_out) * amg
             return video, audio, refs, caption, current
 
         vx, ax, rx, cx, current = self.self_attention.avatar(
