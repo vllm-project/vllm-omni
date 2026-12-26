@@ -231,6 +231,28 @@ The single-replica restriction is intentional. Multi-replica support requires
 session-affine routing so every tick, reset, and close reaches the worker that
 owns the session. Random or round-robin routing is not correct.
 
+A replacement worker does not inherit sessions from the worker it replaces.
+Registration detaches any current slot occupant and finishes the stage owner's
+removal callback and binding cleanup in the slot critical section. Publishing
+the replacement and recording its attached address happen in that same critical
+section, before generic request cleanup awaits; the in-flight attaching marker
+ends at publication, and a per-attempt token lets a later registration proceed
+if that replacement is detached during cleanup. If the owner removal callback
+raises or is cancelled, the released bindings still reach generic request
+cleanup and one terminal error outside the slot lock while the original failure
+propagates; terminal error delivery is attempted even if generic cleanup
+fails. A generic cleanup failure after publication is re-raised but does not
+suppress the added notification for a replacement that remains attached. A
+replacement detached during that cleanup does not remain recorded as attached
+or get announced as added. A watcher-observed disappearance marks that
+attached generation as retiring, so a replacement is not suppressed as a
+duplicate; duplicate registration of a live or still-attaching generation
+remains idempotent. Watcher unregistrations retain the observed client identity,
+so a delayed event for the old worker cannot detach a same-address replacement
+or clean up its requests. A continuation that requires the lost history is
+rejected, including after a failed detachment is retried; an explicit reset
+starts a new session on the replacement worker.
+
 Multiple resident sessions may share one runner. Capacity selection accounts
 for all persistent pools, and the runner performs LRU eviction through the same
 model lifecycle hook used by explicit close.
