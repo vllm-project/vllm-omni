@@ -53,6 +53,7 @@ class ViduS3DenseBackbone(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    npu_static_kv: bool = False
     avatar_graph: GraphedForward | None = None
     avatar_cond_graph: GraphedForward | None = None
     _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
@@ -357,7 +358,7 @@ class ViduS3DenseBackbone(nn.Module):
 
         prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
         kv_sig: tuple[int, int, int, int, int] | None = None
-        if self.avatar_graph is not None or (not prefill and self.device.type == "musa"):
+        if self.avatar_graph is not None or (not prefill and (self.npu_static_kv or self.device.type == "musa")):
             video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
             curr_tokens = frames * height * width
             max_hist_frames = 1 + (self.sink_chunks + self.window_chunks - 1) * BODY_FRAMES
@@ -658,6 +659,9 @@ class ViduS3DenseBackbone(nn.Module):
         if cached_bufs is None or cached_cap < cap_needed or cached_shape != head_shape:
             if self.avatar_graph is not None and cached_bufs is not None:
                 self.avatar_graph.clear()
+            if self.npu_static_kv:
+                self._avatar_static_kv_bufs = None
+                del cached_bufs
             cached_bufs = tuple(
                 (
                     ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),
@@ -806,6 +810,9 @@ class ViduS3DenseBackbone(nn.Module):
         self.caption_kv: tuple[KV, ...] = ()
         self._avatar_cond_cap_ref = None
         self._active_prepared_kv = None
+        if self.npu_static_kv:
+            self._avatar_static_kv_bufs = None
+            self._avatar_static_kv_cap = 0
 
     def prepare_caption(
         self,
