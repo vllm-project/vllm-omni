@@ -84,6 +84,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Google/Magenta-RealTime-3.md`](./Google/Magenta-RealTime-3.md) | Full-duplex 48 kHz stereo music accompaniment | 1x RTX PRO 6000 Blackwell 96GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
+| [`Helios/Helios-Distilled-H20.md`](./Helios/Helios-Distilled-H20.md) | Reproducible dense attention comparison for distilled text-to-video generation | 1x NVIDIA H20 96GB |
 | [`GensPI/Vidu-S3-AMD.md`](./GensPI/Vidu-S3-AMD.md) | Offline Avatar and Editing, Mini INT8 | 1x AMD Instinct MI325X 256 GiB |
 | [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
 | [`GensPI/Vidu-S3-B200.md`](./GensPI/Vidu-S3-B200.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 1x NVIDIA B200 180 GiB (Mini) / 4x NVIDIA B200 (Mini CP4, Pro TP4) |
