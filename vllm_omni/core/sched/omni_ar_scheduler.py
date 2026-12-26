@@ -17,6 +17,7 @@ from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingType
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler as AsyncVLLMScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -196,6 +197,24 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     _pd_rotator: LocalPDRotator | None = None
     input_ready: Callable[[str, dict[str, Any]], bool] | None = None
     flush_encoder_inputs: Callable[[], None] | None = None
+    prefer_full_prefill: Callable[[int], bool] | None = None
+
+    def _get_local_prefix_cache_hit(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int, bool]:
+        """Let a local worker select an already qualified graph for a lone initial prefill."""
+        if (
+            self.prefer_full_prefill is not None
+            and self.connector is None
+            and self.get_request_counts() == (0, 1)
+            and request.status == RequestStatus.WAITING
+            and not request.resumable
+            and not request.mm_features
+            and request.num_tokens <= self.max_num_scheduled_tokens
+            and self.prefer_full_prefill(request.num_tokens)
+        ):
+            max_cache_hit_length = 0
+        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
     def _encoder_input_ready_for_admission(self, request: Request) -> bool:
         """Return False while a local encoder is still preparing *request* within its deferral bound."""

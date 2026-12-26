@@ -1744,8 +1744,8 @@ class TestDeployConfigLoading:
         books the span and overrides the drafts from the runner. Both need the
         synchronous runner contract, hence ``async_scheduling: false``.
 
-        This base profile also leaves stage-0 prefix caching off on CUDA; so does
-        the turn profile (see test_thinker_prefix_cache_defaults).
+        The base Duplex profile keeps stage-0 prefix caching off on both platforms.
+        See test_thinker_prefix_cache_defaults for the Turn profiles.
         """
         deploy = _apply_platform_overrides(
             load_deploy_config(Path(get_deploy_config_path("minicpmo_4_5.yaml"))),
@@ -2552,7 +2552,11 @@ stages:
             ("minicpmo_4_5_turn.yaml", "cuda", True),
             ("realtime_venus_omni_turn.yaml", "cuda", True),
             ("sage_interaction_turn.yaml", "cuda", False),
-            *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
+            ("minicpmo_4_5_turn.yaml", "npu", True),
+            ("minicpmo_4_5.yaml", "npu", False),
+            ("realtime_venus_omni_turn.yaml", "npu", False),
+            ("sage_interaction_turn.yaml", "npu", False),
+            *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),
         ],
@@ -2581,24 +2585,30 @@ stages:
         stage0 = next(stage for stage in merge_pipeline_deploy(pipeline, deploy) if stage.stage_id == 0)
         assert stage0.yaml_engine_args["enable_prefix_caching"] is enabled
 
+    @pytest.mark.parametrize("platform", ["cuda", "npu"])
     @pytest.mark.parametrize("disable_prefix_cache", [False, True])
-    def test_minicpmo_turn_cuda_prefix_cache_override(self, monkeypatch, tmp_path, disable_prefix_cache):
-        """CUDA Turn enables prefix caching by default and supports opting out."""
+    def test_minicpmo_turn_prefix_cache_override(self, monkeypatch, tmp_path, platform, disable_prefix_cache):
+        """Turn enables prefix caching by default and supports opting out."""
         from vllm_omni import platforms
 
-        monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
         stage0 = (
             "\n    stages:\n      - stage_id: 0\n        enable_prefix_caching: false" if disable_prefix_cache else ""
         )
         overlay = tmp_path / "turn.yaml"
         overlay.write_text(
-            f"base_config: {get_deploy_config_path('minicpmo_4_5_turn.yaml')}\nplatforms:\n  cuda:{stage0 or ' {}'}\n",
+            f"base_config: {get_deploy_config_path('minicpmo_4_5_turn.yaml')}\n"
+            f"platforms:\n  {platform}:{stage0 or ' {}'}\n",
             encoding="utf-8",
         )
-        deploy = _apply_platform_overrides(load_deploy_config(overlay), platform="cuda")
+        deploy = _apply_platform_overrides(load_deploy_config(overlay), platform=platform)
         stages = merge_pipeline_deploy(resolve_pipeline_config(deploy.pipeline), deploy)
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (not disable_prefix_cache)
+        if platform == "npu":
+            config = stages[0].yaml_engine_args["additional_config"]
+            assert config["minicpmo_prefer_prefill_graph"] is True
+            assert config["ngram_single_token_graphs"] is True
 
     def test_step_audio2_online_ci_deploy_is_single_thinker(self):
         deploy = load_deploy_config(Path(get_deploy_config_path("step_audio2_ci.yaml")))

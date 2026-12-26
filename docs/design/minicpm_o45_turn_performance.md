@@ -3,8 +3,8 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. The CUDA Turn profile enables
-Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+completed Thinker payload to the Talker. The CUDA and Ascend Turn profiles
+enable Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
 The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
@@ -31,6 +31,42 @@ scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
 CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend profiles
+
+The single-device Ascend Turn profile (`minicpmo_4_5_turn.yaml`) enables
+stage 0 prefix caching with the inherited seven-token Ngram draft. It
+uses the checkpoint's configured RoPE table. Enabling caching rules out
+per-request RoPE on compatible YaRN checkpoints.
+
+The single-device profile sets `minicpmo_prefer_prefill_graph: true` in
+stage 0's NPU `additional_config`. With 128-token KV blocks, the Thinker
+warms the existing 128–160 token prefill graphs at startup. Each length
+must pass the hidden-state and KV comparisons before replay. This moves
+capture time and device memory use to startup.
+
+For a lone initial text prompt of 130–160 tokens, one shared block leaves
+2–32 tokens. If only the full prompt has a qualified graph, the scheduler
+limits this lookup to zero cached tokens. The full prefill writes fresh KV
+and later requests can reuse it. A one-token tail, a batch with other
+requests, an unqualified length or a longer prompt keeps the normal cache
+lookup. Set `minicpmo_prefer_prefill_graph: false` to retain prefix caching
+with lazy graph capture and ordinary cache reads.
+
+Only complete shared KV blocks can reduce prefill work. For templates that prefill assistant speech after
+`<|tts_bos|>`, see [Thinker prefix cache with drafts](#thinker-prefix-cache-with-drafts).
+If prompts rarely share a full block, caching can increase latency.
+To disable both optimizations and restore automatic RoPE selection, place this
+overlay next to the Turn profile and pass it to `--deploy-config`.
+
+```yaml
+base_config: minicpmo_4_5_turn.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: false
+```
+
+The Duplex profile keeps its mutable KV window.
 
 The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
 reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
@@ -59,7 +95,9 @@ The Ascend encoder graph cache defaults to four entries. Set
 `encoder_max_npu_graphs: 0` to disable it. Existing configurations with an
 explicit `encoder_enable_npu_graph: false` still disable capture.
 
-On Ascend, Thinker validates exact-length prefill graphs on real requests.
+On Ascend, the Thinker can replay lengths qualified at startup from the
+first eligible request. When graph capture remains enabled, it validates
+other supported lengths on eligible live requests before replay.
 On both one-card and two-card deployments, Talker groups eligible single-request
 prefills of 7–64 tokens into 32- and 64-token graphs and validates each live length
 before direct replay. Padding stays inside the request's own KV pages, and the
