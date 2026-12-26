@@ -6,10 +6,19 @@ import types
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+from vllm_omni.diffusion.attention.backends import flash_attn, flash_attn_hub
+from vllm_omni.diffusion.attention.backends.abstract import AttentionBackend, AttentionMetadata
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.backends.flash_attn_hub import (
+    FlashAttention3HubBackend,
+    FlashAttention3HubImpl,
+    FlashAttentionHubBackend,
+    FlashAttentionHubImpl,
+)
+from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -250,3 +259,218 @@ def test_kernels_hub_execution():
     assert not torch.isnan(output_fa3_hub).any()
     max_diff = torch.max(torch.abs(output_ref - output_fa3_hub)).item()
     assert max_diff < 1e-2, f"FlashAttention3Hub output differs too much from SDPA reference: {max_diff}"
+
+
+class _HostReadCounter(TorchDispatchMode):
+    """Count tensor-to-Python reads that synchronize device and host."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func in (torch.ops.aten.is_nonzero.default, torch.ops.aten._local_scalar_dense.default):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+class _FakePlatform:
+    def __init__(self, platform: str) -> None:
+        self._platform = platform
+
+    def is_cuda(self) -> bool:
+        return self._platform == "cuda"
+
+    def is_rocm(self) -> bool:
+        return self._platform == "rocm"
+
+    def is_musa(self) -> bool:
+        return self._platform == "musa"
+
+
+class _StubHubModule:
+    def __init__(self, calls: list[str]) -> None:
+        self._calls = calls
+
+    def flash_attn_func(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
+        del k, v, kwargs
+        self._calls.append("dense")
+        return q
+
+    def flash_attn_varlen_func(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
+        del k, v, kwargs
+        self._calls.append("varlen")
+        return q
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        ("cuda", True),
+        ("rocm", True),
+        ("musa", True),
+        ("xpu", False),
+        ("npu", False),
+        ("cpu", False),
+    ],
+)
+def test_supports_published_mask_mode_by_platform(monkeypatch: pytest.MonkeyPatch, platform: str, expected: bool):
+    fake = _FakePlatform(platform)
+    monkeypatch.setattr(flash_attn, "current_omni_platform", fake)
+    monkeypatch.setattr(flash_attn_hub, "current_omni_platform", fake)
+
+    assert AttentionBackend.supports_published_mask_mode() is False
+    assert SDPABackend.supports_published_mask_mode() is False
+    assert FlashAttentionBackend.supports_published_mask_mode() is expected
+    assert FlashAttentionHubBackend.supports_published_mask_mode() is expected
+    assert FlashAttention3HubBackend.supports_published_mask_mode() is expected
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("impl_cls", "repo_id"),
+    [
+        (FlashAttentionHubImpl, "kernels-community/flash-attn2"),
+        (FlashAttention3HubImpl, "kernels-community/flash-attn3"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("mask_mode", "all_valid", "expected_path", "expected_host_reads"),
+    [
+        (None, True, "dense", 1),
+        (None, False, "masked", 1),
+        ("none", True, "dense", 0),
+        ("none", False, "dense", 0),
+        ("padding", True, "masked", 0),
+        ("padding", False, "masked", 0),
+        ("arbitrary", False, "masked", 0),
+    ],
+)
+def test_hub_forward_cuda_honors_attention_mask_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    impl_cls: type[FlashAttentionHubImpl] | type[FlashAttention3HubImpl],
+    repo_id: str,
+    mask_mode: str | None,
+    all_valid: bool,
+    expected_path: str,
+    expected_host_reads: int,
+):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        flash_attn_hub, "_get_hub_module", lambda rid: _StubHubModule(calls) if rid == repo_id else None
+    )
+
+    impl = impl_cls(num_heads=4, head_size=64, softmax_scale=0.125, causal=False)
+
+    def _stub_masked(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        del k, v, mask
+        calls.append("masked")
+        return q
+
+    monkeypatch.setattr(impl, "_forward_varlen_masked", _stub_masked)
+
+    query = torch.randn(2, 8, 4, 64)
+    mask = torch.ones((2, 8), dtype=torch.bool)
+    if not all_valid:
+        mask[1, 5:] = False
+    extra = {} if mask_mode is None else {"attention_mask_mode": mask_mode}
+    metadata = AttentionMetadata(attn_mask=mask, extra=extra)
+
+    with _HostReadCounter() as counter:
+        out = impl.forward_cuda(query, query, query, metadata)
+
+    assert out.shape == query.shape
+    assert calls == [expected_path]
+    assert counter.count == expected_host_reads
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("impl_cls", "repo_id"),
+    [
+        (FlashAttentionHubImpl, "kernels-community/flash-attn2"),
+        (FlashAttention3HubImpl, "kernels-community/flash-attn3"),
+    ],
+)
+@pytest.mark.parametrize("bad_mode", ["invalid", "unknown"])
+def test_hub_forward_cuda_rejects_invalid_attention_mask_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    impl_cls: type[FlashAttentionHubImpl] | type[FlashAttention3HubImpl],
+    repo_id: str,
+    bad_mode: str,
+):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        flash_attn_hub, "_get_hub_module", lambda rid: _StubHubModule(calls) if rid == repo_id else None
+    )
+    impl = impl_cls(num_heads=4, head_size=64, softmax_scale=0.125, causal=False)
+    query = torch.randn(1, 4, 4, 64)
+    metadata = AttentionMetadata(
+        attn_mask=torch.ones((1, 4), dtype=torch.bool),
+        extra={"attention_mask_mode": bad_mode},
+    )
+
+    with pytest.raises(ValueError, match="attention_mask_mode"):
+        impl.forward_cuda(query, query, query, metadata)
+
+
+@pytest.mark.core_model
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_kernels_hub_mask_mode_cuda():
+    """Verify Hub mask_mode dispatch and host-read elimination on real CUDA kernels."""
+    device = torch.device(current_omni_platform.device_type)
+    dtype = torch.bfloat16
+    num_heads, head_dim, seq_len, batch_size = 8, 64, 32, 2
+
+    torch.manual_seed(7)
+    q = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+    k = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+    v = torch.randn(batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+
+    full_mask = torch.ones((batch_size, seq_len), device=device, dtype=torch.bool)
+    padded_mask = full_mask.clone()
+    padded_mask[1, 20:] = False
+
+    sdpa_impl = SDPAImpl(num_heads=num_heads, head_size=head_dim, softmax_scale=1.0 / (head_dim**0.5), causal=False)
+    ref_full = sdpa_impl.forward(q, k, v, AttentionMetadata(attn_mask=None))
+    ref_padded = sdpa_impl.forward(q, k, v, AttentionMetadata(attn_mask=padded_mask))
+
+    impls: list[FlashAttentionHubImpl | FlashAttention3HubImpl] = [
+        FlashAttentionHubImpl(
+            num_heads=num_heads, head_size=head_dim, softmax_scale=1.0 / (head_dim**0.5), causal=False
+        )
+    ]
+    major, _minor = torch.cuda.get_device_capability()
+    if major >= 9:
+        impls.append(
+            FlashAttention3HubImpl(
+                num_heads=num_heads, head_size=head_dim, softmax_scale=1.0 / (head_dim**0.5), causal=False
+            )
+        )
+
+    for impl in impls:
+        with _HostReadCounter() as unpublished_full_reads:
+            out_unpublished_full = impl.forward(q, k, v, AttentionMetadata(attn_mask=full_mask))
+        with _HostReadCounter() as none_reads:
+            out_none = impl.forward(
+                q, k, v, AttentionMetadata(attn_mask=full_mask, extra={"attention_mask_mode": "none"})
+            )
+        assert unpublished_full_reads.count == 1
+        assert none_reads.count == 0
+        assert torch.max(torch.abs(out_none - ref_full)).item() < 1e-2
+        assert torch.max(torch.abs(out_unpublished_full - out_none)).item() < 1e-2
+
+        with _HostReadCounter() as unpublished_padded_reads:
+            out_unpublished_padded = impl.forward(q, k, v, AttentionMetadata(attn_mask=padded_mask))
+        with _HostReadCounter() as published_padded_reads:
+            out_published_padded = impl.forward(
+                q, k, v, AttentionMetadata(attn_mask=padded_mask, extra={"attention_mask_mode": "padding"})
+            )
+        assert published_padded_reads.count == unpublished_padded_reads.count - 1
+        assert torch.equal(out_published_padded, out_unpublished_padded)
+        assert torch.max(torch.abs(out_published_padded[0] - ref_padded[0])).item() < 1e-2
+        assert torch.max(torch.abs(out_published_padded[1, :20] - ref_padded[1, :20])).item() < 1e-2
