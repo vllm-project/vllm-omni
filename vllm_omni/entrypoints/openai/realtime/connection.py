@@ -454,6 +454,12 @@ class OpenAIFullDuplexConnection:
         # request for them as if it took effect.
         sanitized.include = None
 
+        # "output_modalities": null is a legal update (the field is optional
+        # in the SDK); treat it as the audio default instead of storing None
+        # and failing every later response.create with a TypeError.
+        if not sanitized.output_modalities:
+            sanitized.output_modalities = ["audio"]
+
         self._reject_mcp(sanitized, prefix="session")
 
         audio = sanitized.audio
@@ -1955,7 +1961,22 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            try:
+                s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            except ValueError:
+                # The anchor item can be deleted mid-response
+                # (conversation.item.delete arrives while the tool call is
+                # still streaming). Append the function call to the current
+                # end of the conversation instead of failing the whole
+                # response after the client already received the arguments.
+                logger.warning(
+                    "[realtime] previous item '%s' vanished while inserting a "
+                    "function call for response %s; appending instead",
+                    chain_after,
+                    response_id,
+                )
+                chain_after = None
+                s.insert_item(fc_item)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)

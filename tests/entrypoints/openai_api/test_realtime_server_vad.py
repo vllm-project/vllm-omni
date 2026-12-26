@@ -775,3 +775,53 @@ async def test_server_vad_clear_resets_detector_state() -> None:
     assert connection.session.input_audio_buffer == bytearray()
     assert connection._speech_item_id is None
     assert detector.reset_count == 1
+
+
+@pytest.mark.asyncio
+async def test_session_update_null_output_modalities_normalized_to_audio() -> None:
+    """#12132: "output_modalities": null must not poison every later response.create."""
+    websocket = _FakeWebSocket()
+    connection = _make_connection(websocket)
+    session = types.RealtimeSessionCreateRequest.model_validate(
+        {
+            "type": "realtime",
+            "output_modalities": None,
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": SAMPLE_RATE_HZ},
+                    "turn_detection": {"type": "server_vad", "threshold": 0.5},
+                },
+                "output": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_HZ}},
+            },
+        }
+    )
+
+    await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
+
+    events = [json.loads(message) for message in websocket.messages]
+    assert events[-1]["type"] == "session.updated"
+    # The null field is normalized back to the audio default...
+    assert connection.session.config.output_modalities == ["audio"]
+    # ...and a response over that session resolves its modalities without a TypeError.
+    modalities = connection.session.config.output_modalities
+    assert "audio" in list(modalities)
+
+
+@pytest.mark.asyncio
+async def test_session_update_explicit_text_output_modalities_kept() -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_connection(websocket)
+    session = types.RealtimeSessionCreateRequest.model_validate(
+        {
+            "type": "realtime",
+            "output_modalities": ["text"],
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_HZ}},
+                "output": {"format": {"type": "audio/pcm", "rate": SAMPLE_RATE_HZ}},
+            },
+        }
+    )
+
+    await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
+
+    assert connection.session.config.output_modalities == ["text"]

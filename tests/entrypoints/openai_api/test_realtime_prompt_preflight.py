@@ -2007,3 +2007,48 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_run_response_appends_function_call_when_anchor_deleted(monkeypatch) -> None:
+    """#12821: a mid-response conversation.item.delete must not fail the tool call.
+
+    The client deletes the item the response was anchored after while the
+    function call is still streaming: the call is appended to the current
+    end of the conversation instead of raising previous_item_id not found,
+    and the client-visible response completes.
+    """
+
+    class _AnchorDeletingParser(_ToolCallResponseParser):
+        def parse_delta(self, delta_text, delta_token_ids, request, prompt_token_ids=None, *, finished):
+            connection.session.remove_item("msg_1")
+            return super().parse_delta(delta_text, delta_token_ids, request, prompt_token_ids, finished=finished)
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_AnchorDeletingParser()))
+
+    connection.session.insert_item(
+        types.RealtimeConversationItemUserMessage(
+            type="message",
+            role="user",
+            id="msg_1",
+            status="completed",
+            content=[{"type": "input_text", "text": "earlier question"}],
+        )
+    )
+
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["completed"]
+    calls = [item for item in connection.session.items if getattr(item, "type", "") == "function_call"]
+    assert [call.call_id for call in calls] == ["call_1"]
+    added = [
+        event
+        for event in events
+        if event["type"] == "conversation.item.added" and event["item"]["type"] == "function_call"
+    ]
+    # Appended after the deletion, so no previous item is reported.
+    assert [event["previous_item_id"] for event in added] == [None]
