@@ -27,6 +27,7 @@ overrides for methods that need diffusion, NPU, XPU, or component behavior:
 |--------|--------------|----------|
 | `gguf` | `DiffusionGGUFConfig` | Pre-quantized diffusion transformer weights |
 | `int8` | `DiffusionInt8Config` | Online or serialized W8A8 diffusion transformers |
+| `hif8` | `DiffusionHif8Config` | Online W8A8 HiFloat8 diffusion transformers (Ascend NPU) |
 | `mxfp8` | `DiffusionMXFP8Config` | W8A8 MXFP8 diffusion on NPU and online XPU path |
 | `mxfp4` | `DiffusionMXFP4Config` | Online W4A4 MXFP4 diffusion on NPU |
 | `mxfp4_dualscale` | `DiffusionMXFP4DualScaleMixedConfig` | Online/offline W4A4 dual-scale plus BF16 fallback on NPU |
