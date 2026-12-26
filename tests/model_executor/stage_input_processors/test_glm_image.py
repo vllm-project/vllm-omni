@@ -588,6 +588,30 @@ class TestPrepareArPrompt:
         sp_list = [object(), OmniDiffusionSamplingParams(height=768, width=768)]
         assert prepare_ar_prompt(prompt, sp_list) is prompt
 
+    @pytest.mark.parametrize(
+        "kwargs,expected",
+        [
+            ({"height": 64, "width": 96}, (64, 96)),
+            ({"target_h": 128, "height": 64, "width": 96}, (64, 96)),
+            ({"target_h": 128, "target_w": None, "height": 64, "width": 96}, (64, 96)),
+            ({"target_h": 1024, "target_w": None, "width": 512}, (1024, 512)),
+            ({"target_h": 96, "target_w": 64, "height": 64, "width": 96}, (96, 64)),
+        ],
+    )
+    def test_processor_size_matches_across_stages(self, kwargs, expected):
+        from vllm import SamplingParams
+
+        prompt = {"prompt": "a cat", "mm_processor_kwargs": kwargs}
+        params = OmniDiffusionSamplingParams(height=1536, width=512)
+        stages = [SamplingParams(), params]
+        prepare_ar_prompt(prompt, stages)
+        assert stages[0].extra_args == {"target_h": expected[0], "target_w": expected[1]}
+
+        tokens = [0] * (compute_max_tokens(*expected) - 1) + [16385]
+        result = ar2diffusion([_source_output(tokens)], prompt=prompt, sampling_params=params)
+        assert result is not None
+        assert (result["height"], result["width"]) == expected
+
     def test_does_not_mutate_input(self):
         prompt = {"prompt": "a cat", "mm_processor_kwargs": {"foo": 1}}
         out = prepare_ar_prompt(prompt, [])
