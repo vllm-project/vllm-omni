@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from .full_duplex_bench_dataset import FDB_V15_SUBSETS, discover_full_duplex_bench
+from .full_duplex_bench_quality import LABELS, BehaviorJudge, transcribe
 
 THRESHOLDS_MS = (500, 1000, 1500)
 SILENCE_S = 0.5
@@ -77,6 +78,7 @@ def _rate(ms: list[float], limit: int) -> dict[str, float | int | None]:
 def summarize(rows: list[Score], *, interruption: bool) -> dict[str, object]:
     stops = [row.stop_ms for row in rows if row.stop_ms is not None]
     labels = Counter(row.behavior for row in rows if row.behavior is not None)
+    judged = labels.total()
     rate = "interruption_success" if interruption else "false_interruption"
     summary: dict[str, object] = {
         "pairs": len(rows),
@@ -85,9 +87,9 @@ def summarize(rows: list[Score], *, interruption: bool) -> dict[str, object]:
         "response_latency_ms": _distribution([row.response_ms for row in rows if row.response_ms is not None]),
         rate: {f"{limit}ms": _rate(stops, limit) for limit in THRESHOLDS_MS},
         "behavior": {
-            "judged": labels.total(),
-            "counts": dict(labels),
-            "ratios": {label: count / labels.total() for label, count in labels.items()},
+            "judged": judged,
+            "counts": {label: labels[label] for label in LABELS},
+            "ratios": {label: labels[label] / judged if judged else 0.0 for label in LABELS},
         },
     }
     if not interruption:
@@ -198,8 +200,6 @@ def main() -> None:
     asr = None
     sources = {}
     if args.asr or args.judge_base_url:
-        from .full_duplex_bench_quality import BehaviorJudge, transcribe
-
         if args.asr:
             from functools import partial
 

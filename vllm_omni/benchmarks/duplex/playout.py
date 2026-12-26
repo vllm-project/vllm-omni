@@ -66,6 +66,8 @@ class Playout:
             if kind == "output_audio_buffer.cleared" or cancelled:
                 self._clear(rid, at)
             elif kind in AUDIO_DELTA_TYPES:
+                if raw.get("_client_pcm_bytes") == 0 and raw.get("delta", raw.get("audio")) == "":
+                    continue
                 if not rid or not raw.get("_client_pcm_bytes"):
                     raise ValueError("Cannot align a duplex audio packet without PCM and a response ID")
                 packet = self._packet_index.get(rid, 0)

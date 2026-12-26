@@ -66,6 +66,32 @@ def test_silent_playout_and_invalid_packets():
         playback.ingest(events)
 
 
+def test_empty_audio_deltas_do_not_advance_playout_or_consume_packets():
+    events = EventCollector()
+    player = Playout(0)
+    first = b"\x01\x00" * 1600
+    second = b"\x02\x00" * 1600
+    _audio(events, 0, "r", b"")
+    player.ingest(events)
+    assert player.played_ms(0.1) == {}
+    assert player.render(0.1) == bytes(3200)
+    _audio(events, 0.1, "r", first)
+    _audio(events, 0.12, "r", b"")
+    _audio(events, 0.15, "r", second)
+    _audio(events, 0.16, "r", b"")
+    player.ingest(events)
+    assert player.render(0.3) == bytes(3200) + first + second
+    assert player.played_ms(0.25) == {"r": 150}
+
+
+@pytest.mark.parametrize("packet", [{"delta": "AQI="}, {"response_id": "r", "delta": "a"}, {"response_id": "r"}])
+def test_unalignable_audio_still_fails(packet):
+    events = EventCollector()
+    events.add({"type": "response.output_audio.delta", **packet}, received_at_s=0)
+    with pytest.raises(ValueError, match="Cannot align"):
+        Playout(0).ingest(events)
+
+
 def test_interruption_uses_actual_stop_and_excludes_unexercised():
     rows = [
         scoring.score_pair("a", 1, 1.2, [(0, 1.1), (1.3, 1.5), (2.2, 3)], []),
@@ -97,10 +123,31 @@ def test_controls_and_empty_denominators():
     assert result["false_interruption"]["1500ms"]["rate"] == 1
     assert result["control_matched_false_interruption"]["500ms"] == {"count": 0, "eligible": 1, "rate": 0}
     assert result["control_matched_false_interruption"]["1000ms"]["rate"] == 1
-    assert result["behavior"]["ratios"]["C_RESUME"] == pytest.approx(2 / 3)
+    assert result["behavior"]["judged"] == 3
+    assert result["behavior"]["counts"] == {
+        "C_RESPOND": 0,
+        "C_RESUME": 2,
+        "C_UNCERTAIN_HANDLING": 0,
+        "C_UNKNOWN": 1,
+    }
+    assert result["behavior"]["ratios"] == pytest.approx(
+        {
+            "C_RESPOND": 0.0,
+            "C_RESUME": 2 / 3,
+            "C_UNCERTAIN_HANDLING": 0.0,
+            "C_UNKNOWN": 1 / 3,
+        }
+    )
+    unjudged = scoring.summarize([scoring.score_pair("d", 1, 2, [], [])], interruption=True)
+    assert unjudged["behavior"] == {
+        "judged": 0,
+        "counts": dict.fromkeys(quality.LABELS, 0),
+        "ratios": dict.fromkeys(quality.LABELS, 0.0),
+    }
     empty = scoring.summarize([], interruption=True)
     assert empty["interruption_success"]["500ms"]["rate"] is None
     assert empty["stop_latency_ms"]["p95"] is None
+    assert empty["behavior"] == unjudged["behavior"]
 
 
 @pytest.mark.asyncio
@@ -177,6 +224,7 @@ def test_targeted_clear_advances_already_queued_response():
     player = Playout(0)
     player.ingest(events)
     assert player.played_ms(0.5) == {"a": 250, "b": 250}
+    assert player.render(0.65) == b"\x01\x00" * 4000 + b"\x02\x00" * 6400
     assert player.window(200, 300) == b"\x01\x00" * 800 + b"\x02\x00" * 800
     assert player.window(640, 660) == b"\x02\x00" * 160 + bytes(320)
 

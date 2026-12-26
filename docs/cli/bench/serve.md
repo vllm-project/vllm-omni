@@ -513,7 +513,10 @@ python -m vllm_omni.benchmarks.duplex.full_duplex_bench_eval \
 
 The judge writes one `content_tag.json` per pair. `quality.json` includes
 timing and the counts and fractions of `C_RESPOND`, `C_RESUME`,
-`C_UNCERTAIN_HANDLING` and `C_UNKNOWN` across judged pairs. These labels
+`C_UNCERTAIN_HANDLING` and `C_UNKNOWN` across judged pairs. Each summary
+includes all four labels. Absent labels have zero counts and fractions.
+Check `behavior.judged` before comparing runs. A value of zero means no
+pairs were judged and all four fractions are zero placeholders. The labels
 describe how the reply addresses the overlap. They do not establish factual
 accuracy. Invalid transcripts, incomplete completions or ambiguous labels
 fail the scoring run. For additional upstream timing, prosody and UTMOS
