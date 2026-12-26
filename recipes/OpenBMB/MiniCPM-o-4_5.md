@@ -204,7 +204,9 @@ replies sound different from `minicpmo_4_5_turn.yaml`. On CUDA its Talker has
 16 GiB of KV, 12 GiB more than `minicpmo_4_5_turn.yaml`, so 64 long replies fit
 at once. On a smaller GPU lower `max_num_seqs` and `kv_cache_memory_bytes` of
 stage 1 together (256 MiB per request); a request past `max_num_seqs` waits for
-a slot before its first audio. See
+a slot before its first audio. It suits up to about 24 long replies at once per
+H100: each one takes 40-60% longer to finish than on `minicpmo_4_5_turn.yaml`
+once 12 or more run together. See
 [the chunked handoff](../../docs/design/minicpm_o45_turn_performance.md#turn-mode-chunked-talker-handoff).
 
 With speculation enabled, the Thinker reuses only native KV blocks. Removing

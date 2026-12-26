@@ -334,10 +334,10 @@ lower `max_num_seqs` and `kv_cache_memory_bytes` of stage 1 together; a request
 past `max_num_seqs` waits for a slot before its first audio.
 
 A resumed Talker prefills its new block, and the K-step can't run next to a
-prefill, so each block costs every running request a one-frame step. With a
-dozen or more long replies at once, each takes longer to finish than on
-`minicpmo_4_5_turn.yaml`. Larger blocks would cost less, but the Talker then
-repeats phrases at block ends more often.
+prefill, so each block costs every running request a one-frame step. With 12 to
+64 long replies at once on one H100, each takes 40-60% longer to finish than on
+`minicpmo_4_5_turn.yaml`, and from 32 on playback can stall for up to a second.
+Larger blocks cost less, but the Talker then repeats phrases at block ends.
 
 The Talker context only grows within the request, so the bridge bounds it: each
 open block counts its condition, a cap of 20 codes per reply token (0.8 s of
