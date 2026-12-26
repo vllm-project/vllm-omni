@@ -56,10 +56,10 @@ def _indexed_scale_shift_kernel(
     row_offset,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0) + row_offset
+    row = tl.program_id(0).to(tl.int64) + row_offset
     columns = tl.arange(0, block_n)
     mask = columns < hidden_size
-    index = tl.load(indices_ptr + row * stride_indices)
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
 
     x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
     shift = tl.load(shift_ptr + index * stride_shift_row + columns, mask=mask, other=0.0).to(tl.float32)
@@ -88,10 +88,10 @@ def _indexed_gate_kernel(
     row_offset,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0) + row_offset
+    row = tl.program_id(0).to(tl.int64) + row_offset
     columns = tl.arange(0, block_n)
     mask = columns < hidden_size
-    index = tl.load(indices_ptr + row * stride_indices)
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
 
     x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
@@ -122,7 +122,7 @@ def _indexed_gate_column_tiled_kernel(
     row = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * block_n + tl.arange(0, block_n)
     mask = columns < hidden_size
-    index = tl.load(indices_ptr + row * stride_indices)
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
 
     x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
@@ -152,10 +152,10 @@ def _rms_norm_indexed_scale_shift_kernel(
     row_offset,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0) + row_offset
+    row = tl.program_id(0).to(tl.int64) + row_offset
     columns = tl.arange(0, block_n)
     mask = columns < hidden_size
-    index = tl.load(indices_ptr + row * stride_indices)
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
 
     x = tl.load(x_ptr + row * stride_x_row + columns, mask=mask, other=0.0).to(tl.float32)
     weight = tl.load(weight_ptr + columns, mask=mask, other=0.0).to(tl.float32)
@@ -196,10 +196,10 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     row_offset,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0) + row_offset
+    row = tl.program_id(0).to(tl.int64) + row_offset
     columns = tl.arange(0, block_n)
     mask = columns < hidden_size
-    index = tl.load(indices_ptr + row * stride_indices)
+    index = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
 
     residual = tl.load(residual_ptr + row * stride_residual_row + columns, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0).to(tl.float32)
