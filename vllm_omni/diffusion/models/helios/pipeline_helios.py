@@ -31,6 +31,7 @@ from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.helios.conditioning_cache import (
     HeliosConditioningCache,
+    mark_request_owned_source,
     request_conditioning_cache,
 )
 from vllm_omni.diffusion.models.helios.helios_transformer import HeliosTransformer3DModel
@@ -503,6 +504,9 @@ class HeliosPipeline(
             device=device,
             dtype=dtype,
         )
+        mark_request_owned_source(prompt_embeds)
+        if negative_prompt_embeds is not None:
+            mark_request_owned_source(negative_prompt_embeds)
         batch_size = prompt_embeds.shape[0]
 
         latents_mean = (
@@ -837,7 +841,7 @@ class HeliosPipeline(
         state = states[0]
         cache = state.extra.get("helios_conditioning_cache")
         if cache is None:
-            cache = HeliosConditioningCache(state.request_id)
+            cache = HeliosConditioningCache(state.request_id, immutable_accelerator_sources=True)
             state.extra["helios_conditioning_cache"] = cache
         try:
             with cache.activate():
@@ -1195,6 +1199,9 @@ class HeliosPipeline(
             prompt_embeds = prompt_embeds.to(device=device, dtype=dtype)
             if negative_prompt_embeds is not None:
                 negative_prompt_embeds = negative_prompt_embeds.to(device=device, dtype=dtype)
+        mark_request_owned_source(prompt_embeds)
+        if negative_prompt_embeds is not None:
+            mark_request_owned_source(negative_prompt_embeds)
 
         batch_size = prompt_embeds.shape[0]
 
