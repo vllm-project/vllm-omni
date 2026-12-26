@@ -176,6 +176,7 @@ class OmniModelConfig(ModelConfig):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.

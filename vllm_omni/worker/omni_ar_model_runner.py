@@ -147,6 +147,8 @@ def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
 
+    _pending_duplex_draft: tuple[Any, DraftInputs, torch.Tensor, torch.Tensor, Any] | None = None
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.kv_transfer_manager: OmniKVTransferManager | None = None
@@ -308,6 +310,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self._pending_duplex_draft = None
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -370,6 +373,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        self._pending_duplex_draft = None
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
 
@@ -683,14 +687,34 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected,
             input_batch.query_start_loc,
         )
+        pending_draft = None
         if draft_inputs is not None:
-            self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            if (
+                getattr(self.model, "early_duplex_sample", False) is True
+                and not self.vllm_config.scheduler_config.async_scheduling
+                and self.vllm_config.kv_transfer_config is None
+                and self.vllm_config.parallel_config.data_parallel_size == 1
+                and input_batch.is_prefilling_np.any()
+            ):
+                pending_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            else:
+                self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        result = self._finalize_runner_output(output, idle=False)
+        self._pending_duplex_draft = pending_draft
+        return result
+
+    @torch.inference_mode()
+    def take_draft_token_ids(self):
+        pending = getattr(self, "_pending_duplex_draft", None)
+        if pending is not None:
+            self._pending_duplex_draft = None
+            self._propose_draft_tokens(*pending)
+        return super().take_draft_token_ids()
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -699,7 +723,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return (
             (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
             or self._uses_draft_free_speculative_payload()
-        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
+        ) and (
+            self._omni_data_plane is None
+            or uses_native_resumable_speech(self.model_config)
+            or (
+                spec.method == "dflash"
+                and getattr(self.model_config, "session_mode", "turn") == "duplex"
+                and getattr(self.model_config, "supports_resumable_speech", False)
+            )
+        )
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs

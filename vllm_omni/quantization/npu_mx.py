@@ -20,24 +20,45 @@ def is_ascend_a5_name(device_name: str) -> bool:
     return device_name.upper().replace("_", "").replace("-", "").startswith("ASCEND950")
 
 
+def npu_quant_family(device_name: str) -> str:
+    """Explicit device allowlist; unknown NPU generations never guess a format."""
+    if is_ascend_a5_name(device_name):
+        return "mx"
+    name = device_name.upper().replace("_", "").replace("-", "")
+    if name.startswith(("ASCEND910C", "ASCEND91093")):
+        return "int"
+    raise ValueError(f"unsupported native quantization NPU: {device_name}")
+
+
 @lru_cache(maxsize=16)
-def _require_a5_index(index: int) -> None:
+def _device_quant_family(index: int) -> str:
     import torch_npu
 
-    device_name = torch_npu.npu.get_device_name(index)
-    if not is_ascend_a5_name(device_name):
-        raise ValueError(f"unsupported native MX NPU: {device_name}")
+    return npu_quant_family(torch_npu.npu.get_device_name(index))
 
 
-def require_native_mx_device(device: torch.device | None = None) -> None:
-    if device is not None and device.type != "npu":
-        raise ValueError("native MX weights require an Ascend950 NPU")
+def resolve_npu_quant_family(device: torch.device | str | None = None) -> str:
     try:
         import torch_npu
     except ImportError as exc:
-        raise ValueError("native MX requires torch_npu; use execution_mode='dequantize' on CPU") from exc
-    index = device.index if device is not None else None
-    _require_a5_index(torch_npu.npu.current_device() if index is None else index)
+        raise ValueError("native quantization requires torch_npu; use execution_mode='dequantize' on CPU") from exc
+    index = torch.device(device).index if isinstance(device, str) else getattr(device, "index", None)
+    return _device_quant_family(torch_npu.npu.current_device() if index is None else index)
+
+
+def _require_native_family(family: str, device: torch.device | None = None) -> None:
+    if device is not None and device.type != "npu":
+        raise ValueError(f"native {family} weights require a compatible Ascend NPU")
+    if resolve_npu_quant_family(device) != family:
+        raise ValueError(f"native {family} weights are incompatible with the selected NPU")
+
+
+def require_native_mx_device(device: torch.device | None = None) -> None:
+    _require_native_family("mx", device)
+
+
+def require_native_int_device(device: torch.device | None = None) -> None:
+    _require_native_family("int", device)
 
 
 @torch.no_grad()

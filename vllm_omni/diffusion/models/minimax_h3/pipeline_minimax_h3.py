@@ -1355,6 +1355,8 @@ class MiniMaxH3Pipeline(
                 additional_config.get("video_vae_decoder") or additional_config.get("lightvae_decoder_path")
             ):
                 raise ValueError("offline video_vae weights cannot be combined with replacement decoders")
+            if "transformer" in self._offline_checkpoints and additional_config.get("transformer_checkpoint"):
+                raise ValueError("offline transformer overrides cannot be combined with transformer_checkpoint")
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1661,17 +1663,22 @@ class MiniMaxH3Pipeline(
         for quant_config in (transformer_quant_config, ref_quant_config):
             validate_h3_transformer_offload(quant_config, resolved_offload)
         offline_transformer = self._offline_checkpoints.get("transformer")
-        native_mx_config = None
+        native_config = None
         if self._offline_checkpoints and (modular or ref2va_model_path is not None or control_path):
             raise ValueError("offline component overrides currently require a standalone native H3 partition")
         if offline_transformer is not None:
             if transformer_quant_config is not None:
                 raise ValueError("offline transformer loading requires transformer quantization_config=None")
-            if offline_transformer.execution_mode == "native_mx":
+            if offline_transformer.execution_mode == "native_int":
+                from .native_int import H3NativeIntConfig
+
+                native_config = H3NativeIntConfig.from_checkpoint(offline_transformer)
+            elif offline_transformer.execution_mode == "native_mx":
                 from .native_mx import H3NativeMXConfig
 
-                native_mx_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
-                transformer_quant_config = native_mx_config
+                native_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
+            if native_config is not None:
+                transformer_quant_config = native_config
             self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
                 str(offline_transformer.path),
                 None,
@@ -1720,8 +1727,8 @@ class MiniMaxH3Pipeline(
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if offline_transformer is not None:
             self.transformer._strict_offline_loading = True
-            if native_mx_config is not None:
-                native_mx_config.validate_model_targets(self.transformer)
+            if native_config is not None:
+                native_config.validate_model_targets(self.transformer)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
