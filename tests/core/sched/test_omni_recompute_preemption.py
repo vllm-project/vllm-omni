@@ -45,6 +45,8 @@ def _scheduler(
     async_scheduling=None,
     model_overrides=None,
     additional_config=None,
+    *,
+    scheduler_cls=None,
 ):
     config = VllmConfig(additional_config=additional_config or {})
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -93,7 +95,8 @@ def _scheduler(
             )
         ],
     )
-    scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    if scheduler_cls is None:
+        scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
     scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)

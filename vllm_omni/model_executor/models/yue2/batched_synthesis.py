@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Same-worker acoustic batches, using the upstream bounded synthesis job."""
 
+import logging
 import math
 import time
 from collections import defaultdict
@@ -13,17 +14,19 @@ from .batched_nar import BatchedCachedNAR
 from .yue2 import (
     CODEC_OFFSET,
     CODEC_SIZE,
+    CONTEXT,
     ODE_STEPS,
     SAMPLE_RATE,
     VAE_CORE_FRAMES,
     VAE_HALO_FRAMES,
-    CachedNAR,
+    _NARGraphPool,
     _SynthesisJob,
     _SynthesisQueue,
     chunk_ranges,
     song_chunks,
-    synthesize_iter,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def decode_tiles_iter(vae, latents, batch_size, core_frames=VAE_CORE_FRAMES, cancelled=None):
@@ -66,12 +69,7 @@ def decode_tiles_iter(vae, latents, batch_size, core_frames=VAE_CORE_FRAMES, can
 
 
 class BatchedSynthesisQueue(_SynthesisQueue):
-    """FIFO ready requests; B=1 remains the original NAR arithmetic.
-
-    Cancellation drops a waiting member immediately. An active packed NAR
-    keeps a cancelled row until the solve ends; its VAE tiles/output are
-    skipped. If all members cancel, the original job releases in-flight work.
-    """
+    """Run fixed FCFS batches through NAR and VAE in one synthesis job."""
 
     def __init__(self, model, nar_batch_size, vae_batch_size, tile_frames, batch_wait_ms=0, batch_max_tokens=0):
         if (
@@ -84,26 +82,34 @@ class BatchedSynthesisQueue(_SynthesisQueue):
         if isinstance(batch_max_tokens, bool) or not isinstance(batch_max_tokens, int) or batch_max_tokens < 0:
             raise ValueError("YuE2 NAR batch token budget must be a nonnegative integer")
         super().__init__()
+        self._completion_events: list[torch.cuda.Event] = []
+        # Two layout solvers can have live graphs in the same chunk round.
+        self.paged_graph_pool = _NARGraphPool()
+        self.waiting = []
         self.batch_wait_s = batch_wait_ms / 1000
         self.batch_max_tokens = batch_max_tokens
         self.model = model
-        self.nar_batch_size = nar_batch_size
+        self.context = min(getattr(model, "max_position_embeddings", CONTEXT), CONTEXT)
         self.vae_batch_size = vae_batch_size
         self.tile_frames = tile_frames
-        self.members = []
-        self.retrying = []
-        self.cancelled = set()
-        self.sizes = []
         self.ready = {}
+        self.retired: set[str] = set()
+        self.nar_batch_size = nar_batch_size
+        self.members = []
+        self.cancelled = set()
+        self.retrying = []
+        self.nar_tail = {}
+        self.nar_finished = False
+        self.sizes = []
 
     def submit(self, state):
         codec = [token - CODEC_OFFSET for token in state.history]
         if not codec or min(codec) < 0 or max(codec) >= CODEC_SIZE:
             self.ready[state.request_id] = self._payload(torch.zeros((2, 0)), True, state.truncated)
             return
-        if self.batch_max_tokens:
+        if self.batch_max_tokens or state.first_chunk_kv is None:
             try:
-                ranges = chunk_ranges(len(codec), len(state.prefix_ids))
+                ranges = chunk_ranges(len(codec), len(state.prefix_ids), self.context)
             except ValueError:
                 self.ready[state.request_id] = self._payload(torch.zeros((2, 0)), True, state.truncated)
                 return
@@ -125,104 +131,168 @@ class BatchedSynthesisQueue(_SynthesisQueue):
         }
 
     def _work(self, keep):
-        model = self.model
-        inputs = [(s.prefix_ids, [t - CODEC_OFFSET for t in s.history], s.constants.seed) for s in self.members]
-        if len(inputs) == 1:
-            latent = yield from synthesize_iter(model, *inputs[0], keep, self.graph_pool)
-            latents = [latent]
-        else:
-            chunks = [song_chunks(*values) for values in inputs]
-            pieces = [[] for _ in inputs]
-            pool = self.graph_pool.handle(next(model.vae2llm.parameters()).device)
-            for row in zip_longest(*chunks):
-                owners = [index for index, chunk in enumerate(row) if chunk is not None]
-                members = [row[index] for index in owners]
-                if len(members) == 1:
-                    engine = CachedNAR(model, members[0], pool)
-                    keep.append(engine)
-                    yield  # Bound condition prefill submission as in the original job.
-                else:
-                    engine = BatchedCachedNAR(model, members, pool)
-                    keep.append(engine)
-                    yield from engine.prefill_iter()
-                    yield
-                value = yield from engine.solve_iter(ODE_STEPS)
-                values = [value] if len(members) == 1 else value.split(engine.lengths)
-                for index, value in zip(owners, values):
-                    pieces[index].append(value)
-                engine.last_use = torch.cuda.Event()
-                engine.last_use.record()
-            latents = [parts[0] if len(parts) == 1 else torch.cat(parts) for parts in pieces]
+        pieces = yield from self._denoise(keep)
+        self.nar_finished = True
+        event = torch.cuda.Event()
+        for state in self.members:
+            if state.first_chunk_kv is not None:
+                self.nar_tail[state.request_id] = event
+        yield event
+
+        owners = [index for index, parts in enumerate(pieces) if parts]
+        latents = [torch.cat(pieces[index]) if len(pieces[index]) > 1 else pieces[index][0] for index in owners]
         keep.extend(latents)
-        # Retire completed NAR buffers before allocating VAE workspace.
-        yield torch.cuda.Event()
-        vae = model._vae_model(latents[0].device)
-        waves = yield from decode_tiles_iter(vae, latents, self.vae_batch_size, self.tile_frames, self.cancelled)
-        self.sizes = [wave.shape[-1] for wave in waves]
+        vae = self.model._vae_model(latents[0].device)
+        waves = yield from decode_tiles_iter(vae, latents, self.vae_batch_size, self.tile_frames)
+        sizes = dict(zip(owners, (wave.shape[-1] for wave in waves), strict=True))
+        self.sizes = [sizes.get(index, 0) for index in range(len(self.members))]
         return waves[0] if len(waves) == 1 else torch.cat(waves, dim=-1)
 
-    def pump(self):
+    def pump(self) -> bool:
+        for rid, event in list(self.nar_tail.items()):
+            if event.query():
+                self.retired.add(rid)
+                del self.nar_tail[rid]
+        submitted = False
         if self.active is not None:
-            if not self.active.done():
-                return
-            audio, failed = self.active.finish()
-            # Retry recoverable packed failures once as B1; unknown CUDA errors stay terminal.
-            if (
-                failed
-                and len(self.members) > 1
-                and (self.active.error is None or isinstance(self.active.error, (torch.OutOfMemoryError, ValueError)))
-            ):
-                self.retrying.extend(state for index, state in enumerate(self.members) if index not in self.cancelled)
-            else:
-                waves = [torch.zeros((2, 0)) for _ in self.members] if failed else audio.split(self.sizes, dim=-1)
-                for index, (state, wave) in enumerate(zip(self.members, waves)):
-                    if index not in self.cancelled:
-                        self.ready[state.request_id] = self._payload(wave, failed, state.truncated)
+            job = self.active
+            before = job.submitted_work
+            if all(state.request_id in self.cancelled for state in self.members):
+                job.cancelled = True
+            elif not job.done():
+                return job.submitted_work != before
+            submitted = job.submitted_work != before
+            if job.event is None:
+                job._record_completion()
+                submitted = True
+            if not job.event.query():
+                return submitted
+
+            # After the NAR fence, borrowed pages may already have been returned.
+            retry = (
+                len(self.members) > 1
+                and (job.error is None or isinstance(job.error, (torch.OutOfMemoryError, ValueError)))
+                and (not self.nar_finished or all(state.first_chunk_kv is None for state in self.members))
+            )
+            audio, failed = job.finish()
+            waves = [audio] * len(self.members) if failed else audio.split(self.sizes, dim=-1)
+            retry = retry and failed
+            for state, wave in zip(self.members, waves, strict=True):
+                rid = state.request_id
+                if rid in self.cancelled:
+                    self.retired.add(rid)
+                elif retry:
+                    self.retrying.append(state)
+                else:
+                    self.ready[rid] = self._payload(wave, failed, state.truncated)
             self.active = None
             self.members = []
+            self.cancelled.clear()
+            self.sizes = []
+            self.nar_finished = False
+        self._admit()
+        return submitted or (self.active is not None and self.active.submitted_work > 0)
+
+    def poll(self, *, report_progress: bool = False):
+        submitted = self.pump()
+        ready, self.ready = self.ready, {}
+        return (ready, submitted) if report_progress else ready
+
+    def cancel_request(self, request_id) -> bool:
+        if any(state.request_id == request_id for state in self.members):
+            self.cancelled.add(request_id)
+            return False
+        self.waiting[:] = [state for state in self.waiting if state.request_id != request_id]
+        self.retrying[:] = [state for state in self.retrying if state.request_id != request_id]
+        self.ready.pop(request_id, None)
+        return request_id not in self.nar_tail
+
+    def _start_job(self, job: _SynthesisJob) -> None:
+        job.completion_event_pool = self._completion_events
+        job.start(self.stream())
+
+    def _admit(self):
+        if self.active is not None:
+            return
         if self.retrying:
             self.members = [self.retrying.pop(0)]
         elif self.waiting:
-            count, tokens = 0, 0
+            count, tokens, temporary_tokens = 0, 0, 0
             for state in self.waiting[: self.nar_batch_size]:
                 cost = state.acoustic_batch_tokens if self.batch_max_tokens else 0
-                if count and self.batch_max_tokens and tokens + cost > self.batch_max_tokens:
+                temporary_cost = state.acoustic_batch_tokens if state.first_chunk_kv is None else 0
+                if (count and self.batch_max_tokens and tokens + cost > self.batch_max_tokens) or (
+                    temporary_tokens + temporary_cost > self.context
+                ):
                     break
                 count += 1
                 tokens += cost
-            # Preserve FIFO and let an oversized head run alone; this is a
-            # packing budget, not an OOM guarantee or a per-request length cap.
-            full = count == self.nar_batch_size or (
-                self.batch_max_tokens and (tokens >= self.batch_max_tokens or count < len(self.waiting))
+                temporary_tokens += temporary_cost
+            if not count:
+                return
+            full = (
+                count == self.nar_batch_size
+                or count < len(self.waiting)
+                or (self.batch_max_tokens and tokens >= self.batch_max_tokens)
             )
-            if (
-                not full
-                and self.batch_wait_s
-                and time.monotonic() < self.waiting[0].acoustic_ready_at + self.batch_wait_s
-            ):
+            if not full and time.monotonic() < self.waiting[0].acoustic_ready_at + self.batch_wait_s:
                 return
             self.members = self.waiting[:count]
             del self.waiting[:count]
         else:
             return
-        self.cancelled = set()
-        self.sizes = []
         self.active = _SynthesisJob(self.members[0].request_id, self._work)
-        self.active.start(self.stream())
+        self._start_job(self.active)
 
-    def poll(self):
-        self.pump()
-        ready, self.ready = self.ready, {}
-        return ready
+    def _denoise(self, keep):
+        chunks = [
+            song_chunks(
+                state.prefix_ids,
+                [token - CODEC_OFFSET for token in state.history],
+                state.constants.seed,
+                context=self.context,
+            )
+            for state in self.members
+        ]
+        pieces = [[] for _ in chunks]
+        device = next(self.model.vae2llm.parameters()).device
 
-    def cancel_request(self, request_id):
-        self.waiting[:] = [state for state in self.waiting if state.request_id != request_id]
-        self.retrying[:] = [state for state in self.retrying if state.request_id != request_id]
-        self.ready.pop(request_id, None)
-        for index, state in enumerate(self.members):
-            if state.request_id == request_id:
-                self.cancelled.add(index)
-        if self.active is not None and len(self.cancelled) == len(self.members):
-            self.active.cancel()
-            self.active = None
-            self.members = []
+        def solve(engine, owners):
+            value = yield from engine.solve_iter(ODE_STEPS)
+            for owner, piece in zip(owners, value.split(engine.lengths), strict=True):
+                pieces[owner].append(piece)
+
+        for row in zip_longest(*chunks):
+            by_layout = defaultdict(list)
+            for owner, chunk in enumerate(row):
+                state = self.members[owner]
+                if chunk is not None and state.request_id not in self.cancelled:
+                    by_layout[state.first_chunk_kv is not None].append(owner)
+            solvers = []
+            engines = []
+            for paged, owners in by_layout.items():
+                # Another layout's prefill may yield before this engine binds.
+                owners = [owner for owner in owners if self.members[owner].request_id not in self.cancelled]
+                if not owners:
+                    continue
+                graph_pool = self.paged_graph_pool if paged else self.graph_pool
+                pool = graph_pool.handle(device) if device.type == "cuda" else None
+                engine = BatchedCachedNAR(
+                    self.model,
+                    [row[owner] for owner in owners],
+                    pool,
+                    paged_views=[self.members[owner].first_chunk_kv for owner in owners] if paged else None,
+                )
+                engines.append(engine)
+                keep.append(engine)
+                yield from engine.prefill_iter()
+                solvers.append(solve(engine, owners))
+            # Both layouts advance one evaluation per work unit with a scalar timestep.
+            for _ in zip_longest(*solvers):
+                yield
+            if engines:
+                event = torch.cuda.Event()
+                event.record(self.stream())
+                for engine in engines:
+                    engine.last_use = event
+        return pieces
