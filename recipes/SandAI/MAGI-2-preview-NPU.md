@@ -188,3 +188,36 @@ This path requires 24 Q and KV heads, FP32 norm weights and angles, and
 Triton Ascend with CANN slice intrinsics. Unsupported layouts, deterministic
 mode and installations without those intrinsics use the existing operators.
 Validate generated audio and video for the target workload before deployment.
+
+## Optional mHC fusion on Ascend 950
+
+Set `MAGI2_MHC_FUSION=1` on every rank **before starting the server** to
+enable the three mHC operators together. The default is off. Unset the
+variable and restart to return to native mHC. This switch is independent
+of QKV fusion and does not change attention, MoE routing or communication.
+
+The fast path targets eager BF16 inference with four residual streams and
+3,072 features per stream. It covers both attention and MLP branches of the
+shared layers (2–37 in Preview). The first and last two layers keep their
+modality-specific weights and native operations. Compiled regions,
+deterministic algorithms, unsupported layouts and missing operators use
+the native path.
+
+- `npu_mhc_pre` computes the gates. The read gate is rounded to BF16 before
+  mixing the four streams, matching the native rounding point.
+- `npu_mhc_sinkhorn` normalizes the transposed 4 × 4 matrix for 20 iterations.
+  Its zero epsilon approximates the native denominator epsilon of 1e-12.
+  The adapter checks the small coefficients before use. This scalar check
+  synchronizes the device once per eligible branch. Non-finite coefficients
+  trigger native recomputation of the branch preparation.
+- `npu_mhc_post` combines the branch output and residual streams in FP32
+  before the final BF16 cast. Native mHC rounds both terms separately.
+  An unsupported Post interface or incompatible output layout uses the
+  native mix with the prepared coefficients.
+
+The adapter requires `torch_npu` with the optional Pre read gate
+(`out_flag=1`), Sinkhorn and Post interfaces. Device execution failures and
+out-of-memory errors propagate. The fused and native paths can generate
+different motion, image details and audio even with a fixed seed. Compare
+generated clips and request latency with the switch unset and enabled
+using the same prompt, seed, hardware and serving settings before deployment.

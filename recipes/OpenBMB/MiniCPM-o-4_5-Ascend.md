@@ -50,5 +50,21 @@ speculative_config:
   draft_tensor_parallel_size: 1
 ```
 
-DSpark can accelerate ordinary chat generation. Native duplex requests use
-their session sampler and skip drafts.
+DSpark can accelerate ordinary chat generation. For native duplex DSpark,
+use a dedicated endpoint with synchronous MRv2 Thinker scheduling
+(`async_scheduling: false`). The session sampler verifies deterministic
+drafts. Keep ordinary chat requests on a separate endpoint.
+
+On a dedicated 910B1 duplex endpoint with a separate MRv2 Thinker, opt in
+to CPU vision prefetch and batched audio preparation by adding this setting
+to the same stage 0 entry under `platforms.npu.stages`. Merge it into any
+existing `additional_config` mapping.
+
+```yaml
+additional_config:
+  duplex_dedicated_preparation: true
+```
+
+This option defaults to off for separate stages. It does not enable DSpark
+or bypass the 910B1 hardware check. A colocated single-NPU deployment
+selects preparation automatically from its resolved placement.

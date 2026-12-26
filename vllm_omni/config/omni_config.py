@@ -230,6 +230,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
+    duplex_verifier_method: str | None
     supports_resumable_speech: bool
     supports_live_sessions: bool
     enable_sleep_mode: bool
@@ -689,6 +690,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
@@ -2454,8 +2456,17 @@ def _build_model_config(
         kwargs["recompute_preemption"] = topology.recompute_preemption
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
-    kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.update(
+        resolve_stage_runner_args(
+            deploy,
+            topology,
+            stage_deploy,
+            has_downstream_stages=bool(kwargs["has_downstream_stages"]),
+        )
+    )
     kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    if deploy.session_mode == "duplex" and topology.duplex_verifier_method:
+        kwargs["duplex_verifier_method"] = topology.duplex_verifier_method
     kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
@@ -2845,6 +2856,11 @@ class VllmOmniConfig:
             )
             for topology in pipeline_cfg.stages
         )
+        if pipeline_cfg.model_type == "minimax_h3_disaggregated_decode":
+            from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_component_offload
+
+            distribute_component_offload(stage_configs)
+
         if strategy_result is not None:
             from vllm_omni.config.composable_parallel import check_device_layout
 

@@ -21,6 +21,8 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
 from vllm_omni.model_executor.models.minimax_h3.timeline_guides import MINIMAX_H3_TIMELINE_GUIDES_KEY
 
+_DIT_STAGE_MEDIA_KEYS = ("source_video", "source_audio", "video_noise_mask", "audio_noise_mask")
+
 
 def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
     diffusion_params = [
@@ -265,7 +267,11 @@ def encoder2diffusion(
     if conditioning is not None:
         additional_information["encoder_output"] = conditioning.to_omni_payload()
     diffusion_prompt["additional_information"] = additional_information
-    diffusion_prompt["multi_modal_data"] = None
+    media = diffusion_prompt.get("multi_modal_data")
+    if not isinstance(media, Mapping):
+        media = {}
+    kept_media = {key: media[key] for key in _DIT_STAGE_MEDIA_KEYS if media.get(key) is not None}
+    diffusion_prompt["multi_modal_data"] = kept_media or None
     diffusion_prompt.pop("model_intermediate_buffer", None)
     return diffusion_prompt
 

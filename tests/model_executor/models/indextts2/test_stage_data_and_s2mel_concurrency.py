@@ -34,7 +34,7 @@ from vllm_omni.model_executor.stage_input_processors.indextts2 import (
     talker2s2mel_token_only,
 )
 from vllm_omni.outputs import OmniModelRunnerOutput
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -717,7 +717,7 @@ def test_ensure_dit_caches_avoids_runtime_reallocation_across_batch_growth():
 
 
 def test_indextts2_talker_mrv2_enables_full_cuda_graph_capture():
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     model = object.__new__(IndexTTS2TalkerForConditionalGeneration)
     nn.Module.__init__(model)
@@ -903,8 +903,8 @@ def test_mrv2_batched_decode_preprocess_and_postprocess_match_serial(use_gpt_lat
     import numpy as np
 
     from vllm_omni.model_executor.models.output_templates import OwnedBatchTensor
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     torch.manual_seed(17)
     talker = object.__new__(IndexTTS2TalkerForConditionalGeneration)
