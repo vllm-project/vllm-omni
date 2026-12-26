@@ -140,6 +140,7 @@ dependencies and set the evaluation devices to match your GPU visibility.
 
 ## References
 
+- [Single-card Ascend 950DT serving](MiniCPM-o-4_5-NPU-950DT.md).
 - [Two-card Ascend features and serving](MiniCPM-o-4_5-Ascend.md).
 
 - Default deploy configs (auto-loaded by HF `model_type=minicpmo` +
@@ -170,14 +171,13 @@ dependencies and set the evaluation devices to match your GPU visibility.
 
 ## Hardware Support
 
-Every hardware layout uses the same three-stage topology.
-The Talker emits codec chunks only.
+Four hardware layouts ship with deploy configs. Every layout uses the
+same strict three-stage topology. The Talker emits codec chunks only;
 Code2Wav consumes them through a shared-memory async connector.
 
 | Layout | Thinker | Talker | Code2Wav | Typical hardware |
 | --- | --- | --- | --- | --- |
 | 1-GPU (default) | GPU 0 | GPU 0 | GPU 0 | 1x large-memory GPU |
-| [1-NPU](#single-ascend-950dt) | NPU 0 | NPU 0 | NPU 0 | 1x Ascend 950DT |
 | 2-GPU | GPU 0 | GPU 1 | GPU 1 | 2x large-memory GPU |
 | 3-GPU | GPU 0 | GPU 1 | GPU 2 | 3x GPU |
 | 8x RTX 4090 24GB | GPU 0–3 (TP=4) | GPU 4 | GPU 5 | 8x RTX 4090 consumer |
@@ -251,24 +251,6 @@ limit there with `code2wav_max_npu_graphs`. Graph mode also requires
 
 The inner NPUGraph is independent of the outer runner setting. Leave
 `enforce_eager` disabled on stages 0 and 1 to use `PIECEWISE` replay there.
-
-## Single Ascend 950DT
-
-Use the A5 build of vLLM-Ascend and expose one NPU. The default deployment
-places Thinker, Talker and Code2Wav on logical device 0.
-
-```bash
-vllm-omni serve openbmb/MiniCPM-o-4_5 \
-  --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml \
-  --stage-init-timeout 1200 --init-timeout 1600
-```
-
-Wait for `/health` to return HTTP 200 before sending requests. Keep Code2Wav
-graph capture enabled. On Ascend 950 the fused FP32 CFM residual LayerNorm
-processes at most 16 rows per tile to fit the unified buffer.
-The Talker replays the regular per-frame graphs because fused attention on
-this device does not accept `pse_shift` with the TND layout.
 
 ## GPU
 
