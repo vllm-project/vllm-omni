@@ -695,6 +695,17 @@ class LingBotWorldCausalDMDPipeline(
         dtype = getattr(od_config, "dtype", torch.bfloat16)
         model = od_config.model
         local_files_only = os.path.exists(model)
+        subfolders = ["tokenizer", "text_encoder", "vae"]
+        if not local_files_only and od_config.revision is not None:
+            from vllm_omni.transformers_utils.repo_utils import hf_api
+
+            model = hf_api().snapshot_download(
+                repo_id=model,
+                revision=od_config.revision,
+                allow_patterns=[f"{name}/*" for name in (*subfolders, "transformer", "scheduler")],
+            )
+            local_files_only = True
+
         managed_component_placement = resolve_offload_strategy(od_config) in (
             OffloadStrategy.MODEL_LEVEL,
             OffloadStrategy.LAYER_WISE,
@@ -711,7 +722,6 @@ class LingBotWorldCausalDMDPipeline(
             )
         ]
 
-        subfolders = ["tokenizer", "text_encoder", "vae"]
         prefetch_subfolders(model, subfolders, local_files_only=local_files_only)
         self.tokenizer = from_pretrained_with_prefetch(
             AutoTokenizer.from_pretrained,

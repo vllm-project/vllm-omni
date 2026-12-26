@@ -82,10 +82,13 @@ class _AutoWeightsLoader:
 
 
 class _FakePretrained:
+    source: tuple[str, str, bool]
+
     @classmethod
-    def from_pretrained(cls, *args, **kwargs):
-        del args, kwargs
-        return cls()
+    def from_pretrained(cls, model, *, subfolder, local_files_only, **kwargs):
+        component = cls()
+        component.source = (model, subfolder, local_files_only)
+        return component
 
     def to(self, *args, **kwargs):
         self.to_calls = getattr(self, "to_calls", [])
@@ -468,6 +471,7 @@ def _stub_pipeline_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
 def _od_config(**overrides):
     values = {
         "model": "checkpoint",
+        "revision": None,
         "dtype": torch.float32,
         "flow_shift": None,
         "quantization_config": None,
@@ -820,6 +824,54 @@ def test_component_discovery_uses_official_checkpoint_contract() -> None:
     assert pipeline.scheduler.config.shift == 5.0
     assert pipeline.scheduler.config.num_train_timesteps == 1000
     assert module._loader_state.prefetch_calls == [("checkpoint", ("tokenizer", "text_encoder", "vae"), False)]
+
+
+def test_hub_revision_pins_components_and_configs_to_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_omni.diffusion.models.utils import _load_json
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import load_transformer_config
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
+    components = ("tokenizer", "text_encoder", "vae")
+    downloads = []
+
+    def snapshot_download(*, repo_id: str, revision: str, allow_patterns: list[str]) -> str:
+        assert set(allow_patterns) == {f"{name}/*" for name in (*components, "transformer", "scheduler")}
+        downloads.append((repo_id, revision))
+        return str(tmp_path / revision)
+
+    def unexpected_download(repo_id: str, filename: str) -> None:
+        pytest.fail(f"Attempted to read {repo_id}/{filename} outside the requested snapshot")
+
+    monkeypatch.setattr(hf_api(), "snapshot_download", snapshot_download)
+    monkeypatch.setattr(hf_api(), "hf_hub_download", unexpected_download)
+    monkeypatch.setattr(lingbot_pipeline, "load_transformer_config", load_transformer_config)
+    monkeypatch.setattr(lingbot_pipeline, "_load_json", _load_json)
+    for revision, layers, shift in (("v1", 2, 4.0), ("v2", 3, 6.0)):
+        root = tmp_path / revision
+        (root / "transformer").mkdir(parents=True)
+        (root / "scheduler").mkdir()
+        (root / "transformer/config.json").write_text(json.dumps({"num_layers": layers}))
+        (root / "scheduler/scheduler_config.json").write_text(json.dumps(_scheduler_config(flow_shift=shift)))
+
+        config = _od_config(model="org/model", revision=revision)
+        pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
+
+        assert pipeline.weights_sources[0].model_or_path == str(root)
+        assert lingbot_pipeline._loader_state.prefetch_calls[-1] == (str(root), components, True)
+        for name in components:
+            assert getattr(pipeline, name).source == (str(root), name, True)
+        assert _FakeTransformerFactory.last_call[0] == {"num_layers": layers}
+        assert pipeline.scheduler.config.shift == shift
+    assert downloads == [("org/model", "v1"), ("org/model", "v2")]
+
+
+def test_local_checkpoint_takes_precedence_over_hub_revision(tmp_path: Path) -> None:
+    config = _od_config(model=str(tmp_path), revision="v1")
+    pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
+    assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
+    assert pipeline.tokenizer.source == (str(tmp_path), "tokenizer", True)
 
 
 def _ulysses_config(size: int):
