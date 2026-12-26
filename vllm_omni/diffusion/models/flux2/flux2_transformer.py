@@ -34,6 +34,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
+from vllm_omni.diffusion.distributed.sp_sharding import sp_shard
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.layers.linear import MergedRowParallelLinear, merged_row_parallel_supported
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding, apply_rope_to_qk
@@ -47,6 +48,19 @@ logger = init_logger(__name__)
 
 def _join_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
+
+
+def _split_text_embed_in_sp(num_txt_tokens: int, sp_size: int | None) -> bool:
+    """Decide whether the text tokens are sharded across SP ranks and record the decision in the forward context.
+
+    The text stays replicated when it does not split evenly or the image tokens were padded, because the padding
+    mask assumes a replicated text prefix.
+    """
+    if not sp_size or sp_size <= 1 or not is_forward_context_available():
+        return False
+    fwd_ctx = get_forward_context()
+    fwd_ctx.split_text_embed_in_sp = num_txt_tokens % sp_size == 0 and fwd_ctx.sp_padding_size == 0
+    return fwd_ctx.split_text_embed_in_sp
 
 
 def _use_local_single_stream_tp(od_config: OmniDiffusionConfig) -> bool:
@@ -561,8 +575,9 @@ class Flux2SingleTransformerBlock(nn.Module):
         """
         Forward pass for Flux2SingleTransformerBlock with SP support.
 
-        In SP mode: image hidden_states is chunked (B, img_len/SP, D),
-        text encoder_hidden_states is full (B, txt_len, D).
+        In SP mode: image hidden_states is chunked (B, img_len/SP, D), and
+        text encoder_hidden_states is chunked (B, txt_len/SP, D) when the
+        text is sharded, else full (B, txt_len, D).
         The block concatenates them for joint attention.
         """
         if encoder_hidden_states is not None:
@@ -728,8 +743,9 @@ class Flux2RopePrepare(nn.Module):
     """Prepares RoPE embeddings for sequence parallel.
 
     This module encapsulates the RoPE computation for Flux.2-dev.
-    For dual-stream attention, text components (outputs 0, 1) are replicated
-    across SP ranks, while image components (outputs 2, 3) are sharded.
+    Image components (outputs 2, 3) are sharded across SP ranks by _sp_plan.
+    Text components (outputs 0, 1) leave this module replicated; forward()
+    shards them together with the text tokens when the text splits evenly.
 
     NOTE: The hidden_states projection is handled separately in forward()
     so that _sp_plan can shard it at the root level.
@@ -757,8 +773,9 @@ class Flux2RopePrepare(nn.Module):
 
         NOTE: careful about output orders if this is refactored in the
         future; we need to match the _sp_plan indices, since text
-        components (0 & 1) need to be replicated across SP ranks,
-        while image components (2 & 3) must be sharded.
+        components (0 & 1) leave this module replicated across SP ranks
+        (forward() shards them when the text is sharded), while image
+        components (2 & 3) are sharded by the _sp_plan.
         """
         img_freqs_cos, img_freqs_sin = self.pos_embed(img_ids)
         txt_freqs_cos, txt_freqs_sin = self.pos_embed(txt_ids)
@@ -846,7 +863,10 @@ class Flux2Transformer2DModel(nn.Module):
         },
         "proj_out": SequenceParallelOutput(gather_dim=1, expected_dims=3),
     }
-    """SP plan: shard hidden_states at root level, shard img_freqs at rope_prepare, gather output at proj_out."""
+    """SP plan: shard hidden_states at root level, shard img_freqs at rope_prepare, gather output at proj_out.
+
+    forward() also shards the text tokens and txt_freqs when _split_text_embed_in_sp() allows it.
+    """
 
     @staticmethod
     def _is_transformer_block(name: str, module) -> bool:
@@ -979,8 +999,9 @@ class Flux2Transformer2DModel(nn.Module):
 
         num_txt_tokens = encoder_hidden_states.shape[1]
         sp_size = self.parallel_config.sequence_parallel_size
-        if sp_size and sp_size > 1 and is_forward_context_available():
-            get_forward_context().split_text_embed_in_sp = False
+        split_text = _split_text_embed_in_sp(num_txt_tokens, sp_size)
+        if split_text:
+            encoder_hidden_states = sp_shard(encoder_hidden_states, dim=1, validate=False)
 
         timestep = timestep.to(hidden_states.dtype) * 1000
         if guidance is not None:
@@ -1008,6 +1029,12 @@ class Flux2Transformer2DModel(nn.Module):
             img_freqs_sin = img_freqs_sin.npu()
         else:
             txt_freqs_cos, txt_freqs_sin, img_freqs_cos, img_freqs_sin = self.rope_prepare(img_ids, txt_ids)
+
+        if split_text:
+            txt_freqs_cos = sp_shard(txt_freqs_cos, dim=0, validate=False)
+            txt_freqs_sin = sp_shard(txt_freqs_sin, dim=0, validate=False)
+        local_txt_len = encoder_hidden_states.shape[1]
+
         concat_rotary_emb = (
             torch.cat([txt_freqs_cos, img_freqs_cos], dim=0),
             torch.cat([txt_freqs_sin, img_freqs_sin], dim=0),
@@ -1079,10 +1106,10 @@ class Flux2Transformer2DModel(nn.Module):
                 temb_mod_params=single_stream_mod,
                 image_rotary_emb=concat_rotary_emb,
                 joint_attention_kwargs=joint_attention_kwargs,
-                text_seq_len=num_txt_tokens,
+                text_seq_len=local_txt_len,
             )
 
-        hidden_states = hidden_states[:, num_txt_tokens:, ...]
+        hidden_states = hidden_states[:, local_txt_len:, ...]
         hidden_states = self.norm_out(hidden_states, temb)
         output = self.proj_out(hidden_states)
 
