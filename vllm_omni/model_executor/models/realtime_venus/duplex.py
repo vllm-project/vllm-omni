@@ -132,6 +132,17 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
             function_call_output_continuation="automatic",
         )
 
+    def output_carries_speech(
+        self,
+        *,
+        segment_token_ids: tuple[int, ...],
+        segment_output_metadata: dict[str, object],
+        output: object,
+    ) -> bool:
+        """Not reported: the Talker handoff also drops ``<delegate>`` text, and that mute state spans units."""
+        del segment_token_ids, segment_output_metadata, output
+        return False
+
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
     ) -> dict[str, object]:

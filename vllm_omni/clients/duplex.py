@@ -2218,6 +2218,8 @@ def summarize_session_request_metrics(
         summary["client_ttfp_ms"] = client_ttfp
     if (client_rtf := distribution_summary(_finite_metric_values(request_metrics, "client_rtf"), digits=6)) is not None:
         summary["client_rtf"] = client_rtf
+    if (stats_ttfp := distribution_summary(_finite_metric_values(request_metrics, "stats_ttfp_ms"))) is not None:
+        summary["stats_ttfp_ms"] = stats_ttfp
     # Server-side session stats (RFC #8325), present when the server collects them.
     for name in ("busy_rtf", "stall_ratio"):
         if (distribution := distribution_summary(_finite_metric_values(request_metrics, name), digits=6)) is not None:

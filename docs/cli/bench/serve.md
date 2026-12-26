@@ -823,6 +823,7 @@ length because input is paced in real time.
 | `duplex_response_fallback_ttft_ms` | server: request accepted by the engine | first non-empty protocol text packet |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
+| `duplex_stats_ttfp_ms` | server (`session.stats`): when it took up the append that made the model speak in the response's model turn, before prompt preparation | the response's first audio piece |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
 | `duplex_stall_ratio` | server: the turn span minus that union | the stall time divided by the turn's emitted audio |
 
@@ -869,6 +870,20 @@ With no measurable replies the percentiles are `null`.
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
+`duplex_response_ttfp_ms` starts at the last append the server accepted before the reply's first output; for
+MiniCPM-o 4.5 the start stops moving at the turn's first Thinker text. The standard `audio TTFP` rows pool that key per
+session or per response (`--duplex-metric-aggregation response`), and an `audio_ttfp` goodput objective uses its
+per-session mean. `duplex_client_ttfp_ms` starts at the last append sent before `response.created`.
+An append that arrives after the one that made the model speak can move these starts forward, and the reply then reads
+short by whole input periods (a 2.3 s reply on 1 s units reads 0.3 s). The MiniCPM-o server key does that when appends
+queue before stage 0. The client key also does it at low load, when the speaking step yields too few codec frames for
+audio and the next unit's step emits the first piece.
+`duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the first one in the
+response's model turn whose stage-0 output carried speech to the next stage. `session.stats` records it per turn as
+`speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin implements
+`output_carries_speech` record it (MiniCPM-o 4.5 and Sage); other pipelines get no key. Unlike the server key it also
+counts the plugin's prompt preparation for that append. OmniInteract, Omni-DuplexEval, Full-Duplex-Bench and
+the long-video runner report it; the Seed-TTS per-turn stats do not.
 
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
 audio and vision dispatch intervals of prefetched embeddings used by the turn.

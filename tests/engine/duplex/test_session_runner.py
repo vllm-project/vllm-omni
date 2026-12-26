@@ -264,6 +264,7 @@ class Harness:
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
+            output_chunk=output_chunk,
             model_turn_id=model_turn_id,
         )
         # The orchestrator hands spans over with the raw output, before the session output.
@@ -434,6 +435,49 @@ async def test_an_output_without_spans_still_marks_its_chunk_handled() -> None:
         first = ledger._chunk(0, 1)[1].handled_ns
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 1))
         assert ledger._chunk(0, 1)[1].handled_ns > first
+    finally:
+        await close_harness(h)
+
+
+class _NoSpeechHookPlugin(AbortOnCancelPlugin):
+    output_carries_speech = DuplexModelPlugin.output_carries_speech
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plugin_type", "model_turn_id", "opens"),
+    [(AbortOnCancelPlugin, 0, True), (_NoSpeechHookPlugin, 0, False), (AbortOnCancelPlugin, None, False)],
+    ids=["speech", "default_hook", "no_model_turn"],
+)
+async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(
+    plugin_type, model_turn_id, opens
+) -> None:
+    """Chunk 2's speech yields too few codec frames for audio, so chunk 3's step emits the first piece.
+
+    Only a plugin that implements ``output_carries_speech``, on outputs that name their model turn, gets a speak-open time.
+    """
+    plugin = plugin_type(_fake_encode_audio)
+    h = await open_harness(runtime_config=DuplexSessionRuntimeConfig(collect_stats=True), plugin=plugin)
+    try:
+        ledger = h.session.perf
+        assert ledger is not None
+        for _ in range(3):
+            await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        for seq in (2, 3):
+            forwarded = not h.deliver(
+                stage0_speech(request_id),
+                stage_id=0,
+                segment_finished=True,
+                model_turn_id=model_turn_id,
+                output_chunk=(0, seq),
+            )
+            assert forwarded
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 3))
+        turns = ledger.snapshot()["turns"]
+        submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+        (spoken,) = [turn for turn in turns if turn["response_ids"]]
+        assert spoken["speak_open_ns"] == (submitted[2] if opens else None)
     finally:
         await close_harness(h)
 
@@ -631,6 +675,16 @@ def tts_output(
             "meta.duplex_turn_id": np.array([turn_id], dtype=np.int32),
             "meta.duplex_epoch": np.array([epoch], dtype=np.int32),
         },
+    )
+
+
+def stage0_speech(request_id: str) -> SimpleNamespace:
+    """A Stage0 snapshot with no listen decision, which the runner forwards to the next stage."""
+    return SimpleNamespace(
+        request_id=request_id,
+        finished=False,
+        outputs=[SimpleNamespace(text="hi", token_ids=[11, 12], stop_reason=None, multimodal_output={})],
+        multimodal_output={"meta.listen_token_id": LISTEN_TOKEN_ID},
     )
 
 

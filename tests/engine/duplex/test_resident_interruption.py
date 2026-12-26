@@ -40,6 +40,8 @@ from tests.engine.test_duplex_orchestrator import (
     _submit,
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
+from vllm_omni.benchmarks.duplex_session_metrics import session_stats_speak_open_ttfp_ms
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
@@ -70,6 +72,7 @@ async def h(request):
         plugin=_plugin(options.get("thinker_only", False)),
         stage_count=options.get("stages", 2),
         extra_body={"silence_continuation": False, **options.get("extra_body", {})},
+        runtime_config=DuplexSessionRuntimeConfig(collect_stats=options.get("collect_stats", False)),
     )
     try:
         yield harness
@@ -793,6 +796,102 @@ def test_silence_lead_config_accepts_false_and_rejects_true_and_negative_limits(
         with pytest.raises(DuplexConfigError) as error:
             DuplexSessionConfig.from_event({"session": {"extra_body": {key: value}}})
         assert error.value.code == "invalid_silence_continuation_max_lead_units"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
+async def test_session_stats_time_the_followup_from_the_first_append_of_its_model_turn(h):
+    """Chunk 1 listens and chunk 2 speaks in turn 0. Chunk 3 was queued for turn 0 ahead of the control (4), so its
+    output still carries turn 0; the follow-up's turn 1 opens on chunk 5."""
+    ledger = h.session.perf
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    listened = h.deliver(
+        _stage0(request_id, [LISTEN], "", stop=True),
+        stage_id=0,
+        segment_finished=True,
+        model_turn_id=0,
+        output_chunk=(0, 1),
+    )
+    assert listened
+    await h.settle()
+    await h.run(append_audio())
+    speech = _stage0(request_id, [LISTEN, SPEAK, A, CHUNK_EOS], "嗯，", stop=True)
+    assert not h.deliver(speech, stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 2))
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 2))
+    await h.run(append_audio())
+    await h.run(commands.CancelResponse())
+    queued = _stage0(request_id, [LISTEN, SPEAK, A, CHUNK_EOS, SPEAK, B, CHUNK_EOS], "嗯，好", stop=True)
+    h.deliver(queued, stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 3))
+    await h.deliver_and_settle(
+        _control(request_id), stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 4)
+    )
+    await h.run(append_audio())
+    followup = _stage0(request_id, [SPEAK, B, CHUNK_EOS], "好", stop=True)
+    assert not h.deliver(followup, stage_id=0, segment_finished=True, model_turn_id=1, output_chunk=(0, 5))
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", turn_id=1), stage_id=2, output_chunk=(0, 5)
+    )
+    response_id = find(events, "response.created").response_id
+    turns = {turn["turn_id"]: turn for turn in ledger.snapshot()["turns"]}
+    submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns.values() for chunk in turn["chunks"]}
+    assert (turns[0]["speak_open_ns"], turns[1]["speak_open_ns"]) == (submitted[2], submitted[5])
+    (piece,) = [piece for piece in turns[1]["audio"] if piece["response_id"] == response_id]
+    expected_ms = round((piece["emitted_ns"] - submitted[5]) / 1e6, 3)
+    assert session_stats_speak_open_ttfp_ms(turns[1], response_id) == expected_ms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
+@pytest.mark.parametrize("empty", [[CHUNK_EOS], [SPEAK, CHUNK_EOS]], ids=["terminator_only", "speak_then_terminator"])
+async def test_session_stats_skip_a_forwarded_unit_that_carries_no_speech(h, empty):
+    """Chunk 1's unit goes to the Talker as an empty hand-off, chunk 2 listens and chunk 3 speaks, all in turn 0."""
+    for _ in range(3):
+        await h.run(append_audio())
+    request_id = h.stage0_request_id()
+
+    def deliver(tokens, text, seq):
+        output = _stage0(request_id, tokens, text, stop=True)
+        return h.deliver(output, stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, seq))
+
+    assert not deliver(empty, "", 1)
+    assert deliver([*empty, LISTEN], "", 2)
+    assert not deliver([*empty, LISTEN, SPEAK, A, CHUNK_EOS], "嗯，", 3)
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 3))
+    turns = h.session.perf.snapshot()["turns"]
+    submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+    (spoken,) = [turn for turn in turns if turn["response_ids"]]
+    assert spoken["speak_open_ns"] == submitted[3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
+async def test_session_stats_follow_a_reply_reserved_before_the_control_completes(h):
+    """The text's reply is reserved under turn 0 while the control (2) is queued, and speaks in turn 1 on chunk 3."""
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+
+    def speak(tokens, text, turn_id, seq):
+        output = _stage0(request_id, tokens, text, stop=True)
+        return h.deliver(output, stage_id=0, segment_finished=True, model_turn_id=turn_id, output_chunk=(0, seq))
+
+    assert not speak([SPEAK, A, CHUNK_EOS], "嗯，", 0, 1)
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 1))
+    await h.run(commands.CancelResponse())
+    await h.run(commands.AppendText(text="New question"))
+    response_id = h.session.active_response_id
+    await h.deliver_and_settle(
+        _control(request_id), stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, 2)
+    )
+    assert not speak([SPEAK, B, CHUNK_EOS], "好", 1, 3)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", turn_id=1), stage_id=2, output_chunk=(0, 3)
+    )
+    turns = {turn["turn_id"]: turn for turn in h.session.perf.snapshot()["turns"]}
+    submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns.values() for chunk in turn["chunks"]}
+    assert response_id not in turns[0]["response_ids"] and turns[1]["response_ids"] == [response_id]
+    assert {piece["response_id"] for piece in turns[1]["audio"]} == {response_id}
+    assert (turns[0]["speak_open_ns"], turns[1]["speak_open_ns"]) == (submitted[1], submitted[3])
 
 
 @pytest.mark.asyncio
