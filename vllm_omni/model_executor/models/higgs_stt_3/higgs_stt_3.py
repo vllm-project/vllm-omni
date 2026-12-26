@@ -76,6 +76,58 @@ def split_audio_chunks(
     return [audio_1d[start : start + chunk_samples] for start in range(0, len(audio_1d), chunk_samples)]
 
 
+def _pad_and_concat_last_dim(tensors: Sequence[torch.Tensor], *, pad_value: float | int = 0) -> torch.Tensor:
+    """Right-pad 2D/3D tensors along their last (time) dimension and concatenate on dim 0."""
+    if len(tensors) == 1:
+        return tensors[0]
+    max_len = max(t.shape[-1] for t in tensors)
+    padded = [F.pad(t, (0, max_len - t.shape[-1]), value=pad_value) if t.shape[-1] < max_len else t for t in tensors]
+    return torch.cat(padded, dim=0)
+
+
+def max_audio_samples_for_tokens(
+    token_budget: int,
+    *,
+    sampling_rate: int = 16000,
+    hop_length: int = 160,
+    chunk_size_seconds: float = 4.0,
+    projector_type: str = "mlp",
+    projector_temporal_downsample: int = 2,
+) -> int:
+    """Return the largest 16 kHz sample count whose chunked encoding fits in ``token_budget`` tokens."""
+    if token_budget <= 0:
+        return hop_length
+    chunk_samples = int(round(chunk_size_seconds * sampling_rate))
+    chunk_mel_frames = max(1, chunk_samples // hop_length)
+    tokens_per_chunk = max(
+        1,
+        get_audio_output_length(
+            chunk_mel_frames,
+            projector_type=projector_type,
+            projector_temporal_downsample=projector_temporal_downsample,
+        ),
+    )
+    full_chunks, rem_tokens = divmod(token_budget, tokens_per_chunk)
+    rem_mel_frames = 0
+    if rem_tokens > 0:
+        # Find the largest mel frame count (< chunk_mel_frames) yielding <= rem_tokens.
+        lo, hi = 1, chunk_mel_frames - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            n_toks = get_audio_output_length(
+                mid,
+                projector_type=projector_type,
+                projector_temporal_downsample=projector_temporal_downsample,
+            )
+            if n_toks <= rem_tokens:
+                rem_mel_frames = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+    total_samples = full_chunks * chunk_samples + rem_mel_frames * hop_length
+    return max(hop_length, total_samples)
+
+
 def get_audio_output_length(
     mel_length: int,
     *,
@@ -319,15 +371,14 @@ class HiggsSTT3ProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int] | None = None,
     ) -> Mapping[str, int]:
-        # 30 s window at 12.5 Hz = 375 tokens (8 chunks: 7x4s + 1x2s).
-        cfg = self.get_hf_config()
-        return {
-            "audio": get_audio_output_length(
-                3000,
-                projector_type=cfg.projector_type,
-                projector_temporal_downsample=cfg.projector_temporal_downsample,
-            )
-        }
+        num_audios = max(1, (mm_counts or {}).get("audio", 0))
+        non_audio_prompt = "<|audio_bos|><|audio_eos|>" * num_audios + DEFAULT_ASR_PROMPT
+        prompt_tokens = len(self.get_tokenizer().encode(non_audio_prompt)) + 64
+        # Share the context window across configured audio items so long clips
+        # (e.g. 360 s = 4,500 tokens) pass encoder admission whenever they fit
+        # in the model context, without over-reserving memory for multi-audio.
+        token_budget = max(1, (seq_len - prompt_tokens) // num_audios)
+        return {"audio": token_budget}
 
 
 class HiggsSTT3DummyInputsBuilder(OmniDummyInputsBuilder[HiggsSTT3ProcessingInfo]):
@@ -342,8 +393,26 @@ class HiggsSTT3DummyInputsBuilder(OmniDummyInputsBuilder[HiggsSTT3ProcessingInfo
         mm_options: Mapping[str, BaseDummyOptions] | None = None,
     ) -> MultiModalDataDict:
         num_audios = mm_counts.get("audio", 0)
-        # 30 s (8 x 4 s chunks) so memory profiling covers a full Whisper window.
-        return {"audio": self._get_dummy_audios(length=16000 * 30, num_audios=num_audios)}
+        if num_audios == 0:
+            return {}
+        cfg = self.info.get_hf_config()
+        fe = self.info.get_feature_extractor()
+        token_budget = self.info.get_mm_max_tokens_per_item(seq_len, mm_counts)["audio"]
+        sample_count = max_audio_samples_for_tokens(
+            token_budget,
+            sampling_rate=fe.sampling_rate,
+            hop_length=fe.hop_length,
+            chunk_size_seconds=float(getattr(cfg, "chunk_size_seconds", 4.0)),
+            projector_type=cfg.projector_type,
+            projector_temporal_downsample=cfg.projector_temporal_downsample,
+        )
+        return {
+            "audio": self._get_dummy_audios(
+                length=sample_count,
+                num_audios=num_audios,
+                overrides=(mm_options or {}).get("audio"),
+            )
+        }
 
 
 class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingInfo]):
@@ -370,22 +439,33 @@ class HiggsSTT3MultiModalProcessor(OmniMultiModalProcessor[HiggsSTT3ProcessingIn
             c = split_audio_chunks(np.asarray(a, dtype=np.float32), sampling_rate=16000, chunk_size_seconds=chunk_sec)
             chunks.extend(c)
             audio_num_chunks.append(len(c))
-        fe_out = fe(
-            chunks,
-            sampling_rate=16000,
-            padding=getattr(cfg, "encoder_padding_method", "longest"),
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
+
+        # Extract each chunk independently (padding=False) so valid mel frame
+        # counts and token expansions never depend on other cache-miss items in
+        # the same batch, then right-pad in mel space for batched encoding.
+        chunk_features: list[torch.Tensor] = []
+        chunk_masks: list[torch.Tensor] = []
+        mel_lengths: list[int] = []
+        for chunk in chunks:
+            c_out = fe(
+                [chunk],
+                sampling_rate=16000,
+                padding=False,
+                return_attention_mask=True,
+                return_tensors="pt",
+            )
+            chunk_features.append(c_out["input_features"])
+            chunk_masks.append(c_out["attention_mask"])
+            mel_lengths.append(int(c_out["attention_mask"].sum().item()))
+
         data = dict(text_outputs)
-        data["input_features"] = fe_out["input_features"]
-        data["feature_attention_mask"] = fe_out["attention_mask"]
+        data["input_features"] = _pad_and_concat_last_dim(chunk_features, pad_value=0.0)
+        data["feature_attention_mask"] = _pad_and_concat_last_dim(chunk_masks, pad_value=0)
         data["audio_num_chunks"] = torch.tensor(audio_num_chunks, dtype=torch.int32)
 
         # Precompute exact per-audio token counts from the feature attention mask
         # so ``_get_prompt_updates`` works on multimodal processor cache hits when
         # ``mm_items`` only contains cache-miss items.
-        mel_lengths = fe_out["attention_mask"].sum(dim=-1).tolist()
         audio_num_tokens: list[int] = []
         offset = 0
         for n_chunks in audio_num_chunks:
@@ -545,9 +625,9 @@ class HiggsAudio3Model(nn.Module, SupportsMultiModal, SupportsPP):
         if input_features is None or feature_attention_mask is None:
             return None
         if isinstance(input_features, (list, tuple)):
-            input_features = torch.cat(list(input_features), dim=0)
+            input_features = _pad_and_concat_last_dim(list(input_features), pad_value=0.0)
         if isinstance(feature_attention_mask, (list, tuple)):
-            feature_attention_mask = torch.cat(list(feature_attention_mask), dim=0)
+            feature_attention_mask = _pad_and_concat_last_dim(list(feature_attention_mask), pad_value=0)
         if isinstance(audio_num_chunks, (list, tuple)):
             audio_num_chunks = torch.cat([c.reshape(-1) for c in audio_num_chunks], dim=0)
         return input_features, feature_attention_mask, audio_num_chunks
