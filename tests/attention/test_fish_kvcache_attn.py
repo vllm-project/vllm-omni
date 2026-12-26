@@ -435,7 +435,38 @@ def test_fish_kvcache_backend_falls_back_to_original_forward_on_guard_miss(monke
     assert stats["fallback_count_by_reason"] == {"guard_miss": 1}
 
 
-def test_fish_kvcache_backend_uses_decode_seq_lens_upper_bound(monkeypatch):
+@pytest.mark.parametrize(
+    "metadata_kwargs",
+    [
+        pytest.param(
+            {
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens_cpu_upper_bound": torch.tensor([512, 768], dtype=torch.int32),
+            },
+            id="uses_decode_seq_lens_upper_bound",
+        ),
+        pytest.param(
+            {
+                "max_query_len": 1,
+                "max_seq_len": 64,
+                "seq_lens_cpu_upper_bound": torch.tensor([1024, 1024], dtype=torch.int32),
+            },
+            id="uses_cpu_upper_bound_above_metadata_max",
+        ),
+        pytest.param(
+            {
+                "batch_size": 4,
+                "num_actual_tokens": 2,
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens_cpu_upper_bound": torch.tensor([512, 768, 4096, 4096], dtype=torch.int32),
+            },
+            id="slices_upper_bound_by_active_batch",
+        ),
+    ],
+)
+def test_fish_kvcache_backend_upper_bound_fast_path(monkeypatch, metadata_kwargs):
     monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
     monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
     monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
@@ -470,11 +501,7 @@ def test_fish_kvcache_backend_uses_decode_seq_lens_upper_bound(monkeypatch):
         None,
         None,
         kv_cache,
-        _metadata(
-            max_query_len=1,
-            max_seq_len=16384,
-            seq_lens_cpu_upper_bound=torch.tensor([512, 768], dtype=torch.int32),
-        ),
+        _metadata(**metadata_kwargs),
         output,
     )
 
@@ -482,49 +509,34 @@ def test_fish_kvcache_backend_uses_decode_seq_lens_upper_bound(monkeypatch):
     assert decode_max_seq_lens == [1024]
 
 
-def test_fish_kvcache_backend_uses_cpu_upper_bound_above_metadata_max(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-
-    guard_max_seq_lens = []
-
-    def fake_can_use(**kwargs):
-        guard_max_seq_lens.append(kwargs["max_seq_len"])
-        return True
-
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", fake_can_use)
-    monkeypatch.setattr(
-        fish_kvcache_backend,
-        "fish_decode_kvcache_attn",
-        lambda query, key_cache, value_cache, block_table, seq_lens, out, *, scale, max_seq_len: out.fill_(1),
-    )
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    model.layers[0].self_attn.attn.impl.forward(
-        None,
-        query,
-        None,
-        None,
-        kv_cache,
-        _metadata(
-            max_query_len=1,
-            max_seq_len=64,
-            seq_lens_cpu_upper_bound=torch.tensor([1024, 1024], dtype=torch.int32),
+@pytest.mark.parametrize(
+    "metadata_kwargs",
+    [
+        pytest.param(
+            {
+                "batch_size": 2,
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens_cpu_upper_bound": torch.tensor([512], dtype=torch.int32),
+            },
+            id="on_short_upper_bound_shape",
         ),
-        output,
-    )
-
-    assert guard_max_seq_lens == [1024]
-
-
-def test_fish_kvcache_backend_slices_upper_bound_by_active_batch(monkeypatch):
+        pytest.param(
+            {
+                "batch_size": 2,
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens_cpu_upper_bound": torch.empty((2,), device="meta", dtype=torch.int32),
+            },
+            id="on_non_cpu_upper_bound",
+        ),
+        pytest.param(
+            {"max_query_len": 1, "max_seq_len": 16384, "seq_lens_cpu_upper_bound": None},
+            id="without_cpu_upper_bound",
+        ),
+    ],
+)
+def test_fish_kvcache_backend_upper_bound_fallback(monkeypatch, metadata_kwargs):
     monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
     monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
     monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
@@ -534,54 +546,12 @@ def test_fish_kvcache_backend_slices_upper_bound_by_active_batch(monkeypatch):
     def fake_can_use(**kwargs):
         guard_max_seq_lens.append(kwargs["max_seq_len"])
         return True
+
+    decode_max_seq_lens = []
 
     def fake_decode(query, key_cache, value_cache, block_table, seq_lens, out, *, scale, max_seq_len):
-        del query, key_cache, value_cache, block_table, seq_lens, scale, max_seq_len
-        out.fill_(1)
-        return out
-
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", fake_can_use)
-    monkeypatch.setattr(fish_kvcache_backend, "fish_decode_kvcache_attn", fake_decode)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    model.layers[0].self_attn.attn.impl.forward(
-        None,
-        query,
-        None,
-        None,
-        kv_cache,
-        _metadata(
-            batch_size=4,
-            num_actual_tokens=2,
-            max_query_len=1,
-            max_seq_len=16384,
-            seq_lens_cpu_upper_bound=torch.tensor([512, 768, 4096, 4096], dtype=torch.int32),
-        ),
-        output,
-    )
-
-    assert guard_max_seq_lens == [1024]
-
-
-def test_fish_kvcache_backend_falls_back_on_short_upper_bound_shape(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-
-    guard_max_seq_lens = []
-
-    def fake_can_use(**kwargs):
-        guard_max_seq_lens.append(kwargs["max_seq_len"])
-        return True
-
-    def fake_decode(query, key_cache, value_cache, block_table, seq_lens, out, *, scale, max_seq_len):
-        del query, key_cache, value_cache, block_table, seq_lens, scale, max_seq_len
+        del query, key_cache, value_cache, block_table, seq_lens, scale
+        decode_max_seq_lens.append(max_seq_len)
         out.fill_(1)
         return out
 
@@ -601,73 +571,56 @@ def test_fish_kvcache_backend_falls_back_on_short_upper_bound_shape(monkeypatch)
         None,
         None,
         kv_cache,
-        _metadata(
-            batch_size=2,
-            max_query_len=1,
-            max_seq_len=16384,
-            seq_lens_cpu_upper_bound=torch.tensor([512], dtype=torch.int32),
-        ),
+        _metadata(**metadata_kwargs),
         output,
     )
 
     assert result is output
     assert guard_max_seq_lens == []
+    assert decode_max_seq_lens == []
     assert model.layers[0].self_attn.attn.impl.original_calls == 1
     assert torch.equal(output, torch.full_like(output, 2))
 
 
-def test_fish_kvcache_backend_falls_back_on_non_cpu_upper_bound(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-
-    guard_max_seq_lens = []
-
-    def fake_can_use(**kwargs):
-        guard_max_seq_lens.append(kwargs["max_seq_len"])
-        return True
-
-    def fake_decode(query, key_cache, value_cache, block_table, seq_lens, out, *, scale, max_seq_len):
-        del query, key_cache, value_cache, block_table, seq_lens, scale, max_seq_len
-        out.fill_(1)
-        return out
-
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", fake_can_use)
-    monkeypatch.setattr(fish_kvcache_backend, "fish_decode_kvcache_attn", fake_decode)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    result = model.layers[0].self_attn.attn.impl.forward(
-        None,
-        query,
-        None,
-        None,
-        kv_cache,
-        _metadata(
-            batch_size=2,
-            max_query_len=1,
-            max_seq_len=16384,
-            seq_lens_cpu_upper_bound=torch.empty((2,), device="meta", dtype=torch.int32),
+@pytest.mark.parametrize(
+    ("guard_accepts", "metadata_kwargs", "error"),
+    [
+        pytest.param(
+            True,
+            {
+                "batch_size": 2,
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens_cpu_upper_bound": torch.empty((2,), device="meta", dtype=torch.int32),
+            },
+            "must be a CPU tensor",
+            id="rejects_non_cpu_upper_bound",
         ),
-        output,
-    )
-
-    assert result is output
-    assert guard_max_seq_lens == []
-    assert model.layers[0].self_attn.attn.impl.original_calls == 1
-    assert torch.equal(output, torch.full_like(output, 2))
-
-
-def test_fish_kvcache_backend_required_rejects_non_cpu_upper_bound(monkeypatch):
+        pytest.param(
+            True,
+            {
+                "max_query_len": 1,
+                "max_seq_len": 16384,
+                "seq_lens": torch.tensor([512, 2048], dtype=torch.int32),
+                "seq_lens_cpu_upper_bound": torch.tensor([512, 768], dtype=torch.int32),
+            },
+            "underestimates",
+            id="rejects_underestimated_upper_bound",
+        ),
+        pytest.param(
+            True,
+            {"max_query_len": 1, "max_seq_len": 16384, "seq_lens_cpu_upper_bound": None},
+            "requires seq_lens_cpu_upper_bound",
+            id="rejects_missing_upper_bound",
+        ),
+        pytest.param(False, {}, "required", id="raises_on_guard_miss"),
+    ],
+)
+def test_fish_kvcache_backend_required_decode_raises(monkeypatch, guard_accepts, metadata_kwargs, error):
     monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "required")
     monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
     monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", lambda **_: True)
+    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", lambda **_: guard_accepts)
 
     model = _FakeModel()
     assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
@@ -676,74 +629,14 @@ def test_fish_kvcache_backend_required_rejects_non_cpu_upper_bound(monkeypatch):
     output = torch.zeros_like(query)
     kv_cache = _decode_kv_cache()
 
-    with pytest.raises(RuntimeError, match="must be a CPU tensor"):
+    with pytest.raises(RuntimeError, match=error):
         model.layers[0].self_attn.attn.impl.forward(
             None,
             query,
             None,
             None,
             kv_cache,
-            _metadata(
-                batch_size=2,
-                max_query_len=1,
-                max_seq_len=16384,
-                seq_lens_cpu_upper_bound=torch.empty((2,), device="meta", dtype=torch.int32),
-            ),
-            output,
-        )
-
-
-def test_fish_kvcache_backend_required_rejects_underestimated_upper_bound(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "required")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", lambda **_: True)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    with pytest.raises(RuntimeError, match="underestimates"):
-        model.layers[0].self_attn.attn.impl.forward(
-            None,
-            query,
-            None,
-            None,
-            kv_cache,
-            _metadata(
-                max_query_len=1,
-                max_seq_len=16384,
-                seq_lens=torch.tensor([512, 2048], dtype=torch.int32),
-                seq_lens_cpu_upper_bound=torch.tensor([512, 768], dtype=torch.int32),
-            ),
-            output,
-        )
-
-
-def test_fish_kvcache_backend_required_rejects_missing_upper_bound(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "required")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", lambda **_: True)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    with pytest.raises(RuntimeError, match="requires seq_lens_cpu_upper_bound"):
-        model.layers[0].self_attn.attn.impl.forward(
-            None,
-            query,
-            None,
-            None,
-            kv_cache,
-            _metadata(max_query_len=1, max_seq_len=16384, seq_lens_cpu_upper_bound=None),
+            _metadata(**metadata_kwargs),
             output,
         )
 
@@ -755,31 +648,6 @@ def test_fish_kvcache_backend_required_rejects_zero_installed_layers(monkeypatch
 
     with pytest.raises(RuntimeError, match="installed 0 attention layers"):
         fish_kvcache_backend.install_fish_kvcache_attn_backend(type("EmptyModel", (), {"layers": []})())
-
-
-def test_fish_kvcache_backend_required_raises_on_guard_miss(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "required")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", lambda **_: False)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    with pytest.raises(RuntimeError, match="required"):
-        model.layers[0].self_attn.attn.impl.forward(
-            None,
-            query,
-            None,
-            None,
-            kv_cache,
-            _metadata(),
-            output,
-        )
 
 
 def test_fish_kvcache_backend_required_allows_prefill_fallback(monkeypatch):
@@ -811,52 +679,6 @@ def test_fish_kvcache_backend_required_allows_prefill_fallback(monkeypatch):
     assert torch.equal(output, torch.full_like(output, 2))
     stats = fish_kvcache_backend.get_fish_kvcache_attn_stats()
     assert stats["fallback_count_by_reason"] == {"non_decode": 1}
-
-
-def test_fish_kvcache_backend_falls_back_without_cpu_upper_bound(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_FISH_KVCACHE_ATTN", "1")
-    monkeypatch.setattr(fish_kvcache_backend, "is_available", lambda: True)
-    monkeypatch.setattr(fish_kvcache_backend, "load_error", lambda: None)
-
-    guard_max_seq_lens = []
-
-    def fake_can_use(**kwargs):
-        guard_max_seq_lens.append(kwargs["max_seq_len"])
-        return True
-
-    decode_max_seq_lens = []
-
-    def fake_decode(query, key_cache, value_cache, block_table, seq_lens, out, *, scale, max_seq_len):
-        del query, key_cache, value_cache, block_table, seq_lens, scale
-        decode_max_seq_lens.append(max_seq_len)
-        out.fill_(1)
-        return out
-
-    monkeypatch.setattr(fish_kvcache_backend, "can_use_fish_kvcache_attn", fake_can_use)
-    monkeypatch.setattr(fish_kvcache_backend, "fish_decode_kvcache_attn", fake_decode)
-
-    model = _FakeModel()
-    assert fish_kvcache_backend.install_fish_kvcache_attn_backend(model) == 1
-
-    query = torch.zeros((2, 32, 128), dtype=torch.float16)
-    output = torch.zeros_like(query)
-    kv_cache = _decode_kv_cache()
-
-    result = model.layers[0].self_attn.attn.impl.forward(
-        None,
-        query,
-        None,
-        None,
-        kv_cache,
-        _metadata(max_query_len=1, max_seq_len=16384, seq_lens_cpu_upper_bound=None),
-        output,
-    )
-
-    assert result is output
-    assert guard_max_seq_lens == []
-    assert decode_max_seq_lens == []
-    assert model.layers[0].self_attn.attn.impl.original_calls == 1
-    assert torch.equal(output, torch.full_like(output, 2))
 
 
 def test_fish_kvcache_attn_guard_accepts_decode_metadata_above_small_cap(monkeypatch):
