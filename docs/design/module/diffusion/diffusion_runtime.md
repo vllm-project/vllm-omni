@@ -531,6 +531,11 @@ streams with an error, closes scheduler state, and shuts down the executor.
   timeout, the next client shutdown retries engine cleanup even though
   the previous `close()` returned without raising.
 
+Omni's allocator patch supports module helpers and the newer `CuMemAllocator`
+class hooks. It wraps the unmap operation used by vLLM, so trimmed blocks remain
+tracked until Torch releases their virtual addresses. Sleep and shutdown release
+registered CPU backups before dropping their final references.
+
 !!! warning
 
     Do not continue using a worker group after a fatal collective timeout or
