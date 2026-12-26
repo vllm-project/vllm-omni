@@ -192,6 +192,7 @@ class Pi05Pipeline(nn.Module):
     def _build_config(self, od_config: OmniDiffusionConfig) -> Pi05Config:
         """Read the config from the checkpoint, then let the deploy yaml override it."""
         has_cfg = self.model_dir and os.path.isfile(os.path.join(self.model_dir, "config.json"))
+        self._openpi_checkpoint = not has_cfg
         checkpoint_config = Pi05Config.from_pretrained(self.model_dir) if has_cfg else None
         if checkpoint_config is None:
             if not od_config.model_config:
@@ -260,6 +261,8 @@ class Pi05Pipeline(nn.Module):
         path = os.path.join(self.model_dir, "model.safetensors")
         logger.info("Pi05Pipeline: loading π0.5 weights from %s", path)
         try:
+            if self._openpi_checkpoint and self._torch_dtype == torch.bfloat16:
+                model.enable_openpi_bf16()
             state = safetensors.torch.load_file(path)
             self._checkpoint_keys = model.load_weights(state.items())
         except Exception as exc:

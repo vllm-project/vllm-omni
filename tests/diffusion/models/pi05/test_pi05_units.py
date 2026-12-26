@@ -953,6 +953,14 @@ def test_sample_actions_uses_request_generator(tiny_model):
 # The check that decides what runs lives on the pipeline, not on Pi05Config:
 # Pi05Config.dtype records what the checkpoint declares and never reaches a
 # cast, while _initialize_model casts using the top-level OmniDiffusionConfig.
+def test_pi05_deploy_defaults_to_bfloat16():
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    deploy = load_deploy_config(get_deploy_config_path("pi05.yaml"))
+    assert deploy.dtype == "bfloat16"
+
+
 @pytest.mark.parametrize(
     "declared,expected",
     [
@@ -1042,6 +1050,45 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
         assert observed_dtypes[name] is torch.float32
     assert initialized is model
     assert not initialized.training
+
+
+@pytest.mark.slow
+@torch.inference_mode()
+def test_openpi_bfloat16_rollout_and_weight_reload():
+    from vllm_omni.diffusion.models.pi.common import inference_dtype
+
+    model = _tiny_pi05_model().eval()
+    inference_dtype.apply_pi_inference_dtype(model, torch.bfloat16)
+    model.enable_openpi_bf16()
+    paligemma = model.paligemma_with_expert.paligemma
+    tower = paligemma.model.vision_tower
+    vision = getattr(tower, "vision_model", tower)
+    assert vision.embeddings.patch_embedding.weight.dtype == torch.float32
+    assert vision.encoder.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16
+    assert paligemma.model.multi_modal_projector.linear.weight.dtype == torch.bfloat16
+    assert model.time_mlp_in.weight.dtype == model.action_out_proj.weight.dtype == torch.float32
+
+    norm = "paligemma_with_expert.paligemma.model.language_model.layers.0.input_layernorm.weight"
+    params = dict(model.named_parameters())
+    for value in (1.003, 1.007):
+        weights = {key: torch.full_like(params[key], value) for key in (norm, "action_out_proj.bias")}
+        model.load_weights(weights.items(), strict=False)
+        torch.testing.assert_close(params[norm], weights[norm].bfloat16().float(), atol=0, rtol=0)
+        torch.testing.assert_close(params["action_out_proj.bias"], weights["action_out_proj.bias"], atol=0, rtol=0)
+
+    actions, chain, logp = model.sample_actions_with_trace(
+        images=[torch.zeros(1, 3, 224, 224) for _ in range(3)],
+        image_masks=[torch.ones(1, dtype=torch.bool) for _ in range(3)],
+        lang_tokens=torch.ones(1, 2, dtype=torch.long),
+        lang_masks=torch.ones(1, 2, dtype=torch.bool),
+        noise=torch.zeros(1, 4, 8),
+        num_steps=2,
+        sigmas=torch.tensor([0.3, 0.0]),
+        step_noises=torch.ones(2, 1, 4, 8),
+    )
+    assert actions.dtype == chain.dtype == logp.dtype == torch.float32
+    assert torch.isfinite(chain).all() and torch.isfinite(logp).all()
+    torch.testing.assert_close(actions, chain[:, -1], atol=0, rtol=0)
 
 
 @pytest.mark.slow

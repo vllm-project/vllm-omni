@@ -140,6 +140,11 @@ class Pi05AdaRMSNorm(nn.Module):
         return normed.to(dtype), gate.to(dtype)
 
 
+def _cast_vision_embeddings(module, args, output):
+    # SigLIP adds patch and position embeddings in FP32 before the BF16 encoder.
+    return output.bfloat16()
+
+
 def _gated_residual(residual: torch.Tensor, out: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
     if gate is None:
         return residual + out
@@ -157,6 +162,7 @@ def _compute_layer_suffix_only(
     position_ids,
     gemma_expert,
     adarms_cond,
+    gated_residual,
 ):
     """Run one action-expert layer on the suffix with AdaRMS conditioning.
 
@@ -195,12 +201,12 @@ def _compute_layer_suffix_only(
     att = att.transpose(1, 2).reshape(q.shape[0], -1, q.shape[1] * layer.self_attn.head_dim)
 
     att = inference_dtype.match_module_input_dtype(att, layer.self_attn.o_proj)
-    hidden_states = _gated_residual(residual, layer.self_attn.o_proj(att), gate)
+    hidden_states = gated_residual(residual, layer.self_attn.o_proj(att), gate)
 
     residual = hidden_states
     x, gate = layer.post_attention_layernorm(hidden_states, adarms_cond)
     x = inference_dtype.match_module_input_dtype(x, layer.mlp.up_proj)
-    return _gated_residual(residual, layer.mlp(x), gate)
+    return gated_residual(residual, layer.mlp(x), gate)
 
 
 class PaliGemmaWithActionExpertPi05(nn.Module):
@@ -220,6 +226,7 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
         super().__init__()
         self.paligemma, self.gemma_expert = backbone.build_backbones(vlm_config, action_expert_config)
 
+        self.openpi_bf16 = False
         self.adarms_cond_dim = action_expert_config.width
         self._install_adarms_norms(action_expert_config)
 
@@ -284,6 +291,8 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
                 position_ids,
                 gemma_expert=self.gemma_expert,
                 adarms_cond=adarms_cond,
+                # Match RLinf's fused residual: avoid rounding the product before the addition.
+                gated_residual=torch.addcmul if self.openpi_bf16 else _gated_residual,
             )
         hidden_states, _ = expert_lm.norm(hidden_states, adarms_cond)
         return [None, hidden_states], None
@@ -340,6 +349,18 @@ class Pi05ForActionPrediction(nn.Module):
         # π0-only continuous-state path.
         self.time_mlp_in = nn.Linear(self.expert_width, self.expert_width)
         self.time_mlp_out = nn.Linear(self.expert_width, self.expert_width)
+
+    def enable_openpi_bf16(self) -> None:
+        """Adapt the LeRobot mixed layout to RLinf's OpenPI vision and expert numerics."""
+        inner = self.paligemma_with_expert
+        inner.openpi_bf16 = True
+        model = inner.paligemma.model
+        tower = model.vision_tower
+        vision = getattr(tower, "vision_model", tower)
+        vision.embeddings.register_forward_hook(_cast_vision_embeddings)
+        vision.encoder.bfloat16()
+        vision.post_layernorm.bfloat16()
+        model.multi_modal_projector.bfloat16()
 
     # ── Timestep + suffix embedding ──────────────────────────────────
     def embed_timestep(self, timestep: torch.Tensor) -> torch.Tensor:
@@ -465,6 +486,7 @@ class Pi05ForActionPrediction(nn.Module):
             lang_masks,
             paligemma=self.paligemma_with_expert.paligemma,
             expected_num_views=int(self.config.max_cameras),
+            openpi_bf16=self.paligemma_with_expert.openpi_bf16,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
@@ -652,6 +674,14 @@ class Pi05ForActionPrediction(nn.Module):
                 continue
             if mapped in params_dict:
                 param = params_dict[mapped]
+                # OpenPI casts the entire inner model to BF16, then restores
+                # norms and vision embeddings to FP32. Do this for WTE chunks too.
+                if (
+                    mapped.startswith("paligemma_with_expert.")
+                    and param.dtype == torch.float32
+                    and self.paligemma_with_expert.openpi_bf16
+                ):
+                    loaded_weight = loaded_weight.bfloat16()
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded += 1

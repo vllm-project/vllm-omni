@@ -224,6 +224,11 @@ pytest tests/diffusion/lora/test_merged_lora_graph.py -m core_model
 
 ## Policy rollout
 
+`vllm_omni/deploy/pi05.yaml` defaults to mixed BF16. For RLinf OpenPI checkpoints without
+`config.json`, the vision encoder and action expert use BF16, while action projections,
+denoising states and transition log probabilities remain FP32. Set the top-level
+`dtype: float32` for full-precision inference.
+
 On a server running π0.5, check `GET /v1/rl/capabilities` for `raw_batch` (multiple raw observations), `train_trace`,
 `weight_reload`, and the current `weight_version`. Pass the version expected
 by the trainer to `POST /v1/realtime/batch_step`. This JSON example uses
