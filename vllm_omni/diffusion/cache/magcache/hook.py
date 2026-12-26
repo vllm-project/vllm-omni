@@ -22,6 +22,8 @@ Architecture:
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 import torch.nn.functional as F
 from diffusers.hooks._helpers import TransformerBlockMetadata, TransformerBlockRegistry
@@ -50,6 +52,7 @@ class MagCacheHeadHook(ModelHook):
         config: MagCacheConfig,
         strategy: MagCacheStrategy | None = None,
         is_tail: bool = False,
+        cfg_branch_source: weakref.ref[torch.nn.Module] | None = None,
     ):
         super().__init__()
         self.state_manager = state_manager
@@ -57,6 +60,7 @@ class MagCacheHeadHook(ModelHook):
         self._strategy = strategy
         self._metadata = None
         self._is_tail = is_tail
+        self._cfg_branch_source = cfg_branch_source
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
         unwrapped_module = unwrap_module(module)
@@ -91,7 +95,14 @@ class MagCacheHeadHook(ModelHook):
 
     @torch.compiler.disable
     def new_forward(self, module: torch.nn.Module, *args, **kwargs):
-        if self.state_manager._current_context is None:
+        branch = None
+        if self._cfg_branch_source is not None:
+            parent = self._cfg_branch_source()
+            if parent is not None:
+                branch = getattr(parent, "cfg_branch", None)
+        if branch in ("positive", "negative"):
+            self.state_manager.set_context(f"magcache_{branch}")
+        else:
             self.state_manager.set_context("magcache")
 
         if hasattr(self._metadata, "hidden_states_argument_name"):
@@ -556,17 +567,27 @@ def apply_mag_cache_hook(
         logger.warning("MagCache: No transformer blocks found to apply hooks.")
         return
 
+    cfg_branch_source = weakref.ref(module)
+
     if len(remaining_blocks) == 1:
         name, block = remaining_blocks[0]
         logger.info(f"MagCache: Applying Head+Tail Hook to single block '{name}'")
-        _apply_mag_cache_head_hook(block, state_manager, config, strategy, is_tail=True)
+        _apply_mag_cache_head_hook(
+            block, state_manager, config, strategy, is_tail=True, cfg_branch_source=cfg_branch_source
+        )
         return
 
     head_block_name, head_block = remaining_blocks.pop(0)
     tail_block_name, tail_block = remaining_blocks.pop(-1)
 
     logger.info(f"MagCache: Applying Head Hook to {head_block_name}")
-    _apply_mag_cache_head_hook(head_block, state_manager, config, strategy)
+    _apply_mag_cache_head_hook(
+        block=head_block,
+        state_manager=state_manager,
+        config=config,
+        strategy=strategy,
+        cfg_branch_source=cfg_branch_source,
+    )
 
     for name, block in remaining_blocks:
         _apply_mag_cache_block_hook(block, state_manager, config, strategy=strategy)
@@ -581,13 +602,14 @@ def _apply_mag_cache_head_hook(
     config: MagCacheConfig,
     strategy: MagCacheStrategy | None = None,
     is_tail: bool = False,
+    cfg_branch_source: weakref.ref[torch.nn.Module] | None = None,
 ) -> None:
     registry = HookRegistry.check_if_exists_or_initialize(block)
 
     if registry.get_hook(_MAG_CACHE_LEADER_BLOCK_HOOK) is not None:
         registry.remove_hook(_MAG_CACHE_LEADER_BLOCK_HOOK)
 
-    hook = MagCacheHeadHook(state_manager, config, strategy, is_tail=is_tail)
+    hook = MagCacheHeadHook(state_manager, config, strategy, is_tail=is_tail, cfg_branch_source=cfg_branch_source)
     registry.register_hook(_MAG_CACHE_LEADER_BLOCK_HOOK, hook)
 
 

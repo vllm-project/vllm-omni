@@ -116,16 +116,17 @@ def build_wan_scheduler(sample_solver: str, flow_shift: float) -> Any:
 
 
 def refresh_cache_for_denoise_schedule(pipeline: Any, timesteps: torch.Tensor, boundary_timestep: float | None) -> None:
-    """Size an active Cache-DiT context to the schedule forward() resolved for this request.
+    """Size an active cache backend to the schedule forward() resolved for this request.
 
     The model runner refreshes cache state before forward() starts, when the
     request's sample solver, flow shift and boundary are not resolved yet. Call
     this once they are, so each expert's step budget is counted from the exact
     timesteps diffuse() will route to it.
     """
-    refresh = getattr(pipeline, "_cache_dit_refresh_for_schedule", None)
-    if refresh is not None:
-        refresh(pipeline, timesteps, boundary_timestep)
+    for attr in ("_cache_dit_refresh_for_schedule", "_magcache_refresh_for_schedule"):
+        refresh = getattr(pipeline, attr, None)
+        if refresh is not None:
+            refresh(pipeline, timesteps, boundary_timestep)
 
 
 def load_wan_weights_with_optional_gate(model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
