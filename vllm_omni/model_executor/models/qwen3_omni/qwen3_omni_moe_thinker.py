@@ -121,6 +121,8 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_omni.data_entry_keys import OmniPayload
+from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
+from vllm_omni.distributed.ec_transfer.stateless import ExternalEncoderSpec
 from vllm_omni.model_executor.models.common.audio_in_video import check_interleaved_audio_video
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
     Qwen2_5OmniConditionalGenerationMixin,
@@ -1241,6 +1243,18 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
+    external_encoder_spec = ExternalEncoderSpec(
+        model_arch="Qwen3OmniMoeThinkerForConditionalGeneration",
+        model_stage="thinker",
+        weight_prefixes=("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."),
+        cpu_metadata_keys=("image_grid_thw", "video_grid_thw", "audio_feature_lengths"),
+        ipc_tensor_keys=("pixel_values", "pixel_values_videos"),
+        # DeepStack vision embeddings are 4x wider than text hidden_size (8192 * bf16 = 16 KiB/token).
+        ipc_buffer_bytes=64 * 1024 * 1024,
+        default_prefetch_batch_tokens=3584,
+        limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
+    )
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -1252,7 +1266,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         raise ValueError("Only image, video or audio modality is supported")
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
@@ -1263,6 +1277,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.config = thinker_config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
+        self.uses_encoder_engine = uses_external_encoder(vllm_config, encoder_only=encoder_only)
+        self.external_encoder_client = None
 
         # Pre-quantized checkpoints (modelopt NVFP4/FP8/MXFP8) only quantize
         # the Thinker LM (language model). Vision and audio encoder weights
@@ -1298,61 +1314,77 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             visual_quant_config = None
             language_quant_config = None
 
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = Qwen3OmniMoeAudioEncoder(
-                thinker_config.audio_config,
-                quant_config=audio_quant_config,
-                prefix=maybe_prefix(prefix, "audio_tower"),
-            )
+        if self.uses_encoder_engine:
+            self.audio_tower = None
+        else:
+            with self._mark_tower_model(vllm_config, "audio"):
+                self.audio_tower = Qwen3OmniMoeAudioEncoder(
+                    thinker_config.audio_config,
+                    quant_config=audio_quant_config,
+                    prefix=maybe_prefix(prefix, "audio_tower"),
+                )
 
-        self.use_deepstack = hasattr(thinker_config.vision_config, "deepstack_visual_indexes")
+        self.use_deepstack = hasattr(thinker_config.vision_config, "deepstack_visual_indexes") and bool(
+            thinker_config.vision_config.deepstack_visual_indexes
+        )
         self.deepstack_num_level = (
             len(thinker_config.vision_config.deepstack_visual_indexes) if self.use_deepstack else 0
         )
         self.visual_dim = thinker_config.vision_config.out_hidden_size
         self.multiscale_dim = self.visual_dim * self.deepstack_num_level
 
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Qwen3Omni_VisionTransformer(
-                vision_config=thinker_config.vision_config,
-                norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
-                quant_config=visual_quant_config,
-                prefix=maybe_prefix(prefix, "visual"),
-            )
+        if self.uses_encoder_engine:
+            self.visual = None
+        else:
+            with self._mark_tower_model(vllm_config, {"image", "video"}):
+                self.visual = Qwen3Omni_VisionTransformer(
+                    vision_config=thinker_config.vision_config,
+                    norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
+                    quant_config=visual_quant_config,
+                    prefix=maybe_prefix(prefix, "visual"),
+                )
 
-            # register buffer for deepstack
-            if self.use_deepstack:
-                # Create the buffers on the target device explicitly. They are
-                # built inside the `_mark_tower_model` block, which runs under
-                # vLLM's meta-device `no_init_weights` context when the image and
-                # video limits are both 0 (audio-only serving), so a bare
-                # torch.zeros(...) would stay on meta and the first profile_run
-                # fails with "Tensor on device meta is not on the expected device".
-                self.deepstack_input_embeds = [
-                    torch.zeros(
-                        vllm_config.scheduler_config.max_num_batched_tokens,
-                        thinker_config.text_config.hidden_size,
-                        device=vllm_config.device_config.device,
-                    )
-                    for _ in range(self.deepstack_num_level)
-                ]
-                self.deepstack_input_embeds_num_tokens = 0
+            if not encoder_only:
+                self._enable_image_encoder_cudagraph()
 
-        self._enable_image_encoder_cudagraph()
+        # Allocate DeepStack buffers explicitly on target device (kept even when
+        # vision runs in an external encoder or image/video limits are zero).
+        if self.use_deepstack and not encoder_only:
+            self.deepstack_input_embeds = [
+                torch.zeros(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    thinker_config.text_config.hidden_size,
+                    device=vllm_config.device_config.device,
+                )
+                for _ in range(self.deepstack_num_level)
+            ]
+            self.deepstack_input_embeds_num_tokens = 0
 
-        with self._mark_language_model(vllm_config):
-            lm_vllm_config = vllm_config.with_hf_config(
-                thinker_config.text_config,
-                architectures=["Qwen3MoeForCausalLM"],
-            )
-            if language_quant_config is not quant_config:
-                lm_vllm_config = replace(lm_vllm_config, quant_config=language_quant_config)
-            self.language_model = Qwen3MoeLLMForCausalLM(
-                vllm_config=lm_vllm_config,
-                prefix=maybe_prefix(prefix, "language_model"),
-            )
+        if encoder_only:
+            self.language_model = None
+            self.make_empty_intermediate_tensors = None
+        else:
+            with self._mark_language_model(vllm_config):
+                lm_vllm_config = vllm_config.with_hf_config(
+                    thinker_config.text_config,
+                    architectures=["Qwen3MoeForCausalLM"],
+                )
+                if language_quant_config is not quant_config:
+                    lm_vllm_config = replace(lm_vllm_config, quant_config=language_quant_config)
+                self.language_model = Qwen3MoeLLMForCausalLM(
+                    vllm_config=lm_vllm_config,
+                    prefix=maybe_prefix(prefix, "language_model"),
+                )
 
-        self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+            self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+
+    @property
+    def uses_external_encoder(self) -> bool:
+        return self.uses_encoder_engine
+
+    def validate_weight_reload(self) -> None:
+        if self.uses_encoder_engine:
+            raise RuntimeError("Qwen3-Omni with a separate encoder requires a restart to reload weights")
 
     def _get_deepstack_input_embeds(
         self,
@@ -1433,6 +1465,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
+        if self.external_encoder_client is not None:
+            return self.external_encoder_client.embed_multimodal(**kwargs)
         mm_input_by_modality = self._parse_and_validate_multimodal_inputs(**kwargs)
         if not mm_input_by_modality:
             return []
@@ -1487,9 +1521,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         has_vision_embeddings = [
             embeddings.shape[-1] != self.config.text_config.hidden_size for embeddings in multimodal_embeddings
         ]
-        has_deepstack_embeddings = self.visual.deepstack_visual_indexes is not None and any(has_vision_embeddings)
+        has_deepstack_embeddings = self.use_deepstack and self.deepstack_num_level > 0 and any(has_vision_embeddings)
         if has_deepstack_embeddings:
-            multiscale_len = len(self.visual.deepstack_visual_indexes)
+            multiscale_len = self.deepstack_num_level
             multimodal_embeddings_multiscale = []
 
             if is_interleaved:
@@ -1641,6 +1675,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         return self.language_model.compute_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.uses_encoder_engine and self.external_encoder_spec is not None:
+            prefixes = self.external_encoder_spec.weight_prefixes
+            weights = ((name, weight) for name, weight in weights if not name.startswith(prefixes))
         loader = AutoWeightsLoader(self)
         loaded_weights = loader.load_weights(
             weights,

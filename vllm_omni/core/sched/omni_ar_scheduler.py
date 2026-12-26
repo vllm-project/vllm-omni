@@ -57,7 +57,6 @@ from vllm_omni.worker.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
 logger = init_logger(__name__)
 
 _TEXT_INPUT_WAIT_TIMEOUT_SECONDS = 10.0
-_ENCODER_DEFER_SECONDS = 0.040
 
 
 def _segment_generation_of(request: Request) -> int | None:
@@ -194,22 +193,24 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     _dtps: DTPSScheduler | None = None
     _pd_rotator: LocalPDRotator | None = None
-    input_ready: Callable[[str, dict[str, Any]], bool] | None = None
+    request_input_ready: Callable[[Request], bool] | None = None
+    input_defer_seconds: float = 0.0
     flush_encoder_inputs: Callable[[], None] | None = None
 
     def _encoder_input_ready_for_admission(self, request: Request) -> bool:
         """Return False while a local encoder is still preparing *request* within its deferral bound."""
-        if self.input_ready is None or request.status != RequestStatus.WAITING:
+        if self.request_input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        if not (math.isfinite(self.input_defer_seconds) and self.input_defer_seconds > 0):
             return True
         generation = getattr(request, "_omni_segment_generation", 0)
         wait = getattr(request, "_omni_encoder_wait", None)
         if wait is not None and wait[0] == generation and time.monotonic() >= wait[1]:
             return True
-        buffer = getattr(request, "model_intermediate_buffer", None)
-        if not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer):
+        if self.request_input_ready(request):
             return True
         if wait is None or wait[0] != generation:
-            request._omni_encoder_wait = (generation, time.monotonic() + _ENCODER_DEFER_SECONDS)
+            request._omni_encoder_wait = (generation, time.monotonic() + self.input_defer_seconds)
         logger.info_once("PD deferred a pending encoder input while scheduling other requests")
         return False
 
@@ -217,26 +218,30 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Let other rows run while a local encoder prepares an accepted streaming update."""
         if not super()._handle_blocked_waiting_request(request):
             return False
-        if self.input_ready is None or request.status != RequestStatus.WAITING:
+        if self.request_input_ready is None or request.status != RequestStatus.WAITING:
             return True
-        if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
+        if self._pd_rotator is not None and request.request_id in self._pd_rotator.deferred_inputs:
+            return False
+        has_runnable = any(
+            getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running
+        )
+        if not has_runnable and not (self._pd_rotator is not None and self._pd_rotator.has_held_running):
             return True
         return self._encoder_input_ready_for_admission(request)
+
+    def _cache_on_output(self, request: Request) -> bool:
+        return request.num_output_placeholders > 0 or self.num_spec_tokens > 0
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
         status_before_update = request.status
-        has_output_placeholders = request.num_output_placeholders > 0
+        cache_on_output = self._cache_on_output(request)
         new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
         # vLLM 0.33 moved this publication into update_from_output, which
         # Omni overrides. Keep both the plain-decode and general paths on
         # the upstream frontier: materialized KV only, never in-flight KV.
-        if (
-            not is_stale
-            and status_before_update == RequestStatus.RUNNING
-            and (has_output_placeholders or self.num_spec_tokens > 0)
-        ):
+        if not is_stale and status_before_update == RequestStatus.RUNNING and cache_on_output:
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens - request.num_in_flight_tokens)
         return new_token_ids, stopped
 
@@ -261,6 +266,49 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     _window_policy: SchedulerWindowPolicy | None = None
     _preemption_reserve: PreemptionReserve | None = None
+    _defer_encoder_prefix_cache = False
+
+    def _install_encoder_prefix_cache_guard(self) -> None:
+        """Keep external MM prefills private until the worker confirms their embeddings."""
+        if not self.kv_cache_manager.enable_caching:
+            return
+        from vllm_omni.distributed.ec_transfer.client import parse_external_encoder_settings
+
+        config, endpoints = parse_external_encoder_settings(self.vllm_config)
+        if config is None and not endpoints:
+            return
+        self._defer_encoder_prefix_cache = True
+        allocate = self.kv_cache_manager.allocate_slots
+
+        def allocate_slots(
+            request: Request,
+            num_new_tokens: int,
+            num_new_computed_tokens: int = 0,
+            new_computed_blocks: Any = None,
+            num_lookahead_tokens: int = 0,
+            num_external_computed_tokens: int = 0,
+            delay_cache_blocks: bool = False,
+            *args: Any,
+            **kwargs: Any,
+        ):
+            if (
+                request.has_encoder_inputs
+                and request.num_computed_tokens - request.num_in_flight_tokens < request.num_prompt_tokens
+            ):
+                delay_cache_blocks = True
+            return allocate(
+                request,
+                num_new_tokens,
+                num_new_computed_tokens,
+                new_computed_blocks,
+                num_lookahead_tokens,
+                num_external_computed_tokens,
+                delay_cache_blocks,
+                *args,
+                **kwargs,
+            )
+
+        self.kv_cache_manager.allocate_slots = allocate_slots  # type: ignore[method-assign]
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -324,6 +372,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # _emit_kv_wait_output for the engine-core → orchestrator carry.
         self._kv_wait_start_ts: dict[str, float] = {}
         self._init_omni_io_scheduling_state()
+        self._install_encoder_prefix_cache_guard()
         if self.recompute_preemption_fails:
             self._preemption_reserve = install_preemption_reserve(self)
         install_decode_allocate_fast_path(self.kv_cache_manager)
@@ -2036,6 +2085,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:
+                if (
+                    self._defer_encoder_prefix_cache
+                    and not output_is_stale
+                    and request.status == RequestStatus.RUNNING
+                    and not (generated_token_ids and self._cache_on_output(request))
+                ):
+                    confirmed = request.num_computed_tokens - request.num_in_flight_tokens
+                    if 0 < confirmed <= request.num_prompt_tokens:
+                        self.kv_cache_manager.cache_blocks(request, confirmed)
                 self._free_encoder_inputs(request)
 
             stopped = sampling_validation_failed

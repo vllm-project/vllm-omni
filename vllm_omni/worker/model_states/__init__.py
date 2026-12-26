@@ -28,6 +28,10 @@ def _omni_state_for(vllm_config, model, encoder_cache, device):
         from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
 
         return NPUOmniModelState(vllm_config, model, encoder_cache, device)
+    if getattr(model, "uses_external_encoder", False):
+        from vllm_omni.worker.model_states.external_encoder import ExternalEncoderModelState
+
+        return ExternalEncoderModelState(vllm_config, model, encoder_cache, device)
     from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     return OmniModelState(vllm_config, model, encoder_cache, device)

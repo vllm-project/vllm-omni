@@ -426,6 +426,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 self.early_input_prefetch = helper.prefetch_vision_cpu
             if external_encoder and getattr(helper, "pipelines_audio", False) is True:
                 self.input_ready = helper.input_ready
+                self.input_defer_seconds = helper.input_defer_seconds
                 self.flush_encoder_inputs = helper.flush_encoder_inputs
 
     @property
@@ -1035,9 +1036,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         }
 
     def _create_encoder_model_state(self, vllm_config, encoder_cache, device):
-        from .duplex.encoder_model_state import MiniCPMOEncoderModelState
+        from vllm_omni.worker.model_states.external_encoder import ExternalEncoderModelState
 
-        return MiniCPMOEncoderModelState(vllm_config, self, encoder_cache, device)
+        return ExternalEncoderModelState(vllm_config, self, encoder_cache, device)
 
     def close(self) -> None:
         """Release the encoder before the runner tears down its device."""

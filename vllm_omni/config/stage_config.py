@@ -20,6 +20,12 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction
+from vllm_omni.config.external_encoder import (
+    ExternalEncoderConfig,
+    merge_external_encoder_dicts,
+    parse_external_encoder_config,
+    resolve_external_encoder_additional_config,
+)
 from vllm_omni.config.live_session import LiveSessionConfig, LiveSessionDeployConfig
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig, parse_weight_sharing
@@ -747,6 +753,9 @@ class StageDeployConfig:
     # AR-stage DiT-load-aware scheduling: when True, the AR scheduler
     # reorders its waiting queue by task type + downstream DiT load.
     dit_load_aware: bool | None = None
+    # Independent external encoder (E-PD) configuration; lowered into Stage
+    # additional_config when ``enabled: true``.
+    external_encoder: ExternalEncoderConfig | None = None
     # Hybrid-mamba stages (e.g. the NemotronVoiceChat thinker's NemotronH
     # backbone) pin the SSM state dtype; projected onto vLLM CacheConfig.
     mamba_ssm_cache_dtype: str | None = None
@@ -872,6 +881,7 @@ class StageDeployConfig:
 
     def __post_init__(self) -> None:
         _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
+        self.external_encoder = parse_external_encoder_config(self.external_encoder)
         _normalize_stage_engine_fields(self)
 
 
@@ -1123,6 +1133,7 @@ _STAGE_RESERVED_KEYS = frozenset(
         "engine_args",
         "runtime",
         "dit_load_aware",
+        "external_encoder",
     }
 )
 
@@ -1206,6 +1217,12 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
 
     kwargs["async_chunk"] = stage_data.get("async_chunk")
     kwargs["dit_load_aware"] = stage_data.get("dit_load_aware")
+    external_encoder = stage_data.get("external_encoder")
+    if "external_encoder" in flat_args:
+        nested_ext = flat_args.pop("external_encoder")
+        if external_encoder is None:
+            external_encoder = nested_ext
+    kwargs["external_encoder"] = parse_external_encoder_config(external_encoder)
     kwargs["output_connectors"] = stage_data.get("output_connectors")
     kwargs["input_connectors"] = stage_data.get("input_connectors")
     kwargs["default_sampling_params"] = stage_data.get("default_sampling_params")
@@ -1238,7 +1255,10 @@ def _merge_config_fields(base: dict, overlay: dict, *, deep_merge_keys: frozense
 
 def _deep_merge_stage(base: dict, overlay: dict) -> dict:
     """Deep-merge ``_DEEP_MERGE_KEYS`` so thin overlays don't drop base keys."""
-    return _merge_config_fields(base, overlay, deep_merge_keys=_DEEP_MERGE_KEYS)
+    merged = _merge_config_fields(base, overlay, deep_merge_keys=_DEEP_MERGE_KEYS)
+    if "external_encoder" in base and "external_encoder" in overlay:
+        merged["external_encoder"] = merge_external_encoder_dicts(base["external_encoder"], overlay["external_encoder"])
+    return merged
 
 
 def _merge_platform_stage(base: dict, overlay: dict) -> dict:
@@ -1711,6 +1731,11 @@ def _apply_platform_overrides(
                 base.engine_extras.pop(key, None)
         for key, val in po.overrides.items():
             if hasattr(base, key):
+                if key == "external_encoder":
+                    base.external_encoder = parse_external_encoder_config(
+                        merge_external_encoder_dicts(base.external_encoder, val)
+                    )
+                    continue
                 # Deep-merge dict-valued fields listed in _DEEP_MERGE_KEYS so
                 # platform overlays don't silently clobber sibling keys (e.g.
                 # setting default_sampling_params={max_tokens: 2048} must not
@@ -1928,6 +1953,17 @@ def _build_engine_args(
                 continue
             engine_args[k] = v
         engine_args.update(ds.engine_extras)
+        if ds.external_encoder is not None:
+            had_additional = "additional_config" in engine_args and engine_args["additional_config"] is not None
+            resolved_additional = resolve_external_encoder_additional_config(
+                engine_args.get("additional_config"),
+                base_external_encoder=ds.external_encoder,
+                stage_id=ps.stage_id,
+                is_diffusion=ps.execution_type == StageExecutionType.DIFFUSION,
+                had_additional_config=had_additional,
+            )
+            if resolved_additional is not None:
+                engine_args["additional_config"] = resolved_additional
     if engine_args.get("worker_cls") in (None, "auto") and (worker_cls := ps.default_worker_cls()):
         engine_args["worker_cls"] = worker_cls
     add_live_session_logits_processor(engine_args, ps.stage_id, pipeline, deploy)
@@ -2166,7 +2202,17 @@ def merge_pipeline_deploy(
         stage_type, worker_type = _resolve_execution_mode(ps.execution_type)
         stage_async_chunk = resolve_stage_async_chunk(deploy, ds)
         input_proc, next_stage_proc = _select_processor_funcs(ps, stage_async_chunk)
+        raw_additional = (
+            ds.engine_extras.get("additional_config") if ds is not None and isinstance(ds.engine_extras, dict) else None
+        )
+        raw_additional_keys = frozenset(raw_additional) if isinstance(raw_additional, Mapping) else frozenset()
         engine_args = _build_engine_args(ps, ds, pipeline, deploy, next_stage_proc)
+        resolved_additional = engine_args.get("additional_config")
+        injected_ext_keys = (
+            frozenset(resolved_additional) - raw_additional_keys
+            if ds is not None and ds.external_encoder is not None and isinstance(resolved_additional, Mapping)
+            else frozenset()
+        )
         # Downstream stages may share a multimodal wrapper class without owning
         # an encoder. Do not make vLLM profile dummy multimodal inputs for them.
         if not ps.requires_multimodal_data:
@@ -2211,6 +2257,9 @@ def merge_pipeline_deploy(
                 yaml_engine_args=engine_args,
                 yaml_runtime=runtime,
                 yaml_extras=extras,
+                yaml_external_encoder=ds.external_encoder if ds is not None else None,
+                _yaml_external_encoder_injected_keys=injected_ext_keys,
+                _yaml_had_additional_config=raw_additional is not None,
             )
         )
     return result
@@ -2241,6 +2290,9 @@ class StageConfig:
     yaml_runtime: dict[str, Any] = field(default_factory=dict)
     yaml_extras: dict[str, Any] = field(default_factory=dict)
     runtime_overrides: dict[str, Any] = field(default_factory=dict)
+    yaml_external_encoder: ExternalEncoderConfig | None = None
+    _yaml_external_encoder_injected_keys: frozenset[str] = field(default_factory=frozenset, repr=False)
+    _yaml_had_additional_config: bool = field(default=True, repr=False)
 
     def to_omegaconf(self) -> Any:
         """TODO(@lishunyang12): remove once engine consumes ResolvedStageConfig directly."""
@@ -2248,6 +2300,23 @@ class StageConfig:
         engine_args: dict[str, Any] = dict(self.yaml_engine_args)
         runtime_overrides = dict(self.runtime_overrides)
         validate_stage_runner_overrides(self.stage_id, runtime_overrides)
+        has_ext_override = "external_encoder" in runtime_overrides
+        ext_override = runtime_overrides.pop("external_encoder", None) if has_ext_override else None
+        explicit_additional_override = (
+            runtime_overrides.get("additional_config")
+            if isinstance(runtime_overrides.get("additional_config"), Mapping)
+            else None
+        )
+        if (self.yaml_external_encoder is not None or has_ext_override) and self._yaml_external_encoder_injected_keys:
+            existing_additional = engine_args.get("additional_config")
+            if isinstance(existing_additional, Mapping):
+                stripped = {
+                    k: v for k, v in existing_additional.items() if k not in self._yaml_external_encoder_injected_keys
+                }
+                if stripped or self._yaml_had_additional_config:
+                    engine_args["additional_config"] = stripped
+                else:
+                    engine_args.pop("additional_config", None)
 
         # Overlay topology-level fields
         engine_args["model_stage"] = self.model_stage
@@ -2291,6 +2360,22 @@ class StageConfig:
                 engine_args[key] = _get_recursively_merged_dict(existing, value)
             else:
                 engine_args[key] = value
+
+        if self.yaml_external_encoder is not None or has_ext_override:
+            resolved_additional = resolve_external_encoder_additional_config(
+                engine_args.get("additional_config"),
+                base_external_encoder=self.yaml_external_encoder,
+                override_external_encoder=ext_override,
+                has_override=has_ext_override,
+                stage_id=self.stage_id,
+                is_diffusion=StageType(self.stage_type) == StageType.DIFFUSION,
+                explicit_additional_override=explicit_additional_override,
+                had_additional_config=self._yaml_had_additional_config,
+            )
+            if resolved_additional is not None:
+                engine_args["additional_config"] = resolved_additional
+            else:
+                engine_args.pop("additional_config", None)
 
         # Terminal-stage ownership comes from topology, not engine overrides.
         engine_args["final_output"] = self.final_output

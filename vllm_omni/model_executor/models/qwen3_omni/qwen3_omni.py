@@ -238,6 +238,16 @@ class Qwen3OmniMoeForConditionalGeneration(
     # identical seeded Talker requests diverge with batch order or scheduling.
     get_mtp_seed = staticmethod(get_qwen3_omni_mtp_seed)
 
+    @classmethod
+    def get_external_encoder_spec(cls, model_stage: str | None = None):
+        if model_stage in (None, "thinker"):
+            return Qwen3OmniMoeThinkerForConditionalGeneration.external_encoder_spec
+        return None
+
+    @property
+    def uses_external_encoder(self) -> bool:
+        return self.model_stage == "thinker" and getattr(self.thinker, "uses_encoder_engine", False)
+
     def create_omni_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> OmniModelState:
@@ -247,6 +257,10 @@ class Qwen3OmniMoeForConditionalGeneration(
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
 
             return NPUQwen3OmniModelState(vllm_config, self, encoder_cache, device)
+        if self.uses_external_encoder:
+            from vllm_omni.worker.model_states.external_encoder import ExternalEncoderModelState
+
+            return ExternalEncoderModelState(vllm_config, self, encoder_cache, device)
         return OmniModelState(vllm_config, self, encoder_cache, device)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

@@ -53,6 +53,18 @@ stages:
     # cache to stay off.
     enable_prefix_caching: true
     devices: "0"
+    # External encoder (E-PD) configuration (CUDA only). Disabled by default so
+    # vision and audio towers stay inside Stage 0. Set enabled: true to launch a
+    # managed colocated encoder (budget GPU memory for both processes), or set
+    # enabled: true with endpoints: [...] to connect to external encoder server(s).
+    external_encoder:
+      enabled: false
+      config:
+        gpu_memory_utilization: 0.08
+      prefetch: true
+      prefetch_batch_tokens: 3584
+      defer_seconds: 0.08
+      rpc_timeout_s: 10.0
     default_sampling_params:
       temperature: 0.0
       max_tokens: 2048

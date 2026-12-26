@@ -403,9 +403,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Every owner must release its resources even if an earlier drain fails.
         try:
             state = getattr(self, "model_state", None)
-            close = getattr(state, "close_first_audio_sender", None)
-            if close is not None:
-                close()
+            try:
+                close = getattr(state, "close_first_audio_sender", None)
+                if close is not None:
+                    close()
+            finally:
+                close_state = getattr(state, "close", None)
+                if callable(close_state):
+                    close_state()
         finally:
             try:
                 worker = getattr(self, "_native_output_materializer", None)
@@ -595,6 +600,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 "A weight-sharing load was already attempted; "
                 "weight updates require full sharing-group teardown and worker recreation."
             )
+        if getattr(getattr(self, "model_state", None), "external_encoder_client", None) is not None:
+            raise RuntimeError("A model with a separate encoder requires a restart to reload weights")
         if weights_iterator is not None and not is_checkpoint_format:
             retired = getattr(self.model, "retired_weight_names", None)
             if retired:

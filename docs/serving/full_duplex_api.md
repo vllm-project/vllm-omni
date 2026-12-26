@@ -178,6 +178,49 @@ camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech inpu
 See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
 for the deployment commands and client events.
 
+## Run a separate Qwen3-Omni encoder
+
+On CUDA, the Qwen3-Omni Thinker can send stateless media to a separate
+encoder process. This example uses GPU 0 for the encoder and GPUs 1 and 2
+for the duplex service. Run both commands on the same host as the same
+user, with the same checkpoint, revision and dtype.
+
+In the first terminal, create a private directory for the Unix socket and
+start the encoder.
+
+```bash
+mkdir -m 700 /tmp/qwen3-e
+CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.distributed.ec_transfer.server \
+  --model Qwen/Qwen3-Omni-30B-A3B-Instruct --model-stage thinker \
+  --trust-remote-code --dtype bfloat16 --socket-path /tmp/qwen3-e/encoder.sock
+```
+
+Once the socket exists, start the duplex service in a second terminal with
+Stage 0's `external_encoder` enabled (either in a deployment YAML overlay or
+via `--stage-overrides`):
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --trust-remote-code --dtype bfloat16 --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml \
+  --stage-overrides '{"0":{"external_encoder":{"enabled":true,"endpoints":["/tmp/qwen3-e/encoder.sock"]}}}'
+```
+
+Both `qwen3_omni_moe.yaml` and `qwen3_omni_duplex.yaml` declare Stage 0
+`external_encoder` with `enabled: false` by default and preset tuning
+(`config.gpu_memory_utilization: 0.08`, `prefetch: true`,
+`prefetch_batch_tokens: 3584`, `defer_seconds: 0.08`, `rpc_timeout_s: 10.0`).
+To launch a managed colocated encoder on the single-rank Thinker's GPU instead,
+flip `external_encoder.enabled` to `true` (keeping `endpoints` unset) and budget
+GPU memory for both processes. Setting `endpoints` in an overlay or override
+replaces the inherited managed `config`. Set `prefetch: false` in Stage 0's
+`external_encoder` to run encoding synchronously. With prefetch enabled,
+`prefetch_batch_tokens` limits each background encoder batch to 3584 embedding
+rows by default for Qwen3-Omni; an individual input above this limit runs
+synchronously. Direct Stage 0 `additional_config` keys
+(`duplex_encoder_config`, `duplex_encoder_endpoints`, `duplex_encoder_prefetch`,
+`duplex_encoder_prefetch_batch_tokens`, `duplex_encoder_defer_seconds`,
+`duplex_encoder_rpc_timeout_s`) remain supported for compatibility.
+
 ## MiniCPM-o Quick Start
 
 Start the duplex deployment:
@@ -194,28 +237,55 @@ All encoder modes use the standard `minicpmo_4_5.yaml`.
 ### Run MiniCPM-o E and PD on one GPU
 
 By default, `minicpmo_4_5.yaml` keeps both audio and vision towers inside the
-Thinker, with managed encoder separation (`duplex_encoder_config`), early CPU
-frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and local P/D
-rotation (`minicpmo_duplex_split_prefill_decode`) all disabled by default.
+Thinker: Stage 0 sets `external_encoder.enabled: false` (alongside the preset
+managed encoder options) and CUDA `additional_config_defaults` sets
+`minicpmo_duplex_early_cpu_preprocessing: false` and
+`minicpmo_duplex_split_prefill_decode: false`.
 
 To opt in to a managed audio/vision encoder (E) alongside the Thinker (PD) on
 one CUDA GPU (and optionally enable early CPU frame preparation and local P/D
-rotation), set Stage 0 `additional_config` via `--stage-overrides` or a
-deployment overlay:
+rotation), flip those flags in a deployment overlay or via `--stage-overrides`:
+
+```yaml
+base_config: minicpmo_4_5.yaml
+stages:
+  - stage_id: 0
+    external_encoder:
+      enabled: true
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+      minicpmo_duplex_split_prefill_decode: true
+```
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15},"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
+  --stage-overrides '{"0":{"external_encoder":{"enabled":true},"additional_config":{"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
 ```
 
-Each setting can be enabled independently. Explicit `duplex_encoder_endpoints`
-selects external encoders instead of a managed one. Leave
-`duplex_encoder_config` unset (or set it to `null`) to keep both towers inside
-the Thinker.
+Each setting can be enabled independently. Turning on `external_encoder.enabled`
+uses the preset `config` declared in `minicpmo_4_5.yaml` (`max_num_seqs: 1`,
+`max_num_batched_tokens: 16384`, `gpu_memory_utilization: 0.15`,
+`rpc_timeout_s: 10.0`). Setting `external_encoder.endpoints` replaces the
+inherited managed `config` and selects external encoders instead. Keep
+`external_encoder.enabled: false` (or `external_encoder: null`) to keep both
+towers inside the Thinker. Direct `additional_config` keys
+(`duplex_encoder_config`, `duplex_encoder_endpoints`,
+`duplex_encoder_rpc_timeout_s`) remain accepted for backward compatibility.
 
-An explicit `"duplex_encoder_config": {}` selects the underlying E engine
-defaults shown below. A partial object also uses these values for omitted keys.
+The managed child inherits Stage 0's packed vision, fused layer, vision
+batch size, resampler limit, audio batching and tower attention settings.
+An explicit engine attention setting takes precedence for vision. Packed
+vision defaults to enabled when unset. The managed encoder also inherits
+Stage 0's `enforce_eager`, vision and audio CUDA graph settings, and session
+capacity for sizing streaming audio graph batches. Set `enforce_eager: true`
+on Stage 0 to disable graph capture in the managed encoder. Separately
+launched encoder engines keep their eager default.
+
+An explicit `external_encoder: {enabled: true, config: {}}` (or legacy
+`"duplex_encoder_config": {}`) selects the underlying E engine defaults shown
+below. A partial object in a fresh config also uses these values for omitted
+keys.
 
 | Encoder option | Default | Effect |
 | --- | --- | --- |
@@ -263,7 +333,7 @@ terminal with the standard deployment file.
 ```bash
 CUDA_VISIBLE_DEVICES=1 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
+  --stage-overrides '{"0":{"external_encoder":{"enabled":true,"endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
 ```
 
 E uses one CUDA GPU per process. Set its `--max-num-seqs`,
@@ -280,8 +350,9 @@ failed connection loses its audio history, while sessions owned by other
 healthy replicas keep their history.
 
 For either encoder deployment, Stage 0 waits up to 10 seconds per online
-encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
-`additional_config` to a positive number of seconds. Increase it for slow
+encoder RPC by default. Set `external_encoder.rpc_timeout_s` (or legacy
+`additional_config.duplex_encoder_rpc_timeout_s`) to a positive number of
+seconds. Increase it for slow
 encoders or large media batches. A stalled replica can delay other rows
 until the timeout. Stateless work can then try another replica. Audio is
 never replayed after a timeout. The managed encoder has a separate

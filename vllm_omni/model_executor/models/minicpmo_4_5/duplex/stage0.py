@@ -24,6 +24,7 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -141,10 +142,6 @@ def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
             _MINICPMO45_FRAME_POOLS[key] = pool
     return pool
-
-
-class EncoderRequestError(RuntimeError):
-    """The encoder failed a batch but can still serve other sessions."""
 
 
 class _UnrecoverableWindowError(RuntimeError):
@@ -1017,6 +1014,17 @@ class MiniCPMO45Stage0DuplexRuntime:
                     processor=processor,
                 )
                 state.audio_encoder_chunk_idx += 1
+            if state.window_enabled and getattr(self.thinker, "uses_encoder_engine", False):
+                from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
+
+                try:
+                    if audio_embeds is not None:
+                        audio_embeds = detach_shared_storage(audio_embeds)
+                    if frame_blocks:
+                        frame_blocks = [[detach_shared_storage(block) for block in frame] for frame in frame_blocks]
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return encoder_failure()
             if state.audio_chunk_idx > 0:
                 # Official duplex closes every unit (finalize_unit feeds the
                 # sampled terminator + </unit>) before the next <unit> opens.

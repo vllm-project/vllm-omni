@@ -778,6 +778,17 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+def test_ec_transfer_transport_selects_minicpmo_duplex_ready_job() -> None:
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(
+        doc,
+        ["vllm_omni/distributed/ec_transfer/transport.py"],
+        pipeline_path=CUDA_READY_YAML,
+    )
+    selected = {step.get("label") for step in _leaf_steps(filtered["steps"])}
+    assert "Omni · MiniCPM-o 4.5 Duplex E2E Test" in selected
+
+
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
         "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",

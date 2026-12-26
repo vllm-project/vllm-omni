@@ -51,24 +51,41 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 ### MiniCPM-o encoder placement
 
 By default, both audio and vision towers run inside the Thinker with Stage 0's
-configured encoder graphs. Managed encoder separation (`duplex_encoder_config`),
-early CPU frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and
-local P/D rotation (`minicpmo_duplex_split_prefill_decode`) are all opt-in via
-Stage 0 `additional_config` and disabled by default.
+configured encoder graphs. In `minicpmo_4_5.yaml`, Stage 0 declares
+`external_encoder.enabled: false` (with preset managed encoder options) and
+CUDA `additional_config_defaults` declares
+`minicpmo_duplex_early_cpu_preprocessing: false` and
+`minicpmo_duplex_split_prefill_decode: false`. Flipping those YAML switches
+(or overriding them via `--stage-overrides` / legacy `additional_config` keys)
+opts in independently.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
 #### Independent encoder engines
 
-Stage 0 supports two ways to place a native encoder engine on a CUDA host.
+Stage 0 exposes a first-class `external_encoder` deploy YAML block
+(`ExternalEncoderConfig` in `vllm_omni/config/external_encoder.py`) that stays
+inactive when `enabled: false` and lowers into Stage 0 `additional_config`
+(`duplex_encoder_config`, `duplex_encoder_endpoints`,
+`duplex_encoder_rpc_timeout_s`, `duplex_encoder_prefetch`,
+`duplex_encoder_prefetch_batch_tokens`, `duplex_encoder_defer_seconds`) when
+`enabled: true`. Direct `additional_config` keys remain accepted for
+compatibility. Stage 0 supports two ways to place a native encoder engine on a
+CUDA host.
 
 - [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
-  sets `additional_config.duplex_encoder_config` to an object. The single-rank
+  sets `external_encoder.enabled: true` with `external_encoder.config` (or
+  legacy `additional_config.duplex_encoder_config`). The single-rank
   Thinker launches one E process on its own GPU, passes the checkpoint and
-  dtype, then verifies the device UUID. E returns its private socket path
+  dtype, then verifies the device UUID. For MiniCPM-o, managed E inherits
+  Stage 0's `enforce_eager` and audio and vision CUDA graph settings (generic
+  stateless encoders stay eager). Streaming audio graph batch
+  sizes default to the session capacity because one encoder request can
+  contain audio from several sessions. E returns its private socket path
   over a control socket. Closing the control connection stops E and removes
-  its temporary EC directory. An empty object selects the E defaults.
-- `additional_config.duplex_encoder_endpoints` lists one or more separately
+  its temporary EC directory. An empty `config: {}` selects the E defaults.
+- `external_encoder.endpoints` (or legacy
+  `additional_config.duplex_encoder_endpoints`) lists one or more separately
   launched encoder engines. The operator owns their lifetime.
 
 When vLLM resolves a Hugging Face revision, the Thinker launches its managed
@@ -76,6 +93,15 @@ encoder with that commit hash. During the socket handshake, both managed and
 external encoders must match the Thinker's model, revision and dtype. The
 revision check uses the resolved commit when available, so a moving branch
 cannot silently pair different checkpoints.
+
+The internal `distributed/ec_transfer` package (peer to `distributed/kv_transfer`
+and `distributed/omni_connectors`) owns the ordered socket and tensor transport,
+managed process lifetime, TP rank-0 broadcast and error sanitization, multi-replica
+routing/failover, Unix-socket server (`EncoderServer` / `serve_encoder_engine`),
+`EncoderIPCConnector`, and V1 request loop. The model supplies its child
+entry point, tower options, handshake capabilities, optional per-connection payload
+scoping, tensor layout, row estimates, session history checks, and batching policy.
+The shared transport treats the operation and model metadata as opaque.
 
 Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
@@ -96,17 +122,65 @@ startup. A timed-out or broken socket invalidates only its own connection.
 Stateless work can try another replica. An interrupted audio batch fails without replay because
 the encoder may already have advanced its cache. New requests reconnect
 to the same configured endpoint. They cannot recover the lost history.
+The client admits only continuations whose first chunk succeeded on that
+connection. It reports lost histories per row before sending a foreground
+or prefetched batch. A stale row keeps its lost-history error even if
+the RPC for the remaining sessions fails.
 E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
 
-Ordinary multimodal chat requests can share a duplex Thinker. Each chat
-multimodal batch reserves E's full token budget so it runs alone in an encoder
-step while duplex media waits for the next step. When E
-explicitly rejects a stateless batch, the worker retries each request
-separately. Transport failures skip that retry. The worker reports errors
-for the rows that need missing media,
-including requests sharing a cache key. Other rows retain their embeddings.
+The [Qwen3-Omni stateless encoder](../serving/full_duplex_api.md#run-a-separate-qwen3-omni-encoder)
+groups inputs by modality and charges each item for its embedding rows. For
+interleaved audio and video, each modality counts only its own positions.
+Calls without a known row count, including profiling, run alone. When
+other work is submitted in the same batch, they reserve the full token
+budget. The server drains earlier requests before submitting an uncounted
+request and waits for it to finish before admitting more work. This keeps
+it isolated even when vLLM increases the encoder compute budget to fit a
+large media item. A sole request needs only one placeholder token. Each
+producer request has a unique key. E drops its local tensor after publishing
+the result or handling a failure, so the placeholder count does not control
+how long the tensor stays resident. Completed work releases its input
+payload before the connection waits for the next message.
+
+The generic producer splits a batched 3D tensor into one 2D
+view per item. The transport always presents a 2D tensor to vLLM and
+preserves each item's original shape for validation on the worker.
+The worker checks the item count, rank and expected embedding rows before
+publishing each RPC. A later timeout leaves earlier successful RPCs usable,
+even when different fields split a single modality into multiple RPCs.
+
+The prefetcher skips resident encoder cache keys and shared memory handles
+that the worker has yet to resolve. It shares a pending result only when
+the identifier, modality and embedding count match.
+Queued, running and completed unclaimed features share a token budget equal
+to the scheduler's `encoder_cache_size`, with a separate limit of 512 entries.
+A feature larger than `duplex_encoder_prefetch_batch_tokens` bypasses prefetch
+without evicting other entries. The worker encodes it synchronously, as it
+does for features that cannot fit after eviction.
+Finishing or aborting the last request immediately removes its unclaimed
+features from lookup. A running RPC keeps its reservation until it returns,
+including when it fails. The engine prefers model hooks for request
+prefetch, readiness and completion. It uses the corresponding prefetcher
+method for each missing hook. With prefetch disabled, the generic client
+installs no readiness hook on the scheduler.
+Because the items in one RPC can share a packed tensor, the prefetcher
+keeps the full RPC charge until it releases or transfers the last item.
+A claimed feature stays visible until its result enters the cache. Eviction
+and reset make the key eligible for prefetch again.
+
+Ordinary multimodal chat requests can share a duplex Thinker. MiniCPM-o
+reserves E's full token budget for each chat batch and drains earlier duplex
+work before running that batch alone. The worker caches each
+successful RPC separately, so a timeout on a later modality leaves earlier
+embeddings available. When E explicitly rejects a stateless batch, the
+worker splits only that RPC, first by request and then by feature. A
+rejected singleton is not sent again. Later groups retain their original
+batching. Split failures follow the media
+identifier, including shared cache references. A transport failure stops
+further retries. The worker reports errors for the rows that need missing
+media, including requests sharing a cache key. Other rows retain their embeddings.
 A later request can supply fresh inputs for an unpopulated cache entry.
 The worker pauses recovery scans when no active request references a failed
 entry and forgets it when the scheduler evicts the entry or resets its cache.
@@ -122,7 +196,9 @@ boundaries. This happens before the Thinker's duplex prefill because it builds
 the language input from the returned embeddings. See the
 [launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
 
-The managed encoder uses `MiniCPMOIPCConnector` by default. Stage 0 owns
+The managed encoder uses `EncoderIPCConnector` by default, publishing
+same-GPU batches to the CUDA IPC slot and falling back to host
+`ECExampleConnector` storage for oversized or non-IPC transfers. Stage 0 owns
 separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the
@@ -134,7 +210,8 @@ while other requests run. The update retains its place in vLLM's waiting
 queue and its KV ownership. At each admission attempt PD checks for completed
 work; when [local P/D phase rotation](#local-pd-phase-rotation) is also
 enabled, deferred updates stay out of prefill rotation so decode steps keep
-running instead of taking an empty step. After 40 ms from the segment's first
+running instead of taking an empty step. Holding decode for a ready follower
+preserves the earlier deferral through admission. After 40 ms from the segment's first
 deferral, or whenever PD has no runnable active work, prefill joins any
 unfinished work directly. This bounds deliberate deferral at scheduling
 opportunities. Consumers wait on CUDA events on their own stream.
@@ -155,7 +232,9 @@ back into separate EC entries. Audio entries sharing a session are kept apart.
 Only stateless vision can fall back to individual calls after a batch failure.
 
 Prefill checks the session, epoch, sequence and PCM before consuming the
-embedding on its own stream. An ambiguous audio failure ends the request
+embedding on its own stream. Replay windows detach media views that would
+otherwise retain a larger packed allocation shared with other sessions.
+An ambiguous audio failure ends the request
 without replay. A failed vision result also ends the request if pipelined
 audio has already advanced the streaming state. Cancellation skips queued
 audio and schedules cache release behind in-flight audio on the same worker,

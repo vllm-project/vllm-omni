@@ -14,6 +14,7 @@ import contextlib
 import math
 import os
 import signal
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import msgspec
@@ -39,6 +40,7 @@ from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_init_utils import (
+    adapt_request_input_ready,
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
@@ -180,14 +182,32 @@ class StageEngineCoreProc(EngineCoreProc):
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
         self._early_input_prefetch = None
+        self._early_request_prefetch = None
+        self._finish_request_prefetch = None
         if isinstance(self.model_executor, UniProcExecutor):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
-            model = getattr(getattr(worker, "model_runner", None), "model", None)
+            model_runner = getattr(worker, "model_runner", None)
+            model = getattr(model_runner, "model", None)
+            ext_client = getattr(getattr(model_runner, "model_state", None), "external_encoder_client", None)
+            prefetcher = getattr(ext_client, "prefetcher", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
-            input_ready = getattr(model, "input_ready", None)
-            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
-                self.scheduler.input_ready = input_ready
-                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
+            self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or getattr(
+                prefetcher, "prefetch_request", None
+            )
+            self._finish_request_prefetch = getattr(model, "finish_request_prefetch", None) or getattr(
+                prefetcher, "finish_requests", None
+            )
+            ready_hook = adapt_request_input_ready(
+                getattr(model, "input_ready", None),
+                getattr(model, "request_input_ready", None) or getattr(prefetcher, "is_request_ready", None),
+            )
+            if ready_hook is not None and hasattr(self.scheduler, "request_input_ready"):
+                self.scheduler.request_input_ready = ready_hook
+                if hasattr(self.scheduler, "input_defer_seconds"):
+                    default_defer = 0.0 if ext_client is None else ext_client.input_defer_seconds
+                    self.scheduler.input_defer_seconds = getattr(model, "input_defer_seconds", default_defer)
+                if hasattr(self.scheduler, "flush_encoder_inputs"):
+                    self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -207,11 +227,34 @@ class StageEngineCoreProc(EngineCoreProc):
                 self._send_input_stream_error(request, str(exc))
                 return
 
-        super().add_request(request, request_wave)
-        if stream is not None and not request.is_finished():
+        try:
+            super().add_request(request, request_wave)
+        except Exception:
+            self._release_request_prefetch(request.request_id)
+            raise
+        is_finished = getattr(request, "is_finished", None)
+        finished = bool(callable(is_finished) and is_finished())
+        scheduler_requests = getattr(self.scheduler, "requests", None)
+        admitted = not isinstance(scheduler_requests, Mapping) or request.request_id in scheduler_requests
+        if finished or not admitted:
+            self._release_request_prefetch(request.request_id)
+        elif stream is not None:
             self.scheduler.register_input_stream(request.request_id, stream)
 
+    def _release_request_prefetch(self, request_ids: Iterable[str] | str) -> None:
+        finish_prefetch = getattr(self, "_finish_request_prefetch", None)
+        if not callable(finish_prefetch) or not request_ids:
+            return
+        req_ids = {request_ids} if isinstance(request_ids, str) else set(request_ids)
+        if not req_ids:
+            return
+        try:
+            finish_prefetch(req_ids)
+        except Exception:  # noqa: BLE001
+            logger.debug("External encoder prefetch cleanup failed for %s", req_ids, exc_info=True)
+
     def _send_input_stream_error(self, request: Any, reason: str) -> None:
+        self._release_request_prefetch(request.request_id)
         self.output_queue.put_nowait(
             (
                 request.client_index,
@@ -237,6 +280,7 @@ class StageEngineCoreProc(EngineCoreProc):
             release_overflowed = getattr(self.scheduler, "release_overflowed_requests", None)
             if release_overflowed is not None:
                 release_overflowed(request)
+            self._release_request_prefetch(request)
 
     def omni_release_session_window(self, session_id: str) -> None:
         policy = getattr(self.scheduler, "_window_policy", None)
@@ -287,6 +331,12 @@ class StageEngineCoreProc(EngineCoreProc):
                 prefetch(buffer)
             except Exception:  # noqa: BLE001
                 logger.debug("Native input prefetch failed for %s", request.request_id, exc_info=True)
+        request_prefetch = getattr(self, "_early_request_prefetch", None)
+        if callable(request_prefetch):
+            try:
+                request_prefetch(scheduler_request)
+            except Exception:  # noqa: BLE001
+                logger.debug("External encoder request prefetch failed for %s", request.request_id, exc_info=True)
         return scheduler_request, current_wave
 
     def omni_update_dit_load(self, dit_load: dict) -> None:

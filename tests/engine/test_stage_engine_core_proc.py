@@ -344,3 +344,126 @@ def test_platform_compat_runs_before_engine_construction(monkeypatch):
     with pytest.raises(ConstructionStoppedError):
         StageEngineCoreProc()
     assert calls == ["platform", "engine"]
+
+
+def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    from vllm_omni.distributed.ec_transfer.stateless import StatelessEncoderClient
+    from vllm_omni.engine import stage_engine_core_proc as module
+
+    monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
+    monkeypatch.setattr(module, "_bind_first_audio_sink", lambda *a, **kw: False)
+    monkeypatch.setattr(module, "_bind_native_data_plane_ready_sink", lambda *a, **kw: False)
+
+    def make_proc(model, model_state=None):
+        executor = UniProcExecutor.__new__(UniProcExecutor)
+        executor.driver_worker = SimpleNamespace(
+            worker=SimpleNamespace(model_runner=SimpleNamespace(model=model, model_state=model_state))
+        )
+        scheduler = SimpleNamespace(
+            request_input_ready=None,
+            input_defer_seconds=0.0,
+            flush_encoder_inputs=None,
+            finish_requests=Mock(),
+        )
+
+        def init_parent(self, *args, **kwargs):
+            self.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    architectures=["Dummy"],
+                    registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
+                )
+            )
+            self.model_executor = executor
+            self.scheduler = scheduler
+            self.output_queue = Mock()
+            self.input_queue = Mock()
+
+        monkeypatch.setattr(EngineCoreProc, "__init__", init_parent)
+        return StageEngineCoreProc(), scheduler
+
+    # Buffer-level model hook (MiniCPM-o) is adapted to a single request-level readiness hook.
+    ready_fn = Mock(return_value=False)
+    flush_fn = Mock()
+    model = SimpleNamespace(
+        early_input_prefetch=Mock(),
+        input_ready=ready_fn,
+        input_defer_seconds=0.040,
+        flush_encoder_inputs=flush_fn,
+    )
+    proc, scheduler = make_proc(model)
+    assert proc._early_input_prefetch is model.early_input_prefetch
+    assert callable(scheduler.request_input_ready)
+    assert scheduler.request_input_ready(SimpleNamespace(request_id="r0", model_intermediate_buffer=None)) is True
+    ready_fn.assert_not_called()
+    req_with_buf = SimpleNamespace(request_id="r1", model_intermediate_buffer={"duplex": {}})
+    assert scheduler.request_input_ready(req_with_buf) is False
+    ready_fn.assert_called_once_with("r1", {"duplex": {}})
+    assert scheduler.input_defer_seconds == pytest.approx(0.040)
+    assert scheduler.flush_encoder_inputs is flush_fn
+
+    ext_client = StatelessEncoderClient.__new__(StatelessEncoderClient)
+    ext_client.input_defer_seconds = 0.080
+    ext_client.prefetcher = None
+    state = SimpleNamespace(external_encoder_client=ext_client)
+    disabled, scheduler = make_proc(SimpleNamespace(), state)
+    assert disabled._early_request_prefetch is disabled._finish_request_prefetch is None
+    assert scheduler.request_input_ready is None
+    assert scheduler.input_defer_seconds == 0
+
+    prefetcher = ext_client.prefetcher = Mock()
+    proc2, scheduler2 = make_proc(SimpleNamespace(), state)
+    assert proc2._early_request_prefetch is prefetcher.prefetch_request
+    assert proc2._finish_request_prefetch is prefetcher.finish_requests
+    assert scheduler2.request_input_ready is prefetcher.is_request_ready
+    assert scheduler2.input_defer_seconds == pytest.approx(0.080)
+
+    overrides = Mock(
+        spec=[
+            "early_request_prefetch",
+            "finish_request_prefetch",
+            "request_input_ready",
+        ]
+    )
+    custom, scheduler3 = make_proc(overrides, state)
+    assert custom._early_request_prefetch is overrides.early_request_prefetch
+    assert custom._finish_request_prefetch is overrides.finish_request_prefetch
+    assert scheduler3.request_input_ready is overrides.request_input_ready
+
+    proc2._handle_client_request(EngineCoreRequestType.ABORT, ["r1", "r2"])
+    prefetcher.finish_requests.assert_called_once_with({"r1", "r2"})
+
+    prefetcher.finish_requests.reset_mock()
+    proc2._send_input_stream_error(SimpleNamespace(request_id="bad", client_index=0), "invalid stream")
+    prefetcher.finish_requests.assert_called_once_with({"bad"})
+
+
+@pytest.mark.parametrize("outcome", ["admitted", "dropped", "raises"])
+def test_add_request_releases_prefetch_when_not_admitted_or_raises(mocker, outcome):
+    engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    engine._input_stream_factory = None
+    engine._finish_request_prefetch = mocker.Mock()
+    engine.scheduler = SimpleNamespace(requests={})
+    request = SimpleNamespace(request_id="req-1", is_finished=lambda: False)
+
+    def fake_add(req, _wave=0):
+        if outcome == "raises":
+            raise ValueError("invalid prompt")
+        if outcome == "admitted":
+            engine.scheduler.requests[req.request_id] = req
+
+    with patch.object(EngineCoreProc, "add_request", side_effect=fake_add):
+        if outcome == "raises":
+            with pytest.raises(ValueError, match="invalid prompt"):
+                engine.add_request(request)
+        else:
+            engine.add_request(request)
+
+    if outcome == "admitted":
+        engine._finish_request_prefetch.assert_not_called()
+    else:
+        engine._finish_request_prefetch.assert_called_once_with({"req-1"})

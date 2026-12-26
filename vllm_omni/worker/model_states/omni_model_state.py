@@ -285,6 +285,17 @@ class OmniModelState(DefaultModelState):
     ) -> StreamingAudioSnapshot | None:
         return self._mtp_state.prepare_audio_output(input_batch, req_states, outputs)
 
+    def _record_request_error(self, input_batch: InputBatch, row: int, reason: str) -> None:
+        """Merge a row failure into the current step's owned mask and reasons."""
+        if self._preprocess_error is None:
+            self._preprocess_error = (
+                torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=self.device),
+                {},
+            )
+        mask, reasons = self._preprocess_error
+        mask[row] = True
+        reasons[input_batch.req_ids[row]] = reason
+
     def get_request_errors(self) -> tuple[torch.Tensor, str | dict[str, str]] | None:
         """Optional owned per-row failure mask and reason for the current step.
 
@@ -967,13 +978,7 @@ class OmniModelState(DefaultModelState):
             emb_slice = embeds[start : start + n_tok]
             new_ids, new_emb, updates = self.model.preprocess(ids_slice, emb_slice, **info)
             if error := updates.pop("request_error", None):
-                if self._preprocess_error is None:
-                    self._preprocess_error = (
-                        torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
-                        {},
-                    )
-                self._preprocess_error[0][i] = True
-                self._preprocess_error[1][input_batch.req_ids[i]] = str(error)
+                self._record_request_error(input_batch, i, str(error))
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
 
             # Write back in-place

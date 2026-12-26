@@ -113,6 +113,18 @@ stages:
       image: 64
       audio: 64
       video: 1
+    # External encoder (E-PD) configuration (CUDA only). Disabled by default so
+    # audio and vision towers run inside Stage 0 with its encoder graphs.
+    # Flip enabled: true to launch a managed colocated encoder with the preset
+    # options below, or set enabled: true with endpoints: [...] to use external
+    # encoder processes.
+    external_encoder:
+      enabled: false
+      config:
+        max_num_seqs: 1
+        max_num_batched_tokens: 16384
+        gpu_memory_utilization: 0.15
+      rpc_timeout_s: 10.0
     default_sampling_params:
       temperature: 0.0
       top_p: 1.0
@@ -223,6 +235,9 @@ platforms:
           ar_default_generation_min_batch_size: 4
           generation_max_wait_ms: 8
           generation_always_wait_target_batch: true
+          # Opt-in Stage 0 native duplex scheduling switches; flip to true to enable.
+          minicpmo_duplex_early_cpu_preprocessing: false
+          minicpmo_duplex_split_prefill_decode: false
         compilation_config:
           cudagraph_mode: FULL
         # Match the CUDA Thinker backend used for Transformers accuracy validation.

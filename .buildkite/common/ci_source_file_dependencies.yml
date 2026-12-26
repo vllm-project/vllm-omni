@@ -369,6 +369,7 @@ x-duplex: &duplex
 x-minicpmo-4-5-duplex: &minicpmo_4_5_duplex
   - *minicpmo_4_5
   - *duplex
+  - vllm_omni/distributed/ec_transfer/
   - vllm_omni/engine/omni_engine_base.py
   - vllm_omni/entrypoints/async_omni_base.py
   - vllm_omni/outputs/duplex.py

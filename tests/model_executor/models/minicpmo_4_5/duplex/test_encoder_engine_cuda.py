@@ -15,14 +15,11 @@ from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector, EncoderServer
+from vllm_omni.distributed.ec_transfer.transport import capture_encoder_work, receive_message
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import _Endpoint
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
-    MiniCPMODuplexEncoder,
-    MiniCPMOIPCConnector,
-    _EncoderServer,
-)
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import _capture_encoder_work, _receive
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import MiniCPMODuplexEncoder
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
@@ -57,7 +54,7 @@ class _EchoRuntime:
 
 
 class _FakeEngine:
-    def __init__(self, model: MiniCPMODuplexEncoder, connector: MiniCPMOIPCConnector, mc):
+    def __init__(self, model: MiniCPMODuplexEncoder, connector: EncoderIPCConnector, mc):
         self.model = model
         self.connector = connector
         self.requests: list[Any] = []
@@ -96,7 +93,7 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
         ec_role="ec_producer",
         ec_connector_extra_config={"shared_storage_path": directory},
     )
-    connector = MiniCPMOIPCConnector(
+    connector = EncoderIPCConnector(
         SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
     )
     model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)
@@ -110,7 +107,7 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
     connector.pending_by_key = model.pending_by_key
     engine = _FakeEngine(model, connector, mc)
     sock_path = Path(directory) / "encoder.sock"
-    with owner_sock, _EncoderServer(sock_path, Path(directory), engine, ipc=True) as server:
+    with owner_sock, EncoderServer(sock_path, Path(directory), engine, ipc=True) as server:
         try:
             server.run(owner_sock)
         finally:
@@ -132,7 +129,7 @@ def test_encoder_engine_ipc_connector_reuse_fallback_and_clean_exit(tmp_path):
         child_owner.close()
         try:
             owner.settimeout(60)
-            sock_path, _gpu_uuid = _receive(owner)
+            sock_path, _gpu_uuid = receive_message(owner)
             ipc_resources = resources.enter_context(ExitStack())
             endpoints = [_Endpoint(sock_path, mc), _Endpoint(sock_path, mc)]
             for endpoint in endpoints:
@@ -149,7 +146,7 @@ def test_encoder_engine_ipc_connector_reuse_fallback_and_clean_exit(tmp_path):
                 if value == 4:
                     with pytest.raises(EncoderRequestError):
                         endpoint.call("vision", [dict(inputs[0], tgt_sizes=[]), inputs[1]])
-                with _capture_encoder_work(value % 2 == 0) as spans:
+                with capture_encoder_work(value % 2 == 0) as spans:
                     frames, missing = endpoint.call("vision", inputs)
                 if value % 2 == 0:
                     assert spans and len(spans) == 1 and spans[0][0] < spans[0][1]

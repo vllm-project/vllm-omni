@@ -11,6 +11,10 @@ session_mode: duplex
 stages:
   - stage_id: 0
     enable_prefix_caching: false
+    # Inherits Qwen3-Omni external_encoder defaults from qwen3_omni_moe.yaml;
+    # set enabled: true (or add endpoints: [...]) to enable E-PD on CUDA.
+    external_encoder:
+      enabled: false
   - stage_id: 1
     compilation_config: null
   - stage_id: 2

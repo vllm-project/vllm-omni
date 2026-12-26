@@ -1644,7 +1644,7 @@ def route_scheduler_factory(tmp_path, monkeypatch):
         vocab_size=256,
     ).save_pretrained(tmp_path)
 
-    def create(*, num_blocks=40, async_scheduling=False, generation=False):
+    def create(*, num_blocks=40, async_scheduling=False, generation=False, external_encoder=False):
         config = VllmConfig(
             model_config=OmniModelConfig(
                 model=str(tmp_path), skip_tokenizer_init=True, dtype="float32", max_model_len=64
@@ -1657,7 +1657,8 @@ def route_scheduler_factory(tmp_path, monkeypatch):
                 watermark=0.0,
                 is_encoder_decoder=False,
             ),
-            cache_config=CacheConfig(block_size=4, enable_prefix_caching=False),
+            cache_config=CacheConfig(block_size=4, enable_prefix_caching=external_encoder),
+            additional_config={"duplex_encoder_config": {}} if external_encoder else {},
             device_config=DeviceConfig(device="cpu"),
         )
         config.cache_config.num_gpu_blocks = num_blocks
@@ -2399,30 +2400,31 @@ def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, a
     waiting = _route_request("prefill", max_tokens=2, resumable=True)
     waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
     scheduler.add_request(waiting)
-    scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.request_input_ready = MagicMock(return_value=False)
+    scheduler.input_defer_seconds = 0.070
     scheduler.flush_encoder_inputs = MagicMock()
     step = scheduler.schedule()
     scheduler.flush_encoder_inputs.assert_called_once_with()
     assert set(step.num_scheduled_tokens) == {"decode"}
-    scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
+    scheduler.request_input_ready.assert_called_once_with(waiting)
     assert list(scheduler.waiting) == [waiting]
     _complete_route_step(scheduler, step)
-    clock.monotonic.return_value = 1.025
+    clock.monotonic.return_value = 1.050
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == {"decode"}
     _complete_route_step(scheduler, step)
     if admit == "idle":
         scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
     elif admit == "deadline":
-        clock.monotonic.return_value = 1.041
+        clock.monotonic.return_value = 1.071
     else:
-        scheduler.input_ready.return_value = True
+        scheduler.request_input_ready.return_value = True
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == ({"prefill"} if admit == "idle" else {"prefill", "decode"})
-    assert scheduler.input_ready.call_count == (3 if admit == "ready" else 2)
+    assert scheduler.request_input_ready.call_count == (3 if admit == "ready" else 2)
 
 
-@pytest.mark.parametrize("admit", ["ready", "deadline"])
+@pytest.mark.parametrize("admit", ["ready", "deadline", "follower"])
 def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_factory, admit, monkeypatch):
     from vllm_omni.core.sched import omni_ar_scheduler
     from vllm_omni.core.sched.pd_rotation import LocalPDRotator
@@ -2439,20 +2441,140 @@ def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_f
     waiting = _route_request("prefill", max_tokens=2, resumable=True)
     waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
     scheduler.add_request(waiting)
-    scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.request_input_ready = MagicMock(return_value=False)
+    scheduler.input_defer_seconds = 0.040
     scheduler.flush_encoder_inputs = MagicMock()
+
+    if admit == "follower":
+        scheduler.max_num_active_reqs = 2
+        scheduler._pd_rotator.decode_next = False
+        follower = _route_request("ready", max_tokens=2, resumable=True)
+        follower.model_intermediate_buffer = {"duplex": {"seq": 2}}
+        scheduler.add_request(follower)
+        scheduler.request_input_ready.side_effect = lambda req: req.request_id == "ready"
+        step = scheduler.schedule()
+        assert set(step.num_scheduled_tokens) == {"ready"}
+        assert list(scheduler.waiting) == [waiting]
+        assert not scheduler._pd_rotator.deferred_inputs
+        return
 
     # Even on a prefill turn (decode_next=False), an encoder-deferred waiting
     # request stays out of rotation so decode runs instead of a 0-token step.
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == {"decode"}
-    scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
+    scheduler.request_input_ready.assert_called_once_with(waiting)
     scheduler.flush_encoder_inputs.assert_called_once_with()
     _complete_route_step(scheduler, step)
 
     if admit == "deadline":
         clock.monotonic.return_value = 1.041
     else:
-        scheduler.input_ready.return_value = True
+        scheduler.request_input_ready.return_value = True
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == {"prefill"}
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    ("prompt_len", "media_offset"), [(6, 0), (14, 0), (14, 8)], ids=["single", "first_chunk", "last_chunk"]
+)
+def test_external_encoder_publishes_only_successful_prefixes(
+    route_scheduler_factory, async_scheduling, prompt_len, media_offset, mocker
+):
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    from vllm_omni.outputs import OmniModelRunnerOutput
+
+    init_none_hash(sha256)
+    scheduler = route_scheduler_factory(async_scheduling=async_scheduling, external_encoder=True)
+    scheduler.max_num_encoder_input_tokens = 8
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=8)
+
+    def request(req_id):
+        media = MultiModalFeatureSpec(
+            data=MultiModalKwargsItem({}),
+            modality="image",
+            identifier="same",
+            mm_position=PlaceholderRange(media_offset, 4),
+        )
+        return Request(
+            req_id,
+            list(range(prompt_len)),
+            SamplingParams(max_tokens=1),
+            None,
+            mm_features=[media],
+            block_hasher=get_request_block_hasher(4, sha256),
+        )
+
+    def hit():
+        return scheduler.kv_cache_manager.get_computed_blocks(request("lookup"))[1]
+
+    first = request("first")
+    scheduler.add_request(first)
+    scheduled = scheduler.schedule()
+    if media_offset:
+        assert not scheduled.scheduled_encoder_inputs
+        assert hit() == 0
+        _complete_route_step(scheduler, scheduled)
+        scheduled = scheduler.schedule()
+    assert scheduled.scheduled_encoder_inputs == {"first": [0]}
+    assert hit() == media_offset
+    failed = OmniModelRunnerOutput(
+        req_ids=["first"],
+        sampled_token_ids=[[]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        request_errors={"first": "encoder timeout"},
+    )
+    scheduler.update_from_output(scheduled, failed)
+    assert first.status == RequestStatus.FINISHED_ERROR
+    assert hit() == media_offset
+
+    publish = mocker.spy(scheduler.kv_cache_manager, "cache_blocks")
+    scheduler.add_request(request("retry"))
+    retry = scheduler.schedule()
+    remaining = prompt_len - media_offset
+    assert retry.num_scheduled_tokens == {"retry": min(8, remaining)}
+    assert retry.scheduled_new_reqs[0].mm_features[0].data is not None
+    retry_output = _route_model_output(scheduler, retry)
+    trailing = scheduler.schedule() if async_scheduling and remaining > 8 else None
+    assert hit() == media_offset
+    scheduler.update_from_output(retry, retry_output)
+    if remaining > 8:
+        assert hit() == 8
+        _complete_route_step(scheduler, trailing or scheduler.schedule())
+    assert hit() == prompt_len - 2
+    assert [call.args[1] for call in publish.call_args_list] == ([8, prompt_len] if remaining > 8 else [prompt_len])
+
+
+def test_encoder_prefix_cache_guard_accepts_positional_allocate_slots(route_scheduler_factory):
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    scheduler = route_scheduler_factory(async_scheduling=False, external_encoder=True)
+    req = Request(
+        "pos",
+        list(range(8)),
+        SamplingParams(max_tokens=1),
+        None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=MultiModalKwargsItem({}),
+                modality="image",
+                identifier="img",
+                mm_position=PlaceholderRange(0, 4),
+            )
+        ],
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    # Positional call matching KVCacheManager.allocate_slots through delay_cache_blocks=False
+    # must succeed and still force delay_cache_blocks=True while encoder prefill is unconfirmed.
+    blocks = scheduler.kv_cache_manager.allocate_slots(req, 4, 0, None, 0, 0, False)
+    assert blocks is not None
+    assert scheduler.kv_cache_manager.get_computed_blocks(req)[1] == 0
+    scheduler.kv_cache_manager.free(req)
