@@ -633,7 +633,7 @@ class Wan22S2VPipeline(
         # -- Text encoder --
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder="tokenizer")
         self.text_encoder = UMT5EncoderModel.from_pretrained(
-            model_path, subfolder="text_encoder", torch_dtype=dtype
+            model_path, subfolder="text_encoder", torch_dtype=dtype, use_kernels=False
         ).to(self.device)
 
         # -- VAE --
@@ -646,7 +646,7 @@ class Wan22S2VPipeline(
         if not os.path.isdir(wav2vec_path):
             wav2vec_path = "facebook/wav2vec2-large-xlsr-53"
         self.audio_processor = Wav2Vec2Processor.from_pretrained(wav2vec_path)
-        self.audio_model = Wav2Vec2ForCTC.from_pretrained(wav2vec_path).to(self.device)
+        self.audio_model = Wav2Vec2ForCTC.from_pretrained(wav2vec_path, use_kernels=False).to(self.device)
         self.audio_model.eval()
 
         # -- Transformer (S2V variant, native vllm-omni ops) --
@@ -703,7 +703,7 @@ class Wan22S2VPipeline(
         if not os.path.isdir(wav2vec_path):
             wav2vec_path = "facebook/wav2vec2-large-xlsr-53"
         self.audio_processor = Wav2Vec2Processor.from_pretrained(wav2vec_path)
-        self.audio_model = Wav2Vec2ForCTC.from_pretrained(wav2vec_path).to(self.device)
+        self.audio_model = Wav2Vec2ForCTC.from_pretrained(wav2vec_path, use_kernels=False).to(self.device)
         self.audio_model.eval()
 
         # -- Transformer (S2V variant, native vllm-omni ops) --

@@ -205,7 +205,12 @@ def test_asr_loader_uses_configured_model_and_device(pipeline, monkeypatch):
     assert load_calls == [
         (
             ("automatic-speech-recognition",),
-            {"model": "local/whisper", "dtype": torch.float32, "device": "cpu"},
+            {
+                "model": "local/whisper",
+                "dtype": torch.float32,
+                "device": "cpu",
+                "model_kwargs": {"use_kernels": False},
+            },
         )
     ]
 

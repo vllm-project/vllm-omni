@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Copyright 2025 The vLLM-Omni team.
 
 """ByT5 glyph/text encoder for Ming-flash-omni-2.0 image generation.
@@ -132,7 +133,9 @@ class MingByT5Encoder(nn.Module):
         ckpt_key = byte5_config.get("byt5_ckpt_path")
         byte5_ckpt_path = byte5_dir / ckpt_key.lstrip("./")
         tokenizer = AutoTokenizer.from_pretrained(byte5_ckpt_path, local_files_only=True)
-        text_encoder = T5ForConditionalGeneration.from_pretrained(byte5_ckpt_path, local_files_only=True).get_encoder()
+        text_encoder = T5ForConditionalGeneration.from_pretrained(
+            byte5_ckpt_path, local_files_only=True, use_kernels=False
+        ).get_encoder()
 
         # ---- Extend vocab with font/color markers so the shipped weights load.
         if byte5_config.get("special_token"):

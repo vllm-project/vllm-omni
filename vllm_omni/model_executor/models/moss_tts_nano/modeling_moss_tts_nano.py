@@ -236,6 +236,7 @@ class MossTTSNanoForGeneration(nn.Module):
                 self.model_path,
                 trust_remote_code=True,
                 torch_dtype=tts_dtype,
+                use_kernels=False,
             )
         _configure_attention_implementation(lm, device)
         lm.to(device=device)
@@ -271,6 +272,7 @@ class MossTTSNanoForGeneration(nn.Module):
                 codec_path,
                 trust_remote_code=True,
                 torch_dtype=torch.float32,
+                use_kernels=False,
             )
         audio_tokenizer.to(device=device)
         audio_tokenizer.eval()

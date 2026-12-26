@@ -363,7 +363,12 @@ class HeliosPipeline(
         text_enc_cfg = AutoConfig.from_pretrained(model, subfolder="text_encoder", local_files_only=local_files_only)
         text_enc_cfg.tie_word_embeddings = True
         self.text_encoder = UMT5EncoderModel.from_pretrained(
-            model, subfolder="text_encoder", config=text_enc_cfg, torch_dtype=dtype, local_files_only=local_files_only
+            model,
+            subfolder="text_encoder",
+            config=text_enc_cfg,
+            torch_dtype=dtype,
+            local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self.device)
         self.vae = AutoencoderKLWan.from_pretrained(
             model, subfolder="vae", torch_dtype=torch.float32, local_files_only=local_files_only

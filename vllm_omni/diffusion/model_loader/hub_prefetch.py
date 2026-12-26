@@ -63,6 +63,7 @@ import contextlib
 import errno
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
@@ -423,6 +424,16 @@ def _looks_like_auth_error(exc: BaseException) -> bool:
     return "401 client error" in msg or "403 client error" in msg or "gatedrepo" in msg
 
 
+def _is_transformers_model_factory(factory: Callable[..., Any]) -> bool:
+    owner = getattr(factory, "__self__", None)
+    if not isinstance(owner, type) or "transformers" not in sys.modules:
+        return False
+    from transformers import PreTrainedModel
+    from transformers.models.auto.auto_factory import _BaseAutoModelClass
+
+    return issubclass(owner, (PreTrainedModel, _BaseAutoModelClass))
+
+
 def from_pretrained_with_prefetch(
     factory: Callable[..., Any],
     model: str,
@@ -455,6 +466,8 @@ def from_pretrained_with_prefetch(
     on the first failure exactly as before.
     """
     prefetch_list = list(prefetch_list)
+    if _is_transformers_model_factory(factory):
+        from_pretrained_kwargs.setdefault("use_kernels", False)
     revision = from_pretrained_kwargs.get("revision")
     can_heal = not local_files_only and bool(model) and not os.path.isdir(model)
     last_exc: BaseException | None = None
