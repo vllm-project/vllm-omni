@@ -264,9 +264,11 @@ class UlyssesParallelAttention:
         ulysses_a2a_permute: bool = False,
         ce_overlap_chunks: int = 0,
         strict_pure: bool = False,
+        ce_overlap_chunk_sizes: tuple[int, ...] | None = None,
     ) -> None:
         self._sp_group = sp_group
         self.ce_overlap_chunks = int(ce_overlap_chunks)
+        self.ce_overlap_chunk_sizes = ce_overlap_chunk_sizes
         self._ulysses_pg = sp_group.ulysses_group
         self._scatter_idx = scatter_idx
         self._gather_idx = gather_idx
@@ -280,7 +282,7 @@ class UlyssesParallelAttention:
         self._packed_qkv = not ulysses_a2a_permute and self.ce_overlap_chunks == 0 and envs.VLLM_OMNI_PACKED_QKV
         self.qkv_head_partitions = (
             sp_group.ulysses_world_size * max(1, self.ce_overlap_chunks)
-            if strict_pure and not (ulysses_a2a_permute or self._packed_qkv)
+            if strict_pure and ce_overlap_chunk_sizes is None and not (ulysses_a2a_permute or self._packed_qkv)
             else 1
         )
         if ulysses_a2a_permute:

@@ -18,11 +18,10 @@ Contents
 from __future__ import annotations
 
 import functools
+import gc
 import json
 import math
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -35,7 +34,6 @@ from torch import Tensor
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
-_ASCEND_AVATAR_ACCELERATION = ContextVar("vidu_ascend_avatar_acceleration", default=False)
 
 
 def resolve_gpu_device(
@@ -59,28 +57,47 @@ def resolve_gpu_device(
     return torch.device(device)
 
 
-@contextmanager
-def ascend_avatar_acceleration() -> Iterator[None]:
-    """Select the accelerated Ascend kernels for the current Avatar request."""
-    token = _ASCEND_AVATAR_ACCELERATION.set(True)
-    try:
-        yield
-    finally:
-        _ASCEND_AVATAR_ACCELERATION.reset(token)
-
-
-def ascend_fast_mode(device: torch.device) -> bool:
-    return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
-
-
 def out_of_memory(error: BaseException) -> bool:
     """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
     return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
+def empty_device_cache(device: torch.device) -> None:
+    """Release cached allocator memory on *device* when it matches the active accelerator."""
+    gc.collect()
+    if not (torch.accelerator.is_available() and isinstance(device, torch.device)):
+        return
+    accel = torch.accelerator.current_accelerator()
+    if accel is None or accel.type != device.type:
+        return
+    if current_omni_platform is not None:
+        with current_omni_platform.device(device):
+            torch.accelerator.empty_cache()
+    else:
+        torch.accelerator.empty_cache()
+
+
 def is_gpu_device(device: torch.device) -> bool:
     """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
     return device.type in _GPU_DEVICE_TYPES
+
+
+def is_accelerator_device(device: torch.device) -> bool:
+    """Return True for supported accelerator devices (CUDA/ROCm, MUSA, and Ascend NPU)."""
+    return device.type == "npu" or is_gpu_device(device)
+
+
+def is_nvidia_cuda_device(device: torch.device) -> bool:
+    """Return True when *device* is an NVIDIA CUDA GPU (excluding ROCm)."""
+    return device.type == "cuda" and current_omni_platform is not None and current_omni_platform.is_cuda()
+
+
+def cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    """Return the NVIDIA CUDA ``(major, minor)`` capability, or ``None`` on other devices."""
+    if not is_nvidia_cuda_device(device):
+        return None
+    capability = current_omni_platform.get_device_capability(device.index or 0)
+    return (capability[0], capability[1]) if capability is not None else None
 
 
 def same_device(left: torch.device, right: torch.device) -> bool:
@@ -113,6 +130,11 @@ def is_gpu_collective_backend(backend: str) -> bool:
     else:
         allowed.add("mccl")
     return str(backend).lower() in {b.lower() for b in allowed}
+
+
+def is_compatible_collective_backend(backend: str, device: torch.device) -> bool:
+    """Return True when *backend* is a supported collective backend for *device*."""
+    return str(backend).lower() == "hccl" if device.type == "npu" else is_gpu_collective_backend(backend)
 
 
 # ===========================================================================

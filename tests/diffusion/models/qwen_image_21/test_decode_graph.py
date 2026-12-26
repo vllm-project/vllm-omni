@@ -416,7 +416,7 @@ def test_registration_preserves_request_cache_and_separates_layouts(graph_case):
     assert not torch.equal(entries[0].freqs, entries[1].freqs)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_pil_output_is_on_cpu_before_next_decode_capture():
     pipe = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
     torch.nn.Module.__init__(pipe)

@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
+    MINIMAX_H3_REFERENCE_ORDER_KEY,
     MiniMaxH3EncoderMediaConditioning,
     MiniMaxH3EncoderMediaInput,
     MiniMaxH3TimelineGuide,
@@ -552,6 +553,44 @@ def _reuse_prepared_reference_videos(
     return prepared
 
 
+class _WaveformEncoder(Protocol):
+    def encode_waveform(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int]: ...
+
+
+class ReferenceAudioEncodings:
+    def __init__(
+        self,
+        audio_vae: _WaveformEncoder,
+        *,
+        component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
+    ) -> None:
+        self._audio_vae = audio_vae
+        self._component_scope = component_scope
+        self._encoded: list[tuple[torch.Tensor, int, tuple[torch.Tensor, int]]] = []
+
+    def encode(self, inputs: Sequence[tuple[torch.Tensor, int]]) -> None:
+        if not inputs:
+            return
+        with self._component_scope(self._audio_vae):
+            for waveform, sample_rate in inputs:
+                rows, length = self._audio_vae.encode_waveform(waveform, sample_rate)
+                self._encoded.append((waveform, int(sample_rate), (rows, int(length))))
+
+    def take(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int] | None:
+        for index, (encoded, rate, result) in enumerate(self._encoded):
+            if (
+                rate == int(sample_rate)
+                and encoded.dtype == waveform.dtype
+                and encoded.device == waveform.device
+                and encoded.shape == waveform.shape
+                and encoded.stride() == waveform.stride()
+                and torch.equal(encoded, waveform)
+            ):
+                del self._encoded[index]
+                return result
+        return None
+
+
 @dataclass(frozen=True)
 class PreparedEncoderInputs:
     """CPU-owned media and Qwen presentation inputs, independent of a runner."""
@@ -581,6 +620,32 @@ def _effective_audio_inputs(
     return audio_inputs
 
 
+def _reference_kinds(
+    order: object, images: int, videos: int, audios: int, *, drop_audio: bool = False
+) -> tuple[str, ...]:
+    kinds = ("image",) * images + ("video",) * videos + ("audio",) * audios
+    if order is None:
+        return kinds
+    if isinstance(order, Sequence) and not isinstance(order, (str, bytes)):
+        named = tuple(kind for kind in order if not (drop_audio and kind == "audio"))
+        if all(isinstance(kind, str) for kind in named) and sorted(named) == sorted(kinds):
+            return named
+    raise OmniClientError(
+        f"MiniMax H3 reference_order must name each of the {images} image, {videos} video and {audios} audio "
+        f"references once, got {order!r}"
+    )
+
+
+def reference_order(media: MiniMaxH3EncoderMediaInput) -> list[tuple[str, int]]:
+    audios = 0 if media.audio_mode == "lock_source" else len(media.audios)
+    counts = dict.fromkeys(("image", "video", "audio"), 0)
+    order = []
+    for kind in _reference_kinds(media.reference_order or None, len(media.images), len(media.videos), audios):
+        order.append((kind, counts[kind]))
+        counts[kind] += 1
+    return order
+
+
 def prepare_encoder_inputs(
     prompt: Any,
     sampling: Any,
@@ -588,6 +653,7 @@ def prepare_encoder_inputs(
     task: str | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
+    reference_audio: ReferenceAudioEncodings | None = None,
 ) -> PreparedEncoderInputs:
     """Decode references once and prepare the shared text/codec presentation."""
     if isinstance(prompt, str):
@@ -758,6 +824,7 @@ def prepare_encoder_inputs(
     video_timestamps: list[list[float]] = []
     qwen_video_inputs: list[tuple[np.ndarray, dict[str, Any]]] = []
     condition_labels: list[tuple[str, int]] = []
+    reference_kinds: tuple[str, ...] = ()
     encoded_video_inputs: list[torch.Tensor] = []
     video_audio_inputs: list[tuple[torch.Tensor, int] | None] = []
 
@@ -765,7 +832,6 @@ def prepare_encoder_inputs(
     if task == "fl2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
     elif task == "ref2va":
-        condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
         prepared_videos: list[dict[str, Any]] = []
         if videos:
             with tempfile.TemporaryDirectory(prefix="minimax_h3_encoder_") as workdir:
@@ -803,6 +869,18 @@ def prepare_encoder_inputs(
                         else None
                         for item in prepared_videos
                     ]
+                    if reference_audio is not None and any("frames" in item for item in prepared_videos):
+                        soundtracks = [
+                            future.result()
+                            for future in audio_futures
+                            if future is not None and future.exception() is None
+                        ]
+                        try:
+                            reference_audio.encode(
+                                [(waveform.float().contiguous(), int(rate)) for waveform, rate in soundtracks]
+                            )
+                        except (RuntimeError, ValueError):
+                            logger.warning("MiniMax H3 encodes the reference audio after the video VAE", exc_info=True)
                     for item, audio_future in zip(prepared_videos, audio_futures):
                         if refinement_frames is not None:
                             full_frames = refinement_frames
@@ -845,15 +923,20 @@ def prepare_encoder_inputs(
                         if "frames" in item:
                             item["frames"].cancel()
                     audio_pool.shutdown(wait=True, cancel_futures=True)
-        audio_index = 0
-        for video_index, item in enumerate(prepared_videos, start=1):
-            if item["input_has_audio"] and not refine_source_video:
-                audio_index += 1
-                condition_labels.append(("audio", audio_index))
-            condition_labels.append(("video", video_index))
-        for _ in [] if lock_audio else audio_values:
-            audio_index += 1
-            condition_labels.append(("audio", audio_index))
+        reference_kinds = _reference_kinds(
+            multi_modal_data.get(MINIMAX_H3_REFERENCE_ORDER_KEY),
+            len(images),
+            len(prepared_videos),
+            0 if lock_audio else len(audio_values),
+            drop_audio=lock_audio,
+        )
+        counts = dict.fromkeys(("image", "video", "audio"), 0)
+        for kind in reference_kinds:
+            if kind == "video" and prepared_videos[counts["video"]]["input_has_audio"] and not refine_source_video:
+                counts["audio"] += 1
+                condition_labels.append(("audio", counts["audio"]))
+            counts[kind] += 1
+            condition_labels.append((kind, counts[kind]))
 
     video_edit: torch.Tensor | None = None
     edit_video_metadata: dict[str, Any] | None = None
@@ -940,6 +1023,7 @@ def prepare_encoder_inputs(
         audio_edit=audio_edit,
         audio_edit_mask=audio_edit_mask,
         timeline_guides=timeline_guides,
+        reference_order=() if refine_source_video else reference_kinds,
     )
     audio_inputs = _effective_audio_inputs(
         media_input.video_audios,
@@ -1036,6 +1120,7 @@ def encode_media(
     audio_vae: Any,
     emit_conditioning: bool,
     component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
+    reference_audio: ReferenceAudioEncodings | None = None,
 ) -> MiniMaxH3EncoderMediaConditioning | None:
     """Run codecs on participating ranks; only the output rank runs audio.
 
@@ -1103,9 +1188,11 @@ def encode_media(
     if audio_inputs or media.audio_edit is not None:
         if audio_vae is None:
             raise RuntimeError("MiniMax H3 audio WVAE is not resident on the encoder leader")
-        with component_scope(audio_vae):
-            for waveform, sample_rate in audio_inputs:
-                rows, length = audio_vae.encode_waveform(waveform, sample_rate)
+        early = [reference_audio.take(*item) if reference_audio is not None else None for item in audio_inputs]
+        staged = media.audio_edit is not None or any(encoded is None for encoded in early)
+        with component_scope(audio_vae) if staged else nullcontext():
+            for (waveform, sample_rate), encoded in zip(audio_inputs, early, strict=True):
+                rows, length = encoded if encoded is not None else audio_vae.encode_waveform(waveform, sample_rate)
                 audio_rows.append(rows)
                 audio_lengths.append(int(length))
             if media.audio_edit is not None:
@@ -1131,28 +1218,39 @@ def encode_media(
             raise ValueError("MiniMax H3 audio references must be at most 15 seconds in total")
 
     ref_blocks: list[dict[str, Any]] = []
-    image_shapes = visual_shapes[: len(media.images)]
-    video_shapes = visual_shapes[len(media.images) :]
-    ref_blocks.extend({"kind": "image", "latent_h": shape[1], "latent_w": shape[2]} for shape in image_shapes)
-    embedded_lengths = iter(audio_lengths[:embedded_audio_count])
-    for shape, embedded in zip(video_shapes, media.video_audios, strict=True):
-        ref_audio_t = int(next(embedded_lengths)) if embedded is not None else 0
-        ref_blocks.append(
-            {
-                "kind": "video_audio" if ref_audio_t else "video",
-                "ref_audio_t": ref_audio_t,
-                "latent_t": shape[0],
-                "latent_h": shape[1],
-                "latent_w": shape[2],
-            }
-        )
-    ref_blocks.extend(
-        {
-            "kind": "audio",
-            "ref_audio_t": int(length),
-        }
-        for length in reference_lengths[embedded_audio_count:]
-    )
+    embedded_indices = iter(range(embedded_audio_count))
+    video_audio_index = [next(embedded_indices) if item is not None else None for item in media.video_audios]
+    visual_order: list[int] = []
+    audio_order: list[int] = []
+    for kind, index in reference_order(media):
+        if kind == "image":
+            shape = visual_shapes[index]
+            visual_order.append(index)
+            ref_blocks.append({"kind": "image", "latent_h": shape[1], "latent_w": shape[2]})
+        elif kind == "video":
+            shape = visual_shapes[len(media.images) + index]
+            visual_order.append(len(media.images) + index)
+            audio_index = video_audio_index[index]
+            ref_audio_t = 0 if audio_index is None else int(audio_lengths[audio_index])
+            if audio_index is not None:
+                audio_order.append(audio_index)
+            ref_blocks.append(
+                {
+                    "kind": "video_audio" if ref_audio_t else "video",
+                    "ref_audio_t": ref_audio_t,
+                    "latent_t": shape[0],
+                    "latent_h": shape[1],
+                    "latent_w": shape[2],
+                }
+            )
+        else:
+            audio_order.append(embedded_audio_count + index)
+            ref_blocks.append({"kind": "audio", "ref_audio_t": int(reference_lengths[embedded_audio_count + index])})
+    audio_order.extend(range(len(audio_order), len(audio_rows)))
+    visual_rows = [visual_rows[index] for index in visual_order]
+    visual_shapes = [visual_shapes[index] for index in visual_order]
+    audio_rows = [audio_rows[index] for index in audio_order]
+    audio_lengths = [audio_lengths[index] for index in audio_order]
     video_edit_mask = None
     if video_edit_clean_rows is not None:
         if media.video_edit_mask is None:
