@@ -100,6 +100,19 @@ Each HCCL collective incurs a fixed cost (about 0.2 ms on one HCCS domain).
 When only a chunk count is supplied, NPU skips equal splitting below 3 MiB
 per peer per tensor. Graph capture disables both forms of overlap.
 
+### MAGI-2 packed attention
+
+The [MAGI-2 NPU recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2-preview-NPU.md)
+uses the same chunk settings for resident eager BSA on four ranks.
+The custom kernel owns its TND exchange because token shards can differ
+by one row. All ranks use the shortest shard for the equal-chunk size
+threshold. Each rank folds its sink logits once before packing. Q, K and V
+stripes on the compute stream each launch an asynchronous all-to-all with
+explicit split sizes. Each BSA waits for its own inputs and immediately
+queues its corrected output for the reverse exchange. The model shares
+staging buffers across layers and returns a separate output tensor.
+The equality check includes the packed sequence boundaries and split sizes.
+
 ## Packed QKV exchanges
 
 Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed

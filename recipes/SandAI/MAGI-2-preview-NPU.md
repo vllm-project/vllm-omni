@@ -174,6 +174,38 @@ steady-state performance, or GPU-runtime claim is made by this NPU recipe.
 Generated output is a functional example, not an independent ground-truth
 reference. Unqualified profiles remain outside this recipe's support claim.
 
+## Optional full-block attention on Ascend 950
+
+Set `MAGI2_NPU_BSA=1` before starting the server to try MindIE-SD block
+sparse attention (BSA) in eager BF16 inference. Leave it unset to use
+fused infer attention (FIA). This experiment requires MindIE-SD with TND
+BSA and softmax LSE support, plus Triton Ascend.
+
+MAGI-2 selects all valid blocks within each packed sequence. It skips no
+valid tokens and needs no user mask. For learned sinks, a Triton kernel
+rescales the output using the softmax LSE and the per-head sink logits.
+Positive softcap still uses the native implementation. Compare latency
+and output quality for your workload before enabling this path in production.
+
+### Overlap BSA with uneven Ulysses exchange
+
+For the resident TP1/SP4 eager setup above, set `MAGI2_NPU_BSA=1` and add
+these arguments to the server command on all ranks.
+
+```bash
+--ulysses-overlap-chunks 3 \
+--additional-config '{"ulysses_overlap_chunk_sizes":[1,4,1]}'
+```
+
+Each rank handles six heads. To compare two chunks, use count `2` with
+`[1,5]`. Omitting the sizes requests equal chunks subject to the 3 MiB
+minimum per peer. Use the default HCCL transport. The path expects BF16
+TND Q/K/V with 24 heads of width 128 and learned sinks. It retains staging
+buffers across layers. The first call for a packed layout also computes the
+unchunked BSA result and checks equality across all four ranks. Any mismatch
+keeps that layout on unchunked BSA. Exclude this check from steady-state
+timing. Omit both arguments to disable overlap while keeping BSA.
+
 ## Optional fused QKV post-processing on Ascend 950
 
 Set `MAGI2_NORM_ROPE=1` before starting the server to try the built-in Triton Ascend
