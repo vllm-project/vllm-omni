@@ -22,6 +22,7 @@ from torch import nn
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer, Qwen2VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -779,6 +780,7 @@ class QwenImageEditPlusPipeline(
         txt_seq_lens = txt_seq_lens_from_embeds(prompt_embeds)
         negative_txt_seq_lens = txt_seq_lens_from_embeds(negative_prompt_embeds)
 
+        set_separate_cfg(self.transformer, do_true_cfg)
         latents = self.diffuse(
             prompt_embeds,
             prompt_embeds_mask,
