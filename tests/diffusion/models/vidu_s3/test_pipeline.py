@@ -881,37 +881,40 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 
 
 @pytest.mark.parametrize(
-    ("is_cuda", "capability", "m", "n", "group_size", "expected", "expected_musa"),
+    ("is_cuda", "is_rocm", "capability", "m", "n", "group_size", "expected", "expected_musa"),
     [
-        (True, (8, 0), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
-        (True, (8, 9), 511, 4096, 64, (64, 128, 64, 4, 3), (16, 128, 64, 4, 1)),
-        (True, (8, 9), 512, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 1728, 4095, 64, (64, 128, 64, 4, 3), (64, 256, 32, 8, 1)),
-        (True, (8, 9), 1728, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 4096, 512, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 2048, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 8192, 4096, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 2048, 21760, 128, (128, 64, 128, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2), (128, 256, 32, 16, 1)),
-        (True, (9, 0), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
-        (True, (9, 0), 1728, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (True, (9, 0), 8192, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (False, (9, 4), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
-        (False, (9, 4), 9216, 21760, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (True, False, (8, 0), 8192, 4096, 64, (128, 128, 64, 8, 2, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 64, 4096, 64, (16, 64, 64, 4, 3, 0), (16, 128, 64, 4, 1, 0)),
+        (True, False, (8, 9), 511, 4096, 64, (64, 128, 64, 4, 3, 0), (16, 128, 64, 4, 1, 0)),
+        (True, False, (8, 9), 512, 4096, 64, (64, 128, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 1728, 4095, 64, (64, 128, 64, 4, 3, 0), (64, 256, 32, 8, 1, 0)),
+        (True, False, (8, 9), 1728, 12288, 64, (64, 128, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 4096, 512, 64, (128, 64, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 2048, 4096, 64, (64, 128, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 8192, 4096, 64, (128, 64, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 2048, 21760, 128, (128, 64, 128, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (9, 0), 64, 4096, 64, (16, 64, 64, 4, 3, 0), (16, 128, 64, 4, 1, 0)),
+        (True, False, (9, 0), 1728, 12288, 64, (64, 128, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (True, False, (9, 0), 8192, 4096, 64, (64, 128, 64, 4, 3, 0), (128, 256, 32, 16, 1, 0)),
+        (False, True, (9, 4), 64, 4096, 64, (16, 32, 64, 2, 3, 2), (16, 128, 64, 4, 1, 0)),
+        (False, True, (9, 4), 8192, 4096, 64, (128, 128, 64, 4, 2, 2), (128, 256, 32, 16, 1, 0)),
+        (False, True, (9, 4), 9216, 21760, 64, (128, 256, 64, 8, 2, 2), (128, 256, 32, 16, 1, 0)),
+        (False, True, (9, 5), 64, 4096, 64, (16, 64, 64, 4, 2, 0), (16, 128, 64, 4, 1, 0)),
+        (False, True, (9, 5), 8192, 4096, 64, (128, 128, 64, 8, 2, 0), (128, 256, 32, 16, 1, 0)),
     ],
 )
 def test_int8_tile_follows_the_product_size_and_the_card(
-    monkeypatch, is_cuda, capability, m, n, group_size, expected, expected_musa
+    monkeypatch, is_cuda, is_rocm, capability, m, n, group_size, expected, expected_musa
 ):
     from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
-    monkeypatch.setattr(
-        vidu_utils,
-        "current_omni_platform",
-        SimpleNamespace(is_cuda=lambda: is_cuda, get_device_capability=lambda device_id=0: capability),
+    platform = SimpleNamespace(
+        is_cuda=lambda: is_cuda, is_rocm=lambda: is_rocm, get_device_capability=lambda device_id=0: capability
     )
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
 
@@ -919,7 +922,7 @@ def test_int8_tile_follows_the_product_size_and_the_card(
 def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
-    assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+    assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1, 0)
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
@@ -2504,6 +2507,8 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
 
 
 def test_int8_linear_enable_fp8_linear_and_validation():
+    from vllm.platforms import current_platform
+
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 
     layer = Int8Linear(256, 64, group_size=64)
@@ -2520,7 +2525,7 @@ def test_int8_linear_enable_fp8_linear_and_validation():
     assert layer.weight_scale is None
     assert layer._fp8_weight_t is not None
     assert layer._fp8_weight_t.shape == (256, 64)
-    assert layer._fp8_weight_t.dtype == torch.float8_e4m3fn
+    assert layer._fp8_weight_t.dtype == current_platform.fp8_dtype()
     assert layer._fp8_weight_scale_t is not None
     assert layer._fp8_weight_scale_t.shape == (1, 64)
 

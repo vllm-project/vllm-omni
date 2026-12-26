@@ -187,8 +187,9 @@ def test_hopper_pro_gemm_tiles(monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     device = torch.device("cuda:0")
-    platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
+    platform = SimpleNamespace(is_cuda=lambda: True, is_rocm=lambda: False, get_device_capability=lambda index: (9, 0))
     monkeypatch.setattr(vidu_utils, "current_omni_platform", platform)
+    monkeypatch.setattr(gemm, "current_omni_platform", platform)
     args = dict(QUANTIZED=SimpleNamespace(device=device), ROW_BUCKET=512, N=4096, PADDED_K=24576)
     assert {_tile(c) for c in _prune_w4a8_tiles(W4A8_TILES, args)} == {
         (16, 128, 128, 4, 4),
@@ -205,13 +206,13 @@ def test_hopper_pro_gemm_tiles(monkeypatch):
     assert _prune_grouped_tiles(GROUPED_TILES, dict(grouped, BLOCK_M=16)) == GROUPED_TILES
     assert _prune_grouped_tiles(GROUPED_TILES, dict(grouped, N=1024)) == GROUPED_TILES
 
-    assert gemm._int8_tile(1032, 21760, 128, device) == (64, 128, 128, 4, 3)
-    assert gemm._int8_tile(1032, 21760, 128, device, 4096) == (64, 128, 128, 4, 3)
-    assert gemm._int8_tile(1032, 4096, 64, device, 10880) == (64, 64, 64, 4, 4)
-    assert gemm._int8_tile(2048, 4096, 64, device, 10880) == (128, 64, 64, 4, 3)
-    assert gemm._int8_tile(4128, 4096, 64, device, 10880) == (128, 64, 64, 4, 3)
-    assert gemm._int8_tile(1032, 4096, 64, device, 4096) == (64, 128, 64, 4, 3)
-    assert gemm._int8_tile(25, 21760, 128, device, 4096) == (16, 64, 128, 4, 3)
+    assert gemm._int8_tile(1032, 21760, 128, device) == (64, 128, 128, 4, 3, 0)
+    assert gemm._int8_tile(1032, 21760, 128, device, 4096) == (64, 128, 128, 4, 3, 0)
+    assert gemm._int8_tile(1032, 4096, 64, device, 10880) == (64, 64, 64, 4, 4, 0)
+    assert gemm._int8_tile(2048, 4096, 64, device, 10880) == (128, 64, 64, 4, 3, 0)
+    assert gemm._int8_tile(4128, 4096, 64, device, 10880) == (128, 64, 64, 4, 3, 0)
+    assert gemm._int8_tile(1032, 4096, 64, device, 4096) == (64, 128, 64, 4, 3, 0)
+    assert gemm._int8_tile(25, 21760, 128, device, 4096) == (16, 64, 128, 4, 3, 0)
 
 
 def test_warm_up_gemm_tiles_visits_packed_shapes_once(monkeypatch):
