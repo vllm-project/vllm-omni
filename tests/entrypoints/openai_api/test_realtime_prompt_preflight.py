@@ -175,6 +175,16 @@ def _assistant_item(item_id: str, text: str) -> types.RealtimeConversationItemAs
     )
 
 
+def _tiny_image_data_url(fmt: str = "PNG") -> str:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1, 1), color="red").save(buf, format=fmt)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _websocket_events(websocket: _FakeWebSocket) -> list[dict[str, Any]]:
     return [json.loads(message) for message in websocket.messages]
 
@@ -243,8 +253,8 @@ async def test_preflight_truncates_by_rendered_token_count() -> None:
 async def test_input_images_map_to_chat_multimodal_prompt() -> None:
     websocket = _FakeWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
-    png_data_url = "data:image/png;base64," + base64.b64encode(b"png-frame").decode("ascii")
-    jpeg_data_url = "data:image/jpeg;base64," + base64.b64encode(b"jpeg-frame").decode("ascii")
+    png_data_url = _tiny_image_data_url("PNG")
+    jpeg_data_url = _tiny_image_data_url("JPEG")
     event = types.ConversationItemCreateEvent.model_validate_json(
         json.dumps(
             {
@@ -280,7 +290,8 @@ async def test_input_images_map_to_chat_multimodal_prompt() -> None:
 
 
 @pytest.mark.parametrize("image_url", [None, ""])
-def test_input_image_requires_an_image_url(image_url: str | None) -> None:
+@pytest.mark.asyncio
+async def test_input_image_requires_an_image_url(image_url: str | None) -> None:
     connection, _renderer = _make_connection()
     item = types.RealtimeConversationItemUserMessage(
         id="camera",
@@ -290,10 +301,11 @@ def test_input_image_requires_an_image_url(image_url: str | None) -> None:
     )
 
     with pytest.raises(ValueError, match="input_image"):
-        connection._validate_input_item(item)
+        await connection._validate_input_item(item)
 
 
-def test_assistant_output_audio_is_rejected() -> None:
+@pytest.mark.asyncio
+async def test_assistant_output_audio_is_rejected() -> None:
     connection, _renderer = _make_connection()
     item = types.RealtimeConversationItemAssistantMessage(
         id="assistant-audio",
@@ -304,7 +316,7 @@ def test_assistant_output_audio_is_rejected() -> None:
     )
 
     with pytest.raises(ValueError, match="assistant audio"):
-        connection._validate_input_item(item)
+        await connection._validate_input_item(item)
 
 
 @pytest.mark.asyncio
@@ -2007,3 +2019,88 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_item_create_rejects_undecodable_image_up_front() -> None:
+    """#13006: a bad input_image is rejected at item.create and never enters
+    the conversation, so later requests are not poisoned."""
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    bad_png = "data:image/png;base64," + base64.b64encode(b"not an image").decode("ascii")
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": bad_png}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    errors = [event for event in events if event["type"] == "error"]
+    assert errors and errors[0]["error"]["type"] == "invalid_request_error"
+    assert "decoded" in errors[0]["error"]["message"]
+    # The rejected item never entered the conversation.
+    assert connection.session.items == []
+
+
+@pytest.mark.asyncio
+async def test_item_create_accepts_decodable_image() -> None:
+    """Control: a valid 1x1 PNG passes the up-front probe."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1, 1), color="red").save(buf, format="PNG")
+    good_png = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": good_png}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    assert [event["type"] for event in events if event["type"] == "conversation.item.added"]
+    assert len(connection.session.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_item_create_rejects_unsupported_image_scheme() -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_1",
+            previous_item_id=None,
+            item=types.RealtimeConversationItemUserMessage(
+                type="message",
+                role="user",
+                content=[{"type": "input_image", "image_url": "ftp://example.com/img.png"}],
+            ),
+        )
+    )
+
+    events = _websocket_events(websocket)
+    errors = [event for event in events if event["type"] == "error"]
+    assert errors and errors[0]["error"]["type"] == "invalid_request_error"
+    assert connection.session.items == []

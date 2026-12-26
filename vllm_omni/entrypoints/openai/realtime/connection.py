@@ -136,6 +136,7 @@ MAX_OUTPUT_SPEED = 1.5
 # Application safety caps for one append and the complete pending input turn.
 MAX_AUDIO_APPEND_BYTES = 15 * 1024 * 1024
 MAX_INPUT_AUDIO_BUFFER_BYTES = 64 * 1024 * 1024
+MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
 
 AUTO_TRUNCATION_TRIGGER_RATIO = 0.8
 AUTO_TRUNCATION_TARGET_RATIO = 0.5
@@ -1281,6 +1282,17 @@ class OpenAIFullDuplexConnection:
         except VLLMValidationError as exc:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
+        except ValueError as exc:
+            # e.g. a legacy undecodable image item already in the history:
+            # report it as a client error instead of a server error, and
+            # point at the item so the client can delete it (#13006).
+            await self._send_error(
+                f"The conversation contains an item that cannot be rendered: {exc}. "
+                "Delete the offending item with conversation.item.delete and retry.",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
         if response.input is None:
             s.commit_model_context_items(preflight_items)
 
@@ -2081,7 +2093,7 @@ class OpenAIFullDuplexConnection:
             return
 
         try:
-            self._validate_input_item(item)
+            await self._validate_input_item(item)
             s = self.session
             pos = s.insert_item(item, event.previous_item_id)
         except ValueError as e:
@@ -2091,17 +2103,52 @@ class OpenAIFullDuplexConnection:
 
         await self._send_conversation_item_added_and_done(item, prev_id)
 
-    def _validate_input_item(self, item: types.ConversationItem) -> None:
+    async def _validate_input_item(self, item: types.ConversationItem) -> None:
         if isinstance(item, types.RealtimeConversationItemUserMessage):
             for part in item.content:
                 if part.type == "input_image" and not part.image_url:
                     raise ValueError("input_image requires an image_url")
+                if part.type == "input_image" and part.image_url:
+                    # Decode-probe now: a bad image accepted into the
+                    # conversation would fail every later response.create
+                    # that re-renders the history (#13006).
+                    await self._validate_image_url(part.image_url)
                 if part.type == "input_audio" and part.audio:
                     self._decode_pcm16(part.audio)
         elif isinstance(item, types.RealtimeConversationItemAssistantMessage):
             for part in item.content:
                 if part.type == "output_audio" and part.audio:
                     raise ValueError("Client-provided assistant audio is not supported")
+
+    async def _validate_image_url(self, url: str) -> None:
+        """Fetch and decode-probe an image so it is rejected up front."""
+        import io
+
+        import httpx
+        from PIL import Image, UnidentifiedImageError
+
+        if url.startswith("data:"):
+            try:
+                _, _, b64 = url.partition(",")
+                data = base64.b64decode(b64, validate=False)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError(f"input_image data URL is not valid base64: {exc}") from exc
+        elif url.startswith(("http://", "https://")):
+            try:
+                async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                    resp = await client.get(url)
+                resp.raise_for_status()
+                data = resp.content
+                if len(data) > MAX_INPUT_IMAGE_BYTES:
+                    raise ValueError(f"input_image exceeds {MAX_INPUT_IMAGE_BYTES} bytes: got {len(data)}")
+            except httpx.HTTPError as exc:
+                raise ValueError(f"input_image could not be fetched: {exc}") from exc
+        else:
+            raise ValueError("input_image requires a data: or http(s):// image_url")
+        try:
+            Image.open(io.BytesIO(data)).verify()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ValueError(f"input_image could not be decoded: {exc}") from exc
 
     # ------------------------------------------------------------------ #
     #  conversation.item.delete                                           #
