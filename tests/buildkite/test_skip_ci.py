@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -401,30 +402,67 @@ def test_yaml_gated_message_lists_changed_and_targets() -> None:
         ("main", True),
         ("release/v0.30.0", True),
         ("release/v10.2.3", True),
+        ("release/v0.35.0rc1", True),
+        ("release/v10.2.3rc12", True),
         ("0.30.0", False),
         ("v0.30.0", False),
         ("release/v0.30", False),
         ("release/v0.30.0-rc1", False),
+        ("release/v0.35.0rc", False),
+        ("release/v0.35.0RC1", False),
+        ("release/v0.35.0rc-1", False),
+        ("release/v0.35.0rc1-extra", False),
+        ("release/v0.35.0rc1/extra", False),
+        ("release/v0.35.0rc1.1", False),
+        ("release/v0.35.0.post1", False),
         ("release/0.30.0", False),
         ("feature", False),
         ("", False),
     ],
 )
-def test_is_release_line_branch(branch: str, expected: bool) -> None:
+def test_is_release_line_branch(branch: str, expected: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     assert is_release_line_branch(branch) is expected
+    monkeypatch.delenv("BUILDKITE_BRANCH", raising=False)
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; is_release_line_branch "$2"',
+            "test-release-line",
+            str(Path(".buildkite/common/scripts/release_line_branch.sh").resolve()),
+            branch,
+        ],
+        check=False,
+    )
+    assert result.returncode == (0 if expected else 1)
 
 
-def test_version_branch_push_requires_a_non_pr_build() -> None:
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_version_branch_push_requires_a_non_pr_build(branch: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert is_release_line_push("main", "99")
     assert is_release_line_push("main", "false")
-    assert is_release_line_push("release/v0.30.0", "false")
-    assert is_release_line_push("release/v0.30.0", "")
-    assert not is_release_line_push("release/v0.30.0", "99")
+    assert is_release_line_push(branch, "false")
+    assert is_release_line_push(branch, "")
+    assert not is_release_line_push(branch, "99")
     assert not is_release_line_push("feature", "false")
     assert "build.pull_request.id == null" in MERGE_MAIN_IF
-    assert RELEASE_LINE_BUILDKITE_PATTERN == r"/^release\/v[0-9]+\.[0-9]+\.[0-9]+$$/"
+    assert RELEASE_LINE_BUILDKITE_PATTERN == r"/^release\/v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$$/"
     assert RELEASE_LINE_BUILDKITE_PATTERN in MERGE_MAIN_IF
     assert "%r{" not in MERGE_MAIN_IF
+    for pull_request, expected in (("false", True), ("99", False)):
+        monkeypatch.setenv("BUILDKITE_PULL_REQUEST", pull_request)
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; is_release_line_push "$2"',
+                "test-release-line",
+                str(Path(".buildkite/common/scripts/release_line_branch.sh").resolve()),
+                branch,
+            ],
+            check=False,
+        )
+        assert result.returncode == (0 if expected else 1)
 
 
 def test_release_line_version_pattern_is_shared() -> None:
@@ -453,9 +491,10 @@ def test_release_line_version_pattern_is_shared() -> None:
         assert RELEASE_LINE_VERSION_PATTERN not in text, relative
 
 
-def test_version_branch_diff_uses_parent_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_version_branch_diff_uses_parent_commit(monkeypatch: pytest.MonkeyPatch, branch: str) -> None:
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
-    monkeypatch.setenv("BUILDKITE_BRANCH", "release/v0.30.0")
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
     monkeypatch.setenv("BUILDKITE_COMMIT", "abc123")
 
     class _GitResult:
@@ -466,9 +505,10 @@ def test_version_branch_diff_uses_parent_commit(monkeypatch: pytest.MonkeyPatch)
     assert _resolve_diff_range() == "abc123^..abc123"
 
 
-def test_version_branch_pull_request_uses_pr_range(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_version_branch_pull_request_uses_pr_range(monkeypatch: pytest.MonkeyPatch, branch: str) -> None:
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "99")
-    monkeypatch.setenv("BUILDKITE_BRANCH", "release/v0.30.0")
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
     monkeypatch.setenv("BUILDKITE_COMMIT", "abc123")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
 
