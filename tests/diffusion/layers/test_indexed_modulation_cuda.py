@@ -79,6 +79,7 @@ def test_indexed_scale_shift_large_offsets() -> None:
     im.indexed_scale_shift_(x, shift, scale, indices)
     assert torch.all(x[boundary - 1 :] == 4.0)
 
+    x[boundary].fill_(5.0)
     table_index = indices.new_full((1,), boundary)
     im.indexed_scale_shift_(shift, x, x, table_index)
-    assert torch.all(shift == 9.0)
+    assert torch.all(shift == 11.0)
