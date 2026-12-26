@@ -58,13 +58,16 @@ class SnakeBeta(nn.Module):
         ):
             """Fused SnakeBeta using precomputed exp(α) and 1/(exp(β)+ε)."""
             if packed_channels:
-                offset = tl.program_id(0) * block_t + tl.arange(0, block_t)
+                # Widen before the multiply: program_id/block products stay in
+                # int32 and wrap negative once the flat offset passes 2**31,
+                # while the mask still compares the wrapped value (issue #12298).
+                offset = tl.program_id(0).to(tl.int64) * block_t + tl.arange(0, block_t)
                 mask = offset < t_len
                 cid = offset % packed_channels
             else:
-                bid = tl.program_id(0)
-                cid = tl.program_id(1)
-                t_off = tl.program_id(2) * block_t + tl.arange(0, block_t)
+                bid = tl.program_id(0).to(tl.int64)
+                cid = tl.program_id(1).to(tl.int64)
+                t_off = tl.program_id(2).to(tl.int64) * block_t + tl.arange(0, block_t)
                 mask = t_off < t_len
                 offset = bid * stride_b + cid * stride_c + t_off
             x = tl.load(x_ptr + offset, mask=mask, other=0.0)
