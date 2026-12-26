@@ -83,27 +83,33 @@ def _is_token_char(ch: str) -> bool:
     return ch.isalnum() or ch == "."
 
 
-def _is_numeric_separator(buffer: str, index: int) -> bool:
+def _is_numeric_separator(buffer: str, index: int, *, start_bound: int = 0) -> bool:
     """True for the `.`/`,` inside `3.14` or `1,000`."""
     if buffer[index] not in ".,":
         return False
-    if index == 0 or not buffer[index - 1].isdigit():
+    if index <= start_bound or not buffer[index - 1].isdigit():
         return False
     return index + 1 < len(buffer) and buffer[index + 1].isdigit()
 
 
-def _is_abbreviation(buffer: str, index: int) -> bool:
-    """True for the `.` of `Dr.`, `e.g.`, or an initial like `J.`."""
+def _is_abbreviation(buffer: str, index: int, *, start_bound: int = 0) -> bool:
+    """True for the `.` of `Dr.`, `e.g.`, or an initial like `J.`.
+
+    ``start_bound`` is the first index of the pending unit. Earlier text in
+    ``buffer`` has already been split off, so a token must not reach back past
+    it; otherwise the same input would segment differently when it arrives in
+    one piece versus several streaming frames.
+    """
     if buffer[index] != ".":
         return False
     # Bounded so a frame of `a.a.a...` cannot walk the whole prefix at every
     # `.`. Every abbreviation fits inside the limit, so hitting it can only
     # rule a token out, never produce a false positive.
-    limit = max(0, index - _MAX_ABBREVIATION_LEN)
+    limit = max(start_bound, index - _MAX_ABBREVIATION_LEN)
     start = index
     while start > limit and _is_token_char(buffer[start - 1]):
         start -= 1
-    if start > 0 and _is_token_char(buffer[start - 1]):
+    if start > start_bound and _is_token_char(buffer[start - 1]):
         return False
     token = buffer[start:index]
     if not token:
@@ -133,7 +139,11 @@ def extract_complete_units(
     length = len(buffer)
     while i < length:
         ch = buffer[i]
-        if ch not in terminators or _is_numeric_separator(buffer, i) or _is_abbreviation(buffer, i):
+        if (
+            ch not in terminators
+            or _is_numeric_separator(buffer, i, start_bound=last_split)
+            or _is_abbreviation(buffer, i, start_bound=last_split)
+        ):
             i += 1
             continue
 
