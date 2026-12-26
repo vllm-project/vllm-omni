@@ -1,0 +1,2937 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+#include "cce_arch.h"
+
+#ifdef __NPU_HOST__
+#include <acl/acl.h>
+#include <stdint.h>
+extern "C" int rtGetC2cCtrlAddr(uint64_t* addr, uint32_t* len);
+extern "C" int rtGetL2CacheOffset(uint32_t deviceId, uint64_t* offset);
+#endif
+
+using namespace minimax_h3::ascend_a3::attn;
+
+template <bool Cond, typename T, typename F> struct SelectType { using type = T; };
+template <typename T, typename F> struct SelectType<false, T, F> { using type = F; };
+template <typename A, typename B> struct IsSameType { static constexpr bool value = false; };
+template <typename A> struct IsSameType<A, A> { static constexpr bool value = true; };
+
+// ============================================================================
+// Workspace Layout (L2-resident, ~25.6 MB total for 20 AICs << 192 MB L2)
+//   [0 .. 32 KB)                 : ws_zero (32 KB all-zero tail-padding helper)
+//   [32 KB + aic_id * 1280 KB ..):
+//     +   0 KB ..  512 KB : ws_S[4][4] (4 ring slots x 128KB in FP16S; or 2x256KB in FP32S)
+//     + 512 KB .. 1024 KB : ws_P[4][4] (4 ring slots x 4 x [128, 128] half, ND)
+//     +1024 KB .. 1280 KB : ws_O[4][1] (4 ring slots x [128, 128] float; short path uses 4x64KB)
+// ============================================================================
+static constexpr uint64_t kWsZeroBytes   = 32ULL * 1024ULL;
+static constexpr uint64_t kWsSlotSBytes  = 64ULL * 1024ULL;
+static constexpr uint64_t kWsSlotPBytes  = 32ULL * 1024ULL;
+static constexpr uint64_t kWsSlotOBytes  = 64ULL * 1024ULL;
+// 1668 KB per AIC (33.36 MB total for 20 AICs):
+//   - Single-Q fallback uses first 1280 KB
+//   - v14 Zero-Drain FRACTAL_NZ Dual-Q Macro-Panel (3-slot ws_SP + 4-slot ws_O + 4 KB stagger):
+//       WsOIsBF16=true  : 1412 KB/AIC (28.24 MB active!)
+//       WsOIsBF16=false : 1668 KB/AIC (33.36 MB active!)
+static constexpr uint64_t kWsPerAicBytes = 1668ULL * 1024ULL;
+
+static constexpr uint32_t kBM = 128;
+static constexpr uint32_t kBN = 128;
+static constexpr uint32_t kD  = 128;
+static constexpr uint32_t kHalfRows = kBM / 2u; // 64 rows per AIV
+
+// ============================================================================
+// Kernel 1: Fused 20-AIC + 40-AIV Q-Scale & KV-to-HND_NZ Pre-Pack Kernel
+//   - 20 AICs: Convert K (QKType) and V (half) ONCE from BNSD/BSND -> contiguous
+//              [B*H, num_tiles, 128*128] FRACTAL_NZ tiles (zeroing tail rows).
+//   - 40 AIVs (100% IN PARALLEL): Scale Q by `scale` directly (128-wide FP16
+//              vmuls for FP16; FP32 scale for BF16) into contiguous
+//              [B*H, num_tiles*128, 128] (zeroing tail rows), eliminating ALL
+//              vmuls from the inner FlashAttention loop!
+// ============================================================================
+template <typename QKType, typename LayoutTag, typename PVType = half>
+__global__ __aicore__ __mix__(1, 2) void MinimaxH3A3PackQKVKernel(
+    __gm__ const QKType* q_gm,
+    __gm__ const QKType* k_gm,
+    __gm__ const PVType* v_gm,
+    __gm__ QKType* q_scaled_gm,
+    __gm__ QKType* k_nz_gm,
+    __gm__ PVType* v_nz_gm,
+    __gm__ const uint8_t* ws_zero,
+    int32_t B,
+    int32_t H,
+    int32_t S,
+    int32_t used_seqlen,
+    float q_pre_scale)
+{
+    const uint32_t num_aics = static_cast<uint32_t>(get_block_num());
+    const uint32_t aic_id   = static_cast<uint32_t>(get_block_idx());
+    const uint32_t num_tiles = (used_seqlen > 0)
+        ? static_cast<uint32_t>((used_seqlen + static_cast<int32_t>(kBN) - 1) / static_cast<int32_t>(kBN))
+        : 0u;
+    const uint32_t total_heads = static_cast<uint32_t>(B * H);
+    const uint32_t total_tiles = total_heads * num_tiles;
+
+    const uint64_t row_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(H) * kD
+        : static_cast<uint64_t>(kD);
+    const uint64_t head_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(kD)
+        : static_cast<uint64_t>(S) * kD;
+    const uint64_t batch_stride = static_cast<uint64_t>(H) * static_cast<uint64_t>(S) * kD;
+
+#ifdef __DAV_CUBE__
+    __cbuf__ QKType* l1_K[4] = {
+        reinterpret_cast<__cbuf__ QKType*>(0u),
+        reinterpret_cast<__cbuf__ QKType*>(32768u),
+        reinterpret_cast<__cbuf__ QKType*>(65536u),
+        reinterpret_cast<__cbuf__ QKType*>(98304u)
+    };
+    __cbuf__ PVType* l1_V[4] = {
+        reinterpret_cast<__cbuf__ PVType*>(131072u),
+        reinterpret_cast<__cbuf__ PVType*>(163840u),
+        reinterpret_cast<__cbuf__ PVType*>(196608u),
+        reinterpret_cast<__cbuf__ PVType*>(229376u)
+    };
+
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+
+    uint32_t iter = 0u;
+    for (uint32_t t_fwd = aic_id; t_fwd < total_tiles; t_fwd += num_aics, ++iter) {
+        // Pack heads in reverse order so Head 0..10 stay HOT in L2 when MacroPanel starts at Head 0!
+        const uint32_t t_global = (total_tiles - 1u) - t_fwd;
+        const uint32_t buf = iter & 3u;
+        const uint32_t ev  = (buf == 0u) ? EVENT_ID0 : ((buf == 1u) ? EVENT_ID1 : ((buf == 2u) ? EVENT_ID2 : EVENT_ID3));
+
+        const uint32_t bh_idx  = t_global / num_tiles;
+        const uint32_t kv_tile = t_global - bh_idx * num_tiles;
+        const uint32_t b_idx   = bh_idx / static_cast<uint32_t>(H);
+        const uint32_t h_idx   = bh_idx - b_idx * static_cast<uint32_t>(H);
+        const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * head_stride;
+
+        const uint32_t kv_start = kv_tile * kBN;
+        const uint32_t rem = static_cast<uint32_t>(used_seqlen) - kv_start;
+        const uint16_t n_valid = static_cast<uint16_t>(rem < kBN ? rem : kBN);
+
+        wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        if (n_valid < kBN) {
+            TileCopyGmToL1Contig<QKType>::Run(l1_K[buf], reinterpret_cast<__gm__ const QKType*>(ws_zero), 32768u);
+            TileCopyGmToL1Contig<PVType>::Run(l1_V[buf], reinterpret_cast<__gm__ const PVType*>(ws_zero), 32768u);
+            pipe_barrier(PIPE_MTE2);
+        }
+        TileCopyGmToL1ND2NZ<QKType>::Run(
+            l1_K[buf], k_gm + head_off + static_cast<uint64_t>(kv_start) * row_stride,
+            n_valid, kD, static_cast<uint16_t>(row_stride), kBN);
+        TileCopyGmToL1ND2NZ<PVType>::Run(
+            l1_V[buf], v_gm + head_off + static_cast<uint64_t>(kv_start) * row_stride,
+            n_valid, kD, static_cast<uint16_t>(row_stride), kBN);
+        set_flag(PIPE_MTE2, PIPE_MTE3, ev);
+
+        wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
+        TileCopyL1ToGmContig<QKType>::Run(k_nz_gm + static_cast<uint64_t>(t_global) * 16384ULL, l1_K[buf], 32768u);
+        TileCopyL1ToGmContig<PVType>::Run(v_nz_gm + static_cast<uint64_t>(t_global) * 16384ULL, l1_V[buf], 32768u);
+        set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+    }
+
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+    pipe_barrier(PIPE_ALL);
+#endif
+
+#ifdef __DAV_VEC__
+    if (q_scaled_gm != nullptr) {
+        const uint32_t sub_id   = static_cast<uint32_t>(get_subblockid());
+        const uint32_t num_aivs = num_aics * 2u;
+        const uint32_t aiv_id   = aic_id * 2u + sub_id;
+        const uint32_t total_chunks = total_tiles * 2u;
+
+        __ubuf__ QKType* ub_in[2]  = { reinterpret_cast<__ubuf__ QKType*>(0u),     reinterpret_cast<__ubuf__ QKType*>(16384u) };
+        __ubuf__ QKType* ub_out[2] = { reinterpret_cast<__ubuf__ QKType*>(32768u), reinterpret_cast<__ubuf__ QKType*>(49152u) };
+        __ubuf__ float*  ub_f32    = reinterpret_cast<__ubuf__ float*>(65536u);
+
+        set_ctrl(sbitset0(sbitset0(get_ctrl(), 59), 48));
+        VecMaskGuard::SetFullAll();
+
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+        constexpr bool kIsHalf = IsSameType<QKType, half>::value;
+        const half scale_h = static_cast<half>(q_pre_scale);
+
+        uint32_t iter = 0u;
+        for (uint32_t c_id = aiv_id; c_id < total_chunks; c_id += num_aivs, ++iter) {
+            const uint32_t buf = iter & 1u;
+            const uint32_t ev  = buf ? EVENT_ID1 : EVENT_ID0;
+
+            const uint32_t t_global = c_id >> 1u;
+            const uint32_t half_id  = c_id & 1u;
+            const uint32_t bh_idx   = t_global / num_tiles;
+            const uint32_t q_tile   = t_global - bh_idx * num_tiles;
+            const uint32_t b_idx    = bh_idx / static_cast<uint32_t>(H);
+            const uint32_t h_idx    = bh_idx - b_idx * static_cast<uint32_t>(H);
+            const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * head_stride;
+
+            const int32_t row_start = static_cast<int32_t>(q_tile * kBM + half_id * kHalfRows);
+            const int32_t rem       = used_seqlen - row_start;
+            const uint32_t n_valid  = (rem <= 0) ? 0u : (rem < static_cast<int32_t>(kHalfRows) ? static_cast<uint32_t>(rem) : kHalfRows);
+
+            wait_flag(PIPE_V, PIPE_MTE2, ev);
+            if (n_valid > 0u) {
+                CopyGmToUbRows128<QKType>(
+                    ub_in[buf],
+                    q_gm + head_off + static_cast<uint64_t>(row_start) * row_stride,
+                    n_valid,
+                    static_cast<uint32_t>(row_stride));
+            }
+            set_flag(PIPE_MTE2, PIPE_V, ev);
+
+            wait_flag(PIPE_MTE2, PIPE_V, ev);
+            wait_flag(PIPE_MTE3, PIPE_V, ev);
+            if (n_valid == 0u) {
+                vector_dup(reinterpret_cast<__ubuf__ half*>(ub_out[buf]), static_cast<half>(0.0f), 64, 1, 1, 8, 8);
+                set_flag(PIPE_V, PIPE_MTE2, ev);
+            } else if constexpr (kIsHalf) {
+                // Fast direct 128-wide FP16 scaling!
+                vmuls(reinterpret_cast<__ubuf__ half*>(ub_out[buf]),
+                      reinterpret_cast<__ubuf__ half*>(ub_in[buf]), static_cast<half>(q_pre_scale), 64, 1, 1, 8, 8);
+                set_flag(PIPE_V, PIPE_MTE2, ev);
+                if (n_valid < kHalfRows) {
+                    pipe_barrier(PIPE_V);
+                    const uint32_t pad_rows = kHalfRows - n_valid;
+                    vector_dup(reinterpret_cast<__ubuf__ half*>(ub_out[buf]) + n_valid * kD,
+                               static_cast<half>(0.0f), static_cast<uint8_t>(pad_rows), 1, 1, 8, 8);
+                }
+            } else {
+                CastIn64x128<QKType>(ub_f32, ub_in[buf]);
+                set_flag(PIPE_V, PIPE_MTE2, ev);
+                pipe_barrier(PIPE_V);
+                vmuls(ub_f32, ub_f32, q_pre_scale, 128, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+                if (n_valid < kHalfRows) {
+                    const uint32_t pad_rows = kHalfRows - n_valid;
+                    vector_dup(ub_f32 + n_valid * kD, 0.0f, static_cast<uint8_t>(pad_rows * 2u), 1, 1, 8, 8);
+                    pipe_barrier(PIPE_V);
+                }
+                CastOut64x128<QKType>(ub_out[buf], ub_f32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, ev);
+
+            wait_flag(PIPE_V, PIPE_MTE3, ev);
+            CopyUbToGmContig(
+                q_scaled_gm + static_cast<uint64_t>(t_global) * 16384ULL + static_cast<uint64_t>(half_id) * 8192ULL,
+                ub_out[buf],
+                kHalfRows * kD * sizeof(QKType));
+            set_flag(PIPE_MTE3, PIPE_V, ev);
+        }
+
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        pipe_barrier(PIPE_ALL);
+    }
+#endif
+}
+
+// ============================================================================
+// Kernel 2: CATLASS-Style Pure CCE FlashAttention Kernel (v7 Continuous-Stream)
+//   - Continuous Cross-Q-Tile Pipeline (num_batches >= 3):
+//       Overlaps Q-tile i's Epilogue Cube2 with Q-tile i+1's Prologue Cube1!
+//       Eliminates 180/181 Prologues, 180/181 Epilogues, AND all rem_tiles
+//       serial barriers (pads to num_batches = ceil(num_kv_tiles / 4))!
+//   - AIC: Cube1(k0) + Cube1(k0+1) back-to-back first (1024 cyc hides P0+P1
+//          ND2NZ completely!) + unitFlag=3 zero-bubble Fixpipe (F322F16 ws_S)
+//          + 512-key L0C O accumulation.
+//   - AIV: Zero vmuls (pre-scaled Q) + paired 128-wide FP16 vsub/vexp +
+//          out-of-place vadd + zero end-of-batch MTE3 drain + FULL FP32 O_acc!
+// ============================================================================
+template <typename QKType, typename OutType, typename LayoutTag, bool KVIsNZ, bool SIsFP16,
+          typename OutLayoutTag = LayoutTag, bool QIsNZ = false, typename PVType = half>
+__global__ __aicore__ __mix__(1, 2) void MinimaxH3A3FlashAttnKernel(
+    __gm__ const QKType* q_gm,
+    __gm__ const QKType* k_gm,
+    __gm__ const PVType* v_gm,
+    __gm__ OutType* o_gm,
+    __gm__ uint8_t* workspace_gm,
+    uint64_t ffts_addr,
+    int32_t B,
+    int32_t H,
+    int32_t S,
+    int32_t used_seqlen,
+    float scale)
+{
+    using SType = typename SelectType<SIsFP16, half, float>::type;
+    constexpr bool kPVIsBF16 = IsSameType<PVType, bfloat16_t>::value;
+
+    FftsSync::Init(ffts_addr);
+
+    const uint32_t num_aics = static_cast<uint32_t>(get_block_num());
+    const uint32_t aic_id   = static_cast<uint32_t>(get_block_idx());
+
+    const uint32_t total_q_tiles_per_head = static_cast<uint32_t>((S + static_cast<int32_t>(kBM) - 1) / static_cast<int32_t>(kBM));
+    const uint32_t num_kv_tiles = (used_seqlen > 0)
+        ? static_cast<uint32_t>((used_seqlen + static_cast<int32_t>(kBN) - 1) / static_cast<int32_t>(kBN))
+        : 0u;
+    const uint32_t total_heads = static_cast<uint32_t>(B * H);
+    const uint32_t total_tasks = total_heads * total_q_tiles_per_head;
+
+    const uint64_t row_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(H) * kD
+        : static_cast<uint64_t>(kD);
+    const uint64_t head_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(kD)
+        : static_cast<uint64_t>(S) * kD;
+    const uint64_t o_row_stride = OutLayoutTag::kIsBSND
+        ? static_cast<uint64_t>(H) * kD
+        : static_cast<uint64_t>(kD);
+    const uint64_t o_head_stride = OutLayoutTag::kIsBSND
+        ? static_cast<uint64_t>(kD)
+        : static_cast<uint64_t>(S) * kD;
+    const uint64_t batch_stride = static_cast<uint64_t>(H) * static_cast<uint64_t>(S) * kD;
+
+    __gm__ uint8_t* ws_zero = workspace_gm;
+    __gm__ uint8_t* ws_base = workspace_gm + kWsZeroBytes + static_cast<uint64_t>(aic_id) * kWsPerAicBytes;
+
+    constexpr uint64_t kSlotSElems = 16384ULL;
+    constexpr uint32_t kRingMask   = SIsFP16 ? 3u : 1u;
+    constexpr uint64_t kBatchSBytes = SIsFP16 ? (4ULL * 32768ULL) : (4ULL * 65536ULL);
+    __gm__ SType* ws_S_base[4] = {
+        reinterpret_cast<__gm__ SType*>(ws_base + 0ULL * kBatchSBytes),
+        reinterpret_cast<__gm__ SType*>(ws_base + 1ULL * kBatchSBytes),
+        reinterpret_cast<__gm__ SType*>(ws_base + (SIsFP16 ? 2ULL : 0ULL) * kBatchSBytes),
+        reinterpret_cast<__gm__ SType*>(ws_base + (SIsFP16 ? 3ULL : 1ULL) * kBatchSBytes)
+    };
+    __gm__ PVType* ws_P_base[4] = {
+        reinterpret_cast<__gm__ PVType*>(ws_base + 8ULL * kWsSlotSBytes + 0ULL * 4ULL * kWsSlotPBytes),
+        reinterpret_cast<__gm__ PVType*>(ws_base + 8ULL * kWsSlotSBytes + 1ULL * 4ULL * kWsSlotPBytes),
+        reinterpret_cast<__gm__ PVType*>(ws_base + 8ULL * kWsSlotSBytes + 2ULL * 4ULL * kWsSlotPBytes),
+        reinterpret_cast<__gm__ PVType*>(ws_base + 8ULL * kWsSlotSBytes + 3ULL * 4ULL * kWsSlotPBytes)
+    };
+    __gm__ float* ws_O_base[4] = {
+        reinterpret_cast<__gm__ float*>(ws_base + 8ULL * kWsSlotSBytes + 16ULL * kWsSlotPBytes + 0ULL * kWsSlotOBytes),
+        reinterpret_cast<__gm__ float*>(ws_base + 8ULL * kWsSlotSBytes + 16ULL * kWsSlotPBytes + 1ULL * kWsSlotOBytes),
+        reinterpret_cast<__gm__ float*>(ws_base + 8ULL * kWsSlotSBytes + 16ULL * kWsSlotPBytes + 2ULL * kWsSlotOBytes),
+        reinterpret_cast<__gm__ float*>(ws_base + 8ULL * kWsSlotSBytes + 16ULL * kWsSlotPBytes + 3ULL * kWsSlotOBytes)
+    };
+
+    // Padded batch count: eliminates ALL rem_tiles serial epilogue barriers!
+    const uint32_t num_batches_ceil = (num_kv_tiles + 3u) / 4u;
+    const bool use_stream_path = (num_kv_tiles >= 8u); // num_batches_ceil >= 2
+
+#ifdef __DAV_CUBE__
+    __cbuf__ QKType* l1_K[2] = {
+        reinterpret_cast<__cbuf__ QKType*>(0u),
+        reinterpret_cast<__cbuf__ QKType*>(32768u)
+    };
+    __cbuf__ PVType* l1_P[2] = {
+        reinterpret_cast<__cbuf__ PVType*>(65536u),
+        reinterpret_cast<__cbuf__ PVType*>(98304u)
+    };
+    __cbuf__ PVType* l1_V[10] = {
+        reinterpret_cast<__cbuf__ PVType*>(131072u),
+        reinterpret_cast<__cbuf__ PVType*>(163840u),
+        reinterpret_cast<__cbuf__ PVType*>(196608u),
+        reinterpret_cast<__cbuf__ PVType*>(229376u),
+        reinterpret_cast<__cbuf__ PVType*>(262144u),
+        reinterpret_cast<__cbuf__ PVType*>(294912u),
+        reinterpret_cast<__cbuf__ PVType*>(327680u),
+        reinterpret_cast<__cbuf__ PVType*>(360448u),
+        reinterpret_cast<__cbuf__ PVType*>(393216u),
+        reinterpret_cast<__cbuf__ PVType*>(425984u)
+    };
+
+    __ca__ QKType* l0a_Q = reinterpret_cast<__ca__ QKType*>(0u);
+    __ca__ PVType* l0a_P = reinterpret_cast<__ca__ PVType*>(32768u);
+
+    __cb__ QKType* l0b_K = reinterpret_cast<__cb__ QKType*>(0u);
+    __cb__ PVType* l0b_V = reinterpret_cast<__cb__ PVType*>(32768u);
+
+    __cc__ float* l0c_S  = reinterpret_cast<__cc__ float*>(0u);
+    __cc__ float* l0c_O  = reinterpret_cast<__cc__ float*>(65536u);
+
+    TileFixpipeL0CToGmF32ND::SetupND();
+
+    struct AicHelpers {
+        __cbuf__ QKType* l1_K[2];
+        __cbuf__ PVType* l1_P[2];
+        __cbuf__ PVType* l1_V[10];
+        __ca__ QKType*   l0a_Q;
+        __ca__ PVType*   l0a_P;
+        __cb__ QKType*   l0b_K;
+        __cb__ PVType*   l0b_V;
+        __cc__ float*    l0c_S;
+        __cc__ float*    l0c_O;
+        __gm__ uint8_t*  ws_zero;
+        int32_t          used_seqlen;
+        uint32_t         num_kv_tiles;
+        uint64_t         row_stride;
+
+        __aicore__ __forceinline__ void emit_S(__gm__ SType* dst_S, uint8_t unit_flag) {
+            if constexpr (SIsFP16) {
+                TileFixpipeL0CToGmF16ND::Run(dst_S, l0c_S, kBM, kBN, kBN, kBM, unit_flag);
+            } else {
+                TileFixpipeL0CToGmF32ND::Run(dst_S, l0c_S, kBM, kBN, kBN, kBM, unit_flag);
+            }
+        }
+
+        // Load KV tile `kv_tile` (clamped to valid range for padded tail slots) into l1_K[k_slot], l1_V[v_slot_idx % 10]
+        __aicore__ __forceinline__ void load_kv_slot(
+            __gm__ const QKType* k_head, __gm__ const PVType* v_head,
+            uint32_t kv_tile, uint32_t k_slot, uint32_t v_slot_idx)
+        {
+            const uint32_t eff_tile = (kv_tile < num_kv_tiles) ? kv_tile : (num_kv_tiles - 1u);
+            __cbuf__ QKType* dst_k = l1_K[k_slot];
+            __cbuf__ PVType* dst_v = l1_V[v_slot_idx % 10u];
+            if constexpr (KVIsNZ) {
+                const uint64_t tile_off = static_cast<uint64_t>(eff_tile) * 16384ULL;
+                TileCopyGmToL1Contig<QKType>::Run(dst_k, k_head + tile_off, 32768u);
+                TileCopyGmToL1Contig<PVType>::Run(dst_v, v_head + tile_off, 32768u);
+            } else {
+                const uint32_t kv_start = eff_tile * kBN;
+                const uint32_t rem = static_cast<uint32_t>(used_seqlen) - kv_start;
+                const uint16_t n_valid = static_cast<uint16_t>(rem < kBN ? rem : kBN);
+                if (n_valid < kBN) {
+                    TileCopyGmToL1Contig<PVType>::Run(dst_v, reinterpret_cast<__gm__ const PVType*>(ws_zero), 32768u);
+                    pipe_barrier(PIPE_MTE2);
+                }
+                TileCopyGmToL1ND2NZ<QKType>::Run(dst_k, k_head + static_cast<uint64_t>(kv_start) * row_stride, n_valid, kD, static_cast<uint16_t>(row_stride), kBN);
+                TileCopyGmToL1ND2NZ<PVType>::Run(dst_v, v_head + static_cast<uint64_t>(kv_start) * row_stride, n_valid, kD, static_cast<uint16_t>(row_stride), kBN);
+            }
+        }
+
+        __aicore__ __forceinline__ void load_p_nz(uint32_t l1_slot, __gm__ const PVType* src_p_nd) {
+            TileCopyGmToL1ND2NZ<PVType>::Run(l1_P[l1_slot], src_p_nd, kBM, kBN, kBN, kBM);
+        }
+
+        // Load Q into l0a_Q using l1_K[0] (leaves l1_V[0..9] 100% untouched for cross-Q-tile overlap!)
+        __aicore__ __forceinline__ void load_q_via_l1k0(
+            __gm__ const QKType* q_gm, uint32_t bh_idx, uint32_t q_tile, uint64_t head_off)
+        {
+            if constexpr (QIsNZ) {
+                __gm__ const QKType* q_ptr = q_gm + (static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) + static_cast<uint64_t>(q_tile)) * 16384ULL;
+                TileCopyGmToL1Contig<QKType>::Run(l1_K[0], q_ptr, 32768u);
+            } else if constexpr (SIsFP16) {
+                __gm__ const QKType* q_ptr = q_gm + (static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) + static_cast<uint64_t>(q_tile)) * 16384ULL;
+                TileCopyGmToL1ND2NZ<QKType>::Run(l1_K[0], q_ptr, kBM, kD, kD, kBM);
+            } else {
+                const int32_t q_start = static_cast<int32_t>(q_tile * kBM);
+                const uint16_t q_valid = static_cast<uint16_t>((used_seqlen - q_start) < static_cast<int32_t>(kBM) ? (used_seqlen - q_start) : static_cast<int32_t>(kBM));
+                if (q_valid < kBM) {
+                    TileCopyGmToL1Contig<QKType>::Run(l1_K[0], reinterpret_cast<__gm__ const QKType*>(ws_zero), 32768u);
+                    pipe_barrier(PIPE_MTE2);
+                }
+                TileCopyGmToL1ND2NZ<QKType>::Run(l1_K[0], q_gm + head_off + static_cast<uint64_t>(q_start) * row_stride, q_valid, kD, static_cast<uint16_t>(row_stride), kBM);
+            }
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_Q, l1_K[0]);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        }
+
+        // Zero-bubble v7b 4-tile batch step:
+        //   - STRICT l0c_S <-> l0c_O ping-pong across ALL 8 mads (ZERO Fixpipe stalls!)
+        //   - Cube1(k0) starts at cycle 0 overlapped with P0/P1 ND2NZ!
+        __aicore__ __forceinline__ void run_batch4_v7(
+            __gm__ const QKType* k_head, __gm__ const PVType* v_head,
+            uint32_t k0, uint32_t k_v_base, uint32_t c_v_base,
+            bool load_next_kv,
+            __gm__ SType* dst_S,
+            __gm__ const PVType* src_P,
+            __gm__ float* dst_O)
+        {
+            // Issue non-blocking MTE2 prefetch for P[0] & P[1] FIRST
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2); // l1_P[0] free
+            load_p_nz(0u, src_P + 0u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3); // l1_P[1] free
+            load_p_nz(1u, src_P + 16384u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+            // --- 0A: Cube1(k0, uf=3) -> Fixpipe(S0, uf=3) || MTE1(P0, V[c0]) -> MTE2(KV[k0+2], P2) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            emit_S(dst_S + 0u, 3);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 0u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+            load_kv_slot(k_head, v_head, k0 + 2u, 0u, k_v_base + k0 + 2u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            load_p_nz(0u, src_P + 32768u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+
+            // --- 0B: Cube2(c0, init=true, uf=2) || MTE1(K[k0+1]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, true, 2);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[1]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+
+            // --- 0C: Cube1(k0+1, uf=3) -> Fixpipe(S1, uf=3) || MTE1(P1, V[c1]) -> MTE2(KV[k0+3], P3) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            emit_S(dst_S + kSlotSElems, 3);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[1]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 1u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+            load_kv_slot(k_head, v_head, k0 + 3u, 1u, k_v_base + k0 + 3u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+            load_p_nz(1u, src_P + 49152u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+            // --- 0D: Cube2(c1, init=false, uf=0) || MTE1(K[k0+2], P2, V[c2]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 2u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+
+            // --- 1A: Cube1(k0+2, uf=3) -> Fixpipe(S2, uf=3) || MTE2(KV[k0+4]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            emit_S(dst_S + 2ULL * kSlotSElems, 3);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+            if (load_next_kv) {
+                load_kv_slot(k_head, v_head, k0 + 4u, 0u, k_v_base + k0 + 4u);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            }
+
+            // --- 1B: Cube2(c2, init=false, uf=0) || MTE1(K[k0+3]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[1]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+
+            // --- 1C: Cube1(k0+3, uf=3) -> Fixpipe(S3, uf=3) || MTE1(P3, V[c3]) || MTE2(KV[k0+5]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            emit_S(dst_S + 3ULL * kSlotSElems, 3);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[1]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 3u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+            if (load_next_kv) {
+                load_kv_slot(k_head, v_head, k0 + 5u, 1u, k_v_base + k0 + 5u);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            }
+
+            // --- 1D: Cube2(c3, init=false, uf=3) -> Fixpipe(O, uf=3) || MTE1(K[k0+4]) ---
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileFixpipeL0CToGmF32ND::Run(dst_O, l0c_O, kBM, kD, kD, kBM, 3);
+
+            if (load_next_kv) {
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            }
+        }
+
+        // Epilogue Cube2-only for a 4-tile batch -> ONE dst_O
+        __aicore__ __forceinline__ void run_cube2_batch4_to_one_O(
+            uint32_t c_v_base, __gm__ const PVType* src_P_base, __gm__ float* dst_O)
+        {
+            load_p_nz(0u, src_P_base + 0u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            load_p_nz(1u, src_P_base + 16384u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 0u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, true, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            load_p_nz(0u, src_P_base + 32768u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[1]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 1u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+            load_p_nz(1u, src_P_base + 49152u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 2u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[1]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + 3u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            TileFixpipeL0CToGmF32ND::Run(dst_O, l0c_O, kBM, kD, kD, kBM, 0);
+            pipe_barrier(PIPE_ALL);
+        }
+
+        __aicore__ __forceinline__ void run_cube2_pair(
+            uint32_t c0, __gm__ const PVType* src_P0, __gm__ const PVType* src_P1, __gm__ float* dst_O)
+        {
+            load_p_nz(0u, src_P0);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[c0 % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+
+            load_p_nz(1u, src_P1);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, true, 0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[1]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[(c0 + 1u) % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, false, 0);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            TileFixpipeL0CToGmF32ND::Run(dst_O, l0c_O, kBM, kD, kD, kBM, 0);
+            pipe_barrier(PIPE_ALL);
+        }
+
+        __aicore__ __forceinline__ void run_cube2_single(
+            uint32_t c0, __gm__ const PVType* src_P0, __gm__ float* dst_O)
+        {
+            load_p_nz(0u, src_P0);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+            TileLoadL1ToL0A<PVType, kBM, kBN>::Run(l0a_P, l1_P[0]);
+            TileLoadL1ToL0B<PVType, kBN, kD, true>::Run(l0b_V, l1_V[c0 % 10u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+            BlockMmad<PVType, PVType, kBM, kBN, kD>::Run(l0c_O, l0a_P, l0b_V, true, 0);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+            TileFixpipeL0CToGmF32ND::Run(dst_O, l0c_O, kBM, kD, kD, kBM, 0);
+            pipe_barrier(PIPE_ALL);
+        }
+
+        __aicore__ __forceinline__ void run_cube1_single(
+            __gm__ const QKType* k_head, __gm__ const PVType* v_head,
+            uint32_t k_idx, __gm__ SType* dst_S)
+        {
+            load_kv_slot(k_head, v_head, k_idx, k_idx & 1u, k_idx);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[k_idx & 1u]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 0);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            emit_S(dst_S, 0);
+            pipe_barrier(PIPE_ALL);
+        }
+    };
+
+    AicHelpers aic;
+    aic.l1_K[0] = l1_K[0]; aic.l1_K[1] = l1_K[1];
+    aic.l1_P[0] = l1_P[0]; aic.l1_P[1] = l1_P[1];
+    for (int i = 0; i < 10; ++i) aic.l1_V[i] = l1_V[i];
+    aic.l0a_Q = l0a_Q; aic.l0a_P = l0a_P;
+    aic.l0b_K = l0b_K; aic.l0b_V = l0b_V;
+    aic.l0c_S = l0c_S; aic.l0c_O = l0c_O;
+    aic.ws_zero = ws_zero;
+    aic.used_seqlen = used_seqlen;
+    aic.num_kv_tiles = num_kv_tiles;
+    aic.row_stride = row_stride;
+
+    if (!use_stream_path) {
+        // Short path: num_kv_tiles in 0..7
+        for (uint32_t task_id = aic_id; task_id < total_tasks; task_id += num_aics) {
+            const uint32_t bh_idx = task_id / total_q_tiles_per_head;
+            const uint32_t q_tile = task_id - bh_idx * total_q_tiles_per_head;
+            if (static_cast<int32_t>(q_tile * kBM) >= used_seqlen || num_kv_tiles == 0u) continue;
+            const uint32_t b_idx = bh_idx / static_cast<uint32_t>(H);
+            const uint32_t h_idx = bh_idx - b_idx * static_cast<uint32_t>(H);
+            const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * head_stride;
+            __gm__ const QKType* k_head = KVIsNZ ? (k_gm + static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (k_gm + head_off);
+            __gm__ const PVType* v_head = KVIsNZ ? (v_gm + static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (v_gm + head_off);
+            aic.load_q_via_l1k0(q_gm, bh_idx, q_tile, head_off);
+            for (uint32_t t = 0; t < num_kv_tiles; ++t) {
+                aic.run_cube1_single(k_head, v_head, t, ws_S_base[0] + t * kSlotSElems);
+            }
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+            uint32_t o_idx = 0;
+            for (uint32_t t = 0; t + 1u < num_kv_tiles; t += 2u) {
+                aic.run_cube2_pair(t, ws_P_base[0] + t * 16384u, ws_P_base[0] + (t + 1u) * 16384u, ws_O_base[0] + o_idx * 16384u);
+                ++o_idx;
+            }
+            if ((num_kv_tiles & 1u) != 0u) {
+                uint32_t last = num_kv_tiles - 1u;
+                aic.run_cube2_single(last, ws_P_base[0] + last * 16384u, ws_O_base[0] + o_idx * 16384u);
+            }
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            pipe_barrier(PIPE_ALL);
+        }
+    } else if (num_batches_ceil == 2u) {
+        // S in [1024..1024] (num_kv_tiles == 8): clean 2-batch per-Q-tile path
+        for (uint32_t task_id = aic_id; task_id < total_tasks; task_id += num_aics) {
+            const uint32_t bh_idx = task_id / total_q_tiles_per_head;
+            const uint32_t q_tile = task_id - bh_idx * total_q_tiles_per_head;
+            if (static_cast<int32_t>(q_tile * kBM) >= used_seqlen) continue;
+            const uint32_t b_idx = bh_idx / static_cast<uint32_t>(H);
+            const uint32_t h_idx = bh_idx - b_idx * static_cast<uint32_t>(H);
+            const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * head_stride;
+            __gm__ const QKType* k_head = KVIsNZ ? (k_gm + static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (k_gm + head_off);
+            __gm__ const PVType* v_head = KVIsNZ ? (v_gm + static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (v_gm + head_off);
+            aic.load_q_via_l1k0(q_gm, bh_idx, q_tile, head_off);
+
+            aic.load_kv_slot(k_head, v_head, 0u, 0u, 0u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            aic.load_kv_slot(k_head, v_head, 1u, 1u, 1u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                const uint32_t ev_rdy = (t & 1u) ? EVENT_ID2 : EVENT_ID1;
+                const uint32_t ev_fre = (t & 1u) ? EVENT_ID1 : EVENT_ID0;
+                wait_flag(PIPE_MTE2, PIPE_MTE1, ev_rdy);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[t & 1u]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                set_flag(PIPE_MTE1, PIPE_MTE2, ev_fre);
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, ev_fre);
+                if (t + 2u < 8u) {
+                    aic.load_kv_slot(k_head, v_head, t + 2u, t & 1u, t + 2u);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, ev_rdy);
+                }
+                aic.emit_S(ws_S_base[t >> 2u] + (t & 3u) * kSlotSElems, 3);
+                if (t == 3u || t == 7u) FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            }
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            pipe_barrier(PIPE_ALL);
+
+            FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+            aic.run_cube2_batch4_to_one_O(0u, ws_P_base[0], ws_O_base[0]);
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+            aic.run_cube2_batch4_to_one_O(4u, ws_P_base[1], ws_O_base[1]);
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+        }
+    } else {
+        // ====================================================================
+        // CONTINUOUS CROSS-Q-TILE STREAM (num_batches_ceil >= 3: 2K, 4K, 16K!)
+        //   ZERO Prologue/Epilogue bubbles across all 181 Q-tiles!
+        // ====================================================================
+        const uint32_t N = num_batches_ceil;
+
+        // Find first active task for this AIC
+        uint32_t cur_task = aic_id;
+        while (cur_task < total_tasks) {
+            uint32_t q_tile = cur_task % total_q_tiles_per_head;
+            if (static_cast<int32_t>(q_tile * kBM) < used_seqlen) break;
+            cur_task += num_aics;
+        }
+
+        if (cur_task < total_tasks) {
+            uint32_t bh_cur = cur_task / total_q_tiles_per_head;
+            uint32_t qt_cur = cur_task - bh_cur * total_q_tiles_per_head;
+            uint32_t b_cur  = bh_cur / static_cast<uint32_t>(H);
+            uint32_t h_cur  = bh_cur - b_cur * static_cast<uint32_t>(H);
+            uint64_t off_cur = static_cast<uint64_t>(b_cur) * batch_stride + static_cast<uint64_t>(h_cur) * head_stride;
+            __gm__ const QKType* k_head = KVIsNZ ? (k_gm + static_cast<uint64_t>(bh_cur) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (k_gm + off_cur);
+            __gm__ const PVType* v_head = KVIsNZ ? (v_gm + static_cast<uint64_t>(bh_cur) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (v_gm + off_cur);
+
+            // --- ONE-TIME Prologue for very first active task T_0 ---
+            aic.load_q_via_l1k0(q_gm, bh_cur, qt_cur, off_cur);
+            aic.load_kv_slot(k_head, v_head, 0u, 0u, 0u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            aic.load_kv_slot(k_head, v_head, 1u, 1u, 1u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                const uint32_t ev_rdy = (t & 1u) ? EVENT_ID2 : EVENT_ID1;
+                const uint32_t ev_fre = (t & 1u) ? EVENT_ID1 : EVENT_ID0;
+                wait_flag(PIPE_MTE2, PIPE_MTE1, ev_rdy);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[t & 1u]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                set_flag(PIPE_MTE1, PIPE_MTE2, ev_fre);
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_Q, l0b_K, true, 3);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, ev_fre);
+                aic.load_kv_slot(k_head, v_head, t + 2u, t & 1u, t + 2u); // N>=3 => t+2 in 2..9 < 12!
+                set_flag(PIPE_MTE2, PIPE_MTE1, ev_rdy);
+                aic.emit_S(ws_S_base[t >> 2u] + (t & 3u) * kSlotSElems, 3);
+                if (t == 3u || t == 7u) FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            }
+
+            // Preload K[8] into l0b_K (establishes continuous loop entry invariant!)
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+
+            uint32_t g_batch = 2u;
+            uint32_t v_base  = 0u;
+
+            while (true) {
+                // --- Main zero-bubble batches b = 2 .. N - 1 of current task ---
+                for (uint32_t b = 2u; b < N; ++b) {
+                    const uint32_t s_cur = g_batch & kRingMask;
+                    const uint32_t s_c2  = (g_batch - 2u) & kRingMask;
+                    const bool load_next = (b + 1u < N);
+                    FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                    aic.run_batch4_v7(
+                        k_head, v_head,
+                        b * 4u, v_base, v_base + (b - 2u) * 4u,
+                        load_next,
+                        ws_S_base[s_cur], ws_P_base[s_c2], ws_O_base[s_c2]);
+                    FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                    ++g_batch;
+                }
+
+                // Find next active task
+                uint32_t next_task = cur_task + num_aics;
+                while (next_task < total_tasks) {
+                    uint32_t q_tile = next_task % total_q_tiles_per_head;
+                    if (static_cast<int32_t>(q_tile * kBM) < used_seqlen) break;
+                    next_task += num_aics;
+                }
+
+                if (next_task >= total_tasks) {
+                    break; // Proceed to ONE-TIME final epilogue!
+                }
+
+                // --- ZERO-BUBBLE CROSS-Q-TILE TRANSITION ---
+                const uint32_t bh_nxt = next_task / total_q_tiles_per_head;
+                const uint32_t qt_nxt = next_task - bh_nxt * total_q_tiles_per_head;
+                const uint32_t b_nxt  = bh_nxt / static_cast<uint32_t>(H);
+                const uint32_t h_nxt  = bh_nxt - b_nxt * static_cast<uint32_t>(H);
+                const uint64_t off_nxt = static_cast<uint64_t>(b_nxt) * batch_stride + static_cast<uint64_t>(h_nxt) * head_stride;
+                __gm__ const QKType* k_head_nxt = KVIsNZ ? (k_gm + static_cast<uint64_t>(bh_nxt) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (k_gm + off_nxt);
+                __gm__ const PVType* v_head_nxt = KVIsNZ ? (v_gm + static_cast<uint64_t>(bh_nxt) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL) : (v_gm + off_nxt);
+
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                aic.load_q_via_l1k0(q_gm, bh_nxt, qt_nxt, off_nxt);
+
+                const uint32_t v_next_base = v_base + N * 4u;
+                aic.load_kv_slot(k_head_nxt, v_head_nxt, 0u, 0u, v_next_base + 0u);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+                aic.load_kv_slot(k_head_nxt, v_head_nxt, 1u, 1u, v_next_base + 1u);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+                TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+
+                // Transition Batch 0: Cube2(cur, N-2) -> ws_O[s_c2] || Cube1(next, 0..3) -> ws_S[s_cur]!
+                {
+                    const uint32_t s_cur = g_batch & kRingMask;
+                    const uint32_t s_c2  = (g_batch - 2u) & kRingMask;
+                    FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                    aic.run_batch4_v7(
+                        k_head_nxt, v_head_nxt,
+                        0u, v_next_base, v_base + (N - 2u) * 4u,
+                        true,
+                        ws_S_base[s_cur], ws_P_base[s_c2], ws_O_base[s_c2]);
+                    FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                    ++g_batch;
+                }
+
+                // Transition Batch 1: Cube2(cur, N-1) -> ws_O[s_c2] || Cube1(next, 4..7) -> ws_S[s_cur]!
+                {
+                    const uint32_t s_cur = g_batch & kRingMask;
+                    const uint32_t s_c2  = (g_batch - 2u) & kRingMask;
+                    FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                    aic.run_batch4_v7(
+                        k_head_nxt, v_head_nxt,
+                        4u, v_next_base, v_base + (N - 1u) * 4u,
+                        true,
+                        ws_S_base[s_cur], ws_P_base[s_c2], ws_O_base[s_c2]);
+                    FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                    ++g_batch;
+                }
+
+                cur_task = next_task;
+                k_head   = k_head_nxt;
+                v_head   = v_head_nxt;
+                v_base   = v_next_base;
+            }
+
+            // --- ONE-TIME Final Epilogue for very last active task T_{M-1} ---
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+            pipe_barrier(PIPE_ALL);
+
+            {
+                const uint32_t s0 = (g_batch - 2u) & kRingMask;
+                FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                aic.run_cube2_batch4_to_one_O(v_base + (N - 2u) * 4u, ws_P_base[s0], ws_O_base[s0]);
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                ++g_batch;
+
+                const uint32_t s1 = (g_batch - 2u) & kRingMask;
+                FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                aic.run_cube2_batch4_to_one_O(v_base + (N - 1u) * 4u, ws_P_base[s1], ws_O_base[s1]);
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                ++g_batch;
+            }
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+#endif // __DAV_CUBE__
+
+#ifdef __DAV_VEC__
+    const uint32_t sub_id = static_cast<uint32_t>(get_subblockid());
+    const uint32_t aiv_row_offset = sub_id * kHalfRows;
+
+    set_ctrl(sbitset0(sbitset0(get_ctrl(), 59), 48));
+    VecMaskGuard::SetFullAll();
+
+    __ubuf__ half*  ub_Sh0   = reinterpret_cast<__ubuf__ half*>(0u);
+    __ubuf__ half*  ub_Sh1   = reinterpret_cast<__ubuf__ half*>(16384u);
+    __ubuf__ half*  ub_Sh2   = reinterpret_cast<__ubuf__ half*>(32768u);
+    __ubuf__ half*  ub_Sh3   = reinterpret_cast<__ubuf__ half*>(49152u);
+    __ubuf__ half*  ub_P0_h  = reinterpret_cast<__ubuf__ half*>(65536u);
+    __ubuf__ half*  ub_P1_h  = reinterpret_cast<__ubuf__ half*>(81920u);
+    __ubuf__ half*  ub_Psum  = reinterpret_cast<__ubuf__ half*>(98304u);
+    __ubuf__ float* ub_Opart_h = reinterpret_cast<__ubuf__ float*>(114688u);
+
+    __ubuf__ float* ub_Sf0   = reinterpret_cast<__ubuf__ float*>(0u);
+    __ubuf__ float* ub_Sf1   = reinterpret_cast<__ubuf__ float*>(32768u);
+    __ubuf__ float* ub_Sf2   = reinterpret_cast<__ubuf__ float*>(65536u);
+    __ubuf__ float* ub_Sf3   = reinterpret_cast<__ubuf__ float*>(98304u);
+    __ubuf__ float* ub_Oacc  = reinterpret_cast<__ubuf__ float*>(SIsFP16 ? 147456u : 131072u);
+    __ubuf__ half*  ub_P_buf = reinterpret_cast<__ubuf__ half*>(SIsFP16 ? 65536u : 163840u);
+    __ubuf__ float* ub_tmp   = reinterpret_cast<__ubuf__ float*>(163840u);
+    __ubuf__ float* ub_tmp32 = reinterpret_cast<__ubuf__ float*>(180224u);
+    __ubuf__ float* ub_brcb  = reinterpret_cast<__ubuf__ float*>(188416u);
+
+    __ubuf__ float* ub_m_prev = reinterpret_cast<__ubuf__ float*>(190464u);
+    __ubuf__ float* ub_m_new  = reinterpret_cast<__ubuf__ float*>(190720u);
+    __ubuf__ float* ub_m_pair = reinterpret_cast<__ubuf__ float*>(190976u);
+    __ubuf__ float* ub_l_prev = reinterpret_cast<__ubuf__ float*>(191232u);
+    __ubuf__ float* ub_l_pair = reinterpret_cast<__ubuf__ float*>(191488u);
+    __ubuf__ float* ub_ones   = reinterpret_cast<__ubuf__ float*>(191744u);
+    __ubuf__ half*  ub_m_h    = reinterpret_cast<__ubuf__ half*>(194048u);
+    __ubuf__ float* ub_scale_ring[8] = {
+        reinterpret_cast<__ubuf__ float*>(192000u),
+        reinterpret_cast<__ubuf__ float*>(192256u),
+        reinterpret_cast<__ubuf__ float*>(192512u),
+        reinterpret_cast<__ubuf__ float*>(192768u),
+        reinterpret_cast<__ubuf__ float*>(193024u),
+        reinterpret_cast<__ubuf__ float*>(193280u),
+        reinterpret_cast<__ubuf__ float*>(193536u),
+        reinterpret_cast<__ubuf__ float*>(193792u)
+    };
+
+    vector_dup(ub_ones, 1.0f, 1, 1, 1, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    struct AivHelpers {
+        __ubuf__ half*  ub_Sh0;
+        __ubuf__ half*  ub_Sh1;
+        __ubuf__ half*  ub_Sh2;
+        __ubuf__ half*  ub_Sh3;
+        __ubuf__ half*  ub_P0_h;
+        __ubuf__ half*  ub_P1_h;
+        __ubuf__ half*  ub_Psum;
+        __ubuf__ float* ub_Opart_h;
+        __ubuf__ float* ub_Sf0;
+        __ubuf__ float* ub_Sf1;
+        __ubuf__ float* ub_Sf2;
+        __ubuf__ float* ub_Sf3;
+        __ubuf__ float* ub_Oacc;
+        __ubuf__ half*  ub_P_buf;
+        __ubuf__ float* ub_tmp;
+        __ubuf__ float* ub_tmp32;
+        __ubuf__ float* ub_brcb;
+        __ubuf__ float* ub_m_prev;
+        __ubuf__ float* ub_m_new;
+        __ubuf__ float* ub_m_pair;
+        __ubuf__ float* ub_l_prev;
+        __ubuf__ float* ub_l_pair;
+        __ubuf__ half*  ub_m_h;
+        __ubuf__ float* ub_scale_ring[8];
+        uint32_t        aiv_row_offset;
+        int32_t         used_seqlen;
+        float           scale;
+
+        __aicore__ __forceinline__ uint32_t valid_cols(uint32_t tile_idx) const {
+            const int32_t rem = used_seqlen - static_cast<int32_t>(tile_idx * kBN);
+            if (rem <= 0) return 0u;
+            return (rem < static_cast<int32_t>(kBN)) ? static_cast<uint32_t>(rem) : kBN;
+        }
+
+        __aicore__ __forceinline__ void apply_O_ub(__ubuf__ float* ub_Opart, __ubuf__ float* ub_Otmp, uint32_t o_idx) {
+            if (o_idx == 0u) {
+                vadds(ub_Oacc, ub_Opart, 0.0f, 128, 1, 1, 8, 8);
+            } else {
+                Broadcast64F32(ub_brcb, ub_scale_ring[o_idx & 7u]);
+                pipe_barrier(PIPE_V);
+                vmul(ub_Otmp,      ub_Oacc,      ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+                vmul(ub_Otmp + 64, ub_Oacc + 64, ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+                pipe_barrier(PIPE_V);
+                vadd(ub_Oacc, ub_Otmp, ub_Opart, 128, 1, 1, 1, 8, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+        }
+
+        __aicore__ __forceinline__ void apply_O_from_gm(__gm__ const float* src_o_tile, uint32_t o_idx) {
+            __ubuf__ float* dst_op = SIsFP16 ? ub_Opart_h : ub_Sf2;
+            __ubuf__ float* dst_ot = SIsFP16 ? ub_Sf0     : ub_Sf3;
+            CopyGmToUbContig(dst_op, src_o_tile + static_cast<uint64_t>(aiv_row_offset) * kD, kHalfRows * kD * sizeof(float));
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+            apply_O_ub(dst_op, dst_ot, o_idx);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        }
+
+        // Ultra-fast v8 128-wide FP16-S Unified 512-key Batch:
+        //   - EARLY NotifyGroup<PIPE_MTE3>(kFlagVecDone) immediately after P3 MTE3
+        //     (fires ~800 cycles EARLIER while RowSum + O_acc execute in parallel!)
+        //   - ZERO end-of-batch MTE3 drain (MTE3(P2,P3) overlaps RowSum + O_acc + next MTE2!)
+        __aicore__ __forceinline__ void process_batch_512_fp16s(
+            uint32_t batch_idx, uint32_t k0,
+            __gm__ const half* ws_S,
+            __gm__ PVType* ws_P,
+            __gm__ const float* ws_O,
+            uint32_t o_idx,
+            bool notify_early)
+        {
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kBN;
+            const uint32_t vc0 = valid_cols(k0 + 0u);
+            const uint32_t vc1 = valid_cols(k0 + 1u);
+            const uint32_t vc2 = valid_cols(k0 + 2u);
+            const uint32_t vc3 = valid_cols(k0 + 3u);
+
+            // Launch 4x16KB FP16 S + optional 32KB FP32 O concurrently
+            CopyGmToUbContig(ub_Sh0, ws_S + 0u     + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            CopyGmToUbContig(ub_Sh1, ws_S + 16384u + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            CopyGmToUbContig(ub_Sh2, ws_S + 32768u + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            CopyGmToUbContig(ub_Sh3, ws_S + 49152u + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            if (ws_O != nullptr) {
+                CopyGmToUbContig(ub_Opart_h, ws_O + row_off, 32768u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            }
+
+            // 128-wide FP16 RowMax across all 4 tiles (wait previous batch's MTE3(P2,P3) here — already done!)
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            if (vc0 < kBN) { MaskTailCols64x128_F16Val(ub_Sh0, vc0, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            if (vc1 < kBN) { MaskTailCols64x128_F16Val(ub_Sh1, vc1, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            vmax(ub_P0_h, ub_Sh0, ub_Sh1, 64, 1, 1, 1, 8, 8, 8);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            if (vc2 < kBN) { MaskTailCols64x128_F16Val(ub_Sh2, vc2, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            if (vc3 < kBN) { MaskTailCols64x128_F16Val(ub_Sh3, vc3, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            vmax(ub_P1_h, ub_Sh2, ub_Sh3, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+
+            vmax(ub_Psum, ub_P0_h, ub_P1_h, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            ReduceMax128_FP16ToF32(ub_m_pair, ub_Psum, ub_P0_h, reinterpret_cast<__ubuf__ half*>(ub_tmp32));
+            pipe_barrier(PIPE_V);
+
+            if (batch_idx == 0u) {
+                vadds(ub_m_new, ub_m_pair, 0.0f, 1, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            } else {
+                vmax(ub_m_new, ub_m_pair, ub_m_prev, 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vsub(ub_scale_ring[batch_idx & 7u], ub_m_prev, ub_m_new, 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vexp(ub_scale_ring[batch_idx & 7u], ub_scale_ring[batch_idx & 7u], 1, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            }
+            vconv_f322f16(ub_m_h, ub_m_new, 1, 1, 1, 4, 8);
+            pipe_barrier(PIPE_V);
+            __ubuf__ half* brcb_h = reinterpret_cast<__ubuf__ half*>(ub_brcb);
+            Broadcast64F16(brcb_h, ub_m_h);
+            pipe_barrier(PIPE_V);
+
+            // --- Paired Tiles 0 & 1 ---
+            vsub(ub_P0_h, ub_Sh0, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            vsub(ub_P1_h, ub_Sh1, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            pipe_barrier(PIPE_V);
+            vexp(ub_P0_h, ub_P0_h, 64, 1, 1, 8, 8);
+            if (vc0 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P0_h, vc0, static_cast<half>(0.0f)); }
+            vexp(ub_P1_h, ub_P1_h, 64, 1, 1, 8, 8);
+            if (vc1 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P1_h, vc1, static_cast<half>(0.0f)); }
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum, ub_P0_h, ub_P1_h, 64, 1, 1, 1, 8, 8, 8);
+            if constexpr (kPVIsBF16) {
+                pipe_barrier(PIPE_V);
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P0_h), ub_P0_h, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmContig(ws_P + 0u + row_off, ub_P0_h, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            if constexpr (kPVIsBF16) {
+                pipe_barrier(PIPE_V);
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P1_h), ub_P1_h, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            CopyUbToGmContig(ws_P + 16384u + row_off, ub_P1_h, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+            // --- Paired Tiles 2 & 3 ---
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            vsub(ub_P0_h, ub_Sh2, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            vsub(ub_P1_h, ub_Sh3, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            pipe_barrier(PIPE_V);
+
+            vexp(ub_P0_h, ub_P0_h, 64, 1, 1, 8, 8);
+            if (vc2 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P0_h, vc2, static_cast<half>(0.0f)); }
+            vexp(ub_P1_h, ub_P1_h, 64, 1, 1, 8, 8);
+            if (vc3 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P1_h, vc3, static_cast<half>(0.0f)); }
+            pipe_barrier(PIPE_V);
+            vadd(ub_Sh0, ub_Psum, ub_P0_h, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum, ub_Sh0, ub_P1_h, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P0_h), ub_P0_h, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmContig(ws_P + 32768u + row_off, ub_P0_h, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+            if constexpr (kPVIsBF16) {
+                pipe_barrier(PIPE_V);
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P1_h), ub_P1_h, ub_tmp32);
+            }
+            // Ensure ws_O finished streaming into ub_Opart_h BEFORE firing early VecDone!
+            if (ws_O != nullptr) {
+                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            CopyUbToGmContig(ws_P + 49152u + row_off, ub_P1_h, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            if (notify_early) {
+                // EARLY Notify: AIC wakes up ~800 cycles sooner while RowSum + O_acc run in parallel!
+                FftsSync::NotifyGroup<PIPE_MTE3>(FftsSync::kFlagVecDone);
+            }
+
+            pipe_barrier(PIPE_V);
+            RowSum128_FP16_Fast(ub_l_pair, ub_Psum, ub_Sh0, reinterpret_cast<__ubuf__ half*>(ub_tmp32));
+            pipe_barrier(PIPE_V);
+            if (batch_idx == 0u) {
+                vadds(ub_l_prev, ub_l_pair, 0.0f, 1, 1, 1, 8, 8);
+                vadds(ub_m_prev, ub_m_new,  0.0f, 1, 1, 1, 8, 8);
+            } else {
+                vmul(ub_l_prev, ub_l_prev, ub_scale_ring[batch_idx & 7u], 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vadd(ub_l_prev, ub_l_prev, ub_l_pair, 1, 1, 1, 1, 8, 8, 8);
+                vadds(ub_m_prev, ub_m_new, 0.0f, 1, 1, 1, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+
+            if (ws_O != nullptr) {
+                apply_O_ub(ub_Opart_h, ub_Sf0, o_idx);
+            }
+
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        }
+
+        // FP32-S Unified 512-key Batch (fallback when SIsFP16=false)
+        __aicore__ __forceinline__ void process_batch_512_fp32s(
+            uint32_t batch_idx, uint32_t k0,
+            __gm__ const float* ws_S,
+            __gm__ PVType* ws_P,
+            __gm__ const float* ws_O,
+            uint32_t o_idx)
+        {
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kBN;
+            const uint32_t vc0 = valid_cols(k0 + 0u);
+            const uint32_t vc1 = valid_cols(k0 + 1u);
+            const uint32_t vc2 = valid_cols(k0 + 2u);
+            const uint32_t vc3 = valid_cols(k0 + 3u);
+
+            CopyGmToUbContig(ub_Sf0, ws_S + 0u     + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            CopyGmToUbContig(ub_Sf1, ws_S + 16384u + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            CopyGmToUbContig(ub_Sf2, ws_S + 32768u + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            CopyGmToUbContig(ub_Sf3, ws_S + 49152u + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            vmuls(ub_Sf0, ub_Sf0, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc0 < kBN) { MaskTailCols64x128(ub_Sf0, vc0, -3.3e38f); pipe_barrier(PIPE_V); }
+            RowMaxFoldHalf64x128(ub_tmp, ub_Sf0);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            vmuls(ub_Sf1, ub_Sf1, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc1 < kBN) { MaskTailCols64x128(ub_Sf1, vc1, -3.3e38f); pipe_barrier(PIPE_V); }
+            pipe_barrier(PIPE_V);
+            vmax(ub_tmp, ub_tmp, ub_Sf1,      64, 1, 1, 1, 8, 8, 16); pipe_barrier(PIPE_V);
+            vmax(ub_tmp, ub_tmp, ub_Sf1 + 64, 64, 1, 1, 1, 8, 8, 16);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            vmuls(ub_Sf2, ub_Sf2, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc2 < kBN) { MaskTailCols64x128(ub_Sf2, vc2, -3.3e38f); pipe_barrier(PIPE_V); }
+            pipe_barrier(PIPE_V);
+            vmax(ub_tmp, ub_tmp, ub_Sf2,      64, 1, 1, 1, 8, 8, 16); pipe_barrier(PIPE_V);
+            vmax(ub_tmp, ub_tmp, ub_Sf2 + 64, 64, 1, 1, 1, 8, 8, 16);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            vmuls(ub_Sf3, ub_Sf3, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc3 < kBN) { MaskTailCols64x128(ub_Sf3, vc3, -3.3e38f); pipe_barrier(PIPE_V); }
+            pipe_barrier(PIPE_V);
+            RowMaxFinish256(ub_m_pair, ub_tmp, ub_Sf3, ub_tmp32); pipe_barrier(PIPE_V);
+
+            if (batch_idx == 0u) {
+                vadds(ub_m_new, ub_m_pair, 0.0f, 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            } else {
+                vmax(ub_m_new, ub_m_pair, ub_m_prev, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vsub(ub_scale_ring[batch_idx & 7u], ub_m_prev, ub_m_new, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vexp(ub_scale_ring[batch_idx & 7u], ub_scale_ring[batch_idx & 7u], 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            }
+            Broadcast64F32(ub_brcb, ub_m_new); pipe_barrier(PIPE_V);
+
+            SoftmaxSubCastExp64x128_F16(ub_Sf0, ub_P_buf, ub_brcb, vc0);
+            if constexpr (kPVIsBF16) {
+                pipe_barrier(PIPE_V);
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_Sf0), ub_P_buf, ub_tmp32);
+                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                CopyUbToGmContig(ws_P + 0u + row_off, ub_Sf0, 16384u);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            } else {
+                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                CopyUbToGmContig(ws_P + 0u + row_off, ub_P_buf, 16384u);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            }
+
+            __ubuf__ float* ub_sub_tmp = ub_Sf0;
+            __ubuf__ half*  ub_P_alt   = reinterpret_cast<__ubuf__ half*>(ub_Sf0 + 4096u);
+            __ubuf__ half*  ub_Psum_f  = reinterpret_cast<__ubuf__ half*>(ub_Sf1);
+
+            SoftmaxSubCastExp64x128_F16_Fast(ub_Sf1, ub_P_alt, ub_sub_tmp, ub_brcb, vc1);
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum_f, ub_P_buf, ub_P_alt, 64, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P_alt), ub_P_alt, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            CopyUbToGmContig(ws_P + 16384u + row_off, ub_P_alt, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+            if constexpr (!kPVIsBF16) {
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            }
+            SoftmaxSubCastExp64x128_F16_Fast(ub_Sf2, ub_P_buf, ub_sub_tmp, ub_brcb, vc2);
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum_f, ub_Psum_f, ub_P_buf, 64, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P_buf), ub_P_buf, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            if (ws_O != nullptr) {
+                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2); wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                CopyGmToUbContig(ub_Sf2, ws_O + row_off, 32768u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            }
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmContig(ws_P + 32768u + row_off, ub_P_buf, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            SoftmaxSubCastExp64x128_F16_Fast(ub_Sf3, ub_P_alt, ub_sub_tmp, ub_brcb, vc3);
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum_f, ub_Psum_f, ub_P_alt, 64, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_8KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P_alt), ub_P_alt, ub_tmp32);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            CopyUbToGmContig(ws_P + 49152u + row_off, ub_P_alt, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            pipe_barrier(PIPE_V);
+
+            RowSum128_FP16_Fast(ub_l_pair, ub_Psum_f, reinterpret_cast<__ubuf__ half*>(ub_sub_tmp), reinterpret_cast<__ubuf__ half*>(ub_tmp32));
+            pipe_barrier(PIPE_V);
+            if (batch_idx == 0u) {
+                vadds(ub_l_prev, ub_l_pair, 0.0f, 1, 1, 1, 8, 8);
+                vadds(ub_m_prev, ub_m_new,  0.0f, 1, 1, 1, 8, 8);
+            } else {
+                vmul(ub_l_prev, ub_l_prev, ub_scale_ring[batch_idx & 7u], 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vadd(ub_l_prev, ub_l_prev, ub_l_pair, 1, 1, 1, 1, 8, 8, 8);
+                vadds(ub_m_prev, ub_m_new, 0.0f, 1, 1, 1, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+
+            if (ws_O != nullptr) {
+                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+                apply_O_ub(ub_Sf2, ub_Sf3, o_idx);
+            }
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        }
+
+        __aicore__ __forceinline__ void process_pair_short(
+            uint32_t pair_idx, uint32_t k0,
+            __gm__ const SType* src_S0, __gm__ const SType* src_S1,
+            __gm__ PVType* dst_P0, __gm__ PVType* dst_P1)
+        {
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kBN;
+            const uint32_t vc0 = valid_cols(k0 + 0u);
+            const uint32_t vc1 = valid_cols(k0 + 1u);
+
+            CopyGmToUbContig(ub_Sf0, reinterpret_cast<__gm__ const float*>(src_S0) + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            CopyGmToUbContig(ub_Sf1, reinterpret_cast<__gm__ const float*>(src_S1) + row_off, 32768u); set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            vmuls(ub_Sf0, ub_Sf0, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc0 < kBN) { MaskTailCols64x128(ub_Sf0, vc0, -3.3e38f); pipe_barrier(PIPE_V); }
+            RowMaxFoldHalf64x128(ub_tmp, ub_Sf0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            vmuls(ub_Sf1, ub_Sf1, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc1 < kBN) { MaskTailCols64x128(ub_Sf1, vc1, -3.3e38f); pipe_barrier(PIPE_V); }
+            RowMaxFinish256(ub_m_pair, ub_tmp, ub_Sf1, ub_tmp32); pipe_barrier(PIPE_V);
+
+            if (pair_idx == 0u) {
+                vadds(ub_m_new, ub_m_pair, 0.0f, 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            } else {
+                vmax(ub_m_new, ub_m_pair, ub_m_prev, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vsub(ub_scale_ring[pair_idx & 7u], ub_m_prev, ub_m_new, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vexp(ub_scale_ring[pair_idx & 7u], ub_scale_ring[pair_idx & 7u], 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            }
+            Broadcast64F32(ub_brcb, ub_m_new); pipe_barrier(PIPE_V);
+
+            __ubuf__ half* ub_P1_local = reinterpret_cast<__ubuf__ half*>(ub_Sf3);
+            SoftmaxSubCastExp64x128_F16(ub_Sf0, ub_P_buf, ub_brcb, vc0);
+            SoftmaxSubCastExp64x128_F16(ub_Sf1, ub_P1_local, ub_brcb, vc1);
+            pipe_barrier(PIPE_V);
+            RowSum256_FP16(ub_l_pair, ub_P_buf, ub_P1_local, reinterpret_cast<__ubuf__ half*>(ub_Sf0), reinterpret_cast<__ubuf__ half*>(ub_tmp32));
+            pipe_barrier(PIPE_V);
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_32KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P_buf), ub_P_buf, ub_Sf0);
+                pipe_barrier(PIPE_V);
+                ConvertF16ToBF16_64x128_32KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P1_local), ub_P1_local, ub_Sf0);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); CopyUbToGmContig(dst_P0 + row_off, ub_P_buf, 16384u); set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            CopyUbToGmContig(dst_P1 + row_off, ub_P1_local, 16384u); set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            if (pair_idx == 0u) {
+                vadds(ub_l_prev, ub_l_pair, 0.0f, 1, 1, 1, 8, 8);
+                vadds(ub_m_prev, ub_m_new,  0.0f, 1, 1, 1, 8, 8);
+            } else {
+                vmul(ub_l_prev, ub_l_prev, ub_scale_ring[pair_idx & 7u], 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vadd(ub_l_prev, ub_l_prev, ub_l_pair, 1, 1, 1, 1, 8, 8, 8);
+                vadds(ub_m_prev, ub_m_new, 0.0f, 1, 1, 1, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        }
+
+        __aicore__ __forceinline__ void process_single_short(
+            uint32_t group_idx, uint32_t k0,
+            __gm__ const SType* src_S0, __gm__ PVType* dst_P0)
+        {
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kBN;
+            const uint32_t vc0 = valid_cols(k0);
+
+            CopyGmToUbContig(ub_Sf0, reinterpret_cast<__gm__ const float*>(src_S0) + row_off, 32768u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0); wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            vmuls(ub_Sf0, ub_Sf0, scale, 128, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            if (vc0 < kBN) { MaskTailCols64x128(ub_Sf0, vc0, -3.3e38f); pipe_barrier(PIPE_V); }
+            RowMax64x128(ub_m_pair, ub_Sf0, ub_tmp, ub_tmp32); pipe_barrier(PIPE_V);
+
+            if (group_idx == 0u) {
+                vadds(ub_m_new, ub_m_pair, 0.0f, 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            } else {
+                vmax(ub_m_new, ub_m_pair, ub_m_prev, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vsub(ub_scale_ring[group_idx & 7u], ub_m_prev, ub_m_new, 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vexp(ub_scale_ring[group_idx & 7u], ub_scale_ring[group_idx & 7u], 1, 1, 1, 8, 8); pipe_barrier(PIPE_V);
+            }
+            Broadcast64F32(ub_brcb, ub_m_new); pipe_barrier(PIPE_V);
+            SoftmaxSubCastExp64x128_F16(ub_Sf0, ub_P_buf, ub_brcb, vc0);
+            pipe_barrier(PIPE_V);
+            RowSum128_FP16(ub_l_pair, ub_P_buf, reinterpret_cast<__ubuf__ half*>(ub_Sf0), reinterpret_cast<__ubuf__ half*>(ub_tmp32));
+            pipe_barrier(PIPE_V);
+            if constexpr (kPVIsBF16) {
+                ConvertF16ToBF16_64x128_32KB(reinterpret_cast<__ubuf__ bfloat16_t*>(ub_P_buf), ub_P_buf, ub_Sf0);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0); wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmContig(dst_P0 + row_off, ub_P_buf, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            if (group_idx == 0u) {
+                vadds(ub_l_prev, ub_l_pair, 0.0f, 1, 1, 1, 8, 8);
+                vadds(ub_m_prev, ub_m_new,  0.0f, 1, 1, 1, 8, 8);
+            } else {
+                vmul(ub_l_prev, ub_l_prev, ub_scale_ring[group_idx & 7u], 1, 1, 1, 1, 8, 8, 8); pipe_barrier(PIPE_V);
+                vadd(ub_l_prev, ub_l_prev, ub_l_pair, 1, 1, 1, 1, 8, 8, 8);
+                vadds(ub_m_prev, ub_m_new, 0.0f, 1, 1, 1, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        }
+    };
+
+    AivHelpers aiv;
+    aiv.ub_Sh0 = ub_Sh0; aiv.ub_Sh1 = ub_Sh1; aiv.ub_Sh2 = ub_Sh2; aiv.ub_Sh3 = ub_Sh3;
+    aiv.ub_P0_h = ub_P0_h; aiv.ub_P1_h = ub_P1_h; aiv.ub_Psum = ub_Psum; aiv.ub_Opart_h = ub_Opart_h;
+    aiv.ub_Sf0 = ub_Sf0; aiv.ub_Sf1 = ub_Sf1; aiv.ub_Sf2 = ub_Sf2; aiv.ub_Sf3 = ub_Sf3;
+    aiv.ub_Oacc = ub_Oacc; aiv.ub_P_buf = ub_P_buf;
+    aiv.ub_tmp = ub_tmp; aiv.ub_tmp32 = ub_tmp32; aiv.ub_brcb = ub_brcb;
+    aiv.ub_m_prev = ub_m_prev; aiv.ub_m_new = ub_m_new; aiv.ub_m_pair = ub_m_pair;
+    aiv.ub_l_prev = ub_l_prev; aiv.ub_l_pair = ub_l_pair; aiv.ub_m_h = ub_m_h;
+    for (int i = 0; i < 8; ++i) aiv.ub_scale_ring[i] = ub_scale_ring[i];
+    aiv.aiv_row_offset = aiv_row_offset;
+    aiv.used_seqlen = used_seqlen;
+    aiv.scale = scale;
+
+    uint32_t g_batch = 0u;
+    bool is_first_active_task = true;
+
+    for (uint32_t task_id = aic_id; task_id < total_tasks; task_id += num_aics) {
+        const uint32_t bh_idx  = task_id / total_q_tiles_per_head;
+        const uint32_t q_tile  = task_id - bh_idx * total_q_tiles_per_head;
+        const int32_t  q_start = static_cast<int32_t>(q_tile * kBM);
+
+        const uint32_t b_idx = bh_idx / static_cast<uint32_t>(H);
+        const uint32_t h_idx = bh_idx - b_idx * static_cast<uint32_t>(H);
+        const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * o_head_stride;
+
+        __gm__ OutType* o_head = o_gm + head_off;
+        const int32_t my_q_start = q_start + static_cast<int32_t>(aiv_row_offset);
+        const uint32_t my_total_rows = (my_q_start < S)
+            ? static_cast<uint32_t>((S - my_q_start) < static_cast<int32_t>(kHalfRows) ? (S - my_q_start) : static_cast<int32_t>(kHalfRows))
+            : 0u;
+
+        if (q_start >= used_seqlen || num_kv_tiles == 0u) {
+            if (my_total_rows > 0u) {
+                vector_dup(ub_Oacc, 0.0f, 128, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+                CastOut64x128<OutType>(reinterpret_cast<__ubuf__ OutType*>(ub_P_buf), ub_Oacc);
+                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                CopyUbToGmRows128<OutType>(
+                    o_head + static_cast<uint64_t>(my_q_start) * o_row_stride,
+                    reinterpret_cast<__ubuf__ const OutType*>(ub_P_buf),
+                    my_total_rows,
+                    static_cast<uint32_t>(o_row_stride));
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            }
+            continue;
+        }
+
+        if (!use_stream_path) {
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            uint32_t g_idx = 0u;
+            for (uint32_t t = 0u; t + 1u < num_kv_tiles; t += 2u) {
+                aiv.process_pair_short(g_idx, t, ws_S_base[0] + t * kSlotSElems, ws_S_base[0] + (t + 1u) * kSlotSElems,
+                                       ws_P_base[0] + t * 16384u, ws_P_base[0] + (t + 1u) * 16384u);
+                ++g_idx;
+            }
+            if ((num_kv_tiles & 1u) != 0u) {
+                uint32_t last = num_kv_tiles - 1u;
+                aiv.process_single_short(g_idx, last, ws_S_base[0] + last * kSlotSElems, ws_P_base[0] + last * 16384u);
+                ++g_idx;
+            }
+            FftsSync::NotifyGroup<PIPE_MTE3>(FftsSync::kFlagVecDone);
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            for (uint32_t o_i = 0u; o_i < g_idx; ++o_i) {
+                aiv.apply_O_from_gm(ws_O_base[0] + o_i * 16384u, o_i);
+            }
+        } else if (num_batches_ceil == 2u) {
+            if constexpr (SIsFP16) {
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            }
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+                if constexpr (SIsFP16) {
+                    aiv.process_batch_512_fp16s(b, b * 4u, ws_S_base[b], ws_P_base[b], nullptr, 0u, true);
+                } else {
+                    aiv.process_batch_512_fp32s(b, b * 4u, ws_S_base[b], ws_P_base[b], nullptr, 0u);
+                    FftsSync::NotifyGroup<PIPE_MTE3>(FftsSync::kFlagVecDone);
+                }
+            }
+            if constexpr (SIsFP16) {
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            }
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            aiv.apply_O_from_gm(ws_O_base[0], 0u);
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            aiv.apply_O_from_gm(ws_O_base[1], 1u);
+        } else {
+            // CONTINUOUS CROSS-Q-TILE STREAM (4-slot ring + Early NotifyGroup!)
+            const uint32_t N = num_batches_ceil;
+            uint32_t o_received = 0u;
+
+            if constexpr (SIsFP16) {
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            }
+
+            for (uint32_t b = 0u; b < N; ++b) {
+                const uint32_t g_cur = g_batch + b;
+                const uint32_t s_cur = g_cur & kRingMask;
+                const uint32_t s_o   = (g_cur - 2u) & kRingMask;
+                if (is_first_active_task || b >= 2u) {
+                    FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+                }
+                __gm__ const float* ws_O_ptr = (b >= 2u) ? ws_O_base[s_o] : nullptr;
+                if constexpr (SIsFP16) {
+                    aiv.process_batch_512_fp16s(b, b * 4u, ws_S_base[s_cur], ws_P_base[s_cur], ws_O_ptr, o_received, true);
+                } else {
+                    aiv.process_batch_512_fp32s(b, b * 4u, ws_S_base[s_cur], ws_P_base[s_cur], ws_O_ptr, o_received);
+                    FftsSync::NotifyGroup<PIPE_MTE3>(FftsSync::kFlagVecDone);
+                }
+                if (b >= 2u) ++o_received;
+            }
+            if constexpr (SIsFP16) {
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            }
+            g_batch += N;
+
+            // Epilogue drain: receive O for batches N-2 and N-1 (at slots (g_batch-2)&mask and (g_batch-1)&mask!)
+            const uint32_t s0 = (g_batch - 2u) & kRingMask;
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            aiv.apply_O_from_gm(ws_O_base[s0], o_received++);
+
+            const uint32_t s1 = (g_batch - 1u) & kRingMask;
+            FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            aiv.apply_O_from_gm(ws_O_base[s1], o_received++);
+
+            is_first_active_task = false;
+        }
+
+        // Final Normalization & Output Store
+        if (my_total_rows > 0u) {
+            vdiv(ub_l_pair, ub_ones, ub_l_prev, 1, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            Broadcast64F32(ub_brcb, ub_l_pair);
+            pipe_barrier(PIPE_V);
+            vmul(ub_Oacc,      ub_Oacc,      ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+            vmul(ub_Oacc + 64, ub_Oacc + 64, ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+            pipe_barrier(PIPE_V);
+
+            const int32_t valid_in_slice = used_seqlen - my_q_start;
+            if (valid_in_slice <= 0) {
+                vector_dup(ub_Oacc, 0.0f, 128, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            } else if (valid_in_slice < static_cast<int32_t>(my_total_rows)) {
+                const uint32_t pad_rows = my_total_rows - static_cast<uint32_t>(valid_in_slice);
+                vector_dup(ub_Oacc + static_cast<uint32_t>(valid_in_slice) * kD, 0.0f, static_cast<uint8_t>(pad_rows * 2u), 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            }
+
+            CastOut64x128<OutType>(reinterpret_cast<__ubuf__ OutType*>(ub_P_buf), ub_Oacc);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmRows128<OutType>(
+                o_head + static_cast<uint64_t>(my_q_start) * o_row_stride,
+                reinterpret_cast<__ubuf__ const OutType*>(ub_P_buf),
+                my_total_rows,
+                static_cast<uint32_t>(o_row_stride));
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+#endif // __DAV_VEC__
+}
+
+// ============================================================================
+// Kernel 3: v9 Dual-Q-Tile (BM=256: Q0 + Q1 sharing K & V in L1 & L0B!)
+//   - Cuts K_nz & V_nz L2 traffic by 50% (-15.3 GB!), AIC MTE2 by 33%,
+//     AIC MTE1(K/V) by 50%, Q-tile transitions & FFTS messages by 50%!
+//   - All 4 L0C buffers live simultaneously (S0/S1/O0/O1 = 4 x 64 KB = 256 KB):
+//       1536-cycle Fixpipe-to-reuse gap -> ZERO Fixpipe stalls!
+//   - Strict 4-step Cube/MTE1/MTE2 overlap (every step's MTE1 < 512 cyc)!
+//   - AIV: Dual persistent FP32 Oacc0/Oacc1 + zero-wait MTE2(Opart) +
+//       ping-pong S-buffer prefetch of Q1 during Q0 + early NotifyGroup!
+// ============================================================================
+template <typename QKType, typename OutType, typename LayoutTag>
+__global__ __aicore__ __mix__(1, 2) void MinimaxH3A3FlashAttnDualQKernel(
+    __gm__ const QKType* q_scaled_gm,
+    __gm__ const QKType* k_nz_gm,
+    __gm__ const half* v_nz_gm,
+    __gm__ OutType* o_gm,
+    __gm__ uint8_t* workspace_gm,
+    uint64_t ffts_addr,
+    int32_t B,
+    int32_t H,
+    int32_t S,
+    int32_t used_seqlen)
+{
+    FftsSync::Init(ffts_addr);
+
+    const uint32_t num_aics = static_cast<uint32_t>(get_block_num());
+    const uint32_t aic_id   = static_cast<uint32_t>(get_block_idx());
+
+    const uint32_t total_q_tiles_per_head = static_cast<uint32_t>((S + static_cast<int32_t>(kBM) - 1) / static_cast<int32_t>(kBM));
+    const uint32_t pairs_per_head = (total_q_tiles_per_head + 1u) >> 1u;
+    const uint32_t num_kv_tiles = static_cast<uint32_t>((used_seqlen + static_cast<int32_t>(kBN) - 1) / static_cast<int32_t>(kBN));
+    const uint32_t N = (num_kv_tiles + 3u) >> 2u; // guaranteed >= 3 by host dispatch
+    const uint32_t total_heads = static_cast<uint32_t>(B * H);
+    const uint32_t total_pairs = total_heads * pairs_per_head;
+
+    const uint64_t row_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(H) * kD
+        : static_cast<uint64_t>(kD);
+    const uint64_t head_stride = LayoutTag::kIsBSND
+        ? static_cast<uint64_t>(kD)
+        : static_cast<uint64_t>(S) * kD;
+    const uint64_t batch_stride = static_cast<uint64_t>(H) * static_cast<uint64_t>(S) * kD;
+
+    // 4-slot Dual-Q ring workspace (640 KB per slot x 4 = 2560 KB + 4 KB L2 bank stagger per AIC!)
+    __gm__ uint8_t* ws_base = workspace_gm + kWsZeroBytes + static_cast<uint64_t>(aic_id) * kWsPerAicBytes;
+    constexpr uint64_t kSlotBytes = 640ULL * 1024ULL;
+    __gm__ half*  ws_S0[4];
+    __gm__ half*  ws_S1[4];
+    __gm__ half*  ws_P0[4];
+    __gm__ half*  ws_P1[4];
+    __gm__ float* ws_O0[4];
+    __gm__ float* ws_O1[4];
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        __gm__ uint8_t* sb = ws_base + static_cast<uint64_t>(s) * kSlotBytes;
+        ws_S0[s] = reinterpret_cast<__gm__ half*>(sb + 0ULL);
+        ws_S1[s] = reinterpret_cast<__gm__ half*>(sb + 131072ULL);
+        ws_P0[s] = reinterpret_cast<__gm__ half*>(sb + 262144ULL);
+        ws_P1[s] = reinterpret_cast<__gm__ half*>(sb + 393216ULL);
+        ws_O0[s] = reinterpret_cast<__gm__ float*>(sb + 524288ULL);
+        ws_O1[s] = reinterpret_cast<__gm__ float*>(sb + 589824ULL);
+    }
+
+#ifdef __DAV_CUBE__
+    // Exact 512 KB L1 layout: Q0(32K) + Q1(32K) + K[2](64K) + P[2](64K) + V[10](320K) = 512 KB
+    __cbuf__ QKType* l1_Q0   = reinterpret_cast<__cbuf__ QKType*>(0u);
+    __cbuf__ QKType* l1_Q1   = reinterpret_cast<__cbuf__ QKType*>(32768u);
+    __cbuf__ QKType* l1_K[2] = {
+        reinterpret_cast<__cbuf__ QKType*>(65536u),
+        reinterpret_cast<__cbuf__ QKType*>(98304u)
+    };
+    __cbuf__ half* l1_P[2] = {
+        reinterpret_cast<__cbuf__ half*>(131072u),
+        reinterpret_cast<__cbuf__ half*>(163840u)
+    };
+    __cbuf__ half* l1_V[10] = {
+        reinterpret_cast<__cbuf__ half*>(196608u),
+        reinterpret_cast<__cbuf__ half*>(229376u),
+        reinterpret_cast<__cbuf__ half*>(262144u),
+        reinterpret_cast<__cbuf__ half*>(294912u),
+        reinterpret_cast<__cbuf__ half*>(327680u),
+        reinterpret_cast<__cbuf__ half*>(360448u),
+        reinterpret_cast<__cbuf__ half*>(393216u),
+        reinterpret_cast<__cbuf__ half*>(425984u),
+        reinterpret_cast<__cbuf__ half*>(458752u),
+        reinterpret_cast<__cbuf__ half*>(491520u)
+    };
+
+    // L0A (64 KB), L0B (64 KB), L0C (128 KB = l0c_S 64KB + l0c_O 64KB!)
+    __ca__ QKType* l0a_q   = reinterpret_cast<__ca__ QKType*>(0u);
+    __ca__ half*   l0a_p   = reinterpret_cast<__ca__ half*>(32768u);
+
+    __cb__ QKType* l0b_K   = reinterpret_cast<__cb__ QKType*>(0u);
+    __cb__ half*   l0b_V   = reinterpret_cast<__cb__ half*>(32768u);
+
+    __cc__ float*  l0c_S   = reinterpret_cast<__cc__ float*>(0u);
+    __cc__ float*  l0c_O   = reinterpret_cast<__cc__ float*>(65536u);
+
+    TileFixpipeL0CToGmF32ND::SetupND();
+
+    // Disjoint Event IDs per pipe pair:
+    // MTE2->MTE1: 0=K0, 1=K1, 2=P0, 3=P1, 4=Q0Q1
+    // MTE1->MTE2: 0=K0_FREE, 1=K1_FREE, 2=P0_FREE, 3=P1_FREE, 4=V_FREE, 5=Q_FREE
+    // MTE1->M   : 0=S_RDY, 1=O_RDY
+    // M->MTE1   : 0=L0A_Q_FREE, 1=L0A_P_FREE, 2=L0B_K_FREE, 3=L0B_V_FREE
+    struct DualAic {
+        __cbuf__ QKType* l1_Q0;
+        __cbuf__ QKType* l1_Q1;
+        __cbuf__ QKType* l1_K[2];
+        __cbuf__ half*   l1_P[2];
+        __cbuf__ half*   l1_V[10];
+        __ca__ QKType*   l0a_q;
+        __ca__ half*     l0a_p;
+        __cb__ QKType*   l0b_K;
+        __cb__ half*     l0b_V;
+        __cc__ float*    l0c_S;
+        __cc__ float*    l0c_O;
+        uint32_t         num_kv_tiles;
+
+        __aicore__ __forceinline__ void load_k(
+            __gm__ const QKType* k_head, uint32_t kv_tile, uint32_t k_slot)
+        {
+            const uint32_t eff = (kv_tile < num_kv_tiles) ? kv_tile : (num_kv_tiles - 1u);
+            TileCopyGmToL1Contig<QKType>::Run(l1_K[k_slot], k_head + static_cast<uint64_t>(eff) * 16384ULL, 32768u);
+        }
+
+        __aicore__ __forceinline__ void load_v(
+            __gm__ const half* v_head, uint32_t kv_tile, uint32_t v_slot_idx)
+        {
+            const uint32_t eff = (kv_tile < num_kv_tiles) ? kv_tile : (num_kv_tiles - 1u);
+            TileCopyGmToL1Contig<half>::Run(l1_V[v_slot_idx % 10u], v_head + static_cast<uint64_t>(eff) * 16384ULL, 32768u);
+        }
+
+        __aicore__ __forceinline__ void load_kv(
+            __gm__ const QKType* k_head, __gm__ const half* v_head,
+            uint32_t kv_tile, uint32_t k_slot, uint32_t v_slot_idx)
+        {
+            load_k(k_head, kv_tile, k_slot);
+            load_v(v_head, kv_tile, v_slot_idx);
+        }
+
+        __aicore__ __forceinline__ void load_q_pair(
+            __gm__ const QKType* q_scaled_gm, uint32_t bh_idx, uint32_t qt0, uint32_t qt1_eff)
+        {
+            const uint64_t base_t = static_cast<uint64_t>(bh_idx) * static_cast<uint64_t>(num_kv_tiles);
+            TileCopyGmToL1ND2NZ<QKType>::Run(l1_Q0, q_scaled_gm + (base_t + static_cast<uint64_t>(qt0)) * 16384ULL, kBM, kD, kD, kBM);
+            TileCopyGmToL1ND2NZ<QKType>::Run(l1_Q1, q_scaled_gm + (base_t + static_cast<uint64_t>(qt1_eff)) * 16384ULL, kBM, kD, kD, kBM);
+        }
+
+        __aicore__ __forceinline__ void load_p(uint32_t slot, __gm__ const half* src_p) {
+            TileCopyGmToL1ND2NZ<half>::Run(l1_P[slot], src_p, kBM, kBN, kBN, kBM);
+        }
+
+        // Zero-bubble Dual-Q 4-tile batch in 128 KB L0C (16 mads, strict l0c_S <-> l0c_O ping-pong!):
+        //   - K[m] reused in l0b_K for BOTH S0[m] and S1[m] (-50% K_nz L2 & MTE1!)
+        //   - V[c] reused in l1_V[10] for BOTH O0[c] and O1[c] (-50% V_nz L2!)
+        //   - Every step's MTE1 <= 64 KB (< 380 cyc < 512 cyc Cube time!)
+        __aicore__ __forceinline__ void run_dual_batch4(
+            __gm__ const QKType* k_head, __gm__ const half* v_head,
+            uint32_t k0, uint32_t k_v_base, uint32_t c_v_base,
+            bool load_next_kv,
+            __gm__ half* dst_S0, __gm__ half* dst_S1,
+            __gm__ const half* src_P0, __gm__ const half* src_P1,
+            __gm__ float* dst_O0, __gm__ float* dst_O1)
+        {
+            // Prefetch P0[0] & P0[1] into l1_P[0..1] BEFORE Step 0A mad(S0[0]) starts!
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2); // P0_FREE
+            load_p(0u, src_P0 + 0ULL);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3); // P1_FREE
+            load_p(1u, src_P0 + 16384ULL);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                const uint32_t kb       = m & 1u;
+                const uint32_t kb_nxt   = kb ^ 1u;
+                const uint32_t ev_k_cur = kb ? EVENT_ID1 : EVENT_ID0;
+                const uint32_t ev_k_nxt = kb_nxt ? EVENT_ID1 : EVENT_ID0;
+                const uint32_t k_idx    = k0 + m;
+                const bool     o_pass1  = (m >= 2u);
+                const uint32_t c_a      = (m & 1u) * 2u;
+                const uint32_t c_b      = c_a + 1u;
+                const bool     do_k_nxt = (m < 2u) || load_next_kv;
+                const bool     do_v_nxt = o_pass1 && ((m == 2u) || load_next_kv);
+                const bool     do_next  = (m < 3u) || load_next_kv;
+
+                // Next P pointers for prefetch (p_idx = 2*m+2 and 2*m+3 in [0..7])
+                const uint32_t p_nxt_a  = 2u * m + 2u;
+                const uint32_t p_nxt_b  = 2u * m + 3u;
+                __gm__ const half* ptr_p_nxt_a = (p_nxt_a < 4u)
+                    ? (src_P0 + static_cast<uint64_t>(p_nxt_a) * 16384ULL)
+                    : (src_P1 + static_cast<uint64_t>(p_nxt_a - 4u) * 16384ULL);
+                __gm__ const half* ptr_p_nxt_b = (p_nxt_b < 4u)
+                    ? (src_P0 + static_cast<uint64_t>(p_nxt_b) * 16384ULL)
+                    : (src_P1 + static_cast<uint64_t>(p_nxt_b - 4u) * 16384ULL);
+
+                // --- STEP A: Cube1(S0[m]) || MTE1(P[c_a], V[c_a]^T) || MTE2(V[k+2] if pass1, next P0) ---
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0); // S_RDY (l0a_q=Q0, l0b_K=K[m])
+                BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_q, l0b_K, true, 3);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);  // L0A_Q_FREE
+                TileFixpipeL0CToGmF16ND::Run(dst_S0 + static_cast<uint64_t>(m) * 16384ULL, l0c_S, kBM, kBN, kBN, kBM, 3);
+
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2); // l1_P[0] ready
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);    // L0A_P_FREE
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);    // L0B_V_FREE
+                TileLoadL1ToL0A<half, kBM, kBN>::Run(l0a_p, l1_P[0]);
+                TileLoadL1ToL0B<half, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + c_a) % 10u]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);     // O_RDY
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);  // P0_FREE
+                if (p_nxt_a < 8u) {
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+                    load_p(0u, ptr_p_nxt_a);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+                }
+                if (o_pass1) {
+                    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4); // V[c_a] final read done!
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+                    if (do_v_nxt) {
+                        load_v(v_head, k0 + 2u + c_a, k_v_base + k0 + 2u + c_a);
+                    }
+                }
+
+                // --- STEP B: Cube2(O[c_a]) || MTE1(Q1) || MTE2(K[m+2]) ---
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1); // O_RDY
+                BlockMmad<half, half, kBM, kBN, kD>::Run(l0c_O, l0a_p, l0b_V, (c_a == 0u), (c_a == 0u) ? 2u : 0u);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);  // L0A_P_FREE
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);  // L0B_V_FREE
+
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0); // L0A_Q_FREE
+                TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_q, l1_Q1);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);  // S_RDY (l0b_K still holds K[m]!)
+
+                wait_flag(PIPE_MTE1, PIPE_MTE2, ev_k_cur); // K[kb]_FREE
+                if (do_k_nxt) {
+                    load_k(k_head, k_idx + 2u, kb);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, ev_k_cur);
+                }
+
+                // --- STEP C: Cube1(S1[m]) || MTE1(P[c_b], V[c_b]^T) || MTE2(V[k+2] if pass1, next P1) ---
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0); // S_RDY (l0a_q=Q1, l0b_K=K[m])
+                BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_q, l0b_K, true, 3);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);  // L0A_Q_FREE
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);  // L0B_K_FREE (K[m] consumed by both S0 & S1)
+                TileFixpipeL0CToGmF16ND::Run(dst_S1 + static_cast<uint64_t>(m) * 16384ULL, l0c_S, kBM, kBN, kBN, kBM, 3);
+
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3); // l1_P[1] ready
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);    // L0A_P_FREE
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);    // L0B_V_FREE
+                TileLoadL1ToL0A<half, kBM, kBN>::Run(l0a_p, l1_P[1]);
+                TileLoadL1ToL0B<half, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + c_b) % 10u]);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);     // O_RDY
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);  // P1_FREE
+                if (p_nxt_b < 8u) {
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+                    load_p(1u, ptr_p_nxt_b);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+                }
+                if (o_pass1) {
+                    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4); // V[c_b] final read done!
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+                    if (do_v_nxt) {
+                        load_v(v_head, k0 + 2u + c_b, k_v_base + k0 + 2u + c_b);
+                    }
+                }
+
+                // --- STEP D: Cube2(O[c_b]) -> Fixpipe(O0 or O1 if c_b==3) || MTE1(Q0, K[m+1]) ---
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1); // O_RDY
+                BlockMmad<half, half, kBM, kBN, kD>::Run(l0c_O, l0a_p, l0b_V, false, (c_b == 3u) ? 3u : 0u);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);  // L0A_P_FREE
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);  // L0B_V_FREE
+                if (c_b == 3u) {
+                    TileFixpipeL0CToGmF32ND::Run(o_pass1 ? dst_O1 : dst_O0, l0c_O, kBM, kD, kD, kBM, 3);
+                }
+
+                if (do_next) {
+                    wait_flag(PIPE_MTE2, PIPE_MTE1, ev_k_nxt);
+                    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0); // L0A_Q_FREE
+                    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2); // L0B_K_FREE
+                    TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_q, l1_Q0);
+                    TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[kb_nxt]);
+                    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);    // S_RDY (restores invariant!)
+                    set_flag(PIPE_MTE1, PIPE_MTE2, ev_k_nxt);  // K[kb_nxt]_FREE
+                }
+            }
+        }
+
+        // One-time final epilogue Cube2 for 4 tiles -> O0 then O1 (128 KB L0C safe!)
+        __aicore__ __forceinline__ void run_dual_epilogue_batch4(
+            uint32_t c_v_base,
+            __gm__ const half* src_P0, __gm__ const half* src_P1,
+            __gm__ float* dst_O0, __gm__ float* dst_O1)
+        {
+            for (uint32_t qh = 0u; qh < 2u; ++qh) {
+                __gm__ const half* src_P = (qh == 0u) ? src_P0 : src_P1;
+                __gm__ float* dst_O      = (qh == 0u) ? dst_O0 : dst_O1;
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    load_p(0u, src_P + static_cast<uint64_t>(i) * 16384ULL);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+                    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+                    TileLoadL1ToL0A<half, kBM, kBN>::Run(l0a_p, l1_P[0]);
+                    TileLoadL1ToL0B<half, kBN, kD, true>::Run(l0b_V, l1_V[(c_v_base + i) % 10u]);
+                    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+                    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+                    BlockMmad<half, half, kBM, kBN, kD>::Run(l0c_O, l0a_p, l0b_V, i == 0u, 0);
+                    pipe_barrier(PIPE_ALL);
+                }
+                TileFixpipeL0CToGmF32ND::Run(dst_O, l0c_O, kBM, kD, kD, kBM, 0);
+                pipe_barrier(PIPE_ALL);
+            }
+        }
+    };
+
+    DualAic aic;
+    aic.l1_Q0 = l1_Q0; aic.l1_Q1 = l1_Q1;
+    aic.l1_K[0] = l1_K[0]; aic.l1_K[1] = l1_K[1];
+    aic.l1_P[0] = l1_P[0]; aic.l1_P[1] = l1_P[1];
+    for (int i = 0; i < 10; ++i) aic.l1_V[i] = l1_V[i];
+    aic.l0a_q = l0a_q; aic.l0a_p = l0a_p;
+    aic.l0b_K = l0b_K; aic.l0b_V = l0b_V;
+    aic.l0c_S = l0c_S; aic.l0c_O = l0c_O;
+    aic.num_kv_tiles = num_kv_tiles;
+
+    // Find first active pair (qt0 * 128 < used_seqlen)
+    uint32_t cur_pair = aic_id;
+    while (cur_pair < total_pairs) {
+        const uint32_t p_local = cur_pair % pairs_per_head;
+        if (static_cast<int32_t>((p_local * 2u) * kBM) < used_seqlen) break;
+        cur_pair += num_aics;
+    }
+
+    if (cur_pair < total_pairs) {
+        uint32_t bh_cur = cur_pair / pairs_per_head;
+        uint32_t p_cur  = cur_pair - bh_cur * pairs_per_head;
+        uint32_t qt0    = p_cur * 2u;
+        uint32_t qt1    = ((qt0 + 1u) < num_kv_tiles) ? (qt0 + 1u) : qt0;
+        __gm__ const QKType* k_head = k_nz_gm + static_cast<uint64_t>(bh_cur) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL;
+        __gm__ const half*   v_head = v_nz_gm + static_cast<uint64_t>(bh_cur) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL;
+
+        // --- ONE-TIME Prologue for very first active pair (128 KB L0C: l0c_S & l0c_O ping-pong!) ---
+        aic.load_q_pair(q_scaled_gm, bh_cur, qt0, qt1);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        aic.load_kv(k_head, v_head, 0u, 0u, 0u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        aic.load_kv(k_head, v_head, 1u, 1u, 1u); set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        __ca__ QKType* l0a_q1_pro = reinterpret_cast<__ca__ QKType*>(32768u);
+        TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_q,      l1_Q0);
+        TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_q1_pro, l1_Q1);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2); // L0B_K_FREE
+
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            const uint32_t kb = t & 1u;
+            const uint32_t ev = kb ? EVENT_ID1 : EVENT_ID0;
+            wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[kb]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, ev);
+
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            // Ping-pong l0c_S (for S0) and l0c_O (temporarily for S1) during Prologue!
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_S, l0a_q,      l0b_K, true, 3);
+            TileFixpipeL0CToGmF16ND::Run(ws_S0[t >> 2u] + static_cast<uint64_t>(t & 3u) * 16384ULL, l0c_S, kBM, kBN, kBN, kBM, 3);
+            BlockMmad<QKType, QKType, kBM, kD, kBN>::Run(l0c_O, l0a_q1_pro, l0b_K, true, 3);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            TileFixpipeL0CToGmF16ND::Run(ws_S1[t >> 2u] + static_cast<uint64_t>(t & 3u) * 16384ULL, l0c_O, kBM, kBN, kBN, kBM, 3);
+
+            wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
+            aic.load_kv(k_head, v_head, t + 2u, kb, t + 2u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, ev);
+
+            if (t == 3u || t == 7u) {
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            }
+        }
+
+        // Establish continuous loop entry invariant: l0a_q=Q0 (already there!), l0b_K=K[8]
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+        TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+        set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);    // S_RDY
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0); // K0_FREE
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);    // L0A_P_FREE (after Prologue l0a_q1_pro finished!)
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);    // L0B_V_FREE
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2); // P0_FREE
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3); // P1_FREE
+
+        uint32_t g_batch = 2u;
+        uint32_t v_base  = 0u;
+
+        while (true) {
+            for (uint32_t b = 2u; b < N; ++b) {
+                const uint32_t s_cur = g_batch & 3u;
+                const uint32_t s_c2  = (g_batch - 2u) & 3u;
+                FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                aic.run_dual_batch4(
+                    k_head, v_head,
+                    b * 4u, v_base, v_base + (b - 2u) * 4u,
+                    (b + 1u < N),
+                    ws_S0[s_cur], ws_S1[s_cur],
+                    ws_P0[s_c2], ws_P1[s_c2],
+                    ws_O0[s_c2], ws_O1[s_c2]);
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                ++g_batch;
+            }
+
+            uint32_t next_pair = cur_pair + num_aics;
+            while (next_pair < total_pairs) {
+                const uint32_t p_local = next_pair % pairs_per_head;
+                if (static_cast<int32_t>((p_local * 2u) * kBM) < used_seqlen) break;
+                next_pair += num_aics;
+            }
+            if (next_pair >= total_pairs) break;
+
+            // --- ZERO-BUBBLE CROSS-Q-PAIR TRANSITION ---
+            const uint32_t bh_nxt  = next_pair / pairs_per_head;
+            const uint32_t p_nxt   = next_pair - bh_nxt * pairs_per_head;
+            const uint32_t qt0_nxt = p_nxt * 2u;
+            const uint32_t qt1_nxt = ((qt0_nxt + 1u) < num_kv_tiles) ? (qt0_nxt + 1u) : qt0_nxt;
+            __gm__ const QKType* k_head_nxt = k_nz_gm + static_cast<uint64_t>(bh_nxt) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL;
+            __gm__ const half*   v_head_nxt = v_nz_gm + static_cast<uint64_t>(bh_nxt) * static_cast<uint64_t>(num_kv_tiles) * 16384ULL;
+
+            // Ensure prior MTE1 reads of l1_Q0/Q1 & l1_V[v_next+0..1] finished before overwriting
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+
+            const uint32_t v_next_base = v_base + N * 4u;
+            aic.load_q_pair(q_scaled_gm, bh_nxt, qt0_nxt, qt1_nxt);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            aic.load_kv(k_head_nxt, v_head_nxt, 0u, 0u, v_next_base + 0u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            aic.load_kv(k_head_nxt, v_head_nxt, 1u, 1u, v_next_base + 1u);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0); // L0A_Q_FREE
+            TileLoadL1ToL0A<QKType, kBM, kD>::Run(l0a_q, l1_Q0);
+
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2); // L0B_K_FREE
+            TileLoadL1ToL0B<QKType, kD, kBN, false>::Run(l0b_K, l1_K[0]);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);    // S_RDY
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0); // K0_FREE
+
+            // Transition Batch 0: Cube2(cur, N-2) || Cube1(next, 0..3)
+            {
+                const uint32_t s_cur = g_batch & 3u;
+                const uint32_t s_c2  = (g_batch - 2u) & 3u;
+                FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                aic.run_dual_batch4(
+                    k_head_nxt, v_head_nxt,
+                    0u, v_next_base, v_base + (N - 2u) * 4u,
+                    true,
+                    ws_S0[s_cur], ws_S1[s_cur],
+                    ws_P0[s_c2], ws_P1[s_c2],
+                    ws_O0[s_c2], ws_O1[s_c2]);
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                ++g_batch;
+            }
+            // Transition Batch 1: Cube2(cur, N-1) || Cube1(next, 4..7)
+            {
+                const uint32_t s_cur = g_batch & 3u;
+                const uint32_t s_c2  = (g_batch - 2u) & 3u;
+                FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+                aic.run_dual_batch4(
+                    k_head_nxt, v_head_nxt,
+                    4u, v_next_base, v_base + (N - 1u) * 4u,
+                    true,
+                    ws_S0[s_cur], ws_S1[s_cur],
+                    ws_P0[s_c2], ws_P1[s_c2],
+                    ws_O0[s_c2], ws_O1[s_c2]);
+                FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+                ++g_batch;
+            }
+
+            cur_pair = next_pair;
+            k_head   = k_head_nxt;
+            v_head   = v_head_nxt;
+            v_base   = v_next_base;
+        }
+
+        // --- ONE-TIME Final Epilogue ---
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        pipe_barrier(PIPE_ALL);
+
+        {
+            const uint32_t s0 = (g_batch - 2u) & 3u;
+            FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+            aic.run_dual_epilogue_batch4(v_base + (N - 2u) * 4u, ws_P0[s0], ws_P1[s0], ws_O0[s0], ws_O1[s0]);
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            ++g_batch;
+
+            const uint32_t s1 = (g_batch - 2u) & 3u;
+            FftsSync::WaitGroup(FftsSync::kFlagVecDone);
+            aic.run_dual_epilogue_batch4(v_base + (N - 1u) * 4u, ws_P0[s1], ws_P1[s1], ws_O0[s1], ws_O1[s1]);
+            FftsSync::NotifyGroup<PIPE_FIX>(FftsSync::kFlagCubeDone);
+            ++g_batch;
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+#endif // __DAV_CUBE__
+
+#ifdef __DAV_VEC__
+    const uint32_t sub_id = static_cast<uint32_t>(get_subblockid());
+    const uint32_t aiv_row_offset = sub_id * kHalfRows;
+
+    set_ctrl(sbitset0(sbitset0(get_ctrl(), 59), 48));
+    VecMaskGuard::SetFullAll();
+
+    // Exact 192 KB UB map (194,816 B <= 196,608 B):
+    //   0..32KB    : ub_Oacc[0]
+    //   32..64KB   : ub_Oacc[1]
+    //   64..96KB   : ub_Sbuf[0] (S0, S1 = 2 x 16 KB, aliases Opart 32 KB)
+    //   96..128KB  : ub_Sbuf[1] (S2, S3 = 2 x 16 KB, aliases next S0, S1 32 KB)
+    //   128..144KB : ub_P0
+    //   144..160KB : ub_P1
+    //   160..176KB : ub_Psum
+    //   176..184KB : ub_tmp32 (8 KB)
+    //   184..186KB : ub_brcb (2 KB)
+    //   186..194.8KB : scalars & scale rings for Q0 & Q1
+    __ubuf__ float* ub_Oacc[2] = {
+        reinterpret_cast<__ubuf__ float*>(0u),
+        reinterpret_cast<__ubuf__ float*>(32768u)
+    };
+    __ubuf__ half*  ub_Sbuf[2] = {
+        reinterpret_cast<__ubuf__ half*>(65536u),
+        reinterpret_cast<__ubuf__ half*>(98304u)
+    };
+    __ubuf__ half*  ub_P0      = reinterpret_cast<__ubuf__ half*>(131072u);
+    __ubuf__ half*  ub_P1      = reinterpret_cast<__ubuf__ half*>(147456u);
+    __ubuf__ half*  ub_Psum    = reinterpret_cast<__ubuf__ half*>(163840u);
+    __ubuf__ half*  ub_tmp32_h = reinterpret_cast<__ubuf__ half*>(180224u);
+    __ubuf__ float* ub_brcb    = reinterpret_cast<__ubuf__ float*>(188416u);
+    __ubuf__ float* ub_ones    = reinterpret_cast<__ubuf__ float*>(190464u);
+    __ubuf__ half*  ub_m_h     = reinterpret_cast<__ubuf__ half*>(190720u);
+    __ubuf__ float* ub_m_prev[2] = {
+        reinterpret_cast<__ubuf__ float*>(190976u),
+        reinterpret_cast<__ubuf__ float*>(191232u)
+    };
+    __ubuf__ float* ub_l_prev[2] = {
+        reinterpret_cast<__ubuf__ float*>(191488u),
+        reinterpret_cast<__ubuf__ float*>(191744u)
+    };
+    __ubuf__ float* ub_m_new   = reinterpret_cast<__ubuf__ float*>(192000u);
+    __ubuf__ float* ub_m_pair  = reinterpret_cast<__ubuf__ float*>(192256u);
+    __ubuf__ float* ub_l_pair  = reinterpret_cast<__ubuf__ float*>(192512u);
+    __ubuf__ float* ub_scale_ring[8] = {
+        reinterpret_cast<__ubuf__ float*>(192768u),
+        reinterpret_cast<__ubuf__ float*>(193024u),
+        reinterpret_cast<__ubuf__ float*>(193280u),
+        reinterpret_cast<__ubuf__ float*>(193536u),
+        reinterpret_cast<__ubuf__ float*>(193792u),
+        reinterpret_cast<__ubuf__ float*>(194048u),
+        reinterpret_cast<__ubuf__ float*>(194304u),
+        reinterpret_cast<__ubuf__ float*>(194560u)
+    };
+
+    vector_dup(ub_ones, 1.0f, 1, 1, 1, 8, 0);
+    pipe_barrier(PIPE_V);
+
+    struct DualAiv {
+        __ubuf__ float* ub_Oacc[2];
+        __ubuf__ half*  ub_Sbuf[2];
+        __ubuf__ half*  ub_P0;
+        __ubuf__ half*  ub_P1;
+        __ubuf__ half*  ub_Psum;
+        __ubuf__ half*  ub_tmp32_h;
+        __ubuf__ float* ub_brcb;
+        __ubuf__ float* ub_ones;
+        __ubuf__ half*  ub_m_h;
+        __ubuf__ float* ub_m_prev[2];
+        __ubuf__ float* ub_l_prev[2];
+        __ubuf__ float* ub_m_new;
+        __ubuf__ float* ub_m_pair;
+        __ubuf__ float* ub_l_pair;
+        __ubuf__ float* ub_scale_ring[2][4];
+        uint32_t        aiv_row_offset;
+        int32_t         used_seqlen;
+
+        __aicore__ __forceinline__ uint32_t valid_cols(uint32_t tile_idx) const {
+            const int32_t rem = used_seqlen - static_cast<int32_t>(tile_idx * kBN);
+            if (rem <= 0) return 0u;
+            return (rem < static_cast<int32_t>(kBN)) ? static_cast<uint32_t>(rem) : kBN;
+        }
+
+        // Out-of-place FP32 O accumulation (zero FP32 dst==src0 bank-conflict penalty!)
+        __aicore__ __forceinline__ void apply_O_fast(uint32_t qh, __ubuf__ float* ub_Opart, __ubuf__ float* ub_Otmp, uint32_t o_idx) {
+            if (o_idx == 0u) {
+                vadds(ub_Oacc[qh], ub_Opart, 0.0f, 128, 1, 1, 8, 8);
+            } else {
+                Broadcast64F32(ub_brcb, ub_scale_ring[qh][o_idx & 3u]);
+                pipe_barrier(PIPE_V);
+                vmul(ub_Otmp,      ub_Oacc[qh],      ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+                vmul(ub_Otmp + 64, ub_Oacc[qh] + 64, ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+                pipe_barrier(PIPE_V);
+                vadd(ub_Oacc[qh], ub_Otmp, ub_Opart, 128, 1, 1, 1, 8, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+        }
+
+        __aicore__ __forceinline__ void apply_O_from_gm(uint32_t qh, __gm__ const float* src_O, uint32_t o_idx) {
+            __ubuf__ float* dst_op  = reinterpret_cast<__ubuf__ float*>(ub_Sbuf[0]);
+            __ubuf__ float* dst_tmp = reinterpret_cast<__ubuf__ float*>(ub_Sbuf[1]);
+            CopyGmToUbContig(dst_op, src_O + static_cast<uint64_t>(aiv_row_offset) * kD, 32768u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+            apply_O_fast(qh, dst_op, dst_tmp, o_idx);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        }
+
+        // Ultra-fast v10 512-key half-batch:
+        //   - ZERO wait_flag(MTE3, V) between P0/P1 and P2/P3 (writes P2/P3 into dead S0/S1!)
+        //   - 100% hidden MTE2(Opart) into dead S2/S3 during vexp(P2)+vexp(P3)!
+        //   - 100% hidden MTE2(next S0, S1) into S0/S1 during RowSum + out-of-place apply_O!
+        //   - Out-of-place FP32 apply_O using freed ub_P0..P1 (32 KB)!
+        __aicore__ __forceinline__ void process_half_512_v10(
+            uint32_t qh,
+            bool s01_prefetched,
+            uint32_t batch_idx,
+            uint32_t k0,
+            __gm__ const half* ws_S,
+            __gm__ const half* next_ws_S,
+            bool wait_next_cube_done,
+            __gm__ half* ws_P,
+            __gm__ const float* ws_O,
+            uint32_t o_idx,
+            bool notify_early)
+        {
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kBN;
+            const uint32_t vc0 = valid_cols(k0 + 0u);
+            const uint32_t vc1 = valid_cols(k0 + 1u);
+            const uint32_t vc2 = valid_cols(k0 + 2u);
+            const uint32_t vc3 = valid_cols(k0 + 3u);
+
+            __ubuf__ half* S0 = ub_Sbuf[0];
+            __ubuf__ half* S1 = ub_Sbuf[0] + 8192u;
+            __ubuf__ half* S2 = ub_Sbuf[1];
+            __ubuf__ half* S3 = ub_Sbuf[1] + 8192u;
+
+            if (!s01_prefetched) {
+                CopyGmToUbContig(S0, ws_S + 0u     + row_off, 16384u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                CopyGmToUbContig(S1, ws_S + 16384u + row_off, 16384u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            }
+            CopyGmToUbContig(S2, ws_S + 32768u + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            CopyGmToUbContig(S3, ws_S + 49152u + row_off, 16384u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+
+            // RowMax across 4 FP16 tiles
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            if (vc0 < kBN) { MaskTailCols64x128_F16Val(S0, vc0, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            if (vc1 < kBN) { MaskTailCols64x128_F16Val(S1, vc1, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            vmax(ub_P0, S0, S1, 64, 1, 1, 1, 8, 8, 8);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            if (vc2 < kBN) { MaskTailCols64x128_F16Val(S2, vc2, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            if (vc3 < kBN) { MaskTailCols64x128_F16Val(S3, vc3, static_cast<half>(-65504.0f)); pipe_barrier(PIPE_V); }
+            vmax(ub_P1, S2, S3, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+
+            vmax(ub_Psum, ub_P0, ub_P1, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            ReduceMax128_FP16ToF32(ub_m_pair, ub_Psum, ub_P0, ub_tmp32_h);
+            pipe_barrier(PIPE_V);
+
+            if (batch_idx == 0u) {
+                vadds(ub_m_new, ub_m_pair, 0.0f, 1, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            } else {
+                vmax(ub_m_new, ub_m_pair, ub_m_prev[qh], 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vsub(ub_scale_ring[qh][batch_idx & 3u], ub_m_prev[qh], ub_m_new, 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vexp(ub_scale_ring[qh][batch_idx & 3u], ub_scale_ring[qh][batch_idx & 3u], 1, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            }
+            vconv_f322f16(ub_m_h, ub_m_new, 1, 1, 1, 4, 8);
+            pipe_barrier(PIPE_V);
+            __ubuf__ half* brcb_h = reinterpret_cast<__ubuf__ half*>(ub_brcb);
+            Broadcast64F16(brcb_h, ub_m_h);
+            pipe_barrier(PIPE_V);
+
+            // --- Paired Tiles 0 & 1 -> ub_P0, ub_P1 (frees S0, S1 immediately!) ---
+            vsub(ub_P0, S0, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            vsub(ub_P1, S1, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            pipe_barrier(PIPE_V);
+
+            vexp(ub_P0, ub_P0, 64, 1, 1, 8, 8);
+            if (vc0 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P0, vc0, static_cast<half>(0.0f)); }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmContig(ws_P + 0u + row_off, ub_P0, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+            vexp(ub_P1, ub_P1, 64, 1, 1, 8, 8);
+            if (vc1 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(ub_P1, vc1, static_cast<half>(0.0f)); }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            CopyUbToGmContig(ws_P + 16384u + row_off, ub_P1, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+
+            // --- Paired Tiles 2 & 3 -> DEAD S0, S1 (ZERO MTE3 WAIT!!), frees S2, S3 for Opart! ---
+            vsub(S0, S2, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            vsub(S1, S3, brcb_h, 64, 1, 1, 0, 8, 8, 1);
+            if (ws_O != nullptr) {
+                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                CopyGmToUbContig(reinterpret_cast<__ubuf__ float*>(S2), ws_O + row_off, 32768u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            }
+            pipe_barrier(PIPE_V);
+
+            vexp(S0, S0, 64, 1, 1, 8, 8);
+            if (vc2 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(S0, vc2, static_cast<half>(0.0f)); }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            CopyUbToGmContig(ws_P + 32768u + row_off, S0, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+
+            vexp(S1, S1, 64, 1, 1, 8, 8);
+            if (vc3 < kBN) { pipe_barrier(PIPE_V); MaskTailCols64x128_F16Val(S1, vc3, static_cast<half>(0.0f)); }
+            if (ws_O != nullptr) {
+                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            }
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+            CopyUbToGmContig(ws_P + 49152u + row_off, S1, 16384u);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+            if (notify_early) {
+                FftsSync::NotifyGroup<PIPE_MTE3>(FftsSync::kFlagVecDone);
+            }
+
+            // Sum P0..P3 out-of-place, then prefetch NEXT half's S0, S1 into S0, S1 WHILE RowSum + apply_O run!
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum, ub_P0, ub_P1, 64, 1, 1, 1, 8, 8, 8);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            pipe_barrier(PIPE_V);
+            vadd(ub_P0, ub_Psum, S0, 64, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            vadd(ub_Psum, ub_P0, S1, 64, 1, 1, 1, 8, 8, 8);
+
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID3);
+            if (next_ws_S != nullptr) {
+                if (wait_next_cube_done) {
+                    FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+                }
+                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+                CopyGmToUbContig(S0, next_ws_S + 0u     + row_off, 16384u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                CopyGmToUbContig(S1, next_ws_S + 16384u + row_off, 16384u);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            }
+            pipe_barrier(PIPE_V);
+
+            // RowSum + Out-of-place apply_O (100% overlapped with next S0, S1 MTE2!)
+            RowSum128_FP16_Fast(ub_l_pair, ub_Psum, ub_P0, ub_tmp32_h);
+            pipe_barrier(PIPE_V);
+            if (batch_idx == 0u) {
+                vadds(ub_l_prev[qh], ub_l_pair, 0.0f, 1, 1, 1, 8, 8);
+                vadds(ub_m_prev[qh], ub_m_new,  0.0f, 1, 1, 1, 8, 8);
+            } else {
+                vmul(ub_l_prev[qh], ub_l_prev[qh], ub_scale_ring[qh][batch_idx & 3u], 1, 1, 1, 1, 8, 8, 8);
+                pipe_barrier(PIPE_V);
+                vadd(ub_l_prev[qh], ub_l_prev[qh], ub_l_pair, 1, 1, 1, 1, 8, 8, 8);
+                vadds(ub_m_prev[qh], ub_m_new, 0.0f, 1, 1, 1, 8, 8);
+            }
+            pipe_barrier(PIPE_V);
+
+            if (ws_O != nullptr) {
+                apply_O_fast(qh, reinterpret_cast<__ubuf__ float*>(S2), reinterpret_cast<__ubuf__ float*>(ub_P0), o_idx);
+                set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            }
+        }
+
+        // Overlapped dual-O epilogue load + apply (hides O1 MTE2 behind O0 apply_O!)
+        __aicore__ __forceinline__ void apply_dual_O_from_gm(__gm__ const float* src_O0, __gm__ const float* src_O1, uint32_t o_idx) {
+            __ubuf__ float* op0 = reinterpret_cast<__ubuf__ float*>(ub_Sbuf[0]);
+            __ubuf__ float* op1 = reinterpret_cast<__ubuf__ float*>(ub_Sbuf[1]);
+            __ubuf__ float* otmp = reinterpret_cast<__ubuf__ float*>(ub_P0);
+            const uint64_t row_off = static_cast<uint64_t>(aiv_row_offset) * kD;
+            CopyGmToUbContig(op0, src_O0 + row_off, 32768u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            CopyGmToUbContig(op1, src_O1 + row_off, 32768u);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID4);
+            apply_O_fast(0u, op0, otmp, o_idx);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID5);
+            apply_O_fast(1u, op1, otmp, o_idx);
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        }
+
+        __aicore__ __forceinline__ void finalize_and_store(
+            uint32_t qh, __gm__ OutType* o_head, int32_t my_q_start, int32_t S, uint64_t row_stride)
+        {
+            if (my_q_start >= S) return;
+            const uint32_t my_total_rows = static_cast<uint32_t>(
+                (S - my_q_start) < static_cast<int32_t>(kHalfRows) ? (S - my_q_start) : static_cast<int32_t>(kHalfRows));
+            if (my_total_rows == 0u) return;
+
+            vdiv(ub_l_pair, ub_ones, ub_l_prev[qh], 1, 1, 1, 1, 8, 8, 8);
+            pipe_barrier(PIPE_V);
+            Broadcast64F32(ub_brcb, ub_l_pair);
+            pipe_barrier(PIPE_V);
+            vmul(ub_Oacc[qh],      ub_Oacc[qh],      ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+            vmul(ub_Oacc[qh] + 64, ub_Oacc[qh] + 64, ub_brcb, 64, 1, 1, 0, 16, 16, 1);
+            pipe_barrier(PIPE_V);
+
+            const int32_t valid_in_slice = used_seqlen - my_q_start;
+            if (valid_in_slice <= 0) {
+                vector_dup(ub_Oacc[qh], 0.0f, 128, 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            } else if (valid_in_slice < static_cast<int32_t>(my_total_rows)) {
+                const uint32_t pad_rows = my_total_rows - static_cast<uint32_t>(valid_in_slice);
+                vector_dup(ub_Oacc[qh] + static_cast<uint32_t>(valid_in_slice) * kD, 0.0f, static_cast<uint8_t>(pad_rows * 2u), 1, 1, 8, 8);
+                pipe_barrier(PIPE_V);
+            }
+
+            CastOut64x128<OutType>(reinterpret_cast<__ubuf__ OutType*>(ub_P0), ub_Oacc[qh]);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            CopyUbToGmRows128<OutType>(
+                o_head + static_cast<uint64_t>(my_q_start) * row_stride,
+                reinterpret_cast<__ubuf__ const OutType*>(ub_P0),
+                my_total_rows,
+                static_cast<uint32_t>(row_stride));
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+    };
+
+    DualAiv aiv;
+    aiv.ub_Oacc[0] = ub_Oacc[0]; aiv.ub_Oacc[1] = ub_Oacc[1];
+    aiv.ub_Sbuf[0] = ub_Sbuf[0]; aiv.ub_Sbuf[1] = ub_Sbuf[1];
+    aiv.ub_P0 = ub_P0; aiv.ub_P1 = ub_P1; aiv.ub_Psum = ub_Psum;
+    aiv.ub_tmp32_h = ub_tmp32_h; aiv.ub_brcb = ub_brcb;
+    aiv.ub_ones = ub_ones; aiv.ub_m_h = ub_m_h;
+    aiv.ub_m_prev[0] = ub_m_prev[0]; aiv.ub_m_prev[1] = ub_m_prev[1];
+    aiv.ub_l_prev[0] = ub_l_prev[0]; aiv.ub_l_prev[1] = ub_l_prev[1];
+    aiv.ub_m_new = ub_m_new; aiv.ub_m_pair = ub_m_pair; aiv.ub_l_pair = ub_l_pair;
+    for (int q = 0; q < 2; ++q) {
+        for (int s = 0; s < 4; ++s) aiv.ub_scale_ring[q][s] = ub_scale_ring[q * 4 + s];
+    }
+    aiv.aiv_row_offset = aiv_row_offset;
+    aiv.used_seqlen = used_seqlen;
+
+    uint32_t g_batch = 0u;
+    bool is_first_active_pair = true;
+
+    for (uint32_t pair_id = aic_id; pair_id < total_pairs; pair_id += num_aics) {
+        const uint32_t bh_idx = pair_id / pairs_per_head;
+        const uint32_t p_idx  = pair_id - bh_idx * pairs_per_head;
+        const uint32_t qt0    = p_idx * 2u;
+        const uint32_t qt1    = qt0 + 1u;
+        const int32_t  q0_start = static_cast<int32_t>(qt0 * kBM);
+        const int32_t  q1_start = static_cast<int32_t>(qt1 * kBM);
+
+        const uint32_t b_idx = bh_idx / static_cast<uint32_t>(H);
+        const uint32_t h_idx = bh_idx - b_idx * static_cast<uint32_t>(H);
+        const uint64_t head_off = static_cast<uint64_t>(b_idx) * batch_stride + static_cast<uint64_t>(h_idx) * head_stride;
+        __gm__ OutType* o_head = o_gm + head_off;
+
+        if (q0_start >= used_seqlen) {
+            // Both qt0 and qt1 are pure padding rows: zero & store directly without AIC sync
+            for (uint32_t qh = 0u; qh < 2u; ++qh) {
+                const int32_t my_q_start = (qh == 0u ? q0_start : q1_start) + static_cast<int32_t>(aiv_row_offset);
+                if (my_q_start < S) {
+                    const uint32_t rows = static_cast<uint32_t>(
+                        (S - my_q_start) < static_cast<int32_t>(kHalfRows) ? (S - my_q_start) : static_cast<int32_t>(kHalfRows));
+                    vector_dup(ub_Oacc[0], 0.0f, 128, 1, 1, 8, 8);
+                    pipe_barrier(PIPE_V);
+                    CastOut64x128<OutType>(reinterpret_cast<__ubuf__ OutType*>(ub_P0), ub_Oacc[0]);
+                    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    CopyUbToGmRows128<OutType>(
+                        o_head + static_cast<uint64_t>(my_q_start) * row_stride,
+                        reinterpret_cast<__ubuf__ const OutType*>(ub_P0),
+                        rows, static_cast<uint32_t>(row_stride));
+                    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                }
+            }
+            continue;
+        }
+
+        uint32_t o_received = 0u;
+
+        for (uint32_t b = 0u; b < N; ++b) {
+            const uint32_t g_cur = g_batch + b;
+            const uint32_t s_cur = g_cur & 3u;
+            const uint32_t s_o   = (g_cur - 2u) & 3u;
+            const uint32_t s_nxt = (g_cur + 1u) & 3u;
+            if (b == 0u && is_first_active_pair) {
+                FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+            }
+            const bool q0_prefetched = (b > 0u);
+            __gm__ const float* ws_O0_ptr = (b >= 2u) ? ws_O0[s_o] : nullptr;
+            __gm__ const float* ws_O1_ptr = (b >= 2u) ? ws_O1[s_o] : nullptr;
+            __gm__ const half*  nxt_q0_S  = (b + 1u < N) ? ws_S0[s_nxt] : nullptr;
+            const bool wait_nxt_cd = (b + 1u < N) && (is_first_active_pair || (b + 1u >= 2u));
+
+            // Half 0 (Q0): prefetches Q1's S0,S1 into S0,S1 during RowSum+apply_O!
+            aiv.process_half_512_v10(
+                0u, q0_prefetched, b, b * 4u,
+                ws_S0[s_cur], ws_S1[s_cur], false,
+                ws_P0[s_cur], ws_O0_ptr, o_received, false);
+            // Half 1 (Q1): S0,S1 ALREADY prefetched! Fires early VecDone, then prefetches batch b+1's Q0 S0,S1!
+            aiv.process_half_512_v10(
+                1u, true, b, b * 4u,
+                ws_S1[s_cur], nxt_q0_S, wait_nxt_cd,
+                ws_P1[s_cur], ws_O1_ptr, o_received, true);
+            if (b >= 2u) ++o_received;
+        }
+
+        g_batch += N;
+
+        // Epilogue drain: receive O0 & O1 for batches N-2 and N-1 (overlapped dual-O!)
+        const uint32_t s0 = (g_batch - 2u) & 3u;
+        FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+        aiv.apply_dual_O_from_gm(ws_O0[s0], ws_O1[s0], o_received++);
+
+        const uint32_t s1 = (g_batch - 1u) & 3u;
+        FftsSync::WaitGroup(FftsSync::kFlagCubeDone);
+        aiv.apply_dual_O_from_gm(ws_O0[s1], ws_O1[s1], o_received++);
+
+        // Finalize & Store Q0 and Q1
+        aiv.finalize_and_store(0u, o_head, q0_start + static_cast<int32_t>(aiv_row_offset), S, row_stride);
+        aiv.finalize_and_store(1u, o_head, q1_start + static_cast<int32_t>(aiv_row_offset), S, row_stride);
+
+        is_first_active_pair = false;
+    }
+    pipe_barrier(PIPE_ALL);
+#endif // __DAV_VEC__
+}
+
+#include "flash_attn_macro_panel.h"
+
+// ============================================================================
+// Host C ABI Launch Wrappers (compiled into libminimax_h3_a3_attn_dev.so)
+// ============================================================================
+namespace {
+
+static uint64_t GetFftsBaseAddr() {
+#ifdef __NPU_HOST__
+    uint64_t ffts_addr = 0;
+    uint32_t ffts_len = 0;
+    rtGetC2cCtrlAddr(&ffts_addr, &ffts_len);
+    return ffts_addr;
+#else
+    return 0ULL;
+#endif
+}
+
+static uint64_t GetL2BypassOffset() {
+#ifdef __NPU_HOST__
+    static uint64_t s_l2_off[16] = {0ULL};
+    static uint8_t  s_l2_init[16] = {0u};
+    int32_t dev_id = 0;
+    if (aclrtGetDevice(&dev_id) != 0 || dev_id < 0 || dev_id >= 16) {
+        return 0ULL;
+    }
+    if (!s_l2_init[dev_id]) {
+        uint64_t off = 0ULL;
+        if (rtGetL2CacheOffset(static_cast<uint32_t>(dev_id), &off) == 0) {
+            s_l2_off[dev_id] = off;
+        }
+        s_l2_init[dev_id] = 1u;
+    }
+    return s_l2_off[dev_id];
+#else
+    return 0ULL;
+#endif
+}
+
+template <typename QKType, typename OutType, typename InLayoutTag, typename OutLayoutTag = InLayoutTag, typename PVType = half>
+int LaunchImpl(
+    const void* q, const void* k, const void* v, void* o,
+    void* workspace, void* kv_nz_ws,
+    int32_t B, int32_t H, int32_t S, int32_t used_seqlen,
+    float scale, int32_t num_aics, bool prepacked_kv, bool force_fp32_s, void* stream)
+{
+    uint64_t ffts_addr = GetFftsBaseAddr();
+    uint32_t blocks = (num_aics > 0) ? static_cast<uint32_t>(num_aics) : ArchDav2201::kNumAic;
+    uint32_t num_tiles = (used_seqlen > 0) ? static_cast<uint32_t>((used_seqlen + 127) / 128) : 0u;
+
+    if (prepacked_kv) {
+        MinimaxH3A3FlashAttnKernel<QKType, OutType, InLayoutTag, true, false, OutLayoutTag, false, PVType><<<blocks, nullptr, stream>>>(
+            reinterpret_cast<const QKType*>(q),
+            reinterpret_cast<const QKType*>(k),
+            reinterpret_cast<const PVType*>(v),
+            reinterpret_cast<OutType*>(o),
+            reinterpret_cast<uint8_t*>(workspace),
+            ffts_addr, B, H, S, used_seqlen, scale);
+        return 0;
+    }
+
+    if (kv_nz_ws != nullptr && num_tiles >= 8u) {
+        const uint64_t one_tensor_bytes = static_cast<uint64_t>(B) * static_cast<uint64_t>(H) * static_cast<uint64_t>(num_tiles) * 32768ULL;
+        const bool use_fp16_s = (!force_fp32_s) && (scale >= 0.01f && scale <= 1.0f);
+
+        auto* q_scaled = use_fp16_s ? reinterpret_cast<QKType*>(kv_nz_ws) : nullptr;
+        auto* k_nz     = reinterpret_cast<QKType*>(reinterpret_cast<uint8_t*>(kv_nz_ws) + one_tensor_bytes);
+        auto* v_nz     = reinterpret_cast<PVType*>(reinterpret_cast<uint8_t*>(kv_nz_ws) + 2ULL * one_tensor_bytes);
+
+        MinimaxH3A3PackQKVKernel<QKType, InLayoutTag, PVType><<<blocks, nullptr, stream>>>(
+            reinterpret_cast<const QKType*>(q),
+            reinterpret_cast<const QKType*>(k),
+            reinterpret_cast<const PVType*>(v),
+            q_scaled, k_nz, v_nz,
+            reinterpret_cast<const uint8_t*>(workspace),
+            B, H, S, used_seqlen, scale);
+
+        if (use_fp16_s) {
+            // v14 Zero-Drain FRACTAL_NZ Dual-Q Macro-Panel + streaming L2 bypass on single-use Q/O for S>=4096
+            const uint64_t l2_off = (num_tiles >= 32u) ? GetL2BypassOffset() : 0ULL;
+            auto* q_ptr = reinterpret_cast<const QKType*>(reinterpret_cast<uint64_t>(q_scaled) + l2_off);
+            auto* o_ptr = reinterpret_cast<OutType*>(reinterpret_cast<uint64_t>(o) + l2_off);
+            if constexpr (IsSameType<OutType, bfloat16_t>::value) {
+                MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, false, true><<<blocks, nullptr, stream>>>(
+                    q_ptr, k_nz, v_nz, o_ptr,
+                    reinterpret_cast<uint8_t*>(workspace),
+                    ffts_addr, B, H, S, used_seqlen);
+            } else if (IsSameType<QKType, half>::value && num_tiles >= 32u) {
+                MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, false, true><<<blocks, nullptr, stream>>>(
+                    q_ptr, k_nz, v_nz, o_ptr,
+                    reinterpret_cast<uint8_t*>(workspace),
+                    ffts_addr, B, H, S, used_seqlen);
+            } else {
+                MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, false, false><<<blocks, nullptr, stream>>>(
+                    q_ptr, k_nz, v_nz, o_ptr,
+                    reinterpret_cast<uint8_t*>(workspace),
+                    ffts_addr, B, H, S, used_seqlen);
+            }
+        } else {
+            MinimaxH3A3FlashAttnKernel<QKType, OutType, InLayoutTag, true, false, OutLayoutTag, false, PVType><<<blocks, nullptr, stream>>>(
+                reinterpret_cast<const QKType*>(q),
+                k_nz, v_nz,
+                reinterpret_cast<OutType*>(o),
+                reinterpret_cast<uint8_t*>(workspace),
+                ffts_addr, B, H, S, used_seqlen, scale);
+        }
+        return 0;
+    }
+
+    MinimaxH3A3FlashAttnKernel<QKType, OutType, InLayoutTag, false, false, OutLayoutTag, false, PVType><<<blocks, nullptr, stream>>>(
+        reinterpret_cast<const QKType*>(q),
+        reinterpret_cast<const QKType*>(k),
+        reinterpret_cast<const PVType*>(v),
+        reinterpret_cast<OutType*>(o),
+        reinterpret_cast<uint8_t*>(workspace),
+        ffts_addr, B, H, S, used_seqlen, scale);
+    return 0;
+}
+
+// Direct zero-PackQKV launch consuming pre-packed HND_NZ (Q_nz, K_nz, V_nz) -> BSND/BNSD O
+template <typename QKType, typename OutType, typename OutLayoutTag, bool QIsNZ, typename PVType = half>
+int LaunchNzImpl(
+    const void* q_scaled, const void* k_nz, const void* v_nz, void* o,
+    void* workspace,
+    int32_t B, int32_t H, int32_t S, int32_t used_seqlen,
+    float scale, int32_t num_aics, bool force_fp32_s, void* stream)
+{
+    uint64_t ffts_addr = GetFftsBaseAddr();
+    uint32_t blocks = (num_aics > 0) ? static_cast<uint32_t>(num_aics) : ArchDav2201::kNumAic;
+    uint32_t num_tiles = (used_seqlen > 0) ? static_cast<uint32_t>((used_seqlen + 127) / 128) : 0u;
+
+    if (!force_fp32_s && num_tiles >= 8u) {
+        const uint64_t l2_off = (num_tiles >= 32u) ? GetL2BypassOffset() : 0ULL;
+        auto* q_ptr = reinterpret_cast<const QKType*>(reinterpret_cast<uint64_t>(q_scaled) + l2_off);
+        auto* o_ptr = reinterpret_cast<OutType*>(reinterpret_cast<uint64_t>(o) + l2_off);
+        if constexpr (IsSameType<OutType, bfloat16_t>::value) {
+            MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, QIsNZ, true><<<blocks, nullptr, stream>>>(
+                q_ptr,
+                reinterpret_cast<const QKType*>(k_nz),
+                reinterpret_cast<const PVType*>(v_nz),
+                o_ptr,
+                reinterpret_cast<uint8_t*>(workspace),
+                ffts_addr, B, H, S, used_seqlen);
+        } else if (IsSameType<QKType, half>::value && num_tiles >= 32u) {
+            MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, QIsNZ, true><<<blocks, nullptr, stream>>>(
+                q_ptr,
+                reinterpret_cast<const QKType*>(k_nz),
+                reinterpret_cast<const PVType*>(v_nz),
+                o_ptr,
+                reinterpret_cast<uint8_t*>(workspace),
+                ffts_addr, B, H, S, used_seqlen);
+        } else {
+            MinimaxH3A3FlashAttnMacroPanelKernel<QKType, PVType, OutType, OutLayoutTag, QIsNZ, false><<<blocks, nullptr, stream>>>(
+                q_ptr,
+                reinterpret_cast<const QKType*>(k_nz),
+                reinterpret_cast<const PVType*>(v_nz),
+                o_ptr,
+                reinterpret_cast<uint8_t*>(workspace),
+                ffts_addr, B, H, S, used_seqlen);
+        }
+        return 0;
+    }
+
+    // Short sequence (num_tiles < 8) or FP32-S fallback directly on pre-packed NZ inputs.
+    // Note: pass scale=1.0f if q_scaled is already pre-scaled by 1/sqrt(128).
+    if constexpr (!QIsNZ) {
+        if (!force_fp32_s) {
+            MinimaxH3A3FlashAttnKernel<QKType, OutType, LayoutBNSD, true, true, OutLayoutTag, false, PVType><<<blocks, nullptr, stream>>>(
+                reinterpret_cast<const QKType*>(q_scaled),
+                reinterpret_cast<const QKType*>(k_nz),
+                reinterpret_cast<const PVType*>(v_nz),
+                reinterpret_cast<OutType*>(o),
+                reinterpret_cast<uint8_t*>(workspace),
+                ffts_addr, B, H, S, used_seqlen, scale);
+            return 0;
+        }
+    }
+    MinimaxH3A3FlashAttnKernel<QKType, OutType, LayoutBNSD, true, false, OutLayoutTag, QIsNZ, PVType><<<blocks, nullptr, stream>>>(
+        reinterpret_cast<const QKType*>(q_scaled),
+        reinterpret_cast<const QKType*>(k_nz),
+        reinterpret_cast<const PVType*>(v_nz),
+        reinterpret_cast<OutType*>(o),
+        reinterpret_cast<uint8_t*>(workspace),
+        ffts_addr, B, H, S, used_seqlen, scale);
+    return 0;
+}
+
+} // namespace
+
+extern "C" {
+
+uint64_t minimax_h3_a3_attn_workspace_bytes(int32_t num_aics) {
+    uint32_t blocks = (num_aics > 0) ? static_cast<uint32_t>(num_aics) : ArchDav2201::kNumAic;
+    return kWsZeroBytes + static_cast<uint64_t>(blocks) * kWsPerAicBytes;
+}
+
+uint64_t minimax_h3_a3_attn_kv_nz_bytes(int32_t B, int32_t H, int32_t used_seqlen) {
+    if (B <= 0 || H <= 0 || used_seqlen <= 0) return 0ULL;
+    uint32_t num_tiles = static_cast<uint32_t>((used_seqlen + 127) / 128);
+    if (num_tiles < 8u) return 0ULL;
+    return 3ULL * static_cast<uint64_t>(B) * static_cast<uint64_t>(H) * static_cast<uint64_t>(num_tiles) * 32768ULL;
+}
+
+int minimax_h3_a3_flash_attn_launch(
+    const void* q, const void* k, const void* v, void* o,
+    void* workspace,
+    void* kv_nz_ws,
+    int32_t B, int32_t H, int32_t S, int32_t used_seqlen,
+    float scale,
+    int32_t mode,
+    int32_t layout,
+    int32_t num_aics,
+    void* stream)
+{
+    const bool force_fp32_s = (mode & 0x10) != 0;
+    const int32_t base_mode = mode & 0x0F;
+    if (layout == 0 || layout == 2) {
+        const bool prepacked = (layout == 2);
+        if (base_mode == 0) {
+            return LaunchImpl<half, half, LayoutBNSD>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, prepacked, force_fp32_s, stream);
+        } else if (base_mode == 1) {
+            return LaunchImpl<bfloat16_t, half, LayoutBNSD>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, prepacked, force_fp32_s, stream);
+        } else if (base_mode == 2) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBNSD>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, prepacked, force_fp32_s, stream);
+        } else if (base_mode == 3) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBNSD, LayoutBNSD, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, prepacked, force_fp32_s, stream);
+        } else if (base_mode == 4) {
+            return LaunchImpl<bfloat16_t, half, LayoutBNSD, LayoutBNSD, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, prepacked, force_fp32_s, stream);
+        }
+    } else if (layout == 1) {
+        if (base_mode == 0) {
+            return LaunchImpl<half, half, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 1) {
+            return LaunchImpl<bfloat16_t, half, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 2) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 3) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBSND, LayoutBSND, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 4) {
+            return LaunchImpl<bfloat16_t, half, LayoutBSND, LayoutBSND, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        }
+    } else if (layout == 3) {
+        // BNSD input -> direct BSND output (zero external transpose!)
+        if (base_mode == 0) {
+            return LaunchImpl<half, half, LayoutBNSD, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 1) {
+            return LaunchImpl<bfloat16_t, half, LayoutBNSD, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 2) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBNSD, LayoutBSND>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 3) {
+            return LaunchImpl<bfloat16_t, bfloat16_t, LayoutBNSD, LayoutBSND, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        } else if (base_mode == 4) {
+            return LaunchImpl<bfloat16_t, half, LayoutBNSD, LayoutBSND, bfloat16_t>(q, k, v, o, workspace, kv_nz_ws, B, H, S, used_seqlen, scale, num_aics, false, force_fp32_s, stream);
+        }
+    }
+    return -1;
+}
+
+// Direct zero-PackQKV C-ABI for pre-packed HND_NZ (Q_nz, K_nz, V_nz) -> BSND/BNSD O
+//   q_is_nz    : 1 = Q_nz is [B*H, num_tiles, 8, 128, 16] FRACTAL_NZ (pre-scaled by scale),
+//                0 = Q_scaled is [B*H, num_tiles, 128, 128] ND (pre-scaled by scale).
+//   out_layout : 1 = BSND [B, S, H, 128], 0 = BNSD [B, H, S, 128].
+//   mode       : 0=FP16->FP16, 1=BF16_QK+FP16_PV->FP16, 2=BF16_QK+FP16_PV->BF16,
+//                3=BF16_ALL->BF16, 4=BF16_ALL->FP16 (| 0x10 for FP32-S fallback).
+//   scale      : 1.0f if q_scaled is already pre-scaled (recommended for fast path & short S<1024),
+//                or 1/sqrt(128) only when short S<1024 / force_fp32_s uses unscaled Q.
+int minimax_h3_a3_flash_attn_launch_nz(
+    const void* q_scaled,
+    const void* k_nz,
+    const void* v_nz,
+    void* o,
+    void* workspace,
+    int32_t B,
+    int32_t H,
+    int32_t S,
+    int32_t used_seqlen,
+    float scale,
+    int32_t mode,
+    int32_t q_is_nz,
+    int32_t out_layout,
+    int32_t num_aics,
+    void* stream)
+{
+    const bool force_fp32_s = (mode & 0x10) != 0;
+    const int32_t base_mode = mode & 0x0F;
+    if (out_layout == 1) {
+        if (q_is_nz != 0) {
+            if (base_mode == 0) return LaunchNzImpl<half, half, LayoutBSND, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 1) return LaunchNzImpl<bfloat16_t, half, LayoutBSND, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 2) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBSND, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 3) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBSND, true, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 4) return LaunchNzImpl<bfloat16_t, half, LayoutBSND, true, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+        } else {
+            if (base_mode == 0) return LaunchNzImpl<half, half, LayoutBSND, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 1) return LaunchNzImpl<bfloat16_t, half, LayoutBSND, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 2) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBSND, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 3) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBSND, false, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 4) return LaunchNzImpl<bfloat16_t, half, LayoutBSND, false, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+        }
+    } else if (out_layout == 0) {
+        if (q_is_nz != 0) {
+            if (base_mode == 0) return LaunchNzImpl<half, half, LayoutBNSD, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 1) return LaunchNzImpl<bfloat16_t, half, LayoutBNSD, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 2) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBNSD, true>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 3) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBNSD, true, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 4) return LaunchNzImpl<bfloat16_t, half, LayoutBNSD, true, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+        } else {
+            if (base_mode == 0) return LaunchNzImpl<half, half, LayoutBNSD, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 1) return LaunchNzImpl<bfloat16_t, half, LayoutBNSD, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 2) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBNSD, false>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 3) return LaunchNzImpl<bfloat16_t, bfloat16_t, LayoutBNSD, false, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+            if (base_mode == 4) return LaunchNzImpl<bfloat16_t, half, LayoutBNSD, false, bfloat16_t>(q_scaled, k_nz, v_nz, o, workspace, B, H, S, used_seqlen, scale, num_aics, force_fp32_s, stream);
+        }
+    }
+    return -1;
+}
+
+int minimax_h3_a3_flash_attn_launch_legacy(
+    const void* q, const void* k, const void* v, void* o,
+    void* workspace,
+    int32_t B, int32_t H, int32_t S, int32_t used_seqlen,
+    float scale,
+    int32_t mode,
+    int32_t layout,
+    int32_t num_aics,
+    void* stream)
+{
+    return minimax_h3_a3_flash_attn_launch(q, k, v, o, workspace, nullptr, B, H, S, used_seqlen, scale, mode, layout, num_aics, stream);
+}
+
+} // extern "C"

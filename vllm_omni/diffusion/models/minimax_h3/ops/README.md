@@ -54,6 +54,21 @@ The A5 kernels can differ from the reference in floating-point rounding.
 Before enabling them by default, validate the full decoded output and agree
 with maintainers on the quality criteria.
 
+An opt-in pure 16-bit dense Ascend C / CCE operator set for Ascend A3
+(`dav-2201` / Ascend 910C) lives under `ops/ascend_a3/`. It ships strictly as
+source code (`.cce`/`.cpp`/`.h` + `build.sh`, zero precompiled binaries) and
+covers four MiniMax-H3-Image bottlenecks: BF16-QK Wide FlashAttention,
+Dual-Bank 224×144 FC1-SwiGLU, cross-process SIO IPC MC2 (OutProj/FC2/P2P
+Reduce + fused Residual/Norm/AdaLN), and the 20-AIC 24-layer 4K ViT-VAE
+decoder. Capability checks conservatively reject non-A3 devices and unbuilt
+libraries. High-level FlashAttention wrappers default to `fallback=True`
+using the FP32-accumulated PyTorch reference, while direct native entries
+(`fc1_swiglu_a3`, `flash_attn_nz_to_bsnd`, `SioIpcContext`, and
+`AscendA3ViTVAEDecoder`) raise `RuntimeError` when unsupported so callers
+check `*_supported()` or catch `RuntimeError`/`ValueError` to select a
+fallback. See `ops/ascend_a3/README.md` for build instructions, fallback
+semantics, and hardware evidence.
+
 ## Extending platform support
 
 Validation and improvements for other platforms are welcome. A contribution

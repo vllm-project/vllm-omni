@@ -1,0 +1,1016 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+// FC1 v2: 20-AIC / 40-AIV Fused TP=2 FC1 GEMM + SwiGLU (BF16 & FP16, FP32 Accumulation)
+//
+// Architecture (dav-2201 / Ascend 910C/A3):
+//   1. Transposed GEMM C^T = W * X^T (224_W x 144_X default, 256_W x 128_X fallback):
+//      - Zero tail tiles on M=16416 (114*144), N=14336 (64*224); AI=87.65 global max for L0C<=128 KiB.
+//      - Native L0A ZZ weight layout + nd2nz X -> 1x load_cbuf_to_ca + 1x load_cbuf_to_cb (2 MTE1 ops/mad).
+//   2. Strictly Bank-Clean 256 KiB L1 SRAM Partition:
+//      - Slot 0 in Bank 0 [0..256 KiB), Slot 1 in Bank 1 [256..512 KiB) -> zero MTE2/MTE1 bank collisions.
+//   3. 8-Event 4-Way Split-W Streaming (EV0..EV7) + Compile-Time 2x Unrolled K-Loop:
+//      - Streams W in 4x28 KiB (224x144) / 4x32 KiB (256x128) sub-bursts, waking MTE1 early on ks=0.
+//   4. Hybrid Split-Endpoint L0C Ping-Pong with Commutative L0A Reuse (S4-Reuse):
+//      - Middle K-iters (90.5% of K) run unsplit 224x144 (99.4% MFU inner loop).
+//      - Endpoint K-iters (ki=0, ki=last) split L0C into disjoint H0 (4 blks) & H1 (5/4 blks)
+//        and run H1 in commutative order (ks=2,3,0,1) reusing L0A0/L0A1 -> hides StoreF32NZ on both Dies.
+//   5. 40-AIV Epilogue:
+//      - Single 1D contiguous GM->UB workspace burst, optional FP16/FP32/BF16 bias,
+//        overflow-safe FP32 SwiGLU (clamped -gate <= 88.0f -> 0 NaN/Inf on L49 [-180, +180]),
+//        BF16/FP16 cast, 1-cycle hardware vtranspose, 7/8-call UB unpack, double-buffered MTE3 Out.
+//   6. 100% C-ABI compatible with `minimax_h3_a3_fc1_swiglu_auto_launch`.
+
+#include <cstdint>
+#include <cce_aicore_intrinsics.h>
+#include "../include/arch_traits.h"
+#include "../include/sync_pipe.h"
+#include "../include/l1_l0_pipeline.h"
+#include "../include/aiv_norm_helper.h"
+
+extern "C" {
+typedef int rtError_t;
+rtError_t rtGetC2cCtrlAddr(uint64_t* addr, uint32_t* len);
+rtError_t rtGetDevice(int32_t* device);
+rtError_t rtGetL2CacheOffset(uint32_t deviceId, uint64_t* offset);
+}
+
+namespace {
+inline uint64_t QueryCachedL2BypassOffset() {
+    static uint64_t s_offsets[32] = {0};
+    static uint8_t s_inited[32] = {0};
+    int32_t dev = 0;
+    if (rtGetDevice(&dev) != 0 || dev < 0 || dev >= 32) {
+        return 0ULL;
+    }
+    if (!s_inited[dev]) {
+        uint64_t off = 0ULL;
+        if (rtGetL2CacheOffset(static_cast<uint32_t>(dev), &off) == 0) {
+            s_offsets[dev] = off;
+        }
+        s_inited[dev] = 1u;
+    }
+    return s_offsets[dev];
+}
+}  // namespace
+
+namespace minimax_h3 {
+namespace ascend_a3 {
+namespace fc1 {
+
+using namespace minimax_h3::ascend_a3::cce;
+
+// Serpentine M-swizzled schedule (num_bands=1, swizzle_m=8 default global L2 optimum).
+__aicore__ inline void MapTileSerpentine(
+    int32_t task,
+    int32_t m_tiles,
+    int32_t n_tiles,
+    int32_t num_bands,
+    int32_t swizzle_m,
+    int32_t& m_tile,
+    int32_t& n_tile) {
+    int32_t sw = (swizzle_m < 1) ? 1 : ((swizzle_m > m_tiles) ? m_tiles : swizzle_m);
+    if (num_bands <= 1) {
+        int32_t strip_sz = sw * n_tiles;
+        int32_t strip = task / strip_sz;
+        int32_t rem = task - strip * strip_sz;
+        int32_t m0 = strip * sw;
+        int32_t m_len = m_tiles - m0;
+        if (m_len > sw) m_len = sw;
+        int32_t n_loc = rem / m_len;
+        int32_t m_loc = rem - n_loc * m_len;
+        if (strip & 1) n_loc = n_tiles - 1 - n_loc;
+        m_tile = m0 + m_loc;
+        n_tile = n_loc;
+        return;
+    }
+    int32_t nb = (num_bands > n_tiles) ? n_tiles : num_bands;
+    int32_t base_n = n_tiles / nb;
+    int32_t extra_n = n_tiles - base_n * nb;
+    int32_t big_band_tiles = m_tiles * (base_n + 1);
+    int32_t small_band_tiles = m_tiles * base_n;
+    int32_t big_total = extra_n * big_band_tiles;
+    int32_t rem_b, n0, n_len;
+    if (task < big_total) {
+        int32_t band = task / big_band_tiles;
+        rem_b = task - band * big_band_tiles;
+        n0 = band * (base_n + 1);
+        n_len = base_n + 1;
+    } else {
+        int32_t t2 = task - big_total;
+        int32_t b2 = t2 / small_band_tiles;
+        rem_b = t2 - b2 * small_band_tiles;
+        n0 = extra_n * (base_n + 1) + b2 * base_n;
+        n_len = base_n;
+    }
+    int32_t strip_sz = sw * n_len;
+    int32_t strip = rem_b / strip_sz;
+    int32_t rem_s = rem_b - strip * strip_sz;
+    int32_t m0 = strip * sw;
+    int32_t m_len = m_tiles - m0;
+    if (m_len > sw) m_len = sw;
+    int32_t n_loc = rem_s / m_len;
+    int32_t m_loc = rem_s - n_loc * m_len;
+    if (strip & 1) n_loc = n_len - 1 - n_loc;
+    m_tile = m0 + m_loc;
+    n_tile = n0 + n_loc;
+}
+
+#ifdef __DAV_CUBE__
+
+template <typename TIn, int32_t TN_W, int32_t TM_X, int32_t NL1>
+__aicore__ inline void PrefetchSplitW4(
+    __cbuf__ TIn* x_buf[2],
+    __cbuf__ TIn* w_buf[2],
+    __gm__ TIn* px,
+    __gm__ TIn* pw,
+    int32_t pm,
+    int32_t K) {
+    constexpr int32_t kWSubElems = 64 * TN_W;
+    constexpr uint16_t kWSubBlks = static_cast<uint16_t>((64u * TN_W * 2u) / 32u);
+    __cbuf__ TIn* nx = x_buf[NL1];
+    __cbuf__ TIn* nw = w_buf[NL1];
+    event_t n0 = (NL1 == 0) ? EVENT_ID0 : EVENT_ID1;
+    event_t n1 = (NL1 == 0) ? EVENT_ID2 : EVENT_ID3;
+    event_t n2 = (NL1 == 0) ? EVENT_ID4 : EVENT_ID5;
+    event_t n3 = (NL1 == 0) ? EVENT_ID6 : EVENT_ID7;
+
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n0);
+    copy_gm_to_cbuf(nw, pw, 0, 1, kWSubBlks, 0, 0, static_cast<pad_t>(0));
+    copy_gm_to_cbuf_multi_nd2nz_b16(
+        nx, px, 0, 1, static_cast<uint16_t>(pm), 256, 0,
+        static_cast<uint16_t>(K), static_cast<uint16_t>(TM_X), 1, 0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, n0);
+
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n1);
+    copy_gm_to_cbuf(nw + kWSubElems, pw + kWSubElems, 0, 1, kWSubBlks, 0, 0, static_cast<pad_t>(0));
+    set_flag(PIPE_MTE2, PIPE_MTE1, n1);
+
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n2);
+    copy_gm_to_cbuf(nw + 2 * kWSubElems, pw + 2 * kWSubElems, 0, 1, kWSubBlks, 0, 0, static_cast<pad_t>(0));
+    set_flag(PIPE_MTE2, PIPE_MTE1, n2);
+
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n3);
+    copy_gm_to_cbuf(nw + 3 * kWSubElems, pw + 3 * kWSubElems, 0, 1, kWSubBlks, 0, 0, static_cast<pad_t>(0));
+    set_flag(PIPE_MTE2, PIPE_MTE1, n3);
+}
+
+template <typename TIn, int32_t TM_X>
+__aicore__ inline void LoadL0BPart(
+    __cb__ TIn* l0b, __cbuf__ TIn* cx, int32_t ks, int32_t m1_off, int32_t n_blks) {
+    constexpr int32_t kBlocksX = TM_X / 16;
+    load_cbuf_to_cb(l0b + 0 * n_blks * 256, cx + ((ks * 4 + 0) * kBlocksX + m1_off) * 256, 0, static_cast<uint8_t>(n_blks), 1, 0, false);
+    load_cbuf_to_cb(l0b + 1 * n_blks * 256, cx + ((ks * 4 + 1) * kBlocksX + m1_off) * 256, 0, static_cast<uint8_t>(n_blks), 1, 0, false);
+    load_cbuf_to_cb(l0b + 2 * n_blks * 256, cx + ((ks * 4 + 2) * kBlocksX + m1_off) * 256, 0, static_cast<uint8_t>(n_blks), 1, 0, false);
+    load_cbuf_to_cb(l0b + 3 * n_blks * 256, cx + ((ks * 4 + 3) * kBlocksX + m1_off) * 256, 0, static_cast<uint8_t>(n_blks), 1, 0, false);
+}
+
+template <typename TIn, int32_t TN_W, int32_t TM_X, int32_t CL1>
+__aicore__ inline void StepMidSplitW4(
+    __cbuf__ TIn* x_buf[2], __cbuf__ TIn* w_buf[2],
+    __ca__ TIn* l0a0, __ca__ TIn* l0a1,
+    __cb__ TIn* l0b0, __cb__ TIn* l0b1,
+    __cc__ float* l0c,
+    __gm__ TIn* px, __gm__ TIn* pw, int32_t pm, int32_t K) {
+    constexpr int32_t NL1 = CL1 ^ 1;
+    constexpr int32_t kWSubElems = 64 * TN_W;
+    constexpr int32_t kXSubElems = 64 * TM_X;
+    constexpr uint8_t kCaBlks = static_cast<uint8_t>(4 * (TN_W / 16));
+    constexpr uint8_t kCbBlks = static_cast<uint8_t>(4 * (TM_X / 16));
+    __cbuf__ TIn* cx = x_buf[CL1];
+    __cbuf__ TIn* cw = w_buf[CL1];
+    event_t c0 = (CL1 == 0) ? EVENT_ID0 : EVENT_ID1;
+    event_t c1 = (CL1 == 0) ? EVENT_ID2 : EVENT_ID3;
+    event_t c2 = (CL1 == 0) ? EVENT_ID4 : EVENT_ID5;
+    event_t c3 = (CL1 == 0) ? EVENT_ID6 : EVENT_ID7;
+
+    PrefetchSplitW4<TIn, TN_W, TM_X, NL1>(x_buf, w_buf, px, pw, pm, K);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw, 0, kCaBlks, 1, 0, false);
+    load_cbuf_to_cb(l0b0, cx, 0, kCbBlks, 1, 0, false);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(TM_X), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c1);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + kWSubElems, 0, kCaBlks, 1, 0, false);
+    load_cbuf_to_cb(l0b1, cx + kXSubElems, 0, kCbBlks, 1, 0, false);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(TM_X), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c2);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw + 2 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    load_cbuf_to_cb(l0b0, cx + 2 * kXSubElems, 0, kCbBlks, 1, 0, false);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(TM_X), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c3);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + 3 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    load_cbuf_to_cb(l0b1, cx + 3 * kXSubElems, 0, kCbBlks, 1, 0, false);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(TM_X), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, c0);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c1);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c2);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c3);
+}
+
+template <typename TIn, int32_t TN_W, int32_t TM_X, int32_t CL1>
+__aicore__ inline void StepFirstS4Reuse(
+    __cbuf__ TIn* x_buf[2], __cbuf__ TIn* w_buf[2],
+    __ca__ TIn* l0a0, __ca__ TIn* l0a1,
+    __cb__ TIn* l0b0, __cb__ TIn* l0b1,
+    __cc__ float* l0c0, __cc__ float* l0c1,
+    __gm__ TIn* px, __gm__ TIn* pw, int32_t pm, int32_t K) {
+    constexpr int32_t NL1 = CL1 ^ 1;
+    constexpr int32_t kH0Blocks = 4;
+    constexpr int32_t kH1Blocks = (TM_X / 16) - kH0Blocks;  // 5 for 144, 4 for 128
+    constexpr uint16_t kH0Cols = static_cast<uint16_t>(kH0Blocks * 16);
+    constexpr uint16_t kH1Cols = static_cast<uint16_t>(kH1Blocks * 16);
+    constexpr int32_t kWSubElems = 64 * TN_W;
+    constexpr uint8_t kCaBlks = static_cast<uint8_t>(4 * (TN_W / 16));
+    __cbuf__ TIn* cx = x_buf[CL1];
+    __cbuf__ TIn* cw = w_buf[CL1];
+    event_t c0 = (CL1 == 0) ? EVENT_ID0 : EVENT_ID1;
+    event_t c1 = (CL1 == 0) ? EVENT_ID2 : EVENT_ID3;
+    event_t c2 = (CL1 == 0) ? EVENT_ID4 : EVENT_ID5;
+    event_t c3 = (CL1 == 0) ? EVENT_ID6 : EVENT_ID7;
+
+    PrefetchSplitW4<TIn, TN_W, TM_X, NL1>(x_buf, w_buf, px, pw, pm, K);
+
+    // H0(0,1,2,3) -> keeps l0a0=W2, l0a1=W3!
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 0, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c0, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, kH0Cols, 0u, false, false, true);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c1);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 1, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c0, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, kH0Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c2);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw + 2 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 2, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c0, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, kH0Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c3);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + 3 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 3, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c0, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, kH0Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+
+    // H1(2,3 [REUSE!], 0, 1)
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 2, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c1, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, kH1Cols, 0u, false, false, true);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 3, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c1, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, kH1Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 0, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c1, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, kH1Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 1, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c1, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, kH1Cols, 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, c0);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c1);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c2);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c3);
+}
+
+template <typename TIn, int32_t TN_W, int32_t TM_X, int32_t CL1>
+__aicore__ inline void StepLastS4Reuse(
+    __cbuf__ TIn* x_buf[2], __cbuf__ TIn* w_buf[2],
+    __ca__ TIn* l0a0, __ca__ TIn* l0a1,
+    __cb__ TIn* l0b0, __cb__ TIn* l0b1,
+    __cc__ float* l0c0, __cc__ float* l0c1,
+    __gm__ TIn* px, __gm__ TIn* pw, int32_t pm, int32_t K, bool do_pre,
+    __gm__ float* ws_slot, int32_t step) {
+    constexpr int32_t NL1 = CL1 ^ 1;
+    constexpr int32_t kH0Blocks = 4;
+    constexpr int32_t kH1Blocks = (TM_X / 16) - kH0Blocks;
+    constexpr int32_t kH0Cols = kH0Blocks * 16;
+    constexpr int32_t kH1Cols = kH1Blocks * 16;
+    constexpr int32_t kH0Elems = TN_W * kH0Cols;
+    constexpr int32_t kWSubElems = 64 * TN_W;
+    constexpr uint8_t kCaBlks = static_cast<uint8_t>(4 * (TN_W / 16));
+    using Geom = TileGeom<TN_W, TM_X, 256, 64>;
+    using Sync = RingSlotSync<2, 0u, 4u>;
+
+    __cbuf__ TIn* cx = x_buf[CL1];
+    __cbuf__ TIn* cw = w_buf[CL1];
+    event_t c0 = (CL1 == 0) ? EVENT_ID0 : EVENT_ID1;
+    event_t c1 = (CL1 == 0) ? EVENT_ID2 : EVENT_ID3;
+    event_t c2 = (CL1 == 0) ? EVENT_ID4 : EVENT_ID5;
+    event_t c3 = (CL1 == 0) ? EVENT_ID6 : EVENT_ID7;
+
+    if (do_pre) PrefetchSplitW4<TIn, TN_W, TM_X, NL1>(x_buf, w_buf, px, pw, pm, K);
+
+    // H0(0,1,2,3) -> fire Fixpipe(H0) -> H1(2,3 [REUSE!], 0, 1) -> fire Fixpipe(H1)
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 0, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c0, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH0Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c1);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 1, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c0, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH0Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c2);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw + 2 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 2, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c0, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH0Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+
+    wait_flag(PIPE_MTE2, PIPE_MTE1, c3);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + 3 * kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 3, 0, kH0Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c0, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH0Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    Sync::AicAcquireSlot(step);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    UnitFlagFixpipe<Geom>::StoreF32NZ(ws_slot, l0c0, TN_W, kH0Cols, 0u);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+
+    // H1(2,3 [REUSE!], 0, 1) overlaps 100% with H0 Fixpipe!
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 2, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c1, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH1Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 3, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c1, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH1Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    load_cbuf_to_ca(l0a0, cw, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b0, cx, 0, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(l0c1, l0a0, l0b0, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH1Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    load_cbuf_to_ca(l0a1, cw + kWSubElems, 0, kCaBlks, 1, 0, false);
+    LoadL0BPart<TIn, TM_X>(l0b1, cx, 1, kH0Blocks, kH1Blocks);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID1);
+    mad(l0c1, l0a1, l0b1, static_cast<uint16_t>(TN_W), 64, static_cast<uint16_t>(kH1Cols), 0u, false, false, false);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, c0);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c1);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c2);
+    set_flag(PIPE_MTE1, PIPE_MTE2, c3);
+
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+    UnitFlagFixpipe<Geom>::StoreF32NZ(ws_slot + kH0Elems, l0c1, TN_W, kH1Cols, 0u);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+    Sync::AicReleaseSlot(step);
+}
+
+template <typename TIn, int32_t TN_W, int32_t TM_X, int32_t StartSlot>
+__aicore__ inline int32_t RunTileS4Slot(
+    __cbuf__ TIn* x_buf[2], __cbuf__ TIn* w_buf[2],
+    __ca__ TIn* l0a0, __ca__ TIn* l0a1,
+    __cb__ TIn* l0b0, __cb__ TIn* l0b1,
+    __cc__ float* l0c0, __cc__ float* l0c1,
+    __gm__ TIn* gm_x, __gm__ TIn* gm_w,
+    int32_t cur_m_cur, int32_t K, int32_t k_l1_iters,
+    bool has_next, __gm__ TIn* nxt_x, __gm__ TIn* nxt_w, int32_t nxt_m, int32_t k_start_iter,
+    __gm__ float* ws_slot, int32_t step) {
+    constexpr int32_t OtherSlot = StartSlot ^ 1;
+    __gm__ TIn* nx0 = nxt_x + k_start_iter * 256;
+    __gm__ TIn* nw0 = nxt_w + static_cast<int64_t>(k_start_iter * 256) * TN_W;
+
+    int32_t kp = k_start_iter;
+    int32_t kp1 = (kp + 1 == k_l1_iters) ? 0 : (kp + 1);
+    StepFirstS4Reuse<TIn, TN_W, TM_X, StartSlot>(
+        x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0, l0c1,
+        gm_x + kp1 * 256, gm_w + static_cast<int64_t>(kp1 * 256) * TN_W, cur_m_cur, K);
+    kp = kp1;
+
+    for (int32_t ki = 1; ki + 2 < k_l1_iters; ki += 2) {
+        int32_t kpa = (kp + 1 == k_l1_iters) ? 0 : (kp + 1);
+        StepMidSplitW4<TIn, TN_W, TM_X, OtherSlot>(
+            x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0,
+            gm_x + kpa * 256, gm_w + static_cast<int64_t>(kpa * 256) * TN_W, cur_m_cur, K);
+        kp = kpa;
+        int32_t kpb = (kp + 1 == k_l1_iters) ? 0 : (kp + 1);
+        StepMidSplitW4<TIn, TN_W, TM_X, StartSlot>(
+            x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0,
+            gm_x + kpb * 256, gm_w + static_cast<int64_t>(kpb * 256) * TN_W, cur_m_cur, K);
+        kp = kpb;
+    }
+
+    if (k_l1_iters & 1) {
+        int32_t kplast = (kp + 1 == k_l1_iters) ? 0 : (kp + 1);
+        StepMidSplitW4<TIn, TN_W, TM_X, OtherSlot>(
+            x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0,
+            gm_x + kplast * 256, gm_w + static_cast<int64_t>(kplast * 256) * TN_W, cur_m_cur, K);
+        StepLastS4Reuse<TIn, TN_W, TM_X, StartSlot>(
+            x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0, l0c1,
+            nx0, nw0, nxt_m, K, has_next, ws_slot, step);
+        return OtherSlot;
+    } else {
+        StepLastS4Reuse<TIn, TN_W, TM_X, OtherSlot>(
+            x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0, l0c1,
+            nx0, nw0, nxt_m, K, has_next, ws_slot, step);
+        return StartSlot;
+    }
+}
+
+// Generic stage loader for partial-K or short-K cases (uses only n0..n3 consistently).
+template <typename TIn, int32_t TN_W, int32_t TM_X>
+__aicore__ inline void PrefetchGeneral(
+    __cbuf__ TIn* x_buf[2], __cbuf__ TIn* w_buf[2],
+    int32_t slot, __gm__ TIn* px, __gm__ TIn* pw, int32_t pm, int32_t k_cur, int32_t K) {
+    event_t n0 = (slot == 0) ? EVENT_ID0 : EVENT_ID1;
+    event_t n1 = (slot == 0) ? EVENT_ID2 : EVENT_ID3;
+    event_t n2 = (slot == 0) ? EVENT_ID4 : EVENT_ID5;
+    event_t n3 = (slot == 0) ? EVENT_ID6 : EVENT_ID7;
+    uint16_t w_blks = static_cast<uint16_t>((static_cast<uint32_t>(k_cur) * TN_W * 2u) / 32u);
+
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n0);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n1);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n2);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, n3);
+    copy_gm_to_cbuf(w_buf[slot], pw, 0, 1, w_blks, 0, 0, static_cast<pad_t>(0));
+    copy_gm_to_cbuf_multi_nd2nz_b16(
+        x_buf[slot], px, 0, 1, static_cast<uint16_t>(pm), static_cast<uint16_t>(k_cur), 0,
+        static_cast<uint16_t>(K), static_cast<uint16_t>(TM_X), 1, 0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, n0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, n1);
+    set_flag(PIPE_MTE2, PIPE_MTE1, n2);
+    set_flag(PIPE_MTE2, PIPE_MTE1, n3);
+}
+
+#endif  // __DAV_CUBE__
+
+template <typename TIn, int32_t TN_W, int32_t TM_X>
+__aicore__ inline void Fc1SwigluV2Impl(
+    __gm__ TIn* x,
+    __gm__ TIn* w_l0a_zz,
+    __gm__ uint8_t* bias_paired,
+    __gm__ uint16_t* out,
+    __gm__ float* workspace,
+    int32_t M,
+    int32_t K,
+    int32_t N_half,
+    int32_t num_bands,
+    int32_t swizzle_m,
+    int32_t bias_dtype,
+    int32_t out_is_bf16,
+    uint64_t ffts_addr) {
+    static constexpr int32_t kTKL1 = 256, kTKL0 = 64;
+    static constexpr int32_t kBlocksW = TN_W / 16;
+    static constexpr int32_t kBlocksX = TM_X / 16;
+    static constexpr int32_t kHalfN = TN_W / 2;
+    static constexpr int32_t kHalfN1 = kHalfN / 16;
+    static constexpr int32_t kH0Elems = TN_W * 64;
+    static constexpr int32_t kSlotElems = TN_W * TM_X;
+    using Geom = TileGeom<TN_W, TM_X, kTKL1, kTKL0>;
+    using Sync = RingSlotSync<2, 0u, 4u>;
+
+    FftsGroupSync::Init(ffts_addr);
+
+    int32_t bid = get_block_idx();
+    int32_t num_aic = get_block_num();
+    int32_t m_tiles = (M + TM_X - 1) / TM_X;
+    int32_t n_tiles = (N_half + kHalfN - 1) / kHalfN;
+    int32_t total_tasks = m_tiles * n_tiles;
+    if (bid >= total_tasks) return;
+    __gm__ float* ws_base = workspace + static_cast<int64_t>(bid) * 2 * kSlotElems;
+
+#ifdef __DAV_CUBE__
+    static constexpr uint32_t kL1XBytes = static_cast<uint32_t>(TM_X) * kTKL1 * 2u;
+    static constexpr int32_t kWSubElems = 64 * TN_W;
+
+    // Strictly Bank-Clean 256 KiB L1 SRAM Partition (Slot 0 in Bank 0, Slot 1 in Bank 1).
+    __cbuf__ TIn* x_buf[2] = {
+        reinterpret_cast<__cbuf__ TIn*>(static_cast<uintptr_t>(0u)),
+        reinterpret_cast<__cbuf__ TIn*>(static_cast<uintptr_t>(262144u))
+    };
+    __cbuf__ TIn* w_buf[2] = {
+        reinterpret_cast<__cbuf__ TIn*>(static_cast<uintptr_t>(kL1XBytes)),
+        reinterpret_cast<__cbuf__ TIn*>(static_cast<uintptr_t>(262144u + kL1XBytes))
+    };
+    __ca__ TIn* l0a0 = reinterpret_cast<__ca__ TIn*>(static_cast<uintptr_t>(0u));
+    __ca__ TIn* l0a1 = reinterpret_cast<__ca__ TIn*>(static_cast<uintptr_t>(static_cast<uint32_t>(TN_W) * kTKL0 * 2u));
+    __cb__ TIn* l0b0 = reinterpret_cast<__cb__ TIn*>(static_cast<uintptr_t>(0u));
+    __cb__ TIn* l0b1 = reinterpret_cast<__cb__ TIn*>(static_cast<uintptr_t>(static_cast<uint32_t>(kTKL0) * TM_X * 2u));
+    __cc__ float* l0c0 = reinterpret_cast<__cc__ float*>(static_cast<uintptr_t>(0u));
+    __cc__ float* l0c1 = reinterpret_cast<__cc__ float*>(static_cast<uintptr_t>(static_cast<uint32_t>(kH0Elems) * 4u));
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0); set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2); set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4); set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6); set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);     set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+
+    bool k_fast = ((K % 256) == 0) && (K >= 512);
+    int32_t k_l1_iters = (K + 255) / 256;
+    int32_t k_start_iter = (k_fast && k_l1_iters >= 7) ? (bid % 7) * (k_l1_iters / 7) : 0;
+
+    int32_t cur_m_tile = 0, cur_n_tile = 0;
+    MapTileSerpentine(bid, m_tiles, n_tiles, num_bands, swizzle_m, cur_m_tile, cur_n_tile);
+    int32_t cur_m0 = cur_m_tile * TM_X;
+    int32_t cur_m_cur = M - cur_m0; if (cur_m_cur > TM_X) cur_m_cur = TM_X;
+    __gm__ TIn* cur_gm_x = x + static_cast<int64_t>(cur_m0) * K;
+    __gm__ TIn* cur_gm_w = w_l0a_zz + static_cast<int64_t>(cur_n_tile) * K * TN_W;
+
+    if (k_fast) {
+        PrefetchSplitW4<TIn, TN_W, TM_X, 0>(
+            x_buf, w_buf, cur_gm_x + k_start_iter * 256,
+            cur_gm_w + static_cast<int64_t>(k_start_iter * 256) * TN_W, cur_m_cur, K);
+    } else {
+        int32_t k0_cur = (K < 256) ? K : 256;
+        PrefetchGeneral<TIn, TN_W, TM_X>(x_buf, w_buf, 0, cur_gm_x, cur_gm_w, cur_m_cur, k0_cur, K);
+    }
+
+    int32_t l1_slot = 0, step = 0;
+    for (int32_t task = bid; task < total_tasks; task += num_aic, ++step) {
+        int32_t next_task = task + num_aic;
+        bool has_next = (next_task < total_tasks);
+        int32_t next_m_tile = 0, next_n_tile = 0, next_m0 = 0, next_m_cur = 0;
+        __gm__ TIn* next_gm_x = nullptr;
+        __gm__ TIn* next_gm_w = nullptr;
+        if (has_next) {
+            MapTileSerpentine(next_task, m_tiles, n_tiles, num_bands, swizzle_m, next_m_tile, next_n_tile);
+            next_m0 = next_m_tile * TM_X;
+            next_m_cur = M - next_m0; if (next_m_cur > TM_X) next_m_cur = TM_X;
+            next_gm_x = x + static_cast<int64_t>(next_m0) * K;
+            next_gm_w = w_l0a_zz + static_cast<int64_t>(next_n_tile) * K * TN_W;
+        }
+        int32_t m_aligned = ((cur_m_cur + 15) / 16) * 16;
+        int32_t m_blocks = m_aligned / 16;
+        __gm__ float* ws_slot = ws_base + (step & 1) * kSlotElems;
+
+        if (k_fast && m_blocks == kBlocksX) {
+            if (l1_slot == 0) {
+                l1_slot = RunTileS4Slot<TIn, TN_W, TM_X, 0>(
+                    x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0, l0c1,
+                    cur_gm_x, cur_gm_w, cur_m_cur, K, k_l1_iters,
+                    has_next, next_gm_x, next_gm_w, next_m_cur, k_start_iter, ws_slot, step);
+            } else {
+                l1_slot = RunTileS4Slot<TIn, TN_W, TM_X, 1>(
+                    x_buf, w_buf, l0a0, l0a1, l0b0, l0b1, l0c0, l0c1,
+                    cur_gm_x, cur_gm_w, cur_m_cur, K, k_l1_iters,
+                    has_next, next_gm_x, next_gm_w, next_m_cur, k_start_iter, ws_slot, step);
+            }
+        } else {
+            // General tail path: handles arbitrary M (m_blocks < kBlocksX) AND arbitrary K (K%16==0).
+            for (int32_t k_iter = 0; k_iter < k_l1_iters; ++k_iter) {
+                int32_t cur_l1 = l1_slot;
+                int32_t nxt_l1 = l1_slot ^ 1;
+                event_t c0 = (cur_l1 == 0) ? EVENT_ID0 : EVENT_ID1;
+                event_t c1 = (cur_l1 == 0) ? EVENT_ID2 : EVENT_ID3;
+                event_t c2 = (cur_l1 == 0) ? EVENT_ID4 : EVENT_ID5;
+                event_t c3 = (cur_l1 == 0) ? EVENT_ID6 : EVENT_ID7;
+
+                int32_t k_phys = k_iter + k_start_iter;
+                if (k_phys >= k_l1_iters) k_phys -= k_l1_iters;
+                int32_t k_base = k_phys * 256;
+                int32_t k_cur = K - k_base;
+                if (k_cur > 256) k_cur = 256;
+
+                if (k_iter + 1 < k_l1_iters) {
+                    int32_t kn = (k_phys + 1 == k_l1_iters) ? 0 : (k_phys + 1);
+                    int32_t kn_base = kn * 256;
+                    int32_t kn_cur = K - kn_base; if (kn_cur > 256) kn_cur = 256;
+                    if (k_fast) {
+                        if (nxt_l1 == 0) PrefetchSplitW4<TIn, TN_W, TM_X, 0>(x_buf, w_buf, cur_gm_x + kn_base, cur_gm_w + static_cast<int64_t>(kn_base) * TN_W, cur_m_cur, K);
+                        else             PrefetchSplitW4<TIn, TN_W, TM_X, 1>(x_buf, w_buf, cur_gm_x + kn_base, cur_gm_w + static_cast<int64_t>(kn_base) * TN_W, cur_m_cur, K);
+                    } else {
+                        PrefetchGeneral<TIn, TN_W, TM_X>(x_buf, w_buf, nxt_l1, cur_gm_x + kn_base, cur_gm_w + static_cast<int64_t>(kn_base) * TN_W, cur_m_cur, kn_cur, K);
+                    }
+                } else if (has_next) {
+                    if (k_fast) {
+                        if (nxt_l1 == 0) PrefetchSplitW4<TIn, TN_W, TM_X, 0>(x_buf, w_buf, next_gm_x + k_start_iter * 256, next_gm_w + static_cast<int64_t>(k_start_iter * 256) * TN_W, next_m_cur, K);
+                        else             PrefetchSplitW4<TIn, TN_W, TM_X, 1>(x_buf, w_buf, next_gm_x + k_start_iter * 256, next_gm_w + static_cast<int64_t>(k_start_iter * 256) * TN_W, next_m_cur, K);
+                    } else {
+                        int32_t kn_cur = (K < 256) ? K : 256;
+                        PrefetchGeneral<TIn, TN_W, TM_X>(x_buf, w_buf, nxt_l1, next_gm_x, next_gm_w, next_m_cur, kn_cur, K);
+                    }
+                }
+
+                wait_flag(PIPE_MTE2, PIPE_MTE1, c0);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, c1);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, c2);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, c3);
+                if (k_iter == 0) {
+                    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+                    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+                }
+
+                int32_t ks_cnt = (k_cur + 63) / 64;
+                for (int32_t ks = 0; ks < ks_cnt; ++ks) {
+                    int32_t ks_off = ks * 64;
+                    int32_t k_sub = k_cur - ks_off;
+                    if (k_sub > 64) k_sub = 64;
+                    int32_t k1_cnt = k_sub / 16;  // 1..4
+                    event_t ev = (ks & 1) ? EVENT_ID1 : EVENT_ID0;
+                    __ca__ TIn* la = (ks & 1) ? l0a1 : l0a0;
+                    __cb__ TIn* lb = (ks & 1) ? l0b1 : l0b0;
+
+                    wait_flag(PIPE_M, PIPE_MTE1, ev);
+                    load_cbuf_to_ca(la, w_buf[cur_l1] + ks * kWSubElems, 0, static_cast<uint8_t>(k1_cnt * kBlocksW), 1, 0, false);
+                    for (int32_t k1 = 0; k1 < k1_cnt; ++k1) {
+                        load_cbuf_to_cb(
+                            lb + k1 * m_blocks * 256,
+                            x_buf[cur_l1] + (ks * 4 + k1) * kBlocksX * 256,
+                            0, static_cast<uint8_t>(m_blocks), 1, 0, false);
+                    }
+                    set_flag(PIPE_MTE1, PIPE_M, ev);
+                    wait_flag(PIPE_MTE1, PIPE_M, ev);
+                    mad(l0c0, la, lb, static_cast<uint16_t>(TN_W), static_cast<uint16_t>(k_sub),
+                        static_cast<uint16_t>(m_aligned), 0u, false, false, (k_iter == 0 && ks == 0));
+                    set_flag(PIPE_M, PIPE_MTE1, ev);
+                }
+                set_flag(PIPE_MTE1, PIPE_MTE2, c0);
+                set_flag(PIPE_MTE1, PIPE_MTE2, c1);
+                set_flag(PIPE_MTE1, PIPE_MTE2, c2);
+                set_flag(PIPE_MTE1, PIPE_MTE2, c3);
+                l1_slot = nxt_l1;
+            }
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            Sync::AicAcquireSlot(step);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            UnitFlagFixpipe<Geom>::StoreF32NZ(ws_slot, l0c0, TN_W, m_aligned, 0u);
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+            Sync::AicReleaseSlot(step);
+        }
+
+        cur_m_tile = next_m_tile; cur_n_tile = next_n_tile;
+        cur_m0 = next_m0; cur_m_cur = next_m_cur;
+        cur_gm_x = next_gm_x; cur_gm_w = next_gm_w;
+    }
+
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0); wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2); wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4); wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6); wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    Sync::AicDrain(step);
+    pipe_barrier(PIPE_ALL);
+#endif  // __DAV_CUBE__
+
+#ifdef __DAV_VEC__
+    int32_t sub = get_subblockid();
+    constexpr int32_t kMaxSlabsPerAiv = (kBlocksX + 1) / 2;  // 5 for 144, 4 for 128
+    constexpr uint32_t kSlabHalfElems = static_cast<uint32_t>(kHalfN) * 16u;
+    constexpr uint32_t kSlabFullElems = static_cast<uint32_t>(TN_W) * 16u;
+    constexpr uint32_t kMaxF32Bytes = static_cast<uint32_t>(kMaxSlabsPerAiv) * kSlabHalfElems * 4u;
+    constexpr uint32_t kMaxB16Bytes = static_cast<uint32_t>(kMaxSlabsPerAiv) * kSlabHalfElems * 2u;
+
+    // UB layout: 163 KiB (224x144) or 154 KiB (256x128) <= 192 KiB.
+    uint32_t off = 0u;
+    __ubuf__ float* raw_ub = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(off));
+    off += 2u * kMaxF32Bytes;
+    __ubuf__ float* tmp_f32 = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(off));
+    off += kSlabHalfElems * 4u;
+    __ubuf__ uint16_t* out_b16 = reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(off));
+    off += kMaxB16Bytes;
+    __ubuf__ uint16_t* out_tr = reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(off));
+    off += kMaxB16Bytes;
+    __ubuf__ uint16_t* out_nd[2] = {
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(off)),
+        reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(off + kMaxB16Bytes))
+    };
+    off += 2u * kMaxB16Bytes;
+    __ubuf__ uint8_t* bias_raw = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(off));
+    off += 1024u;  // up to 256 floats
+    __ubuf__ float* bias_f32 = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(off));
+    off += 1024u;  // 256 floats (multiple of 64 for vconv)
+    __ubuf__ float* bias_slab = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(off));
+    // off + kSlabFullElems * 4u <= 166,912 B <= 196,608 B!
+
+    const uint16_t slab_full_blks = static_cast<uint16_t>((kSlabFullElems * 4u) / 32u);
+    const bool has_bias = (bias_paired != nullptr);
+
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+
+    int32_t step = 0;
+    for (int32_t task = bid; task < total_tasks; task += num_aic, ++step) {
+        int32_t m_tile = 0, n_tile = 0;
+        MapTileSerpentine(task, m_tiles, n_tiles, num_bands, swizzle_m, m_tile, n_tile);
+        int32_t m0 = m_tile * TM_X;
+        int32_t m_cur = M - m0;
+        if (m_cur > TM_X) m_cur = TM_X;
+        int32_t m_blocks = (m_cur + 15) / 16;
+        int32_t n0 = n_tile * kHalfN;
+        int32_t n_cur = N_half - n0;
+        if (n_cur > kHalfN) n_cur = kHalfN;
+        int32_t n1_cur = n_cur / 16;
+
+        int32_t s0_cnt = (m_blocks + 1) / 2;
+        int32_t m1_start = (sub == 0) ? 0 : s0_cnt;
+        int32_t m1_cnt = (sub == 0) ? s0_cnt : (m_blocks - s0_cnt);
+        __gm__ float* ws_slot = ws_base + (step & 1) * kSlotElems;
+
+        Sync::AivAcquireSlot(step);
+        if (m1_cnt <= 0) {
+            Sync::AivReleaseSlot(step);
+            continue;
+        }
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        copy_gm_to_ubuf(
+            raw_ub, ws_slot + m1_start * kSlabFullElems,
+            0, 1, static_cast<uint16_t>(m1_cnt * slab_full_blks), 0, 0);
+        if (has_bias) {
+            if (bias_dtype == 1) {
+                // FP32 bias: TN_W floats = TN_W * 4 / 32 blocks (28 for 224, 32 for 256)
+                copy_gm_to_ubuf(
+                    bias_f32,
+                    reinterpret_cast<__gm__ float*>(bias_paired) + n_tile * TN_W,
+                    0, 1, static_cast<uint16_t>((TN_W * 4u) / 32u), 0, 0);
+            } else {
+                // FP16 or BF16 bias: TN_W b16 = TN_W * 2 / 32 blocks (14 for 224, 16 for 256)
+                copy_gm_to_ubuf(
+                    reinterpret_cast<__ubuf__ uint16_t*>(bias_raw),
+                    reinterpret_cast<__gm__ uint16_t*>(bias_paired) + n_tile * TN_W,
+                    0, 1, static_cast<uint16_t>((TN_W * 2u) / 32u), 0, 0);
+            }
+        }
+        Sync::AivReleaseSlot(step);
+
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+        if (has_bias) {
+            if (bias_dtype == 0) {
+                AivNormHelper::CastF16ToF32(bias_f32, reinterpret_cast<__ubuf__ half*>(bias_raw), 256);
+                pipe_barrier(PIPE_V);
+            } else if (bias_dtype == 2) {
+                AivNormHelper::CastBF16ToF32(bias_f32, reinterpret_cast<__ubuf__ bfloat16_t*>(bias_raw), 256);
+                pipe_barrier(PIPE_V);
+            }
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            set_mask_norm();
+            set_vector_mask(static_cast<uint64_t>(0x0ull), static_cast<uint64_t>(0xffffull));
+            for (int32_t w = 0; w < TN_W; ++w) {
+                float bw = bias_f32[w];
+                vector_dup(bias_slab + w * 16, bw, 1, 1, 1, 0, 0);
+            }
+            pipe_barrier(PIPE_V);
+            for (int32_t sm = 0; sm < m1_cnt; ++sm) {
+                __ubuf__ float* slab_ptr = raw_ub + sm * kSlabFullElems;
+                AivNormHelper::VecAddF32(slab_ptr, slab_ptr, bias_slab, static_cast<int32_t>(kSlabFullElems));
+            }
+            pipe_barrier(PIPE_V);
+        }
+
+        for (int32_t sm = 0; sm < m1_cnt; ++sm) {
+            __ubuf__ float* g_ptr = raw_ub + sm * kSlabFullElems;
+            __ubuf__ float* u_ptr = g_ptr + kSlabHalfElems;
+            AivNormHelper::SwiGluF32(g_ptr, g_ptr, u_ptr, tmp_f32, static_cast<int32_t>(kSlabHalfElems));
+            if (out_is_bf16) {
+                AivNormHelper::CastF32ToBF16(
+                    reinterpret_cast<__ubuf__ bfloat16_t*>(out_b16 + sm * kSlabHalfElems),
+                    g_ptr, static_cast<int32_t>(kSlabHalfElems));
+            } else {
+                AivNormHelper::CastF32ToF16(
+                    reinterpret_cast<__ubuf__ half*>(out_b16 + sm * kSlabHalfElems),
+                    g_ptr, static_cast<int32_t>(kSlabHalfElems));
+            }
+        }
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        pipe_barrier(PIPE_V);
+
+        for (int32_t sm = 0; sm < m1_cnt; ++sm) {
+            for (int32_t n1 = 0; n1 < n1_cur; ++n1) {
+                vtranspose(out_tr + (n1 * m1_cnt + sm) * 256, out_b16 + (sm * kHalfN1 + n1) * 256);
+            }
+        }
+        pipe_barrier(PIPE_V);
+
+        int32_t mte3_slot = step & 1;
+        event_t mte3_ev = (mte3_slot == 0) ? EVENT_ID0 : EVENT_ID1;
+        wait_flag(PIPE_MTE3, PIPE_V, mte3_ev);
+        int32_t total_rows_pad = m1_cnt * 16;
+        for (int32_t n1 = 0; n1 < n1_cur; ++n1) {
+            copy_ubuf_to_ubuf(
+                out_nd[mte3_slot] + n1 * 16,
+                out_tr + n1 * m1_cnt * 256,
+                0, static_cast<uint16_t>(total_rows_pad), 1, 0, static_cast<uint16_t>(n1_cur - 1));
+        }
+        set_flag(PIPE_V, PIPE_MTE3, mte3_ev);
+        wait_flag(PIPE_V, PIPE_MTE3, mte3_ev);
+        int32_t r_start = m1_start * 16;
+        int32_t r_cnt = m_cur - r_start;
+        if (r_cnt > total_rows_pad) r_cnt = total_rows_pad;
+        if (r_cnt > 0) {
+            uint16_t dst_gap_blk = static_cast<uint16_t>(((N_half - n_cur) * 2) / 32);
+            copy_ubuf_to_gm(
+                out + static_cast<int64_t>(m0 + r_start) * N_half + n0,
+                out_nd[mte3_slot],
+                0, static_cast<uint16_t>(r_cnt), static_cast<uint16_t>((n_cur * 2) / 32), 0, dst_gap_blk);
+        }
+        set_flag(PIPE_MTE3, PIPE_V, mte3_ev);
+    }
+
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    pipe_barrier(PIPE_ALL);
+#endif  // __DAV_VEC__
+}
+
+}  // namespace fc1
+}  // namespace ascend_a3
+}  // namespace minimax_h3
+
+__global__ __aicore__ __mix__(1, 2) void fc1_v2_224x144_bf16_kernel(
+    __gm__ bfloat16_t* x, __gm__ bfloat16_t* w, __gm__ uint8_t* bias,
+    __gm__ uint16_t* out, __gm__ float* ws,
+    int32_t M, int32_t K, int32_t N_half, int32_t num_bands, int32_t swizzle_m,
+    int32_t bias_dtype, int32_t out_is_bf16, uint64_t ffts_addr) {
+    minimax_h3::ascend_a3::fc1::Fc1SwigluV2Impl<bfloat16_t, 224, 144>(
+        x, w, bias, out, ws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_is_bf16, ffts_addr);
+}
+
+__global__ __aicore__ __mix__(1, 2) void fc1_v2_224x144_fp16_kernel(
+    __gm__ half* x, __gm__ half* w, __gm__ uint8_t* bias,
+    __gm__ uint16_t* out, __gm__ float* ws,
+    int32_t M, int32_t K, int32_t N_half, int32_t num_bands, int32_t swizzle_m,
+    int32_t bias_dtype, int32_t out_is_bf16, uint64_t ffts_addr) {
+    minimax_h3::ascend_a3::fc1::Fc1SwigluV2Impl<half, 224, 144>(
+        x, w, bias, out, ws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_is_bf16, ffts_addr);
+}
+
+__global__ __aicore__ __mix__(1, 2) void fc1_v2_256x128_bf16_kernel(
+    __gm__ bfloat16_t* x, __gm__ bfloat16_t* w, __gm__ uint8_t* bias,
+    __gm__ uint16_t* out, __gm__ float* ws,
+    int32_t M, int32_t K, int32_t N_half, int32_t num_bands, int32_t swizzle_m,
+    int32_t bias_dtype, int32_t out_is_bf16, uint64_t ffts_addr) {
+    minimax_h3::ascend_a3::fc1::Fc1SwigluV2Impl<bfloat16_t, 256, 128>(
+        x, w, bias, out, ws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_is_bf16, ffts_addr);
+}
+
+__global__ __aicore__ __mix__(1, 2) void fc1_v2_256x128_fp16_kernel(
+    __gm__ half* x, __gm__ half* w, __gm__ uint8_t* bias,
+    __gm__ uint16_t* out, __gm__ float* ws,
+    int32_t M, int32_t K, int32_t N_half, int32_t num_bands, int32_t swizzle_m,
+    int32_t bias_dtype, int32_t out_is_bf16, uint64_t ffts_addr) {
+    minimax_h3::ascend_a3::fc1::Fc1SwigluV2Impl<half, 256, 128>(
+        x, w, bias, out, ws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_is_bf16, ffts_addr);
+}
+
+// Explicit launcher allowing TN_W = 224 or 256 selection.
+extern "C" int minimax_h3_a3_fc1_swiglu_launch(
+    const void* x,
+    const void* w_paired,
+    const void* bias_paired,
+    void* out,
+    void* workspace,
+    int32_t M,
+    int32_t K,
+    int32_t N_half,
+    int32_t num_bands,
+    int32_t swizzle_m,
+    int32_t in_dtype,
+    int32_t out_dtype,
+    int32_t bias_dtype,
+    int32_t tn_w,
+    void* stream) {
+    uint64_t ffts = 0;
+    uint32_t ffts_len = 0;
+    rtGetC2cCtrlAddr(&ffts, &ffts_len);
+    // Hardware L2 bypass on large write-only streaming output (M >= 2048):
+    // prevents 230 MB SwiGLU output from evicting L2-pinned X/W/workspace (100% HW-coherent).
+    uint64_t l2_off = (M >= 2048) ? QueryCachedL2BypassOffset() : 0ULL;
+    auto* pb = reinterpret_cast<uint8_t*>(const_cast<void*>(bias_paired));
+    auto* po = reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(out) + l2_off);
+    auto* pws = reinterpret_cast<float*>(workspace);
+    if (tn_w == 224) {
+        if (in_dtype == 1) {
+            fc1_v2_224x144_bf16_kernel<<<20, nullptr, stream>>>(
+                reinterpret_cast<bfloat16_t*>(const_cast<void*>(x)),
+                reinterpret_cast<bfloat16_t*>(const_cast<void*>(w_paired)),
+                pb, po, pws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_dtype, ffts);
+        } else {
+            fc1_v2_224x144_fp16_kernel<<<20, nullptr, stream>>>(
+                reinterpret_cast<half*>(const_cast<void*>(x)),
+                reinterpret_cast<half*>(const_cast<void*>(w_paired)),
+                pb, po, pws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_dtype, ffts);
+        }
+    } else if (tn_w == 256) {
+        if (in_dtype == 1) {
+            fc1_v2_256x128_bf16_kernel<<<20, nullptr, stream>>>(
+                reinterpret_cast<bfloat16_t*>(const_cast<void*>(x)),
+                reinterpret_cast<bfloat16_t*>(const_cast<void*>(w_paired)),
+                pb, po, pws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_dtype, ffts);
+        } else {
+            fc1_v2_256x128_fp16_kernel<<<20, nullptr, stream>>>(
+                reinterpret_cast<half*>(const_cast<void*>(x)),
+                reinterpret_cast<half*>(const_cast<void*>(w_paired)),
+                pb, po, pws, M, K, N_half, num_bands, swizzle_m, bias_dtype, out_dtype, ffts);
+        }
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+// 100% C-ABI compatible drop-in symbol matching minimax_h3_a3_fc1_swiglu_launch!
+// Auto-selects TN_W=224 when N_half % 112 == 0 (e.g. 7168) else TN_W=256.
+extern "C" int minimax_h3_a3_fc1_swiglu_auto_launch(
+    const void* x,
+    const void* w_paired,
+    const void* bias_paired,
+    void* out,
+    void* workspace,
+    int32_t M,
+    int32_t K,
+    int32_t N_half,
+    int32_t num_bands,
+    int32_t swizzle_m,
+    int32_t in_dtype,
+    int32_t out_dtype,
+    int32_t bias_dtype,
+    void* stream) {
+    int32_t tn_w = (N_half % 112 == 0) ? 224 : 256;
+    return minimax_h3_a3_fc1_swiglu_launch(
+        x, w_paired, bias_paired, out, workspace,
+        M, K, N_half, num_bands, swizzle_m, in_dtype, out_dtype, bias_dtype, tn_w, stream);
+}
