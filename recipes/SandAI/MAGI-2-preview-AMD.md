@@ -15,7 +15,11 @@ implementation; that path works but is slower.
 
 With `MAGI2_COMPILER_BACKEND=magi`, `MAGI2_MAGI_CUDAGRAPH=FULL` captures on
 `gfx942` with AITER. The reference attention fallback copies sequence bounds to
-the host and cannot be captured; use `PIECEWISE` or `NONE` there.
+the host and cannot be captured; use `PIECEWISE` or `NONE` there. FULL uses
+MagiCompiler whole-block compilation, which cannot be combined with the
+layerwise offload in the command below, so this recipe runs the default
+`torch` backend. FULL on ROCm was validated with the transformer step
+benchmark and the MagiCompiler tests, not with an end-to-end checkpoint run.
 
 The four-GPU 540p profiles of the L20X recipe were not run on ROCm.
 
