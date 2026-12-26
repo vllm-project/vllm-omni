@@ -288,6 +288,9 @@ _MODEL_PROMOTE = (
     "SAGE_ATTN_PRECISION",
     "SAGE_ATTN_FORCE_SDPA_BLOCKS",
     "VLLM_OMNI_RING_COMM_TRANSPORT",
+    "VLLM_OMNI_WAN_VAE_CROP_HALO",
+    # Intel XPU: =1 runs the Wan VAE decoder convs on deepklox conv3d_cl / conv3d_cf (default off).
+    "VLLM_OMNI_XPU_DEEPKLOX_CONV3D",
 )
 
 _MODEL_REQUEST_SCOPE = (

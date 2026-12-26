@@ -274,6 +274,67 @@ def test_fused_silu_epilogue_matches_silu_of_reference(dtype: torch.dtype) -> No
     assert actual is not None and _bits_equal(actual, expected)
 
 
+def _every_value(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """All 65,536 bit patterns of a 16-bit dtype as a ``(1, 1, 65536)`` tensor."""
+    return torch.arange(0, 65536, dtype=torch.int32, device=device).to(torch.int16).view(dtype).reshape(1, 1, -1)
+
+
+@_XPU_CI
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", LOW_PRECISION)
+@pytest.mark.parametrize("spatial_shard", [False, True])
+def test_silu_epilogue_is_exact_for_every_input_value(dtype: torch.dtype, spatial_shard: bool) -> None:
+    """Exhaustive: once the verdict holds, the epilogue ``rms_norm_scale`` runs (IEEE divide, or the fast divide
+    with its patched inputs) equals ``F.silu`` bit for bit on every bf16 / fp16 value, NaNs included."""
+    device = torch.device(DEVICE)
+    if not rn.silu_epilogue_is_exact(device, dtype, spatial_shard=spatial_shard):
+        pytest.skip(f"fused SiLU epilogue is not bit-exact for {dtype} on this toolkit; fusion stays disabled")
+    key = (rn._device_key(device), dtype, spatial_shard)
+    mode, fixes = rn._SILU_MODE.get(key, 1), rn._SILU_FIX.get(key, ())
+    assert mode in (1, 2) and len(fixes) <= rn._MAX_SILU_FIX
+    x = _every_value(dtype, device)
+    denom = torch.ones((1, 1, x.shape[-1]), dtype=torch.float32, device=device)
+    gamma = torch.ones((1,), dtype=dtype, device=device)
+    reference = F.silu(x + 0.0)
+    for forced in (None, 1):  # the selected mode, and the IEEE divide the verdict itself is based on
+        actual = rn.rms_norm_scale(x, denom, gamma, 1.0, silu=True, spatial_shard=spatial_shard, _silu_mode=forced)
+        assert actual is not None
+        assert rn._bitwise_equal_allow_nan(actual, reference), f"mode={forced or mode} fixes={fixes}"
+
+
+@torch.no_grad()
+def test_silu_epilogue_fast_divide_patches_only_the_inputs_it_rounds_differently() -> None:
+    """Mode 2 with a patch list changes exactly the patched inputs and nothing else."""
+    device = torch.device(DEVICE)
+    dtype = torch.bfloat16
+    x = _every_value(dtype, device)
+    denom = torch.ones((1, 1, x.shape[-1]), dtype=torch.float32, device=device)
+    gamma = torch.ones((1,), dtype=dtype, device=device)
+    fast = rn.rms_norm_scale(x, denom, gamma, 1.0, silu=True, spatial_shard=False, _silu_mode=2, _silu_fix=())
+    if fast is None:
+        pytest.skip("rms_norm_scale declined on this device")
+    # Patch two arbitrary finite inputs (1.0 and -2.0) to recognisable outputs.
+    one, minus_two = (int(torch.tensor(v, dtype=dtype).view(torch.int16)) for v in (1.0, -2.0))
+    patches = ((one, 0x1234), (minus_two, -0x1234))
+    patched = rn.rms_norm_scale(x, denom, gamma, 1.0, silu=True, spatial_shard=False, _silu_mode=2, _silu_fix=patches)
+    assert patched is not None
+    in_bits = x.view(torch.int16).flatten()
+    changed = (patched.view(torch.int16).flatten() != fast.view(torch.int16).flatten()) & ~(
+        torch.isnan(patched) & torch.isnan(fast)
+    ).flatten()
+    assert set(in_bits[changed].tolist()) <= {one, minus_two}
+    for bits_in, bits_out in patches:
+        assert int(patched.view(torch.int16).flatten()[in_bits == bits_in]) == bits_out
+
+
+def test_silu_verdict_key_names_the_indexed_device() -> None:
+    """``xpu`` and ``xpu:0`` (or ``cuda`` and ``cuda:0``) share one SiLU verdict entry."""
+    device = torch.device(DEVICE)
+    index = torch.get_device_module(device.type).current_device()
+    assert rn._device_key(device) == rn._device_key(torch.device(device.type, index)) == f"{device.type}:{index}"
+    assert rn._device_key(torch.device("cpu")) == "cpu"
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", ALL_DTYPES)
 @pytest.mark.parametrize("shape", [(1, 1024, 2, 45, 80), (1, 256, 4, 90, 160), (2, 512, 45, 80), (1, 1152, 1, 16, 16)])

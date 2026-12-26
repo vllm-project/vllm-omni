@@ -60,6 +60,7 @@ from . import triton_data_movement as dm
 from . import triton_norm_cache as nc
 from . import triton_rms_norm_cl as cl
 from . import triton_upsample as up
+from . import xpu_conv as _xconv
 from ._utils import suggests_channels_last
 
 logger = init_logger(__name__)
@@ -239,7 +240,7 @@ def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.T
     if not any(padding):
         # 1x1x1 convolutions: upstream still runs ``F.pad(x, [0] * 6)``, a full
         # fill + copy. Skipping it is the identity.
-        return nn.Conv3d.forward(self, x)
+        return _xconv.module_conv3d(self, x)
     if _kernels_allowed(x) and (cache_x is None or (cache_x.device == x.device and cache_x.dtype == x.dtype)):
         history = cache_x if padding[4] > 0 else None
         # Preferred: temporal concat only + cuDNN spatial padding, sharing the
@@ -252,14 +253,14 @@ def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.T
                 return _conv_with_spatial_padding(self, assembled, self.bias, verdicts, key)
         assembled = dm.cat_pad_5d(x, history, padding)
         if assembled is not None:
-            return nn.Conv3d.forward(self, assembled)
+            return _xconv.module_conv3d(self, assembled)
     # Bound only to exact family types, so this is the module's own reference forward.
     return type(self).forward(self, x, cache_x)
 
 
 def _conv_without_bias(conv: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
     """The cuDNN call ``nn.Conv3d.forward`` makes, minus ATen's separate ``add_(bias)``."""
-    return F.conv3d(x, conv.weight, None, conv.stride, conv.padding, conv.dilation, conv.groups)
+    return _xconv.conv3d(x, conv.weight, None, conv.stride, conv.padding, conv.dilation, conv.groups)
 
 
 def _may_defer_conv_bias(owner: nn.Module, x: torch.Tensor) -> bool:
@@ -422,13 +423,13 @@ def _spatial_padding_forms(conv: nn.Module, bias: torch.Tensor | None):
     pads = (pad_width, pad_width, pad_height, pad_height, 0, 0)
 
     def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv3d(x, weight, bias, conv.stride, (0, pad_height, pad_width), conv.dilation, conv.groups)
+        return _xconv.conv3d(x, weight, bias, conv.stride, (0, pad_height, pad_width), conv.dilation, conv.groups)
 
     def pad(x: torch.Tensor) -> torch.Tensor:
         return F.pad(x, pads)
 
     def padded(x_padded: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv3d(x_padded, weight, bias, conv.stride, 0, conv.dilation, conv.groups)
+        return _xconv.conv3d(x_padded, weight, bias, conv.stride, 0, conv.dilation, conv.groups)
 
     return candidate, pad, padded
 
@@ -697,7 +698,7 @@ def _first_frame_conv2d(
     # become stale after weight loading or keep offloaded weights on the GPU.
     weight = conv.weight[:, :, 2].contiguous(memory_format=torch.channels_last)
     image = x[:, :, 0].contiguous(memory_format=torch.channels_last)
-    out = F.conv2d(image, weight, bias, padding=(conv._padding[2], conv._padding[0]))
+    out = _xconv.conv2d(image, weight, bias, padding=(conv._padding[2], conv._padding[0]))
     return out.unsqueeze(2), next_cache
 
 
@@ -753,6 +754,13 @@ def _run_cached_causal_conv(
                 out, cache_list[index] = first_frame
                 return with_bias(out)
 
+        # deepklox: the conv reads [zeros | cache | x] in place, no temporal assembly.
+        fused = _xconv.causal_conv3d(conv, x, payload, bias, CACHE_T)
+        if fused is not None:
+            out, cache_list[index] = fused
+            del cache, payload
+            return with_bias(out)
+
         # Prefer temporal concat with cuDNN spatial padding. Exact paths verify
         # this formulation for each (conv, shape); channels-last hidden layers
         # use the tolerance-based policy in _conv_with_spatial_padding.
@@ -772,7 +780,7 @@ def _run_cached_causal_conv(
         if pair is not None:
             conv_input, cache_list[index] = pair
             del cache, payload
-            out = F.conv3d(conv_input, conv.weight, bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+            out = _xconv.conv3d(conv_input, conv.weight, bias, conv.stride, conv.padding, conv.dilation, conv.groups)
             return with_bias(out)
 
     cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -790,6 +798,40 @@ def _run_cached_causal_conv(
         bias = None
     cache_list[index] = cache_x
     return (out, bias) if return_bias else out
+
+
+def _residual_cached_conv(
+    conv: nn.Module,
+    x: torch.Tensor,
+    cache_list: list[Any],
+    index: int,
+    residual: torch.Tensor,
+    residual_bias: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """``conv(x) + conv.bias + residual + residual_bias`` in one deepklox conv, refreshing ``cache_list[index]``.
+
+    Channels-last level only (tolerance-based: one rounding instead of ATen's three). None to decline.
+    """
+    cfg = getattr(conv, CFG_ATTR, None)
+    cache = cache_list[index]
+    payload = cache if isinstance(cache, torch.Tensor) else None
+    if (
+        cfg is None
+        or not cfg.channels_last
+        or not fam.is_role(conv, "causal_conv3d")
+        or _has_forward_hooks(conv)
+        or not _kernels_allowed(x)
+        or (cache is not None and payload is None)
+        or residual.dim() != 5
+        or residual.shape[1] != conv.weight.shape[0]
+        or residual.shape[2:] != x.shape[2:]
+    ):
+        return None
+    fused = _xconv.causal_conv3d(conv, x, payload, conv.bias, CACHE_T, residual, residual_bias)
+    if fused is None:
+        return None
+    out, cache_list[index] = fused
+    return out
 
 
 def _can_bypass_dropout(module: nn.Module | None) -> bool:
@@ -923,11 +965,11 @@ def _run_conv_out_channels_last(
         return None
 
     def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv3d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups).contiguous()
+        return _xconv.conv3d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups).contiguous()
 
     def channels_first(x_contiguous: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         # The channels-first path convolves exactly this tensor in NCDHW layout.
-        return F.conv3d(x_contiguous, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+        return _xconv.conv3d(x_contiguous, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
 
     if key not in verdicts:
         # Probe on a template before assembling: a declined or failed probe leaves nothing to free and takes
@@ -1116,7 +1158,7 @@ def resample_forward(
         and _may_defer_conv_bias(self, x)
     ):
         upsample, conv = self.resample[0], self.resample[1]
-        x = F.conv2d(upsample(x), conv.weight, None, conv.stride, conv.padding, conv.dilation, conv.groups)
+        x = _xconv.conv2d(upsample(x), conv.weight, None, conv.stride, conv.padding, conv.dilation, conv.groups)
         pending_bias = _deferred_conv_bias(conv, x)
     elif (
         return_bias
@@ -1132,6 +1174,16 @@ def resample_forward(
     ):
         # Unlike F.conv2d, the wrapper retains the required spatial halo exchange.
         x, pending_bias = self.resample[1](self.resample[0](x), return_bias=True)
+    elif (
+        _xconv.enabled()
+        and _is_upsample_conv_pair(self.resample)
+        and not _has_forward_hooks(self.resample, *self.resample)
+        and _kernels_allowed(x)
+    ):
+        # ``nn.Sequential(upsample, conv)`` with the conv routed through the deepklox dispatcher (bias included, as
+        # ``nn.Conv2d.forward`` passes it).
+        upsample, conv = self.resample[0], self.resample[1]
+        x = _xconv.conv2d(upsample(x), conv.weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
     else:
         x = self.resample(x)
     x = _split_batch_and_frames(x, batch, frames, channels_last=channels_last)
@@ -1372,6 +1424,10 @@ def residual_block_forward(
     conv2_bias = None
     if feat_cache is not None:
         index = feat_idx[0]
+        fused = _residual_cached_conv(self.conv2, x, feat_cache, index, residual, residual_bias)
+        if fused is not None:
+            feat_idx[0] += 1
+            return fused
         x, conv2_bias = _run_cached_causal_conv(self.conv2, x, feat_cache, index, return_bias=True)
         feat_idx[0] += 1
     else:
@@ -1497,13 +1553,13 @@ def _conv2d_with_padding(conv: nn.Conv2d, frame: torch.Tensor, pad: tuple[int, i
     top, left = pad
 
     def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(x, weight, conv.bias, conv.stride, (top, left), conv.dilation, conv.groups)
+        return _xconv.conv2d(x, weight, conv.bias, conv.stride, (top, left), conv.dilation, conv.groups)
 
     def pre_pad(x: torch.Tensor) -> torch.Tensor:
         return F.pad(x, (left, left, top, top))
 
     def padded(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(x, weight, conv.bias, conv.stride, 0, conv.dilation, conv.groups)
+        return _xconv.conv2d(x, weight, conv.bias, conv.stride, 0, conv.dilation, conv.groups)
 
     if not verify:
         return candidate(frame, conv.weight)
@@ -1545,7 +1601,7 @@ def single_frame_conv_forward(self: nn.Conv2d, x: torch.Tensor, cache_x: torch.T
         frame = frame.contiguous(memory_format=torch.channels_last)
     if not (left or right or top or bottom):
         # ``F.pad`` with all-zero padding only copies.
-        out = F.conv2d(frame, self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
+        out = _xconv.conv2d(frame, self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
     elif left == right and top == bottom:
         verify = cfg is None or cfg.verify_spatial_padding
         out = _conv2d_with_padding(self, frame, (top, left), verify=verify)
