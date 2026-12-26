@@ -79,7 +79,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
-from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local
+from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local, tp4_step
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -1202,7 +1202,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self._backbone_cache is not None:
                 with rank_local(group.cpu_group, "selecting resident experts"):
                     self._backbone_cache.retain_experts(self.backbone)
-            windows = self.run_backbone(rollout=rollout)
+            with tp4_step(group.cpu_group if self.pro_tp4_32gb else None, "backbone"):
+                windows = self.run_backbone(rollout=rollout)
         finally:
             self.backbone = None
             self.release()
@@ -1266,7 +1267,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.refiner = self.stage_model("refiner", group=group)
             self.vae = self.stage_model("vae", group=group)
             for index, lr in enumerate(windows):
-                frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
+                with tp4_step(group.cpu_group if self.pro_tp4_32gb else None, "refiner and decode"):
+                    frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
                 if encoder is not None and encode_error is None and frames.size(2):
                     try:
                         encoder.push(frames_to_host_rgb(frames[0]))

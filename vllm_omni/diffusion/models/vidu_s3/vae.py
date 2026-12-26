@@ -39,7 +39,7 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
 )
 
-from .pro_transfer import rank_local
+from .pro_transfer import before_collective, rank_local
 from .utils import resolve_gpu_device
 
 # ---------------------------------------------------------------------------
@@ -373,6 +373,7 @@ class ViduS3VideoCodec(nn.Module):
         pad = (max(widths) - widths[rank]) * 16
         padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
         parts = [torch.empty_like(padded) for rank_width in widths]
+        before_collective("VAE decode")
         dist.all_gather(parts, padded, group=self.group)
         return torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
 

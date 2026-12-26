@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch.distributed as dist
@@ -77,24 +78,71 @@ def upload(module: nn.Module, device: torch.device) -> None:
         torch.accelerator.current_stream(device).synchronize()
 
 
-@contextmanager
-def rank_local(cpu_group: dist.ProcessGroup | None, operation: str) -> Iterator[None]:
-    """Report host-side failures to peers before their next device collective.
+class _RankStatus:
+    """One CPU status word shared by the nested calls of an eager TP4 forward."""
 
-    Use the existing Gloo group so checking a small status word never drains
-    the device stream. A failing rank keeps its original exception. Other
-    profiles omit the group and perform no status exchange.
+    def __init__(self, group: dist.ProcessGroup):
+        self.group = group
+        self.failed = torch.zeros(1, device="cpu", dtype=torch.int32)
+
+    def check(self, operation: str) -> None:
+        dist.all_reduce(self.failed, group=self.group)
+        if self.failed.item():
+            raise RuntimeError(f"Vidu S3 {operation} failed on another TP rank")
+
+    def report(self) -> None:
+        if not self.failed.item():
+            self.failed.fill_(1)
+            dist.all_reduce(self.failed, group=self.group)
+
+
+_step: ContextVar[_RankStatus | None] = ContextVar("vidu_tp4_step", default=None)
+
+
+@contextmanager
+def tp4_step(cpu_group: dist.ProcessGroup | None, operation: str) -> Iterator[None]:
+    """Cover local work between device collectives, including calls into shared layers.
+
+    A rank leaving early reports failure at the same Gloo reduction its peers
+    enter before their next collective (or at the end of this step). Only the
+    outermost scope checks on return. Never span a device collective without
+    a matching rank_local or before_collective check immediately before it.
     """
-    if cpu_group is None:
+    if cpu_group is None or _step.get() is not None:
         yield
         return
-    failed = torch.zeros(1, device="cpu", dtype=torch.int32)
+    token = _step.set(_RankStatus(cpu_group))
+    try:
+        with rank_local(cpu_group, operation):
+            yield
+    finally:
+        _step.reset(token)
+
+
+def before_collective(operation: str) -> None:
+    """Check after preparing all send and receive buffers in a TP4 step."""
+    status = _step.get()
+    if status is not None:
+        status.check(operation)
+
+
+@contextmanager
+def rank_local(cpu_group: dist.ProcessGroup | None, operation: str) -> Iterator[None]:
+    """Publish synchronous local failures, preserving the original error.
+
+    Shared layers inherit the active step's Gloo group, including on fallback
+    paths. Outside a step only an explicit CPU group enables the check.
+    """
+    status = _step.get()
+    if status is None:
+        if cpu_group is None:
+            yield
+            return
+        status = _RankStatus(cpu_group)
     try:
         yield
     except Exception:
-        failed.fill_(1)
+        status.report()
         raise
-    finally:
-        dist.all_reduce(failed, group=cpu_group)
-    if failed.item():
-        raise RuntimeError(f"Vidu S3 {operation} failed on another TP rank")
+    else:
+        status.check(operation)

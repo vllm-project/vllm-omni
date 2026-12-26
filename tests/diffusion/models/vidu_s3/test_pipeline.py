@@ -1249,6 +1249,23 @@ def _tp4_input_failures(pipe, payload, group):
             codec.encode(torch.zeros(1, 3, 1, 64, 64), image=True)
         dist.barrier()
 
+        with pytest.MonkeyPatch.context() as stages:
+            rollout = _rollout(output_rank=False)
+            latent = torch.zeros(1, 48, 1, 4, 4)
+            stages.setattr(pipe, "_prepare_backbone", lambda *args: (rollout, torch.nn.Identity()))
+            stages.setattr(pipe, "release", lambda: None)
+            stages.setattr(pipe, "stage_model", lambda *args, **kwargs: _Stage())
+            stages.setattr(pipe, "_refine_window", lambda *args, **kwargs: codec.decode_chunk(latent))
+            stages.setattr(pipe, "run_backbone", lambda **kwargs: [read()])
+            with failure("backbone"):
+                pipe.run({}, group)
+            stages.setattr(pipe, "run_backbone", lambda **kwargs: [latent])
+            stages.setattr(codec, "decode_local", read)
+            with failure("VAE decode"):
+                pipe.run({}, group)
+            stages.setattr(codec, "decode_local", lambda z: torch.zeros(1, 3, 1, 64, 64))
+            assert pipe.run({}, group) == (None, None)
+
         patch.setattr(codec, "encode", encode)
         patch.setattr(pipe, "release", lambda: None)
         if pipe.task == "editing":

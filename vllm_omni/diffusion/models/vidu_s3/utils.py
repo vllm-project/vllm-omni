@@ -33,7 +33,7 @@ from torch import Tensor
 
 from vllm_omni.platforms import current_omni_platform
 
-from .pro_transfer import rank_local
+from .pro_transfer import before_collective, rank_local
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
 
@@ -221,6 +221,7 @@ def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
     send = send.reshape(size * local, heads, *tail)
     output = value.new_empty((sum(counts), heads, *tail))
+    before_collective("sequence to heads")
     dist.all_to_all_single(
         output,
         send,
@@ -240,9 +241,11 @@ def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessG
         return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
     local = counts[dist.get_rank(group)]
     output = value.new_empty((size * local, *value.shape[1:]))
+    send = value.contiguous()
+    before_collective("heads to sequence")
     dist.all_to_all_single(
         output,
-        value.contiguous(),
+        send,
         output_split_sizes=[local] * size,
         input_split_sizes=list(counts),
         group=group,
@@ -259,7 +262,9 @@ def gather_heads(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
     if value.shape[0] == 0:
         return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
     output = value.new_empty((size * value.shape[0], *value.shape[1:]))
-    dist.all_gather_into_tensor(output, value.contiguous(), group=group)
+    send = value.contiguous()
+    before_collective("head gather")
+    dist.all_gather_into_tensor(output, send, group=group)
     output = output.reshape(size, *value.shape).movedim(0, 1)
     return output.flatten(1, 2).contiguous()
 

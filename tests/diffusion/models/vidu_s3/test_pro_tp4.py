@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch import nn
 
 from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import exchange_heads, gather_rows, split_experts
-from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local
+from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local, tp4_step
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -149,8 +149,44 @@ def _uneven_sequence(rank, group, cpu_group):
             assert torch.equal(op(value, counts, group), expected)
 
 
+def _check_boundaries(rank, data_group, cpu_group, forward):
+    """Fail just after each synchronous data exchange, before unpack or the next guard."""
+    calls = 0
+    fail_at = None
+
+    def probe(collective):
+        def run(*args, group, async_op=False, **kwargs):
+            nonlocal calls
+            result = collective(*args, group=group, async_op=async_op, **kwargs)
+            if group is data_group and not async_op:
+                calls += 1
+                if rank == 2 and calls == fail_at:
+                    _fail()
+            return result
+
+        return run
+
+    def execute():
+        nonlocal calls
+        calls = 0
+        with tp4_step(cpu_group, "forward"):
+            return forward()
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("all_gather_into_tensor", "all_to_all_single", "reduce_scatter_tensor", "all_reduce", "broadcast"):
+            patch.setattr(dist, name, probe(getattr(dist, name)))
+        expected = execute()
+        assert calls > 0
+        for step in range(1, calls + 1):
+            fail_at = step
+            with _failure(rank, ".*"):
+                execute()
+            fail_at = None
+            torch.testing.assert_close(execute(), expected, rtol=0, atol=0)
+
+
 @torch.no_grad()
-def _avatar(rank, group, cpu_group):
+def _backbone(rank, group, cpu_group):
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe
     from vllm_omni.diffusion.models.vidu_s3.utils import split_sequence
 
@@ -211,6 +247,7 @@ def _avatar(rank, group, cpu_group):
         rk: list[moe.AvatarReferenceKV] = []
         vx, ax, rx, cx, _ = block.avatar(x, a, refs, caption, 0, pos, (), caption_pending=ck, reference_pending=rk)
         assert (vx.shape, ax.shape, rx.shape, cx.shape) == (x.shape, a.shape, refs.shape, caption.shape)
+        prefill = pos
         pos = pos._replace(references=None)
 
         def body():
@@ -219,6 +256,8 @@ def _avatar(rank, group, cpu_group):
         regular = body()
         block.self_attention.tp4_exchange = True
         patch.setattr(block.x_mlp, "can_split", lambda x, counts: counts == (6,) * 4)
+        _check_boundaries(rank, group, cpu_group, lambda: block.avatar(x, a, refs, caption, 0, prefill, ()))
+        _check_boundaries(rank, group, cpu_group, body)
         torch.testing.assert_close(body(), regular, rtol=0, atol=0)
         attn = block.self_attention
         avatar = attn.avatar
@@ -229,7 +268,12 @@ def _avatar(rank, group, cpu_group):
             return result
 
         for stage, module, method in (
+            ("sequence gather preparation", block.norm, "forward"),
             ("backbone video QKV", attn.x_qkv, "forward"),
+            ("sequence gather preparation", torch.Tensor, "new_zeros"),
+            ("heads to sequence", attn.a_qkv, "forward"),
+            ("heads to sequence", moe, "apply_rotary"),
+            ("heads to sequence", attn, "_attention"),
             ("Avatar video gather preparation", attn.x_proj, "forward"),
             ("Avatar audio projection", attn.a_proj, "forward"),
             ("Avatar audio preparation", attn, "avatar"),
@@ -238,7 +282,7 @@ def _avatar(rank, group, cpu_group):
         ):
             with pytest.MonkeyPatch.context() as inject:
                 if rank == 2:
-                    inject.setattr(module, method, fail_after_attention if module is attn else _fail)
+                    inject.setattr(module, method, fail_after_attention if method == "avatar" else _fail)
                 with _failure(rank, stage):
                     body()
             torch.testing.assert_close(body(), regular, rtol=0, atol=0)
@@ -250,6 +294,37 @@ def _avatar(rank, group, cpu_group):
             with _failure(rank, "MoE router projection"):
                 block.x_mlp(x, (6,) * 4)
         assert torch.equal(block.x_mlp(x, (6,) * 4), expected)
+
+        editing = moe.MoEBlock(
+            64,
+            4,
+            ffn=128,
+            condition_ffn=128,
+            num_experts=8,
+            expert_hidden_size=128,
+            top_k=8,
+            reference_embeddings=0,
+            avatar=False,
+            first=False,
+            last=False,
+            tp_group=group,
+            quantized=False,
+        )
+        editing.precompute_adaln((torch.randn(1, 64).bfloat16(),))
+        editing.self_attention.tp4_exchange = True
+        editing.x_mlp.router.expert_bias.zero_()
+        patch.setattr(editing.x_mlp, "run_experts", experts)
+        edit_pos = moe.EditingPositions(rope(24), rope(0), rope(1), 0)
+        edit_refs, edit_caption = torch.randn(17, 64).bfloat16().split((8, 9))
+
+        def edit():
+            _, _, conditions = editing.prefill_editing(edit_refs, edit_caption, (rope(len(edit_refs)),), rope(1))
+            workspace: moe.EditingAttentionWorkspace = {}
+            paired = editing.editing(x, x, 0, conditions, edit_pos, (), True, workspace=workspace)
+            target = editing.editing(x, None, 0, conditions, edit_pos, (), True, workspace=workspace)
+            return paired, target
+
+        _check_boundaries(rank, group, cpu_group, edit)
 
 
 def _refiner(rank, group, cpu_group):
@@ -313,6 +388,7 @@ def _refiner(rank, group, cpu_group):
             with _failure(rank, "refiner local attention"):
                 attention()
         vx, ax = attention()
+        _check_boundaries(rank, group, cpu_group, attention)
         assert torch.equal(vx, video)
         expected = (2 * torch.arange(4)).repeat_interleave(64).bfloat16()
         assert torch.equal(ax, expected.expand(1, 3, 256))
@@ -325,6 +401,14 @@ def _refiner(rank, group, cpu_group):
                 attn._gather_qkv(video, (128,) * 4, audio)
         _, residual = attn._gather_qkv(video, (128,) * 4, audio)
         assert torch.equal(residual, torch.zeros_like(audio))
+        _check_boundaries(rank, group, cpu_group, lambda: attn._gather_qkv(video, (128,) * 4, audio))
+
+        editing = ref.RefinerAttention(256, 4, avatar=False, quantized=False, cp_group=group)
+        editing.tp4_exchange = True
+        patch.setattr(editing, "attend", attn.attend)
+        uneven = SimpleNamespace(cos=torch.empty(510))
+        shard = video[:, : 128 if rank < 2 else 127]
+        _check_boundaries(rank, group, cpu_group, lambda: editing(shard, None, uneven, None))
 
 
 def _upload_errors(rank, group):
@@ -364,8 +448,9 @@ def _worker(rank, rendezvous):
             _packets(rank, dist.group.WORLD, cpu_group)
             _uneven_sequence(rank, dist.group.WORLD, cpu_group)
             _moe(rank, dist.group.WORLD, cpu_group)
-            _avatar(rank, dist.group.WORLD, cpu_group)
+            _backbone(rank, dist.group.WORLD, cpu_group)
             _refiner(rank, dist.group.WORLD, cpu_group)
+            _uneven_sequence(rank, dist.group.WORLD, cpu_group)
         finally:
             dist.destroy_process_group(cpu_group)
         _upload_errors(rank, dist.group.WORLD)

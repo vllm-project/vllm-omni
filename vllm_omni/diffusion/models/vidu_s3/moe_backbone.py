@@ -41,7 +41,7 @@ from .layers import (
 )
 from .pro_offload import OfflineStageCache
 from .pro_tp4 import gather_rows, split_experts
-from .pro_transfer import rank_local, upload
+from .pro_transfer import before_collective, rank_local, tp4_step, upload
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -921,6 +921,7 @@ class MoE(nn.Module):
         # Replicated rows: every TP rank holds this token stream in full, so the
         # experts' partial sums are added instead of scattered back.
         if self.tp_group is not None:
+            before_collective("MoE expert reduction")
             dist.all_reduce(partial, group=self.tp_group)
         return partial
 
@@ -1025,6 +1026,7 @@ class MLP(nn.Module):
             if counts is not None:
                 return reduce_scatter_sequence(out, counts, self.tp_group)
             if len(out):
+                before_collective("MLP reduction")
                 dist.all_reduce(out, group=self.tp_group)
         return out
 
@@ -1144,7 +1146,8 @@ class MoEAttention(nn.Module):
             qkv = self._video_qkv(video, video_counts)
         else:
             video = gather_sequence(video, video_counts, self.tp_group)
-        audio = gather_sequence(audio, audio_counts, self.tp_group)
+        cpu_group = get_world_group().cpu_group if self.tp4_exchange else None
+        audio = gather_sequence(audio, audio_counts, self.tp_group, cpu_group=cpu_group)
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
@@ -1230,7 +1233,6 @@ class MoEAttention(nn.Module):
         out = self._attention(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
         local_video = heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1)
         video_out = self.x_proj(local_video) if start_video is None else start_video(local_video)
-        cpu_group = get_world_group().cpu_group if start_video is not None else None
         with rank_local(cpu_group, "Avatar audio projection"):
             out = self._attention(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
             projected = self.a_proj(out[0].flatten(1))
@@ -1454,19 +1456,20 @@ class MoEBlock(ViduS3BackboneBlock):
                 return updated
 
             try:
-                updated, ax, _, _, current = self.self_attention.avatar(
-                    self.norm(video) * xs,
-                    self.norm(audio) * audio_attn_scale,
-                    ref_input,
-                    None,
-                    pos,
-                    history,
-                    caption_kv=caption_kv,
-                    caption_pending=caption_pending,
-                    reference_kv=reference_kv,
-                    reference_pending=reference_pending,
-                    start_video=start_video,
-                )
+                with tp4_step(cpu_group, "Avatar attention"):
+                    updated, ax, _, _, current = self.self_attention.avatar(
+                        self.norm(video) * xs,
+                        self.norm(audio) * audio_attn_scale,
+                        ref_input,
+                        None,
+                        pos,
+                        history,
+                        caption_kv=caption_kv,
+                        caption_pending=caption_pending,
+                        reference_kv=reference_kv,
+                        reference_pending=reference_pending,
+                        start_video=start_video,
+                    )
                 with rank_local(cpu_group, "Avatar audio preparation"):
                     audio = audio + self.norm(ax) * ag
                     audio_in = self.norm(audio) * ams
