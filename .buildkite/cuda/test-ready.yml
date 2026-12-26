@@ -126,11 +126,17 @@ steps:
         timeout_in_minutes: 65
         source_file_dependencies:
           - diffusion_distributed_attention
+          - diffusion_cosmos3_ring
+          - diffusion_minimax_h3_adaln
           - ar_diffusion_kv
           - diffusion_ring_ce
         commands:
           - pytest -sv tests/diffusion/distributed/ -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
-          - pytest -sv tests/diffusion/attention/ -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
+          - >-
+            pytest -sv tests/diffusion/attention/
+            tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py
+            tests/diffusion/models/minimax_h3/test_adaln_cache_device.py
+            -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
           - pytest -sv tests/diffusion/ar_diffusion/ -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
         mirror_hardwares: l4_2
 
@@ -139,10 +145,14 @@ steps:
         timeout_in_minutes: 65
         source_file_dependencies:
           - diffusion_distributed_attention
+          - diffusion_cosmos3_ring
           - ar_diffusion_kv
         commands:
           - pytest -sv tests/diffusion/distributed/ -m 'core_model and cuda and L4 and cards_4' --run-level "core_model"
-          - pytest -sv tests/diffusion/attention/ -m 'core_model and cuda and L4 and cards_4' --run-level "core_model"
+          - >-
+            pytest -sv tests/diffusion/attention/
+            tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py
+            -m 'core_model and cuda and L4 and cards_4' --run-level "core_model"
           - pytest -sv tests/diffusion/ar_diffusion/ -m 'core_model and cuda and L4 and cards_4' --run-level "core_model"
         mirror_hardwares: l4_4
 
@@ -161,7 +171,7 @@ steps:
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
-          - pytest -sv tests/diffusion/models/ -m 'core_model and cuda and L4' --run-level "core_model"
+          - pytest -sv tests/diffusion/models/ -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1
 
       # Single-GPU Cosmos3 operator cases (synthetic weights, no checkpoint).
@@ -213,7 +223,7 @@ steps:
         automatic_shard: true
         source_file_dependencies: engine_model_executor_worker_function
         commands:
-          - "pytest -sv tests/engine/ tests/model_executor/ tests/worker/ -m 'core_model and cuda and H100' --run-level 'core_model'"
+          - "pytest -sv tests/engine/ tests/model_executor/ tests/worker/ -m 'core_model and cuda and H100 and not L4' --run-level 'core_model'"
         mirror_hardwares: h100_1
 
   - group: ":card_index_dividers: Distributed Test"

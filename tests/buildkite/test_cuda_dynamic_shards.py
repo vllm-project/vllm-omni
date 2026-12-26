@@ -47,6 +47,7 @@ from runtime_shard import (  # noqa: E402
     _file_matches_marker,
     _file_shard_command,
     _inject_plugin,
+    _marker_predicate,
     apply_automatic_shard,
     fallback_file_bins,
     fallback_shard_count,
@@ -96,6 +97,50 @@ def _leaves(steps: list) -> list[dict]:
         else:
             leaves.append(step)
     return leaves
+
+
+def test_ready_engine_sweeps_run_shared_cases_only_on_l4() -> None:
+    steps = _leaves(yaml.safe_load(READY.read_text(encoding="utf-8"))["steps"])
+    selectors = {}
+    for step in steps:
+        if step["label"].startswith("Engine&Model Executor&Work Test · "):
+            argv = shlex.split(step["commands"][0])
+            selectors[step["mirror_hardwares"]] = _marker_predicate(argv[argv.index("-m") + 1])
+
+    base = {"core_model", "cuda", "gpu", "cards_1"}
+    assert selectors["l4_1"](base | {"L4"})
+    assert selectors["l4_1"](base | {"L4", "H100"})
+    assert not selectors["l4_1"](base | {"H100"})
+    assert selectors["h100_1"](base | {"H100"})
+    assert not selectors["h100_1"](base | {"L4", "H100"})
+    assert not selectors["h100_1"](base | {"L4"})
+
+
+@pytest.mark.parametrize(
+    ("path", "card_counts"),
+    [
+        ("cosmos3/test_cosmos3_strategy_parallel_compile.py", (2, 4)),
+        ("minimax_h3/test_adaln_cache_device.py", (1, 2)),
+    ],
+)
+def test_ready_parallel_model_cases_run_once_on_matching_l4s(path: str, card_counts: tuple[int, ...]) -> None:
+    target = Path("tests/diffusion/models") / path
+    assert target.is_file()
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, [target.as_posix()], pipeline_path=READY)
+    matches = []
+    for step in _leaves(filtered["steps"]):
+        for command in step["commands"]:
+            if "tests/diffusion/models/" not in command:
+                continue
+            argv = shlex.split(command)
+            if not any(arg.startswith("tests/") and target.is_relative_to(arg) for arg in argv):
+                continue
+            selector = argv[argv.index("-m") + 1]
+            for count in card_counts:
+                if _file_matches_marker(target, f"({selector}) and cards_{count}"):
+                    matches.append((count, step["mirror_hardwares"]))
+    assert sorted(matches) == [(count, f"l4_{count}") for count in card_counts]
 
 
 def test_source_filter_does_not_plan_cuda_shards() -> None:
