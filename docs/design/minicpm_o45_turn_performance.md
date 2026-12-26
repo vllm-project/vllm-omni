@@ -335,16 +335,20 @@ past `max_num_seqs` waits for a slot before its first audio.
 
 A resumed Talker prefills its new block, and the K-step can't run next to a
 prefill, so each block costs every running request a one-frame step. With 12 to
-64 long replies at once on one H100, each takes 40-60% longer to finish than on
-`minicpmo_4_5_turn.yaml`, and from 32 on playback can stall for up to a second.
-Larger blocks cost less, but the Talker then repeats phrases at block ends.
+32 long replies at once on one H100, each took 15-60% longer to finish than on
+`minicpmo_4_5_turn.yaml`, depending on the run, and short replies among them got
+their first audio 0.1-0.8 s later. From 32 on playback stalled for up to a
+second in some runs (0.2 s on `minicpmo_4_5_turn.yaml`). Larger blocks cost
+less, but the Talker then repeats phrases at block ends.
 
 The Talker context only grows within the request, so the bridge bounds it: each
 open block counts its condition, a cap of 20 codes per reply token (0.8 s of
-speech at 25 Hz) that the Talker enforces, and the step that samples its EOS. Once the bound has no room
-for another block plus a closing one, the rest of the reply waits for the
-closing block, whose text is cut to what fits. A reply too long for the Talker
-context then ends with truncated audio, as a whole-reply condition does.
+speech at 25 Hz) that the Talker enforces, and the step that samples its EOS.
+Once the bound has no room for another block plus a closing one, about 160
+tokens into the reply, the rest waits for the closing block, whose text is cut
+to what fits. Speech is clean up to about 260 reply tokens on both turn profiles
+(transcript WER up to 2%). Longer replies lose words: at 300-430 tokens WER is
+7% here and 18% on `minicpmo_4_5_turn.yaml`, at 410-560 it is 30% and 46%.
 
 This applies to streaming chat completions with audio output. The Thinker then
 reports DELTA outputs, and the orchestrator forwards each one to a bridge that
