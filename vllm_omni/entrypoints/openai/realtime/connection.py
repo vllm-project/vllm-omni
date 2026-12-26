@@ -1065,7 +1065,7 @@ class OpenAIFullDuplexConnection:
             tool_choice = response_cfg.tool_choice
         return tools, tool_choice
 
-    def _resolve_response(self, response_cfg: types.RealtimeResponseCreateParams | None) -> _ResolvedResponse:
+    async def _resolve_response(self, response_cfg: types.RealtimeResponseCreateParams | None) -> _ResolvedResponse:
         s = self.session
         if response_cfg is not None:
             self._reject_mcp(response_cfg, prefix="response")
@@ -1111,7 +1111,7 @@ class OpenAIFullDuplexConnection:
             # reasoning parser still strips think blocks from the transcript.
             reasoning_effort = None
 
-        resolved_input = self._resolve_response_input(response_input) if response_input is not None else None
+        resolved_input = await self._resolve_response_input(response_input) if response_input is not None else None
         return _ResolvedResponse(
             input=resolved_input,
             instructions=instructions,
@@ -1228,7 +1228,7 @@ class OpenAIFullDuplexConnection:
         response_cfg = event.response
 
         try:
-            response = self._resolve_response(response_cfg)
+            response = await self._resolve_response(response_cfg)
         except _RealtimeRequestError as exc:
             await self._send_error(
                 str(exc),
@@ -2366,18 +2366,18 @@ class OpenAIFullDuplexConnection:
                 return text
         return ""
 
-    def _resolve_response_input(self, items: list[Any]) -> list[types.ConversationItem]:
+    async def _resolve_response_input(self, items: list[Any]) -> list[types.ConversationItem]:
         resolved: list[types.ConversationItem] = []
         for item in items:
             if getattr(item, "type", None) != "item_reference":
-                self._validate_input_item(item)
+                await self._validate_input_item(item)
                 resolved.append(item)
                 continue
             item_id = getattr(item, "id", None)
             referenced = self.session.find_item(item_id) if item_id else None
             if referenced is None:
                 raise ValueError(f"Item '{item_id}' not found")
-            self._validate_input_item(referenced)
+            await self._validate_input_item(referenced)
             resolved.append(referenced)
         return resolved
 

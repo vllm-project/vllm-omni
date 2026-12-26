@@ -795,7 +795,7 @@ async def test_generated_audio_honors_session_speed() -> None:
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
     assert connection.session.output_speed == 0.5
 
-    response = connection._resolve_response(None)
+    response = await connection._resolve_response(None)
     assert response.output_speed == 0.5
     # A later session update must not change the response that was already resolved.
     await connection._handle_session_update(_session_update("alloy", speed=1.0))
@@ -1076,16 +1076,18 @@ async def test_session_update_keeps_voice_when_update_omits_it() -> None:
     assert engine_input["additional_information"]["speaker"] == ["vivian"]
 
 
-def test_resolve_response_honors_response_level_voice() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_honors_response_level_voice() -> None:
     connection, _ = _make_connection(hf_config=_SPEAKER_HF_CONFIG)
     connection.session.config.audio.output.voice = "vivian"
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"audio": {"output": {"voice": "Ethan"}}})
 
-    assert connection._resolve_response(response_cfg).voice == "ethan"
+    assert (await connection._resolve_response(response_cfg)).voice == "ethan"
 
 
 @pytest.mark.parametrize("response_voice", [None, ""])
-def test_resolve_response_leaves_voice_override_unset(response_voice: str | None) -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_leaves_voice_override_unset(response_voice: str | None) -> None:
     connection, _ = _make_connection(hf_config=_SPEAKER_HF_CONFIG)
     connection.session.config.audio.output.voice = "vivian"
     response_cfg = (
@@ -1094,7 +1096,7 @@ def test_resolve_response_leaves_voice_override_unset(response_voice: str | None
         else types.RealtimeResponseCreateParams.model_validate({"audio": {"output": {"voice": response_voice}}})
     )
 
-    assert connection._resolve_response(response_cfg).voice is None
+    assert (await connection._resolve_response(response_cfg)).voice is None
 
 
 @pytest.mark.asyncio
@@ -1301,47 +1303,54 @@ async def test_session_update_ignores_model(model: str | None) -> None:
     ("modalities", "expected"),
     [(["text"], "high"), (["audio"], None), (["text", "audio"], None)],
 )
-def test_resolve_response_gates_reasoning_on_output_modalities(modalities: list[str], expected: str | None) -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_gates_reasoning_on_output_modalities(
+    modalities: list[str], expected: str | None
+) -> None:
     connection, _ = _make_connection()
     connection.session.config.output_modalities = modalities
     connection.session.config.reasoning = types.RealtimeReasoning(effort="high")
 
-    response = connection._resolve_response(None)
+    response = await connection._resolve_response(None)
 
     assert response.reasoning_effort == expected
 
 
-def test_resolve_response_honors_response_level_reasoning() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_honors_response_level_reasoning() -> None:
     connection, _ = _make_connection()
     connection.session.config.output_modalities = ["text"]
     connection.session.config.reasoning = types.RealtimeReasoning(effort="high")
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"reasoning": {"effort": "low"}})
 
-    assert connection._resolve_response(response_cfg).reasoning_effort == "low"
+    assert (await connection._resolve_response(response_cfg)).reasoning_effort == "low"
 
 
-def test_resolve_response_drops_response_level_reasoning_for_audio() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_drops_response_level_reasoning_for_audio() -> None:
     connection, _ = _make_connection()
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"reasoning": {"effort": "low"}})
 
-    assert connection._resolve_response(response_cfg).reasoning_effort is None
+    assert (await connection._resolve_response(response_cfg)).reasoning_effort is None
 
 
-def test_resolve_response_drops_session_reasoning_for_audio() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_drops_session_reasoning_for_audio() -> None:
     connection, _ = _make_connection()
     connection.session.config.output_modalities = ["audio"]
     connection.session.config.reasoning = types.RealtimeReasoning(effort="high")
 
-    assert connection._resolve_response(None).reasoning_effort is None
+    assert (await connection._resolve_response(None)).reasoning_effort is None
 
 
-def test_resolve_response_applies_session_reasoning_to_text_only_override() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_applies_session_reasoning_to_text_only_override() -> None:
     connection, _ = _make_connection()
     connection.session.config.output_modalities = ["audio"]
     connection.session.config.reasoning = types.RealtimeReasoning(effort="high")
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"output_modalities": ["text"]})
 
-    assert connection._resolve_response(response_cfg).reasoning_effort == "high"
+    assert (await connection._resolve_response(response_cfg)).reasoning_effort == "high"
 
 
 @pytest.mark.asyncio
@@ -1711,18 +1720,20 @@ def _function_tool_response() -> types.RealtimeResponseCreateParams:
     )
 
 
-def test_resolve_response_rejects_tools_without_a_tool_parser() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_rejects_tools_without_a_tool_parser() -> None:
     connection, _ = _make_connection(websocket=_FakeWebSocket())
 
     with pytest.raises(ValueError, match="--tool-call-parser"):
-        connection._resolve_response(_function_tool_response())
+        await connection._resolve_response(_function_tool_response())
 
 
-def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None:
+@pytest.mark.asyncio
+async def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None:
     connection, _ = _make_connection(websocket=_FakeWebSocket())
     connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
 
-    resolved = connection._resolve_response(_function_tool_response())
+    resolved = await connection._resolve_response(_function_tool_response())
 
     assert resolved.tools is not None
     assert resolved.tool_choice == "auto"
@@ -1902,7 +1913,7 @@ async def test_realtime_watermarking_follows_session_updates(
     for session in session_updates:
         event = _parse_client_event(json.dumps({"type": "session.update", "session": {"type": "realtime", **session}}))
         await connection._dispatch_event(event)
-    response = connection._resolve_response(None)
+    response = await connection._resolve_response(None)
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
 
@@ -1946,7 +1957,7 @@ async def test_realtime_watermarking_is_snapshotted_when_response_is_resolved() 
             )
         )
     )
-    response = connection._resolve_response(None)
+    response = await connection._resolve_response(None)
     assert response.watermarking is False
 
     await connection._dispatch_event(
