@@ -626,7 +626,7 @@ removes `parallelism: 2` and `--timing-profile`, and restores the unsharded labe
 
 ## Cross-cutting conventions
 
-### Diff-aware CI {#diff-aware-ci}
+### Diff-aware CI {: #diff-aware-ci }
 
 PR diffs drive **two independent skip layers**. Both read changed files from git, but at different pipeline stages and with different granularity:
 
@@ -645,7 +645,7 @@ PR diffs drive **two independent skip layers**. Both read changed files from git
 
 CUDA/NPU retain the `ready` label trigger; `merge-test`, `nightly-test`, and `weekly-test` no longer trigger a tier. AMD label triggers are unchanged—diff-aware logic only reduces what runs **after** a pipeline is already scheduled.
 
-#### Bootstrap skip {#bootstrap-skip}
+#### Bootstrap skip {: #bootstrap-skip }
 
 [`skip_ci.py`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/skip_ci.py) classifies the git diff into buckets (docs / qualifying skip-mark / whitelisted L2·L3·L4/L5 YAML / other), then picks one decision path. CUDA/NPU apply that decision by injecting Buildkite `if` on `bootstrap-upload-steps.yml` step keys; AMD/Intel call `gate_bootstrap_ci <platform> <l2|l3>`.
 
@@ -725,7 +725,7 @@ Docs/skip-mark mixed with any row below follows the same matrix.
 
 Unit coverage: `tests/buildkite/test_skip_ci.py`.
 
-#### Step filtering {#step-filtering}
+#### Step filtering {: #step-filtering }
 
 CUDA **L2** (`.buildkite/cuda/test-ready.yml`) and **L3** (`.buildkite/cuda/test-merge.yml`), plus NPU **L2** (`.buildkite/npu/test-npu-ready.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
 
@@ -739,7 +739,7 @@ CUDA **L2** (`.buildkite/cuda/test-ready.yml`) and **L3** (`.buildkite/cuda/test
 | `mirror_hardwares` | Expand to `agents` + `plugins` (+ optional `image`) from `ci_mirror_hardwares.yml`. |
 | `automatic_shard` | CUDA ready/merge directory sweep. The uploader strips the key and may set `parallelism` from that step's timing profile. With no usable timings it uses the smaller of `MAX_AUTOMATIC_SHARDS` and the files whose marks satisfy the command's `-m`. See [Automatic shard planning](#automatic-shard-planning). |
 
-#### Automatic shard planning {#automatic-shard-planning}
+#### Automatic shard planning {: #automatic-shard-planning }
 
 The pipeline YAML does not set parallelism. The uploader does, from that step's timing profile or the fallback below.
 
