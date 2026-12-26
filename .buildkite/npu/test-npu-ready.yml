@@ -40,6 +40,24 @@ steps:
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
+      - label: "Qwen3-Omni Talker replay - A2"
+        key: ready-qwen3-omni-talker-replay-a2
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_1
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - "vllm_omni/model_executor/models/common/qwen3_code_predictor.py"
+          - "vllm_omni/platforms/npu/models/frame_kv.py"
+          - "vllm_omni/platforms/npu/models/seeded_uniforms.py"
+          - "tests/platforms/npu/test_qwen3_omni_streaming_optimization.py"
+          - ".buildkite/npu/test-npu-ready.yml"
+        commands:
+          - >-
+            pytest -s -v
+            tests/platforms/npu/test_qwen3_omni_streaming_optimization.py
+            -m 'core_model and npu and A2 and cards_1'
+            --run-level 'core_model'
+
       - label: "MOSS codec cache commit - A2"
         key: ready-moss-codec-cache-commit-a2
         depends_on: image-build-a2
