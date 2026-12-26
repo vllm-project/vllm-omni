@@ -124,6 +124,38 @@ Memory optimization methods help reduce GPU memory usage, enabling inference on 
 | **[Quantization](quantization/overview.md)** | Reduces transformer stages from BF16 to FP8/INT8/etc. | Limited VRAM, minimal accuracy loss    |
 | **[VAE Parallelism](diffusion/parallelism/vae_parallelism.md)** | Distributes VAE decode work across GPUs | High-resolution generation with reduced VAE memory peak |
 
+#### Release idle memory at the end of a diffusion stage
+
+When a DiT stage shares devices with a separate VAE decoder stage, idle
+memory in the DiT workers' allocator caches can leave too little memory for
+decoding. To release unused blocks, set `additional_config.empty_cache_before_stage_end`
+on the DiT stage. For example, if stage 1 runs the DiT, add the setting to
+its existing deploy configuration:
+
+```yaml
+stages:
+  - stage_id: 1
+    additional_config:
+      empty_cache_before_stage_end: true
+```
+
+You can also enable it at launch with `--stage-overrides`. If you already
+use this argument, add the key to the DiT stage's `additional_config`.
+
+```bash
+vllm serve "$MODEL" --omni --deploy-config "$DEPLOY_CONFIG" \
+  --stage-overrides '{"1":{"additional_config":{"empty_cache_before_stage_end":true}}}'
+```
+
+The option defaults to `false`. Each worker independently attempts to
+release idle blocks before handing off a successful batch. In stepwise
+execution, the worker does this for each completed request, even when
+several finish in the same step. A runtime error during cache release logs
+a warning and the worker continues the handoff.
+
+The next request may spend more time allocating memory. If denoising and
+decoding run in the same stage, the release happens after decoding.
+
 ### Extensions
 
 Extension methods add specialized capabilities to diffusion models beyond standard inference.
