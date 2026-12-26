@@ -15,7 +15,7 @@ import json
 import logging
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -190,6 +190,7 @@ async def stream_annotation_clock(
     *,
     video_path: Path,
     fps: float = ANNOTATION_VIDEO_FPS,
+    on_start: Callable[[float], None] | None = None,
 ) -> tuple[int, int, float, float]:
     """Send one frame per tick. Speech commits at question_time; vision every two frames.
 
@@ -201,6 +202,8 @@ async def stream_annotation_clock(
     utterances = await asyncio.to_thread(load_annotation_utterances, video_path)
     frame_interval_s = 1.0 / fps
     started_at = time.monotonic()
+    if on_start is not None:
+        on_start(started_at)
     sent_frames = chunks = 0
     lags: list[float] = []
     held_frame: str | None = None
