@@ -730,6 +730,22 @@ def test_spec_counters_follow_each_stage(stats_config, widths, initial_replicas)
                 assert REGISTRY.get_sample_value(metric, labels | {"position": str(width)}) is None
 
 
+def test_native_diffusion_pool_has_no_speculative_counters(stats_config):
+    pools = [
+        Mock(spec=StagePool, stage_vllm_config=None, num_replicas=1),
+        Mock(spec=StagePool, stage_vllm_config=stats_config, num_replicas=1),
+    ]
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    orchestrator._init_metrics_state(pools, None, None, log_stats=True)
+    assert orchestrator._stat_logger is not None
+    orchestrator._get_replica_engine_idx(0, 1)
+    metric = "vllm:spec_decode_num_drafts_total"
+    labels = {"model_name": "test-model", "stage": "0", "replica": "0"}
+    assert REGISTRY.get_sample_value(metric, labels) is None
+    assert REGISTRY.get_sample_value(metric, labels | {"replica": "1"}) is None
+    assert REGISTRY.get_sample_value(metric, labels | {"stage": "1"}) == 0
+
+
 def test_late_diffusion_replica_uses_diffusion_counters(stats_config):
     diffusion = copy(stats_config)
     diffusion.model_config = Mock(spec=ModelConfig, is_diffusion=True)

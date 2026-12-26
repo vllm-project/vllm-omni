@@ -78,9 +78,13 @@ def test_early_flush_keeps_next_regular_report_due(scheduler, monkeypatch):
     assert _step(scheduler) is None
 
 
-def test_last_step_with_drafts_flushes_immediately(scheduler):
+def test_last_step_flushes_both_pending_and_current_drafts_once(scheduler):
+    assert _step(scheduler, _draft(3, 2)) is None
     scheduler.get_num_unfinished_requests = lambda: 0
-    assert _step(scheduler, _draft(2, 1)).spec_decoding_stats == _draft(2, 1)
+    expected = _draft(3, 2)
+    expected.observe_draft_stats_per_req(2, 1, 2)
+    assert _step(scheduler, _draft(2, 1)).spec_decoding_stats == expected
+    assert _step(scheduler) is None
 
 
 def test_disabled_stats_do_not_retain_drafts(scheduler):
