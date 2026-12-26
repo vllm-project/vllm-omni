@@ -212,11 +212,13 @@ class RealtimeDuplexClient:
         if event.get("type") != "input_audio_buffer.append":
             return
         event_id = event.get("event_id")
+        has_audio = bool(event.get("audio") or event.get("delta"))
         self.events.note_client_append(
             {
                 "sent_at_s": time.monotonic(),
                 "event_id": event_id if isinstance(event_id, str) else "",
-            }
+            },
+            has_audio=has_audio,
         )
 
     def raise_if_reader_stopped(self) -> None:

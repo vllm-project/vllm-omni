@@ -527,3 +527,208 @@ async def test_unit_receipts_do_not_change_wall_clock_submissions_or_events():
             await close_harness(h)
 
     assert await replay({}) == await replay({"unit_receipts": True})
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_receipts_cover_standalone_vision_units_and_request_event_ids() -> None:
+    h = await open_harness(extra_body={"unit_receipts": True}, stage_count=3)
+    try:
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-0",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("frame-0",),
+            )
+        )
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+        assert types(events) == ["response.listen", "input_audio_buffer.unit_done"]
+        first = events[-1].to_realtime()
+        assert str(first.pop("event_id")).startswith("event_")
+        assert first == {
+            "type": "input_audio_buffer.unit_done",
+            "audio_end_us": 0,
+            "decision": "listen",
+            "modality": "vision",
+            "request_event_id": "cam-0",
+        }
+
+        for anon_id in (None, ""):
+            await h.run(
+                commands.AppendAudio(
+                    event_id=anon_id, format="pcm_f32le", sample_rate_hz=16000, video_frames=("frame-anon",)
+                )
+            )
+            events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+            anon = events[-1].to_realtime()
+            assert anon["audio_end_us"] == 0
+            assert anon["modality"] == "vision"
+            assert "request_event_id" not in anon
+
+        await h.run(replace(append_audio(event_id="joint-1"), video_frames=("frame-joint",)))
+        events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+        joint_receipt = events[-1].to_realtime()
+        assert str(joint_receipt.pop("event_id")).startswith("event_")
+        assert joint_receipt == {
+            "type": "input_audio_buffer.unit_done",
+            "audio_end_us": 1_000_000,
+            "decision": "listen",
+        }
+    finally:
+        await close_harness(h)
+
+    manual = await open_harness(auto_response=False, extra_body={"unit_receipts": True}, stage_count=3)
+    try:
+        await manual.run(
+            commands.AppendAudio(
+                event_id="cam-ret", format="pcm_f32le", sample_rate_hz=16000, video_frames=("A" * 64_000,)
+            )
+        )
+        await manual.run(commands.Commit(create_response=False))
+        await manual.run(
+            commands.AppendAudio(event_id="cam-q1", format="pcm_f32le", sample_rate_hz=16000, video_frames=("f-q1",))
+        )
+        await manual.run(append_audio(samples=8000))
+        assert not manual.port.submissions
+        await manual.run(commands.Commit(create_response=True))
+        manual_req = manual.stage0_request_id()
+        ret_events = await manual.deliver_and_settle(listen_output(manual_req), stage_id=0, segment_finished=True)
+        prefix_events = await manual.deliver_and_settle(listen_output(manual_req), stage_id=0, segment_finished=True)
+        speech_events = await manual.deliver_and_settle(listen_output(manual_req), stage_id=0, segment_finished=True)
+        for sub in manual.port.submissions:
+            assert "realtime_event_id" not in sub.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        receipts = [
+            e.to_realtime()
+            for e in (*ret_events, *prefix_events, *speech_events)
+            if e.type == "input_audio_buffer.unit_done"
+        ]
+        assert [(r.get("modality"), r.get("request_event_id"), r["audio_end_us"]) for r in receipts] == [
+            ("vision", "cam-ret", 0),
+            ("vision", "cam-q1", 0),
+            (None, None, 500_000),
+        ]
+        assert manual.session.pending_input_bytes == 0
+    finally:
+        await close_harness(manual)
+
+
+@pytest.mark.asyncio
+async def test_moved_retained_commit_releases_its_bytes_with_its_prefix() -> None:
+    h = await open_harness(auto_response=False, stage_count=3)
+    try:
+        await h.run(
+            commands.AppendAudio(event_id="cam", format="pcm_f32le", sample_rate_hz=16000, video_frames=("A" * 64_000,))
+        )
+        await h.run(commands.Commit(create_response=False))
+        assert "realtime_event_id" not in h.runner.model_state.committed_audio_payload
+        await h.run(append_audio(samples=8000))
+        await h.run(commands.Commit(create_response=False))
+        assert h.session.pending_input_bytes == 32_000
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap_policy", ["listen_only", "barge_in_on_speech"])
+async def test_mid_generation_auto_response_standalone_vision_updates_and_cancellation(overlap_policy: str) -> None:
+    h = await open_harness(extra_body={"unit_receipts": True}, stage_count=3)
+    h.session.config.overlap_policy = overlap_policy
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+        talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
+        h.deliver(talker, stage_id=1, segment_finished=True)
+        first_chunk = await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="tracking", tts_is_last_chunk=True, finished=False), stage_id=2
+        )
+        active_response_id = h.session.active_response_id
+        assert active_response_id is not None
+        assert first_chunk[-1].to_realtime()["audio_end_us"] == 1_000_000
+        assert len(h.port.submissions) == 2 and _is_silence_unit(h.port.submissions[1])
+
+        await h.run(
+            commands.AppendAudio(
+                audio=np.zeros(6400, dtype="<f4").tobytes(),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+            )
+        )
+        assert len(h.port.submissions) == 2
+
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-mid-1",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("target-pos-1",),
+            )
+        )
+        assert h.session.active_response_id == active_response_id
+        assert not h.port.aborts
+        assert len(h.port.submissions) == 3
+        vision_payload = h.port.submissions[2].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert vision_payload["video_frames"] == ["target-pos-1"]
+        assert not vision_payload.get("audio")
+        assert vision_payload.get("force_listen") is False
+        assert "realtime_event_id" not in vision_payload
+
+        silence_events = await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+        assert "input_audio_buffer.unit_done" not in types(silence_events)
+
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+        h.deliver(talker, stage_id=1, segment_finished=True)
+        mid_events = await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="now", tts_is_last_chunk=True, finished=False), stage_id=2
+        )
+        mid_receipts = [e.to_realtime() for e in mid_events if e.type == "input_audio_buffer.unit_done"]
+        assert len(mid_receipts) == 1
+        assert mid_receipts[0]["audio_end_us"] == 1_000_000
+        assert mid_receipts[0]["decision"] == "speak"
+        assert mid_receipts[0]["modality"] == "vision"
+        assert mid_receipts[0]["request_event_id"] == "cam-mid-1"
+
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-cancelled",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("target-pos-2",),
+            )
+        )
+        cancel_events = await h.run(commands.CancelResponse())
+        assert "input_audio_buffer.unit_done" not in types(cancel_events)
+
+        await h.run(
+            commands.AppendAudio(
+                audio=np.zeros(9600, dtype="<f4").tobytes(),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+            )
+        )
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-after",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("target-pos-3",),
+            )
+        )
+        next_request_id = h.stage0_request_id()
+        audio2_events = await h.deliver_and_settle(listen_output(next_request_id), stage_id=0, segment_finished=True)
+        assert audio2_events[-1].to_realtime()["audio_end_us"] == 2_000_000
+        after_events = await h.deliver_and_settle(listen_output(next_request_id), stage_id=0, segment_finished=True)
+        after_receipt = after_events[-1].to_realtime()
+        assert after_receipt["audio_end_us"] == 2_000_000
+        assert after_receipt["modality"] == "vision"
+        assert after_receipt["request_event_id"] == "cam-after"
+
+        all_client_ids = [
+            e.to_realtime().get("request_event_id") for e in h.events if e.type == "input_audio_buffer.unit_done"
+        ]
+        assert "cam-cancelled" not in all_client_ids
+    finally:
+        await close_harness(h)
