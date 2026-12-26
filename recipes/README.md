@@ -178,6 +178,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen3-Omni-NPU-950DT.md`](./Qwen/Qwen3-Omni-NPU-950DT.md) | Online text chat, speech generation and transcription | 3x Ascend 950DT (A5) 96 GiB |
 | [`Qwen/Qwen3-TTS.md`](./Qwen/Qwen3-TTS.md) | Text-to-speech serving (CustomVoice / VoiceDesign / Base) | 1x H100/A100 80GB / 1x AMD MI300X |
 | [`Qwen/Qwen3-TTS-RTX4070TiSUPER.md`](./Qwen/Qwen3-TTS-RTX4070TiSUPER.md) | Text-to-speech serving on a 16 GB consumer card (0.6B CustomVoice) | 1x RTX 4070 Ti SUPER 16GB |
+| [`Qwen/Qwen3-TTS-RTX5070-12GB.md`](./Qwen/Qwen3-TTS-RTX5070-12GB.md) | Text-to-speech serving on a 12 GB laptop GPU (0.6B CustomVoice) | 1x RTX 5070 Laptop 12GB |
 | [`Qwen/Qwen3-TTS-Ascend910B3.md`](./Qwen/Qwen3-TTS-Ascend910B3.md) | Text-to-speech serving (1.7B CustomVoice / VoiceDesign / Base), qualified on v0.28.0 | 1x Ascend 910B3 64GB |
 | [`ResembleAI/Chatterbox-H100.md`](./ResembleAI/Chatterbox-H100.md) | English text-to-speech with a built-in or reference voice: Original's H100 profile, with the upstream comparison | 1x H100 SXM, 80 GB |
 | [`SenseNova/SenseNova-U1.md`](./SenseNova/SenseNova-U1.md) | Unified image generation and understanding | 1x or 2x H200 / 1x AMD MI300X |
