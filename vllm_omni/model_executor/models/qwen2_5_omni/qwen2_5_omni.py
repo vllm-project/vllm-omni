@@ -1083,6 +1083,11 @@ class Qwen2_5OmniForConditionalGeneration(
         waveform = np.concatenate(wav_chunks)
         return torch.as_tensor(waveform, device=token2wav_dev)
 
+    def invalidate_weight_caches(self) -> None:
+        """Drop derived Code2Wav weights before the worker resets parameters."""
+        if self.token2wav is not None:
+            self.token2wav.invalidate_weight_caches()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for all components of the omni model."""
         loaded_weights = set()

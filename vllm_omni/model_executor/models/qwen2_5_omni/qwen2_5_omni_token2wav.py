@@ -173,12 +173,14 @@ class Qwen2_5_OmniAdaLayerNormZero_Final(nn.Module):
 
 
 def _cache_bf16_weight(layer: nn.Module) -> None:
+    """Cache a non-persistent BF16 copy of a CUDA FP32 projection weight."""
     weight = layer.weight
     cached = weight.detach().bfloat16() if weight.is_cuda and weight.dtype == torch.float32 else None
     layer.register_buffer("_dit_bf16_weight", cached, persistent=False)
 
 
 def _project(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Use cached BF16 matmul with FP32 output and bias when eligible, else call the layer."""
     weight = getattr(layer, "_dit_bf16_weight", None)
     if (
         weight is None
@@ -1289,13 +1291,28 @@ class Qwen2_5OmniToken2WavForConditionalGenerationVLLM(nn.Module, SupportsPP):
     ) -> SamplerOutput | None:
         return None
 
+    def _projection_layers(self) -> Iterable[nn.Module]:
+        if not self.use_bf16_projections:
+            return
+        for block in self.token2wav.code2wav_dit_model.transformer_blocks:
+            yield from (block.attn.qkv_proj, block.attn.to_out[0], block.ff.ff[0], block.ff.ff[3])
+
+    def invalidate_weight_caches(self) -> None:
+        """Drop BF16 copies before in-place updates so projections use the live weights."""
+        for layer in self._projection_layers():
+            if getattr(layer, "_dit_bf16_weight", None) is not None:
+                layer._dit_bf16_weight = None
+
+    def process_weights_after_loading(self) -> None:
+        """Refresh BF16 copies even for in-place reloads that bypass the checkpoint loader."""
+        for layer in self._projection_layers():
+            _cache_bf16_weight(layer)
+
     def load_weights_without_buffers(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self.invalidate_weight_caches()
         loader = _Vllm_AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        if self.use_bf16_projections:
-            for block in self.token2wav.code2wav_dit_model.transformer_blocks:
-                for layer in (block.attn.qkv_proj, block.attn.to_out[0], block.ff.ff[0], block.ff.ff[3]):
-                    _cache_bf16_weight(layer)
+        self.process_weights_after_loading()
         # Log load summary
         try:
             total_bytes = 0
