@@ -181,6 +181,15 @@ def test_runtime_scope_rejection(options):
         OmniDiffusionConfig(**kwargs)
 
 
+@pytest.mark.parametrize(
+    ("options", "flag"),
+    [({"kv_isolate": True}, "--kv-isolate"), ({"kv_offload_config": {"mode": "on"}}, "--kv-offload-config")],
+)
+def test_strategy_rejects_reference_kv_at_startup(options, flag):
+    with pytest.raises(ValueError, match=flag):
+        OmniDiffusionConfig(model="unused", diffusion_attention_config=recipe(), **options)
+
+
 def test_strategy_rejects_a_second_attention_schedule():
     with pytest.raises(ValueError, match="cannot be combined with diffusion_attention_schedule"):
         OmniDiffusionConfig(
@@ -450,8 +459,18 @@ def test_small_request_layout_boundary(tokens, expected):
         assert plan.layout_names[plan.current_layout()] == expected
 
 
+def test_unsupported_schedule_mode_is_rejected():
+    raw = recipe()
+    raw["additional_schedules"]["unknown"] = raw["additional_schedules"].pop("transfer")
+    config = SimpleNamespace(diffusion_attention_config=AttentionConfig(**raw))
+    pipeline = SimpleNamespace(attention_strategy_components=("transformer",), attention_schedule_modes=("transfer",))
+    with pytest.raises(ValueError, match="Unsupported attention schedule modes.*unknown"):
+        validate_pipeline_attention_strategy(pipeline, config)
+
+
 def test_small_request_layout_stays_reachable_outside_the_schedule():
     raw = recipe()
+    del raw["additional_schedules"]
     del raw["small_request"]
     raw["schedule"]["phases"] = [{"until": None, "layout": "mixed60"}]
     assert tuple(AttentionConfig(**raw).strategy.layouts) == ("mixed60",)

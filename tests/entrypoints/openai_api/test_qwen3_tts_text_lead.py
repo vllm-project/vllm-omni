@@ -19,7 +19,6 @@ from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechReques
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.tts_adapters import SpeechServingContext
 from vllm_omni.entrypoints.openai.tts_adapters.gepard import GepardAdapter
-from vllm_omni.entrypoints.openai.tts_adapters.kimi_audio import KimiAudioAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
@@ -71,7 +70,6 @@ def test_text_lead_refuses_json_booleans_and_other_non_integers(model, value):
     [
         (Yue2Adapter, {"input": "[Verse]\nTwinkle, twinkle, little star", "instructions": "gentle acoustic folk"}),
         (GepardAdapter, {"input": "Hello there."}),
-        (KimiAudioAdapter, {"input": "Hello there."}),
     ],
 )
 def test_adapters_that_refuse_unused_fields_refuse_a_text_lead(adapter_cls, fields):

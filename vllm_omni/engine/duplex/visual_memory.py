@@ -130,13 +130,22 @@ class VisualMemory:
     ) -> VisualFrame:
         if isinstance(image, Image.Image):
             image = EncodedVisualImage.from_image(image)
-        self.check_capacity([image])
-        frame = VisualFrame(
-            self.next_id, source_id, monotonic() - self.start_time if time_s is None else time_s, image, token_count
-        )
-        self.pending.append(frame)
-        self.next_id += 1
-        return frame
+        return self.append_batch([(source_id, image, token_count)], time_s=time_s)[0]
+
+    def append_batch(
+        self, frames: Sequence[tuple[str, EncodedVisualImage, int]], *, time_s: float | None = None
+    ) -> list[VisualFrame]:
+        """Admit prepared frames together or leave the queue and frame IDs untouched."""
+        self.check_capacity([image for _, image, _ in frames])
+        added = [
+            VisualFrame(
+                self.next_id + i, source_id, monotonic() - self.start_time if time_s is None else time_s, image, tokens
+            )
+            for i, (source_id, image, tokens) in enumerate(frames)
+        ]
+        self.pending.extend(added)
+        self.next_id += len(added)
+        return added
 
     def frame_source(
         self, count: int | None = None, *, closure_reason: VisualClosureReason = "count"

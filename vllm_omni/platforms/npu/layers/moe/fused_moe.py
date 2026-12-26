@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 import vllm.distributed.parallel_state as vllm_parallel_state
@@ -129,8 +129,12 @@ def reset_fused_moe_forward_context() -> None:
     # MoE input token counts can change between transformer forwards, for
     # example when text tokens are present only in some forwards. Clear cached
     # DP/PCP padding bounds so the first MoE layer recomputes them.
-    forward_context.max_tokens_across_dp = None
-    forward_context.max_tokens_across_pcp = None
+    # Only invalidate bounds computed by diffusion. Ascend supplies its own
+    # defaults for inactive groups in additional_kwargs.
+    for name in ("max_tokens_across_dp", "max_tokens_across_pcp"):
+        if getattr(forward_context, name, None) is not None:
+            setattr(forward_context, name, None)
+            forward_context.additional_kwargs.pop(name, None)
 
 
 def _set_max_tokens(forward_context: Any, hidden_states: torch.Tensor) -> None:
@@ -140,11 +144,14 @@ def _set_max_tokens(forward_context: Any, hidden_states: torch.Tensor) -> None:
     ):
         return
 
+    # Ascend's V2 context reads additional_kwargs, while older readers and
+    # the per-forward cache above use attributes on the context itself.
     num_tokens_before_pcp = hidden_states.shape[0]
     dp_metadata = getattr(forward_context, "dp_metadata", None)
     if dp_metadata is not None:
         max_tokens_across_dp = int(dp_metadata.num_tokens_across_dp_cpu.max().item())
         forward_context.max_tokens_across_dp = max_tokens_across_dp
+        forward_context.additional_kwargs["max_tokens_across_dp"] = max_tokens_across_dp
         # DP prepare pads each rank to max_tokens_across_dp, then gathers
         # all DP ranks before the PCP gather.
         num_tokens_before_pcp = max_tokens_across_dp * get_dp_group().world_size
@@ -161,7 +168,9 @@ def _set_max_tokens(forward_context: Any, hidden_states: torch.Tensor) -> None:
     )
     if any(num_tokens is None for num_tokens in gathered_num_tokens):
         raise RuntimeError(f"Failed to gather MoE PCP token counts: {gathered_num_tokens}")
-    forward_context.max_tokens_across_pcp = max(gathered_num_tokens)
+    max_tokens_across_pcp = max(cast(list[int], gathered_num_tokens))
+    forward_context.max_tokens_across_pcp = max_tokens_across_pcp
+    forward_context.additional_kwargs["max_tokens_across_pcp"] = max_tokens_across_pcp
 
 
 def fused_moe_forward_context_pre_hook(
@@ -179,3 +188,7 @@ def fused_moe_forward_context_pre_hook(
 
     forward_context.moe_comm_type = _select_moe_comm_method(vllm_config=omni_get_ctx().vllm_config)
     forward_context.moe_comm_method = _MoECommMethods.get(forward_context.moe_comm_type)
+
+    extras = forward_context.additional_kwargs
+    if extras.get("mc2_mask") is None and extras.get("moe_comm_type") in (MoECommType.MC2, MoECommType.FUSED_MC2):
+        extras["moe_comm_type"] = forward_context.moe_comm_type

@@ -449,6 +449,11 @@ class MiniCPMO45Code2Wav(nn.Module):
         # The holder's prompt features, to check its setup is still cached.
         self._prefetch_setup_features: PromptFeatures | None = None
         self._connector_config = {
+            "token2wav_capture_reference_frontend": read_bool_flag(
+                extra, "token2wav_capture_reference_frontend", False
+            ),
+            "flow_reference_max_codec_frames": int(extra.get("flow_reference_max_codec_frames", 0)),
+            "flow_cuda_relative_sdpa": read_bool_flag(extra, "flow_cuda_relative_sdpa", False),
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
             "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),
             "codec_left_context_frames": int(extra.get("codec_left_context_frames", 3)),
@@ -458,6 +463,8 @@ class MiniCPMO45Code2Wav(nn.Module):
             "hift_graph_continuation_frames": list(extra.get("hift_graph_continuation_frames") or ()),
             "hift_graph_exact_batch_sizes": list(extra.get("hift_graph_exact_batch_sizes") or (1,)),
         }
+        if "flow_cache_suffix_frames" in extra:
+            self._connector_config["flow_cache_suffix_frames"] = extra["flow_cache_suffix_frames"]
         if self._connector_config["codec_chunk_frames"] <= 0 or self._connector_config["codec_left_context_frames"] < 0:
             raise ValueError(f"Invalid MiniCPM-o connector chunk configuration: {self._connector_config}")
         max_num_seqs = getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", None)
@@ -521,6 +528,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             "max_serial_batch": max_serial_batch,
             "max_graph_batch": max_graph_batch,
             "micro_batch_size": micro_batch_size,
+            "att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
+            if current_omni_platform.is_npu()
+            else 0,
             "max_companions": max_companions,
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
             # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
@@ -540,6 +550,11 @@ class MiniCPMO45Code2Wav(nn.Module):
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
+            "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
+            if current_omni_platform.is_npu()
+            and os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
+            and read_bool_flag(extra, "secondary_vocoder_tight_memory", False)
+            else 0,
         }
         # Exact-shape flow-encoder graphs (``FlowEncoderGraphs``, default off).
         # ``cfm_encoder_graph_rows`` is the largest row count or a list of counts.
@@ -558,6 +573,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._min_batch_size = int(extra.get("code2wav_min_batch_size", 1))
         if self._min_batch_size < 1:
             raise ValueError("MiniCPM-o Code2Wav code2wav_min_batch_size must be >= 1")
+        self._warm_reference_tokenizer = read_bool_flag(extra, "token2wav_precapture_reference_tokenizer", False)
         self._ref_setup_batch_size = int(extra.get("ref_setup_batch_size", 1))
         if self._ref_setup_batch_size < 1:
             raise ValueError("ref_setup_batch_size must be positive")
@@ -635,7 +651,8 @@ class MiniCPMO45Code2Wav(nn.Module):
 
     def _extra_config(self) -> dict[str, Any]:
         result = stage_connector_extra(self.vllm_config)
-        if os.getenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY") == "1" and os.getenv("VLLM_OMNI_REPLICA_ID") == "1":
+        if os.getenv("VLLM_OMNI_REPLICA_ID") == "1" and read_bool_flag(result, "secondary_vocoder_tight_memory", False):
+            result.setdefault("cfm_attention_copy_max_bytes", 64 * 2**20)
             result["token2wav_setup_cache_size"] = 2
             result["token2wav_setup_host_cache_size"] = 64
             result["micro_batch_size"] = int(result.get("secondary_vocoder_micro_batch_size", 2))
@@ -1005,18 +1022,19 @@ class MiniCPMO45Code2Wav(nn.Module):
             return "Whole-Euler ragged execution is inactive"
         if wrapper.device.type != "npu":
             return "wrapper device must be NPU"
-        if getattr(wrapper, "dtype", None) != torch.float32:
-            return "wrapper dtype must be FP32"
+        dtype = getattr(wrapper, "dtype", None)
+        if dtype not in {torch.float32, torch.float16}:
+            return "wrapper dtype must be FP32 or FP16"
         if getattr(wrapper, "att_slots", 0) != 0:
             return "attention slot pool must be disabled"
         if not getattr(self.backend, "_ragged_fused_body", False):
             return "fused ragged body is required"
-        if getattr(self.backend, "_estimator_att_cache_dtype", None) != torch.float32:
-            return "attention cache dtype must be FP32"
+        if getattr(self.backend, "_estimator_att_cache_dtype", None) != dtype:
+            return "attention cache dtype must match the wrapper dtype"
         return None
 
     def _npu_cross_reference_active(self) -> bool:
-        """Admit only the already-supported FP32 fused Whole-Euler arena."""
+        """Admit the fused Whole-Euler arena with matching precision."""
         return self._npu_cross_reference_inactive_reason() is None
 
     @staticmethod
@@ -2051,6 +2069,11 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._setup_cache_size,
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
             )
+        if current_omni_platform.is_cuda() and read_bool_flag(extra, "hift_cuda_fp16_convolutions", False):
+            token2wav.hift.enable_cuda_fp16_convolutions(
+                channels_last_resblocks=read_bool_flag(extra, "hift_cuda_channels_last_resblocks", False)
+            )
+            logger.info("MiniCPM-o HiFT CUDA convolutions use FP16 with FP32 excitation and spectral synthesis")
         self.backend = BatchedToken2Wav(
             token2wav,
             trt_stepper=trt_stepper,
@@ -2064,6 +2087,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             cfm_tf32=tf32_mode != "off",
             encoder_graph_config=self._encoder_graph_config,
             cfm_float16=read_bool_flag(extra, "cfm_float16", False),
+            cfm_npu_float16=read_bool_flag(extra, "cfm_npu_float16", False),
             watchdog=self._watchdog,
         )
         wrapper = self.backend._whole_euler_graph_wrapper
@@ -2072,10 +2096,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             wrapper.npu_mixed_history = inactive_reason is None
         if self._npu_cross_reference_batching and (wrapper is None or not wrapper.npu_mixed_history):
             logger.warning(
-                "NPU cross-reference CFM batching is inactive: requires NPU FP32 fused Whole-Euler, "
-                "FP32 attention caches, no slot pool and code2wav_min_batch_size=1; reason: %s",
+                "NPU cross-reference CFM batching is inactive: requires NPU FP32 or FP16 fused Whole-Euler, "
+                "matching attention caches, no slot pool and code2wav_min_batch_size=1; reason: %s",
                 inactive_reason,
             )
+        elif wrapper is not None and wrapper.npu_mixed_history:
+            logger.info("NPU cross-reference CFM batching enabled (dtype=%s)", wrapper.dtype)
         # Deferred until the worker warmup hook (capture_auxiliary_graphs) or, on
         # runners without that hook, the first chunk that needs a graph. Capturing
         # under vLLM's weight load held GiBs, so the sweep must not run here.
@@ -2237,6 +2263,15 @@ class MiniCPMO45Code2Wav(nn.Module):
         except Exception:
             logger.warning("MiniCPM-o Code2Wav: default prompt failed; graphs capture lazily", exc_info=True)
             return
-        if precapture("Whole-Euler", partial(backend.precapture_whole_euler, features)):
+        warm_cfm = partial(backend.precapture_whole_euler, features, setup_batch_limit=self._ref_setup_batch_size)
+        if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
-        precapture("chunk encoder", partial(backend.precapture_chunk_encoder, features))
+        precapture(
+            "chunk encoder",
+            partial(backend.precapture_chunk_encoder, features, setup_batch_limit=self._ref_setup_batch_size),
+        )
+        if getattr(self, "_warm_reference_tokenizer", False):
+            backend.warm_reference_tokenizer(
+                samples=max(1, int(self._ref_max_seconds * _REF_TARGET_SAMPLE_RATE)),
+                max_rows=self._ref_setup_batch_size,
+            )

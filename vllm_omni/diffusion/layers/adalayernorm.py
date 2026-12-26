@@ -376,7 +376,12 @@ class AdaLayerNorm(CustomOp):
         scale: torch.Tensor,
         shift: torch.Tensor,
     ) -> torch.Tensor:
-        return self.layernorm(x) * (1 + scale) + shift
+        if torch.version.hip is not None and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16):
+            centered = x.float() - x[..., :1].float()
+            normalized = self.layernorm(centered).to(x.dtype)
+        else:
+            normalized = self.layernorm(x)
+        return normalized * (1 + scale) + shift
 
 
 class AdaLayerNormZero(nn.Module):

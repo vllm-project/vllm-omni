@@ -44,7 +44,7 @@ class _SemanticConfig:
 def test_talker_keeps_full_cuda_graphs_under_mrv2() -> None:
     # forward() returns a tensor, so the MRv2 runner must not treat the talker
     # as a structured-output model and drop FULL graph capture.
-    from vllm_omni.worker_v2.omni_model_runner import _needs_capture_tensor_unwrap
+    from vllm_omni.worker.omni_model_runner import _needs_capture_tensor_unwrap
 
     talker = _talker()
     talker.have_multimodal_outputs = True

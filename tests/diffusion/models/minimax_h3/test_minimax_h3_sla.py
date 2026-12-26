@@ -43,7 +43,7 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
             return self.attention.forward_npu(q, k, v, metadata)
 
     monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", lambda: RecordingSLA)
-    monkeypatch.setattr(blocks, "Attention", CPUAttention)
+    monkeypatch.setattr(blocks, "build_attention", CPUAttention)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
     attn = blocks.MiniMaxH3Attention(
@@ -107,8 +107,10 @@ def test_missing_projection_fails():
         dit.load_weights([(name, torch.zeros_like(param))])
 
 
-def test_zero_init_explicitly_allows_base_checkpoint():
+@pytest.mark.parametrize("strict_offline", [False, True])
+def test_zero_init_explicitly_allows_base_checkpoint(strict_offline):
     dit = model(zero_init=True)
+    dit._strict_offline_loading = strict_offline
     with torch.no_grad():
         for param in dit.parameters():
             param.fill_(10)
@@ -157,3 +159,10 @@ def test_sla_disallows_scheduled_backend():
     nn.Module.__init__(attn)
     attn.sla_module = nn.Module()
     assert "schedules" in attn._sla_candidate_check(Mock())
+
+
+def test_h3_rejects_sla_strategy_preset():
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    with pytest.raises(ValueError, match="SLA_ATTN does not support attention strategies"):
+        AttentionConfig(presets={"sla": "SLA_ATTN"}, layout={"default": "sla"})

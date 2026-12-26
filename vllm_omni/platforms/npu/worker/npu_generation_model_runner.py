@@ -5,7 +5,7 @@
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniV2RunnerMixin
-from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 
 class NPUGenerationModelRunnerV2(NPUOmniV2RunnerMixin, OmniGenerationModelRunner, NPUModelRunner):

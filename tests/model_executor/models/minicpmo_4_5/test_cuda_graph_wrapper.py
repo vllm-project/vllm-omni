@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
 import logging
 import sys
 import weakref
@@ -28,6 +29,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
     _trim_streaming_cache,
 )
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
@@ -1911,8 +1913,8 @@ def _fail_first_staging_clone(monkeypatch, arena, failures):
         failures.append("clone")
         raise torch.OutOfMemoryError("simulated input clone OOM")
 
-    def stage(*args):
-        x = get_x(*args)
+    def stage(*args, **kwargs):
+        x = get_x(*args, **kwargs)
         if not failures:
             x.clone = fail
         return x
@@ -3246,3 +3248,163 @@ def test_short_group_overlaps_full_groups_without_reordering(monkeypatch, rows):
         torch.testing.assert_close(*snapshots, rtol=0, atol=0)
     assert parallel._stats["peak_secondary_streams"] == rows // 4
     assert all(key[1] == 4 for peer in parallel._companions for key in peer._cache)
+
+
+class _StaleGraphOwner:
+    """A reference cycle that owns a captured graph, like a model's graph cache."""
+
+    def __init__(self, graph: torch.cuda.CUDAGraph) -> None:
+        self.graph = graph
+        self.cycle = self
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for #12265: automatic GC must not free a graph owner during capture.
+
+    Keeps a stale graph outside a cycle until the captured body drops it, so
+    only cyclic GC can destroy it while the new capture is in flight, and
+    churns ordinary Python allocations under a low GC threshold.
+    """
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    gc.collect()
+    stale_static = torch.zeros(4, device="cuda")
+    stale_graph = torch.cuda.CUDAGraph()
+    with pause_gc_during_capture(), torch.cuda.graph(stale_graph):
+        stale_static.add_(1)
+    stale_holder = [stale_graph]
+    del stale_graph
+
+    injected: list[weakref.ReferenceType[_StaleGraphOwner]] = []
+    gc_enabled_during_capture: list[bool] = []
+
+    estimator = _WholeEulerDiT().eval().cuda()
+    original_forward = estimator.blocks_forward_chunk
+
+    def blocks_forward_chunk(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing() and not injected:
+            gc_enabled_during_capture.append(gc.isenabled())
+            graph = stale_holder.pop()
+            owner = _StaleGraphOwner(graph)
+            injected.append(weakref.ref(owner))
+            del owner, graph
+            churn: list[list[object]] = [[] for _ in range(32)]
+            del churn
+        return original_forward(*args, **kwargs)
+
+    monkeypatch.setattr(estimator, "blocks_forward_chunk", blocks_forward_chunk)
+    wrapper = WholeEulerCFMGraphWrapper(estimator=estimator, n_timesteps=10, max_graphs=16)
+
+    x = torch.randn(2, 4, 10, device="cuda")
+    mu = torch.randn(2, 4, 10, device="cuda")
+    speakers = torch.randn(2, 4, device="cuda")
+    cond = torch.randn(2, 4, 10, device="cuda")
+    mu_cfg = torch.cat((mu, torch.zeros_like(mu)), dim=0)
+    speakers_cfg = torch.cat((speakers, torch.zeros_like(speakers)), dim=0)
+    cond_cfg = torch.cat((cond, torch.zeros_like(cond)), dim=0)
+
+    was_enabled = gc.isenabled()
+    previous_threshold = gc.get_threshold()
+    collections_during_capture: list[int] = []
+
+    def record_collection(phase: str, info: dict) -> None:
+        if phase == "start" and torch.cuda.is_current_stream_capturing():
+            collections_during_capture.append(info["generation"])
+
+    gc.collect()
+    try:
+        gc.enable()
+        gc.set_threshold(1, 1, 1)
+        gc.callbacks.append(record_collection)
+        result = wrapper.replay(
+            x=x,
+            mu_cfg=mu_cfg,
+            speakers_cfg=speakers_cfg,
+            cond_cfg=cond_cfg,
+            cnn_cache=None,
+            att_cache=None,
+            attn_mask=None,
+        )
+        gc_enabled_after_replay = gc.isenabled()
+    finally:
+        if record_collection in gc.callbacks:
+            gc.callbacks.remove(record_collection)
+        gc.set_threshold(*previous_threshold)
+        (gc.enable if was_enabled else gc.disable)()
+        gc.collect()
+    torch.accelerator.synchronize()
+
+    assert result is not None
+    assert wrapper.enabled
+    assert wrapper._stats["captures"] == 1
+    assert len(injected) == 1
+    assert gc_enabled_during_capture == [False]
+    assert gc_enabled_after_replay
+    assert collections_during_capture == []
+    assert injected[0]() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_hift_and_cfm_capture_pause_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HiFTGraphWrapper and CFMGraphWrapper pause automatic GC during capture and restore it."""
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    hift = _small_hift()
+    token2wav = SimpleNamespace(
+        hift=hift,
+        flow=SimpleNamespace(
+            encoder=SimpleNamespace(pre_lookahead_layer=SimpleNamespace(pre_lookahead_len=3)),
+            token_mel_ratio=2,
+        ),
+        mel_cache_len=2,
+        source_cache_len=960,
+    )
+    hift_wrapper = HiFTGraphWrapper(
+        token2wav,
+        connector_config={"codec_chunk_frames": 2, "codec_left_context_frames": 3},
+        capture_batch_sizes=[1],
+    )
+    hift_gc_during: list[bool] = []
+    original_hift_graph_fn = hift_wrapper.graph_fn
+
+    def observed_hift_graph_fn(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            hift_gc_during.append(gc.isenabled())
+        return original_hift_graph_fn(*args, **kwargs)
+
+    hift_wrapper.graph_fn = observed_hift_graph_fn
+
+    estimator = _MiniDiT().eval().cuda()
+    cfm_gc_during: list[bool] = []
+    original_cfm_forward = estimator.blocks_forward_chunk
+
+    def observed_cfm_forward(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            cfm_gc_during.append(gc.isenabled())
+        return original_cfm_forward(*args, **kwargs)
+
+    cfm_wrapper = CFMGraphWrapper(graph_fn=estimator.blocks_forward_chunk, max_graphs=4)
+    cfm_wrapper.graph_fn = observed_cfm_forward
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    try:
+        gc.enable()
+        hift_wrapper._capture(1, 4, 0)
+        hift_gc_after = gc.isenabled()
+
+        with torch.inference_mode():
+            cfm_result = cfm_wrapper.replay(*_cfm_inputs(2, 10, 0))
+        cfm_gc_after = gc.isenabled()
+    finally:
+        cfm_wrapper._flush()
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert hift_gc_during == [False]
+    assert hift_gc_after
+    assert cfm_result is not None
+    assert cfm_gc_during == [False]
+    assert cfm_gc_after
