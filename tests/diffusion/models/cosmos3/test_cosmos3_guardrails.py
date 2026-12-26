@@ -148,3 +148,69 @@ def test_check_video_safety_checks_a_4d_video_once(monkeypatch: pytest.MonkeyPat
     assert checked.dtype == torch.float32
     assert checked.device == video.device
     torch.testing.assert_close(checked, video, atol=1 / 127.5, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "flipped", "flipped_single_frame", "permuted"])
+def test_check_video_safety_keeps_the_bytes_at_every_rounding_tie(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, layout: str
+) -> None:
+    """Values at and next to every rounding tie give the bytes and floats of the NumPy conversion."""
+    ties = ((torch.arange(255, dtype=torch.float64) * 2 + 1) / 255 - 1).float()
+    edges = torch.tensor([-0.0, 1.4, -1.4, float("inf"), float("-inf")])
+    above, below = torch.nextafter(ties, torch.tensor(2.0)), torch.nextafter(ties, torch.tensor(-2.0))
+    values = torch.cat([ties, above, below, edges])
+    video = values.to(dtype).view(1, -1, 1, 1).expand(3, -1, 2, 2).clone()
+    original = video.clone()
+    returned = np.arange(256 * 3, dtype=np.int64).astype(np.uint8).reshape(1, 16, 16, 3)
+    if layout == "flipped":
+        returned = returned[:, :, ::-1, :]
+    elif layout == "flipped_single_frame":
+        returned = returned[::-1]
+    elif layout == "permuted":
+        returned = np.ascontiguousarray(returned.transpose(3, 0, 1, 2)).transpose(1, 2, 3, 0)
+    captured: list[np.ndarray] = []
+
+    def check(frames: np.ndarray) -> np.ndarray:
+        captured.append(frames.copy())
+        return returned
+
+    monkeypatch.setattr(guardrails, "_video_guardrail", check)
+    checked = guardrails.check_video_safety(video)
+
+    sample = video.detach().cpu().float().clamp(-1, 1)
+    expected_input = ((sample * 0.5 + 0.5).permute(1, 2, 3, 0).numpy() * 255).round().astype(np.uint8)
+    np.testing.assert_array_equal(captured[0], expected_input)
+    expected_output = (torch.from_numpy(returned.copy()).float() / 127.5 - 1.0).permute(3, 0, 1, 2)
+    torch.testing.assert_close(checked, expected_output, rtol=0, atol=0)
+    assert torch.equal(video, original)
+
+
+@pytest.mark.parametrize("kind", ["float32", "permuted", "record_field", "read_only"])
+def test_check_video_safety_leaves_the_guardrail_result_unchanged(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """A float32, permuted, read-only or packed-record result is left unchanged and copied only when needed."""
+    if kind == "record_field":
+        record = np.zeros((1, 2, 2, 3), dtype=np.dtype([("pad", np.uint8), ("value", np.float32)]))
+        record["value"] = 255
+        returned = record["value"]
+    elif kind == "permuted":
+        returned = np.full((3, 1, 2, 2), 255, dtype=np.uint8).transpose(1, 2, 3, 0)
+    else:
+        returned = np.full((1, 2, 2, 3), 255, dtype=np.float32 if kind == "float32" else np.uint8)
+        returned.setflags(write=kind != "read_only")
+    before = returned.copy()
+    received: list[np.ndarray] = []
+    from_numpy = torch.from_numpy
+
+    def spy(array: np.ndarray) -> torch.Tensor:
+        received.append(array)
+        return from_numpy(array)
+
+    monkeypatch.setattr(guardrails, "_video_guardrail", lambda frames: returned)
+    monkeypatch.setattr(torch, "from_numpy", spy)
+
+    checked = guardrails.check_video_safety(torch.zeros(3, 1, 2, 2))
+
+    assert torch.equal(checked, torch.ones(3, 1, 2, 2))
+    np.testing.assert_array_equal(returned, before)
+    assert (received[0] is returned) == (kind in ("float32", "permuted"))
