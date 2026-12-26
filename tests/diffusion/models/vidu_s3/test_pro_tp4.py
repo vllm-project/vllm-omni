@@ -168,6 +168,12 @@ def _avatar(rank, group, cpu_group):
         )
         block.precompute_adaln((torch.randn(1, 64).bfloat16(),))
         block.x_mlp.router.expert_bias.zero_()
+        with pytest.MonkeyPatch.context() as fallback:
+            fallback.setattr(block.x_mlp, "split_video", True)
+            fallback.setattr(block.x_mlp, "run_experts", lambda tokens, *_: tokens)
+            odd = torch.full((777, 64), rank, dtype=torch.bfloat16)
+            torch.testing.assert_close(block.x_mlp(odd, (777,) * 4), odd * 4)
+
         patch.setattr(block.x_mlp, "run_experts", experts)
         pos = moe.AvatarPositions(
             video=rope(24),
@@ -270,6 +276,20 @@ def _worker(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_tp4_collectives(tmp_path):
     torch.multiprocessing.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
+@pytest.mark.parametrize(("rows", "split"), [(774, True), (776, False), (777, False)])
+def test_avatar_moe_split_requires_profiled_rows(monkeypatch, rows, split):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoE
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    layer = MoE(64, 8, 128, top_k=8, tp_group=object(), quantized=False)
+    layer.split_video = True
+    with FakeTensorMode():
+        local = torch.empty(rows, 64, device="cuda:0", dtype=torch.bfloat16)
+        assert layer.can_split(local, (rows,) * 4) is split
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
