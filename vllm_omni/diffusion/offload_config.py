@@ -60,6 +60,7 @@ class LayerOffloadOptions:
 
     weight_transfer: DLOTransfer | None = None
     resident_layers: int = 0
+    pin_memory_budget_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -101,11 +102,11 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
             f"diffusion_offload_config.layer_options[{component!r}] must be a mapping, got {type(value).__name__}"
         )
     _validate_string_keys(value, f"diffusion_offload_config.layer_options[{component!r}]")
-    unknown = sorted(set(value) - {"weight_transfer", "resident_layers"})
+    unknown = sorted(set(value) - {"weight_transfer", "resident_layers", "pin_memory_budget_bytes"})
     if unknown:
         raise ValueError(
             f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
-            "choose from: weight_transfer, resident_layers"
+            "choose from: weight_transfer, resident_layers, pin_memory_budget_bytes"
         )
     weight_transfer = (
         _parse_enum(value["weight_transfer"], DLOTransfer, "offload transfer") if "weight_transfer" in value else None
@@ -116,7 +117,10 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
         raise ValueError(f"resident_layers for {component} must be a non-negative integer")
     if component != DIT_COMPONENT and resident_layers:
         raise ValueError("resident_layers currently supports only the 'dit' component")
-    return LayerOffloadOptions(weight_transfer, resident_layers)
+    budget = value.get("pin_memory_budget_bytes")
+    if "pin_memory_budget_bytes" in value and (type(budget) is not int or budget < 0):
+        raise ValueError(f"pin_memory_budget_bytes for {component} must be a non-negative integer")
+    return LayerOffloadOptions(weight_transfer, resident_layers, pin_memory_budget_bytes=budget)
 
 
 def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig | None:

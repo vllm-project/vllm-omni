@@ -464,6 +464,8 @@ def parse_legacy_offload_config(value: object, *, host: HostPolicy) -> OffloadPo
     mode = Mode(parsed.mode.value)
     selectors = []
     for role, options in parsed.layer_options.items():
+        if options.pin_memory_budget_bytes is not None:
+            raise ConfigError(f"Unified offload does not support pin_memory_budget_bytes for {role}")
         transfer = (
             WeightTransfer(options.weight_transfer.value) if options.weight_transfer else WeightTransfer.RANK_LOCAL
         )
