@@ -577,11 +577,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             step_execution=self.od_config.step_execution,
         )
         speech_first = target_device.type != "cpu" and same_device(target_device, self.device)
+        use_native_cpu_convolutions = False
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu.models.vidu_s3 import is_9382
+
+            use_native_cpu_convolutions = is_9382(self.device)
 
         def load_dac() -> None:
             path = self.model_root / "audio_vae"
             try:
-                self.audio_vae = DacAudioVAE(path, device=target_device)
+                self.audio_vae = DacAudioVAE(
+                    path, device=target_device, use_native_cpu_convolutions=use_native_cpu_convolutions
+                )
                 return
             except RuntimeError as exc:
                 if target_device.type == "cpu" or not out_of_memory(exc):
@@ -592,7 +599,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     target_device,
                 )
             empty_device_cache(target_device)
-            self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+            self.audio_vae = DacAudioVAE(
+                path, device=torch.device("cpu"), use_native_cpu_convolutions=use_native_cpu_convolutions
+            )
             self.audio_vae._cpu_fallback = True
 
         def load_speech() -> None:
@@ -731,6 +740,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 device=self.device,
                 task=self.task,
                 cp_group=cp_group,
+                allow_9382_int8=not self.od_config.step_execution,
             )
         if self.fp8_linear == "all":
             enable_fp8_linear(backbone)
@@ -755,6 +765,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
+                allow_9382_int8=not self.od_config.step_execution,
             )
         if self.fp8_linear in ("refiner", "all"):
             enable_fp8_linear(refiner)

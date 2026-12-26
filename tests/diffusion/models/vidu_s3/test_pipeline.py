@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from dataclasses import dataclass, replace
@@ -2725,9 +2726,10 @@ def test_dac_dilated_cpu_conv_matches_reference():
 
 
 class _AudioVAEDouble(torch.nn.Module):
-    def __init__(self, device=torch.device("cpu")) -> None:
+    def __init__(self, device=torch.device("cpu"), *, use_native_cpu_convolutions=False) -> None:
         super().__init__()
         self.device = device
+        self.use_native_cpu_convolutions = use_native_cpu_convolutions
         self.moves: list[object] = []
         self.weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
         self.register_buffer("scale", torch.ones(1, dtype=torch.float32), persistent=False)
@@ -2739,6 +2741,8 @@ class _AudioVAEDouble(torch.nn.Module):
 
 @pytest.fixture
 def avatar_audio_pipeline(tmp_path, monkeypatch):
+    fake_npu = SimpleNamespace(get_device_name=lambda device: "Ascend950DT")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=fake_npu))
     pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
     target_device = _DeviceDouble("musa", 1)
     pipeline.device = target_device
@@ -2775,11 +2779,11 @@ def avatar_audio_pipeline(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(pipeline_vidu_s3, "load_t5gemma_weights", lambda *args, **kwargs: None)
 
-    def _fake_dac(path, device="cpu", dtype="fp32"):
+    def _fake_dac(path, device="cpu", dtype="fp32", *, use_native_cpu_convolutions=False):
         recorded["dac_path"] = path
         recorded["dac_device"] = device
         recorded["dac_dtype"] = dtype
-        return _AudioVAEDouble(device)
+        return _AudioVAEDouble(device, use_native_cpu_convolutions=use_native_cpu_convolutions)
 
     def _fake_w2v(path, device="cpu", dtype="bf16"):
         recorded["w2v_path"] = path
@@ -2873,7 +2877,7 @@ def test_avatar_dac_startup_budget(avatar_npu_pipeline, monkeypatch, dac_index, 
             raise torch.OutOfMemoryError(name)
         free[device.index] -= cost
 
-    def load_dac(path, device):
+    def load_dac(path, device, *, use_native_cpu_convolutions):
         if device.type == "cpu":
             attempts.append("cpu")
         else:
@@ -2903,7 +2907,7 @@ def test_avatar_dac_load_retries_only_accelerator_oom(avatar_npu_pipeline, monke
     pipeline, recorded = avatar_npu_pipeline
     attempts = []
 
-    def load(path, device):
+    def load(path, device, *, use_native_cpu_convolutions):
         attempts.append(device)
         if failure == "other":
             raise RuntimeError("invalid weights")
@@ -3022,7 +3026,7 @@ def test_avatar_dac_cpu_oom_propagates(avatar_audio_pipeline, monkeypatch):
     pipeline.text_encoder_device = cpu
     attempts = []
 
-    def load(path, device):
+    def load(path, device, *, use_native_cpu_convolutions):
         attempts.append(device)
         raise torch.OutOfMemoryError("DAC weights")
 
@@ -3220,12 +3224,20 @@ def test_resolve_avatar_dac_device(monkeypatch, gen_type, gen_idx, te_type, te_i
 
 
 @pytest.mark.parametrize(
-    ("device_name", "expects_native"),
-    [("Ascend910B4", True), ("Ascend910B2", True), ("Ascend950DT", False), ("Ascend910_9391", False)],
+    ("device_name", "allow_9382_int8", "expects_native", "expects_g16"),
+    [
+        ("Ascend910B4", False, True, True),
+        ("Ascend910B2", False, True, True),
+        ("Ascend950DT", True, False, False),
+        ("Ascend910_9391", True, False, False),
+        ("Ascend910_9382", True, True, False),
+        ("Ascend910_9382", False, False, False),
+    ],
 )
-def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
-    import sys
-
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_npu_int8_dispatch(
+    tmp_path, monkeypatch, device_name, allow_9382_int8, expects_native, expects_g16, group_size
+):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
     from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
@@ -3234,6 +3246,7 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
 
     def _native(flat, w, s, *, antiquant_group_size):
         called.append("native")
+        assert antiquant_group_size == group_size
         assert w.is_contiguous() and s.is_contiguous() and s.dtype == torch.bfloat16
         return torch.zeros(flat.shape[0], w.shape[-1], dtype=torch.bfloat16)
 
@@ -3249,16 +3262,17 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
     monkeypatch.setattr(gemm, "int8_linear", _fallback)
 
     container = torch.nn.Module()
-    layer = Int8Linear(128, 64, group_size=64, bias=False)
-    ineligible = Int8Linear(128, 16, group_size=64, bias=False)
+    layer = Int8Linear(128, 64, group_size=group_size, bias=False)
+    ineligible = Int8Linear(128, 16, group_size=group_size, bias=False)
     container.add_module("eligible", layer)
     container.add_module("ineligible", ineligible)
 
     before_bytes = sum(t.nbytes for t in layer.buffers())
-    npu_vidu_s3.prepare_native_int8_weights(container, _DeviceDouble("npu", 0))
+    device = _DeviceDouble("npu", 0)
+    gemm.prepare_quantized_weights(container, device, allow_9382_int8=allow_9382_int8)
     if expects_native:
         assert layer._native_weight_t is not None and layer._native_weight_t.shape == (128, 64)
-        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (2, 64)
+        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (128 // group_size, 64)
         assert layer.weight is None and layer.weight_scale is None
         assert sum(t.nbytes for t in layer.buffers()) < before_bytes
         layer.to("cpu")
@@ -3276,11 +3290,83 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
     cache_dir = tmp_path / "ascend_g16"
     cache_dir.mkdir()
     (cache_dir / "manifest.json").write_text('{"schema": 0, "source_index_sha256": ""}')
-    if expects_native:
+    if expects_g16:
         with pytest.raises(ValueError, match="Vidu G16 cache"):
-            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=device)
     else:
-        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=device)
+
+
+@pytest.mark.parametrize("placement", ["explicit_cpu", "load_oom", "encode_oom"])
+@pytest.mark.parametrize("bound_is_9382", [False, True])
+def test_avatar_dac_one_dnn_after_split_device_fallback(avatar_audio_pipeline, monkeypatch, placement, bound_is_9382):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
+
+    pipeline, _ = avatar_audio_pipeline
+    bound, split = _DeviceDouble("npu", 0), _DeviceDouble("npu", 1)
+    cpu = torch.device("cpu")
+    pipeline.device = bound
+    pipeline.text_encoder_device = cpu
+    pipeline.dac_device = cpu if placement == "explicit_cpu" else split
+    names = ("Ascend910_9382", "Ascend910B4")
+    devices = {bound: names[int(not bound_is_9382)], split: names[int(bound_is_9382)]}
+    monkeypatch.setattr(sys.modules["torch_npu"].npu, "get_device_name", devices.__getitem__)
+    monkeypatch.setattr(conditioning, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+
+    loads = []
+    encodes = []
+    fail_cpu = True
+
+    class Encoder:
+        proj_out = SimpleNamespace(weight=torch.zeros(1))
+
+        def __call__(self, audio):
+            device = pipeline.audio_vae.device
+            encodes.append((device, torch.backends.mkldnn.enabled))
+            if device == split:
+                raise torch.OutOfMemoryError("split-device DAC encode")
+            if fail_cpu:
+                raise RuntimeError("CPU DAC failed")
+            return audio.new_zeros((1, 128, audio.shape[-1] // 960))
+
+    def load(path, device, *, use_native_cpu_convolutions=False):
+        loads.append(device)
+        if placement == "load_oom" and device == split:
+            raise torch.OutOfMemoryError("split-device DAC load")
+        dac = _AudioVAEDouble(device, use_native_cpu_convolutions=use_native_cpu_convolutions)
+        dac.encoder = Encoder()
+        dac.io_channels = 2
+        dac.downsampling_ratio = 960
+        dac.norm_latents = False
+        dac.encode = lambda wave: conditioning.DacAudioVAE.encode(dac, wave)
+        return dac
+
+    monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", load)
+    pipeline._load_avatar_audio()
+    assert loads == {"explicit_cpu": [cpu], "load_oom": [split, cpu], "encode_oom": [split]}[placement]
+    assert pipeline.audio_vae.use_native_cpu_convolutions is bound_is_9382
+    pipeline.device = cpu
+    pipeline.speech_encoder = lambda wave: wave.new_zeros((1, 33, 768))
+    expected_cpu = (cpu, not bound_is_9382)
+    with torch.backends.mkldnn.flags(enabled=True):
+        with pytest.raises(RuntimeError, match="CPU DAC failed"):
+            pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+        assert torch.backends.mkldnn.enabled is True
+        assert encodes == ([(split, True)] if placement == "encode_oom" else []) + [expected_cpu]
+        assert pipeline.audio_vae.device == cpu
+
+        fail_cpu = False
+        fresh = torch.ones(1, 2, 24_000)
+        assert pipeline.conditioning.get(
+            "audio", lambda: (0.5, "fresh"), lambda: pipeline._encode_avatar_audio(fresh, 0.5)
+        ).shape == (1, 832, 33)
+        assert encodes[-2:] == [expected_cpu, expected_cpu]
+        assert torch.backends.mkldnn.enabled is True
+    with torch.backends.mkldnn.flags(enabled=False):
+        assert pipeline._encode_avatar_audio(fresh, 0.5).shape == (1, 832, 33)
+        assert encodes[-2:] == [(cpu, False), (cpu, False)]
+        assert torch.backends.mkldnn.enabled is False
+    assert pipeline.audio_vae.moves == ([cpu] if placement == "encode_oom" else [])
 
 
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])

@@ -41,6 +41,15 @@ def _is_910b(device: torch.device) -> bool:
     return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
 
 
+def is_9382(device: torch.device) -> bool:
+    """Check the pipeline's assigned NPU for the qualified A3 SKU."""
+    if device.type != "npu":
+        return False
+    import torch_npu
+
+    return torch_npu.npu.get_device_name(device) == "Ascend910_9382"
+
+
 _RUNTIME_ENTRYPOINTS = (
     "load_weights",
     "forward",
@@ -422,9 +431,9 @@ def shuffle_weighted_sum(
     output.copy_(total)
 
 
-def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
-    """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
-    if not _is_910b(device):
+def prepare_native_int8_weights(model: nn.Module, device: torch.device, *, allow_9382_int8: bool = False) -> None:
+    """Pretranspose eligible groupwise INT8 layers on 910B and qualified 9382 workloads."""
+    if not (_is_910b(device) or (allow_9382_int8 and is_9382(device))):
         return
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 

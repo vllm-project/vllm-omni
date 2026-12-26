@@ -11,7 +11,9 @@ from tests.helpers.mark import hardware_marks
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 _A5 = pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
+_ASCEND_A3 = pytest.param("a3", marks=hardware_marks(res={"npu": "A3"}, num_cards=1))
 _ASCEND = [
+    _ASCEND_A3,
     pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
     _A5,
 ]
@@ -24,13 +26,15 @@ _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
-    if request.param in ("a2", "a5"):
-        pytest.importorskip("torch_npu")
+    if request.param in ("a2", "a3", "a5"):
+        torch_npu = pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
         from vllm_omni.platforms.npu import is_a5
 
         device = torch.device("npu", 0)
+        if request.param == "a3" and torch_npu.npu.get_device_name(device) != "Ascend910_9382":
+            pytest.skip("Requires Ascend910_9382")
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
         return device
@@ -57,6 +61,61 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
 
     actual = int8_linear(x.to(device), weights.to(device), scales.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
+
+
+@pytest.mark.parametrize("device", [_ASCEND_A3], indirect=True)
+@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.parametrize(
+    ("columns", "allow_9382_int8", "expect_native"),
+    [(256, True, True), (256, False, False), (16, True, False)],
+    ids=["native", "control", "unaligned"],
+)
+def test_vidu_9382_int8_dispatch_on_device(device, monkeypatch, group_size, columns, allow_9382_int8, expect_native):
+    import torch_npu
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import prepare_quantized_weights
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    native_calls = []
+    fallback_calls = []
+    native = torch_npu.npu_weight_quant_batchmatmul
+    fallback = torch_npu.npu_quant_matmul
+
+    def record_native(*args, **kwargs):
+        output = native(*args, **kwargs)
+        native_calls.append(kwargs["antiquant_group_size"])
+        return output
+
+    def record_fallback(*args, **kwargs):
+        output = fallback(*args, **kwargs)
+        fallback_calls.append(kwargs["output_dtype"])
+        return output
+
+    monkeypatch.setattr(torch_npu, "npu_weight_quant_batchmatmul", record_native)
+    monkeypatch.setattr(torch_npu, "npu_quant_matmul", record_fallback)
+    generator = torch.Generator().manual_seed(57)
+    layer = Int8Linear(512, columns, group_size=group_size)
+    layer.weight.random_(-127, 128, generator=generator)
+    layer.weight_scale.uniform_(0.001, 0.01, generator=generator)
+    x = torch.randn((2, 17, 512), generator=generator, dtype=torch.bfloat16)
+    if expect_native:
+        scales = layer.weight_scale.bfloat16().repeat_interleave(group_size, dim=-1)
+        expected = torch.nn.functional.linear(x.float(), (layer.weight * scales).float()).bfloat16()
+    else:
+        groups = 512 // group_size
+        rows = x.float().view(-1, groups, group_size)
+        row_scale = rows.abs().amax(-1).clamp_min(1e-6) / 127
+        quantized = (rows / row_scale[..., None]).round().clamp(-127, 127)
+        dots = torch.einsum("mgk,ngk->mng", quantized, layer.weight.view(columns, groups, group_size).float())
+        expected = (dots * row_scale[:, None, :] * layer.weight_scale[None]).sum(-1).view(2, 17, columns).bfloat16()
+
+    prepare_quantized_weights(layer, device, allow_9382_int8=allow_9382_int8)
+    layer.to(device)
+    actual = layer(x.to(device)).cpu()
+    assert native_calls == ([group_size] if expect_native else [])
+    assert bool(fallback_calls) is not expect_native
+    assert all(dtype == torch.int32 for dtype in fallback_calls)
+    torch.testing.assert_close(actual, expected, atol=0.0625, rtol=0.01)
 
 
 @pytest.mark.cpu
@@ -93,6 +152,60 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     with set_current_diffusion_config(od_config):
         attention = build_vidu_attention(4, 128, role="vidu_s3.backbone")
     actual = attention(q.to(device), k.to(device), v.to(device)).cpu()
+    torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
+
+
+@pytest.mark.parametrize("device", [_ASCEND_A3], indirect=True)
+@pytest.mark.parametrize("backend", ["TORCH_SDPA", "FLASH_ATTN"])
+def test_vidu_9382_attention_dispatch_on_device(device, monkeypatch, backend):
+    from functools import wraps
+
+    import torch_npu
+
+    from vllm_omni.diffusion.attention.backends import flash_attn, sdpa
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.layers import build_vidu_attention
+
+    calls = []
+
+    def trace(owner, name):
+        original = getattr(owner, name)
+
+        @wraps(original)
+        def observed(*args, **kwargs):
+            out = original(*args, **kwargs)
+            calls.append(name)
+            return out
+
+        monkeypatch.setattr(owner, name, observed)
+
+    role = "vidu_s3.backbone"
+    config = OmniDiffusionConfig(
+        model_class_name="ViduS3Pipeline",
+        diffusion_attention_config=AttentionConfig(per_role={role: AttentionSpec(backend=backend)}),
+    )
+    with set_current_diffusion_config(config):
+        attention = build_vidu_attention(4, 128, role=role)
+    trace(sdpa, "_sdpa_attention")
+    trace(torch_npu, "npu_fusion_attention")
+    use_mindiesd = backend == "FLASH_ATTN" and flash_attn._mindiesd_available()
+    if use_mindiesd:
+        import mindiesd
+
+        trace(mindiesd, "attention_forward")
+    rng = torch.Generator().manual_seed(9)
+    q, k, v = (torch.randn(1, n, 4, 128, generator=rng, dtype=torch.bfloat16) for n in (13, 23, 23))
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    actual = attention(q.to(device), k.to(device), v.to(device)).cpu()
+    if backend == "TORCH_SDPA":
+        assert calls == ["_sdpa_attention"]
+    elif use_mindiesd:
+        assert calls in (["attention_forward"], ["npu_fusion_attention", "attention_forward"])
+    else:
+        assert calls == ["npu_fusion_attention"]
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 

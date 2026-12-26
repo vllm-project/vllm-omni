@@ -100,6 +100,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        allow_9382_int8: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -173,7 +174,7 @@ class ViduS3DenseRefiner(nn.Module):
         load_weights(self, self.path)
         if quant_config is not None:
             self._convert_int8_projections(projections)
-        prepare_quantized_weights(self, self.device)
+        prepare_quantized_weights(self, self.device, allow_9382_int8=allow_9382_int8)
         precompute_device = precompute_adaln(
             self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
         )
