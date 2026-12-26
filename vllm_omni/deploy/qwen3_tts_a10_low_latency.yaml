@@ -1,0 +1,7 @@
+base_config: qwen3_tts.yaml
+
+connectors:
+  connector_of_shared_memory:
+    extra:
+      code_predictor_kv_cache: true
+      code_predictor_fused: true
