@@ -353,6 +353,48 @@ def dispatch_expert_routes(
     )
 
 
+
+
+def dispatch_expert_routes_fused(
+    indices: Tensor, num_experts: int, block_rows: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build the expert-major routing buffers with the fused Ascend MoE routing op.
+
+    ``npu_moe_init_routing`` expects ``row_idx`` to be the column-major route
+    id ``k * tokens + token``; it sorts the routes with a fused kernel (the
+    previous implementation used a slow ``torch.sort`` on AICPU).  Invalid
+    expert ids are bucketed with expert 0 and their reverse index is -1, the
+    same contract as the sort-based version.
+    """
+    import torch_npu
+
+    tokens, top_k = indices.shape
+    device = indices.device
+    routes = tokens * top_k
+    valid = (indices >= 0) & (indices < num_experts)
+    sanitized = indices.masked_fill(~valid, 0).to(torch.int32).contiguous()
+    row_idx = (
+        torch.arange(top_k, dtype=torch.int32, device=device)[None, :] * tokens
+        + torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
+    ).contiguous()
+    # ``x`` is only a carrier for the routing; the real token features are
+    # permuted later by native_g16_moe using the returned token_indices.
+    dummy = torch.zeros((tokens, 1), dtype=torch.float32, device=device)
+    _, expanded_row_idx, expert_indices = torch_npu.npu_moe_init_routing(dummy, row_idx, sanitized, tokens)
+    # expanded_row_idx maps the column-major route id to the expanded position.
+    order = torch.empty(routes, dtype=torch.int32, device=device)
+    order.scatter_(0, expanded_row_idx.long(), torch.arange(routes, dtype=torch.int32, device=device))
+    token_indices = (order % tokens).to(torch.int32)
+    reverse = expanded_row_idx.view(top_k, tokens).transpose(0, 1).contiguous()
+    reverse = reverse.masked_fill(~valid, -1)
+    ends = torch_npu.npu_moe_compute_expert_tokens(expert_indices, num_experts)
+    row_offsets = torch.cat((ends.new_zeros(1), ends))
+    counts = row_offsets[1:] - row_offsets[:-1]
+    tiles = (counts + block_rows - 1) // block_rows
+    tile_offsets = torch.cat((tiles.new_zeros(1), tiles.cumsum(0, dtype=torch.int32)))
+    return (token_indices, expert_indices, reverse, row_offsets, tile_offsets)
+
+
 def _expert_row_batches(row_offsets: list[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
     """Bound each batch to eight experts and 4096 padded rows.
 
@@ -420,6 +462,27 @@ def shuffle_weighted_sum(
         values = inputs.index_select(0, indices.clamp(0, rows - 1).long()).float()
         total.add_(values.mul_(factors[:, None]).masked_fill_(~active[:, None], 0))
     output.copy_(total)
+
+
+
+
+def shuffle_weighted_sum_fused(
+    inputs: torch.Tensor, output: torch.Tensor, permutation: torch.Tensor, weights: torch.Tensor
+) -> None:
+    """Combine routed expert outputs with the fused Ascend MoE unpermute."""
+    rows = inputs.shape[0]
+    if rows == 0:
+        output.zero_()
+        return
+    import torch_npu
+
+    flat = permutation.reshape(-1).to(torch.int32)
+    valid = (flat >= 0) & (flat < rows)
+    probs = torch.where(valid.view_as(weights), weights, torch.zeros_like(weights))
+    unpermuted = torch_npu.npu_moe_token_unpermute(
+        inputs, flat.clamp(0, rows - 1).contiguous(), probs=probs, padded_mode=False
+    )
+    output.copy_(unpermuted)
 
 
 def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
@@ -538,44 +601,30 @@ def native_g16_moe(
     *,
     gather: bool,
 ) -> Tensor:
-    """Run native grouped matmuls with at most 16 expert weights gathered at once."""
+    """Run one native grouped matmul over all experts (no host sync, no weight gather).
+
+    The previous implementation looped over 16-expert batches in Python, copied
+    each batch's weights with ``index_select`` and synchronised the device to
+    read ``row_offsets`` back to the host.  ``npu_grouped_matmul`` accepts the
+    full ``[E, K, N/8]`` weight stack and a ``group_list`` that covers every
+    expert (empty experts are allowed), so a single call is enough.
+    """
     import torch_npu
 
     if gather:
         x = x.index_select(0, routing.token_indices.long())
-    offsets = routing.row_offsets.cpu().tolist()
-    expert_count = group_scale.shape[0]
-    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
-    for first in range(0, expert_count, 16):
-        stop = min(first + 16, expert_count)
-        start_row, stop_row = offsets[first], offsets[stop]
-        if stop_row == start_row:
-            continue
-        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
-        members = torch.tensor(active, dtype=torch.int64, device=x.device)
-        values = x[start_row:stop_row]
-        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
-        values = (values.float() * inverse).bfloat16().contiguous()
-        if values.shape[-1] != inv_smooth.shape[-1]:
-            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
-        scale = (
-            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
-            .transpose(1, 2)
-            .contiguous()
-            .bfloat16()
-        )
-        weights = weight.index_select(0, members).contiguous()
-        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
-        result[start_row:stop_row].copy_(
-            torch_npu.npu_grouped_matmul(
-                [values],
-                [weights],
-                antiquant_scale=[scale],
-                group_list=ends,
-                group_type=0,
-                split_item=2,
-                group_list_type=0,
-                output_dtype=torch.bfloat16,
-            )[0]
-        )
-    return result
+    inverse = inv_smooth.index_select(0, routing.expert_indices.long())[:, : x.shape[-1]]
+    values = (x.float() * inverse).bfloat16().contiguous()
+    if values.shape[-1] != inv_smooth.shape[-1]:
+        values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+    scale = (group_scale.float() * channel_scale[..., None]).transpose(1, 2).contiguous().bfloat16()
+    return torch_npu.npu_grouped_matmul(
+        [values],
+        [weight],
+        antiquant_scale=[scale],
+        group_list=routing.row_offsets[1:].to(torch.int64),
+        group_type=0,
+        split_item=2,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+    )[0]

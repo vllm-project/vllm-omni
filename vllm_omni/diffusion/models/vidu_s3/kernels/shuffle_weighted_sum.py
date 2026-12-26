@@ -56,6 +56,8 @@ def shuffle_weighted_sum(
     output: torch.Tensor,
     permutation: torch.Tensor,
     weights: torch.Tensor,
+    *,
+    native_g16: bool = False,
 ) -> None:
     """Sum mapped rows with per-slot weights, skipping inactive permutation entries.
 
@@ -71,9 +73,13 @@ def shuffle_weighted_sum(
     if output.numel() == 0:
         return
     if inputs.device.type == "npu":
-        from vllm_omni.platforms.npu.models.vidu_s3 import shuffle_weighted_sum as npu_shuffle_weighted_sum
+        from vllm_omni.platforms.npu.models.vidu_s3 import (
+            shuffle_weighted_sum as npu_shuffle_weighted_sum,
+            shuffle_weighted_sum_fused as npu_shuffle_weighted_sum_fused,
+        )
 
-        npu_shuffle_weighted_sum(inputs, output, permutation, weights)
+        npu_shuffle = npu_shuffle_weighted_sum_fused if native_g16 else npu_shuffle_weighted_sum
+        npu_shuffle(inputs, output, permutation, weights)
         return
     tokens, hidden = output.shape
     topk = permutation.shape[1]
