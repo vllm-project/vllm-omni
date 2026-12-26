@@ -59,3 +59,22 @@ independent reproductions. A similar historical report does not prove a new caus
 - **Check:** ask one clear question or use a short action checklist. Include only
   necessary evidence; omit routine process narration and already answered requests.
 - **Evidence:** [#8910](https://github.com/vllm-project/vllm-omni/pull/8910), accepted delivery guidance. Remove resolved actions from later replies.
+
+## L007: Gate optional-accelerator code on the library's own availability check
+
+- **Trigger:** a venv ships a partial namespace package (e.g. flashinfer installs
+  `flash_attn/cute` without the flash-attn distribution), making
+  `try: import flash_attn` succeed while the real package is absent.
+- **Check:** never probe optional accelerators with a bare import when the result is
+  forwarded to another library's dispatch; use that library's availability helper
+  (`transformers.utils.is_flash_attn_2_available()`) so the gate matches the
+  enforcement. Symptom otherwise: `ImportError: FlashAttention2 has been toggled on,
+  but it cannot be used ... doesn't seem to be installed` deep in model init, surfaced
+  only as a stage replica exiting before READY. Upstream vLLM's
+  `qwen2_5_omni_thinker.py` carries the same latent bare-import guard; expect to
+  re-apply this divergence after future rebases.
+- **Evidence:** platform job `enginemodel_executorwork_test_l4` (Nov 2026 rebase run):
+  baseline venv without flash_attn passed; new-pin venv with the namespace package
+  failed `tests/engine/test_async_omni_engine_abort.py::test_abort` at audio-tower
+  construction. Sibling pattern already in tree:
+  `minicpmo_4_5_omni_llm.py` (downgrade guard) and `ming/audio_vae.py`.
