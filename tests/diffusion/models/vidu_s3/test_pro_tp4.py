@@ -208,6 +208,7 @@ def _avatar(rank, group, cpu_group):
             return result
 
         for stage, module in (
+            ("Avatar video QKV", attn.x_qkv),
             ("Avatar video gather preparation", attn.x_proj),
             ("Avatar audio projection", attn.a_proj),
             ("Avatar audio preparation", attn),

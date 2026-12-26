@@ -1135,7 +1135,8 @@ class MoEAttention(nn.Module):
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
         if self.tp4_exchange:
-            qkv = self._video_qkv(video, video_counts)
+            with rank_local(get_world_group().cpu_group, "Avatar video QKV"):
+                qkv = self._video_qkv(video, video_counts)
         else:
             video = gather_sequence(video, video_counts, self.tp_group)
         audio = gather_sequence(audio, audio_counts, self.tp_group)
