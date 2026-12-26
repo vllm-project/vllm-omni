@@ -316,7 +316,7 @@ def validate_reference_audio_waveforms(values: list[tuple[torch.Tensor, int]]) -
         raise OmniClientError("reference audio must be at most 15 seconds in total")
 
 
-def _reference_video_shape(width: int, height: int) -> tuple[int, int]:
+def _reference_video_shape(width: int, height: int, tier: tuple[int, int] | None = None) -> tuple[int, int]:
     """Fit large references to the video canvas without enlarging small inputs."""
     if (
         min(width, height) < MINIMAX_H3_MIN_REFERENCE_DIMENSION
@@ -326,20 +326,21 @@ def _reference_video_shape(width: int, height: int) -> tuple[int, int]:
     ratio = float(width) / float(height)
     if not 0.4 <= ratio <= 2.5:
         raise OmniClientError(f"reference video aspect ratio must be in [0.4, 2.5], got {width}x{height}")
+    short_edge, max_pixels = tier or (MINIMAX_H3_BASE_SHORT_EDGE, MINIMAX_H3_MAX_PIXELS)
     if ratio >= 1.0:
-        target_width = MINIMAX_H3_BASE_SHORT_EDGE * ratio
-        target_height = float(MINIMAX_H3_BASE_SHORT_EDGE)
+        target_width = short_edge * ratio
+        target_height = float(short_edge)
     else:
-        target_width = float(MINIMAX_H3_BASE_SHORT_EDGE)
-        target_height = MINIMAX_H3_BASE_SHORT_EDGE / ratio
+        target_width = float(short_edge)
+        target_height = short_edge / ratio
     area = target_width * target_height
-    if area > MINIMAX_H3_MAX_PIXELS:
-        scale = math.sqrt(MINIMAX_H3_MAX_PIXELS / area)
+    if area > max_pixels:
+        scale = math.sqrt(max_pixels / area)
         target_width *= scale
         target_height *= scale
     canvas_width = _nearest_multiple(target_width, MINIMAX_H3_CANVAS_MULTIPLE)
     canvas_height = _nearest_multiple(target_height, MINIMAX_H3_CANVAS_MULTIPLE)
-    if width * height < canvas_width * canvas_height:
+    if tier is None and width * height < canvas_width * canvas_height:
         return (
             _nearest_multiple(width, MINIMAX_H3_CANVAS_MULTIPLE),
             _nearest_multiple(height, MINIMAX_H3_CANVAS_MULTIPLE),
@@ -664,6 +665,7 @@ def prepare_reference_videos(
     workdir: str,
     start_time_seconds: Any = None,
     frame_workers: int = 0,
+    tier: tuple[int, int] | None = None,
 ) -> list[dict[str, Any]]:
     if isinstance(values, (str, os.PathLike)):
         values = [values]
@@ -707,7 +709,7 @@ def prepare_reference_videos(
             if duration < MINIMAX_H3_MIN_REFERENCE_DURATION:
                 raise OmniClientError("reference videos must be at most 15 seconds in total")
         total_duration += duration
-        width, height = _reference_video_shape(meta["width"], meta["height"])
+        width, height = _reference_video_shape(meta["width"], meta["height"], tier)
         metas.append(meta)
         prepared.append(
             {
@@ -732,6 +734,9 @@ def prepare_reference_videos(
     try:
         for index, (item, meta) in enumerate(zip(prepared, metas)):
             source, width, height = item["original_path"], item["width"], item["height"]
+            if tier is not None and (width, height) != (meta["width"], meta["height"]):
+                item["resize"] = (width, height)
+                width, height = meta["width"], meta["height"]
             start, duration = item["start_time_seconds"], item["duration_seconds"]
             if decode_frames:
                 item["frames"] = ReferenceVideoFrames(

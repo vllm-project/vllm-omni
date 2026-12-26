@@ -84,6 +84,8 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
 )
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_FROM,
+    CONTINUE_INTO,
     LATENT_SOURCE_DONE,
     LATENT_SOURCE_PENDING,
     persisted_clip_path,
@@ -97,6 +99,7 @@ _T = TypeVar("_T")
 _LATENT_FILES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="latent_files")
 _LATENT_TEMP_FILE = re.compile(r"\.(.+\.pt)\.\d+\.tmp")
 _LIVE_JOB_STATUSES = (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS)
+_CONTINUE_INTO_SOURCES: dict[str, str] = {}
 
 
 def _new_latent_files_after_fork() -> None:
@@ -441,6 +444,9 @@ async def _run_video_generation_job(
         return
 
     started_at = time.perf_counter()
+    continue_into = (request.extra_params or {}).get(CONTINUE_INTO)
+    if isinstance(continue_into, str):
+        _CONTINUE_INTO_SOURCES[video_id] = continue_into
     try:
 
         async def _mark_started() -> None:
@@ -528,6 +534,7 @@ async def _run_video_generation_job(
         raise
     finally:
         resources.cleanup()
+        _CONTINUE_INTO_SOURCES.pop(video_id, None)
 
 
 async def _persist_uploaded_video_references(uploads: list[UploadFile], resources: VideoRequestResources) -> list[str]:
@@ -635,26 +642,30 @@ async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
 ) -> str | None:
-    """Return ``extra_params["continue_from"]`` once it names a completed job of this server."""
-    source = (request.extra_params or {}).get("continue_from")
-    if source is None:
-        return None
+    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server."""
+    sources = {key: (request.extra_params or {}).get(key) for key in (CONTINUE_FROM, CONTINUE_INTO)}
+    for key, source in sources.items():
+        if source is not None:
+            await _require_latent_source(handler, key, source)
+    return sources[CONTINUE_FROM]
+
+
+async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from is not supported by this model.",
+            detail=f"{key} is not supported by this model.",
         )
     if not isinstance(source, str) or not source:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from must be a video id returned by POST /v1/videos.",
+            detail=f"{key} must be a video id returned by POST /v1/videos.",
         )
     if not await _latent_source_completed(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"continue_from video {source!r} is unknown, expired or has not completed.",
+            detail=f"{key} video {source!r} is unknown, expired or has not completed.",
         )
-    return source
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
@@ -796,6 +807,7 @@ async def _sweep_latent_sources(handler: OmniOpenAIServingVideo) -> None:
     jobs = await VIDEO_STORE.list_values()
     live = {job.id for job in jobs if job.status in _LIVE_JOB_STATUSES}
     live |= {job.remixed_from_video_id for job in jobs if job.id in live and job.remixed_from_video_id}
+    live |= {source for video_id, source in _CONTINUE_INTO_SOURCES.items() if video_id in live}
     await _on_latent_files(_sweep_latent_files, handler, live)
 
 

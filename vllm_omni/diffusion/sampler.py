@@ -372,10 +372,10 @@ def sample_heun(
             corrected = _evaluate(model, corrections) if corrections else []
             by_state = {evaluation.state: pred for evaluation, pred in zip(corrections, corrected, strict=True)}
             outputs = []
-            for state, ds, trial in zip(active, derivatives, proposals, strict=True):
+            for state, ds, proposed in zip(active, derivatives, proposals, strict=True):
                 output = []
                 for j, (x, d, proposal, schedule) in enumerate(
-                    zip(state.latents, ds, trial, state.sigmas, strict=True)
+                    zip(state.latents, ds, proposed, state.sigmas, strict=True)
                 ):
                     curr, nxt = schedule[state.step_index : state.step_index + 2]
                     if nxt == 0:
@@ -429,6 +429,58 @@ def sample_dpmpp_2m(
     )
 
 
+RENOISE_SAMPLER = "renoise"
+
+
+class RenoiseNoiseSource(ABC):
+    @abstractmethod
+    def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]: ...
+
+
+def renoise_step(denoised: torch.Tensor, noise: torch.Tensor | None, *, sigma_next: float) -> torch.Tensor:
+    sigma_next = _validate_sigma(sigma_next, "sigma_next")
+    if sigma_next > 1.0:
+        raise ValueError("sigma_next must be in [0, 1]")
+    if sigma_next == 0.0:
+        return denoised
+    if noise is None or noise.shape != denoised.shape:
+        raise ValueError("Re-noising requires noise matching the denoised shape")
+    sigma = denoised.new_tensor(sigma_next, dtype=torch.float32)
+    return ((1 - sigma) * denoised.float() + sigma * noise.float()).to(dtype=denoised.dtype)
+
+
+def sample_renoise(
+    model: DenoiseModel,
+    states: Sequence[SamplingState],
+    *,
+    num_steps: int | None = None,
+    callback: SampleCallback | None = None,
+    step_context: StepContext | None = None,
+) -> None:
+    for active in _sampling_steps(states, num_steps):
+        with step_context(active) if step_context else nullcontext():
+            sources = []
+            for state in active:
+                if not isinstance(state.history, RenoiseNoiseSource):
+                    raise ValueError("Re-noise sampling requires a RenoiseNoiseSource history")
+                sources.append(state.history)
+            predictions = _evaluate(model, _current_evaluations(active))
+            outputs = []
+            for state, source, prediction in zip(active, sources, predictions, strict=True):
+                i = state.step_index
+                next_sigmas = tuple(float(s[i + 1]) for s in state.sigmas)
+                noise = source.draw(i, tuple(None if n == 0.0 else x0 for x0, n in zip(prediction, next_sigmas)))
+                if len(noise) != len(prediction):
+                    raise ValueError("Re-noise source must return one entry per latent stream")
+                outputs.append(
+                    tuple(
+                        renoise_step(x0, eps, sigma_next=n)
+                        for x0, eps, n in zip(prediction, noise, next_sigmas, strict=True)
+                    )
+                )
+            _commit(active, outputs, callback)
+
+
 class Sampler(ABC):
     """Sampler interface; models expose prediction, not sampling."""
 
@@ -469,6 +521,8 @@ class KSAMPLER(Sampler):
 
 
 def sampler_object(name: str | None = None) -> KSAMPLER:
+    if name == RENOISE_SAMPLER:
+        return KSAMPLER(sample_renoise)
     functions = {
         "euler": sample_euler,
         "res_multistep": sample_res_multistep,

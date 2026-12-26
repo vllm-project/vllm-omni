@@ -511,6 +511,16 @@ MiniMax-H3 supports the following few-step mechanisms:
   schedule; step execution requires it explicitly, because the step scheduler
   derives the total step count from the request before the adapter schedule is
   known.
+- **Pika H3 Flex adapter**: the `ref2va/` directory of
+  [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex)
+  (`manifest.json` next to `adapter.safetensors`), given as the only
+  `--lora-path`, becomes the server's fixed startup adapter at scale 1 and
+  brings its own re-noising sampler. Requests run six transformer forwards and
+  may send `num_inference_steps=6` or omit it. The
+  adapter runs only as a runtime LoRA: `merged` and `startup-merge`
+  application, model-level CPU offload, layerwise offload and request-level
+  LoRAs are refused. See the
+  [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#pika-h3-flex-six-step-adapter).
 
 FlashGen native adapters support `--lora-application runtime` (the default)
 and `startup-merge`.
