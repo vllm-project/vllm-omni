@@ -2089,6 +2089,8 @@ def test_revoked_submit_resets_frontend_mm_cache(mocker):
         engine.request_queue.sync_q.put_nowait(object())
         engine.prompt_expand_func = None
         engine.orchestrator_loop = None  # exercise the same-loop path
+        stage_pool = mocker.Mock()
+        engine.stage_pools = [stage_pool]
         clear_mm_cache = AsyncMock()
         engine.input_processor = SimpleNamespace(renderer=SimpleNamespace(clear_mm_cache_async=clear_mm_cache))
         mocker.patch.object(
@@ -2105,6 +2107,7 @@ def test_revoked_submit_resets_frontend_mm_cache(mocker):
         with pytest.raises(asyncio.CancelledError):
             await submit
         clear_mm_cache.assert_awaited_once()
+        stage_pool.release_binding.assert_called_once_with("req-mm")
         assert engine.request_queue.sync_q.qsize() == 1
 
     asyncio.run(run())

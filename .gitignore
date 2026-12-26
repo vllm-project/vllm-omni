@@ -245,6 +245,7 @@ datasets/
 !recipes/attention/minimax-h3-fa4-subblock.json
 !vllm_omni/diffusion/models/hy_nomas/camera_trajectories.json
 !recipes/cosmos3/negative_prompt.json
+!benchmarks/core/routing_policy_results.json
 !benchmarks/mammoth_moda2/reference_results.json
 !benchmarks/duplex_mpe/seeds.json
 !benchmarks/duplex_mpe/configs/*.json

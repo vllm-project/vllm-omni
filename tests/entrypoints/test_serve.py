@@ -135,6 +135,18 @@ def test_serve_parser_ulysses_a2a_backend_choices_match_config() -> None:
     assert tuple(action.choices) == ULYSSES_A2A_BACKENDS
 
 
+def test_serve_parser_omni_lb_policy_choices_match_enum() -> None:
+    """The CLI choices must cover every selectable load-balancing policy."""
+    from vllm_omni.distributed.omni_coordinator import LoadBalancingPolicy
+
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    serve_parser = OmniServeCommand().subparser_init(subparsers)
+    action = next(a for a in serve_parser._actions if "--omni-lb-policy" in a.option_strings)
+
+    assert set(action.choices) == {policy.value for policy in LoadBalancingPolicy}
+
+
 def test_watermark_config_collision_uses_omni_validation(capsys: pytest.CaptureFixture[str]) -> None:
     """Ensure an upstream watermark argument is extended without a duplicate flag."""
     parser = TrackingArgumentParser()
