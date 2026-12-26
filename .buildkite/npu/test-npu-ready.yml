@@ -86,6 +86,8 @@ steps:
             tests/platforms/npu/test_minimax_h3_image_kernels.py
             tests/platforms/npu/test_minimax_h3_tile_graph_lifetime.py
             tests/diffusion/models/vidu_s3/test_kernels.py
+            tests/diffusion/models/magi2/test_npu_moe.py
+            tests/diffusion/models/magi2/test_npu_swiglu7.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
 
