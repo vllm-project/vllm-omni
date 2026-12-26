@@ -1733,6 +1733,11 @@ class OpenAIFullDuplexConnection:
                 except Exception:
                     logger.debug("Error closing generator for %s", active.request_id, exc_info=True)
 
+        # Generation is over; everything below only *sends* the closing
+        # events. Mark the response as closing so a response.cancel that
+        # lands in this window does not cancel the task and drop the
+        # finished item from the conversation (#12880).
+        active.closing = True
         if self._response_cancel_event.is_set():
             cancelled = True
 
@@ -2026,6 +2031,31 @@ class OpenAIFullDuplexConnection:
     async def _cancel_active_response(self) -> None:
         active = self.session.active_response
         if active is None:
+            return
+        if active.closing and self._connected:
+            # Generation already finished and only the closing events are
+            # being sent (#12880): cancelling now would tear the finished
+            # item out of the conversation. Instead of cancelling, wait for
+            # the closing task to finish on its own. Returning immediately
+            # is not enough for a response.create that lands in this
+            # window: it would replace active_response while the closing
+            # events are still being sent, so the old task's
+            # _mark_terminal_response no longer matches (first
+            # response.done lost) and its exit clears active_response
+            # from under the new response (second response never starts,
+            # response.cancel_not_active, prompt missing the finished
+            # item). shield() keeps the closing task running even if the
+            # enclosing dispatch itself is cancelled; a disconnect takes
+            # _cleanup's path instead, where _connected is already False.
+            task = self._response_task
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    # _run_response already logged its own failure; a
+                    # failed closing task must not take the new response
+                    # down with it.
+                    pass
             return
         self._response_cancel_event.set()
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
