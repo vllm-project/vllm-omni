@@ -19,6 +19,8 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
@@ -43,7 +45,8 @@ from .layers import (
     mhc_ops,
     try_fused_qkv,
 )
-from .parallel import Magi2SequenceDispatcher
+from .parallel import Magi2SequenceDispatcher, get_magi2_tp_group
+from .projections import Magi2ModalityLinear, Magi2Projections, load_linear
 
 
 class Modality(IntEnum):
@@ -59,6 +62,7 @@ class Magi2Attention(nn.Module):
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        projections: Magi2Projections = Magi2Projections(),
     ) -> None:
         super().__init__()
         self.config = config
@@ -71,7 +75,8 @@ class Magi2Attention(nn.Module):
             config.hidden_size,
             num_modality=num_modality,
         )
-        self.linear_g = make_grouped_linear(
+        self.linear_g = projections.linear(
+            "linear_g",
             config.hidden_size,
             config.num_heads_q,
             num_experts=num_modality,
@@ -79,7 +84,8 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
         )
-        self.linear_qkv = make_grouped_linear(
+        self.linear_qkv = projections.linear(
+            "linear_qkv",
             config.hidden_size,
             global_q_size + 2 * global_kv_size,
             num_experts=num_modality,
@@ -88,7 +94,8 @@ class Magi2Attention(nn.Module):
             parallel_mode="column",
             qkv_splits=(global_q_size, global_kv_size, global_kv_size),
         )
-        self.linear_proj = make_grouped_linear(
+        self.linear_proj = projections.linear(
+            "linear_proj",
             global_q_size,
             config.hidden_size,
             num_experts=num_modality,
@@ -96,7 +103,7 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="row",
         )
-        self.tp_group = self.linear_qkv.tp_group
+        self.tp_group = get_magi2_tp_group()
         self.num_heads_q = config.num_heads_q // self.tp_group.world_size
         self.num_heads_kv = config.num_heads_kv // self.tp_group.world_size
         self.q_size = self.num_heads_q * self.head_dim
@@ -146,8 +153,9 @@ class Magi2Attention(nn.Module):
         modality_dispatcher: ModalityDispatcher,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         normalized = self.pre_norm(hidden_states, modality_dispatcher)
-        gates = self.linear_g(normalized, modality_dispatcher)
-        qkv = self.linear_qkv(normalized, modality_dispatcher)
+        args = (modality_dispatcher,) if self.num_modality > 1 else ()
+        gates = self.linear_g(normalized, *args)
+        qkv = self.linear_qkv(normalized, *args)
         gates = gates.view(-1, self.num_heads_q, 1)
         if (
             try_fused_qkv is not None
@@ -214,7 +222,7 @@ class Magi2Attention(nn.Module):
         output = modality_dispatcher.permute(attention)
         output = output * torch.sigmoid(gates)
         output = output.reshape(-1, self.q_size).to(self.config.params_dtype)
-        return self.linear_proj(output, modality_dispatcher)
+        return self.linear_proj(output, modality_dispatcher) if self.num_modality > 1 else self.linear_proj(output)
 
 
 class Magi2MLP(nn.Module):
@@ -223,6 +231,7 @@ class Magi2MLP(nn.Module):
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        projections: Magi2Projections = Magi2Projections(),
     ) -> None:
         super().__init__()
         intermediate_size = int(config.hidden_size * config.intermediate_factor * 2 / 3) // 128 * 128
@@ -230,9 +239,11 @@ class Magi2MLP(nn.Module):
         # 128-channel rounding unit while retaining the same formula family.
         if intermediate_size == 0:
             intermediate_size = max(1, int(config.hidden_size * config.intermediate_factor * 2 / 3))
+        self.num_modality = num_modality
         self.intermediate_size = intermediate_size
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=num_modality)
-        self.up_gate_proj = make_grouped_linear(
+        self.up_gate_proj = projections.linear(
+            "up_gate_proj",
             config.hidden_size,
             2 * intermediate_size,
             num_experts=num_modality,
@@ -240,7 +251,8 @@ class Magi2MLP(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
         )
-        self.down_proj = make_grouped_linear(
+        self.down_proj = projections.linear(
+            "down_proj",
             intermediate_size,
             config.hidden_size,
             num_experts=num_modality,
@@ -251,18 +263,20 @@ class Magi2MLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
         hidden_states = self.pre_norm(hidden_states, dispatcher)
-        hidden_states = self.up_gate_proj(hidden_states, dispatcher)
+        args = (dispatcher,) if self.num_modality > 1 else ()
+        hidden_states = self.up_gate_proj(hidden_states, *args)
         hidden_states = swiglu7(hidden_states)
-        return self.down_proj(hidden_states, dispatcher)
+        return self.down_proj(hidden_states, *args)
 
 
 class Magi2MultiHeadMoELayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(self, config: Magi2PreviewConfig, projections: Magi2Projections = Magi2Projections()) -> None:
         super().__init__()
         moe = config.moe
         self.config = config
         self.pre_norm = MultiModalityRMSNorm(config.hidden_size, num_modality=3)
-        self.split_linear = make_grouped_linear(
+        self.split_linear = projections.linear(
+            "split_linear",
             config.hidden_size,
             config.hidden_size,
             bias=False,
@@ -282,7 +296,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 route_scale=moe.routing_scale,
             )
         )
-        self.merge_linear = make_grouped_linear(
+        self.merge_linear = projections.linear(
+            "merge_linear",
             config.hidden_size,
             config.hidden_size,
             bias=False,
@@ -454,17 +469,19 @@ MHCState = MHCTensorTuple | MHCWeights
 
 
 class Magi2TransformerLayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig, layer_index: int) -> None:
+    def __init__(
+        self, config: Magi2PreviewConfig, layer_index: int, projections: Magi2Projections = Magi2Projections()
+    ) -> None:
         super().__init__()
         num_modality = 3 if layer_index in config.multimodal_layers else 1
         self.config = config
-        self.attention = Magi2Attention(config, num_modality=num_modality)
+        self.attention = Magi2Attention(config, num_modality=num_modality, projections=projections.child("attention"))
         self.mlp: nn.Module
         if layer_index in config.moe.layers:
-            self.mlp = Magi2MultiHeadMoELayer(config)
+            self.mlp = Magi2MultiHeadMoELayer(config, projections.child("mlp"))
             self.region_methods = ("_attention_input", "_moe_input", "_moe_output")
         else:
-            self.mlp = Magi2MLP(config, num_modality=num_modality)
+            self.mlp = Magi2MLP(config, num_modality=num_modality, projections=projections.child("mlp"))
             self.region_methods = ("_attention_input", "_dense_output")
         self._init_mhc(num_modality)
 
@@ -663,10 +680,17 @@ class Magi2TransformerLayer(nn.Module):
 
 
 class Magi2TransformerBlock(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig,
+        *,
+        projections: Magi2Projections = Magi2Projections(),
+    ) -> None:
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(Magi2TransformerLayer(config, index) for index in range(config.num_layers))
+        self.layers = nn.ModuleList(
+            Magi2TransformerLayer(config, index, projections.child(str(index))) for index in range(config.num_layers)
+        )
 
     def __iter__(self):
         """Expose checkpoint-nested layers to the layerwise offload backends."""
@@ -716,13 +740,19 @@ class Magi2PreviewTransformer(nn.Module):
         ".moe_mlp.router.expert_bias_ema",
     )
 
-    def __init__(self, config: Magi2PreviewConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig | None = None,
+        *,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
+        projections = Magi2Projections(quant_config, torch.empty(0).device, "transformer.block.layers")
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
-        self.block = Magi2TransformerBlock(self.config)
+        self.block = Magi2TransformerBlock(self.config, projections=projections)
         # SP doubles as MAGI's MoE-head parallel axis. These modules therefore
         # contain different checkpoint slices on each SP rank and must remain
         # rank-local while HSDP shards the replicated parameters around them.
@@ -828,12 +858,26 @@ class Magi2PreviewTransformer(nn.Module):
         """
 
         targets = self.state_dict(keep_vars=True)
+        stacked = {f"{key}.weight": mod for key, mod in self.named_modules() if isinstance(mod, Magi2ModalityLinear)}
         loaded: set[str] = set()
+        seen: set[str] = set()
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
-            if name not in targets:
+            if name in seen:
+                raise ValueError(f"duplicate MAGI-2 preview checkpoint weight {raw_name!r}")
+            seen.add(name)
+            prefix = name.removesuffix(".weight")
+            if name in stacked:
+                loaded.update(stacked[name].load_projection(checkpoint_tensor, prefix))
+                continue
+            if name not in targets or ".linears." in name or name.endswith(".weight_scale"):
                 raise ValueError(f"unexpected MAGI-2 preview checkpoint weight {raw_name!r}")
             target = targets[name]
+            if name.endswith(".weight") and hasattr(target, "weight_loader"):
+                layer = self.get_submodule(prefix)
+                if isinstance(layer, ReplicatedLinear):
+                    loaded.update(load_linear(layer, checkpoint_tensor, prefix))
+                    continue
             checkpoint_transform = getattr(target, "checkpoint_weight_transform", None)
             moe = self._moe_for_weight(name)
             if callable(checkpoint_transform):
@@ -859,7 +903,7 @@ class Magi2PreviewTransformer(nn.Module):
             if isinstance(module, Magi2MultiHeadMoE):
                 module.prepare_bf16_weights()
 
-        missing = set(targets) - loaded
+        missing = set(self.state_dict()) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
         return loaded
