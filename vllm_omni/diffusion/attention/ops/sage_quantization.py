@@ -63,9 +63,9 @@ def _quantize_sage_q_kernel(
     HEAD_DIM: tl.constexpr,  # noqa: N803
     GROUP_SIZE: tl.constexpr,  # noqa: N803
 ):
-    group_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    group_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
 
     row_idx = group_idx * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
     dim_idx = tl.arange(0, HEAD_DIM)
@@ -116,9 +116,9 @@ def _sage_kv_stats_partial_kernel(
     CHUNK_SIZE: tl.constexpr,  # noqa: N803
     DIM_TILE: tl.constexpr,  # noqa: N803
 ):
-    chunk_idx = tl.program_id(0)
-    dim_tile_idx = tl.program_id(1)
-    batch_head_idx = tl.program_id(2)
+    chunk_idx = tl.program_id(0).to(tl.int64)
+    dim_tile_idx = tl.program_id(1).to(tl.int64)
+    batch_head_idx = tl.program_id(2).to(tl.int64)
     batch_idx = batch_head_idx // heads
     head_idx = batch_head_idx - batch_idx * heads
 
@@ -162,8 +162,8 @@ def _sage_kv_stats_finalize_kernel(
     REDUCE_TILE: tl.constexpr,  # noqa: N803
     SCALE_MAX: tl.constexpr,  # noqa: N803
 ):
-    dim_tile_idx = tl.program_id(0)
-    batch_head_idx = tl.program_id(1)
+    dim_tile_idx = tl.program_id(0).to(tl.int64)
+    batch_head_idx = tl.program_id(1).to(tl.int64)
     batch_idx = batch_head_idx // heads
     head_idx = batch_head_idx - batch_idx * heads
     dim_idx = dim_tile_idx * DIM_TILE + tl.arange(0, DIM_TILE)
@@ -172,7 +172,7 @@ def _sage_kv_stats_finalize_kernel(
     max_acc = tl.zeros((DIM_TILE,), tl.float32)
     chunk_base = 0
     while chunk_base < num_chunks:
-        chunk_idx = chunk_base + tl.arange(0, REDUCE_TILE)
+        chunk_idx = chunk_base + tl.arange(0, REDUCE_TILE).to(tl.int64)
         mask = chunk_idx < num_chunks
         partial_offset = (
             batch_idx * partial_stride_b
@@ -238,12 +238,12 @@ def _quantize_sage_kv_kernel(
     HEAD_DIM: tl.constexpr,  # noqa: N803
     BLOCK_SIZE: tl.constexpr,  # noqa: N803
 ):
-    block_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    block_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
     local_row = tl.arange(0, BLOCK_SIZE)
     row_idx = block_idx * BLOCK_SIZE + local_row
-    dim_idx = tl.arange(0, HEAD_DIM)
+    dim_idx = tl.arange(0, HEAD_DIM).to(tl.int64)
     valid = row_idx < seqlen_k
 
     mean = tl.load(k_mean_ptr + batch_idx * mean_stride_b + head_idx * mean_stride_h + dim_idx).to(tl.float32)
