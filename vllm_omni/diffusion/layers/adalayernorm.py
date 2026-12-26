@@ -304,6 +304,20 @@ else:
     _adaln_fused_forward = None
 
 
+def _gather_indexed_modulation(
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    mod_index: torch.Tensor,
+    *,
+    validate_mod_index: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if validate_mod_index:
+        from vllm_omni.diffusion.layers.indexed_modulation import validate_mod_index_range
+
+        validate_mod_index_range(mod_index, min(scale.shape[1], shift.shape[1]))
+    return scale[:, mod_index], shift[:, mod_index]
+
+
 class AdaLayerNorm(CustomOp):
     """
     AdaLayerNorm:
@@ -322,7 +336,12 @@ class AdaLayerNorm(CustomOp):
         x: torch.Tensor,
         scale: torch.Tensor,
         shift: torch.Tensor,
+        *,
+        mod_index: torch.Tensor | None = None,
+        validate_mod_index: bool = True,
     ) -> torch.Tensor:
+        if mod_index is not None:
+            scale, shift = _gather_indexed_modulation(scale, shift, mod_index, validate_mod_index=validate_mod_index)
         if _adaln_fused_forward is None:
             return self.forward_native(x, scale, shift)
         out = _adaln_fused_forward(self, x, scale, shift)
@@ -335,23 +354,43 @@ class AdaLayerNorm(CustomOp):
         x: torch.Tensor,
         scale: torch.Tensor,
         shift: torch.Tensor,
+        *,
+        mod_index: torch.Tensor | None = None,
+        validate_mod_index: bool = True,
     ) -> torch.Tensor:
-        return self.forward_native(x, scale, shift)
+        return self.forward_native(x, scale, shift, mod_index=mod_index, validate_mod_index=validate_mod_index)
 
     def forward_musa(
         self,
         x: torch.Tensor,
         scale: torch.Tensor,
         shift: torch.Tensor,
+        *,
+        mod_index: torch.Tensor | None = None,
+        validate_mod_index: bool = True,
     ) -> torch.Tensor:
-        return self.forward_native(x, scale, shift)
+        return self.forward_native(x, scale, shift, mod_index=mod_index, validate_mod_index=validate_mod_index)
 
     def forward_npu(
         self,
         x: torch.Tensor,
         scale: torch.Tensor,
         shift: torch.Tensor,
+        *,
+        mod_index: torch.Tensor | None = None,
+        validate_mod_index: bool = True,
     ) -> torch.Tensor:
+        if mod_index is not None:
+            from vllm_omni.diffusion.layers.indexed_modulation import layernorm_scale_shift_indexed
+
+            return layernorm_scale_shift_indexed(
+                self.layernorm,
+                x,
+                scale,
+                shift,
+                mod_index,
+                validate_mod_index=validate_mod_index,
+            )
         if _HAS_MINDIESD:
             try:
                 from mindiesd import layernorm_scale_shift
@@ -375,7 +414,12 @@ class AdaLayerNorm(CustomOp):
         x: torch.Tensor,
         scale: torch.Tensor,
         shift: torch.Tensor,
+        *,
+        mod_index: torch.Tensor | None = None,
+        validate_mod_index: bool = True,
     ) -> torch.Tensor:
+        if mod_index is not None:
+            scale, shift = _gather_indexed_modulation(scale, shift, mod_index, validate_mod_index=validate_mod_index)
         if torch.version.hip is not None and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16):
             centered = x.float() - x[..., :1].float()
             normalized = self.layernorm(centered).to(x.dtype)
