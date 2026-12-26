@@ -5,7 +5,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
 from vllm_omni.diffusion.distributed.cfg_parallel import (
     CFGParallelMixin,

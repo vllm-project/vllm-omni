@@ -43,8 +43,8 @@ common_xpu_env: &common_xpu_env
   # target. VLLM_VERSION also selects the vllm/vllm-openai-xpu base image, and
   # docker/Dockerfile.xpu asserts the base's vLLM matches VLLM_COMMIT. Keep
   # both aligned with docker/Dockerfile.xpu on every rebase.
-  VLLM_VERSION: "v0.35.0"
-  VLLM_COMMIT: "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
+  VLLM_VERSION: "v0.36.0"
+  VLLM_COMMIT: "770a0d5eab903ce8c34f7fd24334cb190dabae94"
   # The CI image is local-only and the run's trap deletes it, so compressing
   # its ~37GB of layers only costs test time.
   EXPORT_COMPRESSION: "uncompressed"

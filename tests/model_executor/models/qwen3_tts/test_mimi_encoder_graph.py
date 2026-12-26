@@ -194,7 +194,7 @@ def test_reload_invalidates_mimi_state_before_writes(monkeypatch, checkpoint):
     query = torch.zeros(1, book.embed_sum.shape[1])
     assert book.quantize(query).item() == 0
 
-    def write(config, target, weights, is_checkpoint_format):
+    def write(config, target, weights, is_checkpoint_format, *, model_config=None, load_config=None):
         assert target is model and is_checkpoint_format == checkpoint
         assert model.mimi_graph_runner is None
         assert model._prompt_builder.speaker_graph_runner is None

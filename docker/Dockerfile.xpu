@@ -1,5 +1,5 @@
-# Target vLLM release: v0.35.0 at commit
-# 4cc0dd4cb95e7cbe783e2532778520cfda95b914, the same identity the CUDA and ROCm
+# Target vLLM release: v0.36.0 at commit
+# 770a0d5eab903ce8c34f7fd24334cb190dabae94, the same identity the CUDA and ROCm
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
@@ -20,7 +20,7 @@
 #
 # .buildkite/intel/scripts/run-xpu-test.sh automates that pull-then-build fallback.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai-xpu
-ARG VLLM_VERSION=v0.35.0
+ARG VLLM_VERSION=v0.36.0
 ARG VLLM_BASE=${VLLM_BASE_IMAGE}:${VLLM_VERSION}
 
 FROM ${VLLM_BASE} AS vllm-omni
@@ -41,16 +41,15 @@ COPY . .
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
 ARG VLLM_VERSION
-ARG VLLM_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
 
 # Keep the base's vLLM, XPU Torch and Triton: they are listed at the versions
 # the base ships so the resolver checks Omni's requirements against them.
 # Exclude the separate triton-xpu package so the install never replaces it.
-# The v0.35.0 vLLM pins auto_round_lib==0.16.0, but Omni's FastH3 VSA path
-# needs auto_round_kernel.sparse_attention from 0.17.0 (requirements/xpu.txt).
-# vLLM main moved to the same 0.17.0 pin after the v0.35.0 tag
-# (vllm-project/vllm#71046, pin-only); drop this override once the target
-# vLLM release ships it.
+# Omni's FastH3 VSA path needs auto_round_kernel.sparse_attention from
+# auto-round-lib 0.17.0 (requirements/xpu.txt). vLLM v0.36.0 pins the same
+# version (vllm-project/vllm#71046), so this override only guards bases built
+# from an older vLLM.
 RUN --mount=type=cache,target=/root/.cache/uv \
     printf 'triton-xpu\n' > /tmp/xpu-excludes.txt && \
     printf 'auto-round-lib==0.17.0\n' > /tmp/xpu-overrides.txt && \

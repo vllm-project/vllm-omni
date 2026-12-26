@@ -709,6 +709,12 @@ def thinker2talker_async_chunk(
             committed_ids = expected
             thinker_emb = thinker_emb[: len(expected)]
         else:
+            stream = transfer_manager.request_payload.get(request_id)
+            # A split replay can start at the prompt boundary on any chunk.
+            # Drop only a seed already delivered with the Talker prompt.
+            if payload_meta.get("has_seed_row") and isinstance(stream, dict) and stream.get(_SAMPLED_TEXT_STREAM):
+                committed_ids = committed_ids[1:]
+                thinker_emb = thinker_emb[1:]
             # The scheduler or native worker ledger can end a verifier span
             # early. Native snapshots omit the full history after the first put.
             if new_token_ids is None:
