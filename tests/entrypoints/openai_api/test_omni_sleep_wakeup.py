@@ -3,6 +3,7 @@
 
 import asyncio
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -64,7 +65,7 @@ def test_sleep_then_wakeup_roundtrip(sleep_capable_engine):
     data = response.json()
     assert data["status"] == "SUCCESS"
     assert [ack["stage_id"] for ack in data["acks"]] == [0, 1]
-    sleep_capable_engine.is_sleeping.assert_awaited_once_with(stage_ids=[0, 1])
+    sleep_capable_engine.is_sleeping.assert_not_awaited()
     sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
@@ -188,7 +189,7 @@ def test_sleep_engine_not_support(sleep_incapable_engine):
 
 def test_wakeup_skipped_when_not_sleeping(sleep_capable_engine):
     app = _make_app(sleep_capable_engine)
-    sleep_capable_engine.is_sleeping.return_value = False
+    sleep_capable_engine.wake_up.return_value = []
     client = TestClient(app)
 
     response = client.post("/v1/omni/wakeup", json={"stage_ids": [0, 1]})
@@ -196,7 +197,7 @@ def test_wakeup_skipped_when_not_sleeping(sleep_capable_engine):
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "SKIPPED"
-    sleep_capable_engine.wake_up.assert_not_awaited()
+    sleep_capable_engine.wake_up.assert_awaited_once_with(stage_ids=[0, 1])
 
 
 def test_wakeup_empty_stage_ids(sleep_capable_engine):
@@ -263,26 +264,27 @@ def test_wakeup_route_propagates_not_implemented_error(sleep_capable_engine, moc
 
 
 @pytest.mark.parametrize("operation", ["sleep", "wakeup"])
-def test_manual_lifecycle_conflicts_with_auto_before_skipping(operation, sleep_capable_engine):
-    app = _make_app(sleep_capable_engine)
-    sleep_capable_engine._idle_timeout_s = 300
-    response = TestClient(app).post(f"/v1/omni/{operation}", json={"stage_ids": [0], "level": 1})
+def test_manual_lifecycle_conflicts_with_auto_before_skipping(operation):
+    from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
+
+    engine = _make_omni(stage_types=["diffusion"])
+    engine._idle_timeout_s = 300
+    client = SimpleNamespace(sleep=engine.sleep, wake_up=engine.wake_up, is_sleeping=engine.is_sleeping)
+    response = TestClient(_make_app(client)).post(f"/v1/omni/{operation}", json={"stage_ids": [0], "level": 1})
     assert response.status_code == 409
-    sleep_capable_engine.sleep.assert_not_awaited()
-    sleep_capable_engine.wake_up.assert_not_awaited()
+    assert "Automatic idle sleep" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("operation", ["sleep", "wakeup"])
 def test_incapable_engine_returns_501_even_with_idle_timeout(operation):
-    from types import SimpleNamespace
-
     app = _make_app(SimpleNamespace(_idle_timeout_s=300))
     response = TestClient(app).post(f"/v1/omni/{operation}", json={"stage_ids": [0], "level": 1})
     assert response.status_code == 501
 
 
 @pytest.mark.asyncio
-async def test_wakeup_blocked_while_level2_sleep_pending(monkeypatch):
+@pytest.mark.parametrize("via_proxy", [False, True])
+async def test_wakeup_blocked_while_level2_sleep_pending(monkeypatch, via_proxy):
     from httpx import ASGITransport, AsyncClient
 
     from tests.entrypoints.test_async_omni_pause_sleep_routing import _make_omni
@@ -298,7 +300,8 @@ async def test_wakeup_blocked_while_level2_sleep_pending(monkeypatch):
         return [OmniACK(task_id="test", status="SUCCESS", stage_id=0, rank=0)]
 
     monkeypatch.setattr(engine, "_sleep_diffusion", slow_sleep)
-    app = _make_app(engine)
+    proxy = SimpleNamespace(sleep=engine.sleep, wake_up=engine.wake_up, is_sleeping=engine.is_sleeping)
+    app = _make_app(proxy if via_proxy else engine)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         sleep_task = asyncio.create_task(client.post("/v1/omni/sleep", json={"stage_ids": [0], "level": 2}))
@@ -422,14 +425,14 @@ def test_pure_diffusion_sleep_success(pure_diffusion_app, pure_diffusion_engine)
 
 
 def test_pure_diffusion_wakeup_skipped(pure_diffusion_app, pure_diffusion_engine):
-    pure_diffusion_engine.is_sleeping.return_value = False
+    pure_diffusion_engine.wake_up.return_value = []
     client = TestClient(pure_diffusion_app)
 
     response = client.post("/v1/omni/wakeup", json={"stage_ids": [0]})
 
     assert response.status_code == 200
     assert response.json()["status"] == "SKIPPED"
-    pure_diffusion_engine.wake_up.assert_not_awaited()
+    pure_diffusion_engine.wake_up.assert_awaited_once_with(stage_ids=[0])
 
 
 def test_pure_diffusion_sleep_then_wakeup(pure_diffusion_app, pure_diffusion_engine):

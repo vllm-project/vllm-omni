@@ -215,7 +215,6 @@ async def _generate_images(
     try:
         width: int | None = None
         height: int | None = None
-        # Explicit fields take precedence over nested model options on both paths.
         model_options = request.model_dump(
             include={"use_system_prompt", "system_prompt", "bot_task", "flow_shift"}, exclude_none=True
         )
@@ -613,7 +612,6 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            # With size="auto" the AR stage chooses its own image ratio.
             options = {
                 "seed": seed,
                 "num_outputs_per_prompt": n,

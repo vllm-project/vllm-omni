@@ -107,7 +107,6 @@ class Ming3RealtimeConnection(RealtimeConnection):
             elif kind == "input_audio_buffer.commit":
                 if not self._input_audio:
                     raise ValueError("Cannot commit an empty audio buffer")
-                # Echo PCM16 to the client, but build the chat turn directly from buffered bytes.
                 content = self._wav_content(pcm16_wav(self._input_audio))
                 part = {"type": "input_audio", "audio": base64.b64encode(self._input_audio).decode(), "format": "pcm16"}
                 await self._record_item({"type": "message", "role": "user", "content": [part]}, [content])
@@ -257,7 +256,6 @@ class Ming3RealtimeConnection(RealtimeConnection):
         return int(self._max_audio_filesize_mb * 1024**2)
 
     def _wav_content(self, audio: bytes) -> dict[str, object]:
-        # Native Chat limits the entire file, including any newly added WAV header.
         if len(audio) > self._audio_limit_bytes:
             raise ValueError("Conversation audio exceeds maximum size")
         return {"type": "input_audio", "input_audio": {"data": base64.b64encode(audio).decode(), "format": "wav"}}

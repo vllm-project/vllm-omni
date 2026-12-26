@@ -741,7 +741,6 @@ async def stream_chat_completion(
                     yield f"data: {data}\n\n"
 
             elif final_output_type == "audio":
-                # Ignore repeated terminals before encoding audio or recording PCM metrics.
                 active = [output for output in omni_res.outputs if "audio" not in progress[output.index].finished]
                 if not active:
                     continue

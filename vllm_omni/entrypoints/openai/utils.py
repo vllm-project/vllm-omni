@@ -127,7 +127,6 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     if isinstance(lora_scale, bool) or (scale is not None and not math.isfinite(scale)):
         raise ValueError("Invalid lora scale: expected a finite number.")
 
-    # Preserve integer strings without truncating fractional IDs or accepting bools.
     if isinstance(lora_int_id, str):
         try:
             lora_int_id = int(lora_int_id)

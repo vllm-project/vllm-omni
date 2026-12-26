@@ -345,10 +345,12 @@ admission — callers must `resume_generation()`. A wake that started before a
 later sleep or pause must not reopen admission after that later transition
 has taken the gate. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
-Manual wake requests query `AsyncOmni.is_sleeping(stage_ids=...)` (which
-validates `stage_ids`) for this decision, and still enter `wake_up()` while a
-level-2 sleep is pending. A completed HTTP wake must not overwrite a newer
-sleep or lose stages recorded during a partially failed sleep.
+Manual wake requests call `AsyncOmni.wake_up(stage_ids=...)` directly.
+The engine enforces the automatic idle policy, blocks a pending level-2
+transition and validates stage IDs before deciding whether to wake any stage.
+The route reports `SKIPPED` only for an empty acknowledgement list. A completed
+HTTP wake must not overwrite a newer sleep or lose stages recorded during a
+partially failed sleep.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
 keeps `request_states` until `generate()` consumes the terminal output.

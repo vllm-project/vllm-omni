@@ -204,7 +204,6 @@ class ImageGenerationRequest(BaseModel):
     @field_validator("extra_params")
     @classmethod
     def validate_extra_sigmas(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
-        # Qwen-Image 2.1 also reads the grid from model-specific extras.
         if value is not None and value.get("sigmas") is not None:
             value["sigmas"] = _SIGMA_GRID.validate_python(value["sigmas"])
         return value
