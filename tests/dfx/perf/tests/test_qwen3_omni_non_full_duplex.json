@@ -285,8 +285,8 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 231.0731,
-            "mean_audio_rtf": 0.253342
+            "mean_audio_ttfp_ms": 192.2319,
+            "mean_audio_rtf": 0.22
           }
         }
       },
@@ -353,8 +353,8 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 373.6178,
-            "mean_audio_rtf": 0.386904
+            "mean_audio_ttfp_ms": 292.5091,
+            "mean_audio_rtf": 0.3159
           }
         }
       },
@@ -425,8 +425,8 @@
         "seed_tts_wer_eval": true,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 678.0137,
-            "mean_audio_rtf": 0.7113
+            "mean_audio_ttfp_ms": 597.3878,
+            "mean_audio_rtf": 0.5485
           }
         }
       }
@@ -533,7 +533,15 @@
           "SEED_TTS_UTMOS_EVAL": "0"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": false
+        "seed_tts_wer_eval": false,
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.5014,
+            "mean_ttft_ms": 110.8445,
+            "mean_audio_ttfp_ms": 178.8691,
+            "mean_audio_rtf": 0.6021
+          }
+        }
       },
       {
         "name": "async-prefix-seed-tts-c16",
@@ -595,7 +603,15 @@
           "SEED_TTS_UTMOS_EVAL": "0"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": false
+        "seed_tts_wer_eval": false,
+        "baseline": {
+          "A3": {
+            "request_throughput": 4.0622,
+            "mean_ttft_ms": 162.0069,
+            "mean_audio_ttfp_ms": 359.8593,
+            "mean_audio_rtf": 1.1201
+          }
+        }
       },
       {
         "name": "async-prefix-seed-tts-c32",
@@ -661,7 +677,15 @@
           "ACC_BENCH_RESULT_DIR": "tests/e2e/accuracy/seed_tts/results"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": true
+        "seed_tts_wer_eval": true,
+        "baseline": {
+          "A3": {
+            "request_throughput": 5.221,
+            "mean_ttft_ms": 176.5119,
+            "mean_audio_ttfp_ms": 483.7958,
+            "mean_audio_rtf": 1.6751
+          }
+        }
       },
       {
         "name": "async-prefix-seed-tts-c64",
@@ -723,7 +747,15 @@
           "SEED_TTS_UTMOS_EVAL": "0"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": false
+        "seed_tts_wer_eval": false,
+        "baseline": {
+          "A3": {
+            "request_throughput": 5.829,
+            "mean_ttft_ms": 245.3182,
+            "mean_audio_ttfp_ms": 807.0819,
+            "mean_audio_rtf": 2.998
+          }
+        }
       }
     ]
   }

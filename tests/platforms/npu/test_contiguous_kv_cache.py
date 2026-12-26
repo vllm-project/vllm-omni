@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -12,11 +11,13 @@ pytest.importorskip("vllm_ascend")
 
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401 -- Populate the module referenced by Ascend V2.
 import vllm_ascend.ops  # noqa: F401 -- Register Ascend operations before importing runners.
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.config import set_current_vllm_config
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention import utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.worker.v2 import attn_utils
 
 from tests.helpers.kv_groups import full_attention_group
@@ -24,22 +25,6 @@ from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.platform import apply_contiguous_kv_patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
-
-
-def make_kv_cache_config(name: str, spec: FullAttentionSpec) -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=2 * spec.page_size_bytes,
-                layers=[name],
-                layer_stride=2 * spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-                offset=0,
-            )
-        ],
-        kv_cache_groups=[full_attention_group([name], spec)],
-    )
 
 
 @pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "padded"])
@@ -55,26 +40,34 @@ def test_contiguous_kv_cache_layout_v2(monkeypatch: pytest.MonkeyPatch, padded: 
     if padded:
         spec = replace(spec, page_size_padded=spec.real_page_size_bytes + 256)
     assert original(None, None, spec) is (not padded)
-    config = make_kv_cache_config(name, spec)
-    vllm_config = MagicMock()
-    vllm_config.parallel_config.decode_context_parallel_size = 1
-    vllm_config.kv_transfer_config = None
-    vllm_config.quant_config = None
-    vllm_config.cache_config.cache_dtype = "auto"
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda config: SimpleNamespace(size=1))
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: False)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda config: False)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: {})
-    raw = attn_utils._allocate_kv_cache(config, {}, torch.device("npu"))
-    assert isinstance(raw[name], torch.Tensor if padded else tuple)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3"), use_mla=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto",
+            kv_cache_layout="LBNHC",
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            prefix_cache_retention_interval=None,
+        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        kv_transfer_config=None,
+        quant_config=None,
+        speculative_config=None,
+    )
     group = AttentionGroup(
         kv_cache_group_id=0,
         kv_cache_spec=spec,
         backend=AscendAttentionBackend,
         layer_names=[name],
     )
-    caches = attn_utils._reshape_kv_cache_v2([group], raw, "auto", [128], {}, config)
+    with set_current_vllm_config(vllm_config):
+        config = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+            vllm_config, [full_attention_group([name], spec)], num_blocks=2
+        )
+        raw = attn_utils._allocate_kv_cache(config, {}, torch.device("npu"))
+        assert isinstance(raw[name], torch.Tensor if padded else tuple)
+        caches = attn_utils._reshape_kv_cache_v2([group], raw, "auto", [128], {}, config)
     key, value = caches[name]
     assert key.shape == value.shape == (2, 128, 2, 64)
     if not padded:

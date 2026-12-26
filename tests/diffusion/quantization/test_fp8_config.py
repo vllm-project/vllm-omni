@@ -307,19 +307,21 @@ def test_build_quant_config_passthrough():
     assert build_quant_config(fp8) is fp8
 
 
-def test_component_config_routing():
+@pytest.mark.parametrize("prefix", ["transformer", "transformer."])
+def test_component_config_routing(prefix):
     from vllm_omni.quantization import ComponentQuantizationConfig
     from vllm_omni.quantization.fp8_config import DiffusionFp8Config
 
     fp8 = DiffusionFp8Config()
     config = ComponentQuantizationConfig(
-        component_configs={"transformer": fp8, "vae": None},
+        component_configs={prefix: fp8, "vae": None},
     )
 
     assert config.get_name() == "component"
     assert config.resolve("transformer.blocks.0.attn") is fp8
     assert config.resolve("vae.encoder.conv_in") is None
     assert config.resolve("unknown.layer") is None
+    assert config.resolve("transformer_2.blocks.0") is None
 
 
 def test_component_config_with_default():

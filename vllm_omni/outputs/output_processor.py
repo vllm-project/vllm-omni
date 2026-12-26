@@ -37,6 +37,8 @@ from vllm_omni.outputs.multimodal_accumulation import (
     replace_snapshot_keys,
 )
 from vllm_omni.outputs.output_modality import OutputModality
+from vllm_omni.utils.vllm_compat import logprobs_rows as _logprobs_rows
+from vllm_omni.utils.vllm_compat import resolve_collect_stats as _resolve_collect_stats
 
 logger = init_logger(__name__)
 
@@ -71,29 +73,6 @@ def _modality_to_type_string(modality: OutputModality) -> str:
     return "text"
 
 
-def _logprobs_rows(carrier: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Return a logprobs carrier's ``(token_ids, logprobs, ranks)`` rows as numpy.
-
-    Accepts both shapes that reach the omni output processor: upstream's
-    ``LogprobsLists`` (already numpy) and ``LogprobsTensors`` (torch), which is
-    what omni's schedulers attach per output. Returns ``None`` when the carrier
-    is missing or does not expose the three leading arrays.
-    """
-    if carrier is None:
-        return None
-    try:
-        token_ids, logprobs, ranks = carrier[0], carrier[1], carrier[2]
-    except (TypeError, IndexError, KeyError):
-        return None
-
-    def _as_numpy(value: Any) -> np.ndarray:
-        if isinstance(value, torch.Tensor):
-            return value.detach().cpu().numpy()
-        return np.asarray(value)
-
-    return _as_numpy(token_ids), _as_numpy(logprobs), _as_numpy(ranks)
-
-
 # Upstream pads sampled-token arrays with PLACEHOLDER_TOKEN_ID (-1, see
 # ``SamplerOutput.sampled_token_ids``) and gives a candidate that does not
 # exist a -inf logprob. The constants are mirrored here rather than imported
@@ -108,46 +87,6 @@ def _pad_logprob_columns(array: np.ndarray, width: int, fill: int | float) -> np
     if missing <= 0:
         return array
     return np.pad(array, ((0, 0), (0, missing)), mode="constant", constant_values=fill)
-
-
-def _resolve_collect_stats(
-    collect_stats: bool | None,
-    log_stats: bool | None,
-    *,
-    owner: str,
-    default: bool | None = None,
-) -> bool:
-    """Resolve upstream's ``collect_stats`` against Omni's legacy ``log_stats``.
-
-    vLLM 0.35 renamed the stats flag from ``log_stats`` to ``collect_stats`` on
-    both ``OutputProcessor`` and the EngineCore clients. Omni's own callers
-    (stage runtime, tests) still pass ``log_stats``, so it stays accepted as a
-    keyword alias everywhere.
-
-    Precedence is the same in every Omni constructor: an explicit
-    ``collect_stats`` (upstream's name) wins, ``log_stats`` is used when only it
-    was given, and two explicit values that disagree are a caller bug and raise
-    instead of silently dropping one. ``default`` is the value for "neither was
-    given"; ``None`` makes the flag required, matching upstream
-    ``OutputProcessor``, which takes it as a required keyword.
-
-    NOTE: ``vllm_omni.engine.stage_engine_core_client`` keeps a byte-identical
-    copy of this helper so the client package is not imported from the outputs
-    package (and vice versa). ``tests/engine/test_rc_stats_packed.py`` locks the
-    two copies to the same truth table; change both together.
-    """
-    if collect_stats is not None and log_stats is not None and bool(collect_stats) != bool(log_stats):
-        raise ValueError(
-            f"{owner} got conflicting stats flags: collect_stats={collect_stats!r} "
-            f"and log_stats={log_stats!r} are two names for one flag."
-        )
-    if collect_stats is not None:
-        return bool(collect_stats)
-    if log_stats is not None:
-        return bool(log_stats)
-    if default is None:
-        raise TypeError(f"{owner} requires collect_stats (upstream name) or log_stats (omni alias)")
-    return default
 
 
 _TPOT_ELAPSED_MS = "_tpot_elapsed_ms"
@@ -1125,6 +1064,8 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             if isinstance(req_state, OmniRequestState):
                 mm_type = getattr(eco, "output_type", None) or default_mm_type
 
+                if getattr(eco, "skip_generation", False) is True:
+                    req_state.mm_accumulated.metadata["skip_generation"] = True
                 mm_output = getattr(eco, "multimodal_output", None)
                 if mm_output is not None:
                     req_state.add_multimodal_tensor(mm_output, mm_type)

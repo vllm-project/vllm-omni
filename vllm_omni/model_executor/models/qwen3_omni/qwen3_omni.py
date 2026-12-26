@@ -144,7 +144,7 @@ TALKER_CODEC_THINK_EOS_ID = 4205  # Think mode end
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 logger = init_logger(__name__)
@@ -239,7 +239,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def create_omni_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> OmniModelState:
-        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+        from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
         if current_omni_platform.is_npu() and self.model_stage in ("thinker", "talker"):
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
@@ -309,6 +309,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         if self.model_stage == "thinker":
             spec_config = vllm_config.speculative_config
             if spec_config is not None:
+                duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
                 if spec_config.method in ("eagle3", "extract_hidden_states"):
                     raise ValueError("Qwen3-Omni auxiliary hidden-state speculation only supports DFlash")
                 if self.is_staged_run and getattr(vllm_config.model_config, "async_chunk", False):
@@ -319,19 +320,21 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "Qwen3-Omni async_chunk speech supports only DFlash and ngram_gpu speculation, "
                             f"got method={spec_config.method!r}; disable async_chunk or use a supported method"
                         )
-                    if (
-                        spec_config.method == "ngram_gpu"
-                        and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
-                    ):
+                    if spec_config.method == "ngram_gpu" and duplex:
                         raise ValueError(
                             "Qwen3-Omni ngram_gpu with async_chunk does not support session_mode=duplex; "
                             "use session_mode=turn or disable speculation"
                         )
                 if spec_config.method == "dflash":
-                    if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
+                    self.early_duplex_sample = duplex
+                    if duplex and not (
+                        self.is_staged_run
+                        and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+                        and getattr(vllm_config.model_config, "async_chunk", False)
+                        and not vllm_config.scheduler_config.async_scheduling
+                    ):
                         raise ValueError(
-                            "Qwen3-Omni DFlash does not support session_mode=duplex; "
-                            "use session_mode=turn or disable DFlash"
+                            "Qwen3-Omni DFlash duplex requires staged MRv2 with synchronous async-chunk scheduling"
                         )
                     if vllm_config.parallel_config.pipeline_parallel_size > 1:
                         raise ValueError(
@@ -344,11 +347,6 @@ class Qwen3OmniMoeForConditionalGeneration(
                         raise ValueError("Qwen3-Omni DFlash requires non-empty dflash_config.target_layer_ids")
             self.use_async_omni_output = True
             self.supports_speculative_payload = True
-            # MRv2: the Talker's prompt ends with the first generated token's
-            # embedding; publishing it with the prefill output lets the first
-            # Thinker->Talker chunk leave one decode step earlier.
-            # Speculative sampling can change the token width between steps.
-            # Keep the existing capture-stream handoff for the entire request.
             self.publishes_sampled_embeddings = self.is_staged_run and vllm_config.speculative_config is None
             # MRv2: every Thinker output row is on the token axis before
             # sampling, so prefix-cache hits can be merged from cached rows.
@@ -475,7 +473,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 ("hidden_states", "trailing_text"),
                 ("embed", "tts_pad_projected"),
                 # talker MTP codec codes must stay on GPU to avoid a per-step D2H
-                # sync stall; build_mm_cpu handles the eventual D2H at payload time.
+                # sync stall; async output copies handle the eventual D2H at payload time.
                 ("codes", "audio"),
                 # The growing thinker-embed cache is read and extended every
                 # decode step; on CPU it cost a blocking D2H per request per step.
@@ -753,6 +751,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             prompt_lens=prompt_lens,
             vocab_size=vocab_size,
             consumed_input_span=consumed_input_span,
+            early_sample=getattr(self, "early_duplex_sample", False),
             embed_input_ids=lambda input_ids: self.thinker.embed_input_ids(input_ids=input_ids),
         )
 
@@ -806,7 +805,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         generate_audio: bool = True,
         voice_type: str = DEFAULT_SPEAKER,
         codec: torch.Tensor | None = None,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         runtime_additional_information: list[dict[str, Any]] | None = None,
         **kwargs: object,
@@ -2008,7 +2007,7 @@ class Qwen3OmniMoeForConditionalGeneration(
 
     # ==================== Logits and Sampling ====================
 
-    def _warn_talker_sampling_temperature(self, sampling_metadata: Any):
+    def _warn_talker_sampling_temperature(self, sampling_metadata: object):
         warning_parts = []
         if sampling_metadata.temperature is None:
             warning_parts.append(
@@ -2034,7 +2033,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any = None,
+        sampling_metadata: object = None,
     ) -> torch.Tensor | None:
         """Compute logits from hidden states."""
         # Handle OmniOutput type
@@ -2063,7 +2062,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: Any,
+        sampling_metadata: object,
     ) -> SamplerOutput | None:
         """Sample from logits."""
         return self.model.sample(logits, sampling_metadata)

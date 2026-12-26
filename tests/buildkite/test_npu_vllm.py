@@ -8,7 +8,8 @@ import pytest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-SCRIPT = Path(__file__).resolve().parents[2] / "docker/check_npu_vllm.py"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "docker/check_npu_vllm.py"
 check_planner = runpy.run_path(str(SCRIPT))["check_planner"]
 
 
@@ -18,10 +19,12 @@ def test_npu_planner_matches_checkout(tmp_path: Path, name: str):
     omni.write_text(f"from vllm.v1.core.kv_cache_planning import {name} as plan")
     planner = tmp_path / "kv_cache_planning.py"
     planner.write_text(f"def {name}(): pass")
-    check_planner(omni, planner, "0.36.0rc1+empty", "0.36.0rc1")
+    check_planner(omni, planner, "0.36.0+empty", "0.36.0")
     check_planner(omni, planner, "0.35.0+empty", "0.35")
     with pytest.raises(SystemExit, match="expected vLLM"):
-        check_planner(omni, planner, "0.36.0rc0+empty", "0.36.0rc1")
+        check_planner(omni, planner, "0.36.0rc0+empty", "0.36.0")
+    with pytest.raises(SystemExit, match="expected vLLM"):
+        check_planner(omni, planner, "0.36.0rc1+empty", "0.36.0")
 
 
 def test_npu_rejects_old_planner_even_without_version_override(tmp_path: Path):
@@ -31,3 +34,10 @@ def test_npu_rejects_old_planner_even_without_version_override(tmp_path: Path):
     planner.write_text("def get_kv_cache_configs(): pass")
     with pytest.raises(SystemExit, match="lacks plan_kv_cache"):
         check_planner(omni, planner, "0.35.0+empty", "")
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile.npu", "Dockerfile.npu.ci"])
+def test_npu_base_matches_expected_vllm_version(dockerfile: str):
+    lines = (ROOT / "docker" / dockerfile).read_text().splitlines()
+    assert "ARG VLLM_ASCEND_VERSION=v0.36.0" in lines
+    assert "ARG NPU_EXPECTED_VLLM_VERSION=0.36.0" in lines

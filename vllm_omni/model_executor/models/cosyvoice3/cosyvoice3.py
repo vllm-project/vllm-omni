@@ -844,10 +844,6 @@ class CosyVoice3Model(
     requires_raw_input_tokens = True
     supports_embed_input_ids_query_start_loc = True
     supports_prefill_token_mask = True
-    prefer_model_sampler = True
-    model_sampler_wants_sampling_params = True
-    model_sampler_can_defer_rng = True
-    supports_sampled_token_ids_cpu_override = True
     _sampling_eps = 1e-5
 
     @property
@@ -1034,7 +1030,7 @@ class CosyVoice3Model(
 
     def _cosyvoice3_ras_enabled(
         self,
-        sampling_metadata: Any,
+        sampling_metadata: object,
         per_req_sampling_params: Sequence[SamplingParams] | None = None,
     ) -> bool:
         if self.model_stage != "cosyvoice3_talker":
@@ -1061,7 +1057,7 @@ class CosyVoice3Model(
     def _ras_sample_batch(
         self,
         logits: torch.Tensor,
-        sampling_metadata: Any,
+        sampling_metadata: object,
         *,
         default_top_p: float,
         default_top_k: int,

@@ -75,24 +75,20 @@ We are keeping [issue #886](https://github.com/vllm-project/vllm-omni/issues/886
 # --8<-- [start:installation-main]
 
 To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
-`v0.36.0rc0` base image for your hardware:
+`v0.36.0` base image for your hardware:
 
 | Hardware | Base image |
 | - | - |
-| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0` |
-| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a3` |
-| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a5` |
-| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-310p` |
-
-The installer upgrades vLLM to `0.36.0rc1` and updates three version checks in the
-installed Ascend plugin so RC1 uses the same KV cache and RoPE APIs as RC0.
+| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0` |
+| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a3` |
+| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a5` |
+| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0-310p` |
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
 cd /vllm-workspace
 git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
-bash docker/install_npu_vllm.sh
 VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation \
     --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -221,11 +217,9 @@ git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 ```
 
-Both NPU Dockerfiles retain the published vLLM-Ascend `v0.36.0rc0` base for
-its device plugin, CANN and PyTorch. They install vLLM `0.36.0rc1` from the
-[RC1 source commit](https://github.com/vllm-project/vllm/commit/89a179d9749db0b58f34f7e2fc4e230d5a7051de)
-after checking the archive SHA-256. The build verifies the imported runtime,
-package metadata and KV planning API after installing the Omni dependencies.
+Both NPU Dockerfiles use vLLM `0.36.0` and the Ascend plugin included in the
+`v0.36.0` base image. After installing the Omni dependencies, the build verifies
+the imported vLLM version, package metadata and KV planning API.
 Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
 to select another Ascend base.
 

@@ -935,7 +935,6 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
     supports_multimodal = True
     requires_raw_input_tokens = True
     preprocess_keeps_mm_inputs = True
-    prefer_model_sampler = True
     _sampling_eps = 1e-5
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -1266,7 +1265,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(
-        self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: Any = None
+        self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: object = None
     ) -> torch.Tensor | None:
         if self.model_stage == "glm_tts_dit":
             return self._dit_gen.compute_logits(hidden_states, sampling_metadata)
@@ -1280,7 +1279,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
 
         return logits
 
-    def _glm_tts_ras_enabled(self, sampling_metadata: Any) -> bool:
+    def _glm_tts_ras_enabled(self, sampling_metadata: object) -> bool:
         if self.model_stage != "glm_tts":
             return False
         if sampling_metadata.max_num_logprobs is not None:

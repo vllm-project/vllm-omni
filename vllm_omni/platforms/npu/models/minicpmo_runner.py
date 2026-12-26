@@ -22,7 +22,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

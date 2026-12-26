@@ -111,7 +111,6 @@ def _scheduler(
     scheduler.num_spec_tokens = 3 if speculative else 0
     scheduler.num_sampled_tokens_per_step = 1
     scheduler.perf_metrics = None
-    scheduler.chunk_transfer_adapter = None
     scheduler.aux_output_connector = None
     scheduler._new_prompt_len_snapshot = {}
     scheduler._hold_payloadless_outputs = False

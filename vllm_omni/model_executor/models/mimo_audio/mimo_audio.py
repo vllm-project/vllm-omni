@@ -742,7 +742,7 @@ class MiMoAudioForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,
@@ -882,7 +882,7 @@ class MiMoAudioForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         # logits = self.logits_processor(self.lm_head, hidden_states,
         #                                sampling_metadata)

@@ -76,8 +76,8 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 from vllm_omni.utils.seeded_exponential import fill_exponential_rows, fill_exponential_steps
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 

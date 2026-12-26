@@ -36,6 +36,7 @@ from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.errors import OmniClientError
+from vllm_omni.utils.vllm_compat import resolve_collect_stats as _resolve_collect_stats
 
 if TYPE_CHECKING:
     from vllm.renderers import BaseRenderer
@@ -84,45 +85,6 @@ def _default_process_engine_inputs(
         )
         for so in source_outputs
     ]
-
-
-def _resolve_collect_stats(
-    collect_stats: bool | None,
-    log_stats: bool | None,
-    *,
-    owner: str,
-    default: bool | None = None,
-) -> bool:
-    """Resolve upstream's ``collect_stats`` against Omni's legacy ``log_stats``.
-
-    vLLM 0.35 renamed the stats flag from ``log_stats`` to ``collect_stats`` on
-    both ``OutputProcessor`` and the EngineCore clients. Omni's own callers
-    (stage runtime, tests) still pass ``log_stats``, so it stays accepted as a
-    keyword alias everywhere.
-
-    Precedence is the same in every Omni constructor: an explicit
-    ``collect_stats`` (upstream's name) wins, ``log_stats`` is used when only it
-    was given, and two explicit values that disagree are a caller bug and raise
-    instead of silently dropping one. ``default`` is the value for "neither was
-    given"; ``None`` makes the flag required.
-
-    NOTE: ``vllm_omni.outputs.output_processor`` keeps a byte-identical copy of
-    this helper so the outputs package is not imported from the engine package
-    (and vice versa). ``tests/engine/test_rc_stats_packed.py`` locks the two
-    copies to the same truth table; change both together.
-    """
-    if collect_stats is not None and log_stats is not None and bool(collect_stats) != bool(log_stats):
-        raise ValueError(
-            f"{owner} got conflicting stats flags: collect_stats={collect_stats!r} "
-            f"and log_stats={log_stats!r} are two names for one flag."
-        )
-    if collect_stats is not None:
-        return bool(collect_stats)
-    if log_stats is not None:
-        return bool(log_stats)
-    if default is None:
-        raise TypeError(f"{owner} requires collect_stats (upstream name) or log_stats (omni alias)")
-    return default
 
 
 class StageEngineCoreClientBase(_StageClientBase):

@@ -52,7 +52,6 @@ def _make_update_sched(scheduler_cls) -> MagicMock:
     sched.grammar_compile_error_reqs = {}
     sched.requests = {}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = None
     sched.defer_block_free = True
     sched.defer_async_loads = False
     sched.processed_step_seq = 0
@@ -172,7 +171,6 @@ def _make_fast_path_sched(*, defer_block_free: bool) -> tuple[MagicMock, Request
     sched.kv_holding_waiting = []
     sched.deferred_waiting = set()
     sched.policy = SchedulingPolicy.FCFS
-    sched.chunk_transfer_adapter = None
     sched.scheduler_config = MagicMock(enable_chunked_prefill=True)
     sched.num_lookahead_tokens = 0
     sched.collect_stats = False

@@ -6,7 +6,6 @@ from __future__ import annotations
 import glob
 import os
 from collections.abc import Iterable
-from typing import Any
 
 import numpy as np
 import torch
@@ -270,7 +269,7 @@ class Qwen2_5OmniForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,

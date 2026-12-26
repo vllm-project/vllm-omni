@@ -36,8 +36,8 @@ from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_local_depth impo
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.worker.first_audio_sender import supports_in_process_first_audio
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
-from vllm_omni.worker_v2.first_audio_sender import supports_in_process_first_audio
 
 logger = init_logger(__name__)
 
@@ -239,7 +239,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Return text-head logits with delay-pattern constraints applied.
 
@@ -910,7 +910,7 @@ class MossTTSRealtimeTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 
@@ -1445,7 +1445,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: Any | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 

@@ -144,8 +144,6 @@ def _remap_audio8_tts_weights(
 class Audio8TTSSlowARForConditionalGeneration(nn.Module):
     """Stage 0: text -> semantic tokens + residual codec codes."""
 
-    prefer_model_sampler = True
-
     # Flipped by OmniModelState when current-step MTP is active. Kept for that
     # runtime flag only: make_omni_output always publishes the retained
     # codes.audio/codec_frame_valid rows that post_sample fills.

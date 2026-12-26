@@ -28,7 +28,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderGraph,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.warmup import is_warmup_request
 
 
 class BreezeSampling(TypedDict):
@@ -262,7 +262,7 @@ class BreezeForConditionalGeneration(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(None, positions, intermediate_tensors, inputs_embeds)
 
-    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: Any | None = None) -> torch.Tensor:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: object | None = None) -> torch.Tensor:
         logits = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), -torch.inf)
         if self._next_tokens is None:
             logits[:, 0] = 0
