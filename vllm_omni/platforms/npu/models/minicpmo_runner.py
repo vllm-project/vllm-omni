@@ -264,16 +264,17 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             finally:
                 self._capture_thinker_prefills = False
             torch.npu.synchronize()
+            delta = free - torch.npu.mem_get_info()[0]
             logger.info(
                 "Thinker prefill: %d shapes qualified in %.3f s, free memory delta %.1f MiB",
                 len(getattr(self, "_exact_prefill_passed", ())),
                 time.perf_counter() - start,
-                (free - torch.npu.mem_get_info()[0]) / 2**20,
+                delta / 2**20,
             )
-        return result
+        return result + max(delta, 0)
 
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
-        if input_batch.is_dummy and getattr(self, "_capture_thinker_prefills", False):
+        if getattr(self, "_capture_thinker_prefills", False) and input_batch.is_dummy:
             from vllm_omni.platforms.npu.worker.prefill_graph import capture_thinker_prefills
 
             self._capture_thinker_prefills = False

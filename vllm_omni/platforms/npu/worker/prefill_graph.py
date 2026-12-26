@@ -262,6 +262,14 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     return _replay(runner, model_inputs, metadata, size, thinker, bucket)
 
 
+def _disable_thinker_prefills(runner):
+    runner._exact_prefill_disabled = True
+    graphs = getattr(runner, "_exact_prefill_graphs", None)
+    if graphs is not None:
+        graphs.clear()
+    getattr(runner, "_exact_prefill_passed", set()).clear()
+
+
 def _replay(runner, model_inputs, metadata, size, thinker, bucket):
     context = get_forward_context()
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
@@ -308,7 +316,11 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
                 bucket=bucket,
             )
         else:
-            if thinker and graph.skip_compiled != context.skip_compiled:
+            if thinker and (
+                graph.skip_compiled != context.skip_compiled
+                or graph.input_ids.dtype != input_ids.dtype
+                or graph.positions.dtype != positions.dtype
+            ):
                 return None
             if any(x.attn_mask is not metadata[name].attn_mask for name, x in graph.metadata.items()):
                 return None
@@ -316,7 +328,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         graph.graph.replay()
     except (RuntimeError, ValueError, TypeError, AttributeError):
         if bucket is None:
-            runner._exact_prefill_disabled = True
+            _disable_thinker_prefills(runner)
         else:
             runner._disabled_prefill_buckets.add(bucket)
         logger.exception("[%s-prefill-graph] capture or replay failed", stage)
@@ -359,7 +371,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         runner._exact_prefill_passed.add(size)
     else:
         if bucket is None:
-            runner._exact_prefill_disabled = True
+            _disable_thinker_prefills(runner)
         else:
             runner._disabled_prefill_buckets.add(bucket)
         logger.warning("[%s-prefill-graph] shadow discrepancy for %d tokens", stage, size)
@@ -452,9 +464,7 @@ def capture_thinker_prefills(runner):
             try:
                 _capture_shape(runner, context, names, template, table, size)
             except (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, IndexError):
-                runner._exact_prefill_disabled = True
-                getattr(runner, "_exact_prefill_graphs", {}).clear()
-                getattr(runner, "_exact_prefill_passed", set()).clear()
+                _disable_thinker_prefills(runner)
                 logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
                 return
             if size not in getattr(runner, "_exact_prefill_passed", ()):
