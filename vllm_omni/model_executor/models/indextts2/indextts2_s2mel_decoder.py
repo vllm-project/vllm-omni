@@ -43,6 +43,17 @@ from .s2mel.modules.flow_matching import build_cfm_unpad_data
 logger = init_logger(__name__)
 
 
+def _prepare_npu_s2mel_runtime() -> None:
+    """Disable NPU internal format for the convolution-heavy S2Mel stage."""
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_npu():
+        return
+
+    torch.npu.config.allow_internal_format = False
+    logger.info("[S2Mel] disabled NPU internal format for the decoder stage")
+
+
 # ---------------------------------------------------------------------------
 # Lazy loaders for external models
 # ---------------------------------------------------------------------------
@@ -193,6 +204,7 @@ class IndexTTS2S2MelDecoder(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        _prepare_npu_s2mel_runtime()
         self.vllm_config = vllm_config
         self.model_path = vllm_config.model_config.model
         self.config: IndexTTS2Config = vllm_config.model_config.hf_config  # type: ignore[assignment]
