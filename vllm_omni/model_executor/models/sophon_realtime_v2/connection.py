@@ -80,7 +80,11 @@ class Deployment:
         # The package root: the talker's parent folder holds prompts/
         root = Path(talker.model).parent
         self.prompts = SophonV2Prompts.load(str(root))
-        self.options = SophonV2Options()
+        # The deployment's own options: duplex_session.model_custom_options in the deploy config
+        session_config = getattr(engine, "duplex_session_config", None) or getattr(
+            getattr(engine, "engine", None), "duplex_session_config", None
+        )
+        self.options = SophonV2Options().with_custom(dict(getattr(session_config, "model_custom_options", None) or {}))
         self.options.voice = self.brain.talker.voice(self.options.voice, self.options.voice)
 
 

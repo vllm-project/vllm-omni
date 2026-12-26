@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from vllm_omni.model_executor.models.sophon_realtime_v2.reply import ReplyOptions
 from vllm_omni.model_executor.models.sophon_realtime_v2.turn import TurnConfig
@@ -56,14 +56,17 @@ class SophonV2Options:
     # 3: the six-option turn question, which adds "only the conditions so far" and "talking to someone else"; needed
     # by side_gate
     turn_question_version: int = 1
-    # The language the turn question is asked in: "auto" follows the conversation; the 27B is more decisive with
-    # "zh" whatever the conversation's language
-    turn_question_language: str = "auto"
+    # The language the turn question is asked in: the 27B is more decisive with "zh" whatever the conversation's
+    # language; "auto" follows the conversation
+    turn_question_language: str = "zh"
     # Seconds of silence at which the turn question is asked, and the P(finished) that takes the turn at each
     turn_checks: list[float] = field(default_factory=lambda: [0.2, 0.35, 0.5, 0.8, 1.3, 2.0])
-    turn_thresholds: list[float] = field(default_factory=lambda: [0.8, 0.7, 0.55, 0.4, 0.3, 0.2])
+    turn_thresholds: list[float] = field(default_factory=lambda: [0.7, 0.6, 0.5, 0.35, 0.25, 0.15])
     # Silence after which the turn is taken whatever the model says
-    fallback: float = 1.4
+    fallback: float = 2.0
+    # After an utterance of 6 s or more the first sound waits this long: a user who goes on (a question in several
+    # sentences) withdraws the reply unheard. A session's engine option long_hold overrides it.
+    long_hold: float = 0.5
     # The user's voice over a playing reply needed to stop it
     barge_ms: float = 450.0
     # The user going on within this long after the turn was taken merges the reply back into the utterance
@@ -80,6 +83,32 @@ class SophonV2Options:
     lead: float = 1.2
     hold_max: float = 3.0
     end_max: float = 8.0
+
+    def with_custom(self, custom: Mapping[str, object]) -> SophonV2Options:
+        """These options with a deployment's own values (duplex_session.model_custom_options in the deploy
+        config): a name that is not an option, or a value of another type, is refused at startup."""
+        values: dict[str, object] = {}
+        for name, value in custom.items():
+            if name not in OPTION_TYPES:
+                raise ValueError(f"sophon_realtime_v2: {name!r} is not an option; known: {sorted(OPTION_TYPES)}")
+            kind = OPTION_TYPES[name]
+            if kind is list:
+                is_valid = isinstance(value, list) and all(
+                    isinstance(item, (int, float)) and not isinstance(item, bool) for item in value
+                )
+                value = [float(item) for item in value] if is_valid else value
+            elif kind is float:
+                is_valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+                value = float(value) if is_valid else value
+            else:
+                is_valid = isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+            if not is_valid:
+                raise ValueError(f"sophon_realtime_v2: option {name!r} needs a {kind.__name__}, got {value!r}")
+            values[name] = value
+        options = replace(self, **values)
+        if len(options.turn_checks) != len(options.turn_thresholds):
+            raise ValueError("sophon_realtime_v2: turn_checks and turn_thresholds need the same length")
+        return options
 
     def turn_config(self) -> TurnConfig:
         return TurnConfig(
@@ -100,3 +129,25 @@ class SophonV2Options:
             hold_max=self.hold_max,
             end_max=self.end_max,
         )
+
+
+# The options a deployment may set, and the type each takes
+OPTION_TYPES: dict[str, type] = {
+    "language": str,
+    "voice": str,
+    "turn_question_version": int,
+    "turn_question_language": str,
+    "turn_checks": list,
+    "turn_thresholds": list,
+    "fallback": float,
+    "long_hold": float,
+    "barge_ms": float,
+    "merge_t": float,
+    "side_gate": bool,
+    "think_budget": int,
+    "tool_thinking": bool,
+    "first_min_words": int,
+    "lead": float,
+    "hold_max": float,
+    "end_max": float,
+}

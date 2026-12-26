@@ -106,7 +106,8 @@ def test_the_model_takes_the_turn_and_the_reply_goes_out_in_order() -> None:
     assert [exchange.assistant for exchange in session.history] == [text]
     # The session's instructions are the speaker's.
     assert brain.conversations[0].instructions.startswith("You are Ada.")
-    assert brain.questions[0] == ("en", "", 1)
+    # The turn question is asked in Chinese by default, whatever the conversation's language.
+    assert brain.questions[0] == ("zh", "", 1)
 
 
 def test_speech_over_a_playing_reply_stops_it() -> None:
@@ -429,7 +430,7 @@ def calls_while_the_user_pauses(call: str) -> tuple[int, int]:
             await stream(session, np.concatenate([voice(0.8), quiet(0.4)]))
         await stream(session, voice(0.8))
         before = len(of(events, "response.function_call_arguments.done"))
-        await stream(session, quiet(2.0))
+        await stream(session, quiet(3.0))
         after = len(of(events, "response.function_call_arguments.done"))
         await session.close()
         return before, after

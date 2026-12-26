@@ -397,7 +397,7 @@ class SophonV2Session:
             # once the say's response has ended, so two responses are never open at once.
             while self.say_response is not None and not self.is_closed:
                 await asyncio.sleep(CALL_QUIET_POLL_S)
-            long_hold = float(self.engine.get("long_hold", 0.0))
+            long_hold = float(self.engine.get("long_hold", self.options.long_hold))
             user_seconds = len(user) / INPUT_SAMPLE_RATE_HZ if user is not None else 0.0
             if long_hold > 0 and not response.is_started and user_seconds >= LONG_UTTERANCE_S:
                 # After a long utterance the first sound waits: if the user goes on, the reply is withdrawn unheard.
