@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ class DMD2PipelineMixin:
                     self.dmd2_config.guidance_scale,
                 )
             sp.guidance_scale = self.dmd2_config.guidance_scale
-            sp.guidance_scale_provided = False
+            sp.guidance_scale_provided = True
 
             if sp.guidance_scale_2 is not None:
                 logger.warning("DMD2: ignoring guidance_scale_2.")
@@ -84,11 +84,4 @@ class DMD2PipelineMixin:
 
     def forward(self, req: DiffusionRequestBatch, **kwargs) -> list[DiffusionOutput]:
         self._sanitize_dmd2_request(req)
-        kwargs.pop("guidance_scale", None)
-        kwargs.pop("num_inference_steps", None)
-        return super().forward(
-            req,
-            guidance_scale=self.dmd2_config.guidance_scale,
-            num_inference_steps=self.dmd2_config.num_inference_steps,
-            **kwargs,
-        )
+        return super().forward(req, **kwargs)
