@@ -359,3 +359,64 @@ def test_mot_rms_norm_boundary(boundary_mode: str, dtype: torch.dtype):
             mot_out = mot_norm(x, text_idx, vae_idx)
 
     _check_and_report(ref, mot_out, f"RMSNorm boundary={boundary_mode} M={M}")
+
+
+# =========================================================================
+#  Test: int32 route indices must not wrap row offsets
+# =========================================================================
+
+
+@pytest.mark.parametrize(
+    "head_norm",
+    [False, True],
+    ids=["layernorm", "qknorm"],
+)
+def test_mot_rms_norm_int32_row_idx_avoids_int32_offset_wrap(head_norm: bool):
+    """int32 route indices with ``row_idx * stride >= 2**31`` must address the right row.
+
+    The kernel widens ``program_id`` to int64 but historically used the loaded
+    ``row_idx`` as-is: an int32 index tensor overflowed ``row_idx * stride`` to
+    a negative offset once it passed 2**31 (issue #13114).
+    """
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    EPS = _EPS
+
+    if head_norm:
+        num_heads, head_dim = 28, 128
+        stride = num_heads * head_dim
+    else:
+        num_heads, head_dim = 1, 128
+        stride = head_dim
+
+    row = 2**31 // stride + 1  # smallest row whose element offset overflows int32
+    num_tokens = row + 2
+
+    needed = 3 * num_tokens * stride * torch.tensor([], dtype=dtype).element_size()
+    free, _ = torch.cuda.mem_get_info()
+    if free < needed:
+        pytest.skip(f"needs ~{needed / 2**30:.1f} GiB free device memory, only {free / 2**30:.1f} GiB available")
+
+    x = torch.randn(num_tokens, num_heads, head_dim, dtype=dtype, device="cuda")
+    x[row] = 3.0  # make the overflowing row's values unmistakable
+    text_idx = torch.arange(0, 2, dtype=torch.int32, device="cuda")
+    vae_idx = torch.arange(2, num_tokens, dtype=torch.int32, device="cuda")
+    W_text = torch.randn(head_dim, dtype=dtype, device="cuda")
+    W_vae = torch.randn(head_dim, dtype=dtype, device="cuda")
+
+    mot_norm = MoTRMSNorm(head_dim, head_norm=head_norm, eps=EPS).cuda()
+    with torch.no_grad():
+        mot_norm.weight.data.copy_(W_text)
+        mot_norm.gen_weight.data.copy_(W_vae)
+        out = mot_norm(x, text_idx, vae_idx).view(num_tokens, num_heads, head_dim)
+
+    def reference(r: int, weight: torch.Tensor) -> torch.Tensor:
+        vals = x[r].float()
+        inv_rms = 1.0 / torch.sqrt((vals * vals).mean(-1, keepdim=True) + EPS)
+        return (vals * inv_rms * weight.float()).to(dtype)
+
+    # non-overflowing text rows: matches reference for both the buggy and fixed
+    # kernel, but keeps the test meaningful when only these rows are touched.
+    torch.testing.assert_close(out[1].float(), reference(1, W_text).float(), atol=2e-2, rtol=2e-2)
+    # the overflowing int32 row: wrong (NaN / garbage) when the offset wraps.
+    torch.testing.assert_close(out[row].float(), reference(row, W_vae).float(), atol=2e-2, rtol=2e-2)
