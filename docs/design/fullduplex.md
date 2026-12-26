@@ -2308,8 +2308,10 @@ MiniCPM-o 4.5 defaults to `temperature=0.7`, `top_k=100` and `top_p=0.8` for
 the Thinker. The 20-token chunk budget is independent of `top_k`. As in
 `StreamDecoder.decode`, the sampler draws over the full vocabulary to check
 for `<|chunk_eos|>`. On a miss it draws again from the filtered distribution.
-Both draws assign random values in vocabulary order using each request's
-generator. A fixed seed can therefore produce different output from earlier
+The second draw divides by the scalar temperature before rounding the
+scaled logits to their original dtype. The top-p probabilities and cumulative
+mass use that dtype, including at a tied cutoff. Both draws assign random
+values in vocabulary order using each request's generator. A fixed seed can therefore produce different output from earlier
 vLLM-Omni versions. End-to-end transcripts can also differ from the reference
 when logits differ or speech synthesis consumes random numbers in the same
 stream as text generation.

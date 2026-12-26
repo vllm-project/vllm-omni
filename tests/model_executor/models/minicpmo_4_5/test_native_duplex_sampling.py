@@ -113,18 +113,20 @@ def _reference(logits, md, states, row_params, payloads=None) -> list[int]:
             out.append(LISTEN)
             continue
         scaled = row_logits / temperature
-        dense = torch.softmax(Model._top_k_top_p_filter(scaled, top_k=int(top_k), top_p=top_p), -1)
+        dense = _reference_probs(scaled, int(top_k), top_p)
         out.append(int(torch.multinomial(dense, 1, generator=generator).item()))
     return out
 
 
-def _expand(logits, candidates) -> torch.Tensor:
-    """The candidates as a dense distribution: the tie slot spread over its lowest-index tied tokens."""
-    probs, ids, kth, ties = candidates
-    dense = torch.zeros(logits.shape, dtype=probs.dtype).scatter_(1, ids[:, :-1], probs[:, :-1])
-    tied = logits == kth
-    kept = tied & (tied.cumsum(dim=-1) <= ties)
-    return dense + kept * (probs[:, -1:] / ties.clamp(min=1))
+def _reference_probs(logits, top_k, top_p):
+    """Sort first, mask the tail, and restore vocabulary order before the final softmax."""
+    values, ids = logits.sort(descending=True, stable=True)
+    if 0 < top_k < logits.shape[-1]:
+        values = values.masked_fill(values < values[:, top_k - 1 : top_k], -torch.inf)
+    if 0 < top_p < 1:
+        remove = values.softmax(-1).cumsum(-1) > top_p
+        values[:, 1:].masked_fill_(remove[:, :-1], -torch.inf)
+    return torch.empty_like(logits).scatter_(1, ids, values).softmax(-1)
 
 
 def _run(model, md, steps) -> tuple[list[list[int]], list[bool]]:
@@ -155,15 +157,23 @@ def test_batched_rows_match_the_row_by_row_reference(seed):
     "device",
     ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
 )
-def test_seeded_listen_speak_transition_matches_stream_decoder(device):
-    """Match a close listen/speak decision after two listens with the checkpoint's vocabulary layout."""
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        pytest.param(((15.0, 7.125), (15.25, 4.1875), (16.875, 16.125)), id="after-two-listens"),
+        pytest.param(((14.125, 15.125),), id="temperature-rounding"),
+        pytest.param(((0.0, 0.97265625),), id="nucleus-rounding"),
+    ],
+)
+def test_seeded_listen_speak_transition_matches_stream_decoder(device, sequence):
+    """Match close BF16 decisions with the checkpoint's vocabulary layout and seed."""
     model, _, md, _ = _setup(0, turns_open=False)
     listen, speak, boundary = 151705, 151706, 151718
     ids = dict(TOKEN_IDS, listen_token_id=listen, speak_token_id=speak, chunk_eos_token_id=boundary)
     md.output_token_ids = [[]]
     md.generators = {0: torch.Generator(device=device).manual_seed(42)}
     reference = torch.Generator(device=device).manual_seed(42)
-    for step, scores in enumerate(((15.0, 7.125), (15.25, 4.1875), (16.875, 16.125))):
+    for step, scores in enumerate(sequence):
         logits = torch.full((1, 151748), -torch.inf, device=device, dtype=torch.bfloat16)
         logits[0, listen], logits[0, speak] = scores
         actual = model._sample_minicpmo45_native_duplex_rows(
@@ -172,8 +182,8 @@ def test_seeded_listen_speak_transition_matches_stream_decoder(device):
         assert torch.multinomial(logits[0].softmax(-1), 1, generator=reference).item() != boundary
         if step:
             logits[0, listen] /= 1.05
-        filtered = Model._top_k_top_p_filter(logits / 0.7, top_k=100, top_p=0.8)
-        expected = torch.multinomial(filtered.softmax(-1), 1, generator=reference).item()
+        probs = _reference_probs(logits / 0.7, top_k=100, top_p=0.8)
+        expected = torch.multinomial(probs, 1, generator=reference).item()
         assert actual == [expected]
         assert torch.equal(md.generators[0].get_state(), reference.get_state())
 
@@ -204,15 +214,16 @@ def _tied_logits(device: str) -> torch.Tensor:
 @pytest.mark.parametrize("top_k", [2, 3, 4, 0])
 def test_candidate_draws_follow_the_dense_distribution(top_k, top_p):
     logits = _tied_logits("cpu")
-    dense = torch.softmax(Model._top_k_top_p_filter(logits, top_k=top_k, top_p=top_p), dim=-1)
-    candidates = Model._duplex_top_k_top_p_candidates(logits, top_k=top_k, top_p=top_p)
-    torch.testing.assert_close(_expand(logits, candidates), dense)
-    generator = torch.Generator().manual_seed(42)
-    reference = torch.Generator().manual_seed(42)
+    model, _, md, _ = _setup(0)
+    rows = list(range(len(logits)))
+    expected = _reference_probs(logits, top_k, top_p)
+    reference = [torch.Generator().manual_seed(100 + row) for row in rows]
     for _ in range(4):
-        noise = torch.empty_like(logits).exponential_(generator=generator)
-        draws = Model._duplex_draw_candidates(logits, candidates, noise)
-        assert torch.equal(draws, torch.multinomial(dense, 1, generator=reference).squeeze(1))
+        draws, _ = model._minicpmo45_duplex_stage2_draws(
+            logits, rows, {row: [] for row in rows}, {}, [(1.0, top_k, top_p)] * len(rows), md
+        )
+        oracle = [torch.multinomial(expected[row], 1, generator=reference[row]) for row in rows]
+        assert torch.equal(draws, torch.cat(oracle))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -223,9 +234,8 @@ def test_tied_nucleus_boundaries_match_the_dense_filter(n, top_p, dtype):
     logits = torch.full((3, n + 8), -30.0)
     logits[0, :n], logits[1, 3 : 3 + n], logits[2, :2], logits[2, 4 : 4 + n] = 20.0, 0.5, 2.0, 1.0
     logits = logits.to(dtype)
-    # The candidates compute in float32; bf16 widens exactly, so ties survive.
-    expected = torch.softmax(Model._top_k_top_p_filter(logits.float(), top_k=3, top_p=top_p), dim=-1)
-    actual = _expand(logits, Model._duplex_top_k_top_p_candidates(logits, top_k=3, top_p=top_p))
+    expected = _reference_probs(logits, 3, top_p)
+    actual = Model._top_k_top_p_filter(logits, top_k=3, top_p=top_p).softmax(-1)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected)
 
@@ -243,10 +253,12 @@ class _NoHostReads(TorchDispatchMode):
 )
 def test_candidate_sampling_reads_nothing_back_to_the_host(device):
     logits = _tied_logits(device)
+    model, _, md, _ = _setup(0)
+    rows = list(range(len(logits)))
+    md.generators = {row: torch.Generator(device=device).manual_seed(100 + row) for row in rows}
+    params = [(0.7, 2, 0.5), (0.9, 4, 1.0), (0.7, 0, 0.8), (0.7, 2, 0.5)]
     with _NoHostReads():
-        for top_k, top_p in [(2, 0.5), (4, 1.0), (0, 0.8)]:
-            candidates = Model._duplex_top_k_top_p_candidates(logits, top_k=top_k, top_p=top_p)
-            Model._duplex_draw_candidates(logits, candidates, torch.empty_like(logits).exponential_())
+        model._minicpmo45_duplex_stage2_draws(logits, rows, {row: [] for row in rows}, {}, params, md)
 
 
 def _character_cap_case(monkeypatch, *, deferred, all_greedy=True):

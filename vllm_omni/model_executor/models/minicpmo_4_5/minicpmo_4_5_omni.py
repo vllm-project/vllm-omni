@@ -1812,24 +1812,22 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         drawn = [local_idx for local_idx in range(len(rows)) if samples[local_idx] is None]
         if drawn:
             noise = torch.empty_like(stage2_logits)
-            groups: dict[tuple[int, float], list[int]] = {}
+            groups: dict[tuple[float, int, float], list[int]] = {}
             for local_idx in drawn:
                 generator = generators.get(rows[local_idx])
                 if rewinds is not None:
                     rewinds[local_idx] = _generator_rewind(generator) if generator is not None else (lambda: None)
                 noise[local_idx].exponential_(generator=generator)
-                _temperature, top_k, top_p = row_params[rows[local_idx]]
-                groups.setdefault((int(top_k), float(top_p)), []).append(local_idx)
-            temps = torch.tensor([float(row_params[row_idx][0]) for row_idx in rows], dtype=stage2_logits.dtype)
-            temps = to_device_nonblocking(temps, device).view(-1, 1)
-            for (top_k, top_p), members in groups.items():
-                # Device-side row gathers: a python-list index would stage a
-                # pageable host copy and block the host on queued GPU work.
-                members_t = index_to_device(members, device)
-                group_logits = stage2_logits[members_t] / temps[members_t]
-                candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
-                group_noise = noise if len(members) == len(rows) else noise[members_t]
-                draws = self._duplex_draw_candidates(group_logits, candidates, group_noise)
+                temperature, top_k, top_p = row_params[rows[local_idx]]
+                groups.setdefault((temperature, int(top_k), top_p), []).append(local_idx)
+            for (temperature, top_k, top_p), members in groups.items():
+                if len(members) == len(rows):
+                    group_logits, group_noise = stage2_logits, noise
+                else:
+                    members_t = index_to_device(members, device)
+                    group_logits, group_noise = stage2_logits[members_t], noise[members_t]
+                filtered = self._top_k_top_p_filter(group_logits / temperature, top_k=top_k, top_p=top_p)
+                draws = filtered.softmax(-1).div_(group_noise).argmax(-1)
                 for i, local_idx in enumerate(members):
                     samples[local_idx] = draws[i : i + 1]
         tokens = torch.cat(samples)  # type: ignore[arg-type]
@@ -2503,69 +2501,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             remove.scatter_(dim=-1, index=sorted_indices, src=sorted_remove)
             logits = logits.masked_fill(remove, float("-inf"))
         return logits
-
-    @staticmethod
-    def _duplex_top_k_top_p_candidates(
-        logits: torch.Tensor, *, top_k: int, top_p: float
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``softmax(_top_k_top_p_filter(logits))`` on its support as ``(probs, indices, kth, ties)``, no host read.
-
-        Nucleus order (value descending, index ascending), O(V + k log k). All logits tied at the k-th value
-        stay; their count is data-dependent, so they share the last slot (index -1): the ``ties`` lowest-index
-        ones the nucleus keeps, at one probability each.
-        """
-        vocab = logits.shape[-1]
-        k = int(top_k) if top_k else 0
-        if 0 < k < vocab:
-            values, indices = torch.topk(logits, k, dim=-1)
-            kth = values[..., -1:]
-            values = values.masked_fill(values <= kth, float("-inf"))
-            perm = torch.argsort(indices, dim=-1)
-            values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
-            indices = indices.gather(-1, perm).gather(-1, order)
-            tied = (logits == kth).sum(dim=-1, keepdim=True)
-        else:
-            values, indices = torch.sort(logits, descending=True, dim=-1, stable=True)
-            kth = torch.full_like(values[..., :1], float("-inf"))
-            tied = torch.zeros_like(indices[..., :1])
-        # In float32, as softmax does: exponentials past the largest logit, then one division by their sum.
-        values, kth_value = values.float(), kth.float()
-        top = torch.maximum(values[..., :1], kth_value)
-        weights, tie_weight = (values - top).exp(), torch.where(tied > 0, (kth_value - top).exp(), 0.0)
-        total = weights.sum(dim=-1, keepdim=True) + tied * tie_weight
-        probs, tie_prob = weights / total, tie_weight / total
-        ties = tied
-        if 0.0 < float(top_p) < 1.0:
-            cumulative = probs.cumsum(dim=-1)
-            remove = cumulative > float(top_p)
-            remove[..., 1:] = remove[..., :-1].clone()
-            remove[..., 0] = False
-            probs = probs.masked_fill(remove, 0.0)
-            # Tied token j stays while the mass before it, ``before + j * tie_prob``, is at most top_p (the
-            # first candidate always does); the floor's estimate of the last j is corrected on that mass.
-            before = cumulative[..., -1:]
-            last = ((float(top_p) - before) / tie_prob.clamp(min=torch.finfo(torch.float32).tiny)).floor()
-            last = torch.where(before + (last + 1) * tie_prob <= float(top_p), last + 1, last)
-            last = torch.where(before + last * tie_prob > float(top_p), last - 1, last)
-            kept = torch.where(tie_prob > 0, last + 1, torch.zeros_like(last))
-            ties = torch.minimum(kept.clamp(min=0), tied.float()).long()
-        probs = torch.cat([probs, ties * tie_prob], dim=-1)
-        probs = probs / probs.sum(dim=-1, keepdim=True)
-        return probs, torch.cat([indices, torch.full_like(indices[..., :1], -1)], dim=-1), kth, ties
-
-    @staticmethod
-    def _duplex_draw_candidates(
-        logits: torch.Tensor,
-        candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-        noise: torch.Tensor,
-    ) -> torch.Tensor:
-        """Sample in vocabulary order, including each retained token tied at the cutoff."""
-        probs, indices, kth, ties = candidates
-        dense = torch.zeros_like(logits).scatter_(1, indices[:, :-1], probs[:, :-1].to(logits.dtype))
-        tied = logits == kth
-        kept = tied & (tied.cumsum(dim=-1) <= ties)
-        share = (probs[:, -1:] / ties.clamp(min=1)).to(logits.dtype)
-        return torch.where(kept, share, dense).div_(noise).argmax(-1)
 
     @staticmethod
     def _duplex_boundary_chunk_eos_probs(logits: torch.Tensor, chunk_eos_id: int) -> torch.Tensor:
