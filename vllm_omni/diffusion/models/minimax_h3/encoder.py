@@ -1470,23 +1470,37 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         inputs_embeds: torch.Tensor,
         image_features: torch.Tensor | None = None,
         video_features: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        special_image_mask = input_ids == self.image_token_id
-        special_video_mask = input_ids == self.video_token_id
-        special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-        special_video_mask = special_video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-        if image_features is not None and special_image_mask.sum().item() != image_features.numel():
-            raise ValueError(
-                "Image features and image tokens do not match: "
-                f"tokens: {special_image_mask.sum().item() // inputs_embeds.shape[-1]}, "
-                f"features: {image_features.shape[0]}"
-            )
-        if video_features is not None and special_video_mask.sum().item() != video_features.numel():
-            raise ValueError(
-                "Video features and video tokens do not match: "
-                f"tokens: {special_video_mask.sum().item() // inputs_embeds.shape[-1]}, "
-                f"features: {video_features.shape[0]}"
-            )
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+
+        special_image_mask, special_video_mask = None, None
+        hidden_size = inputs_embeds.shape[-1]
+
+        if image_features is not None:
+            special_image_mask = input_ids == self.image_token_id
+            n_image_tokens = special_image_mask.sum().item()
+
+            if n_image_tokens * hidden_size != image_features.numel():
+                raise ValueError(
+                    "Image features and image tokens do not match: "
+                    f"tokens: {n_image_tokens}, "
+                    f"features: {image_features.shape[0]}"
+                )
+
+            special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+
+        if video_features is not None:
+            special_video_mask = input_ids == self.video_token_id
+            n_video_tokens = special_video_mask.sum().item()
+
+            if n_video_tokens * hidden_size != video_features.numel():
+                raise ValueError(
+                    "Video features and video tokens do not match: "
+                    f"tokens: {n_video_tokens}, "
+                    f"features: {video_features.shape[0]}"
+                )
+
+            special_video_mask = special_video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+
         return special_image_mask, special_video_mask
 
     def _aggregate_deepstack(
