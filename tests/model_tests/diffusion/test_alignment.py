@@ -44,6 +44,7 @@ EXCLUDED_MODELS = [
     "SeedVR2Pipeline",
     "WanDMDPipeline",
     "WanVACEPipeline",
+    "WanAnimate2Pipeline",
     "LTX2TwoStagePipeline",
     "LTX2DistilledOneStagePipeline",
     "LTX2DistilledTwoStagePipeline",
