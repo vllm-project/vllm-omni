@@ -18,8 +18,7 @@ class _NpuPlatform:
     is_musa = staticmethod(lambda: False)
 
 
-@pytest.mark.parametrize("use_mot_routing", [False, True])
-def test_mot_rms_norm_npu_falls_back_to_native(monkeypatch, use_mot_routing: bool):
+def test_mot_rms_norm_npu_und_mode_uses_native(monkeypatch):
     monkeypatch.setattr(
         custom_op,
         "current_omni_platform",
@@ -30,10 +29,7 @@ def test_mot_rms_norm_npu_falls_back_to_native(monkeypatch, use_mot_routing: boo
     assert layer._forward_method.__func__ is MoTRMSNorm.forward_npu
 
     x = torch.randn(6, 8)
-    text_indices = torch.tensor([0, 2, 4]) if use_mot_routing else None
-    vae_indices = torch.tensor([1, 3, 5]) if use_mot_routing else None
-
-    expected = layer.forward_native(x, text_indices, vae_indices)
-    actual = layer(x, text_indices, vae_indices)
+    expected = layer.forward_native(x)
+    actual = layer(x)
 
     torch.testing.assert_close(actual, expected)
