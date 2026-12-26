@@ -827,7 +827,6 @@ source_file_dependencies:
     - .buildkite/amd/scripts/run-qwen3-omni-rocm-nightly.sh
     - tests/e2e/offline_inference/test_qwen3_omni.py
     - tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py
-    - tests/e2e/offline_inference/test_qwen3_omni_autoround_w4a16_expansion.py
     - tests/e2e/offline_inference/test_qwen3_omni_modelopt_nvfp4_w4a4.py
     - tests/e2e/online_serving/test_qwen3_omni.py
     - tests/e2e/online_serving/test_qwen3_omni_expansion.py
@@ -1116,7 +1115,6 @@ source_file_dependencies:
     - *minicpmo_4_5_functional_runtime
     - tests/e2e/offline_inference/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
 
   # Alias the shared list. A bare key name here would be a path prefix.
   omni_minicpmo_4_5_npu_function:
