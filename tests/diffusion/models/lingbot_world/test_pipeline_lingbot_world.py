@@ -3307,6 +3307,55 @@ def test_uint8_frames_match_the_pil_conversion_byte_for_byte() -> None:
     np.testing.assert_array_equal(frames, expected)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+@torch.inference_mode()
+def test_ar_text_projection_with_layerwise_offload(monkeypatch, fail):
+    from tests.diffusion.offloader.helpers import DummyStream, patch_offload_runtime
+    from vllm_omni.diffusion.offloader import layerwise_backend
+
+    patch_offload_runtime(monkeypatch, layerwise_backend.current_omni_platform)
+    pipeline = _pipeline(lingbot_pipeline, od_config=_od_config(enable_layerwise_offload=True))
+    blocks = pipeline.transformer.blocks
+    for block in blocks:
+        block.cross_attn.k = nn.Linear(8, 8)
+        block.cross_attn.v = nn.Linear(8, 8)
+        block.cross_attn.norm_k = nn.LayerNorm(8)
+    embeds = torch.randn(1, 4, 8)
+    expected = list(lingbot_pipeline._project_text_layer_kv(blocks, embeds))
+    hooks = layerwise_backend._install_layerwise_hook_group(
+        blocks, torch.device("cpu"), DummyStream(), pin_memory=False
+    )
+    hooks[0].prefetch_layer(non_blocking=False)
+    first = blocks[0].cross_attn.k.weight.data_ptr()
+    pipeline._ar_diffusion_kv_state = _FakeARState()
+
+    def on_value(module, inputs):
+        assert module.weight.shape == (8, 8)
+        if fail:
+            raise RuntimeError("projection failed")
+
+    blocks[1].cross_attn.v.register_forward_pre_hook(on_value)
+    if fail:
+        with pytest.raises(RuntimeError, match="projection failed"):
+            pipeline._ar_text_caches(embeds, condition_revision="prompt")
+        assert blocks[1].cross_attn.k.weight.numel() == 0
+        fail = False
+
+    caches = pipeline._ar_text_caches(embeds, condition_revision="prompt")
+    for cache, (key, value) in zip(caches, expected, strict=True):
+        torch.testing.assert_close(cache.key, key)
+        torch.testing.assert_close(cache.value, value)
+    assert blocks[0].cross_attn.k.weight.data_ptr() == first
+    assert blocks[1].cross_attn.k.weight.numel() == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(hooks[1], "prefetch_layer", lambda **kwargs: pytest.fail("cache hit restored a block"))
+        pipeline._ar_text_caches(embeds, condition_revision="prompt")
+    for block in blocks:
+        block(embeds)
+    assert blocks[0].cross_attn.k.weight.shape == (8, 8)
+    assert blocks[1].cross_attn.k.weight.numel() == 0
+
+
 @pytest.mark.parametrize("fail", [None, "text", "key", "value"])
 def test_ar_text_projection_activates_offloaded_transformer(monkeypatch, fail):
     from contextlib import contextmanager
