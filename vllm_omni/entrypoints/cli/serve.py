@@ -1137,6 +1137,24 @@ class OmniServeCommand(CLISubcommand):
             help="Enable VAE tiling for memory optimization (useful for mitigating OOM issues).",
         )
         omni_config_group.add_argument(
+            "--vae-tile-auto-batch",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Automatically batch compatible VAE image tiles within the memory budget. "
+                "Requires --vae-use-tiling. Tiling alone keeps native execution."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--vae-tile-graph",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Request graph replay for VAE tiles. Requires --vae-use-tiling. "
+                "Replay one tile at a time unless --vae-tile-auto-batch is also enabled."
+            ),
+        )
+        omni_config_group.add_argument(
             "--vae-stack-tiles",
             action=argparse.BooleanOptionalAction,
             default=None,
@@ -1400,8 +1418,11 @@ class OmniServeCommand(CLISubcommand):
             "'tile' (default) uses patch/tile parallel decode; "
             "'batch' distributes complete images for AutoencoderKL/Flux2 with DP/PP/CFG sizes of 1; "
             "'spatial_shard_height'/'spatial_shard_width' use spatially-sharded decode that splits "
-            "decoder feature maps along height/width and exchanges halo regions. The "
-            "'spatial_shard_*' modes require vae_patch_parallel_size to match the DiT group size. "
+            "decoder feature maps along height/width and exchanges halo regions. "
+            "Wan requires vae_patch_parallel_size to match the DiT group size; a mismatch uses "
+            "its tile-parallel fallback for non-streaming decode above the tile threshold. "
+            "Qwen-Image VAEs (including Ming-Image) require the size to match the VAE executor "
+            "process-group size and raise ValueError on mismatch, without tile fallback. "
             "Equivalent to setting DiffusionParallelConfig.vae_parallel_mode.",
         )
 
@@ -1699,6 +1720,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm.version import __version__ as VLLM_VERSION
 
     from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.distributed.omni_connectors.utils.config import get_stage_connector_role, stage_sends_async_output
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
@@ -1879,14 +1901,18 @@ def run_headless(args: TrackingNamespace) -> None:
         executor.start_worker_monitor(inline=True)
         return
 
-    log_stats = bool(args.log_stats)
-    if args.disable_log_stats:
-        log_stats = False
+    model_config = vllm_config.model_config
+    middle_stage = (
+        getattr(model_config, "async_chunk", False)
+        and not getattr(model_config, "final_output", False)
+        and get_stage_connector_role(model_config) == "receiver"
+        and stage_sends_async_output(model_config)
+    )
 
     launch_headless_llm_replicas(
         vllm_config=vllm_config,
         executor_class=executor_class,
-        log_stats=log_stats,
+        log_stats=not args.disable_log_stats and (args.log_stats or middle_stage),
         omni_master_address=omni_master_address,
         omni_master_port=omni_master_port,
         stage_id=stage_id,

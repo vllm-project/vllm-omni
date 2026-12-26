@@ -82,7 +82,9 @@ class _CompletedSessionClient:
 
 
 class _StatsErrorClient(_CompletedSessionClient):
-    async def get_session_stats(self, *, timeout_s: float = 10.0, event_id: str | None = None) -> dict[str, object]:
+    async def get_session_stats(
+        self, *, timeout_s: float = 10.0, event_id: str | None = None, send_timeout_s: float | None = None
+    ) -> dict[str, object]:
         del timeout_s
         request_id = event_id or "evt_stats"
         self.events.add(
@@ -100,8 +102,12 @@ class _StalledStatsSendClient(_CompletedSessionClient):
         if event.get("type") == "session.stats.get":
             await asyncio.Event().wait()
 
-    async def get_session_stats(self, *, timeout_s: float = 10.0, event_id: str | None = None) -> dict[str, object]:
-        return await RealtimeDuplexClient.get_session_stats(self, timeout_s=timeout_s, event_id=event_id)
+    async def get_session_stats(
+        self, *, timeout_s: float = 10.0, event_id: str | None = None, send_timeout_s: float | None = None
+    ) -> dict[str, object]:
+        return await RealtimeDuplexClient.get_session_stats(
+            self, timeout_s=timeout_s, event_id=event_id, send_timeout_s=send_timeout_s
+        )
 
 
 def _sample() -> DuplexSample:
@@ -273,3 +279,57 @@ async def test_curated_stats_survive_result_json_without_changing_metrics(monkey
 def test_stats_diagnostics_ignore_optional_or_malformed_values(stats) -> None:
     encoded = json.dumps(runner._session_stats_diagnostics(stats), allow_nan=False)
     assert "private" not in encoded
+
+
+async def test_no_extra_stats_query_for_unrecoverable_or_unrequested_work():
+    turn = {"response_ids": ["r1"], "status": "done", "final": False}
+    for wait, truncated in ((False, False), (True, True)):
+        turn["chunks"] = [{"truncated": truncated}]
+        client = SimpleNamespace(get_session_stats=AsyncMock(return_value={"turns": [turn]}))
+        await runner._collect_turn_stats(client, set(), wait_for_work=wait)
+        client.get_session_stats.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        None,
+        [None],
+        [{"response_ids": ["r"], "status": "done", "final": False, "chunks": None}],
+        [{"response_ids": ["r"], "status": "done", "final": False, "chunks": [None]}],
+    ],
+)
+async def test_malformed_stats_keep_completed_sample(monkeypatch, tmp_path, turns):
+    _install_deadlines(monkeypatch)
+    fetch = AsyncMock(return_value={"turns": turns})
+    monkeypatch.setattr(_CompletedSessionClient, "get_session_stats", fetch, raising=False)
+    result, client, _ = await _generate(monkeypatch, tmp_path, _CompletedSessionClient)
+    assert result.error == "" and result.output.exists()
+    assert client.close_calls == 1
+    fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize("finish", [True, False])
+async def test_stats_wait_only_extends_for_valid_pending_audio(finish):
+    pending = {"response_ids": ["r"], "status": "done", "final": False, "chunks": [None, {"truncated": False}]}
+    final = {"turns": [dict(pending, final=True)]}
+    snapshot = {"turns": [None, pending]}
+    fetch = AsyncMock(side_effect=[snapshot, final if finish else TimeoutError()])
+    client = SimpleNamespace(get_session_stats=fetch)
+    reserve = runner._FINAL_CLOSE_TIMEOUT_S + 3 * runner._FORCE_CLOSE_GRACE_S
+    deadline = time.monotonic() + reserve + 10
+    request_ids: set[str] = set()
+    result = await runner._collect_turn_stats(client, request_ids, wait_for_work=True, request_deadline=deadline)
+    assert result == (final if finish else snapshot)
+    assert len(request_ids) == 2
+    first, second = fetch.await_args_list
+    assert first.kwargs["timeout_s"] <= runner._SESSION_STATS_TIMEOUT_S
+    assert runner._SESSION_STATS_TIMEOUT_S < second.kwargs["timeout_s"] <= 10
+
+
+async def test_stats_skip_when_only_close_budget_remains():
+    fetch = AsyncMock()
+    client = SimpleNamespace(get_session_stats=fetch)
+    deadline = time.monotonic() + runner._FINAL_CLOSE_TIMEOUT_S
+    assert await runner._collect_turn_stats(client, set(), wait_for_work=True, request_deadline=deadline) is None
+    fetch.assert_not_awaited()

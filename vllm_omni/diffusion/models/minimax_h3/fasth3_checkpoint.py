@@ -63,8 +63,7 @@ def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: in
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
     device = get_local_device()
     if device.type == "npu" and tile_size in (64, 128):
-        mode, _ = resolve_fasth3_ascend_attention()
-        if mode is not None:
+        if spec.block_sparse is not None or resolve_fasth3_ascend_attention()[0] is not None:
             require_mindie_vsa_attention(validate_signature=True)
         return
     provider = resolve_block_sparse_provider(

@@ -80,6 +80,8 @@ def _collective_worker(rank, rendezvous, backend):
                 return torch.full((1, 96), 2.0), (1, 2, 2)
 
         class AudioCodec:
+            decode_only = False
+
             def encode_waveform(self, waveform, sample_rate):
                 assert rank == 0
                 assert sample_rate == 32000

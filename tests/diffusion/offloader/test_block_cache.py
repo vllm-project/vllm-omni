@@ -183,6 +183,32 @@ def test_actual_allocation_cost_is_used_before_admitting_a_block(monkeypatch):
     assert sum(cache.gpu_sizes[i] for i in cache.gpu) == 1024
 
 
+@pytest.mark.parametrize("measured", [0, -512])
+def test_non_positive_allocation_delta_still_evicts_on_zero_budget(monkeypatch, measured):
+    cache = BlockCache([128] * 4, torch.device("cpu"))
+    monkeypatch.setattr(cache, "budget", lambda ram, gpu: (0, 1 << 20))
+    usage = iter([1024, 1024 + measured] * 4)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: next(usage))
+    cache.begin_step(1, 3)
+    assert cache.gpu.keys() == {0, 1, 2, 3}
+    assert all(cache.gpu_sizes[i] == 128 for i in cache.gpu)
+    cache.ready.update(cache.gpu)
+
+    monkeypatch.setattr(cache, "budget", lambda ram, gpu: (0, 0))
+    cache.begin_step(2, 1)
+    assert not cache.gpu and not cache.ready
+
+
+def test_short_positive_allocation_delta_uses_the_logical_block_size(monkeypatch):
+    cache = BlockCache([1024], torch.device("cpu"))
+    monkeypatch.setattr(cache, "budget", lambda ram, gpu: (0, 1 << 20))
+    usage = iter([4096, 4608])
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: next(usage))
+    cache.begin_step(1, 2)
+    assert cache.gpu_sizes[0] == 1024
+    assert cache.gpu.keys() == {0}
+
+
 @pytest.mark.parametrize(
     "ram_budget, allocation, expected",
     [(8, 4, {1, 2}), (10, 4, {1}), (14, 4, set()), (8, 8, {2})],
