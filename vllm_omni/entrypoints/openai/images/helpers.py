@@ -21,11 +21,16 @@ LONGEVITY:
 See ``images/README.md`` (utils vs helpers, no overlap).
 """
 
+import asyncio
+import functools
 import io
 import json
+import os
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from numbers import Integral
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import pybase64 as base64
@@ -35,6 +40,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
+from vllm_omni.entrypoints.openai.image_api_utils import _lower_worker_thread_priority
 from vllm_omni.entrypoints.openai.media_input import (
     MAX_IMAGE_INPUT_BYTES,
     decode_base64_media,
@@ -47,6 +53,36 @@ from vllm_omni.entrypoints.openai.protocol.images import (
 )
 
 logger = init_logger(__name__)
+
+_T = TypeVar("_T")
+_IMAGE_RESPONSE_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _image_response_executor() -> ThreadPoolExecutor:
+    """Return the dedicated fork-safe executor for image response encoding."""
+    global _IMAGE_RESPONSE_EXECUTOR
+    if _IMAGE_RESPONSE_EXECUTOR is None:
+        _IMAGE_RESPONSE_EXECUTOR = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="image-resp-encode",
+            initializer=_lower_worker_thread_priority,
+        )
+    return _IMAGE_RESPONSE_EXECUTOR
+
+
+def _drop_image_response_executor_after_fork() -> None:
+    global _IMAGE_RESPONSE_EXECUTOR
+    _IMAGE_RESPONSE_EXECUTOR = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_image_response_executor_after_fork)
+
+
+async def _run_image_response_encode(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """Run CPU-bound image response encoding off the asyncio event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_image_response_executor(), functools.partial(fn, *args, **kwargs))
 
 
 def _get_max_edit_input_images(raw_request: Request, engine_client: Any) -> int | None:
