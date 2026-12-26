@@ -919,6 +919,22 @@ def test_sp2_fast_path_rejects_incompatible_deployments(override, error) -> None
         _pipeline(lingbot_pipeline, od_config=config)
 
 
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"worldkv": {}}, "worldkv currently requires single-rank attention"),
+        ({"lingbot_sp_fast_path": True, "lingbot_vae_spatial_sharding": False}, "lingbot_vae_spatial_sharding"),
+        ({"lingbot_sp2_fast_path": True, "lingbot_vae_spatial_sharding": False}, "lingbot_vae_spatial_sharding"),
+    ],
+)
+def test_incompatible_profile_fails_before_loading(options, error):
+    config = _ulysses_config(2)
+    config.model_config.update(options)
+    with pytest.raises(ValueError, match=error):
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert lingbot_pipeline._loader_state.prefetch_calls == []
+
+
 def test_sp2_fast_path_rejects_static_lora() -> None:
     config = _od_config(lora_path="adapter")
     config.model_config["lingbot_sp_fast_path"] = True

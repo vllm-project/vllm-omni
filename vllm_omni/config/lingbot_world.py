@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -49,6 +50,23 @@ def declares_topology(sections: Any) -> bool:
     return False
 
 
+def lingbot_sp_fast_path(model_config: Mapping[str, object], *, default: bool = False) -> bool:
+    """Resolve the legacy SP2 override before the general SP setting."""
+    value = model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", default))
+    if not isinstance(value, bool):
+        raise ValueError("model_config.lingbot_sp_fast_path must be a bool.")
+    return value
+
+
+def parallel_profile_conflict(*, worldkv: bool, multi_rank: bool, sp_fast_path: bool, vae_sharding: bool) -> str | None:
+    """Return the first conflict shared by automatic selection and pipeline startup."""
+    if worldkv and multi_rank:
+        return "worldkv currently requires single-rank attention"
+    if sp_fast_path and not vae_sharding:
+        return "LingBot SP fast path requires lingbot_vae_spatial_sharding=True."
+    return None
+
+
 def rejects_fast_path(
     deploy: DeployConfig,
     platform_overrides: list[dict[str, Any]],
@@ -89,6 +107,15 @@ def rejects_fast_path(
         model = merged(model, cli_model)
 
     if (model.get("ar_diffusion_height", 480), model.get("ar_diffusion_width", 832)) != _PROFILE_SIZE:
+        return True
+    if platform == "cuda" and not lingbot_sp_fast_path(model, default=True):
+        return True
+    if parallel_profile_conflict(
+        worldkv=model.get("worldkv") is not None,
+        multi_rank=True,
+        sp_fast_path=platform == "cuda",
+        vae_sharding=model.get("lingbot_vae_spatial_sharding", True),
+    ):
         return True
     if platform in ("cuda", "rocm") and model.get("lingbot_share_first_block_kv"):
         return True

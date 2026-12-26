@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.config.lingbot_world import lingbot_sp_fast_path
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
@@ -125,7 +126,7 @@ def _require_sp_fast_path_page(od_config: OmniDiffusionConfig, *, block_size: in
     model_config = getattr(od_config, "model_config", None)
     if not isinstance(model_config, dict):
         return
-    if model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False)) is not True:
+    if not lingbot_sp_fast_path(model_config):
         return
     if superpage_tokens == block_size == _SP_FAST_PATH_PAGE:
         return

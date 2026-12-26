@@ -287,6 +287,14 @@ fails or FlashAttention resolves to FA2. An SM90 profile requires FA3 or FA4
 and effective 160-token KV pages at startup. It fails with an explicit error if
 either is incompatible, instead of reducing the page size or changing profile.
 
+WorldKV requires eager, single-rank attention. Setting `model_config.worldkv`
+to a mapping, including `{}`, keeps automatic selection on the single-device
+profile on CUDA, ROCm and Ascend. On CUDA, disabling VAE spatial sharding
+or the SP fast path also prevents automatic SM90 selection. The legacy
+`lingbot_sp2_fast_path` takes precedence over `lingbot_sp_fast_path`.
+An explicitly selected profile keeps its topology. Startup rejects conflicts
+before loading the model components.
+
 The optimized implementation uses Ulysses. It exchanges quantized hidden tokens before
 projecting each rank's QKV heads. The cache manager still owns the original
 BF16 pages and selects the full visible window. The compiled attention operator

@@ -25,6 +25,7 @@ from transformers import AutoTokenizer, UMT5EncoderModel
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.config.lingbot_world import lingbot_sp_fast_path, parallel_profile_conflict
 from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import StreamingDecodeState
@@ -663,9 +664,7 @@ class LingBotWorldCausalDMDPipeline(
         share_first_block = model_config.get("lingbot_share_first_block_kv", False)
         if not isinstance(share_first_block, bool):
             raise ValueError("model_config.lingbot_share_first_block_kv must be a bool.")
-        self._sp2_fast_path = model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False))
-        if not isinstance(self._sp2_fast_path, bool):
-            raise ValueError("model_config.lingbot_sp_fast_path must be a bool.")
+        self._sp2_fast_path = lingbot_sp_fast_path(model_config)
         self.supports_dynamic_lora = not self._sp2_fast_path
         if self._sp2_fast_path and (reuse_last_step_kv or share_first_block):
             raise ValueError("LingBot SP fast path requires clean K/V commits without first-block sharing.")
@@ -680,17 +679,20 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("model_config.lingbot_first_block_kv_cpu_limit_bytes must be a positive integer.")
         self._first_block_kv_cpu_limit_bytes = first_block_limit if share_first_block else 0
         worldkv_value = model_config.get("worldkv")
-        if worldkv_value is not None:
-            if not od_config.enforce_eager or reuse_last_step_kv or share_first_block:
-                raise ValueError("worldkv requires eager clean commits without first-block sharing")
-            # _validate_parallel_config already rejects pipeline, ring, CFG and VAE parallelism.
-            tensor_parallel_size = getattr(parallel_config, "tensor_parallel_size", 1)
-            ulysses_degree = getattr(parallel_config, "ulysses_degree", 1)
-            if tensor_parallel_size != 1 or ulysses_degree != 1:
-                raise ValueError(
-                    "worldkv currently requires single-rank attention, got "
-                    f"tensor_parallel_size={tensor_parallel_size}, ulysses_degree={ulysses_degree}."
-                )
+        vae_sharding = model_config.get("lingbot_vae_spatial_sharding", True)
+        if not isinstance(vae_sharding, bool):
+            raise ValueError("lingbot_vae_spatial_sharding must be a boolean.")
+        if worldkv_value is not None and (not od_config.enforce_eager or reuse_last_step_kv or share_first_block):
+            raise ValueError("worldkv requires eager clean commits without first-block sharing")
+        conflict = parallel_profile_conflict(
+            worldkv=worldkv_value is not None,
+            multi_rank=getattr(parallel_config, "tensor_parallel_size", 1) != 1
+            or getattr(parallel_config, "ulysses_degree", 1) != 1,
+            sp_fast_path=self._sp2_fast_path,
+            vae_sharding=vae_sharding,
+        )
+        if conflict:
+            raise ValueError(conflict)
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
         model = od_config.model
@@ -833,9 +835,6 @@ class LingBotWorldCausalDMDPipeline(
         self._streaming_decode_unsupported = False
         self._vae_shard_split_dim: str | None = None
         self._vae_shard_world_size = 1
-        vae_sharding = model_config.get("lingbot_vae_spatial_sharding", True)
-        if not isinstance(vae_sharding, bool):
-            raise ValueError("lingbot_vae_spatial_sharding must be a boolean.")
         if sequence_parallel_size > 1 and vae_sharding:
             self._install_sharded_vae_decode(sequence_parallel_size)
         fast_path_level = _vae_decode_fast_path(model_config)

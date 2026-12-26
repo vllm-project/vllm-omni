@@ -593,6 +593,42 @@ def test_other_automatic_profiles_keep_baseline_and_user_geometry(tmp_path, monk
 
 
 @pytest.mark.parametrize(
+    ("platform", "profile", "options", "automatic"),
+    [
+        ("cuda", "sm90_sp2", {"worldkv": {}}, False),
+        ("rocm", "bf16_sp2", {"worldkv": {"window_frames": 18}}, False),
+        ("npu", "a2_sp4", {"worldkv": {}}, False),
+        ("cuda", "sm90_sp4", {"lingbot_vae_spatial_sharding": False}, False),
+        ("cuda", "sm90_sp2", {"lingbot_sp2_fast_path": False, "lingbot_sp_fast_path": True}, False),
+        ("cuda", "sm90_sp2", {"lingbot_sp_fast_path": False}, False),
+        ("cuda", "sm90_sp2", {"worldkv": None, "lingbot_vae_spatial_sharding": True}, True),
+        ("rocm", "bf16_sp2", {"lingbot_vae_spatial_sharding": False}, True),
+        ("npu", "a2_sp4", {"lingbot_vae_spatial_sharding": False}, True),
+    ],
+)
+def test_auto_profile_respects_lingbot_model_options(deploy, monkeypatch, platform, profile, options, automatic):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_automatic_profile", lambda _: profile)
+    cli = {"stage_0_model_config": options}
+    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+    degree = int(profile[-1]) if automatic else 1
+    assert stage.devices == ",".join(map(str, range(degree)))
+    if not automatic:
+        assert stage.enforce_eager is True
+        assert stage.engine_extras.get("quantization_config") is None
+
+
+@pytest.mark.parametrize("options", [{"worldkv": {}}, {"lingbot_vae_spatial_sharding": False}])
+def test_explicit_profile_keeps_incompatible_options_for_startup(deploy, options):
+    deploy.stages[0].engine_extras["model_config"].update(options)
+    cli = {"stage_0_lingbot_profile": "sm90_sp2"}
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=cli).stages
+    assert stage.devices == "0,1"
+    assert options.items() <= stage.engine_extras["model_config"].items()
+
+
+@pytest.mark.parametrize(
     ("platform", "profile", "devices"),
     [("cuda", "sm90_sp2", "0,1"), ("rocm", "bf16_sp2", "0,1"), ("npu", "a2_sp4", "0,1,2,3")],
 )
