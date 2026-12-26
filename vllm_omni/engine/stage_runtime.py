@@ -1783,6 +1783,12 @@ class DistStageRuntime(StageRuntime):
             runtime_cfg = getattr(stage_cfg, "runtime_config", getattr(stage_cfg, "runtime", None))
             if runtime_cfg is None:
                 raise ValueError(f"stage {target_stage_id} has no runtime config for --omni-dp-size-local")
+            diffusion_cfg = getattr(stage_cfg, "diffusion_config", None)
+            if local_replicas != 1 and getattr(diffusion_cfg, "low_vram_preset", None) is not None:
+                raise ValueError(
+                    "low_vram_preset requires a single GPU with all parallel degrees set to 1; "
+                    f"got --omni-dp-size-local={local_replicas} for stage {stage_id}"
+                )
             total_replicas = int(
                 runtime_cfg.get("num_replicas", 1)
                 if hasattr(runtime_cfg, "get")
