@@ -99,6 +99,34 @@ def _interval(per_trial: Sequence[float]) -> list[float] | None:
     return [max(0.0, (middle - spread) / (1 + z * z / count)), min(1.0, (middle + spread) / (1 + z * z / count))]
 
 
+def session_overlap(trials: Sequence[Mapping[str, object]], concurrency: int) -> dict[str, object]:
+    """Measure live client streams, excluding connection setup, teardown and gaps between waves."""
+    events = []
+    for trial in trials:
+        times = {
+            r["kind"]: r["at_s"] for r in trial["trace"] if r["kind"] in ("microphone_started", "session_stopping")
+        }
+        if len(times) == 2 and times["session_stopping"] > times["microphone_started"]:
+            events.extend([(times["microphone_started"], 1), (times["session_stopping"], -1)])
+    active = peak = 0
+    busy = full = previous = 0.0
+    for now, delta in sorted(events):
+        if active:
+            busy += now - previous
+        if active == concurrency:
+            full += now - previous
+        active += delta
+        peak = max(peak, active)
+        previous = now
+    return {
+        "measured_sessions": len(events) // 2,
+        "peak_sessions": peak,
+        "active_s": busy,
+        "at_requested_concurrency_s": full,
+        "at_requested_concurrency_fraction": full / busy if busy else None,
+    }
+
+
 def markdown(results: Sequence[Mapping[str, object]]) -> str:
     """One row per path and kind of target. Every latency stands next to its hit count."""
     lines = [
@@ -106,6 +134,11 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
         "| Time to hit, P50 of all targets | Hit latency mean / P50 / P95 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+
+    def label(config):
+        name = config["path"]
+        return f"{name} (C={config['concurrency']})" if config.get("concurrency", 1) > 1 else name
+
     for result in results:
         config, summary = result["config"], result["summary"]
         for kind, row in summary["kinds"].items():
@@ -113,7 +146,7 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
             interval_text = f" ({interval[0]:.0%} to {interval[1]:.0%})" if interval else ""
             p50 = row["time_to_hit_p50_s"]
             lines.append(
-                f"| {config['path']} | {config['follow_up_trigger']} | {kind.replace('_', ' ')} "
+                f"| {label(config)} | {config['follow_up_trigger']} | {kind.replace('_', ' ')} "
                 f"| {row['hits']}/{row['targets']} | {row['first_click_right']:.0%}{interval_text} "
                 f"| {row['clicks_per_target']:.1f} "
                 f"| {f'{p50:.2f} s' if p50 is not None else '> ' + format(config['timeout_s'], 'g') + ' s'} "
@@ -129,7 +162,7 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
         summary, clicks = result["summary"], result["summary"]["clicks"]
         outcomes = ", ".join(f"{name.replace('_', ' ')} {count}" for name, count in clicks["outcomes"].items())
         lines.append(
-            f"| {result['config']['path']} | {clicks['total']} | {outcomes or '-'} | {summary['unusable_actions']} "
+            f"| {label(result['config'])} | {clicks['total']} | {outcomes or '-'} | {summary['unusable_actions']} "
             f"| {summary['reprompts']} | {summary['errors']} | {summary['failed_trials']}/{summary['trials']} "
             f"| {clicks['with_known_frame']} | {_seconds(clicks['frame_age_p50_s'])} |"
         )

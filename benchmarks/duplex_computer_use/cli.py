@@ -13,7 +13,7 @@ from pathlib import Path
 from benchmarks.duplex_computer_use.baselines import BASELINES, simulate
 from benchmarks.duplex_computer_use.episode import Episode
 from benchmarks.duplex_computer_use.paths import PATHS, PathOptions, World
-from benchmarks.duplex_computer_use.report import aggregate, markdown
+from benchmarks.duplex_computer_use.report import aggregate, markdown, session_overlap
 from benchmarks.duplex_computer_use.voice import load_voice
 from vllm_omni.clients.duplex import reference_audio_data_url
 
@@ -40,6 +40,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--url", default="ws://127.0.0.1:8099/v1/realtime")
     run.add_argument("--model", help="served model name; required for a served path")
     run.add_argument("--trials", type=_at_least(1), default=15)
+    run.add_argument(
+        "--concurrency",
+        type=_at_least(1),
+        default=1,
+        help="maximum simultaneous served sessions per wave; --trials is the total across waves",
+    )
     run.add_argument("--warmup", type=_at_least(0), default=1, help="unscored trials first, on screens of their own")
     run.add_argument("--seed", type=int, default=0, help="seed of the first trial; each trial adds one")
     run.add_argument("--timeout-s", type=float, default=10.0, help="time to hit a target before it counts as missed")
@@ -70,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "report":
         print(markdown([json.loads(path.read_text(encoding="utf-8")) for path in args.results]))
         return 0
+    if args.path in BASELINES and args.concurrency != 1:
+        parser.error("concurrency requires a served path")
     if args.path in PATHS and not args.model:
         parser.error("--model is required for a served path")
     if args.path.startswith("sage") and args.ref_audio is None:
@@ -84,13 +92,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[str, object]:
-    """Run the warm-ups and the scored trials of one path, one session at a time, and write every result."""
+    """Run the warm-ups and the scored trials of one path, in separate waves, and write every result."""
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config: dict[str, object] = {
         "path": args.path,
         "seeds": list(range(args.seed, args.seed + args.trials)),
         "warmup_trials": args.warmup if args.path in PATHS else 0,
-        "concurrency": 1,
+        "concurrency": args.concurrency,
         "timeout_s": args.timeout_s,
         "follow_ups": list(_FOLLOW_UPS),
         "notes": dict(note.split("=", 1) for note in args.note),
@@ -126,7 +134,8 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
             "unit_receipts": options.unit_receipts and args.path != "qwen-vad",
             "recordings": recordings,
         }
-        for index in range(-args.warmup, args.trials):
+
+        async def play(index: int) -> dict[str, object]:
             seed = args.seed + index if index >= 0 else _WARMUP_SEED - index
             world = World(Episode(seed, timeout_s=args.timeout_s, follow_ups=_FOLLOW_UPS))
             failure = None
@@ -135,13 +144,25 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
             except Exception as exc:
                 failure = repr(exc)
             trial = _trial(seed, world, failure)
-            name = f"trial-{seed}" if index >= 0 else f"warmup-{index + args.warmup}"
-            _write(args.output_dir / f"{name}.json", trial)
-            hits = sum(target.hit for target in world.episode.opportunities)
-            print(f"{args.path} {name}: {hits} hits, failure: {failure}", flush=True)
-            if index >= 0:
-                trials.append(trial)
+            if args.concurrency > 1 and index >= 0:
+                trial["wave"], trial["slot"] = divmod(index, args.concurrency)
+            return trial
+
+        # Keep warm-ups out of scored waves, and disk writes off the streaming path.
+        for begin, end in [(-args.warmup, 0), (0, args.trials)]:
+            for start in range(begin, end, args.concurrency):
+                indices = range(start, min(start + args.concurrency, end))
+                wave = await asyncio.gather(*(play(i) for i in indices))
+                for index, trial in zip(indices, wave, strict=True):
+                    name = f"trial-{trial['seed']}" if index >= 0 else f"warmup-{index + args.warmup}"
+                    _write(args.output_dir / f"{name}.json", trial)
+                    hits = sum(target["hit"] for target in trial["opportunities"])
+                    print(f"{args.path} {name}: {hits} hits, failure: {trial['failure']}", flush=True)
+                    if index >= 0:
+                        trials.append(trial)
     result = {"config": config, "summary": aggregate(trials, follow_ups=_FOLLOW_UPS)}
+    if args.path in PATHS:
+        result["session_overlap"] = session_overlap(trials, args.concurrency)
     _write(args.output_dir / "result.json", result)
     (args.output_dir / "result.md").write_text(markdown([result]), encoding="utf-8")
     return result

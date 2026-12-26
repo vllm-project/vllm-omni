@@ -597,3 +597,121 @@ def test_the_real_plugins_accept_each_session(path):
     check_input_clock_supported(plugin, config.extra_body)
     assert config.instructions == PATHS[path].instructions
     assert (config.extra_body.get("realtime_turn_detection") is not None) == (path == "qwen-vad")
+
+
+@pytest.mark.parametrize("n", [1, 2, 4, 8])
+def test_concurrent_served_waves(n, tmp_path, monkeypatch):
+    """Each invocation gets a separate world. A failed session cannot cancel its siblings."""
+    active = set()
+    waves = []
+    worlds = []
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+
+    async def run(self, voice):
+        index = len(worlds)
+        worlds.append(self.world)
+        if not active:
+            waves.append([])
+        active.add(index)
+        waves[-1].append(index)
+        self.world.note("microphone_started")
+        try:
+            await asyncio.sleep(0)
+            if index == 1:
+                raise RuntimeError("isolated failure")
+        finally:
+            active.remove(index)
+            self.world.note("session_stopping")
+
+    monkeypatch.setattr(PATHS["native-tools"], "run", run)
+    args = cli._parser().parse_args(
+        [
+            "run",
+            "--path",
+            "native-tools",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--concurrency",
+            str(n),
+            "--trials",
+            str(n + 1),
+            "--warmup",
+            "1",
+            "--seed",
+            "42",
+        ]
+    )
+    result = asyncio.run(cli.run_path(args))
+    assert waves == [[0], list(range(1, n + 1)), [n + 1]]
+    assert len({id(world.episode) for world in worlds}) == n + 2
+    assert result["config"]["seeds"] == list(range(42, 43 + n))
+    assert result["summary"]["failed_trials"] == 1
+    assert result["summary"]["trials"] == n + 1
+    assert result["session_overlap"]["peak_sessions"] == n
+    assert "isolated failure" in json.loads((tmp_path / "trial-42.json").read_text())["failure"]
+    for index in range(1, n + 1):
+        row = json.loads((tmp_path / f"trial-{42 + index}.json").read_text())
+        assert row["failure"] is None
+        if n > 1:
+            assert (row["wave"], row["slot"]) == divmod(index, n)
+
+
+def test_measured_overlap_excludes_connect_failures_and_gaps():
+    def window(start, stop):
+        return {"trace": [{"kind": "microphone_started", "at_s": start}, {"kind": "session_stopping", "at_s": stop}]}
+
+    rows = [window(0, 4), window(2, 5), window(7, 10), window(10, 12), {"trace": []}]
+    assert cli.session_overlap(rows, 2) == {
+        "measured_sessions": 4,
+        "peak_sessions": 2,
+        "active_s": 10,
+        "at_requested_concurrency_s": 2,
+        "at_requested_concurrency_fraction": 0.2,
+    }
+    assert cli.session_overlap([{"trace": []}], 2)["at_requested_concurrency_fraction"] is None
+
+
+@pytest.mark.parametrize(("path", "n"), [("oracle", "2"), ("native-tools", "0"), ("native-tools", "-1")])
+def test_invalid_concurrency(path, n, tmp_path):
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--path", path, "--model", "mock", "--concurrency", n, "--output-dir", str(tmp_path)])
+
+
+def test_concurrent_native_tools_keep_sessions_separate(tmp_path, monkeypatch):
+    servers = []
+
+    async def connect(url):
+        server = _NativeServer(_click_with_tool)
+        servers.append(server)
+        return await server.connect(url)
+
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+    args = cli._parser().parse_args(
+        [
+            "run",
+            "--path",
+            "native-tools",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--concurrency",
+            "2",
+            "--trials",
+            "2",
+            "--warmup",
+            "0",
+        ]
+    )
+    result = asyncio.run(cli.run_path(args, connect=connect))
+    assert len(servers) == 2
+    assert result["session_overlap"]["peak_sessions"] == 2
+    assert result["summary"]["clicks"]["with_known_frame"] == 0
+    assert all(row["misses"] == 0 for row in result["summary"]["kinds"].values())
+    for server in servers:
+        replies = [msg["item"] for msg in server.sent if msg["type"] == "conversation.item.create"]
+        assert len(replies) == 7
+        assert [r["call_id"] for r in replies] == [f"cr{i}" for i in range(1, 8)]

@@ -179,6 +179,7 @@ class DuplexPath:
                 if not self.world.episode.done:
                     raise RuntimeError("the session ended before the task did")
             finally:
+                self.world.note("session_stopping")
                 await self.stop()
                 self._background_error.cancel()
                 for task in (reader, speaker):

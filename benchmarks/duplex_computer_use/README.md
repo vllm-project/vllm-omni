@@ -65,6 +65,31 @@ python -m benchmarks.duplex_computer_use run --path minicpmo --model openbmb/Min
 | `sage-planner` | `sage_interaction.yaml`, plus any vision model with an OpenAI-compatible API | `--ref-audio`, `--planner-url http://127.0.0.1:8100/v1`, `--planner-model` |
 | `qwen-vad` | `qwen3_omni_duplex.yaml` | none; the server needs `vllm-omni[server-vad]` |
 
+### Concurrent sessions
+
+For served paths, `--concurrency` (default 1) launches independent sessions in waves. Each session has its own
+connection, screen, audio cursor and tool calls. `--trials` is the total number of scored sessions, not the number
+per slot. Warm-ups run in separate, unscored waves. Choose a multiple of the concurrency for full waves.
+
+For a server that supports native tools, reuse the same WAV directory across runs:
+
+```bash
+for n in 1 2 4 8; do
+  python -m benchmarks.duplex_computer_use run --path native-tools --model "$MODEL" \
+    --trials 48 --seed 0 --warmup 1 --concurrency "$n" --frame-mode paired \
+    --voice-dir results/voice --output-dir "results/c$n"
+done
+```
+
+Check that recording hashes, seeds and pacing match across runs. At concurrency above one, each scored trial
+records a zero-based wave and slot. A failure counts against that trial and does not cancel its peers.
+The next wave waits for the slowest session, so this measures bursts, not sustained load.
+
+In `result.json`, `session_overlap` measures the interval from microphone start to session stopping on the client.
+It reports the peak and the fraction of active time at the requested concurrency, excluding gaps between waves.
+Sessions that never started streaming still count toward failures but have no measured window. This does not measure
+simultaneous GPU execution. Native tool calls without a confirmed observation keep frame age unknown.
+
 Put several results in one table:
 
 ```bash
