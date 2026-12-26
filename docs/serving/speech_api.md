@@ -716,15 +716,17 @@ the same sampling override validation, precedence, and normalization as REST.
 | `stream_audio` | bool | false | Stream one or more audio chunks for each synthesis request over WebSocket. Requires `response_format="pcm"` or `"wav"`. |
 | `text_input_mode` | `"buffered"` or `"commitment"` | `"buffered"` | Select whole-utterance buffering or M1 semantic-readiness commitment. Commitment requires Qwen3-TTS and explicit `language="Chinese"` or `"English"`. |
 | `model_input_mode` | `"complete"` or `"incremental"` | `"complete"` | Select one complete request per text segment or one incrementally fed request per utterance. Incremental input requires commitment, PCM streaming, and an opted-in model adapter (currently Qwen3-TTS CustomVoice with MRv2). |
-| `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, and Arabic `؟`. `"clause"`: also split on `,;，；،؛`. |
+| `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, Arabic `؟`, and the Urdu full stop `۔`. `"clause"`: also split on `,;，；،؛`. |
 | `seed` | integer | null | Forwarded to the speech engine for this session |
 | `seeded_isolation` | bool | false | Explicit opt-in to scheduler isolation for a seeded session: the request waits for the engine to drain and runs alone, which makes its output byte-reproducible under concurrency but lowers throughput while it runs. Requires a seed. A seed alone keeps normal continuous batching. |
 
-ASCII punctuation only ends a unit when whitespace or `input.done` follows it,
-and decimals (`3.14`), thousands separators (`1,000`), abbreviations (`Dr.`,
-`e.g.`) and initials (`J. R.`) are not treated as boundaries. A punctuation run
-and any closing quote or bracket stay with the unit they close, so `Wait...`
-and `He said "Hello."` are one request each.
+ASCII punctuation and the Urdu full stop `۔` only end a unit when whitespace or
+`input.done` follows them (`۔` also ends a unit when another terminator such as
+`؟` or `…` follows it directly), and decimals (`3.14`), thousands separators
+(`1,000`), abbreviations (`Dr.`, `e.g.`), initials (`J. R.`) and unspaced `۔`
+inside initialisms or numbers (`ایم۔اے`, `3۔5`) are not treated as boundaries.
+A punctuation run and any closing quote or bracket stay with the unit they
+close, so `Wait...` and `He said "Hello."` are one request each.
 
 ```bash
 DELETE /v1/audio/voices/{name}
