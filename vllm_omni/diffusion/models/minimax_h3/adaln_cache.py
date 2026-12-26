@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -67,7 +67,10 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_plan: int | None = None
         self._online_tensor_files: dict[str, str] = {}
         self._online_num_layers: int = 0
-        self._online_plans: dict[tuple[str, Any], dict[str, torch.Tensor]] = {}
+        self._online_plans: dict[tuple[Hashable, tuple[object, ...]], dict[str, torch.Tensor]] = {}
+        self._online_bytes: int = 0
+        self._online_row_bytes: int = 0
+        self._online_transient: tuple[tuple[Hashable, tuple[object, ...]], dict[str, torch.Tensor]] | None = None
 
     def clear(self) -> None:
         super().clear()
@@ -75,6 +78,12 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_signatures.clear()
         self._sidecar_plan = None
         self._online_plans.clear()
+        self._online_bytes = 0
+        self._online_transient = None
+
+    def release_online_transient(self) -> None:
+        """Drop any single-step overflow plan retained outside the persistent budget."""
+        self._online_transient = None
 
     def bind_online_checkpoint(
         self,
@@ -122,11 +131,32 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             if missing_keys := sorted(required - tensor_files.keys()):
                 raise ValueError(f"MiniMax H3 online AdaLN missing native weights under {root}: {missing_keys[:4]}")
 
+        biases_by_file: dict[str, list[str]] = {}
+        for prefix in (
+            *(f"blocks.{i}.adaln_proj.linear" for i in range(num_layers)),
+            "final_layer.adaln_proj.linear",
+        ):
+            bias_name = f"{prefix}.bias"
+            biases_by_file.setdefault(tensor_files[bias_name], []).append(bias_name)
+        row_bytes = 0
+        for file_path, bias_names in biases_by_file.items():
+            with safe_open(file_path, framework="pt", device="cpu") as handle:
+                for bias_name in bias_names:
+                    row_bytes += int(handle.get_slice(bias_name).get_shape()[0]) * torch.bfloat16.itemsize
+
         self._online_tensor_files = tensor_files
         self._online_num_layers = num_layers
+        self._online_row_bytes = row_bytes
 
     def prefill_online_plans(self, embeddings: Mapping[str, torch.Tensor]) -> None:
-        """Stream AdaLN weights one layer at a time from safetensors to build missing GPU plans."""
+        """Stream AdaLN weights layer by layer from safetensors within the cache budget.
+
+        Non-CUDA accelerators open safetensors views on CPU before staging each
+        rank's BF16 shard onto the target device, avoiding indexless rank-0
+        misrouting and unsupported backend device strings. Plans that fit within
+        ``max_bytes`` stay in ``_online_plans``; any overflow builds only the
+        active step into ``_online_transient`` until step change or request exit.
+        """
         if not embeddings or not self.online_checkpoint:
             return
         if not self._online_tensor_files:
@@ -134,9 +164,39 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
 
         device = next(iter(embeddings.values())).device
         num_key = self._numerical_settings(device.type)
-        missing = [(d, e) for d, e in embeddings.items() if (d, num_key) not in self._online_plans]
+        transient_key = self._online_transient[0] if self._online_transient is not None else None
+        missing = [
+            (d, e)
+            for d, e in embeddings.items()
+            if (d, num_key) not in self._online_plans and (d, num_key) != transient_key
+        ]
         if not missing:
             return
+
+        if self._online_row_bytes > 0:
+            remaining_bytes = max(0, self.max_bytes - self._online_bytes)
+            fitting: list[tuple[str, torch.Tensor]] = []
+            for digest, emb in missing:
+                if emb.requires_grad:
+                    continue
+                req_bytes = int(emb.shape[0]) * self._online_row_bytes
+                if req_bytes <= remaining_bytes:
+                    fitting.append((digest, emb))
+                    remaining_bytes -= req_bytes
+            first_digest = next(iter(embeddings))
+            first_key = (first_digest, num_key)
+            first_ready = (
+                first_key in self._online_plans
+                or first_key == transient_key
+                or any(d == first_digest for d, _ in fitting)
+            )
+            if fitting:
+                missing = fitting
+            elif not first_ready:
+                self._online_transient = None
+                missing = [(first_digest, embeddings[first_digest])]
+            else:
+                return
 
         from vllm.distributed import (
             get_tensor_model_parallel_rank,
@@ -157,7 +217,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         open_device = (
             f"cuda:{device.index if device.index is not None else torch.accelerator.current_device_index()}"
             if device.type == "cuda"
-            else str(device)
+            else "cpu"
         )
         check_request_cancellation()
         with guard():
@@ -200,16 +260,34 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
                 for digest, out in local_outputs:
                     built[digest][prefix] = tensor_model_parallel_all_gather(out) if tp_size > 1 else out
 
+        first_digest = next(iter(embeddings))
         for digest, plan_tensors in built.items():
-            self._online_plans[(digest, num_key)] = plan_tensors
+            plan_bytes = sum(t.numel() * t.element_size() for t in plan_tensors.values())
+            rows = int(embeddings[digest].shape[0])
+            if rows > 0 and self._online_row_bytes == 0:
+                self._online_row_bytes = plan_bytes // rows
+            cache_key = (digest, num_key)
+            if not embeddings[digest].requires_grad and self._online_bytes + plan_bytes <= self.max_bytes:
+                self._online_plans[cache_key] = plan_tensors
+                self._online_bytes += plan_bytes
+            elif len(built) == 1 or digest == first_digest:
+                self._online_transient = (cache_key, plan_tensors)
 
     def lookup_online(self, name: str, t_emb: torch.Tensor) -> torch.Tensor:
+        """Return one cached or single-step transient online AdaLN projection tensor."""
         digest = self._key if self._key is not None else tensor_digest(t_emb)
         num_key = self._numerical_settings(t_emb.device.type)
-        plan = self._online_plans.get((digest, num_key))
+        cache_key = (digest, num_key)
+        plan = self._online_plans.get(cache_key)
+        if plan is None and self._online_transient is not None and self._online_transient[0] == cache_key:
+            plan = self._online_transient[1]
         if plan is None:
             self.prefill_online_plans({digest: t_emb})
-            plan = self._online_plans[(digest, num_key)]
+            plan = self._online_plans.get(cache_key)
+            if plan is None and self._online_transient is not None and self._online_transient[0] == cache_key:
+                plan = self._online_transient[1]
+            if plan is None:
+                raise RuntimeError(f"MiniMax H3 online AdaLN plan missing after prefill for digest {digest!r}")
         return plan[name]
 
     def seed(self, sidecar: MiniMaxH3AdalnCache, modules: Mapping[str, nn.Module]) -> None:
@@ -231,6 +309,8 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         # this boundary also preserves reuse under full-model compilation.
         self._sidecar_plan = None
         super().prepare(embedding, key=key, digest=digest)
+        if self._online_transient is not None and self._online_transient[0][0] != self._key:
+            self._online_transient = None
         if self._key is None or self.sidecar is None:
             return
         if math_identity(embedding.device) != self.sidecar.manifest["math"]:
