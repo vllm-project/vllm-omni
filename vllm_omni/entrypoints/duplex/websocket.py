@@ -30,11 +30,19 @@ async def receive_text_with_timeout(websocket: WebSocket | WebSocketTransport, t
     return await timed_receive(websocket, None if timeout_s is None or timeout_s <= 0 else timeout_s)
 
 
+def _encode_attachment_payload(payload: object) -> str:
+    encoded_text = getattr(payload, "encoded_text", None)
+    if isinstance(encoded_text, str):
+        # Already encoded by the event journal with compact UTF-8 JSON.
+        return encoded_text
+    return json_dumps_text(payload)
+
+
 def attachment_callbacks(transport: WebSocketTransport) -> tuple[SendJson, CloseFn]:
     """Bind the attachment to the same connection as its control replies."""
 
     async def attachment_send(payload: dict[str, object]) -> None:
-        await transport.send_json(payload, encode_text=json_dumps_text)
+        await transport.send_json(payload, encode_text=_encode_attachment_payload)
 
     async def attachment_close(reason: str) -> None:
         with suppress(Exception):
