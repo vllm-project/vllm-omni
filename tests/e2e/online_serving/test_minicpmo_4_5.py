@@ -3,8 +3,9 @@
 
 """E2E online tests for MiniCPM-o 4.5 multimodal input and audio/text output.
 
-Exercises async chunk streaming (``--async-chunk``) across separate Thinker,
-Talker, and Code2Wav stages.
+Exercises async chunk streaming (``--async-chunk``) on Ready/Merge, synchronous
+handoff (``--no-async-chunk``) on Weekly, and Turn / Talker-DSpark serving
+across separate Thinker, Talker, and Code2Wav stages.
 """
 
 import json
@@ -273,8 +274,6 @@ def get_system_prompt():
 def get_prompt(prompt_type: str = "text_only") -> str:
     prompts = {
         "text_only": "What is the capital of China? Answer in 20 words.",
-        "mix": "What is recited in the audio? What is in this image? Describe the video briefly.",
-        "text_image": "What color are the squares in this image?",
     }
     return prompts.get(prompt_type, prompts["text_only"])
 

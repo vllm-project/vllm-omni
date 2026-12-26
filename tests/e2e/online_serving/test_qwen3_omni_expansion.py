@@ -72,7 +72,7 @@ def get_batch_token_config(default_path):
 
 base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
 # 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
-# Remove once both modes reliably start at 64K on two H100s with the default batch budget.
+# Remove once async_chunk reliably starts at 64K on two H100s with the default batch budget.
 default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
@@ -121,8 +121,6 @@ def get_system_prompt():
 def get_prompt(prompt_type="text_only"):
     prompts = {
         "text_only": "What is the capital of China? Answer in 20 words.",
-        "mix": "What is recited in the audio? What is in this image? What is in this video?",
-        "text_video": "What is in this video? ",
         "text_image": "What is in this image? ",
         "text_audio": "What is in this audio? ",
         "text_audio_video": "First, what is in this audio? Then, what is in this video? ",
