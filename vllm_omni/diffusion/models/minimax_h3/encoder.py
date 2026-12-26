@@ -1209,6 +1209,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
+        if text_model_init_device is not None and text_model_init_device.type != "cpu" and quant_config is None:
+            for module in self.text_model.modules():
+                if isinstance(module, LinearBase):
+                    module._quant_weight_postprocess_device = module.weight.device
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
