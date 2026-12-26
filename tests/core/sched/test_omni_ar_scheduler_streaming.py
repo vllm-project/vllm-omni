@@ -162,6 +162,37 @@ def test_native_talker_waiting_for_prompt_consumes_boundary_without_decode(reque
         assert sched._resume_chunk_receivers == {req_id}
 
 
+@pytest.mark.parametrize(
+    ("meta", "status"),
+    [
+        ({"turn_chunk": True, "turn_chunk_close": True}, RequestStatus.FINISHED_STOPPED),
+        ({"turn_chunk": True, "turn_chunk_close": False}, RequestStatus.FINISHED_ABORTED),
+        ({}, RequestStatus.FINISHED_ABORTED),
+    ],
+    ids=["closing-block", "open-block", "plain-session"],
+)
+def test_terminal_update_after_parked_closing_block_is_a_stop(meta, status):
+    sched = _make_scheduler(stage_id=1)
+    sched._talker_kstep_armed = lambda: False
+    sched._pending_data_plane_terminal_req_ids = set()
+    sched.finish_requests = MagicMock()
+    session = _make_request()
+    session.resumable = True
+    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    sched.num_waiting_for_streaming_input = 1
+    sched.requests = {session.request_id: session}
+    update = _make_update([0, 0])
+    update.model_intermediate_buffer = {"meta": meta}
+    sched._update_request_as_session(session, update)
+    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    sched.add_request(_make_request())
+
+    sched.finish_requests.assert_called_once_with(session.request_id, status)
+    stopped = status == RequestStatus.FINISHED_STOPPED
+    assert sched._pending_data_plane_terminal_req_ids == ({session.request_id} if stopped else set())
+
+
 @pytest.mark.parametrize("async_chunk", [True, False])
 @pytest.mark.parametrize("model_mode", ["ar", "generation"])
 def test_native_terminal_skip_finishes_without_scheduling_prompt(route_scheduler_factory, async_chunk, model_mode):

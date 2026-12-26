@@ -304,6 +304,60 @@ continues producing its existing lists. Each decode owns its storage, and the
 packed snapshot cannot be changed by later producer mutations. Transport
 microbenchmarks alone do not establish service throughput or speech quality.
 
+## Turn-mode chunked Talker handoff
+
+`minicpmo_4_5_turn.yaml` hands the Talker the whole reply when the Thinker
+finishes, so first audio grows with the reply length. The opt-in
+`minicpmo_4_5_turn_chunked.yaml` selects the `minicpmo_4_5_turn_chunked`
+pipeline, whose Talker bridge `llm2tts_chunked` follows HF
+`streaming_generate`: every 10 reply tokens with Thinker rows become one Talker
+condition ending in `<audio_bos>`, and the rest of the reply becomes the last
+condition, closed with `<text_eos><audio_bos>`. The Talker keeps one resumable
+request: it stops at each block's EOS and continues from its KV cache when the
+next block arrives, with the repetition-penalty window carried over. The
+profile sets the Talker's `min_tokens` to 0 for every request, since the
+reference sets no per-block floor and a block may end on its first codec.
+
+When the Thinker finishes, the orchestrator sends the closing block and then
+the terminal (`resumable=False`) update. The closing block carries
+`turn_chunk_close`. If the Talker has already stopped on it when the terminal
+update arrives, the scheduler ends the request as a stop, so Code2Wav still
+gets the codes it has not been sent yet.
+
+After a block is appended the request buffer holds only the newest condition,
+so a recompute preemption could not rebuild the earlier blocks. The Talker
+stage declares `recompute_preemption="fail"` and a preempted request ends with
+an error. A paused Talker keeps its KV between blocks, so on CUDA the profile
+gives the Talker 16 GiB of KV for its 64 requests, 256 MiB for each full
+4096-token context, where `minicpmo_4_5_turn.yaml` has 4 GiB. On a smaller GPU
+lower `max_num_seqs` and `kv_cache_memory_bytes` of stage 1 together; a request
+past `max_num_seqs` waits for a slot before its first audio.
+
+A resumed Talker prefills its new block, and the K-step can't run next to a
+prefill, so each block costs every running request a one-frame step. With 12 to
+32 long replies at once on one H100, each took 15-60% longer to finish than on
+`minicpmo_4_5_turn.yaml`, depending on the run, and short replies among them got
+their first audio 0.1-0.8 s later. From 32 on playback stalled for up to a
+second in some runs (0.2 s on `minicpmo_4_5_turn.yaml`). Larger blocks cost
+less, but the Talker then repeats phrases at block ends.
+
+The Talker context only grows within the request, so the bridge bounds it: each
+open block counts its condition, a cap of 20 codes per reply token (0.8 s of
+speech at 25 Hz) that the Talker enforces, and the step that samples its EOS.
+Once the bound has no room for another block plus a closing one, about 160
+tokens into the reply, the rest waits for the closing block, whose text is cut
+to what fits. Speech is clean up to about 260 reply tokens on both turn profiles
+(transcript WER up to 2%). Longer replies lose words: at 300-430 tokens WER is
+7% here and 18% on `minicpmo_4_5_turn.yaml`, at 410-560 it is 30% and 46%.
+
+This applies to streaming chat completions with audio output. The Thinker then
+reports DELTA outputs, and the orchestrator forwards each one to a bridge that
+sets `accepts_partial_source_outputs`. Non-streaming and streaming-input
+requests keep the whole-reply handoff. Audio differs from the default profile,
+since each block is conditioned on part of the reply, as in the reference
+streaming path. The Talker entry of `return_stage_metrics` covers only the last
+block of a chunked reply.
+
 ## Thinker speculative decoding
 
 The MRv2 Thinker accepts a stage-0 `speculative_config` whose drafter reads

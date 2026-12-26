@@ -2804,8 +2804,9 @@ class OrchestratorBase:
             return
 
         next_logical = self._resolve_next_stage_id(stage_id)
+        partial_handoff = self._forwards_partial_outputs(stage_id, req_state)
         if (
-            (finished or segment_finished)
+            (finished or segment_finished or partial_handoff)
             and next_logical <= req_state.final_stage_id
             and next_logical < len(self.stage_pools)
             and not req_state.skip_legacy_stage_forward
@@ -2813,6 +2814,7 @@ class OrchestratorBase:
             and (
                 not self._next_stage_already_submitted(stage_id, req_state, target_stage_id=next_logical)
                 or req_state.streaming.enabled
+                or partial_handoff
             )
         ):
             if (
@@ -2821,6 +2823,20 @@ class OrchestratorBase:
                 and not self._cfg_tracker.all_companions_done(req_id)
             ):
                 self._cfg_tracker.defer_parent(req_id, output, stage_id)
+            elif partial_handoff:
+                await self._forward_to_next_stage(
+                    req_id, stage_id, output, req_state, src_replica_id=replica_id, is_streaming_session=True
+                )
+                if finished and self.request_states.get(req_id) is req_state:
+                    await self._forward_to_next_stage(
+                        req_id,
+                        stage_id,
+                        output,
+                        req_state,
+                        src_replica_id=replica_id,
+                        is_streaming_session=True,
+                        is_final_update=True,
+                    )
             else:
                 stage_params = req_state.sampling_params_list[stage_id]
                 final_only_finished = (
@@ -2895,6 +2911,33 @@ class OrchestratorBase:
     ) -> bool:
         next_logical = self._resolve_next_stage_id(stage_id, target_stage_id)
         return next_logical in req_state.stage_submit_ts
+
+    def _forwards_partial_outputs(self, stage_id: int, req_state: OrchestratorRequestState) -> bool:
+        """Whether the next stage's input processor takes this stage's unfinished outputs.
+
+        Opt-in per processor (``accepts_partial_source_outputs``), for plain
+        requests whose stage reports unfinished outputs at all: FINAL_ONLY
+        requests take the ordinary whole-output handoff, and streaming-input
+        and session-owned requests keep their own segment forwarding. Only
+        inputs the orchestrator forwards itself qualify; a next stage fed by
+        its async-chunk connector gets them there.
+        """
+        next_logical = self._resolve_next_stage_id(stage_id)
+        if (
+            req_state.streaming.enabled
+            or req_state.session_owned
+            or next_logical > req_state.final_stage_id
+            or next_logical >= len(self.stage_pools)
+            or req_state.skip_legacy_stage_forward
+            or (self.async_chunk and self._stage_receives_async_chunks(next_logical))
+        ):
+            return False
+        params = req_state.sampling_params_list[stage_id] if stage_id < len(req_state.sampling_params_list) else None
+        if getattr(params, "output_kind", None) == RequestOutputKind.FINAL_ONLY:
+            return False
+        next_client = self.stage_pools[next_logical].stage_client
+        processor = getattr(next_client, "custom_process_input_func", None)
+        return bool(getattr(processor, "accepts_partial_source_outputs", False))
 
     def _stage_receives_async_chunks(self, stage_id: int) -> bool:
         """Whether a stage's connector supplies its runtime inputs."""
