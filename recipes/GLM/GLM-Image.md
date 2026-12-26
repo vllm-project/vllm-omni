@@ -63,10 +63,10 @@ vllm serve zai-org/GLM-Image \
 
 #### Verification
 
-Run one of the existing example clients after the server is ready:
+Send a Chat Completions request after the server is ready:
 
 ```bash
-curl -s http://172.18.69.133:8000/v1/chat/completions \
+curl -fsS http://localhost:8091/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "messages": [
@@ -79,12 +79,13 @@ curl -s http://172.18.69.133:8000/v1/chat/completions \
       "true_cfg_scale": 1.5,
       "seed": 42
     }
-  }' | jq -r '.choices[0].message.content[0].image_url.url' | cut -d',' -f2- | base64 -d > land.png
+  }' | jq -r '.choices[0].message.content[0].image_url.url' | cut -s -d',' -f2- | base64 -d > output.png
 ```
-After the command finishes, check for the output files:
+
+Check that the generated file is nonempty:
 
 ```bash
-ls output.png
+test -s output.png
 ```
 
 #### Sample end-to-end metrics
