@@ -306,17 +306,9 @@ Thinker's deployment sampling defaults; the shipped configs don't set one.
 Nothing reads an entry that the worker published for a skipped stage: the terminal
 entry, or the full payload if the engine finished first.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
-request is released. Other connectors don't get that release, so an unread entry can
-affect later requests. Examples:
-
-- `NixlConnector` keeps the entry's tensors and registrations until its lease
-  expires, 3600 seconds by default (`lease_seconds` in the connector config, or
-  `VLLM_OMNI_NIXL_LEASE_S`).
-- `MooncakeTransferEngineConnector`, `MoriTransferEngineConnector` and
-  `YuanrongTransferEngineConnector` keep the entry in a fixed-size buffer pool, and a
-  put that needs a pool buffer fails while the pool is full. After 300 seconds the entry
-  becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
-  and a value of 0 or less turns the cleanup off.
+request is released. Other connectors don't get that release, as for a
+[source reply with no next-stage input](#source-reply-with-no-next-stage-input), and
+[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the missing release.
 
 When the engine finished first, a next stage that ran would have read the full
 payload and let the connector free it. Skipping that stage leaves the payload to the
