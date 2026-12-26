@@ -298,7 +298,7 @@ def test_distributed_vae_publish_all_reduces_rank0_payload(monkeypatch: pytest.M
             torch.testing.assert_close(source, payload, msg="rank 0 must contribute its payload")
         else:
             assert torch.count_nonzero(source) == 0, "non-zero ranks contribute zeros"
-        source.copy_(payload)  # emulate the collective: rank 0's payload wins
+        source.copy_(payload)
 
     monkeypatch.setattr(torch.distributed, "broadcast", unexpected_broadcast)
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
@@ -778,7 +778,7 @@ def _load_qwen3_tts_code2wav_npu_patch(
         def _npu_decoder_runtime_dtype(self, _device: torch.device) -> torch.dtype:
             return torch.float16
 
-        FakeCode2Wav._npu_decoder_runtime_dtype = _npu_decoder_runtime_dtype  # type: ignore[attr-defined]
+        FakeCode2Wav._npu_decoder_runtime_dtype = _npu_decoder_runtime_dtype
 
     logger = SimpleNamespace(info=lambda *_: None, debug=lambda *_: None, warning=lambda *_: None)
     current_platform = SimpleNamespace(is_npu=lambda: False)
@@ -875,7 +875,7 @@ def test_vae_encode_patch_keeps_decode_tiling_only(monkeypatch: pytest.MonkeyPat
     model = SimpleNamespace(vae=vae)
 
     module.apply_vae_encode_tiling_patch(model, None)
-    assert vae._310p_untiled_encode is True  # type: ignore[attr-defined]
+    assert vae._310p_untiled_encode is True
 
     assert vae.encode("image") == "image"
     assert vae.encode("image") == "image"
@@ -911,13 +911,13 @@ def test_vae_encode_patch_releases_failed_frame_before_retry(monkeypatch: pytest
 
     def encode(x):
         if not vae.use_tiling:
-            activation = torch.zeros(4)  # stands in for the failed encode's intermediates
+            activation = torch.zeros(4)
             probe["ref"] = weakref.ref(activation)
             raise RuntimeError("NPU out of memory. Tried to allocate 2.00 GiB")
         tiled_call_saw_released.append(probe["ref"]() is None)
         return x
 
-    vae.encode = encode  # type: ignore[method-assign]
+    vae.encode = encode
     module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
 
     assert vae.encode("image") == "image"
@@ -944,7 +944,7 @@ def test_vae_encode_patch_does_not_hide_other_errors(monkeypatch: pytest.MonkeyP
         vae.encode_calls.append(vae.use_tiling)
         raise RuntimeError("aclnnConvolution failed")
 
-    vae.encode = encode_raises  # type: ignore[method-assign]
+    vae.encode = encode_raises
     module.apply_vae_encode_tiling_patch(SimpleNamespace(vae=vae), None)
 
     with pytest.raises(RuntimeError, match="aclnnConvolution"):
@@ -980,3 +980,59 @@ def test_qwen_image_21_patches_enable_prefix_shard(monkeypatch: pytest.MonkeyPat
 
     assert transformer.shard_prefill_prefix is True
     assert calls == ["rotary", "dtype", "vae"]
+
+
+def test_worker_base_applies_model_patches_on_310p(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the worker base must install the 310P per-model patches
+    (Qwen3-TTS talker/code2wav/builder specializations) before the model is
+    instantiated, only when is_310p() is True.
+
+    Loads worker/base.py against fakes so the gate is exercised
+    behaviorally, not by substring matching.
+    """
+    calls: list[object] = []
+    marker_config = object()
+
+    fake_patch = _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu._310p.patch",
+        apply_model_patches=lambda model_config: calls.append(model_config),
+    )
+    fake_310p = _install_fake_module(monkeypatch, "vllm_omni.platforms.npu._310p", patch=fake_patch)
+    fake_310p.is_310p = lambda: False
+    _install_fake_module(monkeypatch, "vllm_ascend")
+
+    class _FakeNPUWorker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    _install_fake_module(monkeypatch, "vllm_ascend._310p.worker_310p", NPUWorker310=_FakeNPUWorker)
+    _install_fake_module(monkeypatch, "vllm_ascend._310p")
+    _install_fake_module(monkeypatch, "vllm_ascend.worker.worker", NPUWorker=_FakeNPUWorker)
+    _install_fake_module(monkeypatch, "vllm_ascend.worker")
+
+    registry_path = _repo_root() / "vllm_omni" / "platforms" / "npu" / "worker" / "base.py"
+
+    def _make_worker():
+        """Load base.py fresh so its module-scope is_310p binding picks up
+        the current fake value, then return a worker instance."""
+        base = _load_source_module(f"vllm_omni_test_310p_worker_base_{len(calls)}", registry_path)
+
+        class _Worker(base.OmniNPUWorkerBase):
+            def __init__(self):
+                self.vllm_config = types.SimpleNamespace(
+                    model_config=marker_config,
+                    profiler_config=None,
+                )
+                super().__init__()
+
+        return _Worker()
+
+    fake_310p.is_310p = lambda: True
+    _make_worker()
+    assert calls == [marker_config]
+
+    calls.clear()
+    fake_310p.is_310p = lambda: False
+    _make_worker()
+    assert calls == []

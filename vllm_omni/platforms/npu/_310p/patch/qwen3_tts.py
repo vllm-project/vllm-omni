@@ -85,6 +85,50 @@ class _Qwen3TTSPromptEmbedsBuilder310P(prompt_embeds_builder.Qwen3TTSPromptEmbed
 
     _mel_spectrogram_on_cpu = True
 
+    def extract_speaker_embedding(self, wav: np.ndarray, sr: int) -> torch.Tensor:
+        """Mel spectrogram via fft_ops on the model device; CPU fallback if
+        fft_ops is unavailable."""
+        try:
+            from vllm_omni.platforms.npu._310p import fft_ops
+        except ImportError:
+            return super().extract_speaker_embedding(wav, sr)
+
+        dev = self._device()
+        dtype = self._embedding_dtype
+        try:
+            spk_param = next(self._speaker_encoder.parameters())
+            if spk_param.device != dev or spk_param.dtype != dtype:
+                self._speaker_encoder.to(device=dev, dtype=dtype)
+        except StopIteration:
+            pass
+        target_sr = int(getattr(self._config.speaker_encoder_config, "sample_rate", 24000))
+        if sr != target_sr:
+            resampler = self._get_resampler(int(sr), target_sr)
+            wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
+            sr = target_sr
+
+        wav_tensor = torch.from_numpy(wav).to(device=dev, dtype=torch.float32).unsqueeze(0)
+        mel_basis = prompt_embeds_builder._cached_mel_filter_bank(24000, 1024, 128, 0, 12000).to(dev)
+        window = fft_ops.hann_window(1024, device=dev)
+        padding = (1024 - 256) // 2
+        y = torch.nn.functional.pad(wav_tensor.unsqueeze(1), (padding, padding), mode="reflect").squeeze(1)
+        spec = fft_ops.stft(
+            y,
+            n_fft=1024,
+            hop_length=256,
+            win_length=1024,
+            window=window,
+            center=False,
+            pad_mode="reflect",
+            normalized=False,
+            onesided=True,
+        )
+        spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
+        mel_spec = prompt_embeds_builder._dynamic_range_compression(torch.matmul(mel_basis, spec))
+        mels = mel_spec.transpose(1, 2)
+        spk = self._speaker_encoder(mels.to(device=dev, dtype=dtype))[0]
+        return spk.to(dtype=dtype)
+
 
 # ===================================================================
 #  Code2Wav layer patches
@@ -323,11 +367,18 @@ class _Qwen3TTSTalkerCodePredictor310P(
         top_p: float = 1.0,
         generator: torch.Generator | None = None,
         generators: Sequence[torch.Generator | None] | None = None,
+        sample_uniforms: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz = int(layer0_code.shape[0])
         if generators is not None and len(generators) != bsz:
             raise ValueError(f"generators must have one entry per row: got {len(generators)} for batch {bsz}")
         num_groups = self._num_groups
+        if sample_uniforms is not None:
+            expected_shape = (bsz, num_groups - 1, int(self.config.vocab_size))
+            if tuple(sample_uniforms.shape) != expected_shape:
+                raise ValueError(
+                    f"sample_uniforms must have shape {expected_shape}, got {tuple(sample_uniforms.shape)}"
+                )
         device = layer0_code.device
 
         self._setup_compile()
@@ -375,17 +426,13 @@ class _Qwen3TTSTalkerCodePredictor310P(
         top_k_tensor = None
         top_p_tensor = None
         if stored_mode:
-            top_k_hint = s_top_k if s_top_k > 0 else None
             if s_top_k > 0:
                 top_k_tensor = torch.full((bsz,), s_top_k, dtype=torch.int32, device=device)
             if s_top_p < 1.0:
                 top_p_tensor = torch.full((bsz,), s_top_p, dtype=dtype, device=device)
         elif use_sampling:
-            top_k_hint = top_k if top_k > 0 else None
             if top_k > 0:
                 top_k_tensor = torch.full((bsz,), top_k, dtype=torch.int32, device=device)
-        else:
-            top_k_hint = None
 
         all_codes = torch.empty(bsz, num_groups, dtype=torch.long, device=device)
         all_codes[:, 0] = layer0_code.reshape(bsz)
@@ -415,27 +462,34 @@ class _Qwen3TTSTalkerCodePredictor310P(
                 hidden_out = model_fwd(proj_buf[:padded_bsz, :seq_len, :], pos_ids)
 
             logits = lm_heads[step - 1](hidden_out[:bsz, step, :])
+            step_uniforms = sample_uniforms[:, step - 1, :] if sample_uniforms is not None else None
 
             if stored_mode:
                 if top_k_tensor is not None or top_p_tensor is not None:
-                    logits = apply_top_k_top_p(logits, p=top_p_tensor, k=top_k_tensor, top_k=top_k_hint)
+                    logits = apply_top_k_top_p(logits, p=top_p_tensor, k=top_k_tensor)
                 candidate_indices = None
                 if isinstance(logits, tuple):
                     logits, candidate_indices = logits
-                probs = F.softmax(logits, dim=-1, dtype=torch.float32)
-                code = random_sample(probs, npu_generators)
+                if step_uniforms is not None:
+                    code = (logits.float() - torch.log(-torch.log(step_uniforms))).argmax(dim=-1, keepdim=True)
+                else:
+                    probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+                    code = random_sample(probs, npu_generators)
                 if candidate_indices is not None:
                     code = candidate_indices.gather(1, code.unsqueeze(1)).squeeze(1)
             else:
                 if use_sampling:
                     scaled = logits * inv_temperature
                     if top_k_tensor is not None:
-                        scaled = apply_top_k_top_p(scaled, p=None, k=top_k_tensor, top_k=top_k_hint)
+                        scaled = apply_top_k_top_p(scaled, p=None, k=top_k_tensor)
                     candidate_indices = None
                     if isinstance(scaled, tuple):
                         scaled, candidate_indices = scaled
-                    probs = F.softmax(scaled, dim=-1, dtype=torch.float32)
-                    code = random_sample(probs, npu_generators)
+                    if step_uniforms is not None:
+                        code = (scaled.float() - torch.log(-torch.log(step_uniforms))).argmax(dim=-1, keepdim=True)
+                    else:
+                        probs = F.softmax(scaled, dim=-1, dtype=torch.float32)
+                        code = random_sample(probs, npu_generators)
                     if candidate_indices is not None:
                         code = candidate_indices.gather(1, code.unsqueeze(1)).squeeze(1)
                 else:
