@@ -54,6 +54,7 @@ def load_codec(
     load_config: LoadConfig,
     num_quantizers: int,
     attention_backend: str = "sdpa",
+    load_encoder: bool = True,
 ) -> tuple[PretrainedConfig, nn.Module]:
     """Load and prepare a codec without creating stream state or CUDA graphs."""
     logger.info("Loading MOSS Audio Tokenizer from %s directly on %s", codec_path, device)
@@ -65,7 +66,7 @@ def load_codec(
     # model on CPU and copying the whole module to the GPU afterwards.
     with set_default_torch_dtype(torch.float32):
         with device:
-            codec_cfg, codec = _build_codec(codec_path)
+            codec_cfg, codec = _build_codec(codec_path, load_encoder=load_encoder)
 
     model_loader = DefaultModelLoader(load_config)
     source = DefaultModelLoader.Source(
@@ -109,6 +110,8 @@ def load_codec(
     skipped: list[str] = []
     shape_mismatches: list[tuple[str, str, tuple[int, ...], tuple[int, ...]]] = []
     for name, tensor in codec_weights:
+        if not load_encoder and name.startswith("encoder."):
+            continue
         # Try direct name first (e.g. ``quantizer.input_proj.*`` exists
         # under the same name in both layouts), then the remap (transformer
         # submodules need ``.linear1.``→``.ff1.`` etc.).
@@ -190,18 +193,18 @@ def load_codec(
     return codec_cfg, codec
 
 
-def _build_codec(codec_path: str) -> tuple[PretrainedConfig, nn.Module]:
+def _build_codec(codec_path: str, *, load_encoder: bool = True) -> tuple[PretrainedConfig, nn.Module]:
     config_dict, _ = MossAudioTokenizerV2Config.get_config_dict(codec_path)
     is_v2 = config_dict.get("number_channels", 1) >= 2
 
     if is_v2:
         codec_cfg = MossAudioTokenizerV2Config.from_pretrained(codec_path)
-        codec = MossAudioTokenizerV2Model(codec_cfg)
+        codec = MossAudioTokenizerV2Model(codec_cfg, load_encoder=load_encoder)
         logger.info("Using vendored MOSS Audio Tokenizer v2 classes from %s", codec_path)
         return codec_cfg, codec
 
     codec_cfg = MossAudioTokenizerConfig.from_pretrained(codec_path)
-    codec = MossAudioTokenizerModel(codec_cfg)
+    codec = MossAudioTokenizerModel(codec_cfg, load_encoder=load_encoder)
     logger.info("Using vendored MOSS Audio Tokenizer v1 classes from %s", codec_path)
     return codec_cfg, codec
 
@@ -1286,6 +1289,7 @@ class MossTTSCodecDecoder(nn.Module):
             load_config=self.vllm_config.load_config,
             num_quantizers=self._n_vq,
             attention_backend=getattr(self.vllm_config.model_config.hf_config, "codec_attention_backend", "sdpa"),
+            load_encoder=False,
         )
         # Reference encoding belongs to the API process.
         codec.encoder = None

@@ -43,6 +43,7 @@ class MossFirstFrameDecoder(nn.Module):
             load_config=config.load_config,
             num_quantizers=self._num_quantizers,
             attention_backend="sdpa",
+            load_encoder=False,
         )
         # Reference encoding belongs to the API processor, never this decoder.
         self._codec.encoder = None
