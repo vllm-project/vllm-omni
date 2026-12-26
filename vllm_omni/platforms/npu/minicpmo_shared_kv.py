@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Enable Ascend's existing shared KV allocator for MiniCPM-o MRv2.
 
-The worker's budget and the runner's allocator consult the same predicate.
-Extend that predicate before either runs, without changing installed Ascend
-sources or the allocation policy of other models.
+The planner budgets one shared pool for the Thinker's full and duplex
+groups. Extend the runner's allocation predicate to use that pool for
+compatible DSpark layouts without changing other models.
 """
 
 from collections.abc import Iterable
@@ -70,7 +70,7 @@ def can_share_minicpmo_kv(config: VllmConfig, specs: Iterable[KVCacheSpec]) -> b
 
 
 def install_minicpmo_shared_kv(config: VllmConfig) -> None:
-    """Install once in a MiniCPM-o Thinker worker before KV budgeting."""
+    """Install once in a MiniCPM-o Thinker worker before KV allocation."""
     if not _is_minicpmo_v2_thinker(config):
         return
     from vllm_ascend.worker.v2 import attn_utils
