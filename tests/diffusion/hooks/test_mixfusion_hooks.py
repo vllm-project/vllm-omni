@@ -488,6 +488,13 @@ class TestApplyRemove:
         remove_mixfusion(model, _plan())
         assert not model.transformer_blocks[1].img_mod._hook_registry._hooks
 
+        wildcard_plan = {"transformer_blocks.*": MixFusionExpandRows()}
+        apply_mixfusion(model, wildcard_plan)
+        assert getattr(model.transformer_blocks[0], "_hook_registry", None) is None
+        assert "mixfusion_expand_rows" in model.transformer_blocks[1]._hook_registry._hooks
+        remove_mixfusion(model, wildcard_plan)
+        assert not model.transformer_blocks[1]._hook_registry._hooks
+
         with pytest.raises(ValueError, match="'missing_attr' is not a submodule"):
             apply_mixfusion(model, {"transformer_blocks.*.missing_attr": MixFusionExpandRows()})
         with pytest.raises(ValueError, match="can only be used with ModuleList"):

@@ -1034,6 +1034,73 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops(inline: bool) 
     engine.executor.shutdown.assert_called_once()
 
 
+@pytest.mark.parametrize("first_fails", [False, True], ids=["success", "retry"])
+def test_concurrent_close_calls_share_single_shutdown_owner(monkeypatch, mocker, first_fails):
+    engine = _make_engine()
+    entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    wait = engine._cv.wait
+    scheduler_close = mocker.spy(engine.scheduler, "close")
+
+    def track_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    def shutdown():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=3)
+            if first_fails:
+                raise RuntimeError("worker shutdown failed")
+
+    monkeypatch.setattr(engine._cv, "wait", track_wait)
+    engine.executor.shutdown.side_effect = shutdown
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(engine.close)
+        assert entered.wait(timeout=2)
+        second = pool.submit(engine.close)
+        try:
+            assert waiting.wait(timeout=2)
+            assert not second.done()
+            scheduler_close.assert_not_called()
+        finally:
+            release.set()
+        if first_fails:
+            with pytest.raises(RuntimeError, match="worker shutdown failed"):
+                first.result(timeout=2)
+        else:
+            first.result(timeout=2)
+        second.result(timeout=2)
+
+    assert engine._shutdown_complete
+    assert engine.executor.shutdown.call_count == (2 if first_fails else 1)
+    scheduler_close.assert_called_once_with()
+
+
+def test_close_retries_scheduler_only_after_workers_have_stopped(mocker):
+    engine = _make_engine()
+    engine.scheduler.close = mocker.Mock(side_effect=[RuntimeError("scheduler cleanup failed"), None])
+    with pytest.raises(RuntimeError, match="scheduler cleanup failed"):
+        engine.close()
+    engine.close()
+    assert engine._shutdown_complete
+    engine.executor.shutdown.assert_called_once_with()
+    assert engine.scheduler.close.call_count == 2
+
+
+def test_close_drops_late_async_terminal_after_consumer_release():
+    engine = _make_engine()
+    engine.main_loop = None
+    stream: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    engine._out_streams["req"] = stream
+    engine.close()
+    assert stream.get_nowait().error == "DiffusionEngine is closed."
+    engine._release_output_stream("req", stream)
+    engine._put_stream_output(stream, DiffusionOutput(async_output_id="late"))
+    assert stream.empty()
+    engine.executor.drop_output.assert_called_once_with("late")
+    assert not engine._unclaimed_async_outputs
+
+
 def test_fail_engine_does_not_reenter_when_executor_shutdown_fails() -> None:
     engine = _make_engine()
     shutdown_error = RuntimeError("worker shutdown failed")

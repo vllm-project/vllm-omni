@@ -89,6 +89,7 @@ This asynchronous design avoids unnecessary blocking between denoising steps.
 When a pipeline class is defined, `PipelineParallelMixin` wraps its `diffuse()` method and calls `_sync_pp_send()` in a
 `finally` block after `diffuse()` returns or raises. This keeps model code free of explicit PP cleanup while still
 ensuring that the final non-blocking PP send completes before decode or later collectives.
+In request mode, the final `AsyncLatents` receive must complete before outputs are split, decoded, or packed for IPC.
 
 Step execution calls `denoise_step()` and `step_scheduler()` directly, so it does not pass through the `diffuse()`
 wrapper. Its `post_decode()` must flush pending sends before decode. The mixin also implements the runner's

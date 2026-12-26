@@ -118,6 +118,21 @@ def test_step_pp_receives_both_roles_then_control_reply(monkeypatch, worker_erro
     assert all(not thread.is_alive() for thread in pump_threads)
 
 
+def test_result_queue_cleanup_tolerates_closed_process():
+    from multiprocessing import Process
+    from multiprocessing.shared_memory import SharedMemory
+
+    process = Process()
+    process.close()
+    segment = SharedMemory(create=True, size=1)
+    try:
+        result_mq = SimpleNamespace(buffer=SimpleNamespace(shared_memory=segment))
+        MultiprocDiffusionExecutor._cleanup_result_mq_shm([process], [result_mq])
+    finally:
+        segment.close()
+        segment.unlink()
+
+
 def test_step_pp_shutdown_fails_pending_futures(monkeypatch):
     queues = [_Queue(), _Queue()]
     executor = _init_step_pp_executor(

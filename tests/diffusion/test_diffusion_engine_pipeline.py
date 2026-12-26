@@ -48,6 +48,9 @@ class _PipelineExecutor:
         self.rpc_calls.append(method)
         return [None]
 
+    def mark_failed(self) -> None:
+        pass
+
     def shutdown(self) -> None:
         self.shutdown_calls += 1
         return None
@@ -351,6 +354,126 @@ async def test_deferred_abort_in_flight_batch_retires_as_aborted():
         await _wait_until(lambda: not engine.scheduler.has_requests())
         out_b = stream_b.get_nowait()
         assert out_b.aborted is False and out_b.finished is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_outcome", ["completed", "timeout", "close"])
+async def test_retired_abort_precedes_later_batch_cleanup(later_outcome):
+    with _running_engine(max_num_seqs=2) as engine:
+        with engine._cv:
+            cancelled = _add_request(engine, "cancel", steps=2)
+            peer = _add_request(engine, "peer", steps=2)
+            later = _add_request(engine, "later")
+        batches = engine.executor.batches
+        await _wait_until(lambda: len(batches) == 1)
+        batch_a, entry_a, step_a = batches[0]
+        assert batch_a.scheduled_request_ids == ["cancel", "peer"]
+        entry_a.set_result(None)
+        await _wait_until(lambda: len(batches) == 2)
+        batch_b, entry_b, step_b = batches[1]
+        assert batch_b.scheduled_request_ids == ["later"]
+
+        engine.abort("cancel")
+        step_a.set_result(_step_output("cancel", "peer", finished=False))
+        terminal = await asyncio.wait_for(cancelled.get(), timeout=2)
+        assert terminal.finished and terminal.aborted and not terminal.error
+        assert not step_b.done() and later.empty() and peer.empty()
+        assert engine.executor.rpc_calls == []
+        with pytest.raises(ValueError, match="already active"):
+            _add_request(engine, "cancel")
+
+        if later_outcome == "timeout":
+            with engine._cv:
+                engine._pending_batches[0].deadline = time.monotonic() - 1
+                engine._cv.notify_all()
+            await _wait_until(lambda: not engine.worker_thread.is_alive())
+            assert "Pipeline step timed out" in (later.get_nowait().error or "")
+            assert engine.executor.shutdown_calls == 1
+        elif later_outcome == "close":
+            engine._pipeline_close_drain_timeout_s = 0.05
+            await asyncio.wait_for(asyncio.to_thread(engine.close), timeout=2)
+            assert (await asyncio.wait_for(later.get(), timeout=2)).error == "DiffusionEngine is closed."
+            assert engine.executor.shutdown_calls == 1
+        else:
+            entry_b.set_result(None)
+            step_b.set_result(_step_output("later"))
+            assert (await asyncio.wait_for(later.get(), timeout=2)).finished
+            await _wait_until(lambda: engine.scheduler.get_request_state("cancel") is None)
+            assert engine.executor.rpc_calls == ["execute_stepwise"]
+            assert _add_request(engine, "cancel") is not cancelled
+        assert cancelled.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cleanup_rpc", "kv_poll"])
+async def test_final_abort_survives_retirement_failure(mocker, failure):
+    with _running_engine() as engine:
+        stream = _add_request(engine, "cancel", steps=2)
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, entry, done = engine.executor.batches[0]
+        entry.set_result(None)
+        engine.abort("cancel")
+        await _wait_until(lambda: "cancel" in engine._deferred_pipeline_aborts)
+        if failure == "cleanup_rpc":
+            failing_call = mocker.patch.object(engine.executor, "collective_rpc", side_effect=RuntimeError(failure))
+        else:
+            failing_call = mocker.patch.object(
+                engine.scheduler, "native_kv_poll_output", side_effect=RuntimeError(failure)
+            )
+        done.set_result(_step_output("cancel", finished=False))
+
+        terminal = await asyncio.wait_for(stream.get(), timeout=2)
+        await _wait_until(lambda: not engine.worker_thread.is_alive())
+        failing_call.assert_called_once()
+        assert terminal.aborted and terminal.finished and terminal.error is None
+        assert stream.empty() and engine.executor.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_first", [True, False], ids=["close-wins", "abort-wins"])
+async def test_concurrent_close_and_terminal_delivery_emit_single_terminal(monkeypatch, close_first):
+    with _running_engine() as engine:
+        stream = _add_request(engine, "a", steps=2)
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, entry, done = engine.executor.batches[0]
+        entry.set_result(None)
+        later = _add_request(engine, "b")
+        await _wait_until(lambda: len(engine.executor.batches) == 2)
+        _, entry_b, done_b = engine.executor.batches[1]
+        entry_b.set_result(None)
+
+        entered, release = threading.Event(), threading.Event()
+        finish = engine._finish_request_stream
+
+        def block_delivery(state, output):
+            entered.set()
+            assert release.wait(timeout=3)
+            return finish(state, output)
+
+        if close_first:
+            monkeypatch.setattr(engine, "_finish_request_stream", block_delivery)
+        engine.abort("a")
+        done.set_result(_step_output("a", finished=False))
+        if close_first:
+            await _wait_until(entered.is_set)
+        else:
+            await _wait_until(lambda: not stream.empty())
+
+        closing = asyncio.create_task(asyncio.to_thread(engine.close))
+        try:
+            await _wait_until(lambda: engine._closed)
+        finally:
+            release.set()
+            done_b.set_result(_step_output("b"))
+        await asyncio.wait_for(closing, timeout=3)
+        terminal = stream.get_nowait()
+        assert terminal.finished
+        if close_first:
+            assert terminal.error == "DiffusionEngine is closed."
+        else:
+            assert terminal.aborted and terminal.error is None
+        assert later.get_nowait().error == "DiffusionEngine is closed."
+        assert stream.empty() and later.empty()
 
 
 @pytest.mark.parametrize(
@@ -929,7 +1052,13 @@ async def test_enqueue_timeout_with_concurrent_close_and_slow_shutdown_completes
 
 
 @pytest.mark.asyncio
-async def test_async_enqueue_timeout_notifies_inline_client_once_without_health_check(monkeypatch):
+@pytest.mark.parametrize(
+    ("fill_broadcast_queue", "error_match"),
+    [(True, "broadcast queue"), (False, "Pipeline step timed out")],
+)
+async def test_async_failure_notifies_inline_client_once_without_health_check(
+    monkeypatch, fill_broadcast_queue, error_match
+):
     from vllm.v1.engine.exceptions import EngineDeadError
 
     from tests.diffusion.test_step_pp_result_pump import _make_real_ring_buffer_executor
@@ -937,8 +1066,9 @@ async def test_async_enqueue_timeout_notifies_inline_client_once_without_health_
     from vllm_omni.engine.stage_init_utils import StageMetadata
 
     executor, mq = _make_real_ring_buffer_executor(max_chunks=2)
-    mq.enqueue({"type": "noop"})
-    mq.enqueue({"type": "noop"})
+    if fill_broadcast_queue:
+        mq.enqueue({"type": "noop"})
+        mq.enqueue({"type": "noop"})
     callbacks: list[int] = []
     executor.register_failure_callback(lambda: callbacks.append(1))
 
@@ -968,7 +1098,7 @@ async def test_async_enqueue_timeout_notifies_inline_client_once_without_health_
 
             buffered = client.get_diffusion_output_nowait()
             assert buffered is not None and buffered.request_id == "req-m7"
-            assert buffered.finished is True and "broadcast queue" in (buffered.error or "")
+            assert buffered.finished is True and error_match in (buffered.error or "")
 
             with pytest.raises(EngineDeadError):
                 client.get_diffusion_output_nowait()

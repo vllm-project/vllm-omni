@@ -375,6 +375,23 @@ class TestDiffuseWrapper:
         assert work.waited
         assert pipeline._pp_send_work == []
 
+    def test_inherited_diffuse_flushes_pending_sends_on_exception(self):
+        work = FakeWork()
+
+        class _DiffuseMixin(CFGParallelMixin):
+            def diffuse(self):
+                self._pp_send_work = [work]
+                raise RuntimeError("inherited diffuse failed")
+
+        class _DiffusePP(PipelineParallelMixin, _DiffuseMixin):
+            pass
+
+        pipeline = _DiffusePP()
+        with pytest.raises(RuntimeError, match="inherited diffuse failed"):
+            pipeline.diffuse()
+        assert work.waited
+        assert pipeline._pp_send_work == []
+
     def test_diffuse_wrapper_preserves_metadata(self):
         class _DiffusePP(PipelineParallelMixin, CFGParallelMixin):
             def diffuse(self):

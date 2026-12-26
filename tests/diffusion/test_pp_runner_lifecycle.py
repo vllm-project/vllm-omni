@@ -9,6 +9,7 @@ import torch
 
 from vllm_omni.diffusion.distributed import pipeline_parallel as pp_module
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
+from vllm_omni.diffusion.distributed.group_coordinator import _PendingSend
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -187,16 +188,18 @@ def test_release_clears_and_drains_remaining_pp_sends_on_error(pending_feedback,
     runner, state, _, receive_work = pending_feedback
     runner.pipeline = Pipeline()
     failed_send = _Work()
+    payload = _Work()
     trailing_send = _Work()
     send_error = RuntimeError("send failed")
     monkeypatch.setattr(failed_send, "wait", lambda: (_ for _ in ()).throw(send_error))
-    runner.pipeline._pp_send_work = [failed_send, trailing_send]
+    runner.pipeline._pp_send_work = [_PendingSend([failed_send, payload], ()), trailing_send]
 
     with pytest.raises(RuntimeError, match="send failed") as exc:
         runner.release_step_requests([state.request_id])
 
     assert exc.value is send_error
     assert receive_work.waits == 1
+    assert payload.waits == 1
     assert trailing_send.waits == 1
     assert runner.pipeline._pp_send_work == []
     assert runner.input_batch is None

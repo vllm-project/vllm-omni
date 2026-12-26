@@ -577,3 +577,83 @@ def test_request_mode_pp_decode_latents_handles_non_first_rank_none(monkeypatch,
     else:
         assert pipeline.vae.decode_calls == 0
         assert outputs[0].output is None
+
+
+def test_request_mode_pp_forward_resolves_and_splits_async_latents_before_packing(monkeypatch, mocker):
+    from vllm_omni.diffusion import ipc
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+
+    final_latents = torch.stack([torch.full((4, 16), value) for value in (1.5, -2.25)])
+    recv, send = mocker.Mock(), mocker.Mock()
+    group = SimpleNamespace(
+        world_size=2,
+        is_first_rank=True,
+        is_last_rank=False,
+        isend_tensor_dict=lambda *args, **kwargs: [send],
+        irecv_tensor_dict=lambda **kwargs: ({"latents": final_latents.clone()}, [recv], []),
+    )
+    monkeypatch.setattr(pp_module, "get_pipeline_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pp_module, "get_pp_group", lambda: group)
+    monkeypatch.setattr(pp_module, "get_classifier_free_guidance_world_size", lambda: 1)
+    monkeypatch.setattr(ipc, "_SHM_TENSOR_THRESHOLD", 1)
+
+    pipeline = object.__new__(pipeline_module.QwenImagePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace(step_execution=False)
+    pipeline.vae_scale_factor = 8
+    pipeline.transformer = nn.Module()
+    pipeline.scheduler = SimpleNamespace(set_begin_index=lambda index: None)
+    pipeline.device = torch.device("cpu")
+    pipeline._interrupt = False
+    pipeline._attention_kwargs = None
+    pipeline.predict_noise = mocker.Mock(return_value=IntermediateTensors({"hidden_states": torch.zeros(2, 4, 16)}))
+    pipeline._prepare_generation_context = lambda **kwargs: {
+        "prompt_embeds": torch.zeros(2, 3, 4),
+        "prompt_embeds_mask": torch.ones(2, 3, dtype=torch.bool),
+        "negative_prompt_embeds": None,
+        "negative_prompt_embeds_mask": None,
+        "latents": torch.zeros_like(final_latents),
+        "img_shapes": [[(1, 2, 2)], [(1, 2, 2)]],
+        "txt_seq_lens": [3, 3],
+        "negative_txt_seq_lens": None,
+        "timesteps": torch.tensor([1000.0]),
+        "do_true_cfg": False,
+        "guidance": None,
+    }
+    batch = DiffusionRequestBatch(
+        requests=[
+            OmniDiffusionRequest(
+                request_id=f"request-{row}",
+                prompt="test",
+                sampling_params=OmniDiffusionSamplingParams(
+                    height=32, width=32, num_inference_steps=1, output_type="latent"
+                ),
+            )
+            for row in range(2)
+        ]
+    )
+
+    outputs = pipeline.forward(batch)
+    assert len(outputs) == 2
+    recv.wait.assert_called_once_with()
+    send.wait.assert_called_once_with()
+    assert not pipeline._pp_send_work
+    for row, output in enumerate(outputs):
+        expected = final_latents[row : row + 1]
+        assert isinstance(output.output, torch.Tensor)
+        torch.testing.assert_close(output.output, expected)
+        ipc.pack_diffusion_output_shm(output)
+        try:
+            assert isinstance(output.output, dict) and output.output["__tensor_shm__"]
+        finally:
+            ipc.unpack_diffusion_output_shm(output)
+        torch.testing.assert_close(output.output, expected)
+
+    pending = mocker.Mock()
+    pipeline._pp_send_work = [pending]
+    pipeline.predict_noise.side_effect = RuntimeError("diffuse failed")
+    with pytest.raises(RuntimeError, match="diffuse failed"):
+        pipeline.forward(batch)
+    pending.wait.assert_called_once_with()
+    assert not pipeline._pp_send_work

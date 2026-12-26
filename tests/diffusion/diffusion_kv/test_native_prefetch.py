@@ -13,7 +13,7 @@ from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.outputs import KVConnectorOutput
 
-from tests.diffusion.test_diffusion_engine_cleanup import _make_engine
+from tests.diffusion.test_diffusion_engine_cleanup import _make_engine, _make_shutdown_output_executor
 from tests.diffusion.test_diffusion_engine_pipeline import _running_engine, _step_output, _wait_until
 from tests.helpers.kv_groups import full_attention_group
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
@@ -21,6 +21,7 @@ from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.executor.multiproc_executor import _ExecutorShutdownCleaner
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler, StepScheduler
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput
@@ -423,6 +424,47 @@ def test_close_retains_draining_pages_until_executor_shutdown_succeeds(monkeypat
     engine.close()
     assert not manager.has_request("A")
     assert not scheduler.has_pending_kv_drains()
+
+
+@pytest.mark.parametrize("engine_failure", [False, True], ids=["close", "failure"])
+def test_shutdown_retains_kv_and_cancellation_until_surviving_worker_exits(monkeypatch, mocker, engine_failure):
+    scheduler, _ = _scheduler(monkeypatch, native_prefetch=False)
+    scheduler.add_request(_request("A"))
+    scheduler.schedule()
+    scheduler.fail_incomplete_kv_loads({"A/1"})
+    manager = scheduler._diffusion_kv_manager
+    engine = _make_engine()
+    engine.scheduler = scheduler
+    engine._request_cancellations = Mock()
+    engine._fail_pending_rpcs = Mock()
+    poll = mocker.spy(engine, "_poll_native_kv")
+    executor = _make_shutdown_output_executor()
+    engine.executor = executor
+    worker = Mock(pid=123)
+    worker.is_alive.return_value = True
+    executor._processes = [worker]
+    executor._shutdown_cleaner = _ExecutorShutdownCleaner(processes=[worker])
+
+    if engine_failure:
+        engine._fail_engine(RuntimeError("step failed"))
+    else:
+        engine.close()
+
+    worker.kill.assert_called_once_with()
+    assert manager.has_request("A")
+    assert scheduler.has_pending_kv_drains()
+    engine._request_cancellations.close.assert_not_called()
+    assert not engine._shutdown_complete
+
+    worker.is_alive.return_value = False
+    engine.close()
+    engine.close()
+    assert not executor._processes
+    assert not manager.has_request("A")
+    assert not scheduler.has_pending_kv_drains()
+    engine._request_cancellations.close.assert_called_once_with()
+    assert poll.call_count == (0 if engine_failure else 1)
+    assert engine._shutdown_complete
 
 
 def test_close_drains_all_native_prefetch_loads_via_public_poll(monkeypatch):

@@ -14,6 +14,7 @@ from vllm_omni.diffusion.distributed.cfg_parallel import (
     _unwrap,
     _wrap,
 )
+from vllm_omni.diffusion.distributed.group_coordinator import wait_for_works
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
@@ -144,19 +145,20 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
 
             cls.__init__ = wrapped_init  # type: ignore[method-assign]
 
-        diffuse = cls.__dict__.get("diffuse")
-        if callable(diffuse):
+        diffuse = getattr(cls, "diffuse", None)
+        if callable(diffuse) and not getattr(diffuse, "_pipeline_parallel_wrapped", False):
 
             @wraps(diffuse)
             def wrapped_diffuse(self, *args: Any, **kwargs: Any) -> Any:
                 try:
                     latents = diffuse(self, *args, **kwargs)
                     if isinstance(latents, AsyncLatents):
-                        latents = torch.as_tensor(latents)  # avoid copying
+                        latents = latents.resolve()
                     return latents
                 finally:
                     self._sync_pp_send()
 
+            setattr(wrapped_diffuse, "_pipeline_parallel_wrapped", True)
             cls.diffuse = wrapped_diffuse  # type: ignore[method-assign]
 
     if TYPE_CHECKING:
@@ -215,17 +217,7 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         if not self._pp_send_work:
             return
         pending, self._pp_send_work = self._pp_send_work, []
-        first_error: Exception | None = None
-        for handle in pending:
-            try:
-                handle.wait()
-            except Exception as exc:  # noqa: BLE001
-                if first_error is None:
-                    first_error = exc
-                else:
-                    logger.exception("Additional error waiting on PP send handle")
-        if first_error is not None:
-            raise first_error
+        wait_for_works(pending)
 
     def release_step_request(self, state: "StepRequestState") -> None:
         """Drain PP sends before retiring a completed, cancelled or failed request."""

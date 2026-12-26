@@ -34,6 +34,7 @@ from transformers.modeling_utils import PreTrainedModel
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.linear import (
@@ -73,6 +74,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
     is_pp_group_initialized,
+    model_parallel_is_initialized,
 )
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
@@ -3097,26 +3099,31 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         return key, value
 
     @staticmethod
-    def _sync_ar_kv_validation_across_pp(
+    def _sync_ar_kv_validation(
         positive_reuse_len: int,
         local_error: Exception | None,
     ) -> int:
-        if not (is_pp_group_initialized() and get_pp_group().world_size > 1):
-            if local_error is not None:
-                raise local_error
-            return positive_reuse_len
+        tp_group = get_tp_group() if model_parallel_is_initialized() else None
+        pp_group = get_pp_group() if is_pp_group_initialized() else None
+        error = None if local_error is None else (str(local_error) or type(local_error).__name__)
+        error_dimension = None
+        for dimension, group in (("tensor parallel shard", tp_group), ("pipeline parallel stage", pp_group)):
+            if group is None or group.world_size == 1:
+                continue
+            status = (error, int(positive_reuse_len))
+            gathered = [status] * group.world_size
+            torch.distributed.all_gather_object(gathered, status, group=group.cpu_group)
+            peer_errors = [message for message, _ in gathered if message is not None]
+            if error is None and peer_errors:
+                error = peer_errors[0]
+                error_dimension = dimension
+            positive_reuse_len = min(length for _, length in gathered)
 
-        pp_group = get_pp_group()
-        local_error_msg = None if local_error is None else (str(local_error) or type(local_error).__name__)
-        local_status = (local_error_msg, int(positive_reuse_len))
-        gathered: list[tuple[str | None, int] | None] = [None] * pp_group.world_size
-        torch.distributed.all_gather_object(gathered, local_status, group=pp_group.cpu_group)
         if local_error is not None:
             raise local_error
-        peer_errors = [entry[0] for entry in gathered if entry is not None and entry[0] is not None]
-        if peer_errors:
-            raise ValueError(f"AR KV cache validation failed on another pipeline parallel stage: {peer_errors[0]}")
-        return min(entry[1] for entry in gathered if entry is not None)
+        if error is not None:
+            raise ValueError(f"AR KV cache validation failed on another {error_dimension}: {error}")
+        return positive_reuse_len
 
     def _maybe_run_negative_cfg_prefill(
         self,
@@ -3304,7 +3311,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                 positive_reuse_len = min(positive_reuse_len, key.shape[0], value.shape[0])
         except Exception as exc:
             local_error = exc
-        positive_reuse_len = self._sync_ar_kv_validation_across_pp(positive_reuse_len, local_error)
+        positive_reuse_len = self._sync_ar_kv_validation(positive_reuse_len, local_error)
         if positive_reuse_len <= 0:
             raise ValueError("AR KV cache does not contain a computed prefix")
         if any(

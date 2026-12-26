@@ -25,6 +25,21 @@ logger = init_logger(__name__)
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 
+def wait_for_works(works: list[Any]) -> None:
+    """Wait every work item, then raise the first wait error if one occurred."""
+    first_error: Exception | None = None
+    for work in works:
+        try:
+            work.wait()
+        except Exception as exc:  # noqa: BLE001
+            if first_error is None:
+                first_error = exc
+            else:
+                logger.exception("Additional error waiting for distributed work")
+    if first_error is not None:
+        raise first_error
+
+
 class _PendingSend:
     __slots__ = ("works", "buffers")
 
@@ -33,8 +48,7 @@ class _PendingSend:
         self.buffers = buffers
 
     def wait(self) -> None:
-        for work in self.works:
-            work.wait()
+        wait_for_works(self.works)
 
     def is_completed(self) -> bool:
         return all(work.is_completed() for work in self.works)

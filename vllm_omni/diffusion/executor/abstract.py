@@ -172,6 +172,10 @@ class DiffusionExecutor(ABC):
         """
         return None
 
+    def mark_failed(self) -> None:
+        """Mark the executor failed before a fatal engine shutdown, if supported."""
+        return None
+
     def register_chunk_ready_handler(
         self,
         handler: Callable[[str, int, DiffusionOutput | None, str | None], None] | None,
@@ -301,6 +305,11 @@ class DiffusionExecutor(ABC):
         self._kv_receive_completed_ranks = completed
         outputs[0].finished_recving = finished
         return outputs[0]
+
+    @property
+    def has_pending_shutdown(self) -> bool:
+        """Whether shutdown must be retried before releasing worker-owned resources."""
+        return False
 
     @abstractmethod
     def shutdown(self) -> None:
