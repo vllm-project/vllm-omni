@@ -753,9 +753,45 @@ def test_drop_session_calls_dreamzero_close_hook():
     assert closed == ["rollout-1"]
 
 
-@pytest.mark.parametrize("ending", ["disconnect", "reset", "timeout", "failure"])
+@pytest.mark.parametrize(
+    ("bad_observation", "expected_resets"),
+    [
+        pytest.param({"sampling_params": {"n": 0}}, [True, False], id="invalid_n"),
+        pytest.param({"prompt": "missing_actions"}, [True, True, False, False], id="missing_actions"),
+    ],
+)
+def test_openpi_retry_resets_until_first_successful_observation(bad_observation, expected_resets):
+    class RetryEngine(RecordingEngine):
+        async def generate(self, *, prompt, request_id, sampling_params_list):
+            async for result in super().generate(
+                prompt=prompt, request_id=request_id, sampling_params_list=sampling_params_list
+            ):
+                yield SimpleNamespace(multimodal_output={}) if prompt == "missing_actions" else result
+
+    engine = RetryEngine()
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine)
+    app = FastAPI()
+
+    @app.websocket("/policy")
+    async def policy(websocket: WebSocket):
+        await openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection()
+
+    obs = {"session_id": "episode"}
+    with TestClient(app) as client, client.websocket_connect("/policy") as ws:
+        assert openpi_connection._unpack(ws.receive_bytes()) == serving.policy_server_config.to_dict()
+        for _ in range(2):
+            ws.send_bytes(openpi_connection._pack({**obs, **bad_observation}))
+            assert openpi_connection._unpack(ws.receive_bytes())["type"] == "error"
+            ws.send_bytes(openpi_connection._pack(obs))
+            assert isinstance(openpi_connection._unpack(ws.receive_bytes()), np.ndarray)
+
+    resets = [call["sampling_params_list"][0].extra_args["reset"] for call in engine.generate_calls]
+    assert resets == expected_resets
+
+
+@pytest.mark.parametrize("ending", ["disconnect", "reset", "timeout", "failure", "missing_actions"])
 def test_owned_sessions_release_worker_slots_across_reconnections(ending):
-    fail = ending == "failure"
+    fail = ending in ("failure", "missing_actions")
 
     class StatefulEngine(RecordingEngine):
         def __init__(self):
@@ -776,8 +812,11 @@ def test_owned_sessions_release_worker_slots_across_reconnections(ending):
             else:
                 assert not self.live
                 self.live.add(session_id)
-                if fail:
+                if ending == "failure":
                     raise RuntimeError("inference failed after allocating state")
+                if ending == "missing_actions":
+                    yield SimpleNamespace(multimodal_output={})
+                    return
             yield SimpleNamespace(multimodal_output={"actions": np.zeros((1, 13), np.float32)})
 
     engine = StatefulEngine()
