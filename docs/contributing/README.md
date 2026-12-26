@@ -97,7 +97,7 @@ Keep the actual path prefixes in `.buildkite/common/ci_source_file_dependencies.
 
 In CUDA Ready, CUDA Merge, and NPU Ready, new pytest targets in the
 `E2E Test` group must use
-model-specific paths for Qwen3-Omni, Qwen3-TTS Base or CustomVoice,
+model-specific paths for Qwen-Audio-3.1-Jev, Qwen3-Omni, Qwen3-TTS Base or CustomVoice,
 Hunyuan-Image, MiniMax-H3-Image, MiniMax-H3, Qwen-Image-2.1, Wan 2.2,
 LingBot-World, or MiniCPM. This also applies to explicit paths passed to
 `run_cov_split.sh`. Existing targets are compared with the Git baseline.

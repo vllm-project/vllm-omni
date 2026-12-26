@@ -89,6 +89,13 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
         if not stage.final_output:
             continue
 
+        pooling = getattr(stage, "pooling_config", None)
+        if pooling is not None and str(getattr(pooling, "runner", "") or "").lower() == "pooling":
+            pooling_params = getattr(pooling, "default_pooling_params", None)
+            task = getattr(pooling_params, "task", None)
+            tasks.add(task if isinstance(task, str) and task else "token_classify")
+            continue
+
         output_types = {stage.final_output_type}
         audio_task = "speech"
         if isinstance(stage, VllmOmniDiffusionStageConfig):

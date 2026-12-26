@@ -1,0 +1,21 @@
+pipeline: qwen_audio_jev
+async_chunk: false
+dtype: bfloat16
+trust_remote_code: false
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+    gpu_memory_utilization: 0.3
+    runner: pooling
+    enforce_eager: true
+    enable_chunked_prefill: false
+    enable_prefix_caching: false
+    async_scheduling: false
+    max_num_batched_tokens: 2048
+    max_model_len: 2048
+    devices: "0"
+    hf_overrides:
+      architectures: ["JevForAudioDecision"]
+    default_pooling_params:
+      task: token_classify

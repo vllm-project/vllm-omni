@@ -225,6 +225,7 @@ include = ["vllm_omni*"]
     "transformers_utils/chat_templates/*.jinja",
 ]
 "vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
+"vllm_omni.model_executor.models.qwen_audio_jev" = ["NOTICE"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
 
 [tool.setuptools_scm]

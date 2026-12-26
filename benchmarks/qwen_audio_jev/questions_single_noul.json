@@ -1,0 +1,6 @@
+{
+  "speech_present": {
+    "type": "noul",
+    "instructions": "Does the audio contain human speech?"
+  }
+}

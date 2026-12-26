@@ -1,0 +1,48 @@
+{
+  "warmup": 3,
+  "repeat": 10,
+  "median_s": 0.14910719999897992,
+  "mean_s": 0.14852148450154345,
+  "min_s": 0.12108533599530347,
+  "max_s": 0.17387576900364365,
+  "p95_s": 0.17387576900364365,
+  "usage": {
+    "input_tokens": 385,
+    "output_tokens": 0
+  },
+  "answers": {
+    "speech_present": {
+      "type": "noul",
+      "noul": 0.9992903470993042,
+      "probabilities": {
+        "yes": 0.9992903470993042,
+        "no": 0.0007096529006958008
+      },
+      "confidence": 0.9992903470993042
+    },
+    "top_sound": {
+      "type": "choice",
+      "choice": "speech",
+      "probabilities": {
+        "speech": 0.9900636076927185,
+        "music": 0.009936419315636158
+      },
+      "confidence": 0.9900636076927185
+    },
+    "clarity": {
+      "type": "score",
+      "score": 1.1950086057186127,
+      "legend": {
+        "0": "unintelligible",
+        "1": "partly intelligible",
+        "2": "clearly intelligible"
+      },
+      "probabilities": {
+        "0": 0.004622076638042927,
+        "1": 0.7957472205162048,
+        "2": 0.19963069260120392
+      },
+      "confidence": 0.7957472205162048
+    }
+  }
+}

@@ -81,6 +81,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`facebook/SAM-3D-Body-B300.md`](./facebook/SAM-3D-Body-B300.md) | 3D human bodies (keypoints, MHR rig parameters, meshes) from person boxes in a video | 1x B300 |
 | [`fishaudio/Drama-3.md`](./fishaudio/Drama-3.md) | Historical online TTS results | 1x H200 141GB / 2x Ascend 910B 64GB |
 | [`FunAudioLLM/CosyVoice3-Ascend950PR.md`](./FunAudioLLM/CosyVoice3-Ascend950PR.md) | Online zero-shot voice cloning with WAV and streaming PCM | 1x Ascend 950PR |
+| [`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-RTX-5070-Ti.md`](./FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny-RTX-5070-Ti.md) | Online audio decisions (choice, noul, score) | 1x NVIDIA RTX 5070 Ti 16GB |
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Google/Magenta-RealTime-3.md`](./Google/Magenta-RealTime-3.md) | Full-duplex 48 kHz stereo music accompaniment | 1x RTX PRO 6000 Blackwell 96GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
