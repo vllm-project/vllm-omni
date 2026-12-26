@@ -1835,8 +1835,8 @@ opens or with any `session.update`; the `session.created` / `session.updated`
 echo reports the values in effect. `top_p` must lie in `(0, 1]` and `top_k` must
 be a positive integer; anything else is rejected with `invalid_top_p` /
 `invalid_top_k` and changes nothing. Omitted or `null`, a knob keeps the model
-plugin's default (MiniCPM-o 4.5 and Sage-Interaction sample stage 0 at
-`top_p=0.8`, `top_k=20`). Every model that applies the session `temperature`
+plugin's default. MiniCPM-o 4.5 samples stage 0 at `top_p=0.8`, `top_k=100`.
+Sage-Interaction uses `top_p=0.8`, `top_k=20`. Every model that applies the session `temperature`
 applies these too, except Haru, which takes `top_k` / `top_p` from `extra_body`. They are
 session-scoped: a `response.create` carrying them is rejected with
 `unsupported_native_response_options`.
