@@ -18,15 +18,34 @@ from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def _packets(rank, group):
-    for counts, groups in [((3, 3, 2, 2), 1), ((4,) * 4, 2)]:
+def _fail(*args, **kwargs):
+    raise torch.OutOfMemoryError("injected TP4 failure")
+
+
+def _failure(rank, stage):
+    if rank == 2:
+        return pytest.raises(torch.OutOfMemoryError, match="injected TP4 failure")
+    return pytest.raises(RuntimeError, match=f"{stage} failed on another TP rank")
+
+
+def _packets(rank, group, cpu_group):
+    for counts, groups in [((254, 254, 253, 253), 1), ((4,) * 4, 2)]:
         width = 128
         codes = torch.arange(sum(counts) * width).view(-1, width).remainder(251).to(torch.int8)
         scales = torch.arange(sum(counts) * groups).float().view(-1, groups) / 17
         audio = torch.full((1, 3, 64), rank, dtype=torch.bfloat16)
-        q, s, residual = gather_rows(
-            codes.split(counts)[rank], scales.split(counts)[rank], counts, group, audio=audio, source=2
-        )
+        shard = codes.split(counts)[rank], scales.split(counts)[rank]
+
+        def gather():
+            return gather_rows(lambda: shard, counts, group, cpu_group=cpu_group, audio=audio, source=2)
+
+        if min(counts) != max(counts):
+            with pytest.MonkeyPatch.context() as patch:
+                if rank == 2:
+                    patch.setattr(nn.functional, "pad", _fail)
+                with _failure(rank, "INT8 gather preparation"):
+                    gather()
+        q, s, residual = gather()
         assert torch.equal(q, codes)
         assert torch.equal(s.view(torch.int32), scales.view(torch.int32))
         assert torch.equal(residual, torch.full_like(audio, 2))
@@ -34,7 +53,14 @@ def _packets(rank, group):
     rows = 4
     codes = torch.arange(16 * 512).view(16, 512).remainder(251).to(torch.int8)
     scales = torch.arange(16 * 8).float().view(16, 8) / 19
-    q, s = exchange_heads(codes.chunk(4, 1)[rank].contiguous(), scales.chunk(4, 1)[rank], rows, group)
+    local = codes.chunk(4, 1)[rank].contiguous(), scales.chunk(4, 1)[rank]
+
+    def quantize():
+        return local
+
+    with _failure(rank, "INT8 head exchange preparation"):
+        exchange_heads(_fail if rank == 2 else quantize, rows, group, cpu_group=cpu_group)
+    q, s = exchange_heads(quantize, rows, group, cpu_group=cpu_group)
     assert torch.equal(q, codes.chunk(4)[rank])
     assert torch.equal(s, scales.chunk(4)[rank].t())
 
@@ -167,6 +193,29 @@ def _avatar(rank, group, cpu_group):
         block.self_attention.tp4_exchange = True
         patch.setattr(block.x_mlp, "can_split", lambda x, counts: counts == (6,) * 4)
         torch.testing.assert_close(body(), regular, rtol=0, atol=0)
+        attn = block.self_attention
+        avatar = attn.avatar
+
+        def fail_after_attention(*args, **kwargs):
+            result = avatar(*args, **kwargs)
+            inject.setattr(block.norm, "forward", _fail)
+            return result
+
+        for stage, module in (
+            ("Avatar video gather preparation", attn.x_proj),
+            ("Avatar audio projection", attn.a_proj),
+            ("Avatar audio preparation", attn),
+            ("MoE router projection", block.x_mlp.router.proj),
+        ):
+            with pytest.MonkeyPatch.context() as inject:
+                if rank == 2:
+                    if module is attn:
+                        inject.setattr(attn, "avatar", fail_after_attention)
+                    else:
+                        inject.setattr(module, "forward", _fail)
+                with _failure(rank, stage):
+                    body()
+            torch.testing.assert_close(body(), regular, rtol=0, atol=0)
 
 
 def _upload_errors(rank, group):
@@ -201,9 +250,9 @@ def _worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=60))
     try:
-        _packets(rank, dist.group.WORLD)
         cpu_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=30))
         try:
+            _packets(rank, dist.group.WORLD, cpu_group)
             _moe(rank, dist.group.WORLD, cpu_group)
             _avatar(rank, dist.group.WORLD, cpu_group)
         finally:

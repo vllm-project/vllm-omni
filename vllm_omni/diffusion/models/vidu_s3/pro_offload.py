@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Weight transfers for the opt-in Vidu S3 Pro TP4 profile.
-
-Only immutable checkpoint buffers may survive the lifetime of a stage.
-Runtime KV, generated latents and prompt-dependent state stay with the model.
-"""
+"""Offline TP4 stage caches and overlapped backbone upload."""
 
 from __future__ import annotations
 

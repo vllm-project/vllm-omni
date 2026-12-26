@@ -85,7 +85,6 @@ def test_retain_uploaded_expert_rank_slice(tmp_path, cpu_uploader):
     cache = OfflineStageCache()
     first = model()
     load_weights(first, path, tp_rank=2, tp_size=4, resident_buffers=cache.experts)
-    # Use the staged copy path on CPU, preserving the load -> upload -> retain order.
     transfer, _ = cpu_uploader
     first._apply(transfer)
     cache.retain_experts(first)

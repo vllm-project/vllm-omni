@@ -1436,7 +1436,7 @@ class MoEBlock(ViduS3BackboneBlock):
         ):
             cpu_group = get_world_group().cpu_group
             work = None
-            gathered: Tensor
+            gathered = None
 
             def start_video(local_video: Tensor) -> Tensor:
                 nonlocal work, gathered
@@ -1467,6 +1467,7 @@ class MoEBlock(ViduS3BackboneBlock):
             finally:
                 if work is not None:
                     work.wait()
+            assert gathered is not None
             weights, indices = self.x_mlp.router(gathered, cpu_group=cpu_group)
             audio_counts = sequence_counts(BODY_AUDIO, self.tp_group)
             out, partial = split_experts(
