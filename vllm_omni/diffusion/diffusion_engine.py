@@ -1755,12 +1755,19 @@ class DiffusionEngine:
             # scheduler-only request behind.
             self._ensure_request_stream_admitable(request.request_id)
             queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
-            if self._request_cancellations is not None:
+            request.cancellation_signal = None
+            created_signal = False
+            if self._request_cancellations is not None and not (
+                getattr(self, "execution_mode", None) is DiffusionExecutionMode.STEP_BATCH
+                and getattr(request, "use_step_execution", True)
+            ):
+                # Stepwise execution has no cancellation scope; keep signals for full-forward requests.
                 request.cancellation_signal = self._request_cancellations.create(request.request_id)
+                created_signal = True
             try:
                 request_id = self.scheduler.add_request(request)
             except BaseException:
-                if self._request_cancellations is not None:
+                if created_signal and self._request_cancellations is not None:
                     self._request_cancellations.finish(request.request_id)
                     request.cancellation_signal = None
                 raise
