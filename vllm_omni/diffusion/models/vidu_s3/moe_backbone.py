@@ -59,6 +59,8 @@ class EditingWindow(NamedTuple):
 class ViduS3MoEBackbone(nn.Module):
     """One causal Pro chunk per request; runtime cache sizes count latent frames."""
 
+    npu_static_kv: bool = False
+
     def __init__(
         self,
         *,
@@ -342,6 +344,11 @@ class ViduS3MoEBackbone(nn.Module):
                 dtype=torch.float32,
             )
             video = noise.to(self.device).reshape(1, frames, height, width, channels).permute(0, 4, 1, 2, 3)
+            prepared = None
+            if avatar and self.npu_static_kv:
+                histories = self.history if paged is None else paged.layers
+                if histories[0]:
+                    prepared = self._prepare_avatar_history(histories, height, width)
             window = None
             if not avatar and len(self.timesteps) > 2:
                 history = self.history if paged is None else tuple(paged.layers)
@@ -372,6 +379,7 @@ class ViduS3MoEBackbone(nn.Module):
                         references=refs,
                         commit=next_t == 0.0 and not clean_sink,
                         editing_window=window,
+                        prepared=prepared,
                         caption_cache=caption_cache,
                         reference_cache=reference_cache,
                         paged=paged,
@@ -386,6 +394,7 @@ class ViduS3MoEBackbone(nn.Module):
                     source=None,
                     references=refs,
                     commit=True,
+                    prepared=prepared,
                     caption_cache=caption_cache,
                     reference_cache=reference_cache,
                     paged=paged,
@@ -435,6 +444,7 @@ class ViduS3MoEBackbone(nn.Module):
         references: tuple[Tensor, ...],
         commit: bool,
         editing_window: EditingWindow | None = None,
+        prepared: PreparedAvatarHistory | None = None,
         caption_cache: list[AvatarCaptionKV] | None = None,
         reference_cache: list[AvatarReferenceKV] | None = None,
         paged: ViduS3PagedHistory | None = None,
@@ -453,6 +463,7 @@ class ViduS3MoEBackbone(nn.Module):
             references=references,
             save_kv=commit,
             editing_window=editing_window,
+            prepared=prepared,
             caption_kv=caption_cache or None,
             caption_pending=caption_cache if not caption_cache else None,
             reference_kv=reference_cache or None,
@@ -475,6 +486,31 @@ class ViduS3MoEBackbone(nn.Module):
                 self.chunk_index += 1
         return velocity
 
+    def _avatar_history_phases(
+        self, past_frames: int, past_audio: int, height: int, width: int, head_dim: int
+    ) -> tuple[RotaryPhases, RotaryPhases]:
+        return (
+            video_rotary(((past_frames, height, width),), 0, head_dim, self.device, mode="exp"),
+            temporal_rotary(
+                0, past_audio, head_dim // 4, self.device, mode="exp", interpolation=self.rope_interpolate_factor
+            ),
+        )
+
+    def _prepare_avatar_history(
+        self, histories: Sequence[Sequence[AvatarChunkKV]], height: int, width: int
+    ) -> PreparedAvatarHistory:
+        """Materialize the retained TP-local keys and values once. Never mutate paged history."""
+        past_frames = sum(len(h[0]) for h in histories[0]) // (height * width)
+        past_audio = sum(len(h[2]) for h in histories[0])
+        head_dim = self.patch_embed[0].out_features // self.num_heads
+        with torch.autocast(self.device.type, enabled=False):
+            phases = self._avatar_history_phases(past_frames, past_audio, height, width, head_dim)
+            layers = tuple(
+                block.self_attention.prepare_avatar_history(history, *phases)
+                for block, history in zip(self.vidu_blocks, histories, strict=True)
+            )
+        return PreparedAvatarHistory(phases, layers)
+
     def forward_step(
         self,
         video: Tensor,
@@ -486,6 +522,7 @@ class ViduS3MoEBackbone(nn.Module):
         references: tuple[Tensor, ...],
         save_kv: bool,
         editing_window: EditingWindow | None = None,
+        prepared: PreparedAvatarHistory | None = None,
         caption_kv: list[AvatarCaptionKV] | None = None,
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: list[AvatarReferenceKV] | None = None,
@@ -516,6 +553,11 @@ class ViduS3MoEBackbone(nn.Module):
                 past_audio = sum(len(key) for _, _, key, _ in cached)
                 audio_length = audio.shape[-1]
                 audio = self.a_embed(split_sequence(audio[0].T.to(self.device, self.dtype), self.tp_group))
+                history_phases = (
+                    prepared.phases
+                    if prepared is not None
+                    else self._avatar_history_phases(past_frames, past_audio, height, width, head_dim)
+                )
                 pos = AvatarPositions(
                     video_rotary(
                         ((frames, height, width),),
@@ -532,21 +574,7 @@ class ViduS3MoEBackbone(nn.Module):
                         mode="exp",
                         interpolation=self.rope_interpolate_factor,
                     ),
-                    video_rotary(
-                        ((past_frames, height, width),),
-                        0,
-                        head_dim,
-                        self.device,
-                        mode="exp",
-                    ),
-                    temporal_rotary(
-                        0,
-                        past_audio,
-                        head_dim // 4,
-                        self.device,
-                        mode="exp",
-                        interpolation=self.rope_interpolate_factor,
-                    ),
+                    *history_phases,
                     video_rotary(
                         reference_grids,
                         0,
@@ -574,7 +602,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption,
                         step,
                         pos,
-                        history,
+                        history if prepared is None else prepared.layers[i],
                         caption_kv=None if caption_kv is None else caption_kv[i],
                         caption_pending=caption_pending,
                         reference_kv=None if reference_kv is None else reference_kv[i],
@@ -741,8 +769,21 @@ class AvatarPositions(NamedTuple):
     caption_tokens: int
 
 
+AvatarChunkKV = tuple[Tensor, Tensor, Tensor, Tensor]
 AvatarCaptionKV = tuple[Tensor, Tensor]
 AvatarReferenceKV = tuple[Tensor, Tensor]
+
+
+class PreparedAvatarLayer(NamedTuple):
+    video_key: Tensor
+    video_value: Tensor
+    audio_key: Tensor
+    audio_value: Tensor
+
+
+class PreparedAvatarHistory(NamedTuple):
+    phases: tuple[RotaryPhases, RotaryPhases]
+    layers: tuple[PreparedAvatarLayer, ...]
 
 
 class EditingPositions(NamedTuple):
@@ -1032,6 +1073,22 @@ class MoEAttention(nn.Module):
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
 
+    def prepare_avatar_history(
+        self,
+        history: Sequence[AvatarChunkKV],
+        video_phases: RotaryPhases,
+        audio_phases: RotaryPhases,
+    ) -> PreparedAvatarLayer:
+        """Pro retains raw keys. Apply each modality's RMSNorm and the video identity bias."""
+        hk, video_value, hak, audio_value = (torch.cat(parts) for parts in zip(*history, strict=True))
+        video_key = apply_rotary(
+            hk, video_phases, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+        ) + self.r_embed.weight[0].to(hk.dtype)
+        audio_key = apply_rotary(
+            hak, audio_phases, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+        )
+        return PreparedAvatarLayer(video_key, video_value, audio_key, audio_value)
+
     def avatar(
         self,
         video,
@@ -1080,21 +1137,12 @@ class MoEAttention(nn.Module):
         )
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
-            hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(
-                apply_rotary(
-                    hk, pos.history_video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-                )
-                + identity
-            )
-            video_values.append(hv)
-            hak = apply_rotary(
-                hak, pos.history_audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-            )
-            video_keys.append(hak)
-            video_values.append(history_audio_value)
-            audio_keys.append(hak)
-            audio_values.append(history_audio_value)
+            if not isinstance(history, PreparedAvatarLayer):
+                history = self.prepare_avatar_history(history, pos.history_video, pos.history_audio)
+            video_keys.extend((history.video_key, history.audio_key))
+            video_values.extend((history.video_value, history.audio_value))
+            audio_keys.append(history.audio_key)
+            audio_values.append(history.audio_value)
 
         ref_out = None
         if reference_kv is not None:

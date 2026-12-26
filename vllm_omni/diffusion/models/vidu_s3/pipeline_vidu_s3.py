@@ -433,6 +433,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.stage_residency = cfg.get("stage_residency", "auto")
         if self.stage_residency not in ("auto", "resident", "cpu_offload"):
             raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
+        self.npu_static_kv = False
+        if od_config.step_execution and self.task == "avatar":
+            from vllm_omni.platforms.npu import is_a5
+
+            self.npu_static_kv = is_a5(self.device)
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
@@ -779,6 +784,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self._validate_cuda_graph_residency()
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
+            if self.npu_static_kv:
+                self.backbone.npu_static_kv = True
             if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
                 # The first avatar chunk carries one latent frame more than the
                 # body chunks; editing chunks and conditions are smaller.
@@ -825,16 +832,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         static_tokens = MAX_TEXT_TOKENS + (0 if avatar else 2 * self.ar_grid_tokens)
         condition_bytes = 4 * layers * heads * head_size * static_tokens
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
-        graph_kv_bytes = 0
+        avatar_kv_bytes = 0
         if self.avatar_cuda_graph:
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             cond_kv_tokens = HEAD_AUDIO + segments * BODY_AUDIO + MAX_TEXT_TOKENS
-            graph_kv_bytes = (
+            avatar_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
-        elif avatar and self.variant == "mini" and self.device.type == "musa":
+        elif self.npu_static_kv and self.variant == "pro":
+            avatar_kv_bytes = 4 * layers * heads * head_size * retained
+        elif self.npu_static_kv or (avatar and self.variant == "mini" and self.device.type == "musa"):
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
-            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
+            avatar_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
@@ -847,7 +856,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             kv_branches=(ARDiffusionKVBranchSpec(AR_KV_BRANCH, 0),),
             session_capacity=1,
             model_owned_state_bytes_per_session=(
-                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes + refiner_graph_bytes
+                condition_bytes + media_bytes + self._offloaded_stage_bytes + avatar_kv_bytes + refiner_graph_bytes
             ),
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=128,

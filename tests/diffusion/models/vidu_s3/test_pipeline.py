@@ -1974,6 +1974,41 @@ def test_avatar_attention_replicated_audio_and_static_kv_match_dynamic(tmp_path,
     assert short_cond.audio.key.shape == (2, 1, 16)
 
 
+@pytest.mark.parametrize(("variant", "degree"), [("mini", 1), ("mini", 4), ("pro", 4)])
+def test_avatar_npu_static_kv_budget(tmp_path, monkeypatch, variant, degree):
+    parallel = (
+        DiffusionParallelConfig(ulysses_degree=degree)
+        if variant == "mini"
+        else DiffusionParallelConfig(tensor_parallel_size=degree)
+    )
+    config = _config_for(tmp_path, f"avatar-{variant}", parallel)
+    config.model_config.update(ar_diffusion_max_grid_tokens=1152, stage_residency="resident")
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "resolve_checkpoint",
+        lambda *_: ({"num_attention_heads": 32, "hidden_size": 4096, "num_layers": 24}, None),
+    )
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: False)
+    before = ViduS3Pipeline(od_config=config).ar_diffusion_kv_cache_spec()
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    pipe = ViduS3Pipeline(od_config=config)
+    after = pipe.ar_diffusion_kv_cache_spec()
+    assert before.segmented == after.segmented
+    tokens = (19 + 3) * 1152 + 25 + 4096 if variant == "mini" else 19 * 1152 + 8 + 6 * 25
+    assert after.model_owned_state_bytes_per_session - before.model_owned_state_bytes_per_session == (
+        4 * 24 * (32 // degree) * 128 * tokens
+    )
+
+    monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+    for stage in ("backbone", "vae", "refiner"):
+        monkeypatch.setattr(pipe, f"load_{stage}", torch.nn.Identity)
+    pipe.load_weights([])
+    assert pipe.backbone.npu_static_kv
+
+
 def test_avatar_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
