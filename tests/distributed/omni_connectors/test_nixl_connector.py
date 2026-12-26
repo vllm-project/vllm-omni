@@ -819,6 +819,58 @@ def test_transfer_done_releases_the_producer_buffer(producer, consumer):
     assert producer._agent.registered == []
 
 
+@pytest.mark.usefixtures("reliable_claim_queries")
+def test_cleanup_prefix_reclaims_only_unclaimed_chunks_of_its_request(producer, consumer):
+    request_id = "req-prefix"
+    unclaimed_keys = [f"{request_id}_0_0", f"{request_id}_0_2"]
+    claimed_key = f"{request_id}_0_1"
+    sibling_keys = [
+        f"{request_id}_1_0",
+        f"{request_id}_0_suffix",
+        f"{request_id}_0_0_0",
+    ]
+    for key in (*unclaimed_keys, claimed_key, *sibling_keys):
+        assert producer.put("0", "1", key, torch.ones(2))[0]
+    resolved = consumer._resolve_metadata(claimed_key, None)
+    assert resolved is not None
+    assert producer._pending[claimed_key].claims == {resolved["claim_id"]}
+    registered_before = len(producer._agent.registered)
+    assert registered_before == 6
+
+    assert producer.cleanup_prefix(f"{request_id}_0_") == 2
+
+    for key in unclaimed_keys:
+        assert key not in producer._pending
+        assert key not in producer._published
+    assert claimed_key in producer._pending
+    assert producer._pending[claimed_key].claims == {resolved["claim_id"]}
+    for key in sibling_keys:
+        assert key in producer._pending and key in producer._published
+    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 2
+    assert producer.cleanup_prefix(f"{request_id}_0_") == 0
+
+    consumer._notify_transfer_done(claimed_key, resolved)
+    assert claimed_key not in producer._pending
+    assert claimed_key not in producer._published
+    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 3
+
+
+@pytest.mark.usefixtures("reliable_claim_queries")
+def test_cleanup_prefix_waits_for_completion_ack_of_claimed_payload(producer, consumer):
+    key = "req-claimed_0_0"
+    _, _, metadata = producer.put("0", "1", key, torch.ones(2))
+    resolved = consumer._resolve_metadata(key, metadata)
+    assert resolved is not None
+
+    assert producer.cleanup_prefix("req-claimed_0_") == 0
+    assert key in producer._pending
+    assert producer._agent.registered
+
+    consumer._notify_transfer_done(key, resolved)
+    assert key not in producer._pending
+    assert not producer._agent.registered
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_ephemeral_ownership_endpoint_supports_metadata_discovery(nixl_connector_cls, direct):
     connector = nixl_connector_cls({"host": "127.0.0.1", "zmq_port": 0})

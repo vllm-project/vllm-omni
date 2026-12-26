@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
+import msgspec
 import pytest
 import torch
 from vllm import SamplingParams
@@ -1742,6 +1743,114 @@ def test_release_reclaims_segments_no_downstream_stage_consumed(plane):
     finally:
         downstream.close()
         connector.close()
+
+
+@pytest.fixture
+def nixl_sender_cls(monkeypatch):
+    """NixlConnector with the optional NIXL dependency stubbed out."""
+    import sys
+    import types
+
+    class _FakeNixlAgent:
+        def __init__(self, name, config=None):
+            self.name = name
+            self.registered = []
+
+        def get_reg_descs(self, regions, memory_type):
+            return ("reg", tuple(regions), memory_type)
+
+        def register_memory(self, descs, backends=None):
+            self.registered.append(descs)
+
+        def deregister_memory(self, descs):
+            if descs in self.registered:
+                self.registered.remove(descs)
+
+        def get_agent_metadata(self):
+            return f"agent-metadata-{self.name}".encode()
+
+    stub = types.ModuleType("vllm.distributed.nixl_utils")
+    setattr(stub, "NixlWrapper", _FakeNixlAgent)
+    setattr(stub, "nixl_agent_config", None)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.nixl_utils", stub)
+
+    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import NixlConnector
+
+    return NixlConnector
+
+
+def test_release_reclaims_unread_nixl_payloads_when_request_finishes(plane, nixl_sender_cls):
+    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import (
+        _GET_META_MSG,
+        _META_NOT_FOUND,
+        _XFER_DONE_MSG,
+    )
+
+    ext_id = f"release_{uuid.uuid4().hex}"
+    other_id = f"release_{uuid.uuid4().hex}"
+    connector = nixl_sender_cls({"stage_id": 0, "role": "sender", "host": "127.0.0.1", "zmq_port": 0})
+    plane.__dict__.update(_omni_connector=connector, _stage_id=0, _request_ids_mapping={})
+    plane.register_request(_new_request(external_req_id=ext_id))
+    unread_key = f"{ext_id}_0_0"
+    claimed_key = f"{ext_id}_0_1"
+    sibling_keys = [f"{ext_id}_1_0", f"{other_id}_0_0"]
+    try:
+        for key in (unread_key, claimed_key, *sibling_keys):
+            assert connector.put("0", "1", key, torch.ones(2))[0]
+        reply = connector._handle_handshake_message(
+            _GET_META_MSG + msgspec.msgpack.encode({"key": claimed_key, "claim_id": "claim-1"})
+        )
+        assert reply != _META_NOT_FOUND
+        assert connector._pending[claimed_key].claims == {"claim-1"}
+        assert len(connector._agent.registered) == 4
+
+        assert plane.release_shm_resources([ext_id]) == 0
+        assert plane._deferred_shm_releases == {ext_id}
+        assert unread_key in connector._pending
+        assert len(connector._agent.registered) == 4
+
+        plane._cleanup_finished_entries(["internal"])
+
+        assert not plane._deferred_shm_releases
+        assert unread_key not in connector._pending
+        assert unread_key not in connector._published
+        assert claimed_key in connector._pending
+        assert connector._pending[claimed_key].claims == {"claim-1"}
+        for key in sibling_keys:
+            assert key in connector._pending
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 3
+
+        generation = connector._pending[claimed_key].generation
+        connector._handle_handshake_message(
+            _XFER_DONE_MSG
+            + msgspec.msgpack.encode({"key": claimed_key, "generation": generation, "claim_id": "claim-1"})
+        )
+        assert claimed_key not in connector._pending
+        assert claimed_key not in connector._published
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 2
+
+        late_key = f"{ext_id}_0_2"
+        assert connector.put("0", "1", late_key, torch.ones(2))[0]
+        assert plane.release_shm_resources([ext_id, "unknown"]) == 1
+        assert late_key not in connector._pending
+        assert not plane._deferred_shm_releases
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 2
+    finally:
+        for pending in connector._pending.values():
+            pending.claims.clear()
+        connector.close()
+
+
+def test_release_ignores_connectors_without_prefix_cleanup(plane):
+    calls = []
+
+    class _ExactCleanupConnector:
+        def cleanup(self, request_id):
+            calls.append(request_id)
+
+    plane.__dict__.update(_omni_connector=_ExactCleanupConnector(), _stage_id=0, _request_ids_mapping={})
+    assert plane.release_shm_resources(["req"]) == 0
+    assert calls == []
 
 
 @pytest.mark.parametrize("typed_payload", [False, True])

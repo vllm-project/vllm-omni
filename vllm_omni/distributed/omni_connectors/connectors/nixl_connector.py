@@ -514,6 +514,29 @@ class NixlConnector(OmniConnectorBase):
             return
         self._release_pending(pending)
 
+    def cleanup_prefix(self, key_prefix: str) -> int:
+        """Release unclaimed pending payloads named ``{key_prefix}{chunk_id}``.
+
+        Only keys still pending with a bare integer chunk suffix match, so
+        another request whose id merely shares the prefix is never released.
+        Claimed payloads stay until their completion ACK. Returns the released
+        payload count.
+        """
+        with self._state_lock:
+            matched = [
+                (key, pending)
+                for key, pending in self._pending.items()
+                if key.startswith(key_prefix) and key[len(key_prefix) :].isdigit()
+            ]
+        released = 0
+        for key, pending in matched:
+            taken = self._take_pending(key, expected=pending)
+            if taken is None:
+                continue
+            self._release_pending(taken)
+            released += 1
+        return released
+
     def _release_pending(self, pending: _PendingPayload) -> None:
         for reg_descs in pending.registrations:
             self._safe_call(self._agent.deregister_memory, reg_descs)
