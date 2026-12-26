@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
+from vllm_omni.diffusion.data import OmniDiffusionConfig, parse_attention_config, resolve_model_class_name
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.magi2.pipeline_magi2 import (
     MAGI2_AUDIO_SAMPLE_RATE,
@@ -22,6 +22,7 @@ from vllm_omni.diffusion.models.magi2.pipeline_magi2 import (
     Magi2Pipeline,
     _Magi2StagedComponent,
     _resolve_checkpoint_root,
+    _resolve_linear_quant_config,
     _validate_native_topology,
 )
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import Magi2DataProxy
@@ -377,6 +378,28 @@ def _topology_config(**overrides):
     return config
 
 
+def test_bf16_accepts_unused_attention_preset():
+    preset = {"backend": "FLASH_ATTN", "quant": {"precision": "mxfp8"}}
+    attention = parse_attention_config({"presets": {"spare": preset}})
+    _validate_native_topology(_topology_config(diffusion_attention_config=attention))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tensor_parallel_size": 2},
+        {"use_hsdp": True},
+        {"data_parallel_size": 2, "enable_distributed_layerwise_offload": True, "dlo_use_allgather": True},
+    ],
+)
+def test_linear_quantization_rejects_incompatible_topology(overrides):
+    config = _topology_config(sequence_parallel_size=4, ulysses_degree=4, **overrides)
+    config.quantization_config = {"transformer": None}
+    _validate_native_topology(config, linear_quantized=_resolve_linear_quant_config(config) is not None)
+    with pytest.raises(ValueError, match="DiT TP1 without HSDP or AllGather DLO"):
+        _validate_native_topology(config, linear_quantized=True)
+
+
 def test_native_topology_accepts_qualified_tensor_parallelism():
     _validate_native_topology(_topology_config(tensor_parallel_size=4))
 
@@ -418,7 +441,11 @@ def test_native_topology_accepts_single_device_layerwise_with_cpu_staging():
 def test_native_topology_requires_dlo_rank_local_mode():
     with pytest.raises(ValueError, match="dlo-no-use-allgather"):
         _validate_native_topology(_topology_config(enable_distributed_layerwise_offload=True))
-    _validate_native_topology(_topology_config(enable_distributed_layerwise_offload=True, dlo_use_allgather=False))
+    config = _topology_config(
+        sequence_parallel_size=4, ulysses_degree=4, enable_distributed_layerwise_offload=True, dlo_use_allgather=False
+    )
+    _validate_native_topology(config)
+    _validate_native_topology(config, linear_quantized=True)
 
 
 def test_native_topology_accepts_four_device_hsdp_cfg_and_vae_layouts():

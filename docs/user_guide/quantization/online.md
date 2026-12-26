@@ -39,6 +39,34 @@ MXFP4 are documented for the Ascend NPU path.
 | MXFP8 W8A8 | [MXFP8](mxfp8.md) | Wan2.2-T2V-A14B, Wan2.2-I2V-A14B, Wan2.2-TI2V-5B | Validated on Ascend NPU and Intel XPU |
 | MXFP4 W4A4 | [MXFP4](mxfp4.md) | Wan2.2-T2V-A14B, Wan2.2-I2V-A14B | Ascend NPU only; TI2V-5B is not supported |
 
+### MAGI-2 Preview
+
+On Ascend NPU, start from the BF16 checkpoint with DiT tensor parallelism set to 1.
+Omit the quantization flag for BF16. With single-device layerwise offload,
+`{"transformer":null}` also keeps the initial load on CPU. For HSDP, omit the
+flag because an explicit null can change the initial device and broadcast loading.
+
+Append one of the following options to quantize only the non-expert DiT linear projections.
+The experts, attention kernel, text encoder and VAEs keep their original precision.
+
+**MXFP8** requires Ascend 950 (A5). Both modes were tested on Ascend 950PR.
+
+```bash
+--diffusion-quantization-config '{"transformer":{"method":"online","linear":{"weight":"mxfp8"}}}'
+```
+
+The shorthand `{"transformer":{"method":"mxfp8"}}` also requests expert quantization,
+which MAGI-2 Preview currently rejects.
+
+**INT8** validation covers projection accuracy and short requests only.
+
+```bash
+--diffusion-quantization-config '{"transformer":{"method":"int8"}}'
+```
+
+For both formats, disable HSDP and AllGather DLO. To use rank-local distributed
+layerwise offload, pass `--enable-distributed-layerwise-offload --dlo-no-use-allgather`.
+
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
 
 Online quantization is not currently validated for the omni/TTS stages. For
