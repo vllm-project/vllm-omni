@@ -131,6 +131,17 @@ QWEN3_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(
     ),
 )
 
+QWEN3_OMNI_DUPLEX_THINKER_ONLY_PIPELINE = replace(
+    QWEN3_OMNI_THINKER_ONLY_PIPELINE,
+    model_type="qwen3_omni_moe_duplex_thinker_only",
+    default_deploy_config_name="qwen3_omni_duplex_thinker_only.yaml",
+    duplex_plugin=QWEN3_OMNI_PIPELINE.duplex_plugin,
+    stages=tuple(
+        replace(stage, supports_native_mrv2_data_plane=True, supports_duplex_mrv2=True)
+        for stage in QWEN3_OMNI_THINKER_ONLY_PIPELINE.stages
+    ),
+)
+
 
 @pipeline_cfg_resolver(config_type=(Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig))
 def resolve_qwen3_omni_pipeline(

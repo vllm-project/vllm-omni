@@ -1945,6 +1945,15 @@ def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
     assert [stage.yaml_engine_args["session_mode"] for stage in merged] == ["duplex", "duplex", "duplex"]
 
 
+def test_qwen3_omni_duplex_thinker_only_keeps_thinker_runtime_settings(monkeypatch):
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
+    deploy = load_deploy_config(_DEPLOY_DIR / "qwen3_omni_duplex_thinker_only.yaml")
+    (thinker,) = merge_pipeline_deploy(OMNI_PIPELINES[deploy.pipeline], deploy)
+    assert thinker.yaml_engine_args["supports_native_mrv2_data_plane"] is True
+    assert thinker.yaml_engine_args["supports_duplex_mrv2"] is True
+    assert thinker.yaml_engine_args["compilation_config"]["custom_ops"] == ["+rotary_embedding"]
+
+
 @pytest.mark.parametrize("mooncake", [None, {"config_file": "/store.json", "namespace": "turn-test"}])
 def test_mooncake_turn_acceptance_overrides_resolve(tmp_path, mooncake):
     from tests.engine.test_mooncake_turn_consistency_qwen3 import REVISION, WORKER, _stage_overrides

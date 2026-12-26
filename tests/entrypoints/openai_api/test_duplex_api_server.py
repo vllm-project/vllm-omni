@@ -14,9 +14,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
 from starlette.websockets import WebSocketDisconnect
+from transformers import Qwen3OmniMoeConfig
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 
 import vllm_omni.entrypoints.duplex.openai as duplex_openai
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config import stage_config
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig, StagePipelineConfig
@@ -367,6 +369,15 @@ def test_minicpmo_serving_profiles(monkeypatch, deploy_name, expected):
     monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: MINICPMO_4_5_PIPELINE)
     assert api_server._should_serve_duplex("openbmb/MiniCPM-o-4_5", {"deploy_config": deploy_name}) is expected
     assert api_server._should_serve_duplex("openbmb/MiniCPM-o-4_5", {}) is True
+
+
+@pytest.mark.parametrize(
+    "deploy_name,expected", [("qwen3_omni_duplex_thinker_only.yaml", True), ("qwen3_omni_moe_thinking.yaml", False)]
+)
+def test_qwen3_omni_thinker_only_serving_profiles(monkeypatch, deploy_name, expected):
+    monkeypatch.setattr("vllm_omni.config.config_factory.get_config", lambda *_, **__: Qwen3OmniMoeConfig())
+    kwargs = {"deploy_config": get_deploy_config_path(deploy_name)}
+    assert api_server._should_serve_duplex("Qwen/Qwen3-Omni-30B-A3B-Instruct", kwargs) is expected
 
 
 @pytest.mark.parametrize(

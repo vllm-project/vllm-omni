@@ -1,0 +1,27 @@
+pipeline: qwen3_omni_moe_duplex_thinker_only
+async_chunk: false
+session_mode: duplex
+
+trust_remote_code: true
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    max_num_seqs: 64
+    max_num_batched_tokens: 32768
+    gpu_memory_utilization:
+      default: 0.9
+      cuda: 0.92
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 2048
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        env:
+          PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
