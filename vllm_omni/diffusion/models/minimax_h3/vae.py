@@ -36,6 +36,7 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .offline_quantization import OfflineComponentCheckpoint, load_offline_vae_weights
 from .ops import install_h3_vae_encoder_fusion, install_h3_vae_optimizations
+from .ops.vae.npu_skip_noop_pad import install_npu_skip_noop_pad
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
@@ -572,6 +573,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
+        install_npu_skip_noop_pad(self.remote.model, device=device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         encoder = getattr(self.remote.model, "encoder", None)
         self._encode_bf16 = _encode_bf16_enabled()
