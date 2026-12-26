@@ -17,6 +17,10 @@ Model-agnostic serving benchmarks for TTS models, including Qwen3-TTS and VoxCPM
 - **Dataset**: Seed-TTS full or text-only datasets, plus bundled smoke/design prompts under `build_dataset/`
 - **Key metrics**: TTFP (time to first audio packet), E2E latency, RTF (real-time factor), throughput (audio seconds / wall-clock second)
 
+### [Music](music/README.md) — Song Generation
+
+WildSongBench serving benchmark through `vllm bench serve`, with a `bench_music` convenience wrapper. Measures full-song latency, audio throughput, RTF, and optional lyric PER evaluation with configurable ASR repeats and candidate selection.
+
 ### [Diffusion](diffusion/README.md) — Image and Video Generation
 
 Online-serving benchmark for diffusion image/video models, sending requests to the configured vLLM serving endpoint (`/v1/chat/completions`, `/v1/images/generations`, or `/v1/videos`, depending on backend/task).

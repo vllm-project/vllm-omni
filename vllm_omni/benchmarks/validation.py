@@ -17,14 +17,14 @@ def positive_finite(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
-def request_coverage(outputs: Sequence[BenchmarkOutput]) -> dict[str, int]:
+def request_coverage(outputs: Sequence[BenchmarkOutput], *, require_audio_ttfp: bool = True) -> dict[str, int]:
     """Keep counts even when the CLI drops per-request details from its artifact."""
     return {
         "request_count": len(outputs),
         "successful_audio_requests": sum(
             o.success
             and positive_finite(getattr(o, "audio_duration", None))
-            and positive_finite(getattr(o, "audio_ttfp", None))
+            and positive_finite(getattr(o, "audio_ttfp" if require_audio_ttfp else "audio_latency", None))
             and positive_finite(getattr(o, "audio_rtf", None))
             for o in outputs
         ),
