@@ -12,6 +12,20 @@ with 32 GiB each and run one offline request at a time through `Omni`.
 | `avatar-mini`, `editing-mini` | Dense INT8 | `ulysses_degree=4` | CPU |
 | `avatar-pro`, `editing-pro` | MoE W4A8 | `tensor_parallel_size=4` | Sharded across the four TP ranks |
 
+## Optional Avatar Mini Refiner kernels on Ascend NPUs
+
+Set `model_config.enable_ascend_refiner_kernels` to `true` to enable native
+RMSNorm and tiled video RoPE for the INT8 Avatar Mini Refiner. The switch
+defaults to `false` and is independent of the NPU model and number of ranks.
+Weighted Q/K normalization can run even when Triton-Ascend is unavailable.
+In that case, or for unsupported layouts, RoPE uses grouped rotation.
+Video modulation keeps indexed scaling for tensor selectors. Only scalar
+selectors and the audio path can fold the scale into RMSNorm.
+On devices using native weight-quantized matmul, the same opt-in lets eligible
+video projections use transposed weight views. Other layers keep their usual
+layout and the A5 groupwise path stays unchanged. The reference
+platform is Ascend A2. Check kernel parity on your target NPU before deployment.
+
 ## Environment
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)

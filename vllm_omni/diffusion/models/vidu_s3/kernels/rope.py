@@ -448,6 +448,7 @@ def apply_rotary(
     output_dtype: torch.dtype | None = None,
     add_bias: Tensor | None = None,
     out: Tensor | None = None,
+    prefer_native: bool = False,
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
 
@@ -488,16 +489,19 @@ def apply_rotary(
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        if has_norm:
-            x = _apply_rms_norm_torch(
-                x,
-                dim,
-                norm_weight,
-                intermediate_cast=intermediate_cast,
-                norm_bf16_gain=norm_bf16_gain,
-            )
         result = vidu_s3.apply_grouped_rotary(
-            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
+            x,
+            cosine,
+            sine,
+            widths,
+            fused=fused,
+            low_precision=low_precision,
+            dtype=target_dtype,
+            prefer_native=prefer_native,
+            apply_norm=has_norm,
+            norm_weight=norm_weight,
+            intermediate_cast=intermediate_cast,
+            norm_bf16_gain=norm_bf16_gain,
         )
         if add_bias is not None:
             result = result + add_bias.to(target_dtype)
