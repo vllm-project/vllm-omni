@@ -271,6 +271,37 @@ After that, begin a new plan with a new screenshot when it is the planner's turn
 A `wait` changes nothing on the screen. It comes back as `ok`, or with a reason if a step before it failed. What it means
 is up to you.
 
+### A speech recognizer and a vision language model
+
+`cascade_proxy.py` puts a recognizer and a VLM, each on its own vLLM server, behind the events the page uses, so the
+page, its tasks and its trace stay the same. The chat model needs tool calls, so start it with automatic tool choice
+and the parser of its family. On one GPU, split the memory between the two servers.
+
+```bash
+vllm serve Qwen/Qwen3-ASR-1.7B --port 8001 --gpu-memory-utilization 0.08
+vllm serve Qwen/Qwen3.8-27B --port 8002 --gpu-memory-utilization 0.75 --max-model-len 32768 \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder
+python examples/online_serving/realtime_agent_web/cascade_proxy.py \
+  --asr http://localhost:8001 --asr-model Qwen/Qwen3-ASR-1.7B \
+  --llm http://localhost:8002 --llm-model Qwen/Qwen3.8-27B \
+  --allowed-origins http://localhost:7870 --port 8091
+```
+
+On the page, keep the server at `ws://localhost:8091`. The model field and **Help** work as before; the page's own
+question about your request also goes through the proxy.
+
+The proxy cuts sentences with the same detector and settings as `server_vad`, and answers when a sentence ends or the
+page sends `response.create`. Each answer sees what was said and shown before it started. If the last sentence can't be
+transcribed, or is transcribed as nothing, the answer ends `failed` without steps, and the next one tries that sentence
+again. A sentence that was never heard before a later one shows up to the model as unheard.
+
+What is different from a duplex model:
+
+- A word the recognizer gets wrong stays wrong. For "Sorry, make that Lyon." Qwen3-ASR wrote "Leon", so the model
+  changed the name in the order form, not the city. The screen can't help the recognizer.
+- The reply starts only after the transcript and the whole chat answer are back, so the first step comes later.
+- The saved trace keeps the model name from the page, not the two models behind the proxy.
+
 ## Limits
 
 - Qwen3-Omni often clicks Send in the order form before you ask. When you add or change something and don't ask to send,
