@@ -587,7 +587,7 @@ def duplex_chunk_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dic
             else:
                 rows.append(row)
     result = _flat_latency_keys(rows, DUPLEX_CHUNK_LATENCY_FIELDS)
-    if rows:
+    if rows or after_input:
         result["num_duplex_chunk_untimed"] = sum(row["in_engine_ms"] is None for row in rows)
         result["num_duplex_chunk_after_input"] = after_input
     return result

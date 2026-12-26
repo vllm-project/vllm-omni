@@ -455,6 +455,8 @@ def test_chunk_metrics_pool_sessions_into_flat_keys(capsys) -> None:
         "num_duplex_chunk_after_input": 1,
     }
     assert duplex_chunk_metrics([{}]) == {}
+    only_silence = [{"units_expected": 0, "chunk_metrics": [{"seq": 1, "in_engine_ms": 9.0, "queue_ms": 1.0}]}]
+    assert duplex_chunk_metrics(only_silence) == {"num_duplex_chunk_untimed": 0, "num_duplex_chunk_after_input": 1}
     report = build_duplex_metrics_report(request_metrics=[], session_metrics=sessions)
     assert report["num_duplex_chunk_untimed"] == 1
 

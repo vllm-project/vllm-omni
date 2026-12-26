@@ -880,9 +880,9 @@ the server adds itself while an append is late, or a barge-in, shifts that cut. 
 are left out. Omni-DuplexEval without `unit_receipts` pools the silence too, which sets the queue p99. The server keeps
 a session's last 256 turns, so a longer session reports only those. Chunks without stage spans, and chunks of turns that
 the final-turn and missing-stage rules of `duplex_busy_rtf` leave out, have no times; `num_duplex_chunk_untimed` counts
-them. Each session row lists all its chunks under `chunk_metrics`. For turn-commit plugins such as Qwen3-Omni a chunk is
-a whole turn. These keys show where a unit's time goes inside the server; `unit_miss_rate` says whether it was late for
-the client.
+those among the pooled chunks. Each session row lists all its chunks under `chunk_metrics`. For turn-commit plugins such
+as Qwen3-Omni a chunk is a whole turn. These keys show where a unit's time goes inside the server; `unit_miss_rate` says
+whether it was late for the client.
 
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
 audio and vision dispatch intervals of prefetched embeddings used by the turn.
