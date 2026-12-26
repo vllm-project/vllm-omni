@@ -531,6 +531,25 @@ class TestDistributedLayerwiseOffloadHook:
         hook.offload_layer()
         assert not hook.is_materialized
 
+    def test_prefetch_ready_event_follows_latest_prefetched_slot(self, patched_offload_runtime):
+        hook = DistributedLayerwiseOffloadHook(
+            next_block=nn.Linear(2, 2),
+            device=torch.device("cpu"),
+            dp_group=None,
+            dp_size=1,
+            rank=0,
+            pin_memory=False,
+        )
+        assert hook.prefetch_ready_event() is None
+
+        hook.ready_events[1] = second_event = object()
+        hook._prefetched_slot = 1
+        assert hook.prefetch_ready_event() is second_event
+
+        hook.ready_events[0] = first_event = object()
+        hook._prefetched_slot = 0
+        assert hook.prefetch_ready_event() is first_event
+
     def test_initialize_failure_keeps_next_block_materialized(self, monkeypatch, patched_offload_runtime):
         current_block = nn.Linear(2, 2)
         next_block = nn.Linear(2, 2)

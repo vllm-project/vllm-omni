@@ -171,6 +171,27 @@ class TestLayerwiseOffloadHook:
         assert next_block.weight.stride() == expected_stride
         assert torch.equal(next_block.weight, expected)
 
+    def test_prefetch_ready_event_reports_the_latest_prefetch(self, patched_offload_runtime):
+        current_block, next_block = nn.Linear(2, 2), nn.Linear(2, 2)
+        hook = LayerwiseOffloadHook(
+            next_block=next_block,
+            device=torch.device("cpu"),
+            stream=DummyStream(),
+            pin_memory=False,
+        )
+        hook.initialize_hook(current_block)
+        assert hook.prefetch_ready_event() is None
+
+        hook.prefetch_layer(non_blocking=False)
+        first = hook.prefetch_ready_event()
+        assert first is not None
+
+        hook.prefetch_layer(non_blocking=False)
+        assert hook.prefetch_ready_event() is not first
+
+        hook.offload_layer()
+        assert hook.prefetch_ready_event() is None
+
 
 class _MultiBlockModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["transformer_blocks", "single_transformer_blocks"]
