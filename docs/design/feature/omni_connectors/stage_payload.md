@@ -92,6 +92,17 @@ unmatched candidates are not arbitrarily resolved to stage zero.
 | `_maybe_send_stage_payload(requests, outputs)` | Diffusion adapter | Leader publishes selected complete outputs; all ranks attach the same handle and remove only transferred fields. |
 | `OmniKVTransferManager.close()` | Manager | Drain prefetch, close only the connector already created, and disable later lazy initialization. |
 
+In a [DLO DP wave](../offloader/distributed_layerwise_offload.md#request-and-loading-constraints),
+the owner replica publishes the payload. Replicas repeating that request omit
+the declared stage output fields from their replies.
+
+The owner starts the DP transfer deadline after preparing the input. Metadata
+and all CPU tensors share `dist_timeout` seconds, or 30 seconds by default.
+Repeat ranks also allow time for the owner's connector lookup. Workers report
+transfer failures through the world CPU group before forward. A Gloo timeout
+can close a connection, so a failed transfer or error exchange stops the
+worker group. Missing inputs still produce recoverable request errors.
+
 `get_with_deadline()` is intentionally not a wrapper around an arbitrary
 blocking `get()`. The base implementation raises `NotImplementedError`.
 An unsupported backend must implement this capability before being used for
