@@ -4,6 +4,7 @@
 """CPU coverage for Full-Duplex-Bench discovery and native replay."""
 
 import json
+import time
 import wave
 from pathlib import Path
 
@@ -171,6 +172,7 @@ def test_prepared_audio_has_no_video_frames(tmp_path: Path):
     request = patch.get_samples(args, None)[0]
     prepared = adapter.prepare_full_duplex_bench_sample(request)
     assert prepared.frames == ()
+    assert not prepared.capture_playout
     assert prepared.duration == pytest.approx(0.02)
     assert len(prepared.pcm) == 640
 
@@ -342,3 +344,125 @@ def test_failed_input_clock_units_and_rtf_coverage_survive_export(tmp_path: Path
     assert report["real_time_factor_coverage"]["sessions_attempted"] == 2
     assert report["real_time_factor_coverage"]["sessions_successful"] == 1
     assert report["real_time_factor_coverage"]["excluded_failed_session"] == int(has_result)
+
+
+def test_fdb_export_rejects_v10(tmp_path):
+    args = _args(tmp_path, "--fdb-version", "1.0", "--fdb-export-eval")
+    with pytest.raises(ValueError, match="--fdb-export-eval"):
+        preprocess_serve_args(args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_ack", [True, False])
+async def test_fdb_quality_replay_to_report(tmp_path, monkeypatch, supports_ack):
+    import pybase64 as base64
+    import websockets
+
+    from vllm_omni.benchmarks.duplex import full_duplex_bench_eval as scoring
+
+    _v15_sample(tmp_path / "dataset", "user_interruption", "1")
+    _v15_sample(tmp_path / "dataset", "user_interruption", "2")
+    if supports_ack:
+        for filename in ("input.wav", "clean_input.wav"):
+            _wav(tmp_path / "dataset/v1.5/user_interruption/1" / filename, seconds=0.65)
+    args = _args(tmp_path, "--fdb-export-eval", "--num-prompts", "0")
+    preprocess_serve_args(args)
+    samples = patch.get_samples(args, None)
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.05)
+    appends = []
+    acks: list[tuple[int, int, float]] = []
+    burst = b"\x22\x00" * 72000
+
+    async def handler(socket):
+        burst_sent = None
+        committed = False
+        responded = False
+        async for raw in socket:
+            event = json.loads(raw)
+            if event["type"] == "session.update":
+                session = {"capabilities": {"supports_playback_ack": supports_ack}}
+                await socket.send(json.dumps({"type": "session.created", "session": session}))
+            elif event["type"] == "playback.ack" and event["response_id"] == "burst":
+                assert burst_sent is not None
+                elapsed_ms = (time.monotonic() - burst_sent) * 1000
+                acks.append((event["played_ms"], event["committed_ms"], elapsed_ms))
+                if event["committed_ms"] < 3000:
+                    await socket.send(json.dumps({"type": "output_audio_buffer.cleared", "response_id": "burst"}))
+            elif event["type"] == "input_audio_buffer.commit":
+                committed = True
+            elif event["type"] == "input_audio_buffer.append":
+                if not committed:
+                    appends.append(event["duration_ms"])
+                    if supports_ack and burst_sent is None:
+                        burst_sent = time.monotonic()
+                        for packet in [
+                            {"type": "response.created", "response": {"id": "burst"}},
+                            {
+                                "type": "response.output_audio.delta",
+                                "response_id": "burst",
+                                "sample_rate_hz": 24000,
+                                "delta": base64.b64encode(burst).decode(),
+                            },
+                            {"type": "response.done", "response": {"id": "burst", "status": "completed"}},
+                        ]:
+                            await socket.send(json.dumps(packet))
+                elif not responded:
+                    responded = True
+                    for reply in [
+                        {"type": "input_audio_buffer.committed"},
+                        {"type": "response.created", "response": {"id": "r"}},
+                        {
+                            "type": "response.output_audio.delta",
+                            "response_id": "r",
+                            "sample_rate_hz": 24000,
+                            "delta": base64.b64encode(b"\x11\x00" * 240).decode(),
+                        },
+                        {"type": "response.done", "response": {"id": "r", "status": "completed"}},
+                    ]:
+                        await socket.send(json.dumps(reply))
+            elif event["type"] == "session.close":
+                await socket.send(json.dumps({"type": "session.closed"}))
+                return
+
+    outputs = []
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime"
+        for sample in samples[:2]:
+            request = patch.MixRequestFuncInput(
+                model="mock",
+                model_name="mock",
+                prompt="",
+                api_url=url,
+                prompt_len=0,
+                output_len=0,
+                request_id=sample.request_id,
+            )
+            adapter.attach_full_duplex_bench(sample, request)
+            output = await patch._async_request_duplex_eval(request, pbar=None)
+            assert output.success, output.error
+            outputs.append(output)
+    assert appends and max(appends) <= 20
+    assert len(acks) == (2 if supports_ack else 0)
+    for played_ms, committed_ms, elapsed_ms in acks:
+        assert 0 <= played_ms == committed_ms <= elapsed_ms + 1
+        assert committed_ms < 3000
+    outputs.extend([patch.MixRequestFuncOutput(success=False, error="timeout") for _ in samples[2:]])
+    root = samples[0].response_root / "fdb-v1.5"
+    assert not root.exists()
+    summary = adapter.finalize_full_duplex_bench(samples, outputs)
+    assert summary["evaluation"]["excluded_ids"] == ["user_interruption/2"]
+    assert not (root / "user_interruption/2").exists()
+    for name in ("output", "clean_output"):
+        with wave.open(str(root / "user_interruption/1" / f"{name}.wav"), "rb") as wav:
+            assert wav.getframerate() == 24000
+            audio = wav.readframes(wav.getnframes())
+            assert audio.endswith(b"\x11\x00" * 240)
+            if supports_ack:
+                assert b"\x22\x00" in audio and burst not in audio
+    report = scoring.evaluate(root, lambda path: [])
+    assert report["coverage"]["exported_pairs"] == 1
+    assert report["subsets"]["user_interruption"]["not_speaking_at_onset"] == 1
+    assert report["samples"][0]["stop_ms"] is None
+    (root / "user_interruption/1/clean_output.wav").unlink()
+    with pytest.raises(ValueError, match="clean_output.wav"):
+        scoring.evaluate(root, lambda _: [], asr=lambda _: pytest.fail("ASR ran on a broken pair"))
