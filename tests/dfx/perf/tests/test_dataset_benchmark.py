@@ -20,6 +20,12 @@ from vllm_omni.benchmarks.validation import metric_coverage_errors
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 
 
+@pytest.fixture(autouse=True)
+def _no_gpu_telemetry(monkeypatch):
+    """These tests fake the benchmark process; do not query a real nvidia-smi around it."""
+    monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0")
+
+
 @pytest.fixture
 def scenario(tmp_path, monkeypatch):
     def make(dataset="seed-tts", *, accuracy=True, count=None):
