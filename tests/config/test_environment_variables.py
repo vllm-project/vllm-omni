@@ -251,9 +251,11 @@ def test_public_omni_variables_are_in_the_reference_page():
 
 def test_secret_values_are_marked_for_redaction():
     assert {name for name, item in ENVIRONMENT_VARIABLE_INVENTORY.items() if item.redact_value} == {
+        "FDB_EXAMINER_API_KEY",
         "HF_TOKEN",
         "HUGGINGFACE_HUB_TOKEN",
         "OPENAI_API_KEY",
+        "VLLM_API_KEY",
     }
 
 
@@ -261,15 +263,19 @@ def test_collect_env_reports_only_safe_public_omni_values(monkeypatch):
     from collect_env import get_env_vars
 
     monkeypatch.setenv("DIFFUSION_CACHE_BACKEND", "tea_cache")
+    monkeypatch.setenv("FDB_EXAMINER_API_KEY", "examiner-secret")
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    monkeypatch.setenv("VLLM_API_KEY", "model-secret")
     monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "internal-replica")
 
     report = get_env_vars()
 
     assert "DIFFUSION_CACHE_BACKEND=tea_cache" in report.splitlines()
+    assert "examiner-secret" not in report
     assert "hf-secret" not in report
     assert "openai-secret" not in report
+    assert "model-secret" not in report
     assert "VLLM_OMNI_REPLICA_ID" not in report
 
 

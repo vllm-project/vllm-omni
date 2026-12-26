@@ -34,7 +34,7 @@ FDB_SUBSETS = {
     "1.5": FDB_V15_SUBSETS,
 }
 
-_V10_ANNOTATIONS = {
+FDB_V10_ANNOTATIONS = {
     "pause_handling": "pause.json",
     "turn_taking": "turn_taking.json",
     "user_interruption": "interrupt.json",
@@ -158,7 +158,7 @@ def _validate_v10(root: Path, subset: str, name: str) -> FullDuplexBenchSample:
     audio = sample_root / "input.wav"
     duration = _audio_duration(audio)
     task = FDB_V10_SUBSET_TASKS[subset]
-    annotation_name = _V10_ANNOTATIONS.get(task)
+    annotation_name = FDB_V10_ANNOTATIONS.get(task)
     if annotation_name is not None:
         document = _load_json(sample_root / annotation_name)
         if not isinstance(document, list) or not document:

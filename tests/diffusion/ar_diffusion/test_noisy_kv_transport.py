@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -28,10 +28,9 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+@pytest.fixture
+def rendezvous(tmp_path: Path) -> str:
+    return (tmp_path / "rdzv").as_uri()
 
 
 class _PostCallRecorder:
@@ -234,26 +233,26 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
 # max_chunk_tokens. The mid value 8 repeated the same asserts.
 @pytest.mark.parametrize("chunk_tokens", [4, 12])
 @pytest.mark.parametrize("mode", ["immediate", "delayed"])
-def test_noisy_kv_transfer_uses_valid_blocks(chunk_tokens: int, mode: str) -> None:
+def test_noisy_kv_transfer_uses_valid_blocks(chunk_tokens: int, mode: str, rendezvous: str) -> None:
     torch.multiprocessing.spawn(
         _transfer_worker,
-        args=(chunk_tokens, f"tcp://127.0.0.1:{get_open_port()}", "cpu", mode),
+        args=(chunk_tokens, rendezvous, "cpu", mode),
         nprocs=2,
     )
 
 
-def test_unused_inbound_kv_finishes_before_page_reuse() -> None:
+def test_unused_inbound_kv_finishes_before_page_reuse(rendezvous: str) -> None:
     torch.multiprocessing.spawn(
         _transfer_worker,
-        args=(4, f"tcp://127.0.0.1:{get_open_port()}", "cpu", "discard"),
+        args=(4, rendezvous, "cpu", "discard"),
         nprocs=2,
     )
 
 
-def test_noisy_kv_transfer_retains_history_after_completion() -> None:
+def test_noisy_kv_transfer_retains_history_after_completion(rendezvous: str) -> None:
     torch.multiprocessing.spawn(
         _transfer_worker,
-        args=(4, f"tcp://127.0.0.1:{get_open_port()}", "cpu", "retain"),
+        args=(4, rendezvous, "cpu", "retain"),
         nprocs=2,
     )
 
@@ -383,20 +382,20 @@ def _sink_pipeline_worker(
 # fixed-shape case here; the CUDA harness only varies chunks×history at
 # fixed S=2,G=2 fixed-shape (no scalar NCCL twin).
 @pytest.mark.parametrize("steps,groups,chunks", [(2, 1, 6)])
-def test_same_step_sink_distributed_pipeline_matches_serial(steps, groups, chunks):
+def test_same_step_sink_distributed_pipeline_matches_serial(steps, groups, chunks, rendezvous):
     torch.multiprocessing.spawn(
         _sink_pipeline_worker,
-        args=(steps, groups, chunks, f"tcp://127.0.0.1:{get_open_port()}"),
+        args=(steps, groups, chunks, rendezvous),
         nprocs=steps * groups,
         join=True,
     )
 
 
 @pytest.mark.parametrize("steps,groups,chunks,history", [(2, 2, 6, 1)])
-def test_same_step_fixed_shape_activation_pipeline_matches_serial(steps, groups, chunks, history):
+def test_same_step_fixed_shape_activation_pipeline_matches_serial(steps, groups, chunks, history, rendezvous):
     torch.multiprocessing.spawn(
         _sink_pipeline_worker,
-        args=(steps, groups, chunks, f"tcp://127.0.0.1:{get_open_port()}", history, True),
+        args=(steps, groups, chunks, rendezvous, history, True),
         nprocs=steps * groups,
         join=True,
     )
