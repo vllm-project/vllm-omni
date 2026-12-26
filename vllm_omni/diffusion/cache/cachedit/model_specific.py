@@ -110,6 +110,7 @@ def enable_cache_for_wan22(pipeline: Any, cache_config: Any) -> RefreshCacheCont
         # survivor is always ``transformer`` crashes the low-noise-only run.
         active_name = "transformer" if transformer is not None else "transformer_2"
         active_transformer = transformer if transformer is not None else transformer_2
+        assert active_transformer is not None
         logger.info("Enabling cache-dit for single transformer mode on %s", active_name)
         cache_dit.enable_cache(
             BlockAdapter(
@@ -272,29 +273,7 @@ def enable_cache_for_wan22_s2v(pipeline: Any, cache_config: Any) -> RefreshCache
 
     transformer.after_transformer_block = _noop_after_transformer_block
 
-    def refresh_cache_context(pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:
-        """Refresh cache context for the S2V transformer."""
-        if projected_config.scm_steps_mask_policy is None:
-            cache_dit.refresh_context(
-                pipeline.transformer,
-                num_inference_steps=num_inference_steps,
-                verbose=verbose,
-            )
-        else:
-            cache_dit.refresh_context(
-                pipeline.transformer,
-                cache_config=DBCacheConfig().reset(
-                    num_inference_steps=num_inference_steps,
-                    steps_computation_mask=cache_dit.steps_mask(
-                        mask_policy=projected_config.scm_steps_mask_policy,
-                        total_steps=num_inference_steps,
-                    ),
-                    steps_computation_policy=projected_config.scm_steps_policy,
-                ),
-                verbose=verbose,
-            )
-
-    return refresh_cache_context
+    return _build_cache_context_refresh(cache_config)
 
 
 class BagelCachedContextManager(CachedContextManager):
@@ -307,7 +286,7 @@ class BagelCachedContextManager(CachedContextManager):
     def apply_cache(
         self,
         hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor = None,
+        encoder_hidden_states: torch.Tensor | None = None,
         prefix: str = "Bn",
         encoder_prefix: str = "Bn_encoder",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:

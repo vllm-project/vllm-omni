@@ -16,14 +16,18 @@ from unittest.mock import Mock, patch
 
 import cache_dit
 import pytest
-from cache_dit import ForwardPattern
+import torch
+from cache_dit import DBCacheConfig, ForwardPattern
+from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
 
 from vllm_omni.diffusion.cache.cachedit import (
     CacheDiTAdapterConfig,
     CacheDiTBackend,
     CacheDiTConfig,
     cache_summary,
+    set_separate_cfg,
 )
+from vllm_omni.diffusion.cache.cachedit.backend import _clear_steps_computation_mask
 from vllm_omni.diffusion.cache.magcache import MagCacheBackend
 from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.cache.teacache import TeaCacheBackend
@@ -443,6 +447,285 @@ class TestCacheDiTBackend:
         assert call_args[0][0] == mock_transformer
         assert call_args[1]["num_inference_steps"] == num_inference_steps
         assert "cache_config" not in call_args[1]
+
+
+class _TinySCMBlock(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(4, 4)
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        return hidden_states + 0.01 * self.proj(hidden_states)
+
+
+class _TinySCMTransformer(torch.nn.Module):
+    _cache_dit_adapter_config = CacheDiTAdapterConfig(
+        block_forward_patterns={"blocks": ForwardPattern.Pattern_3},
+        check_forward_pattern=False,
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(3)])
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            hidden_states = block(hidden_states)
+        return hidden_states
+
+
+class _TinyDualBlockListSCMTransformer(torch.nn.Module):
+    _cache_dit_adapter_config = CacheDiTAdapterConfig(
+        block_forward_patterns={
+            "transformer_blocks": ForwardPattern.Pattern_3,
+            "single_transformer_blocks": ForwardPattern.Pattern_3,
+        },
+        check_forward_pattern=False,
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.transformer_blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(3)])
+        self.single_transformer_blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(3)])
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        for block in self.transformer_blocks:
+            hidden_states = block(hidden_states)
+        for block in self.single_transformer_blocks:
+            hidden_states = block(hidden_states)
+        return hidden_states
+
+
+class TestCacheDiTSCMRefresh:
+    """Behavioral regression tests for SCM mask/policy cleanup across schedules (#12168)."""
+
+    @pytest.mark.parametrize("force_refresh_step_hint", [None, 2], ids=["plain", "with_force_refresh_hint"])
+    def test_refresh_unsupported_schedule_clears_stale_scm_mask_and_policy(
+        self,
+        request: pytest.FixtureRequest,
+        force_refresh_step_hint: int | None,
+    ):
+        """Refreshing 8-step SCM -> 3-step unsupported schedule clears mask and resets policy."""
+        torch.manual_seed(0)
+        transformer = _TinySCMTransformer().eval()
+        pipeline = type("TinySCMPipeline", (), {})()
+        pipeline.transformer = transformer
+
+        config = DiffusionCacheConfig(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=1,
+            residual_diff_threshold=0.0,
+            scm_steps_mask_policy="ultra",
+            scm_steps_policy="static",
+            force_refresh_step_hint=force_refresh_step_hint,
+            force_refresh_step_policy="once",
+        )
+        backend = CacheDiTBackend(config)
+        backend.enable(pipeline)
+        request.addfinalizer(lambda: backend.disable(pipeline))
+
+        expected_mask_8 = cache_dit.steps_mask(mask_policy="ultra", total_steps=8)
+        assert len(expected_mask_8) == 8
+        assert expected_mask_8[2] == 0
+
+        backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == 8
+        assert ctx.cache_config.steps_computation_mask == expected_mask_8
+        assert ctx.cache_config.steps_computation_policy == "static"
+        assert ctx.get_steps_computation_policy() == "static"
+
+        sample = torch.randn(1, 2, 4)
+        with torch.no_grad():
+            for _ in range(8):
+                transformer(sample)
+
+        backend.refresh(pipeline, num_inference_steps=3, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == 3
+        assert ctx.cache_config.steps_computation_mask is None
+        assert ctx.cache_config.steps_computation_policy == "dynamic"
+        assert transformer._context_manager.get_steps_computation_policy() == "dynamic"
+        assert ctx._init_kwargs["cache_config"].steps_computation_mask is None
+        assert ctx._init_kwargs["cache_config"].steps_computation_policy == "dynamic"
+        if force_refresh_step_hint is not None:
+            assert ctx.cache_config.force_refresh_step_hint == force_refresh_step_hint
+            assert ctx.cache_config.force_refresh_step_policy == "once"
+
+        set_separate_cfg(transformer, False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.steps_computation_mask is None
+        assert ctx.cache_config.steps_computation_policy == "dynamic"
+
+        with torch.no_grad():
+            for _ in range(3):
+                transformer(sample)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cached_steps == []
+
+        backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == 8
+        assert ctx.cache_config.steps_computation_mask == expected_mask_8
+        assert len(ctx.cache_config.steps_computation_mask) == 8
+        assert ctx.cache_config.steps_computation_policy == "static"
+
+    @pytest.mark.parametrize("short_steps", [4, 6])
+    def test_refresh_short_supported_to_five_step_transition(
+        self,
+        request: pytest.FixtureRequest,
+        short_steps: int,
+    ):
+        """Refreshing 4/6-step SCM -> unsupported 5-step clears state, then 4/6-step restores it."""
+        transformer = _TinySCMTransformer().eval()
+        pipeline = type("TinyShortSchedulePipeline", (), {})()
+        pipeline.transformer = transformer
+
+        config = DiffusionCacheConfig(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=1,
+            scm_steps_mask_policy="fast",
+            scm_steps_policy="static",
+        )
+        backend = CacheDiTBackend(config)
+        backend.enable(pipeline)
+        request.addfinalizer(lambda: backend.disable(pipeline))
+
+        expected_mask = cache_dit.steps_mask(mask_policy="fast", total_steps=short_steps)
+        assert len(expected_mask) == short_steps
+
+        backend.refresh(pipeline, num_inference_steps=short_steps, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == short_steps
+        assert ctx.cache_config.steps_computation_mask == expected_mask
+        assert ctx.cache_config.steps_computation_policy == "static"
+
+        backend.refresh(pipeline, num_inference_steps=5, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == 5
+        assert ctx.cache_config.steps_computation_mask is None
+        assert ctx.cache_config.steps_computation_policy == "dynamic"
+
+        backend.refresh(pipeline, num_inference_steps=short_steps, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == short_steps
+        assert ctx.cache_config.steps_computation_mask == expected_mask
+        assert ctx.cache_config.steps_computation_policy == "static"
+
+    def test_refresh_unsupported_schedule_clears_scm_across_multiple_contexts(
+        self,
+        request: pytest.FixtureRequest,
+    ):
+        """Multi-block-list transformers clear SCM mask and policy on every context."""
+        transformer = _TinyDualBlockListSCMTransformer().eval()
+        pipeline = type("TinyDualBlockSCMPipeline", (), {})()
+        pipeline.transformer = transformer
+
+        config = DiffusionCacheConfig(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=1,
+            scm_steps_mask_policy="fast",
+            scm_steps_policy="static",
+        )
+        backend = CacheDiTBackend(config)
+        backend.enable(pipeline)
+        request.addfinalizer(lambda: backend.disable(pipeline))
+
+        assert len(transformer._context_names) == 2
+
+        backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+        for name in transformer._context_names:
+            ctx = transformer._context_manager.get_context(name)
+            assert len(ctx.cache_config.steps_computation_mask) == 8
+            assert ctx.cache_config.steps_computation_policy == "static"
+
+        backend.refresh(pipeline, num_inference_steps=3, verbose=False)
+        for name in transformer._context_names:
+            ctx = transformer._context_manager.get_context(name)
+            assert ctx.cache_config.num_inference_steps == 3
+            assert ctx.cache_config.steps_computation_mask is None
+            assert ctx.cache_config.steps_computation_policy == "dynamic"
+
+    @pytest.mark.parametrize("force_refresh_step_hint", [None, 2], ids=["plain", "with_force_refresh_hint"])
+    def test_wan22_s2v_refresh_handles_unsupported_scm_schedule_and_clears_stale_state(
+        self,
+        request: pytest.FixtureRequest,
+        force_refresh_step_hint: int | None,
+    ):
+        """Wan2.2 S2V delegates refresh to the shared helper so 3-step SCM refresh never crashes."""
+        transformer = _TinySCMTransformer().eval()
+        pipeline = type("Wan22S2VPipeline", (), {})()
+        pipeline.transformer = transformer
+
+        config = DiffusionCacheConfig(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=1,
+            scm_steps_mask_policy="fast",
+            scm_steps_policy="static",
+            force_refresh_step_hint=force_refresh_step_hint,
+            force_refresh_step_policy="once",
+        )
+        backend = CacheDiTBackend(config)
+        backend.enable(pipeline)
+        request.addfinalizer(lambda: backend.disable(pipeline))
+
+        backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert len(ctx.cache_config.steps_computation_mask) == 8
+        assert ctx.cache_config.steps_computation_policy == "static"
+
+        backend.refresh(pipeline, num_inference_steps=3, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert ctx.cache_config.num_inference_steps == 3
+        assert ctx.cache_config.steps_computation_mask is None
+        assert ctx.cache_config.steps_computation_policy == "dynamic"
+        if force_refresh_step_hint is not None:
+            assert ctx.cache_config.force_refresh_step_hint == force_refresh_step_hint
+            assert ctx.cache_config.force_refresh_step_policy == "once"
+
+        backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+        ctx = transformer._context_manager.get_context(transformer._context_names[0])
+        assert len(ctx.cache_config.steps_computation_mask) == 8
+        assert ctx.cache_config.steps_computation_policy == "static"
+
+    def test_clear_steps_computation_mask_handles_missing_or_unregistered_context(self):
+        """Cleanup skips missing metadata or unregistered contexts and still clears later valid ones."""
+        bare_module = torch.nn.Module()
+        _clear_steps_computation_mask(bare_module)
+
+        missing_get_context_module = torch.nn.Module()
+        missing_get_context_module._context_manager = object()
+        missing_get_context_module._context_names = ["ctx"]
+        _clear_steps_computation_mask(missing_get_context_module)
+
+        non_sequence_names_module = torch.nn.Module()
+        non_sequence_names_module._context_manager = CachedContextManager(
+            name="missing_names_test", persistent_context=True
+        )
+        non_sequence_names_module._context_names = "not-a-sequence"
+        _clear_steps_computation_mask(non_sequence_names_module)
+
+        manager = CachedContextManager(name="partial_registered_test", persistent_context=True)
+        manager.new_context(
+            name="registered_ctx",
+            cache_config=DBCacheConfig(
+                steps_computation_mask=[1, 0, 1, 0],
+                steps_computation_policy="static",
+            ),
+        )
+        partial_module = torch.nn.Module()
+        partial_module._context_manager = manager
+        partial_module._context_names = ["unregistered_ctx", "registered_ctx"]
+
+        _clear_steps_computation_mask(partial_module)
+
+        registered_ctx = manager.get_context("registered_ctx")
+        assert registered_ctx.cache_config.steps_computation_mask is None
+        assert registered_ctx.cache_config.steps_computation_policy == "dynamic"
 
 
 class TestTeaCacheBackend:
