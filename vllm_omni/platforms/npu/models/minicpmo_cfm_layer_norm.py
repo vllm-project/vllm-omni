@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.platforms.npu import is_a5
+
 
 @triton.jit
 def _gated_residual_layer_norm_kernel(
@@ -52,6 +54,8 @@ def fused_residual_layer_norm(x, y, weight, bias, eps, *, gate=None, tile=None):
     batch, frames, channels = x.shape
     if tile is None:
         tile = min(32, triton.next_power_of_2(max(1, (batch * frames + 39) // 40)))
+    if tile > 16 and is_a5(x.device):
+        tile = 16
     _gated_residual_layer_norm_kernel[(triton.cdiv(batch * frames, tile),)](
         x,
         y,

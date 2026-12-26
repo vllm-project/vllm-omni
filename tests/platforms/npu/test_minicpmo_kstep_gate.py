@@ -45,6 +45,7 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     return func(ns, model_inputs, input_batch, run_model)
 
 
+@pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize(
     ("rows", "static_graph", "has_triton", "fused_batch_decode", "expected"),
     [
@@ -59,8 +60,11 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     ],
 )
 def test_full_graph_dispatches_fused_batch_when_enabled(
-    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected
+    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected, a5
 ):
+    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
+    if a5:
+        expected = "per-frame"
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
@@ -85,6 +89,25 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
     assert single_step.call_count == int(expected == "single")
     assert fused_step.call_count == int(expected == "fused")
     assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
+
+
+@pytest.mark.parametrize("a5", [False, True])
+def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
+    from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
+    from vllm_omni.worker import talker_multiframe
+
+    runner, batch, inputs = _make_runner([(0, 16), (16, 32)], [{}, {}])
+    prepare = Mock()
+    run = Mock()
+    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
+    monkeypatch.setattr(minicpmo_talker_batched_decode, "prepare", prepare)
+    monkeypatch.setattr(talker_multiframe, "run", run)
+
+    replay = Mock()
+    _run(runner, batch, inputs, run_model=replay)
+    assert prepare.call_count == int(not a5)
+    assert run.call_args.kwargs["frame_forward"] is (None if a5 else prepare.return_value)
+    assert run.call_args.kwargs["run_model"] is replay
 
 
 def test_decode_width_outside_k_window_declines():
