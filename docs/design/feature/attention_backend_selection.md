@@ -147,16 +147,13 @@ provider consumes tile64 or tile128 directly; selecting it does not change
 the model's top-k policy. Startup checks and execution use the same provider
 resolution path.
 
-LingBot-World v2 uses the explicit `mindiesd` provider on Ascend A5.
-The model supplies protected KV column counts and a middle-block budget.
-The shared pooling and routing helpers build a contiguous int8 mask
-that the provider passes directly to the kernel without a cast or copy.
-The provider accepts a single packed BF16 sequence
-with 128-token tiles and head dimension 128. The provider removes the
-singleton batch axis from BSHD inputs to call MindIE-SD in TND layout,
-then restores it on the output. It passes separate Q and KV lengths for
-short final tiles and keeps the int8 mask four-dimensional. Per-tile
-padding metadata is unsupported.
+On Ascend A5, LingBot-World v2 explicitly opts into the low-level
+`mindiesd` provider through `block_sparse_attn_bshd` in paged attention.
+Generic `AttentionSpec` and registry selection for `method="block_sparse"`
+remain CUDA-only. The provider accepts one BF16 sequence with 128-token
+tiles and head dimension 128. It converts BSHD to TND by removing the
+singleton batch axis, passes separate Q and KV lengths and a contiguous
+four-dimensional int8 mask, and restores the batch axis on output.
 See [LingBot sparse self-attention](realtime_ar_diffusion.md#lingbot-a5-sparse-self-attention)
 for the paged read layout.
 

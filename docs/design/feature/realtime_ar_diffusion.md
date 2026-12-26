@@ -319,34 +319,16 @@ the cross-attention LayerNorm in both eager and leased execution.
 
 ### LingBot A5 sparse self-attention
 
-The explicit `a5_sp8` stage can raise its fixed stepwise resolution limit
-independently of its attention mode. The model owns both the resolution
-check and the optional `lingbot_bsa_keep_ratio` policy. The
-[serving recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-ascend-a5-block-sparse-attention)
-describes the supported configuration.
+Dense attention is the default. When the model opts into sparse attention,
+warmup and plans that retain all blocks still use the dense path.
 
-On a full window, the model computes a read table and three block counts
-once per forward. All heads see the first latent frame and current chunk.
-The target count is the ceiling of the keep ratio times the number of
-128-token blocks in the valid packed KV sequence, floored at the number
-of protected blocks. Each local head independently ranks middle blocks
-for each query block by the dot product of the pooled Q and K vectors.
-The selector scatters local top-k indices into the middle columns and
-pads both ends with ones to form the contiguous int8 mask.
-MindIE-SD applies one softmax across all selected tokens.
-
-The model can move whole current pages into unused space in the prefix
-blocks by permuting the read table for both K and V. The final page stays
-last because it may be partially written. When whole pages do not fit,
-the mask protects every intersecting block in the original layout.
-Only the forward-local read view changes. Write slots, absolute RoPE
-positions, the manager's page table, DMD publication and Ulysses exchanges
-keep their existing semantics. Warmup and all-block budgets retain the
-original dense path.
-
-When the plan ranks middle blocks, each layer recomputes Q and K block
-means, scores and the mask on every denoising probe and clean KV writeback.
-No selector state persists between forwards.
+The model may reorder whole pages in a forward-local read table shared by
+K and V. The last page stays last because it may be partially written.
+Physical write slots, the manager-owned page table, eviction, absolute
+RoPE positions, DMD publication, Ulysses exchanges and the session
+lifecycle remain unchanged. See the
+[LingBot recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-ascend-a5-block-sparse-attention)
+for configuration, block selection and measurements.
 
 ## Non-goals
 
