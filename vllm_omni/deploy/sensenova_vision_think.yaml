@@ -1,0 +1,58 @@
+# Legacy SenseNova-Vision profile. The default deployment now uses the same
+# decode-capable graph; this file retains its original runtime and sampling settings.
+# For plain image requests set stage-0 max_tokens to 1.
+
+async_chunk: false
+pipeline: sensenova_vision_think
+
+stages:
+  - stage_id: 0
+    hf_overrides:
+        rope_parameters: {rope_type: default, mrope_section: [16, 24, 24]}
+    max_num_batched_tokens: 32768
+    max_num_seqs: 3
+    gpu_memory_utilization: 0.45
+    trust_remote_code: true
+    enable_prefix_caching: false
+    enforce_eager: true # make model output more align with upstream, enable when validating implementation
+    devices: "0"
+    default_sampling_params:
+      temperature: 0.4
+      top_p: 0.9
+      top_k: 1
+      max_tokens: 8192
+      seed: 52
+      detokenize: true
+      repetition_penalty: 1.05
+
+  - stage_id: 1
+    # Must be explicit: unlike BAGEL (whose config.json model_type="bagel"
+    # resolves to BagelPipeline in OmniDiffusionConfig.enrich_config), the
+    # SenseNovaVision config.json carries no model_type/architectures, so the
+    # diffusion stage cannot infer its pipeline class from the checkpoint.
+    model_class_name: SenseNovaVisionPipeline
+    max_num_batched_tokens: 65536
+    max_num_seqs: 1
+    enforce_eager: true
+    trust_remote_code: true
+    enable_prefix_caching: false
+    gpu_memory_utilization: 0.45
+    devices: "0"
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    default_sampling_params:
+      seed: 52
+
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
+  rdma_connector:
+    name: MooncakeTransferEngineConnector
+    extra:
+      host: "auto"
+      zmq_port: 50051
+      protocol: "rdma"
+      device_name: ""
+      memory_pool_size: 4294967296
+      memory_pool_device: "cpu"

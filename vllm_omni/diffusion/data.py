@@ -928,6 +928,15 @@ class DiffusionCacheConfig:
         raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{item}'")
 
 
+def _is_sensenova_vision_config(cfg: Mapping[str, Any]) -> bool:
+    # The original 7B checkpoint identifies itself only by model_name.
+    return (
+        cfg.get("model_type") == "sensenova_vision"
+        or "OmniSenseNovaVisionForConditionalGeneration" in (cfg.get("architectures") or [])
+        or cfg.get("model_name") == "SenseNova-Vision-7B-MoT"
+    )
+
+
 def resolve_model_class_name(
     model: str | None,
     diffusion_load_format: str = "default",
@@ -979,6 +988,8 @@ def resolve_model_class_name(
         return "Flux3Pipeline"
     if model_type == "bagel" or "BagelForConditionalGeneration" in architectures:
         return "BagelPipeline"
+    if _is_sensenova_vision_config(cfg):
+        return "SenseNovaVisionPipeline"
     if (
         model_type == "lance"
         or "LancePipeline" in architectures
@@ -2209,6 +2220,12 @@ class OmniDiffusionConfig:
                     self.update_multimodal_support()
                 elif model_type == "bagel" or "BagelForConditionalGeneration" in architectures:
                     self.model_class_name = "BagelPipeline"
+                    self.set_tf_model_config(TransformerConfig())
+                    self.update_multimodal_support()
+                elif _is_sensenova_vision_config(cfg) or (
+                    self.model_class_name == "SenseNovaVisionPipeline" and not model_type and not architectures
+                ):
+                    self.model_class_name = "SenseNovaVisionPipeline"
                     self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                 elif (

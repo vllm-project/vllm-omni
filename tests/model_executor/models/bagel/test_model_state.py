@@ -97,6 +97,7 @@ def test_cached_edit_and_fresh_edit_keep_their_own_layouts(mocker, cached, rever
 
     state = object.__new__(BagelModelState)
     state.encoder_cache = EncoderCache()
+    state.model = object.__new__(OmniBagelForConditionalGeneration)
     state._edit_layouts = {}
     state.encoder_runner = object.__new__(EncoderRunner)
     state.encoder_runner.encoder_cache = state.encoder_cache
