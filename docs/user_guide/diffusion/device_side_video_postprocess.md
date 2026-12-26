@@ -109,3 +109,12 @@ Borrowed views keep the unlinked mapping alive until their last user releases
 it. CUDA registration/copy failures fail the request; if CUDA cleanup cannot be
 confirmed, the worker retains the mapping for safety and must be restarted before
 further registered-SHM transfers.
+
+## Cosmos3 Sim-Auto
+
+[Sim-Auto](gh-file:recipes/cosmos3/Cosmos3-Nano-Sim-Auto.md#optional-byte-output)
+uses its own multiview payload. Single-GPU callers can set both
+`enable_device_postprocess` and the request option `preserve_uint8_video`
+to convert each RGB camera before copying it to the host. This path keeps the
+decoder precision during normalization. If the device runs out of memory during
+conversion, the pipeline retries that camera on the CPU.
