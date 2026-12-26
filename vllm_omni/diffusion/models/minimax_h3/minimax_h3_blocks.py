@@ -157,6 +157,11 @@ class MiniMaxH3DiTArchConfig:
     timestep_input_dim: int = 256
     time_embed_hidden_size: int = 5376
     time_embed_dim: int = 2688
+    # ComfyUI pruned checkpoints replace the dense time embedder and the
+    # 2688-wide AdaLN projection input with a small FP32 interpolation table.
+    adaln_curve: bool = False
+    adaln_table_size: int = 1025
+    adaln_table_dim: int = 8
     adaln_out_features: int = 18 * 5376
     final_adaln_out_features: int = 2 * 5376
     rope_inv_freq_len: int = 16
@@ -193,6 +198,16 @@ class MiniMaxH3DiTArchConfig:
             raise ValueError("an audio-free MiniMax H3 DiT cannot use the FastH3 pdd_steps heads")
         if len(arch.patch_size) != 3:
             raise ValueError(f"patch_size must contain three values, got {arch.patch_size!r}")
+        if type(arch.adaln_curve) is not bool:
+            raise ValueError(f"adaln_curve must be a bool, got {arch.adaln_curve!r}")
+        if arch.adaln_curve:
+            if arch.adaln_table_size < 2:
+                raise ValueError(f"adaln_table_size must be at least 2, got {arch.adaln_table_size!r}")
+            if arch.adaln_table_dim <= 0:
+                raise ValueError(f"adaln_table_dim must be positive, got {arch.adaln_table_dim!r}")
+            # The curve projection consumes the table row directly; there is no
+            # 2688-dim time embedder to feed it.
+            arch.time_embed_dim = arch.adaln_table_dim
         return arch
 
 
@@ -774,6 +789,12 @@ class MiniMaxH3AdalnProj(nn.Module):
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
+        self._curve = bool(getattr(arch, "adaln_curve", False))
+        self.input_dtype = _FP32_DTYPE if self._curve else _BF16_DTYPE
+        if self._curve and (self._offload_weights or self._online_checkpoint):
+            raise ValueError("MiniMax H3 curve AdaLN requires resident AdaLN projections")
+        if self._curve and quant_config is not None:
+            raise ValueError("MiniMax H3 curve AdaLN requires unquantized FP32 AdaLN weights")
         if self._online_checkpoint:
             # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
             self.linear = None
@@ -786,8 +807,8 @@ class MiniMaxH3AdalnProj(nn.Module):
                     out_features,
                     bias=True,
                     gather_output=True,
-                    params_dtype=_BF16_DTYPE,
-                    quant_config=quant_config,
+                    params_dtype=self.input_dtype,
+                    quant_config=None if self._curve else quant_config,
                     prefix=f"{prefix}.linear",
                 )
 
@@ -840,6 +861,8 @@ class MiniMaxH3AdalnProj(nn.Module):
         if stager is not None:
             stager.load()
         try:
+            if self._curve:
+                return tuple(self.linear(embedding.to(_FP32_DTYPE))[0] for embedding in embeddings)
             return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
         finally:
             if stager is not None:

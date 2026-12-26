@@ -1637,22 +1637,53 @@ class MiniMaxH3Pipeline(
         quantization_disabled = (
             isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
-        transformer_quant_config = resolve_h3_transformer_quant_config(
-            requested_quant_config,
-            read_transformer_quant_metadata(transformer_path),
-            diffusers_weights=modular,
-            runtime_lora=bool(od_config.lora_path),
-            require_dense=bool(control_path),
-        )
-        ref_quant_config = None
-        if ref2va_model_path is not None:
-            ref_quant_config = resolve_h3_transformer_quant_config(
+        hybrid_dit = transformer_path / "hybrid.safetensors"
+        hybrid_quant_config = None
+        if hybrid_dit.is_file():
+            # ComfyUI-pruned Hybrid INT8-ConvRot single-file DiT.
+            from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
+
+            if requested_quant_config is not None or quantization_disabled:
+                raise ValueError(
+                    "Hybrid INT8-ConvRot checkpoint already contains quantized weights; "
+                    "remove the quantization override"
+                )
+            if control_path:
+                raise ValueError("Hybrid INT8-ConvRot checkpoint does not support H3 control adapters")
+            hybrid_quant_config = SerializedConvRotInt8Config.from_dit(hybrid_dit)
+        transformer_quant_config = (
+            hybrid_quant_config
+            if hybrid_quant_config is not None
+            else resolve_h3_transformer_quant_config(
                 requested_quant_config,
-                read_transformer_quant_metadata(ref2va_model_path / "transformer"),
+                read_transformer_quant_metadata(transformer_path),
                 diffusers_weights=modular,
                 runtime_lora=bool(od_config.lora_path),
                 require_dense=bool(control_path),
             )
+        )
+        ref_quant_config = None
+        if ref2va_model_path is not None:
+            hybrid_ref = ref2va_model_path / "transformer" / "hybrid.safetensors"
+            if hybrid_ref.is_file():
+                if requested_quant_config is not None or quantization_disabled:
+                    raise ValueError(
+                        "Hybrid INT8-ConvRot checkpoint already contains quantized weights; "
+                        "remove the quantization override"
+                    )
+                if control_path:
+                    raise ValueError("Hybrid INT8-ConvRot checkpoint does not support H3 control adapters")
+                from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
+
+                ref_quant_config = SerializedConvRotInt8Config.from_dit(hybrid_ref)
+            else:
+                ref_quant_config = resolve_h3_transformer_quant_config(
+                    requested_quant_config,
+                    read_transformer_quant_metadata(ref2va_model_path / "transformer"),
+                    diffusers_weights=modular,
+                    runtime_lora=bool(od_config.lora_path),
+                    require_dense=bool(control_path),
+                )
         if quantization_disabled and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError(
                 "Quantization is disabled for MiniMax-H3 transformer components, "
