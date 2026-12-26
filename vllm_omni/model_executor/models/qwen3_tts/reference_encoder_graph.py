@@ -23,13 +23,18 @@ class CUDAEncoderGraphRunner:
     def __init__(self, encoder: nn.Module, device: torch.device, dtype: torch.dtype) -> None:
         self.encoder = encoder
         self.params = tuple(encoder.parameters())
+        # Keep every binding, including tied weights and the parents of replaced layers.
+        self.bindings = tuple(
+            (module, module._modules.copy(), tuple(module._parameters.items())) for module in encoder.modules()
+        )
         self.device = self.params[0].device if self.params else device
         self.dtype = dtype
         self.param_ptrs: tuple[int, ...] = ()
 
     def can_replay(self, inputs: torch.Tensor) -> bool:
         if (
-            self.encoder.training
+            self.encoder is not self.bindings[0][0]
+            or self.encoder.training
             or torch.is_grad_enabled()
             or inputs.ndim != 3
             or inputs.device != self.device
@@ -40,4 +45,10 @@ class CUDAEncoderGraphRunner:
 
         if not self.param_ptrs or len(self.params) != len(self.param_ptrs):
             return False
+        for module, children, parameters in self.bindings:
+            if module._modules != children or len(module._parameters) != len(parameters):
+                return False
+            for name, param in parameters:
+                if module._parameters.get(name) is not param:
+                    return False
         return all(p.data_ptr() == ptr for p, ptr in zip(self.params, self.param_ptrs, strict=True))

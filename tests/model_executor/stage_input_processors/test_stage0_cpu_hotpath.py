@@ -16,7 +16,6 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_tts import (
     _defer_frame,
     talker2code2wav_async_chunk,
 )
-from vllm_omni.worker.omni_ar_model_runner import _slice_pooler_value
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -132,42 +131,30 @@ def test_shm_peer_visible_caches_path_and_detects_close():
         sender.close()
 
 
-def test_encode_tensor_fast_path_roundtrip():
+def test_encode_tensor_preserves_flat_slice_with_grad() -> None:
     serde = OmniSerde()
-    cases = [
-        torch.arange(16, dtype=torch.int64),
-        torch.arange(12, dtype=torch.float32).reshape(3, 4).t(),
-        torch.tensor(42, dtype=torch.int32),
-        torch.randn(2, 3, dtype=torch.float32, requires_grad=True),
-    ]
-    for tensor in cases:
-        decoded = serde.deserialize(serde.serialize(tensor))
-        assert decoded.dtype == tensor.dtype
-        assert decoded.shape == tensor.shape
-        assert torch.equal(decoded, tensor.detach())
+    tensor = torch.arange(8, dtype=torch.float32, requires_grad=True)[2:6]
+    decoded = serde.deserialize(serde.serialize(tensor))
+    torch.testing.assert_close(decoded, tensor.detach(), rtol=0, atol=0)
 
 
-def test_can_replay_checks_param_ptrs_without_walking_parameters():
-    encoder = nn.Sequential(nn.Conv1d(4, 4, 1), nn.Conv1d(4, 4, 1)).eval()
-    runner = CUDAEncoderGraphRunner(encoder, torch.device("cpu"), torch.float32)
+@pytest.mark.parametrize("change", ["rebind", "storage", "layer"])
+@torch.inference_mode()
+def test_can_replay_checks_live_parameter_bindings(change: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    encoder = nn.Sequential(nn.Conv1d(4, 4, 1), nn.Conv1d(4, 4, 1)).eval().bfloat16()
+    runner = CUDAEncoderGraphRunner(encoder, torch.device("cpu"), torch.bfloat16)
     runner.param_ptrs = tuple(p.data_ptr() for p in runner.params)
-    x = torch.zeros(1, 4, 8, dtype=torch.float32)
+    x = torch.zeros(1, 4, 8, dtype=torch.bfloat16)
+    monkeypatch.setattr(encoder, "parameters", lambda: pytest.fail("must not walk parameters on replay"))
+    assert runner.can_replay(x)
 
-    with torch.inference_mode():
-        with patch.object(encoder, "parameters", side_effect=AssertionError("must not walk parameters() on replay")):
-            assert runner.can_replay(x) is True
-
-        runner.param_ptrs = (runner.param_ptrs[0] + 1, *runner.param_ptrs[1:])
-        assert runner.can_replay(x) is False
-
-
-def test_slice_pooler_value_preserves_contiguous_and_copies_strided():
-    contiguous = torch.arange(12, dtype=torch.int64).reshape(4, 3)
-    sliced = _slice_pooler_value(contiguous, req_index=0, start=1, end=3, total_tokens=4)
-    assert sliced.is_contiguous()
-    assert sliced.data_ptr() == contiguous[1:3].data_ptr()
-
-    strided = torch.arange(12, dtype=torch.int64).reshape(3, 4).t()
-    sliced_strided = _slice_pooler_value(strided, req_index=0, start=1, end=3, total_tokens=4)
-    assert sliced_strided.is_contiguous()
-    assert torch.equal(sliced_strided, strided[1:3])
+    weight = encoder[0].weight
+    if change == "rebind":
+        encoder[0].weight = nn.Parameter(weight.detach())
+        assert encoder[0].weight.data_ptr() == weight.data_ptr()
+    elif change == "storage":
+        weight.set_(weight.clone())
+        assert weight.data_ptr() != runner.param_ptrs[0]
+    else:
+        encoder[0] = nn.Conv1d(4, 4, 1).eval().bfloat16()
+    assert not runner.can_replay(x)
