@@ -331,6 +331,33 @@ class ViduGroupedMXFP8Linear(nn.Module):
 def dispatch_expert_routes(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build the expert-major routing buffers used by the Ascend projections."""
+    selected = indices.flatten()
+    valid = (selected >= 0) & (selected < num_experts)
+    buckets = selected.masked_fill(~valid, 0).int()
+    experts, order = buckets.sort()
+    routes = torch.arange(selected.numel(), device=indices.device, dtype=torch.int32)
+    reverse = torch.empty_like(routes).scatter_(0, order, routes)
+    reverse.masked_fill_(~valid, -1)
+    counts = routes.new_zeros(num_experts)
+    counts.scatter_add_(0, buckets.long(), torch.ones_like(routes))
+    tiles = (counts + block_rows - 1) // block_rows
+    start = counts.new_zeros(1)
+    token_indices = (order // max(indices.shape[1], 1)).int()
+    return (
+        token_indices,
+        experts,
+        reverse.view_as(indices),
+        torch.cat((start, counts.cumsum(0, dtype=torch.int32))),
+        torch.cat((start, tiles.cumsum(0, dtype=torch.int32))),
+    )
+
+
+
+
+def dispatch_expert_routes_fused(
+    indices: Tensor, num_experts: int, block_rows: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Build the expert-major routing buffers with the fused Ascend MoE routing op.
 
     ``npu_moe_init_routing`` expects ``row_idx`` to be the column-major route
@@ -353,9 +380,7 @@ def dispatch_expert_routes(
     # ``x`` is only a carrier for the routing; the real token features are
     # permuted later by native_g16_moe using the returned token_indices.
     dummy = torch.zeros((tokens, 1), dtype=torch.float32, device=device)
-    _, expanded_row_idx, expert_indices = torch_npu.npu_moe_init_routing(
-        dummy, row_idx, sanitized, tokens
-    )
+    _, expanded_row_idx, expert_indices = torch_npu.npu_moe_init_routing(dummy, row_idx, sanitized, tokens)
     # expanded_row_idx maps the column-major route id to the expanded position.
     order = torch.empty(routes, dtype=torch.int32, device=device)
     order.scatter_(0, expanded_row_idx.long(), torch.arange(routes, dtype=torch.int32, device=device))
@@ -424,6 +449,24 @@ def grouped_w4a8_into(
 
 
 def shuffle_weighted_sum(
+    inputs: torch.Tensor, output: torch.Tensor, permutation: torch.Tensor, weights: torch.Tensor
+) -> None:
+    """Combine routed expert outputs in FP32 while ignoring invalid routes."""
+    rows = inputs.shape[0]
+    if rows == 0:
+        output.zero_()
+        return
+    total = torch.zeros_like(output, dtype=torch.float32)
+    for indices, factors in zip(permutation.unbind(1), weights.unbind(1)):
+        active = (indices >= 0) & (indices < rows)
+        values = inputs.index_select(0, indices.clamp(0, rows - 1).long()).float()
+        total.add_(values.mul_(factors[:, None]).masked_fill_(~active[:, None], 0))
+    output.copy_(total)
+
+
+
+
+def shuffle_weighted_sum_fused(
     inputs: torch.Tensor, output: torch.Tensor, permutation: torch.Tensor, weights: torch.Tensor
 ) -> None:
     """Combine routed expert outputs with the fused Ascend MoE unpermute."""

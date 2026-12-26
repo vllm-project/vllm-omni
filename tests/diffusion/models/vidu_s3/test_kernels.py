@@ -279,6 +279,73 @@ def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
 
 
+def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
+    """Convert checkpoint K128/G16 W4 weights [experts, N, half K] to the vendor [experts, K, N/8] int32 layout."""
+    experts, channels, half_k = packed.shape
+    padded_k = half_k * 2
+    native = torch.zeros(experts, padded_k, channels // 8, dtype=torch.int32)
+    shifts = 4 * torch.arange(8, dtype=torch.int64)
+    for k in range(padded_k):
+        block, within = divmod(k, 128)
+        column = 64 * block + within % 64
+        nibbles = (packed[..., column].to(torch.int32) >> (4 if within >= 64 else 0)) & 15
+        signed = torch.where(nibbles < 8, nibbles, -(nibbles & 7)) & 15
+        native[:, k, :] = (signed.view(experts, channels // 8, 8).to(torch.int64) << shifts).sum(-1).to(torch.int32)
+    return native
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
+    from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+    generator = torch.Generator().manual_seed(23)
+    width, columns, experts = 128, 96, 8
+    x = torch.randn(7, width, generator=generator, dtype=torch.bfloat16)
+    packed, groups, channel, smooth, expanded = (
+        torch.stack(parts) for parts in zip(*[_pro_weights(columns, width, generator) for _ in range(experts)])
+    )
+    native_weight = _native_g16_weight(packed)
+    # Experts 6 and 7 stay empty; -1 and 2**32 are invalid expert ids.
+    indices = torch.tensor([[0, 1], [1, -1], [2, 0], [2**32, -1], [5, 5], [3, 1], [4, 2]])
+    weights = torch.rand(indices.shape, generator=generator)
+    expected = torch.zeros(x.shape[0], columns)
+    for token, expert_slots in enumerate(indices.tolist()):
+        for slot, expert in enumerate(expert_slots):
+            if 0 <= expert < experts:
+                values = (x[token : token + 1].float() * smooth[expert, :width]).bfloat16().float()
+                dequant = expanded[expert].float() * channel[expert][:, None]
+                expected[token] += (values @ dequant.T)[0] * weights[token, slot]
+    # Invalid ids are bucketed with expert 0 (same contract as before, and
+    # covered by the legacy routing path below).
+    counts = [0] * experts
+    for expert_slots in indices.tolist():
+        for expert in expert_slots:
+            counts[expert if 0 <= expert < experts else 0] += 1
+
+    for native in (True, False):
+        routing = dispatch(indices.to(device), experts, native_g16=native)
+        assert routing.row_offsets.cpu().tolist() == [0, *accumulate(counts)]
+        assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
+        routed = native_g16_moe(
+            x.to(device),
+            native_weight.to(device),
+            groups.to(device),
+            channel.to(device),
+            smooth.to(device),
+            routing,
+            gather=True,
+        )
+        actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
+        shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device), native_g16=native)
+        torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.03, atol=0.03)
+        if native:
+            fused = actual
+        else:
+            torch.testing.assert_close(fused.cpu(), actual.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_bf16_expert_projections(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
