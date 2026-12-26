@@ -291,12 +291,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
         return bool(getattr(tp_cls, "supports_required_and_named", True))
 
-    def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
-        """Check if streamed tokens should go through the tool-call parser.
+    def _should_use_tool_parser(self, request: ChatCompletionRequest) -> bool:
+        """Check if the output should go through the tool-call parser.
 
         Returns True when user-provided tools and a tool parser are configured,
         either for ``"auto"`` tool choice (when ``enable_auto_tools`` is set) or
-        as the upstream fallback for ``tool_choice="required"`` when the
+        as the upstream fallback for ``"required"`` or a named tool when the
         configured parser has ``supports_required_and_named = False``.
         """
         # parser_cls may be None (no tool parser configured); guard accordingly
@@ -305,7 +305,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return False
         if request.tool_choice in ["auto", None]:
             return bool(self.enable_auto_tools)
-        if request.tool_choice == "required" and not self._tool_parser_supports_required_and_named():
+        if (
+            request.tool_choice == "required" or isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+        ) and not self._tool_parser_supports_required_and_named():
             return True
         return False
 
@@ -1845,12 +1847,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             harmony_tools_streamed = [False] * num_choices
         tools_streamed = [False] * num_choices
 
-        if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
+        if (
+            isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+            and self._tool_parser_supports_required_and_named()
+        ):
             tool_choice_function_name = request.tool_choice.function.name
         else:
             tool_choice_function_name = None
 
-        tool_choice_auto = not tool_choice_function_name and self._should_stream_with_auto_tool_parsing(request)
+        tool_choice_auto = not tool_choice_function_name and self._should_use_tool_parser(request)
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
@@ -2180,7 +2185,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 if function_name_returned[i]:
                                     delta_tool_call = DeltaToolCall(
                                         function=DeltaFunctionCall(arguments=delta_text),
-                                        index=i,
+                                        index=0,
                                     )
                                 else:
                                     delta_tool_call = DeltaToolCall(
@@ -2190,7 +2195,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                             name=tool_choice_function_name,
                                             arguments=delta_text,
                                         ),
-                                        index=i,
+                                        index=0,
                                     )
                                     function_name_returned[i] = True
 
@@ -3095,7 +3100,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 reasoning = None
                 content = output.text
 
-            auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
             if (not self.enable_auto_tools or self.parser_cls is None or self.parser_cls.tool_parser_cls is None) and (
@@ -3105,7 +3109,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
             # if the request uses tools and specified a tool choice
-            elif request.tool_choice and type(request.tool_choice) is ChatCompletionNamedToolChoiceParam:
+            elif (
+                type(request.tool_choice) is ChatCompletionNamedToolChoiceParam
+                and self._tool_parser_supports_required_and_named()
+            ):
                 tool_call_class = MistralToolCall if isinstance(tokenizer, MistralTokenizer) else ToolCall
                 message = ChatMessage(
                     role=role,
@@ -3159,15 +3166,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif not request.tool_choice or request.tool_choice == "none":
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
-            elif (
-                request.tools
-                and (
-                    ((request.tool_choice == "auto" or request.tool_choice is None) and self.enable_auto_tools)
-                    or (request.tool_choice == "required" and not self._tool_parser_supports_required_and_named())
-                )
-                and self.parser_cls is not None
-                and self.parser_cls.tool_parser_cls is not None
-            ):
+            elif self._should_use_tool_parser(request):
                 try:
                     tool_parser = self.parser_cls.tool_parser_cls(tokenizer, request.tools)
                 except RuntimeError as e:
@@ -3175,10 +3174,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     return self.create_error_response(e)
 
                 tool_call_info = tool_parser.extract_tool_calls(content if content is not None else "", request=request)
-                # In the OpenAI API the finish_reason is "tools_called"
-                # if the tool choice is auto and the model produced a tool
-                # call. The same is not true for named function calls
-                auto_tools_called = tool_call_info.tools_called
                 if tool_call_info.tools_called:
                     message = ChatMessage(
                         role=role,
@@ -3210,13 +3205,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 )
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
+            message.tool_calls = maybe_filter_parallel_tool_calls(message.tool_calls, request)
             choice_data = ChatCompletionResponseChoice(
                 index=output.index,
                 message=message,
                 logprobs=logprobs,
-                finish_reason=(
-                    "tool_calls" if auto_tools_called else output.finish_reason if output.finish_reason else "stop"
-                ),
+                finish_reason=resolve_finish_reason(output.finish_reason, request, bool(message.tool_calls)),
                 stop_reason=output.stop_reason,
                 token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
                 weight_versions=(getattr(output, "weight_versions", None) if request.return_weight_versions else None),
