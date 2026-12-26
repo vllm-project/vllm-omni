@@ -33,6 +33,7 @@ from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_engine_core_client import _resolve_collect_stats as _client_resolve
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor, OmniRequestState
 from vllm_omni.outputs.output_processor import _resolve_collect_stats as _outputs_resolve
+from vllm_omni.utils.vllm_compat import resolve_collect_stats
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -81,6 +82,7 @@ def _rows(carrier: LogprobsLists, idx: int) -> list[list[int]]:
 
 @pytest.mark.parametrize("resolve", [_client_resolve, _outputs_resolve], ids=["client", "output_processor"])
 def test_collect_stats_resolution_and_conflict(resolve) -> None:
+    assert resolve is resolve_collect_stats
     assert resolve(True, None, owner="test", default=False) is True
     assert resolve(None, True, owner="test", default=False) is True
     assert resolve(False, False, owner="test", default=True) is False
@@ -240,3 +242,90 @@ def test_finished_omni_request_restores_lora_and_parent_accounting(monkeypatch) 
     assert calls["lora"] == [("int-1", "lora-a")]
     assert calls["parent"] == [(None, 5)]
     assert [record.request_id for record in iteration_stats.finished_requests] == ["ext-1"]
+
+
+@dataclass
+class _LegacyMissingBatch:
+    req_ids: list[str]
+    new_block_ids: list[list[int]]
+
+
+@dataclass
+class _StubSchedulerOutput:
+    scheduled_cached_reqs: object
+
+
+def test_lmcache_connector_bridges_resumed_ids_and_restores_batch(monkeypatch) -> None:
+    from vllm_omni.engine.lmcache_connector import OmniLMCacheConnectorV1, _UpstreamLMCacheConnectorV1
+
+    batch = _LegacyMissingBatch(req_ids=["r0"], new_block_ids=[[1, 2]])
+    sched_out = _StubSchedulerOutput(scheduled_cached_reqs=batch)
+    observed: list[tuple[frozenset[str], list[str], list[list[int]]]] = []
+
+    def fake_ok(self, scheduler_output):
+        reqs = scheduler_output.scheduled_cached_reqs
+        observed.append((reqs.resumed_req_ids, reqs.req_ids, reqs.new_block_ids))
+        return "meta"
+
+    monkeypatch.setattr(_UpstreamLMCacheConnectorV1, "build_connector_meta", fake_ok)
+    connector = object.__new__(OmniLMCacheConnectorV1)
+    assert connector.build_connector_meta(sched_out) == "meta"  # type: ignore[arg-type]
+    assert observed == [(frozenset(), ["r0"], [[1, 2]])]
+    assert sched_out.scheduled_cached_reqs is batch
+
+    def fake_boom(self, scheduler_output):
+        assert scheduler_output.scheduled_cached_reqs is not batch
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_UpstreamLMCacheConnectorV1, "build_connector_meta", fake_boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        connector.build_connector_meta(sched_out)  # type: ignore[arg-type]
+    assert sched_out.scheduled_cached_reqs is batch
+
+
+def test_schedulers_call_single_arg_handle_invalid_blocks_and_verify_checksums() -> None:
+    from vllm.v1.outputs import KVConnectorOutput
+
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+
+    @dataclass
+    class _FakeChecksum:
+        events: list[str]
+
+        def update_from_output(self, kv_out: KVConnectorOutput) -> None:
+            self.events.append("checksum")
+            kv_out.failed_recving = {"r-bad"}
+
+    @dataclass
+    class _FakeSched:
+        kv_checksum: _FakeChecksum
+        events: list[str]
+        invalid_calls: list[set[int]]
+        failed_calls: list[set[str]]
+
+        def _handle_failed_recving(self, failed_recving: set[str]) -> set[str]:
+            self.events.append("failed_recving")
+            self.failed_calls.append(set(failed_recving))
+            return set(failed_recving)
+
+        def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
+            self.events.append("invalid_blocks")
+            self.invalid_calls.append(set(invalid_block_ids))
+            return {"r-invalid"}
+
+    # Verify both scheduler update_from_output methods invoke 1-arg _handle_invalid_blocks
+    # and run kv_checksum.update_from_output before _handle_failed_recving.
+    for cls in (OmniARScheduler, OmniGenerationScheduler):
+        src = inspect.getsource(cls.update_from_output)
+        assert "self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)" in src
+        assert "self.kv_checksum.update_from_output(kv_connector_output)" in src
+        assert src.index("update_from_output(kv_connector_output)") < src.index("_handle_failed_recving")
+
+    events: list[str] = []
+    sched = _FakeSched(kv_checksum=_FakeChecksum(events), events=events, invalid_calls=[], failed_calls=[])
+    kv_out = KVConnectorOutput(invalid_block_ids={7})
+    sched.kv_checksum.update_from_output(kv_out)
+    assert sched._handle_failed_recving(kv_out.failed_recving) == {"r-bad"}
+    assert sched._handle_invalid_blocks(kv_out.invalid_block_ids) == {"r-invalid"}
+    assert events == ["checksum", "failed_recving", "invalid_blocks"]

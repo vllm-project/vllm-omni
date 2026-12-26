@@ -2293,6 +2293,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # Mappings are already the update_info payload; only a typed upstream
         # request wraps it and must be unwrapped before the stage RPC.
         payload = request if isinstance(request, Mapping) else request.update_info
+        if isinstance(payload, list):
+            raise ValueError(
+                "AsyncOmni.update_weights() does not support per-rank list update_info payloads; pass a single mapping."
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"update_weights() expected a mapping payload, got {type(payload).__name__}")
         with self._weight_operation():
             self._check_weight_health()
             if self._active_update_id is None:

@@ -640,6 +640,19 @@ def test_orchestrator_rejects_missing_or_ambiguous_payload_before_rpc(method, pr
     omni.collective_rpc.assert_not_awaited()
 
 
+def test_orchestrator_rejects_per_rank_list_weight_update():
+    """Typed per-rank list payloads are rejected explicitly instead of crashing on .get()."""
+    from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
+
+    omni = _weight_transfer_omni(active=True)
+    req = WeightTransferUpdateRequest(update_info=[{"names": ["w0"]}, {"names": ["w1"]}])
+
+    with pytest.raises(ValueError, match="per-rank list"):
+        asyncio.run(omni.update_weights(request=req))
+
+    omni.collective_rpc.assert_not_awaited()
+
+
 def _omni_with_rpc(rpc):
     """A bare AsyncOmni with one stage enabled whose RPC is driven by ``rpc``."""
     enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})

@@ -721,8 +721,8 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(
     _, num_sampled, num_rejected = runner.sample.return_value
     runner.sampler = SimpleNamespace(
         sampling_states=SimpleNamespace(
-            temperature=SimpleNamespace(gpu="temp"),
-            draft_temperature=SimpleNamespace(gpu="temp"),
+            temperature=SimpleNamespace(gpu="target_temp"),
+            draft_temperature=SimpleNamespace(gpu="draft_temp"),
             seeds=SimpleNamespace(gpu="seeds"),
         )
     )
@@ -762,7 +762,7 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(
     args, kwargs = runner.speculator.propose.call_args
     assert args[:5] == (input_batch, "attn", "slots", hidden, aux)
     assert args[5] is num_sampled and args[6] is num_rejected
-    assert args[7:] == ("last", "next", "temp", "seeds")
+    assert args[7:] == ("last", "next", "draft_temp", "seeds")
     assert kwargs["num_speculative_tokens"] == num_spec_tokens
     assert kwargs["mm_inputs"] is None
     # Rows follow idx_mapping; drafts past this step's width are disabled.

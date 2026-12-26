@@ -14,7 +14,7 @@ Extends ``OmniGPUModelRunner`` with:
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -624,12 +624,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self.model, "eager_frames_active", False)
         ):
             finalize_multimodal = frame_hook(input_batch)
+        taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
+        take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            take_kv_transfer_results=take_kv_transfer_results,
             text_hidden=text_hidden if need_pooler and include_hidden else None,
             multimodal_outputs=multimodal_outputs if publish_multimodal else None,
             input_batch=input_batch if publish_multimodal else None,
@@ -1503,7 +1506,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         request_errors: tuple[torch.Tensor, str | dict[str, str]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
     ):
+        self.take_kv_transfer_results = take_kv_transfer_results
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
@@ -1854,6 +1859,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if output.multimodal_outputs is not None:
                     output.multimodal_outputs[index] = {}
 
+        if self.take_kv_transfer_results is not None:
+            self.take_kv_transfer_results(self.model_runner_output)
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output

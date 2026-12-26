@@ -798,3 +798,16 @@ def test_model_runner_builds_the_native_connector_from_its_installed_cache(monke
     assert stream_devices == [torch.device("cpu")]
     assert checksum_worker.call_count == 2
     assert checksum_worker.call_args.args[1] is backend_kv_cache_config
+
+
+def test_validate_kv_transfer_config_rejects_enable_kv_checksum():
+    from vllm_omni.diffusion.diffusion_kv.kv_connector import _validate_kv_transfer_config
+
+    cfg = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        engine_id="prefetch-test",
+        enable_kv_checksum=True,
+    )
+    with pytest.raises(ValueError, match="enable_kv_checksum"):
+        _validate_kv_transfer_config(cfg)
