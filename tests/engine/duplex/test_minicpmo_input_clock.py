@@ -527,3 +527,37 @@ async def test_unit_receipts_do_not_change_wall_clock_submissions_or_events():
             await close_harness(h)
 
     assert await replay({}) == await replay({"unit_receipts": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("samples", [4800, 15999])
+@pytest.mark.parametrize("early_result", [False, True])
+async def test_wall_clock_receipts_count_only_client_audio_in_a_padded_silent_tail(samples, early_result, monkeypatch):
+    h = await open_harness(extra_body={"unit_receipts": True}, stage_count=3)
+    gate = asyncio.Event()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        await h.run(append_audio(samples=samples, value=0.0, is_speech=False))
+        monkeypatch.setattr(h.runner, "_last_buffered_pcm_at", 0.0)
+        if early_result:
+            h.port.submit_gate = gate
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+        talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
+        h.deliver(talker, stage_id=1, segment_finished=True)
+        h.deliver(tts_output(request_id, samples=24000, text="hi", tts_is_last_chunk=True, finished=True), stage_id=2)
+        if early_result:
+            await asyncio.wait_for(h.port.submit_started.wait(), timeout=3)
+        else:
+            await h.settle()
+            assert len(h.port.submissions) == 2
+        h.deliver(listen_output(request_id), stage_id=0, segment_finished=True)
+        await h.settle(timeout_s=0.3)
+        expected = [1_000_000, 1_000_000 + samples * 1_000_000 // 16_000]
+        assert [e.audio_end_us for e in h.events if e.type == "input_audio_buffer.unit_done"] == expected
+        gate.set()
+        assert "input_audio_buffer.unit_done" not in types(await h.settle())
+        assert h.session.pending_input_bytes == 0
+    finally:
+        gate.set()
+        await close_harness(h)

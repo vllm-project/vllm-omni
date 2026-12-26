@@ -460,7 +460,7 @@ class NativeToolInput:
                 limit = runner.model._response_continuation_limit(auto_response=True)
                 if self.idle_units >= limit:
                     if session.active_response_id is not None:
-                        await runner.model._finish_response_at_continuation_limit(
+                        runner.model._finish_response_at_continuation_limit(
                             expected_epoch=session.epoch, model_turn_id=session.turn_id
                         )
                     return
