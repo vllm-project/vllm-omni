@@ -2830,6 +2830,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             # serialize as an empty-but-successful WAV.
             raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
 
+        adapter = self._get_tts_adapter()
+        if adapter is not None:
+            adapter.validate_nonstreaming_audio(audio_tensor, sample_rate, request)
+
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,
             sample_rate=sample_rate,
@@ -2847,6 +2851,43 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if usage_out is not None:
             usage_out.append(self._build_speech_usage(request, bytes_tts_params or {}, usage_acc.total()))
         return audio_response.audio_data, audio_response.media_type
+
+    async def _generate_audio_bytes_with_retry(
+        self,
+        request: OpenAICreateSpeechRequest,
+        *,
+        log_label: str,
+        **kwargs: Any,
+    ) -> tuple[bytes | str, str]:
+        """Generate non-streaming audio, retrying once on a retryable rejection.
+
+        A retryable :class:`TTSGenerationError` from the adapter's
+        non-streaming audio hook re-renders once with a fresh seed unless the
+        request fixed its seed or token budget (changing either would violate
+        reproducibility or the requested budget). A retry failure propagates
+        to the caller so each endpoint keeps its own error contract.
+        """
+        try:
+            return await self._generate_audio_bytes(request, **kwargs)
+        except TTSGenerationError as error:
+            if not error.retryable or request.seed is not None or request.max_new_tokens is not None:
+                raise
+            retry_seed = int(random_uuid()[:8], 16)
+            retry_request = request.model_copy(update={"seed": retry_seed})
+            retry_kwargs = dict(kwargs)
+            retry_id = retry_kwargs.get("request_id")
+            if retry_id is not None:
+                retry_kwargs["request_id"] = f"speech-{random_uuid()}"
+            if retry_kwargs.get("collect") is not None:
+                retry_kwargs["collect"].clear()
+            if retry_kwargs.get("usage_out") is not None:
+                retry_kwargs["usage_out"].clear()
+            logger.warning(
+                "TTS %s failed generation validation; retrying once with seed=%d",
+                log_label,
+                retry_seed,
+            )
+            return await self._generate_audio_bytes(retry_request, **retry_kwargs)
 
     def _get_normalized_voice(self, voice: str | None) -> str | None:
         """Get the normalized voice to be used; currently this means that
@@ -3207,40 +3248,14 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
             collect: dict = {}
             usage_box: list[SpeechTokenUsage] = []
-            try:
-                audio_bytes, media_type = await self._generate_audio_bytes(
-                    request,
-                    request_id=request_id,
-                    usage_out=usage_box,
-                    collect=collect,
-                    request_arrival_ts=request_arrival_ts,
-                )
-            except TTSGenerationError as error:
-                # An adapter can reject otherwise completed audio. Retry only
-                # retryable, stochastic, server-budgeted non-streaming
-                # requests: changing an explicit seed would violate
-                # reproducibility, and changing a caller-provided token limit
-                # would violate the requested budget.
-                if not error.retryable or request.seed is not None or request.max_new_tokens is not None:
-                    raise
-                retry_seed = int(random_uuid()[:8], 16)
-                retry_request = request.model_copy(update={"seed": retry_seed})
-                retry_request_id = f"speech-{random_uuid()}"
-                collect.clear()
-                usage_box.clear()
-                logger.warning(
-                    "TTS request %s failed generation validation; retrying once as %s with seed=%d",
-                    request_id,
-                    retry_request_id,
-                    retry_seed,
-                )
-                audio_bytes, media_type = await self._generate_audio_bytes(
-                    retry_request,
-                    request_id=retry_request_id,
-                    usage_out=usage_box,
-                    collect=collect,
-                    request_arrival_ts=request_arrival_ts,
-                )
+            audio_bytes, media_type = await self._generate_audio_bytes_with_retry(
+                request,
+                log_label=f"request {request_id}",
+                request_id=request_id,
+                usage_out=usage_box,
+                collect=collect,
+                request_arrival_ts=request_arrival_ts,
+            )
             total_ms = (time.perf_counter() - request_start_s) * 1000.0
             self._log_request(
                 "[SpeechE2E] request_id=%s stream=false status=ok total_ms=%.2f response_bytes=%d",
@@ -3391,9 +3406,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 return SpeechBatchItemResult(index=idx, status="error", error=validation_error)
             usage_box: list[SpeechTokenUsage] = []
             try:
-                audio_data, media_type = await self._generate_audio_bytes(
-                    req, base64_encode=True, usage_out=usage_box, has_inline_ref_audio=has_inline_ref_audio
+                audio_data, media_type = await self._generate_audio_bytes_with_retry(
+                    req,
+                    log_label=f"batch item {idx}",
+                    base64_encode=True,
+                    usage_out=usage_box,
+                    has_inline_ref_audio=has_inline_ref_audio,
                 )
+            except TTSGenerationError as e:
+                logger.exception("Batch item %d failed: %s", idx, e)
+                return SpeechBatchItemResult(index=idx, status="error", error=str(e))
             except Exception as e:
                 logger.exception("Batch item %d failed: %s", idx, e)
                 return SpeechBatchItemResult(index=idx, status="error", error=str(e))
