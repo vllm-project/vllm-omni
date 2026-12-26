@@ -63,7 +63,7 @@ def test_weighted_pose_score_ignores_other_candidates():
     assert torch.equal(extended[:2], scores)
 
 
-@pytest.mark.parametrize("weight,expected", [(None, 6), (0.58, 4)])
+@pytest.mark.parametrize("weight,expected", [(None, 6), (0.0, 4), (0.58, 4)])
 def test_pose_translation_weight_selects_same_view_after_a_small_move(weight, expected):
     memory = state(pose_translation_weight=weight)
     first_visit = pose(yaw=math.pi / 2)
