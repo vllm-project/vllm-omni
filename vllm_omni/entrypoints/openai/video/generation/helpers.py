@@ -90,6 +90,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     LATENT_SOURCE_PENDING,
     persisted_clip_path,
 )
+from vllm_omni.model_executor.models.minimax_h3.long_video import check_continuation_clock
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multiview_upload_indexes
 
@@ -650,8 +651,20 @@ async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
 ) -> str | None:
-    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server."""
+    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server.
+
+    On a model with latent continuation, an invalid ``continuation_clock`` is refused first, so its sources are
+    neither checked nor renewed.
+
+    Raises:
+        HTTPException: 400 for an invalid ``continuation_clock`` or a source that cannot be continued.
+    """
     extra = request.extra_params or {}
+    if handler.supports_latent_continuation:
+        try:
+            check_continuation_clock(extra)
+        except OmniClientError as exc:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
     sources = {key: extra[key] for key in (CONTINUE_FROM, CONTINUE_INTO) if extra.get(key) is not None}
     for key, source in sources.items():
         await _require_latent_source(handler, key, source)
