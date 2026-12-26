@@ -4,6 +4,7 @@
 import json
 
 import pytest
+from PIL import Image
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
 from vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision import (
@@ -33,15 +34,13 @@ def test_explicit_metadata_fallback_is_sensenova_only(tmp_path):
 
 
 def test_prepare_ar_config_uses_selected_snapshot(tmp_path, mocker):
-    download = mocker.patch(
-        "vllm_omni.model_executor.model_loader.weight_utils.download_weights_from_hf_specific",
-        return_value=str(tmp_path),
+    load = mocker.patch(
+        "vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision.get_hf_file_to_dict",
+        side_effect=[{"hidden_size": 64}, {"patch_size": 14}],
     )
     register = mocker.patch(
         "vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision.register_vllm_sensenova_vision_tokenizer"
     )
-    (tmp_path / "llm_config.json").write_text('{"hidden_size": 64}')
-    (tmp_path / "vit_config.json").write_text('{"patch_size": 14}')
     patched = tmp_path / "patched"
     patched.mkdir()
     config = patched / "config.json"
@@ -49,11 +48,50 @@ def test_prepare_ar_config_uses_selected_snapshot(tmp_path, mocker):
 
     prepare_sensenova_vision_config("org/model", str(patched), revision="v2")
 
-    assert download.call_args.kwargs["revision"] == "v2"
+    assert load.call_args_list == [
+        mocker.call("llm_config.json", "org/model", revision="v2"),
+        mocker.call("vit_config.json", "org/model", revision="v2"),
+    ]
     assert json.loads(config.read_text()) == {
         "model_type": "bagel",
         "llm_config": {"hidden_size": 64},
         "vit_config": {"patch_size": 14},
     }
-    assert (tmp_path / "preprocessor_config.json").is_file()
     register.assert_called_once_with()
+
+
+@pytest.mark.parametrize("has_preprocessor", [False, True])
+def test_read_only_ar_checkpoint(tmp_path, has_preprocessor):
+    from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import OmniSenseNovaVisionProcessor
+
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / "vocab.json").write_text('{"a": 0}')
+    (root / "merges.txt").write_text("#version: 0.2\n")
+    (root / "tokenizer_config.json").write_text(
+        '{"added_tokens_decoder": {"42": {"content": "<|fim_middle|>", "special": true}}}'
+    )
+    (root / "config.json").write_text('{"model_name": "SenseNova-Vision-7B-MoT"}')
+    (root / "llm_config.json").write_text('{"hidden_size": 64}')
+    (root / "vit_config.json").write_text('{"patch_size": 14}')
+    if has_preprocessor:
+        (root / "preprocessor_config.json").write_text('{"size": {"height": 224, "width": 224}}')
+    before = {path.name: path.read_bytes() for path in root.iterdir()}
+    patched = tmp_path / "patched"
+    patched.mkdir()
+    (patched / "config.json").write_text('{"model_type": "bagel"}')
+
+    root.chmod(0o555)
+    try:
+        prepare_sensenova_vision_config(str(root), str(patched), revision=None)
+        processor = OmniSenseNovaVisionProcessor.from_pretrained(str(root), local_files_only=True)
+    finally:
+        root.chmod(0o755)
+
+    assert processor.tokenizer.convert_tokens_to_ids("<|fim_middle|>") == 42
+    pixels = processor(images=[Image.new("RGB", (48, 32))])["pixel_values"][0]
+    assert tuple(pixels.shape) == (3, 32, 48)
+    side = 224 if has_preprocessor else 980
+    assert processor.image_processor.size == {"height": side, "width": side}
+    assert json.loads((patched / "config.json").read_text())["vit_config"] == {"patch_size": 14}
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == before

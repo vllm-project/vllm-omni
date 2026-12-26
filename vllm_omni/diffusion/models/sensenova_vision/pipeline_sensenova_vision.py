@@ -114,8 +114,7 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     differ; these are applied in :meth:`__init__` and per-request mode
     defaults are applied in :meth:`forward` via ``extra_args``.
 
-    Only the AR processor needs ``preprocessor_config.json``. The diffusion
-    stage reads the checkpoint directly. :meth:`__init__` constructs
+    The diffusion stage reads the checkpoint directly. :meth:`__init__` constructs
     :class:`~vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision.VLLMSenseNovaVisionTokenizer`
     in-process from the checkpoint path and passes it to the BAGEL core via
     the ``tokenizer`` kwarg.  This is required because the BAGEL core

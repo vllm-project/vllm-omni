@@ -20,7 +20,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from transformers import BatchFeature
+from transformers import BatchFeature, SiglipImageProcessor
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -28,6 +28,7 @@ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import ImageEmbeddingItems, ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 from vllm.transformers_utils.processors.bagel import BagelProcessorKwargs
+from vllm.transformers_utils.repo_utils import file_or_path_exists
 
 from vllm_omni.model_executor.models.bagel.bagel import (
     Img2ImgProcessorItems,
@@ -37,6 +38,9 @@ from vllm_omni.model_executor.models.bagel.bagel import (
     OmniBagelProcessingInfo,
     OmniBagelProcessor,
     _image_tensors,
+)
+from vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision import (
+    SENSENOVA_VISION_PREPROCESSOR_CONFIG,
 )
 
 logger = init_logger(__name__)
@@ -207,6 +211,25 @@ class OmniSenseNovaVisionProcessor(OmniBagelProcessor):
 
     image_processor_class = "SiglipImageProcessor"
     tokenizer_class = "AutoTokenizer"
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+        """Use the checkpoint's processor when supplied, otherwise build SigLIP in memory."""
+        from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
+            VLLMSenseNovaVisionTokenizer,
+        )
+
+        if any(
+            file_or_path_exists(pretrained_model_name_or_path, name, revision=kwargs.get("revision"))
+            for name in ("preprocessor_config.json", "processor_config.json")
+        ):
+            image_processor = SiglipImageProcessor.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        else:
+            image_processor = SiglipImageProcessor.from_dict(SENSENOVA_VISION_PREPROCESSOR_CONFIG)
+
+        # Use the same ID-preserving tokenizer as the diffusion stage.
+        tokenizer = VLLMSenseNovaVisionTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        return cls(image_processor=image_processor, tokenizer=tokenizer)
 
     def __call__(self, text=None, images=None, **kwargs):
         for key in ("is_img2img", "vae_max_size", "vae_stride", "vit_max_size", "vit_stride", "target_h", "target_w"):

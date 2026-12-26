@@ -670,7 +670,7 @@ class OmniEngineArgs(EngineArgs):
                     prepare_sensenova_vision_config,
                 )
 
-                prepare_sensenova_vision_config(self.model, self.hf_config_path, self.revision)
+                prepare_sensenova_vision_config(self.model, getattr(self, "_temp_config_dir", None), self.revision)
 
         tokenizer = cast(str | None, getattr(self, "tokenizer", None))
         # NemotronVoiceChat: the checkpoint's only tokenizer subfolder is the
