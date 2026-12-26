@@ -740,6 +740,40 @@ Warm up each configuration before comparing timings and inspect per-request
 reference row counts, refresh counts, and effective host quantization in worker
 logs. A successful HTTP response alone does not prove the cache was used.
 
+## Experimental reference-video tile input
+
+Set `VLLM_OMNI_H3_VAE_STREAM_TILE=1` to upload only each rank's spatial tiles
+for the native FP32 CNN reference-video encoder. This opt-in path preserves
+per-clip tile assignment, gather/blend order, temporal padding and one posterior
+sample. The flag follows the legacy preparation flag syntax. It defaults to
+`0`, ignores case and surrounding whitespace, and is disabled by an empty
+value, `0`, `false`, or `off`. Other values, including `1`, `true`, and `on`,
+enable it on CPU and Ascend NPUs. CUDA, ROCm, XPU, and other devices use
+ordinary preparation, as do unsupported checkpoint configurations.
+Streaming applies to host NumPy inputs. Tensor inputs retain ordinary
+preparation. Each clip releases its tile buffers before the next encode.
+The checkpoint's `encode_base` applies its own posterior to the stitched
+moments. A checkpoint that needs pixel data outside `encode_temporal`
+falls back to ordinary preparation.
+`VLLM_OMNI_VAE_ENCODE_LEGACY_PREP=1` takes precedence. Workers log the reason
+when they skip the streamed path or fall back after a local encoding failure.
+
+The streamed path also falls back when a tile crosses the aligned crop or
+when the checkpoint trim disagrees with its declared temporal overlap.
+All participating ranks agree before entering the next gather and after
+sampling. On fallback, the ordinary path samples from the original seeded
+state. Collective communication errors propagate.
+
+On eight Ascend 950DTs, encoding 124 frames at 1344×768 reduced peak
+allocated memory per rank from 5100 to 3460 MiB. Peak reserved memory stayed
+at 5278 MiB. The slowest rank averaged 3.640 s with streaming off and 3.661 s
+with it on. Conditioning matched bit for bit. The same input also matched
+on four ranks. On two ranks, native AllGather timed out on the ordinary
+path before the streaming run.
+
+[Tested revision](https://github.com/vllm-project/vllm-omni/commit/8b9abd7493ce47d8ed4e694c485256f33d69c7da) ·
+[Measurements and replay instructions](https://github.com/cflin27/ai-infra-skills/tree/8ffd16076d569ef24940f38bba69c89dfb4264e3/materials/prs/vllm-omni-h3-20261223)
+
 ## Known limitations
 
 - Task serving is partitioned by `--task-type`: T2VA/FL2VA and Ref2VA load
