@@ -18,6 +18,7 @@ from vllm_omni.diffusion.models.alpamayo2_super.action_expert import (
 from vllm_omni.diffusion.models.alpamayo2_super.pipeline_alpamayo2_super import (
     ACTIONS_KEY,
     Alpamayo2SuperPipeline,
+    _Row,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.flow_matching import safe_linalg_solve
@@ -127,6 +128,36 @@ def _expert_request(prefix_len: int, seed: int) -> OmniDiffusionRequest:
 
 def _run(pipeline: Alpamayo2SuperPipeline, *requests: OmniDiffusionRequest):
     return pipeline(DiffusionRequestBatch(requests=list(requests)))
+
+
+def test_action_cache_reuses_suffix_and_preserves_padded_prefix():
+    pipeline = _make_pipeline()
+    rows = []
+    for length in (5, 9):
+        request = _expert_request(length, 1)
+        params = request.sampling_params
+        rows.append(
+            _Row(0, request, params.past_key_values, params.kv_metadata, pipeline._history(params.extra_args), 0)
+        )
+
+    for row in rows:
+        row.kv.key_cache[0] = row.kv.key_cache[0].half()
+        row.kv.value_cache[0] = row.kv.value_cache[0].half()
+    original = [(row.kv.key_cache[0], row.kv.value_cache[0]) for row in rows]
+    cache, lengths, width = pipeline._batched_prefix(rows)
+    assert lengths.tolist() == [5, 9]
+    assert width == 9
+    buffers = cache.storage[0]
+    for step in (1, 2):
+        action = torch.full((2, 2, 64, 8), float(step))
+        result = cache.update(action, -action, 0)
+        assert cache.get_seq_length() == width
+        for index, tensor in enumerate(result):
+            assert tensor is buffers[index]
+            torch.testing.assert_close(tensor[:, :, width:], action if index == 0 else -action)
+            for row, length in enumerate(lengths.tolist()):
+                torch.testing.assert_close(tensor[row, :, :length], original[row][index].float().transpose(0, 1))
+                assert tensor[row, :, length:width].count_nonzero() == 0
 
 
 def test_expert_batch_matches_requests_run_alone():
