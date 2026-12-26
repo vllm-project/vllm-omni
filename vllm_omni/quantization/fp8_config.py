@@ -7,13 +7,14 @@ from __future__ import annotations
 from typing import Any, Literal
 
 import regex as re
+import torch
 from torch import nn
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts, UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
+from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config, ModelOptLinearMethod
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerBlockOnlineLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -25,6 +26,37 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+class _PerChannelFp8LinearMethod(ModelOptLinearMethod):
+    """Record the checkpoint dtype on the layer, as vLLM's per-tensor FP8 weights do.
+
+    On GPUs without FP8 GEMMs (SM80/SM86) vLLM runs these layers with the Marlin
+    W8A16 kernel, whose weight preparation reads ``layer.orig_dtype``. vLLM's
+    per-channel weight scheme does not set it, so loading fails with
+    ``AttributeError: ... has no attribute 'orig_dtype'``.
+    """
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        layer.orig_dtype = params_dtype
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
 
 
 class SerializedPerChannelFp8Config(ModelOptFp8Config):
@@ -59,6 +91,12 @@ class SerializedPerChannelFp8Config(ModelOptFp8Config):
 
     def is_layer_excluded(self, prefix: str) -> bool:
         return self.quantized_modules.fullmatch(prefix + ".weight") is None
+
+    def get_quant_method(self, layer: nn.Module, prefix: str) -> QuantizeMethodBase | None:
+        method = super().get_quant_method(layer, prefix)
+        if type(method) is ModelOptLinearMethod:
+            return _PerChannelFp8LinearMethod(method.spec, method.ctx, method.fmt)
+        return method
 
     def get_name(self) -> Literal["fp8"]:
         return "fp8"
