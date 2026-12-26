@@ -5,10 +5,12 @@ import json
 
 import pytest
 import torch
+import vllm.envs as vllm_envs
 from safetensors.torch import save_file
 from vllm.config import LoadConfig, set_current_vllm_config
+from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
@@ -22,8 +24,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 @pytest.fixture
 def runtime_config(tmp_path):
-    if not current_omni_platform.is_cuda() or not current_omni_platform.has_device_capability(90, device_id=0):
-        pytest.skip("PixelUMM block-FP8 execution requires Hopper or newer CUDA hardware")
+    if not current_omni_platform.is_cuda() or not current_omni_platform.has_device_capability(89, device_id=0):
+        pytest.skip("PixelUMM block-FP8 execution requires Ada Lovelace (SM 8.9) or newer CUDA hardware")
 
     options = OmniDiffusionConfig(model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True)
     config = create_diffusion_vllm_config(torch.device("cuda", 0), options)
@@ -36,8 +38,23 @@ def runtime_config(tmp_path):
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
+@pytest.mark.parametrize(
+    "load_device",
+    [
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="l4-resident"),
+        pytest.param("cpu", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="l4-cpu-offload"),
+        pytest.param(
+            "cuda",
+            marks=hardware_marks(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1),
+            id="hopper-resident",
+        ),
+        pytest.param(
+            "cpu",
+            marks=hardware_marks(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1),
+            id="hopper-cpu-offload",
+        ),
+    ],
+)
 @torch.inference_mode()
 def test_mixed_decoder_stacking_and_fp8_execution(
     tmp_path, runtime_config, single_rank_parallel, monkeypatch, load_device
@@ -94,6 +111,8 @@ def test_mixed_decoder_stacking_and_fp8_execution(
         torch.cat([source[f"decoder.layers.0.mlp.{part}_proj.fp8_scale"] for part in ("gate", "up")]),
     )
     quant_method = layer.attn.q_proj.quant_method
+    assert isinstance(quant_method.fp8_linear, Fp8BlockScaledMMLinearKernel)
+    assert not quant_method.use_marlin
     original_postprocess = quant_method.process_weights_after_loading
 
     def check_postprocess_device(module):
@@ -110,3 +129,33 @@ def test_mixed_decoder_stacking_and_fp8_execution(
     for actual, expected in [(actual_q, expected_q), (layer.mlp(x), reference.decoder.layers[0].mlp(x))]:
         relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
         assert actual.dtype == torch.bfloat16 and relative_l2 < 0.12
+
+    if load_device == "cuda":
+        for backend_kwargs, per_quant in (({"linear_backend": "marlin"}, None), ({}, {"fp8_block_w8a8": "marlin"})):
+            override_options = OmniDiffusionConfig(
+                model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True, **backend_kwargs
+            )
+            override_vllm_config = create_diffusion_vllm_config(device, override_options)
+            if per_quant is not None:
+                override_vllm_config.kernel_config.linear_backend_per_quant = per_quant
+            with (
+                set_current_vllm_config(override_vllm_config),
+                set_current_diffusion_config(override_options),
+                pytest.raises(
+                    ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"
+                ),
+            ):
+                build_decoder(config, device, fp8_checkpoint=path)
+
+        disabled_block_kernels = [
+            "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
+            "DeepGemmFp8BlockScaledMMKernel",
+            "CutlassFp8BlockScaledMMKernel",
+            "B12xFp8BlockScaledMMKernel",
+            "TritonFp8BlockScaledMMKernel",
+            "BlockWiseTorchFP8ScaledMMLinearKernel",
+        ]
+        monkeypatch.setitem(vllm_envs.__dict__, "VLLM_DISABLED_KERNELS", disabled_block_kernels)
+        monkeypatch.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))
+        with pytest.raises(ValueError, match="no supported block-FP8 kernel is available"):
+            build_decoder(config, device, fp8_checkpoint=path)

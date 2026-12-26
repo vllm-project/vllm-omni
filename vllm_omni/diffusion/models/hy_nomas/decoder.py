@@ -16,6 +16,7 @@
 
 import math
 import struct
+import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -28,6 +29,7 @@ import torch.distributed as dist
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -56,12 +58,70 @@ from vllm_omni.diffusion.models.hy_nomas.decoder_kernels import apply_mrope, spl
 # Preserve checkpoint names, FP32 normalization, and absolute-frame decoder noise.
 
 
+logger = init_logger(__name__)
+
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
 # A DCAE latent cell is (4, 32, 32) pixels: 1 tubelet in time, 2 x 2 in space.
 LATENT_TOKEN_GRID = 2
 _QK_CHUNK_INPUT_BYTES = 16 * 2**20
+_STRICT_FP8_QUANT_SCHEME_LOCK = threading.RLock()
+
+
+@contextmanager
+def _strict_fp8_quant_scheme() -> Iterator[None]:
+    import vllm.envs as vllm_envs
+
+    with _STRICT_FP8_QUANT_SCHEME_LOCK:
+        had_override = "VLLM_STRICT_QUANT_SCHEME" in vllm_envs.__dict__
+        previous = vllm_envs.__dict__.get("VLLM_STRICT_QUANT_SCHEME")
+        vllm_envs.VLLM_STRICT_QUANT_SCHEME = True
+        try:
+            yield
+        finally:
+            if had_override:
+                vllm_envs.VLLM_STRICT_QUANT_SCHEME = previous
+            else:
+                vllm_envs.__dict__.pop("VLLM_STRICT_QUANT_SCHEME", None)
+
+
+def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None:
+    if isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
+        return
+
+    from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
+    from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
+
+    previous_kernel = type(method.fp8_linear)
+    try:
+        with _strict_fp8_quant_scheme():
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=method.activation_quant_key,
+                weight_quant_key=method.weight_quant_key,
+                input_dtype=method.input_dtype,
+                out_dtype=method.out_dtype,
+                weight_shape=tuple(module.weight.shape),
+                module_name=method.__class__.__name__,
+            )
+    except ValueError as exc:
+        raise ValueError(
+            f"PixelUMM requires block-FP8 compute, got {previous_kernel.__name__}; "
+            f"no supported block-FP8 kernel is available: {exc}"
+        ) from exc
+
+    if not isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+        raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(kernel).__name__}")
+
+    logger.info_once(
+        "Overriding %s with block-FP8 kernel %s for PixelUMM",
+        previous_kernel.__name__,
+        type(kernel).__name__,
+        scope="global",
+    )
+    method.fp8_linear = kernel
+    method.use_marlin = False
+    expose_input_quant_key(module, method.fp8_linear)
 
 
 @dataclass(frozen=True)
@@ -879,8 +939,7 @@ class PixelUMMDecoder(nn.Module):
                 method = getattr(module, "quant_method", None)
                 if not isinstance(method, Fp8LinearMethod):
                     continue
-                if not isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
-                    raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(method.fp8_linear).__name__}")
+                _ensure_block_fp8_kernel(module, method)
                 module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
         self.temporal_overlap_latents = temporal_overlap_latents
