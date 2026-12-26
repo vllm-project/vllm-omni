@@ -41,6 +41,17 @@ vLLM-Omni provides two quantization methods with different scale structures:
     `mul_scale` is available. Loading an offline checkpoint with the online
     method (or vice versa) will produce incorrect results or shape errors.
 
+## Grouped MXFP4 on Ascend
+
+For grouped layers, `mxfp4` selects W4A4 by default. The `w4a8_mxfp4`
+preset selects the same MXFP4 weight format with `act_quant="fp8"`.
+The model layer decides which combinations it supports. Both policies
+accept floating weights or a packed checkpoint marked
+`is_checkpoint_mxfp4_serialized=true`. Grouped layers do not support
+C7, Smooth scales or step/layer fallback. The W4A8 preset requires a
+grouped layer. See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
+for the integration contract.
+
 ## Explicit fake-quantization reference
 
 For a merged BF16 H3 transformer, `mxfp4_fake` offers explicit
@@ -604,6 +615,7 @@ omni = Omni(model="/path/to/Wan2.2-T2V-A14B-MXFP4-DualScale")
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | — | `"mxfp4"` |
+| `act_quant` | str | `"fp4"` | Activation format for [grouped MXFP4 on Ascend](#grouped-mxfp4-on-ascend). The `w4a8_mxfp4` preset sets `"fp8"` |
 | `mxfp4_recipe` | str | `"default"` | `"default"` for OCP/UOS, or `"mxfp4_c7"` for native C7 on Ascend with floating merged weights; see [Native C7](#native-c7-on-ascend) |
 | `mxfp4_scale_alg` | int | `0` | Default recipe: `0` OCP MX, `2` UOS (`Qmax=7.25`, NPU only). Online: W4 and A4; offline: A4 only. C7 requires `0`; A8 remains OCP MXFP8 |
 | `is_checkpoint_mxfp4_serialized` | bool | `false` | Load pre-quantized single-scale weights and scales; declared in checkpoint `config.json` |
