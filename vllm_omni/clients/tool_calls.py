@@ -44,7 +44,6 @@ class DuplexToolRunner:
         #: Every running tool, including a settled one still finishing its
         #: cancellation cleanup, so ``run()`` waits for that cleanup too.
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        #: Running calls the server ended. Anything sent for one would be refused.
         self._settled: set[str] = set()
         self.undelivered_results: dict[str, str] = {}
         self.delivery_errors: dict[str, DuplexClientError] = {}
@@ -61,8 +60,8 @@ class DuplexToolRunner:
     async def run(self) -> None:
         """Handle calls until the session ends; running tools are then cancelled.
 
-        Returns only after every tool has finished, including the cancellation
-        cleanup of one whose call already settled.
+        Wait for every tool's cleanup, including one whose call already
+        settled. Discard late handler returns and failures during shutdown.
         """
         try:
             async for event in self._client.events():
@@ -74,6 +73,7 @@ class DuplexToolRunner:
                 # A settled tool was already cancelled; a second cancel would
                 # interrupt its cleanup.
                 if call_id not in self._settled:
+                    self._settled.add(call_id)
                     task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
@@ -204,11 +204,13 @@ class DuplexToolRunner:
         """Retry a pending follow-up without rerunning its handler or resending output.
 
         Await this while ``run()`` consumes lifecycle events. A failed write may
-        have reached the server; the application decides when recovery is safe.
+        have reached the server, so the application decides when recovery is safe.
+        The retry covers all pending results, including those delivered after
+        the failed write.
         """
         if call_id not in self.pending_continuations:
             raise KeyError(call_id)
-        return await self._retry_update(call_id, lambda: self._continue(call_id))
+        return await self._retry_update(call_id, lambda: self._continue(call_id, retry=True))
 
     async def _retry_update(self, call_id: str, operation: Callable[[], Awaitable[bool]]) -> bool:
         if call_id in self._tasks:
@@ -256,11 +258,17 @@ class DuplexToolRunner:
         else:
             self._ready.set()
 
-    async def _continue(self, call_id: str) -> bool:
+    async def _continue(self, call_id: str, *, retry: bool = False) -> bool:
         async with self._continuation_lock:
             # A prior follow-up may already cover this result.
             if call_id not in self.pending_continuations:
                 return True
+            if self.continuation_errors and not retry:
+                if call_id not in self.continuation_errors:
+                    self.continuation_errors[call_id] = DuplexClientError(
+                        "A previous continuation failed. Explicit retry required."
+                    )
+                return False
             await self._ready.wait()
             if call_id in self._settled:
                 return False
