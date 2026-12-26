@@ -374,6 +374,7 @@ class Flux3Pipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
     support_image_input = True
+    diffusion_graph_owner_paths: ClassVar[tuple[str, ...]] = ("_denoise_graph_runner",)
     supports_graph_warmup_profiles: ClassVar[bool] = True
 
     def __init__(

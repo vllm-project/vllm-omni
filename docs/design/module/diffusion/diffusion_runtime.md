@@ -475,6 +475,14 @@ Profiles require graph mode and graph retention. Input
 shapes and prompt tokenization determine graph keys, and later unprofiled
 shapes can evict warmed graphs from the bounded cache.
 
+### Inspecting pipeline graph owners
+
+`DiffusionWorker.get_diffusion_graph_state()` returns a read-only, rank-local
+snapshot of live graph slots. The opaque `owner_id` is process-local and must
+not be compared across ranks. Pipelines may declare
+`diffusion_graph_owner_paths`; without it coverage is `unknown`, and an
+unresolved target reports `incomplete`.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those

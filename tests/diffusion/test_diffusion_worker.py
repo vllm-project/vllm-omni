@@ -16,6 +16,7 @@ from pytest_mock import MockerFixture
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import AttentionConfig
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -58,6 +59,30 @@ def mock_gpu_worker(mocker: MockerFixture, mock_od_config):
     worker.device = torch.device("cuda", 0)
     worker._sleep_saved_buffers = {}
     return worker
+
+
+@pytest.mark.cpu
+def test_graph_state_is_rank_local_and_requires_a_loaded_pipeline():
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    worker.rank = 3
+    worker.model_runner = None
+    with pytest.raises(RuntimeError, match="before graph inspection"):
+        worker.get_diffusion_graph_state()
+
+    worker.model_runner = DiffusionModelRunner.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = None
+    with pytest.raises(RuntimeError, match="before graph inspection"):
+        worker.get_diffusion_graph_state()
+
+    worker.model_runner.pipeline = torch.nn.Module()
+    assert worker.get_diffusion_graph_state() == {
+        "rank": 3,
+        "coverage": "unknown",
+        "owners": [],
+        "idle": [],
+        "unresolved": [],
+        "has_release_hook": False,
+    }
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
