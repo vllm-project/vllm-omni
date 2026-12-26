@@ -804,20 +804,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
-        (
-            "npu",
-            _DEPLOY,
-            {
-                "stage_0_speculative_config": {
-                    "method": "ngram",
-                    "num_speculative_tokens": 7,
-                    "prompt_lookup_min": 1,
-                    "prompt_lookup_max": 1,
-                }
-            },
-            "default",
-            True,
-        ),
+        ("npu", _DEPLOY, {}, "cli_spec", True),
         ("npu", _DEPLOY, {}, "yaml_spec", True),
         ("npu", _DEPLOY, {}, "yaml_inherited", True),
         ("npu", _DEPLOY, {}, "yaml_shadowed", True),
@@ -854,23 +841,21 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         lambda device: device == 0 and deployment != "unsupported",
     )
     path = Path(get_deploy_config_path(deploy_name))
-    if deployment in ("yaml_spec", "yaml_inherited", "yaml_shadowed"):
+    spec = {"method": "ngram", "num_speculative_tokens": 7, "prompt_lookup_min": 1, "prompt_lookup_max": 1}
+    if deployment == "cli_spec":
+        cli_overrides = {"stage_0_speculative_config": spec.copy()}
+    elif deployment.startswith("yaml_"):
         overlay: dict = {"base_config": str(path)}
-        if deployment != "yaml_inherited":
-            stock = yaml.safe_load(path.read_text(encoding="utf-8"))
-            spec = next(s["speculative_config"] for s in stock["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
-            if deployment == "yaml_shadowed":
-                overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
-            else:
-                overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
+        if deployment == "yaml_shadowed":
+            overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
+        elif deployment == "yaml_spec":
+            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
+        elif deployment == "yaml_cap":
+            overlay = yaml.safe_load(path.read_text(encoding="utf-8"))
+            stage = next(s for s in overlay["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
+            stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
         path = tmp_path / deploy_name
         path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
-    if deployment == "yaml_cap":
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        stage = next(s for s in raw["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
-        stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
-        path = tmp_path / deploy_name
-        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     deploy = load_deploy_config(path)
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
@@ -904,14 +889,12 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.max_prefill_cudagraph_capture_tokens == 128
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
-    use_full_profile = prepared and deployment in ("default", "yaml_spec", "yaml_inherited", "yaml_shadowed")
+    explicit_spec = deployment in ("cli_spec", "yaml_spec")
+    use_full_profile = prepared and (explicit_spec or deployment in ("default", "yaml_inherited", "yaml_shadowed"))
     if deployment == "yaml_shadowed":
         assert original_spec == spec
-        assert engine_args.get("speculative_config") is None
-    elif deployment == "yaml_spec":
+    if explicit_spec:
         assert engine_args["speculative_config"] == spec
-    elif "stage_0_speculative_config" in cli_overrides:
-        assert engine_args["speculative_config"] == cli_overrides["stage_0_speculative_config"]
     else:
         assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
     if use_full_profile:

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import copy
 import random
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -19,10 +18,8 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_omni.model_executor.models.minicpmo_4_5.config import has_colocated_npu_duplex_placement
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
     HISTORY_WINDOW,
-    SPEECH_FLUSH_KEY,
-    TEXT_WITHOUT_AUDIO_KEY,
     _codec_int_param,
-    _native_duplex_row_meta,
+    _native_duplex_output_metadata,
     _request_key,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -393,23 +390,6 @@ def check_shadow(talker, result, live, packed, kv, shadow_slots, graph):
     return codes == expected and stop_match and max_error == 0.0
 
 
-def native_step_metadata(info):
-    native, epoch, turn_id, text, turn_end = _native_duplex_row_meta(info)
-    meta = info.get("meta")
-    meta = meta if isinstance(meta, Mapping) else {}
-    sequence = meta.get("streaming_condition_seq")
-    return {
-        "native_duplex": [torch.tensor(native, dtype=torch.bool)],
-        "duplex_epoch": [torch.tensor(epoch, dtype=torch.long)],
-        "duplex_turn_id": [torch.tensor(turn_id, dtype=torch.long)],
-        "streaming_condition_seq": [torch.tensor(sequence if isinstance(sequence, int) else -1, dtype=torch.long)],
-        "llm_output_text_utf8": [torch.tensor(list(text.encode("utf-8")), dtype=torch.uint8)],
-        "turn_end": [torch.tensor(turn_end, dtype=torch.bool)],
-        SPEECH_FLUSH_KEY: [torch.tensor(bool(meta.get(SPEECH_FLUSH_KEY)), dtype=torch.bool)],
-        TEXT_WITHOUT_AUDIO_KEY: [torch.tensor(bool(meta.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool)],
-    }
-
-
 def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     def baseline():
         return runner._run_kstep_frames(model_inputs, batch, run_model=run_model)
@@ -487,7 +467,7 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
                 assert saved is not None
                 graph.restore_kv(saved)
             return baseline()
-        metadata = native_step_metadata(live.info) if native else None
+        metadata = _native_duplex_output_metadata([live.info]) if native else None
         result = commit(talker, live, hidden, packed, codes, stops, draws)
         if metadata is not None:
             result.multimodal_outputs["meta"].update(metadata)

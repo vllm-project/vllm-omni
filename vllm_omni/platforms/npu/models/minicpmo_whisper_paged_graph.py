@@ -48,7 +48,8 @@ class WhisperPagedTransformerGraph:
 
     def run(self, hidden, lengths, batch):
         table, slots, query_ends, totals = batch
-        cap = next((cap for cap in self._columns if cap >= max(totals)), None)
+        longest = max(totals)
+        cap = next((cap for cap in self._columns if cap >= longest), None)
         if cap is None or any(length != _STEADY_UNIT_LENGTH for length in lengths):
             return None
         width = len(lengths)
@@ -118,28 +119,24 @@ class WhisperPagedTransformerGraph:
         if not self.runner.is_supported() or not hasattr(torch.npu, "graph_pool_handle"):
             return False
         self.history.storage.zero_()
-        sessions: list[SimpleNamespace] = []
-        try:
-            for width, cap in shapes:
-                if cap not in self._columns or not 0 < width <= self.history.slots:
-                    raise ValueError(f"Unsupported paged Whisper graph shape {(width, cap)}")
-                sessions = [
-                    SimpleNamespace(
-                        cache=self.history.new_session(),
-                        past=cap - _STEADY_UNIT_LENGTH,
-                        total=cap,
-                        length=_STEADY_UNIT_LENGTH,
-                    )
-                    for _ in range(width)
-                ]
+        for width, cap in shapes:
+            if cap not in self._columns or not 0 < width <= self.history.slots:
+                raise ValueError(f"Unsupported paged Whisper graph shape {(width, cap)}")
+            sessions = [
+                SimpleNamespace(
+                    cache=self.history.new_session(),
+                    past=cap - _STEADY_UNIT_LENGTH,
+                    total=cap,
+                    length=_STEADY_UNIT_LENGTH,
+                )
+                for _ in range(width)
+            ]
+            try:
                 hidden = self.history.storage.new_zeros((width * _STEADY_UNIT_LENGTH, self.history.embed_dim))
                 self.run(hidden, [_STEADY_UNIT_LENGTH] * width, self.history.prepare(sessions))
+            finally:
                 for entry in sessions:
                     self.history.release(entry.cache)
-                sessions = []
-        finally:
-            for entry in sessions:
-                self.history.release(entry.cache)
         self.runner.freeze()
         self._only_captured_shapes = True
         torch.npu.synchronize()

@@ -78,23 +78,18 @@ class ResizeAxis:
         self.offset = torch.as_tensor(offset, device=device)
         self.scale = torch.ones((parts.shape[-1],), dtype=torch.float32, device=device)
 
-    def products(self, centered):
+    def __call__(self, centered):
         values = centered.reshape(-1, centered.shape[-1])
         if values.shape[-1] < self.padded_source:
             values = F.pad(values, (0, self.padded_source - values.shape[-1]))
         partials = torch_npu.npu_quant_matmul(values.unsqueeze(0), self.weights, self.scale, output_dtype=torch.int32)
         assert partials.dtype == torch.int32
         assert partials.shape == (3, values.shape[0], self.padded_target)
-        return partials.unbind(0)
-
-    def finish(self, partials, shape):
-        low, middle, high = partials
-        assert all(value.is_contiguous() for value in partials)
+        planes = partials.unbind(0)
+        assert all(value.is_contiguous() for value in planes)
+        low, middle, high = planes
         out = _round_cube_digits(low + self.offset, middle, high)
-        return out[:, : self.target].reshape(*shape[:-1], self.target)
-
-    def __call__(self, centered):
-        return self.finish(self.products(centered), centered.shape)
+        return out[:, : self.target].reshape(*centered.shape[:-1], self.target)
 
 
 class DuplexNpuCubeBicubic:

@@ -55,9 +55,7 @@ def prepare(runtime, processor, payload, snapshot):
         waveform = runtime._decode_audio_payload(payload)
     except ValueError:
         return None
-    if not len(waveform):
-        return None
-    if len(snapshot.audio_tail) + len(waveform) < snapshot.unit_samples:
+    if not len(waveform) or len(snapshot.audio_tail) + len(waveform) < snapshot.unit_samples:
         return None
     wave = np.concatenate((snapshot.audio_tail, waveform))[: snapshot.unit_samples]
     if not (np.any(wave) or np.any(processor._streaming_mel_processor.buffer)):
@@ -68,7 +66,7 @@ def prepare(runtime, processor, payload, snapshot):
 
 
 class IngressFbankPrefetch:
-    """Issues private jobs at the stage socket; only the runner may commit one."""
+    """Only the runner may commit work prepared from a private snapshot."""
 
     def __init__(self, max_workers=4):
         self.pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="minicpmo45-ingress-fbank")
@@ -151,10 +149,8 @@ class IngressFbankPrefetch:
             or mel.buffer is not snapshot.feature_buffer
             or mel.get_state() != snapshot.state
             or index != snapshot.chunk_index
+            or not entry.work.done()
         ):
-            entry.work.cancel()
-            return None
-        if not entry.work.done():
             entry.work.cancel()
             return None
         try:
