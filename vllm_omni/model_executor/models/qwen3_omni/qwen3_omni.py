@@ -2172,7 +2172,9 @@ class Qwen3OmniMoeForConditionalGeneration(
         streaming = bool(self.vllm_config.model_config.async_chunk)
         # Opt-in multi-row graphs for streaming windows (connector extra
         # ``codec_graph_batch_sizes``, e.g. [2, 3, 4, 6, 8, 12, 16]).
-        batch_sizes = self._get_codec_connector_extra().get("codec_graph_batch_sizes") or ()
+        extra = self._get_codec_connector_extra()
+        batch_sizes = extra.get("codec_graph_batch_sizes") or ()
+        padded_replay = streaming and extra.get("codec_npu_padded_replay") is True
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         streaming_batch_sizes = sorted({min(int(b), max_batch_size) for b in batch_sizes}) if streaming else []
         self.code2wav.enable_cudagraph(
@@ -2180,8 +2182,12 @@ class Qwen3OmniMoeForConditionalGeneration(
             codec_left_context_frames=left_frames,
             extra_capture_sizes=self._get_codec_ramp_windows() if streaming else (),
             streaming_batch_sizes=streaming_batch_sizes,
-            npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
-            npu_replay_shapes=(self._get_codec_connector_extra().get("codec_npu_replay_shapes") if streaming else None),
+            npu_graph_shapes=(
+                self._plan_npu_code2wav_graph_shapes(streaming, padded_replay=padded_replay)
+                if current_omni_platform.is_npu()
+                else ()
+            ),
+            npu_padded_replay=padded_replay,
         )
 
         stream = getattr(self, "codec_stream", None)
@@ -2195,8 +2201,8 @@ class Qwen3OmniMoeForConditionalGeneration(
                 self.on_requests_finished = None
                 logger.warning("Incremental Code2Wav capture failed; using windowed decoding.", exc_info=True)
 
-    def _plan_npu_code2wav_graph_shapes(self, streaming: bool) -> list[tuple[int, int]]:
-        """Exact decode windows the Code2Wav stage sees, matching the talker chunker."""
+    def _plan_npu_code2wav_graph_shapes(self, streaming: bool, *, padded_replay: bool = False) -> list[tuple[int, int]]:
+        """Plan Code2Wav captures from the Talker chunk schedule."""
         from vllm_omni.platforms.npu.models.code2wav_graph import (
             MAX_CODE2WAV_GRAPHS,
             plan_code2wav_graph_shapes,
@@ -2225,6 +2231,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             start_windows=ramp_decode_windows(schedule, left),
             batch_sizes=[int(b) for b in extra.get("codec_graph_batch_sizes") or ()],
             max_batch_size=max_batch_size,
+            padded_replay=padded_replay,
         )
 
     def invalidate_weight_caches(self) -> None:

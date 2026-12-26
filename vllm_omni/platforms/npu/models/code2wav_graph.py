@@ -32,17 +32,32 @@ def plan_code2wav_graph_shapes(
     batch_sizes: Iterable[int] = (),
     max_batch_size: int = 0,
     max_graphs: int = MAX_CODE2WAV_GRAPHS,
+    padded_replay: bool = False,
 ) -> list[tuple[int, int]]:
     """Return the ``(batch, frames)`` signatures to capture before serving.
 
-    Start windows (initial chunk or ramp) are captured for one row. The
-    steady window, which a mixed streaming batch decodes at, gets every row
-    count from 1 up to the remaining budget, or the configured batch sizes.
+    Exact replay reserves single-row start windows and fills the remaining
+    budget with steady windows. Padded replay covers the same windows at
+    configured batch sizes or powers of two, prioritizing the steady window.
     """
-    shapes = [(1, int(w)) for w in dict.fromkeys(start_windows) if 0 < int(w) != steady_window]
-    rows = sorted({1, *(int(b) for b in batch_sizes if int(b) > 0)}) if batch_sizes else range(1, max_graphs + 1)
-    shapes += [(b, steady_window) for b in rows if max_batch_size <= 0 or b <= max_batch_size]
-    return shapes[: max(0, max_graphs)]
+    starts = [int(w) for w in dict.fromkeys(start_windows) if 0 < int(w) != steady_window]
+    if not padded_replay:
+        shapes = [(1, w) for w in starts]
+        sizes = sorted({1, *(int(b) for b in batch_sizes if int(b) > 0)}) if batch_sizes else range(1, max_graphs + 1)
+        shapes += [(b, steady_window) for b in sizes if max_batch_size <= 0 or b <= max_batch_size]
+        return shapes[: max(0, max_graphs)]
+
+    if max_graphs <= 0:
+        return []
+    windows = [steady_window, *starts][:max_graphs]
+    if not batch_sizes:
+        levels = min((max_batch_size or max_graphs).bit_length(), max_graphs // len(windows))
+        batch_sizes = [1 << i for i in range(1, levels)]
+    rows = sorted({b for b in batch_sizes if b > 1 and (max_batch_size <= 0 or b <= max_batch_size)})
+    shapes = [(1, w) for w in windows]
+    shapes.extend((b, steady_window) for b in rows)
+    shapes.extend((b, w) for b in rows for w in windows[1:])
+    return shapes[:max_graphs]
 
 
 class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
@@ -62,27 +77,6 @@ class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
         )
 
         self._targets: list[tuple[int, int]] = []
-
-    def plan_padded_shapes(self, shapes: list[tuple[int, int]], targets: list[list[int]]) -> list[tuple[int, int]]:
-        """Validate an explicit bounded plan, preferring the fewest padded frames."""
-        if not isinstance(targets, list) or not 1 <= len(targets) <= MAX_CODE2WAV_GRAPHS:
-            raise ValueError("codec_npu_replay_shapes must specify 1 to 32 shapes")
-        if not shapes:
-            raise ValueError("A replay plan requires streaming decoder windows")
-        limits = max(b for b, _ in shapes), max(t for _, t in shapes)
-        pairs = set()
-        for pair in targets:
-            if (
-                not isinstance(pair, list)
-                or len(pair) != 2
-                or any(type(v) is not int or not 1 <= v <= limit for v, limit in zip(pair, limits))
-            ):
-                raise ValueError(f"Expected positive [batch, frames] bounded by {limits}, got {pair}")
-            if tuple(pair) in pairs:
-                raise ValueError(f"Duplicate codec replay shape {pair}")
-            pairs.add((pair[0], pair[1]))
-        self._targets = sorted(pairs, key=lambda pair: (pair[0] * pair[1], pair[1]))
-        return list(self._targets)
 
     def plan_streaming_groups(self, lengths: list[int], width: int) -> list[tuple[list[int], int]]:
         """Group rows by window length to minimize padded frames plus replay overhead."""
@@ -120,12 +114,17 @@ class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
         device: torch.device,
         shapes: Iterable[tuple[int, int]],
         dtype: torch.dtype = torch.long,
+        *,
+        padded_replay: bool = False,
     ) -> None:
+        shapes = list(shapes)
         with torch.inference_mode():
             for batch_size, frames in shapes:
                 codes = torch.zeros(batch_size, self.num_quantizers, frames, dtype=dtype, device=device)
                 self._decode(codes)
         self.runner.freeze()
+        if padded_replay:
+            self._targets = sorted(shapes, key=lambda pair: (pair[0] * pair[1], pair[1]))
         self._warmed_up = True
 
     def _get_padded_size(self, actual_size: int) -> int:

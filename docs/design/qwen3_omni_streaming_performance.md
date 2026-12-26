@@ -267,7 +267,7 @@ adapter. Startup skips language-model token warmup and retains model-owned
 auxiliary graph capture.
 
 The outer generation forward runs eagerly with exact codec input shapes.
-The inner NPU decoder captures up to 32 exact tensor signatures while the
+By default, the NPU decoder captures up to 32 exact tensor signatures while the
 stage loads: one row for each start window (initial chunk or ramp), then the
 steady chunk-plus-left-context window for every row count up to the
 remaining budget (or `codec_graph_batch_sizes`). The runner is then frozen:
@@ -330,7 +330,14 @@ The NPU connector's `extra` settings control the speech stages.
   few hits. Unseeded requests follow the regular sampling path.
 - `codec_npu_upsample` packs the trimmed transposed convolutions after
   weight loading and evaluates adjacent samples with matrix multiplication.
-- `codec_npu_replay_shapes` lists up to 32 unique `[rows, frames]` pairs.
+- `codec_npu_padded_replay` enables grouping and padded graph replay for
+  streaming audio. The decoder derives the windows from the chunk ramp and
+  left context, including the steady window. It pairs each window with
+  powers of two up to the scheduler limit and the 32-graph budget. This
+  profile uses six windows (`1, 3, 7, 15, 31, 50`) and five batch sizes
+  (`1, 2, 4, 8, 16`) for 30 graphs. To choose batch sizes, set
+  `codec_graph_batch_sizes`. Single-row windows and then steady-window
+  batches take priority if the combinations exceed the budget.
   The streaming decoder groups rows by window length to minimize the total
   padded frame count plus a 70-frame penalty per replay to account for stacking
   and launch overhead on 910B1. The planner sorts rows by length and finds
@@ -341,8 +348,8 @@ The NPU connector's `extra` settings control the speech stages.
   uses the smallest covering area. The decoder removes extra rows and trailing
   samples and restores request order. If any window exceeds the captured
   widths, the entire batch follows the original eager fallback.
-  Omit this list for exact-shape capture. Adjust it when reducing the batch
-  or window limits. Changing BF16 execution shapes can change audio samples.
+  Set `codec_npu_padded_replay: false` for exact-shape capture.
+  Changing BF16 execution shapes can change audio samples.
 
 ## Ascend prefix cache
 

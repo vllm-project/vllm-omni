@@ -9,39 +9,7 @@ platforms:
           code_predictor_npu_frame_kv: true
           code_predictor_npu_cache_uniforms: true
           codec_npu_upsample: true
-          codec_npu_replay_shapes:
-            - [1, 1]
-            - [1, 3]
-            - [1, 7]
-            - [1, 15]
-            - [16, 1]
-            - [4, 7]
-            - [2, 15]
-            - [1, 31]
-            - [16, 3]
-            - [1, 50]
-            - [4, 15]
-            - [2, 31]
-            - [6, 15]
-            - [3, 31]
-            - [2, 50]
-            - [16, 7]
-            - [4, 31]
-            - [3, 50]
-            - [5, 31]
-            - [4, 39]
-            - [6, 31]
-            - [4, 50]
-            - [6, 39]
-            - [16, 15]
-            - [8, 31]
-            - [5, 50]
-            - [6, 50]
-            - [8, 39]
-            - [8, 50]
-            - [16, 31]
-            - [12, 50]
-            - [16, 50]
+          codec_npu_padded_replay: true
     stages:
       - stage_id: 0
         enable_prefix_caching: true

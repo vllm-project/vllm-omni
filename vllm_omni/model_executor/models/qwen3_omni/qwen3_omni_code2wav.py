@@ -348,7 +348,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         extra_capture_sizes: Iterable[int] = (),
         streaming_batch_sizes: Iterable[int] = (),
         npu_graph_shapes: Iterable[tuple[int, int]] = (),
-        npu_replay_shapes: list[list[int]] | None = None,
+        npu_padded_replay: bool = False,
     ):
         """Enable CUDA graph acceleration (same pattern as Qwen3-TTS Code2Wav).
 
@@ -359,8 +359,8 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         (chunk + left context); a streaming batch is then decoded as a few
         length groups (``plan_decode_groups``) instead of one eager call
         padded to its longest row. NPU captures ``npu_graph_shapes`` at startup
-        for exact replay by default. Explicit ``npu_replay_shapes`` replace that
-        capture list and enable grouping and right padding for streaming.
+        for exact replay by default. With ``npu_padded_replay``, streaming
+        windows can be grouped and right padded to these captured shapes.
         """
         from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import (
             CUDAGraphDecoderWrapper,
@@ -377,10 +377,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             prepare_code2wav_graph_runtime()
             shapes = list(npu_graph_shapes)
             npu_wrapper = NPUGraphDecoderWrapper(self, self.config.num_quantizers)
-            if npu_replay_shapes is not None:
-                shapes = npu_wrapper.plan_padded_shapes(shapes, npu_replay_shapes)
-                logger.info("Code2Wav NPU replay plan: %s", npu_replay_shapes)
-            npu_wrapper.warmup(device, shapes)
+            npu_wrapper.warmup(device, shapes, padded_replay=npu_padded_replay)
             self._cudagraph_wrapper = npu_wrapper
             self._cudagraph_enabled = True
             logger.info(

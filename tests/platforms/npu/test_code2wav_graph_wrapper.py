@@ -244,7 +244,7 @@ def test_codec_captures_npu_graphs_before_enabling(monkeypatch):
 
     wrapper.return_value.warmup.side_effect = None
     decoder.enable_cudagraph(device=device, npu_graph_shapes=[(1, 4), (2, 50)])
-    wrapper.return_value.warmup.assert_called_with(device, [(1, 4), (2, 50)])
+    wrapper.return_value.warmup.assert_called_with(device, [(1, 4), (2, 50)], padded_replay=False)
     assert decoder._cudagraph_enabled
     assert decoder._cudagraph_wrapper is wrapper.return_value
 
@@ -277,8 +277,7 @@ def test_graph_masks_match_transformers(length):
 def test_replay_plan_pads_rows_and_frames_then_trims_owned_audio(monkeypatch):
     decoder = _ShortDecoder()
     wrapper, captured = _capturing_wrapper(monkeypatch, decoder)
-    plan = wrapper.plan_padded_shapes([(1, 2), (4, 8)], [[4, 8], [2, 5]])
-    wrapper.warmup(torch.device("cpu"), plan)
+    wrapper.warmup(torch.device("cpu"), [(2, 5), (4, 8)], padded_replay=True)
     assert captured == [(2, 1, 5), (4, 1, 8)]
     first = torch.arange(3).reshape(1, 1, 3)
     audio = wrapper.decode(first)
@@ -289,11 +288,27 @@ def test_replay_plan_pads_rows_and_frames_then_trims_owned_audio(monkeypatch):
     assert wrapper.runner.stats == {"captures": 2, "failed": 0, "hits": 4}
 
 
-@pytest.mark.parametrize("targets", [[], [[1, 2]] * 33, [[1, 2], [1, 2]], [[True, 2]], [[0, 2]], [[5, 1]], [[1, 9]]])
-def test_replay_plan_rejects_invalid_shapes(targets):
-    wrapper = NPUGraphDecoderWrapper(_ShortDecoder(), 1)
-    with pytest.raises(ValueError):
-        wrapper.plan_padded_shapes([(4, 8)], targets)
+def test_padded_replay_uses_ramp_and_scheduler_limits():
+    from vllm_omni.platforms.npu.models.code2wav_graph import plan_code2wav_graph_shapes
+
+    plan = plan_code2wav_graph_shapes(
+        steady_window=50, start_windows=[1, 3, 7, 15, 31, 50], max_batch_size=64, padded_replay=True
+    )
+    assert sorted(plan) == [(n, t) for n in (1, 2, 4, 8, 16) for t in (1, 3, 7, 15, 31, 50)]
+    custom = plan_code2wav_graph_shapes(
+        steady_window=20, start_windows=[2, 6, 6], batch_sizes=[3, 3, 8], max_batch_size=4, padded_replay=True
+    )
+    assert sorted(custom) == [(n, t) for n in (1, 3) for t in (2, 6, 20)]
+
+
+def test_padded_replay_prioritizes_steady_window_when_budget_is_tight():
+    from vllm_omni.platforms.npu.models.code2wav_graph import plan_code2wav_graph_shapes
+
+    plan = plan_code2wav_graph_shapes(
+        steady_window=50, start_windows=[1, 3, 7, 15, 31], max_batch_size=64, max_graphs=3, padded_replay=True
+    )
+    assert len(set(plan)) == len(plan) == 3
+    assert (1, 50) in plan
 
 
 @pytest.mark.parametrize("stride", [2, 5, 8])
@@ -314,11 +329,11 @@ def test_packed_upsampling_preserves_weights_and_trim(stride):
             torch.testing.assert_close(layer(x), conv(x)[..., stride:-stride])
 
 
-def test_streaming_groups_respect_replay_cost_and_coverage():
-    wrapper = NPUGraphDecoderWrapper(_ShortDecoder(), 1)
+def test_streaming_groups_respect_replay_cost_and_coverage(monkeypatch):
+    wrapper, _ = _capturing_wrapper(monkeypatch, _ShortDecoder())
     direct = [([0, 1], 50)]
     assert wrapper.plan_streaming_groups([1, 50], 50) == direct
-    wrapper.plan_padded_shapes([(16, 50)], [[1, 1], [1, 50], [2, 50], [16, 50]])
+    wrapper.warmup(torch.device("cpu"), [(1, 1), (1, 50), (2, 50), (16, 50)], padded_replay=True)
     assert wrapper.plan_streaming_groups([1, 50], 50) == direct
     assert wrapper.plan_streaming_groups([50, 1], 51) == [([0, 1], 51)]
     assert wrapper.plan_streaming_groups([51, 1], 51) == [([0, 1], 51)]
@@ -329,11 +344,12 @@ def test_streaming_groups_restore_request_order_and_trim_context(monkeypatch):
     from types import SimpleNamespace
 
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
+    from vllm_omni.platforms.npu.models.code2wav_graph import plan_code2wav_graph_shapes
 
     decoder = _ShortDecoder()
     wrapper, captured = _capturing_wrapper(monkeypatch, decoder)
-    plan = wrapper.plan_padded_shapes([(4, 50)], [[4, 50], [1, 50], [4, 7]])
-    wrapper.warmup(torch.device("cpu"), plan)
+    plan = plan_code2wav_graph_shapes(steady_window=50, start_windows=[7], batch_sizes=[4], padded_replay=True)
+    wrapper.warmup(torch.device("cpu"), plan, padded_replay=True)
     model = SimpleNamespace(
         config=SimpleNamespace(num_quantizers=1), total_upsample=4, _cudagraph_enabled=True, _cudagraph_wrapper=wrapper
     )
@@ -342,7 +358,39 @@ def test_streaming_groups_restore_request_order_and_trim_context(monkeypatch):
     codes = torch.arange(200).reshape(4, 1, 50)
     actual = Qwen3OmniMoeCode2Wav.chunked_decode_streaming(model, codes, left, lengths)
     assert wrapper.runner.stats["hits"] == 2
-    assert len(captured) == 3
+    assert len(captured) == 4
     for row, audio in enumerate(actual):
         expected = decoder(codes[row : row + 1, :, : lengths[row]])[0, :, max(0, left[row] * 4 - 1) :]
         torch.testing.assert_close(audio, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("streaming", "enabled"), [(True, True), (True, False), (False, True)])
+def test_padded_replay_is_opt_in_for_streaming_only(monkeypatch, streaming, enabled):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
+
+    monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_npu", lambda: True)
+    extra = {
+        "codec_chunk_frames": 12,
+        "codec_left_context_frames": 8,
+        "codec_chunk_ramp": [2, 4, 12],
+        "codec_npu_padded_replay": enabled,
+    }
+    model = object.__new__(qwen3_omni.Qwen3OmniMoeForConditionalGeneration)
+    model.code2wav = SimpleNamespace(enable_cudagraph=Mock(), _max_decode_rows=8)
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(async_chunk=streaming, stage_connector_config={"extra": extra}),
+        scheduler_config=SimpleNamespace(max_num_seqs=5),
+    )
+    model._maybe_enable_code2wav_cudagraph()
+    args = model.code2wav.enable_cudagraph.call_args.kwargs
+    assert args["npu_padded_replay"] is (streaming and enabled)
+    shapes = args["npu_graph_shapes"]
+    if streaming and enabled:
+        assert sorted(shapes) == [(n, w) for n in (1, 2, 4) for w in (2, 6, 18, 20)]
+    elif streaming:
+        assert shapes == [(1, 2), (1, 6), (1, 18), *((n, 20) for n in range(1, 6))]
+    else:
+        assert shapes == [(n, w) for n in range(1, 6) for w in (300, 325)]

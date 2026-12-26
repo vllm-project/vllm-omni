@@ -81,7 +81,10 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 ```
 
 The profile covers mixed Talker steps up to 384 tokens and groups streaming
-Code2Wav windows for replay. Extra captures use more memory at startup.
+Code2Wav windows for replay. The decoder derives graph shapes from the
+chunk schedule and scheduler limits. Set `codec_npu_padded_replay: false`
+in the NPU connector's `extra` settings to restore exact-shape replay.
+Extra captures use more memory at startup.
 Check audio quality and first-packet latency on your workload before rollout.
 Omit `--deploy-config` to restore the default graph and prefix-cache settings.
 
