@@ -125,7 +125,10 @@ activate this path. An explicit non-null component configuration must select
 Omni online MXFP8. The native decoder rejects non-null `video_vae.*` entries
 and also rejects `null` child entries when this path is enabled. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
-and residency modes.
+and residency modes. An explicit `video_vae` entry with online `fp8` instead
+replaces the decoder TransformerBlock linears with online FP8 linears; the
+global `fp8` method and the component default leave the video VAE in checkpoint
+precision for this path as well.
 
 ## Online and pre-quantized checkpoints
 
