@@ -10,4 +10,6 @@ platforms:
   cuda:
     stages:
       - stage_id: 1
-        max_num_seqs: 16
+        # 256 MiB holds one full 4096-token context, so a paused Talker is never preempted.
+        max_num_seqs: 64
+        kv_cache_memory_bytes: 17179869184  # 16 GiB

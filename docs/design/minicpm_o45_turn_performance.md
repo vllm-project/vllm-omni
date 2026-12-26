@@ -328,9 +328,16 @@ After a block is appended the request buffer holds only the newest condition,
 so a recompute preemption could not rebuild the earlier blocks. The Talker
 stage declares `recompute_preemption="fail"` and a preempted request ends with
 an error. A paused Talker keeps its KV between blocks, so on CUDA the profile
-runs at most 16 Talker requests: the 4 GiB Talker KV pool holds 17 full
-4096-token contexts. More requests than that wait for a slot. Raise
-`max_num_seqs` and `kv_cache_memory_bytes` together.
+gives the Talker 16 GiB of KV for its 64 requests, 256 MiB for each full
+4096-token context, where `minicpmo_4_5_turn.yaml` has 4 GiB. On a smaller GPU
+lower `max_num_seqs` and `kv_cache_memory_bytes` of stage 1 together; a request
+past `max_num_seqs` waits for a slot before its first audio.
+
+A resumed Talker prefills its new block, and the K-step can't run next to a
+prefill, so each block costs every running request a one-frame step. With a
+dozen or more long replies at once, each takes longer to finish than on
+`minicpmo_4_5_turn.yaml`. Larger blocks would cost less, but the Talker then
+repeats phrases at block ends more often.
 
 The Talker context only grows within the request, so the bridge bounds it: each
 open block counts its condition, a cap of 20 codes per reply token (0.8 s of

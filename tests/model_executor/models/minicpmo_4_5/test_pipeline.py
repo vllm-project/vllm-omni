@@ -514,7 +514,8 @@ class TestTurnChunkedProfile:
         assert stages[1].yaml_extras["default_sampling_params"]["temperature"] == 0.8
         assert stages[1].yaml_engine_args["recompute_preemption"] == "fail"
         if platform == "cuda":
-            assert stages[1].yaml_engine_args["max_num_seqs"] == 16
+            engine_args = stages[1].yaml_engine_args
+            assert engine_args["kv_cache_memory_bytes"] == engine_args["max_num_seqs"] * 256 * 2**20
 
         turn = load_deploy_config(_DEPLOY_DIR / "minicpmo_4_5_turn.yaml")
         turn_stages = merge_pipeline_deploy(OMNI_PIPELINES[turn.pipeline], turn)

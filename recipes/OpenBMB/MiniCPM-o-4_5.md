@@ -200,9 +200,11 @@ so first audio no longer grows with the reply length. The early start needs the
 reply's `<|tts_bos|>`: send `"chat_template_kwargs": {"use_tts_template": true}`
 with the request, or the whole reply waits for the Thinker. It also drops the
 Talker's 50-code floor for every request, non-streaming ones included, so short
-replies sound different from `minicpmo_4_5_turn.yaml`. On CUDA it runs at most
-16 Talker requests, and a request past that waits for a slot before its first
-audio; raise `max_num_seqs` and `kv_cache_memory_bytes` of stage 1 together. See
+replies sound different from `minicpmo_4_5_turn.yaml`. On CUDA its Talker has
+16 GiB of KV, 12 GiB more than `minicpmo_4_5_turn.yaml`, so 64 long replies fit
+at once. On a smaller GPU lower `max_num_seqs` and `kv_cache_memory_bytes` of
+stage 1 together (256 MiB per request); a request past `max_num_seqs` waits for
+a slot before its first audio. See
 [the chunked handoff](../../docs/design/minicpm_o45_turn_performance.md#turn-mode-chunked-talker-handoff).
 
 With speculation enabled, the Thinker reuses only native KV blocks. Removing
