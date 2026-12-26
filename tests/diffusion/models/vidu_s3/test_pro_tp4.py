@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import exchange_heads, gather_rows, split_experts
+from vllm_omni.diffusion.models.vidu_s3.pro_tp4 import exchange_heads, gather_rows, guard_text_reductions, split_experts
 from vllm_omni.diffusion.models.vidu_s3.pro_transfer import rank_local, tp4_step
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -470,6 +470,65 @@ def _upload_errors(rank, group):
                     raise RuntimeError("preparation failed")
 
 
+@torch.no_grad()
+def _text_encoder(rank, group, cpu_group):
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_omni.diffusion.models.t5_encoder import t5_gemma_encoder as t5
+
+    def reduce(x):
+        result = x.clone()
+        dist.all_reduce(result, group=group)
+        return result
+
+    config = SimpleNamespace(
+        vocab_size=256,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=16,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        rms_norm_eps=1e-5,
+        max_position_embeddings=32,
+        hidden_activation="silu",
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        tp = SimpleNamespace(world_size=4, rank_in_group=rank, all_reduce=reduce)
+        patch.setattr(parallel_state, "_TP", tp)
+        patch.setattr(t5, "get_rope", lambda *args, **kwargs: lambda positions, q, k: (q, k))
+        patch.setattr(
+            UnquantizedLinearMethod,
+            "apply",
+            lambda self, layer, x, bias=None: nn.functional.linear(x, layer.weight, bias),
+        )
+        patch.setattr(torch._dynamo.config, "disable", True)
+        torch.manual_seed(16 + rank)
+        encoder = t5.T5GemmaEncoderModelTP(config).eval()
+        encoder.embed_tokens.use_fused_embedding = False
+        for parameter in encoder.parameters():
+            nn.init.uniform_(parameter, -0.25, 0.25)
+        tokens = torch.tensor([[1, 72, 133, 250]])
+        mask = torch.ones_like(tokens)
+        expected = encoder(tokens, mask)
+        guard_text_reductions(encoder)
+        layer = encoder.layers[0]
+        for module, operation, stage in (
+            (encoder.embed_tokens.quant_method, "embedding", "text embedding"),
+            (layer.self_attn.qkv_proj, "forward", "text projection"),
+            (layer.self_attn.o_proj.quant_method, "apply", "text projection"),
+            (layer.mlp.down_proj.quant_method, "apply", "text projection"),
+        ):
+            with pytest.MonkeyPatch.context() as inject:
+                if rank == 2:
+                    inject.setattr(module, operation, _fail)
+                with _failure(rank, stage), tp4_step(cpu_group, "text encoding"):
+                    encoder(tokens, mask)
+            with tp4_step(cpu_group, "text encoding"):
+                torch.testing.assert_close(encoder(tokens, mask), expected, rtol=0, atol=0)
+
+
 def _worker(rank, rendezvous):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=60))
@@ -482,6 +541,7 @@ def _worker(rank, rendezvous):
             _backbone(rank, dist.group.WORLD, cpu_group)
             _refiner(rank, dist.group.WORLD, cpu_group)
             _uneven_sequence(rank, dist.group.WORLD, cpu_group)
+            _text_encoder(rank, dist.group.WORLD, cpu_group)
         finally:
             dist.destroy_process_group(cpu_group)
         _upload_errors(rank, dist.group.WORLD)

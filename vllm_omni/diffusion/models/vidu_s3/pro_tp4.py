@@ -9,10 +9,39 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .pro_transfer import rank_local
+from .pro_transfer import before_collective, rank_local
+
+
+def guard_text_reductions(encoder: nn.Module) -> None:
+    """Vote after each local T5Gemma projection, before the usual vLLM TP reduction.
+
+    Vidu uses a BF16 vocabulary shard and bias-free row projections on the
+    default TP group. Return their partial outputs to a hook so a failed
+    lookup, attention or MLP can stop the other ranks before AllReduce.
+    """
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    def reduce_partial(module, args, output):
+        if isinstance(output, tuple):
+            partial, bias = output
+            before_collective("text projection")
+            return tensor_model_parallel_all_reduce(partial), bias
+        before_collective("text embedding")
+        return tensor_model_parallel_all_reduce(output)
+
+    for layer in encoder.modules():
+        if (
+            isinstance(layer, (VocabParallelEmbedding, RowParallelLinear))
+            and layer.tp_size > 1
+            and layer.reduce_results
+        ):
+            layer.reduce_results = False
+            layer.register_forward_hook(reduce_partial)
 
 
 def _pack(codes: Tensor, scales: Tensor, peers: int) -> Tensor:

@@ -693,6 +693,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 .requires_grad_(False)
             )
             load_t5gemma_weights(self.text_encoder, te_path)
+            if self.pro_tp4_32gb:
+                from .pro_tp4 import guard_text_reductions
+
+                guard_text_reductions(self.text_encoder)
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
@@ -989,7 +993,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
             cpu_group = group.cpu_group if self.pro_tp4_32gb else None
-            return encode_prompts(self.tokenizer, self.text_encoder, prompts, cpu_group)
+            with tp4_step(cpu_group, "text encoding"):
+                return encode_prompts(self.tokenizer, self.text_encoder, prompts, cpu_group)
         return run_on_rank_zero(
             group,
             lambda: self.conditioning.get(
