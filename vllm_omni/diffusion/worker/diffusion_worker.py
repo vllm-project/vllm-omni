@@ -2167,19 +2167,28 @@ class WorkerProc:
         # enqueues OUTPUT_READY while the main loop enqueues COMPUTE_DONE, so
         # unsynchronized writers can target the same block and drop a message.
         self._result_mq_lock = threading.Lock()
-        if not self.od_config.step_execution:
-            self.worker.worker._async_output_drain = self.drain_async_outputs
-            self._async_output_queue = queue.Queue()
-            self._async_output_thread = threading.Thread(
-                target=self._async_output_loop,
-                daemon=True,
-                name="DiffusionAsyncOutput",
-            )
-            self._async_output_thread.start()
+        self.worker.worker._async_output_drain = self.drain_async_outputs
+        self._async_output_queue = queue.Queue()
+        self._async_output_thread = threading.Thread(
+            target=self._async_output_loop,
+            daemon=True,
+            name="DiffusionAsyncOutput",
+        )
+        self._async_output_thread.start()
 
     @staticmethod
     def _generate_async_output_id() -> str:
         return uuid.uuid4().hex
+
+    @staticmethod
+    def _has_device_tensor(val: object) -> bool:
+        if isinstance(val, torch.Tensor):
+            return val.device.type != "cpu"
+        if isinstance(val, dict):
+            return any(WorkerProc._has_device_tensor(v) for v in val.values())
+        if isinstance(val, (list, tuple)):
+            return any(WorkerProc._has_device_tensor(v) for v in val)
+        return False
 
     def _create_worker(
         self,
@@ -2231,6 +2240,38 @@ class WorkerProc:
             )
             self._enqueue_result(msg)
             return
+
+        # Step-execution async path: offload D2H + SHM packing for finished
+        # requests carrying device-resident tensors onto the background thread
+        # so the worker main loop can start the next step immediately.
+        # Keep playback-controlled streaming outputs inline so DiffusionEngine
+        # can validate output_nbytes, update retained-byte accounting, and track
+        # the outstanding terminal chunk acknowledgement synchronously.
+        if (
+            self.od_config.step_execution
+            and self._async_output_queue is not None
+            and isinstance(output, BatchRunnerOutput)
+        ):
+            gpu_event = None
+            for ro in output.runner_outputs:
+                if (
+                    ro.finished
+                    and ro.streaming_media_duration <= 0
+                    and ro.streaming_next_media_duration <= 0
+                    and isinstance(ro.result, DiffusionOutput)
+                    and ro.result.error is None
+                    and not ro.result.aborted
+                    and ro.result.media is None
+                    and WorkerProc._has_device_tensor(ro.result.output)
+                ):
+                    if gpu_event is None:
+                        gpu_event = current_omni_platform.record_device_event()
+                    async_output_id = WorkerProc._generate_async_output_id()
+                    with self._async_output_done:
+                        self._async_output_pending += 1
+                    self._async_output_queue.put(_AsyncOutputJob(ro.result, async_output_id, gpu_event))
+                    ro.result = None
+                    ro.async_output_id = async_output_id
 
         # Sync path (original, or async fallback).
         try:

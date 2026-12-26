@@ -844,3 +844,340 @@ def test_request_discards_video_shm_only_after_chunk_drain(failed):
             if failed:
                 raise RuntimeError("forward failed")
     assert order.mock_calls == [call.drain(), call.video.discard()]
+
+
+class TestStepExecutionAsyncOutputOffload:
+    """Step-execution mode offloads finished device tensors to the async output thread."""
+
+    def test_finished_device_tensor_is_offloaded_and_others_stay_inline(self, mocker):
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+
+        fake_event = object()
+        mock_platform = mocker.MagicMock()
+        mock_platform.record_device_event.return_value = fake_event
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+            mock_platform,
+        )
+        mock_pack = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
+        )
+
+        # Use a lightweight meta tensor to simulate a non-CPU device tensor on CPU-only test runners.
+        dev_out_1 = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        dev_out_2 = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        cpu_out = DiffusionOutput(output=torch.zeros((2, 2)))
+        in_flight = DiffusionOutput(output=torch.empty((2, 2), device="meta"))
+        err_out = DiffusionOutput(output=torch.empty((2, 2), device="meta"), error="boom")
+        abort_out = DiffusionOutput(output=torch.empty((2, 2), device="meta"), aborted=True)
+        playback_out = DiffusionOutput(output=torch.empty((16,), dtype=torch.float32, device="meta"), chunk_index=0)
+
+        ro_dev_1 = RunnerOutput(request_id="r1", finished=True, result=dev_out_1)
+        ro_dev_2 = RunnerOutput(request_id="r2", finished=True, result=dev_out_2)
+        ro_cpu = RunnerOutput(request_id="r3", finished=True, result=cpu_out)
+        ro_mid = RunnerOutput(request_id="r4", finished=False, result=in_flight)
+        ro_err = RunnerOutput(request_id="r5", finished=True, result=err_out)
+        ro_abort = RunnerOutput(request_id="r6", finished=True, result=abort_out)
+        ro_playback = RunnerOutput(
+            request_id="r7",
+            finished=True,
+            result=playback_out,
+            streaming_media_duration=1.0,
+        )
+
+        batch = BatchRunnerOutput(runner_outputs=[ro_dev_1, ro_dev_2, ro_cpu, ro_mid, ro_err, ro_abort, ro_playback])
+        proc._return_result(batch)
+
+        # One device event shared across all offloaded outputs in the batch.
+        mock_platform.record_device_event.assert_called_once_with()
+        mock_pack.assert_called_once_with(batch)
+        proc.result_mq.enqueue.assert_called_once_with(batch)
+
+        assert ro_dev_1.result is None and ro_dev_1.async_output_id is not None
+        assert ro_dev_2.result is None and ro_dev_2.async_output_id is not None
+        assert ro_dev_1.async_output_id != ro_dev_2.async_output_id
+        assert proc._async_output_pending == 2
+
+        job1 = proc._async_output_queue.get_nowait()
+        job2 = proc._async_output_queue.get_nowait()
+        assert proc._async_output_queue.empty()
+        assert job1.output is dev_out_1 and job1.async_output_id == ro_dev_1.async_output_id
+        assert job2.output is dev_out_2 and job2.async_output_id == ro_dev_2.async_output_id
+        assert job1.gpu_event is fake_event and job2.gpu_event is fake_event
+
+        # CPU, in-flight, error, aborted, and playback-controlled outputs remain inline.
+        assert ro_cpu.result is cpu_out and ro_cpu.async_output_id is None
+        assert ro_mid.result is in_flight and ro_mid.async_output_id is None
+        assert ro_err.result is err_out and ro_err.async_output_id is None
+        assert ro_abort.result is abort_out and ro_abort.async_output_id is None
+        assert ro_playback.result is playback_out and ro_playback.async_output_id is None
+
+    def test_finished_container_device_tensors_offloaded_and_media_stays_inline(self, mocker):
+        """Nested dict/list/tuple device tensors offload; CPU containers and typed media stay inline."""
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+
+        fake_event = object()
+        mock_platform = mocker.MagicMock()
+        mock_platform.record_device_event.return_value = fake_event
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+            mock_platform,
+        )
+        mock_pack = mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
+        )
+
+        dict_out = DiffusionOutput(
+            output={"payload": {"image": torch.empty((2, 2), device="meta")}, "metadata": {"seed": 1}}
+        )
+        tuple_out = DiffusionOutput(output=(torch.empty((2, 2), device="meta"), torch.zeros((2,))))
+        list_out = DiffusionOutput(output=[torch.zeros((1,)), torch.empty((2, 2), device="meta")])
+        cpu_dict_out = DiffusionOutput(output={"payload": {"image": torch.zeros((2, 2))}, "metadata": {}})
+        cpu_tuple_out = DiffusionOutput(output=(torch.zeros((2, 2)), "ok"))
+        typed_media_out = DiffusionOutput(
+            output=torch.empty((2, 2), device="meta"),
+            media=MagicMock(spec=DiffusionMediaOutput),
+        )
+
+        ro_dict = RunnerOutput(request_id="r-dict", finished=True, result=dict_out)
+        ro_tuple = RunnerOutput(request_id="r-tuple", finished=True, result=tuple_out)
+        ro_list = RunnerOutput(request_id="r-list", finished=True, result=list_out)
+        ro_cpu_dict = RunnerOutput(request_id="r-cpu-dict", finished=True, result=cpu_dict_out)
+        ro_cpu_tuple = RunnerOutput(request_id="r-cpu-tuple", finished=True, result=cpu_tuple_out)
+        ro_media = RunnerOutput(request_id="r-media", finished=True, result=typed_media_out)
+
+        batch = BatchRunnerOutput(runner_outputs=[ro_dict, ro_tuple, ro_list, ro_cpu_dict, ro_cpu_tuple, ro_media])
+        proc._return_result(batch)
+
+        mock_platform.record_device_event.assert_called_once_with()
+        mock_pack.assert_called_once_with(batch)
+        proc.result_mq.enqueue.assert_called_once_with(batch)
+
+        assert proc._async_output_pending == 3
+        for ro, expected in ((ro_dict, dict_out), (ro_tuple, tuple_out), (ro_list, list_out)):
+            assert ro.result is None and ro.async_output_id is not None
+            job = proc._async_output_queue.get_nowait()
+            assert job.output is expected and job.async_output_id == ro.async_output_id
+            assert job.gpu_event is fake_event
+        assert proc._async_output_queue.empty()
+
+        # CPU-only containers and typed media remain inline.
+        assert ro_cpu_dict.result is cpu_dict_out and ro_cpu_dict.async_output_id is None
+        assert ro_cpu_tuple.result is cpu_tuple_out and ro_cpu_tuple.async_output_id is None
+        assert ro_media.result is typed_media_out and ro_media.async_output_id is None
+
+    def test_executor_reads_sync_buffer_when_pump_running_in_step_execution(self):
+        from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+
+        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor.od_config = SimpleNamespace(step_execution=True)
+        executor._pump_running = True
+        executor._is_failed = False
+        executor._closed = False
+        executor._sync_result_buffer = queue.Queue()
+        executor._result_mq = MagicMock()
+        sentinel = BatchRunnerOutput(runner_outputs=[])
+        executor._sync_result_buffer.put(sentinel)
+
+        got = executor._dequeue_one_with_failure_polling(deadline=None, method="execute_step")
+        assert got is sentinel
+        executor._result_mq.dequeue.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_output_bytes", [32, 128])
+    async def test_worker_to_engine_terminal_playback_validation_and_ack(self, mocker, max_output_bytes):
+        """Terminal playback-controlled device outputs keep byte-limit validation,
+        retained-byte accounting, and outstanding-chunk ack from worker to engine.
+        """
+        import asyncio
+
+        from vllm_omni.diffusion.data import OmniDiffusionConfig
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+        from vllm_omni.diffusion.sched import StepScheduler
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+        transport_q: queue.Queue = queue.Queue()
+        proc.result_mq = SimpleNamespace(enqueue=transport_q.put)
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm")
+
+        executed: list[str] = []
+
+        def execute_step(sched_output):
+            request_id = sched_output.scheduled_request_ids[0]
+            executed.append(request_id)
+            # 16 * float32 = 64 bytes on a non-CPU meta device.
+            payload = torch.empty((16,), dtype=torch.float32, device="meta")
+            batch = BatchRunnerOutput(
+                runner_outputs=[
+                    RunnerOutput(
+                        request_id=request_id,
+                        step_index=1,
+                        finished=True,
+                        result=DiffusionOutput(output=payload, chunk_index=0, finished=True),
+                        streaming_media_duration=1.0,
+                    )
+                ]
+            )
+            proc._return_result(batch)
+            return transport_q.get(timeout=2.0)
+
+        scheduler = StepScheduler()
+        scheduler.initialize(OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None))
+        engine = DiffusionEngine.__new__(DiffusionEngine)
+        engine._request_chunk_states = {}
+        engine._closed = False
+        engine.od_config = SimpleNamespace(streaming_output=True, max_num_seqs=1)
+        engine.executor = MagicMock()
+        engine.executor.collective_rpc.return_value = None
+        engine.scheduler = scheduler
+        engine.step_execution = True
+        engine.supports_request_batch = False
+        engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+        engine.execute_fn = execute_step
+        engine._rpc_lock = threading.RLock()
+        engine._cv = threading.Condition(engine._rpc_lock)
+        engine._out_streams = {}
+        engine._unclaimed_async_outputs = {}
+        engine._shutdown_output_futures = {}
+        engine._streaming_playback = {}
+        engine.abort_queue = queue.Queue()
+        engine._rpc_queue = queue.Queue()
+        engine._scheduling_paused = False
+        engine.main_loop = asyncio.get_running_loop()
+        engine.stop_event = threading.Event()
+        engine._loop_started = True
+        engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
+        engine.worker_thread.start()
+
+        try:
+            for req_id in ("first", "second"):
+                engine.add_request(
+                    OmniDiffusionRequest(
+                        request_id=req_id,
+                        prompt="video",
+                        sampling_params=OmniDiffusionSamplingParams(
+                            num_inference_steps=1,
+                            streaming_buffer_seconds=2.0,
+                            streaming_max_output_bytes=max_output_bytes,
+                            streaming_output_ack=True,
+                        ),
+                    )
+                )
+
+            stream = engine.get_output_stream("first")
+            first_out = await asyncio.wait_for(anext(stream), 2.0)
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+
+            # Worker kept the playback-controlled terminal chunk inline.
+            assert proc._async_output_queue.empty()
+            assert proc._async_output_pending == 0
+
+            if max_output_bytes == 32:
+                assert first_out.finished is True
+                assert first_out.output is None
+                assert first_out.error == "Decoded streaming output exceeds streaming_max_output_bytes"
+                # Next request can run immediately after oversized rejection cleans up playback.
+                second_stream = engine.get_output_stream("second")
+                second_out = await asyncio.wait_for(anext(second_stream), 2.0)
+                assert second_out.error == "Decoded streaming output exceeds streaming_max_output_bytes"
+                assert not engine._streaming_playback
+            else:
+                assert first_out.finished is True
+                assert first_out.error is None
+                assert first_out.chunk_index == 0
+                assert first_out.streaming_metrics["retained_bytes"] == 64
+                assert executed == ["first"]
+                playback = engine._streaming_playback["first"]
+                assert playback.retained_bytes == 64
+                assert playback.outstanding_chunk == 0
+                assert playback.finished is True
+                assert engine._playback_blocked() is True
+
+                # Releasing the terminal chunk unblocks the second request.
+                engine.release_streaming_output("first", 0)
+                assert "first" not in engine._streaming_playback
+                second_stream = engine.get_output_stream("second")
+                second_out = await asyncio.wait_for(anext(second_stream), 2.0)
+                assert second_out.error is None
+                assert second_out.streaming_metrics["retained_bytes"] == 64
+                assert executed == ["first", "second"]
+                engine.release_streaming_output("second", 0)
+                assert not engine._streaming_playback
+        finally:
+            with engine._cv:
+                engine.stop_event.set()
+                engine._cv.notify_all()
+            engine.worker_thread.join(timeout=5.0)
+            assert not engine.worker_thread.is_alive()
+
+    @pytest.mark.parametrize("max_output_bytes", [32, 128])
+    def test_emit_outputs_materializes_async_playback_output_for_validation(self, max_output_bytes):
+        """Defense in depth: even if a playback-controlled RunnerOutput arrives
+        as an async_output_id handle, _emit_outputs materializes it before
+        enforcing max_output_bytes, retained_bytes, and outstanding_chunk ack.
+        """
+        import asyncio
+        import concurrent.futures
+
+        from vllm_omni.diffusion.diffusion_engine import (
+            DiffusionEngine,
+            DiffusionExecutionMode,
+            _StreamingPlayback,
+        )
+        from vllm_omni.diffusion.sched import DiffusionRequestStatus
+
+        engine = DiffusionEngine.__new__(DiffusionEngine)
+        engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+        engine._rpc_lock = threading.RLock()
+        engine._cv = threading.Condition(engine._rpc_lock)
+        engine._request_chunk_states = {}
+        engine._unclaimed_async_outputs = {}
+        engine._shutdown_output_futures = {}
+        engine.main_loop = None
+        output_queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+        engine._out_streams = {"req": output_queue}
+        engine._streaming_playback = {
+            "req": _StreamingPlayback(
+                buffer_seconds=2.0,
+                max_output_bytes=max_output_bytes,
+                output_ack=True,
+            )
+        }
+        sched_state = SimpleNamespace(status=DiffusionRequestStatus.FINISHED_COMPLETED, error=None)
+        engine.scheduler = MagicMock()
+        engine.scheduler.get_request_state.return_value = sched_state
+        engine.scheduler.pop_request_state.return_value = sched_state
+        engine.executor = MagicMock()
+
+        packed = DiffusionOutput(
+            output=torch.empty((16,), dtype=torch.float32, device="meta"),
+            chunk_index=0,
+            finished=True,
+            async_output_id="aid-playback",
+        )
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
+        fut.set_result(packed)
+        engine.executor.wait_output_ready.return_value = fut
+
+        ro = RunnerOutput(request_id="req", step_index=1, finished=True, result=None, async_output_id="aid-playback")
+        engine._emit_outputs({"req"}, ["req"], BatchRunnerOutput(runner_outputs=[ro]))
+
+        engine.executor.wait_output_ready.assert_called_once_with("aid-playback")
+        delivered = output_queue.get_nowait()
+        assert delivered.async_output_id is None
+        if max_output_bytes == 32:
+            assert delivered.error == "Decoded streaming output exceeds streaming_max_output_bytes"
+            assert "req" not in engine._streaming_playback
+        else:
+            assert delivered.error is None
+            assert delivered.streaming_metrics["retained_bytes"] == 64
+            playback = engine._streaming_playback["req"]
+            assert playback.retained_bytes == 64
+            assert playback.outstanding_chunk == 0
+            assert playback.finished is True

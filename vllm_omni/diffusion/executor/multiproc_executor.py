@@ -195,8 +195,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         # When pumps are active they are the sole readers of the worker result
         # queues; non-async messages are placed here for collective_rpc().
         self._sync_result_buffer: queue.Queue = queue.Queue()
-        if not self.od_config.step_execution:
-            self._start_result_pump()
+        self._start_result_pump()
 
         self._start_worker_monitor()
 
@@ -240,7 +239,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 if remaining <= 0:
                     raise TimeoutError(f"RPC call to {method} timed out.")
                 chunk_timeout = min(_DEQUEUE_TIMEOUT_S, remaining)
-            if not self.od_config.step_execution:
+            if self._pump_running:
                 try:
                     return self._sync_result_buffer.get(timeout=chunk_timeout)
                 except queue.Empty:
@@ -842,7 +841,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             if unique_reply_rank is None and exec_all_ranks and num_responses > 1:
                 # DP multi-concurrency: collect num_responses replies, sort by dp_rank.
                 result_mqs: list[MessageQueue | None] = [None] * num_responses
-                if self.od_config.step_execution:
+                if self.od_config.step_execution and not self._pump_running:
                     parallel_config = self.od_config.parallel_config
                     replica_size = (
                         getattr(parallel_config, "tensor_parallel_size", 1)
