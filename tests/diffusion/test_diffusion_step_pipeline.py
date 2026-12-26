@@ -7,6 +7,8 @@ import os
 import queue
 import threading
 from contextlib import contextmanager
+from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
@@ -25,6 +27,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, parse
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.distributed import parallel_state
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.comm import RingComm, SeqAllToAll4D
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -35,6 +38,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import (
     ChunkMediaSpec,
@@ -687,6 +691,132 @@ def _distributed_step_worker(local_rank: int, world_size: int, mode: str, master
         destroy_distributed_env()
 
 
+class _GroupedChunkRunner(DiffusionModelRunner):
+    _chunk_step_grouping = True
+
+
+class _RankFailureChunkPipeline(_CoordinatedInteractiveChunkPipeline):
+    supports_chunk_step_grouping = True
+
+    def __init__(self, failure_stage: str):
+        super().__init__()
+        self.failure_stage = failure_stage
+        self.released: list[str] = []
+        self.step_wait_calls: list[str] = []
+        self.interaction_calls: list[tuple[str, int]] = []
+        self.prepared_chunks: list[tuple[str, int]] = []
+
+    def denoise_step(self, input_batch, **kwargs):
+        torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        return super().denoise_step(input_batch, **kwargs)
+
+    def step_scheduler(self, state, noise_pred, **kwargs):
+        if torch.distributed.get_rank() == 1 and state.request_id == "req-1":
+            if self.failure_stage == "scheduler" and state.step_in_chunk == 0:
+                raise OmniClientError("scheduler failure", status_code=422, error_type="InvalidChunkError")
+            if self.failure_stage == "final_scheduler" and state.step_in_chunk == 2:
+                raise RuntimeError("final_scheduler failure")
+        super().step_scheduler(state, noise_pred, **kwargs)
+
+    def post_decode(self, state, **kwargs):
+        torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        result = super().post_decode(state, **kwargs)
+        if (
+            self.failure_stage == "post_decode"
+            and torch.distributed.get_rank() == 1
+            and state.request_id == "req-1"
+            and state.chunk_index == 1
+        ):
+            raise RuntimeError("post_decode failure")
+        return result
+
+    def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:
+        self.interaction_calls.append((state.request_id, state.chunk_index))
+        super().apply_interaction_at_chunk_boundary(state)
+
+    def prepare_next_chunk(self, state: StepRequestState) -> None:
+        self.prepared_chunks.append((state.request_id, state.chunk_index))
+
+    def release_step_request(self, state: StepRequestState) -> None:
+        self.released.append(state.request_id)
+
+    def ar_diffusion_step_wait(self, state: StepRequestState):
+        self.step_wait_calls.append(state.request_id)
+        return None
+
+
+def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(parallel_state, "_WORLD", parallel_state.init_world_group([0, 1], rank, "gloo"))
+            monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+            monkeypatch.setattr(model_runner_module, "current_omni_platform", _FakePeakMemoryPlatform([0]))
+            for failure_stage in ("scheduler", "final_scheduler", "post_decode"):
+                runner = _make_runner(runner_cls=_GroupedChunkRunner)
+                runner.od_config.streaming_output = True
+                pipeline = runner.pipeline = _RankFailureChunkPipeline(failure_stage)
+                runner._interaction_coordinator = pipeline._interaction_coordinator = InteractionCoordinator({})
+
+                failed = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6)))["req-1"]
+                if failure_stage in ("final_scheduler", "post_decode"):
+                    assert failed is not None and not failed.finished and failed.result is None
+                    assert pipeline.denoise_calls == 2
+                    failed = runner.execute_stepwise(_make_cached_scheduler_output())["req-1"]
+                assert failed is not None and failed.finished and failed.result is not None
+                prefix = "Stepwise chunk execution failed on rank 1: " if rank == 0 else ""
+                assert failed.result.error == f"{prefix}{failure_stage} failure"
+                if failure_stage == "scheduler":
+                    assert pipeline.denoise_calls == 1
+                    assert failed.result.error_status_code == 422
+                    assert failed.result.error_type == "InvalidChunkError"
+                assert pipeline.decode_calls == (1 if failure_stage == "post_decode" else 0)
+                assert pipeline.interaction_calls == []
+                assert pipeline.prepared_chunks == [("req-1", 0)]
+                assert failed.wait_for_interaction is None
+                assert pipeline.step_wait_calls == []
+                assert not runner.state_cache and runner.input_batch is None
+                assert pipeline.released == ["req-1"]
+
+                recovery_waves = [
+                    _make_scheduler_output(_make_step_request(6), request_id="recovery"),
+                    *(_make_cached_scheduler_output(request_id="recovery", step_id=step) for step in range(1, 4)),
+                ]
+                decoded_chunks = []
+                for wave in recovery_waves:
+                    recovered = runner.execute_stepwise(wave)["recovery"]
+                    assert recovered is not None
+                    if recovered.result is not None:
+                        assert recovered.result.error is None
+                        decoded_chunks.append(recovered.result.output.item())
+                assert decoded_chunks == [0.0, 1.0]
+                assert pipeline.interaction_calls == [("recovery", 1)]
+                assert pipeline.prepared_chunks == [("req-1", 0), ("recovery", 0), ("recovery", 1)]
+                assert pipeline.step_wait_calls == ["recovery"]
+                assert recovered.finished and pipeline.released == ["req-1", "recovery"]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.cpu
+def test_grouped_chunk_failure_and_recovery_with_gloo(tmp_path: Path):
+    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
+        pytest.skip("Test requires Gloo")
+    workers = torch.multiprocessing.spawn(
+        _grouped_chunk_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=False
+    )
+    deadline = monotonic() + 30
+    try:
+        while not workers.join(timeout=1):
+            if monotonic() >= deadline:
+                pytest.fail("Grouped chunk workers did not finish within 30 seconds")
+    finally:
+        for process in workers.processes:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
+
 # ---------------------------------------------------------------------------
 # Runner / Worker
 # ---------------------------------------------------------------------------
@@ -1244,17 +1374,31 @@ class TestRunner:
         assert runner.pipeline.denoise_calls == 2 and runner.pipeline.decode_calls == 0
         assert "req-1" not in runner.state_cache
 
-    def test_ar_runner_fails_a_chunk_that_never_advances(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "diffusion_kv_mode", [DiffusionKVCacheMode.DENSE_LEGACY, DiffusionKVCacheMode.PAGED_SCHEDULER]
+    )
+    def test_ar_runner_fails_a_chunk_that_never_advances(self, monkeypatch, mocker, diffusion_kv_mode):
         pipeline = _ChunkedStepPipeline()
         monkeypatch.setattr(pipeline, "step_scheduler", lambda *args, **kwargs: None)
+        release = mocker.patch.object(pipeline, "release_step_request", create=True)
         runner = self._make_grouping_runner(pipeline, grouping=True)
+        runner.od_config.diffusion_kv_mode = diffusion_kv_mode
+        cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
+        wave = _make_scheduler_output(_make_step_request(4))
+        if diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+            mocker.patch.object(runner, "install_diffusion_kv_metadata")
+            wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
-        output = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+        output = runner.execute_stepwise(wave)
         failed = output.get_request_output("req-1")
         assert failed.finished
         assert "within 2 denoise steps" in failed.result.error
         assert pipeline.denoise_calls == 2
         assert "req-1" not in runner.state_cache
+        assert runner.input_batch is None
+        release.assert_called_once()
+        if diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+            cleanup.assert_called_once_with(["req-1"])
 
     def test_base_runner_never_groups_and_the_ar_policy_needs_capability_streaming_and_one_request(self, monkeypatch):
         """The shared runner is one step per call; the AR runner groups only a lone streaming request that declares it."""
@@ -1365,9 +1509,12 @@ class TestRunner:
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-        runner.pipeline = SimpleNamespace(
-            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
-        )
+
+        def _step_wait(request_state: object) -> StepWait:
+            waits.append(request_state)
+            return StepWait()
+
+        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=_step_wait)
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
