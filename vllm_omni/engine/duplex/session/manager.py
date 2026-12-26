@@ -711,6 +711,10 @@ class DuplexSessionManager:
         """Local frontend budget, separate from the deployment's worker configuration."""
         return int(self.runtime_config.max_sessions) if self._admission_limit is None else self._admission_limit
 
+    @property
+    def free_session_slots(self) -> int:
+        return max(0, self.admission_limit - self._admission_count())
+
     def _admission_count(self) -> int:
         return len(set(self.runners) | set(self._closing) | self._admitting)
 

@@ -1606,3 +1606,46 @@ async def test_a_resume_cancelled_during_replay_settles_the_newer_lease_it_was_h
     assert not await registry.has_attachment(handle.session_id)
     assert omni.detached == [handle.session_id, handle.session_id]
     assert omni.detach_refused == [], "generation 1 was never detached: the engine would refuse it"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission_pending", [True, False])
+async def test_relay_disconnect_releases_late_or_unreported_open(admission_pending):
+    gate = asyncio.Event()
+
+    class DelayedOmni(FakeOmni):
+        def __init__(self):
+            super().__init__(resumable=False)
+            self.started = asyncio.Event()
+            if not admission_pending:
+                self.hold_events = gate
+
+        async def open_session(self, config):
+            handle = await super().open_session(config)
+            self.started.set()
+            if admission_pending:
+                await gate.wait()
+            return handle
+
+    omni = DelayedOmni()
+    handler = _handler(omni)
+    socket = FakeWebSocket({"model": "test-model"})
+
+    async def refused(payload):
+        pytest.fail(f"unexpected refusal: {payload}")
+
+    serving = asyncio.create_task(handler.handle_realtime_session(socket, relay_refusal=refused))
+    try:
+        await asyncio.wait_for(omni.started.wait(), timeout=2)
+        serving.cancel()
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await serving
+        handle = next(iter(omni.handles.values()))
+        assert handle.closed
+        assert socket.types() == []
+    finally:
+        gate.set()
+        if not serving.done():
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
