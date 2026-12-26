@@ -124,6 +124,32 @@ async def test_full_response_skipped_audio(mocker, audio_first, skipped, text_in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "reasoning"), [("", None), (None, "let me think")])
+async def test_full_response_keeps_a_choice_without_text_when_audio_is_skipped(mocker, content, reasoning):
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+    audio.final_output_type = "audio"
+    audio.outputs[0].multimodal_output = {"audio": torch.zeros(0), "skip_generation": True}
+
+    async def results():
+        yield make_text_omni_output(text=reasoning or "", token_ids=[7], finish_reason="stop")
+        yield audio
+
+    parser = mocker.Mock()
+    parser.extract_reasoning.return_value = (reasoning, content)
+
+    request = make_request(modalities=["text", "audio"], stream=False)
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock(), parser
+    )
+    assert isinstance(response, OmniChatCompletionResponse), response
+    [choice] = response.choices
+    assert (choice.message.content, choice.message.reasoning) == (content, reasoning)
+    assert (choice.message.audio, choice.finish_reason) == (None, "stop")
+
+
+@pytest.mark.asyncio
 async def test_full_response_skips_only_matching_audio_index(mocker):
     serving = build_serving_chat()
     del serving._create_audio_choice

@@ -3,7 +3,7 @@
 """Regression tests for MRv2 Omni AR text detach and generation payload outputs."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
@@ -11,7 +11,10 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.logprobs import LogprobsProcessor
 
-from vllm_omni.engine import OmniEngineCoreOutput
+from tests.helpers.tokenizer import make_stop_string_tokenizer
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
+from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModality
 from vllm_omni.outputs.output_processor import (
@@ -200,3 +203,51 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
     assert completion.text == ""
     assert torch.equal(completion.multimodal_output["audio"], audio)
     assert completion.multimodal_output["sr"].item() == 24000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distributed", [False, True])
+async def test_stage_pool_records_only_the_request_it_aborts_at_a_stop_string(distributed):
+    address = "tcp://replica-0"
+    client = MagicMock(
+        spec=StageEngineCoreClientBase,
+        stage_type="llm",
+        client_addresses={"input_address": address},
+        abort_requests_async=AsyncMock(),
+    )
+    pool = StagePool(
+        0, [client], output_processor=MultimodalOutputProcessor(make_stop_string_tokenizer(), log_stats=False)
+    )
+    finish_reasons = {"running": None, "at-max-tokens": FinishReason.LENGTH}
+    for request_id in finish_reasons:
+        if distributed:
+            pool.bind(request_id, address)
+        else:
+            pool.bind_request_to_replica(request_id, 0)
+        pool.output_processor.add_request(
+            EngineCoreRequest(
+                request_id=request_id,
+                external_req_id=request_id,
+                prompt_token_ids=[1],
+                mm_features=None,
+                sampling_params=SamplingParams(max_tokens=2, stop="assist", output_kind=RequestOutputKind.FINAL_ONLY),
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+            prompt="hello",
+        )
+
+    raw = [
+        OmniEngineCoreOutput(request_id=request_id, new_token_ids=[1, 2], finish_reason=reason)
+        for request_id, reason in finish_reasons.items()
+    ]
+    outputs = await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=raw))
+
+    assert [(o.finished, o.outputs[0].stop_reason) for o in outputs] == [(True, "assist")] * 2
+    assert pool.frontend_aborted_request_ids == {"running"}
+    client.abort_requests_async.assert_awaited_once_with(["running"])
+    pool.release_binding("running")
+    assert pool.frontend_aborted_request_ids == set()

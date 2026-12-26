@@ -302,6 +302,15 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
+With `--no-async-chunk`, if a `stop` string ends the reply before the Thinker reports that it has finished, the frontend requests an abort of the Thinker and the request skips speech:
+
+- Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`. With `["audio"]` there is no text to return, so the request gets a 400 error, `Audio generation completed but no audio was produced.` Request `["text", "audio"]` to get the text.
+- Streaming: the text up to the stop string, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
+
+With `--forced-aligner`, a request for audio that ends at the timestamps stage, such as one without `modalities`, gets the same response. `["audio", "timestamps"]` gets the 400 error too, because its audio was skipped and there is no matching text choice. In a stream, the `finish_reason` comes in an extra chunk without content after the empty audio chunk. This is only for requests for audio: a stream for `["text", "timestamps"]` has no audio chunk, only the text and the `finish_reason`.
+
+This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` needs no abort, and neither does a `stop_token_ids` match, so those replies don't skip speech for this reason.
+
 ### Using curl
 
 #### Text only
