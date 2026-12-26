@@ -76,6 +76,91 @@ def test_prefill_rejects_flash_attention_v3_metadata():
     assert not prefill_graph._supports_prefill_graph({"layer": metadata}, 128)
 
 
+def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
+    cache = torch.zeros(4, 128, 1, 1)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
+    impl.key_cache, impl.value_cache = cache, cache.clone()
+    runner = Mock(_thinker_prefill_target_attention={"layer"}, _exact_prefill_graphs={128: Mock()})
+    runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
+    meta = Mock(block_tables=torch.zeros(1, 2, dtype=torch.int32), attn_mask=object())
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(attn_metadata={"layer": meta}))
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
+
+    def fail(*args):
+        cache[1:3].fill_(1)
+        raise RuntimeError("reference failed")
+
+    monkeypatch.setattr(prefill_graph, "_capture_shape", fail)
+    prefill_graph.capture_thinker_prefills(runner)
+    assert runner._exact_prefill_disabled is True
+    assert not runner._exact_prefill_graphs
+    assert not cache.any()
+
+
+@pytest.mark.parametrize("stop", ["exception", "hidden", "kv", "memory"])
+def test_thinker_second_shape_stop(monkeypatch, stop):
+    cache = torch.zeros(4, 128, 1, 1)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
+    impl.key_cache, impl.value_cache = cache.clone(), cache
+    runner = SimpleNamespace(_thinker_prefill_target_attention={"layer"}, model_config=Mock(get_hidden_size=lambda: 4))
+    runner.vllm_config = Mock()
+    runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
+    meta = SimpleNamespace(block_tables=torch.zeros(1, 2, dtype=torch.int32), attn_mask=object())
+    context = SimpleNamespace(attn_metadata={"layer": meta})
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: context)
+    monkeypatch.setattr(prefill_graph, "override_forward_context", lambda _: nullcontext())
+    monkeypatch.setattr(torch.npu, "Stream", Mock())
+    free = prefill_graph.PREFILL_CAPTURE_FREE_BYTES
+    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(free,), (free,), (free - (stop == "memory"),)]))
+
+    def write_values(rows):
+        cache[1:3].view(-1)[: len(rows)].copy_(rows[:, 0])
+
+    def reference(inputs_embeds, **kwargs):
+        write_values(inputs_embeds)
+        return inputs_embeds
+
+    def capture(runner, model, embeds, *args, **kwargs):
+        second = len(embeds) == 129
+        graph = Mock()
+        if second and stop == "exception":
+            graph.replay.side_effect = RuntimeError("replay failed")
+        else:
+            graph.replay.side_effect = lambda: write_values(embeds.roll(1, 0) if second and stop == "kv" else embeds)
+        hidden = embeds + 1 if second and stop == "hidden" else embeds
+        return SimpleNamespace(graph=graph, hidden=hidden, kv=[("layer", cache.flatten(0, 1))])
+
+    runner.model = Mock(side_effect=reference)
+    monkeypatch.setattr(prefill_graph, "PrefillGraph", capture)
+    prefill_graph.capture_thinker_prefills(runner)
+    assert runner.model.call_count == (2 if stop in ("hidden", "kv") else 1)
+    assert not cache.any()
+    assert getattr(runner, "_exact_prefill_disabled", False) == (stop != "memory")
+    expected = {128} if stop == "memory" else set()
+    assert runner._exact_prefill_graphs.keys() == runner._exact_prefill_passed == expected
+
+
+def test_thinker_init_captures_only_fresh_shapes(monkeypatch):
+    cache = torch.zeros(4, 128, 1, 1)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
+    impl.key_cache, impl.value_cache = cache, cache.clone()
+    runner = Mock(_thinker_prefill_target_attention={"layer"}, _exact_prefill_graphs={}, _exact_prefill_passed=set())
+    runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
+    meta = Mock(block_tables=torch.zeros(1, 2, dtype=torch.int32), attn_mask=object())
+    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(attn_metadata={"layer": meta}))
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
+    captured = []
+
+    def record(runner_arg, context, names, template, table, size):
+        captured.append(size)
+        runner_arg._exact_prefill_passed.add(size)
+
+    monkeypatch.setattr(prefill_graph, "_capture_shape", record)
+    prefill_graph.capture_thinker_prefills(runner)
+    assert captured == list(prefill_graph.THINKER_PREFILL_LENGTHS)
+    assert not set(captured) & set(range(2, 33))
+
+
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
 @pytest.mark.parametrize(
     ("thinker", "length", "bucket"),
@@ -133,7 +218,10 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length,
         def __init__(self, *args, **kwargs):
             bucket = kwargs["bucket"]
             captures.append(bucket)
-            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (1 if mismatch == "hidden" else 0)
+            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (
+                1 if mismatch == "hidden" or len(captures) > 1 else 0
+            )
+            self.positions, self.input_ids = args[3:5]
             self.kv = [("layer", cache)]
             self.metadata = {"layer": metadata}
             self.graph = Mock()
@@ -187,6 +275,19 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length,
             replay = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
             assert torch.equal(replay, output)
             assert replay.data_ptr() != runner._exact_prefill_graphs[bucket].hidden.data_ptr()
+            assert model.call_count == 2
+        else:
+            for name in ("input_ids", "positions"):
+                changed = {**inputs, name: inputs[name].int()}
+                assert prefill_graph.run_prefill(runner, changed, batch, descriptor, **options) is None
+            runner._exact_prefill_graphs = None
+            third = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
+            assert third is output
+            assert captures == [bucket, bucket]
+            assert model.call_count == 2
+            assert runner._exact_prefill_disabled
+            assert not runner._exact_prefill_passed
+            assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is None
             assert model.call_count == 2
 
 
