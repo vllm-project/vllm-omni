@@ -87,6 +87,44 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload_sizes", "success", "first_frame_s"),
+    [([], False, None), ([1], False, None), ([1, 3], True, 0.3), ([1, 3, 1], False, 0.3)],
+)
+async def test_audio_details_first_wav_frame(
+    mocker: MockerFixture,
+    speech_request,
+    response_session,
+    payload_sizes: list[int],
+    success: bool,
+    first_frame_s: float | None,
+) -> None:
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
+
+    response, session = response_session
+    header = create_wav_header(48_000, 2, 16)
+    chunks = [header, *(bytes(size) for size in payload_sizes)]
+    response.content.iter_any.return_value = _chunks(chunks)
+    mocker.patch.object(patch.time, "perf_counter", side_effect=[10.0, 10.1, 10.2, 10.3, 10.4, 10.5])
+    token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(True)
+    try:
+        output = await patch.async_request_openai_audio_speech(speech_request, session)
+    finally:
+        patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
+
+    details = output.audio_stream_details
+    assert details is not None
+    assert details["chunk_sizes_bytes"] == [len(header), *payload_sizes]
+    assert output.success is success
+    if first_frame_s is None:
+        assert details["first_pcm_frame_s"] is None
+    else:
+        assert details["first_pcm_frame_s"] == pytest.approx(first_frame_s)
+    if success:
+        assert details["first_pcm_frame_s"] == output.audio_ttfp
+
+
+@pytest.mark.asyncio
 async def test_single_pcm_read_has_no_icl_samples(speech_request, response_session) -> None:
     response, session = response_session
     response.content.iter_any.return_value = _chunks([b"", b"\x00" * 8, b""])
