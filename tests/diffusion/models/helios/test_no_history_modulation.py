@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Regression tests for no-history block modulation on materialized segments.
+"""Regression tests for block modulation on compact condition rows.
 
-The modulation materialization change keeps ``temb.ndim == 4`` even for the
-ordinary no-history forward (``temb`` is ``[B, S, 6, D]`` expanded from a
-single timestep vector).  In that path the per-segment scale/shift/gate
-tensors are singleton segment vectors ``[B, 1, D]``; they must broadcast over
-the token axis directly.  Adding another ``unsqueeze(1)`` broadcasts them
-into ``[B, 1, 1, D]`` and inflates the activations to ``[B, 1, S, D]`` --
-the token count ends up on the head-split axis.  These tests pin the direct
-broadcast shape and its numerical equivalence with the pre-PR 3-dim ``temb``
-path.
+``HeliosTransformerBlock`` takes the modulation as compact per-condition rows
+plus a ``modulation_indices`` row index per flattened token, rather than a
+``[B, S, 6, D]`` tensor expanded over the sequence.  One row serves the
+no-history forward; two (history, current) serve a segmented one.  These tests
+pin the forward's output shape and the numerical equivalence of the indexed
+path with the original per-token calculation, which is computed here from the
+expanded layout so that it depends on neither implementation.
 """
 
 import socket
@@ -20,7 +18,10 @@ import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import parallel_state
 
-from vllm_omni.diffusion.models.helios.helios_transformer import HeliosTransformerBlock
+from vllm_omni.diffusion.models.helios.helios_transformer import (
+    HeliosTransformerBlock,
+    _make_compact_modulation,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -96,19 +97,49 @@ def _no_history_inputs():
     return hidden_states, encoder_hidden_states, temb_vec
 
 
+def _per_token_reference(
+    block: HeliosTransformerBlock,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    temb: torch.Tensor,
+    original_context_length: int | None,
+) -> torch.Tensor:
+    """The original per-token block arithmetic over an expanded [B, S, 6, D] temb."""
+    shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+        block.scale_shift_table.unsqueeze(0) + temb.float()
+    ).chunk(6, dim=2)
+    shift_msa = shift_msa.squeeze(2)
+    scale_msa = scale_msa.squeeze(2)
+    gate_msa = gate_msa.squeeze(2)
+    c_shift_msa = c_shift_msa.squeeze(2)
+    c_scale_msa = c_scale_msa.squeeze(2)
+    c_gate_msa = c_gate_msa.squeeze(2)
+
+    ref = (block.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+    attn_output = block.attn1(ref, None, original_context_length)
+    ref = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+    attn_output = block.attn2(block.norm2(ref.float()).type_as(ref), encoder_hidden_states, encoder_key_value=None)
+    ref = ref + attn_output
+    ff_norm = (block.norm3(ref.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(ref)
+    ff_output = block.ffn(ff_norm)
+    return (ref.float() + ff_output.float() * c_gate_msa).type_as(ref)
+
+
 @pytest.mark.cpu
-def test_no_history_4d_temb_forward_keeps_token_shape(model_parallel):
+def test_no_history_forward_keeps_token_shape(model_parallel):
     """A no-history forward must return [B, S, D], not [B, 1, S, D]."""
     block = _block()
     hidden_states, encoder_hidden_states, temb_vec = _no_history_inputs()
     assert temb_vec.shape == (BATCH, 6, DIM)
-    temb = temb_vec.unsqueeze(1).expand(-1, SEQ, -1, -1)
-    assert temb.shape == (BATCH, SEQ, 6, DIM)
+    modulation, indices = _make_compact_modulation(temb_vec, None, SEQ, 0)
+    assert modulation.shape == (BATCH, 6, DIM)
+    assert indices.shape == (BATCH * SEQ,)
 
     out = block(
         hidden_states,
         encoder_hidden_states,
-        temb,
+        modulation,
+        indices,
         rotary_emb=None,
         original_context_length=None,
     )
@@ -118,29 +149,26 @@ def test_no_history_4d_temb_forward_keeps_token_shape(model_parallel):
 
 
 @pytest.mark.cpu
-def test_no_history_4d_temb_matches_3d_temb_path(model_parallel):
-    """The segment broadcast must be numerically identical to the [B, 6, D] path."""
+def test_no_history_compact_matches_per_token_modulation(model_parallel):
+    """One compact row must equal the original per-token calculation."""
     block = _block()
     hidden_states, encoder_hidden_states, temb_vec = _no_history_inputs()
+    modulation, indices = _make_compact_modulation(temb_vec, None, SEQ, 0)
 
-    out_3d = block(
+    out = block(
         hidden_states,
         encoder_hidden_states,
-        temb_vec,
-        rotary_emb=None,
-        original_context_length=None,
-    )
-    temb_4d = temb_vec.unsqueeze(1).expand(-1, SEQ, -1, -1)
-    assert temb_4d.shape == (BATCH, SEQ, 6, DIM)
-    out_4d = block(
-        hidden_states,
-        encoder_hidden_states,
-        temb_4d,
+        modulation,
+        indices,
         rotary_emb=None,
         original_context_length=None,
     )
 
-    torch.testing.assert_close(out_4d, out_3d, rtol=0, atol=0)
+    temb = temb_vec.unsqueeze(1).expand(-1, SEQ, -1, -1)
+    ref = _per_token_reference(block, hidden_states, encoder_hidden_states, temb, None)
+
+    assert out.shape == (BATCH, SEQ, DIM)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @pytest.mark.cpu
@@ -164,32 +192,20 @@ def test_history_segmented_forward_matches_per_token_modulation(model_parallel):
     )
     assert temb.shape == (BATCH, total, 6, DIM)
 
+    modulation, indices = _make_compact_modulation(current_vec, history_vec, total, history_len)
+    assert modulation.shape == (BATCH * 2, 6, DIM)
+    assert indices.shape == (BATCH * total,)
+
     out = block(
         hidden_states,
         encoder_hidden_states,
-        temb,
+        modulation,
+        indices,
         rotary_emb=None,
         original_context_length=current_len,
     )
 
-    shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
-        block.scale_shift_table.unsqueeze(0) + temb.float()
-    ).chunk(6, dim=2)
-    shift_msa = shift_msa.squeeze(2)
-    scale_msa = scale_msa.squeeze(2)
-    gate_msa = gate_msa.squeeze(2)
-    c_shift_msa = c_shift_msa.squeeze(2)
-    c_scale_msa = c_scale_msa.squeeze(2)
-    c_gate_msa = c_gate_msa.squeeze(2)
-
-    ref = (block.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
-    attn_output = block.attn1(ref, None, current_len)
-    ref = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
-    attn_output = block.attn2(block.norm2(ref.float()).type_as(ref), encoder_hidden_states, encoder_key_value=None)
-    ref = ref + attn_output
-    ff_norm = (block.norm3(ref.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(ref)
-    ff_output = block.ffn(ff_norm)
-    ref = (ref.float() + ff_output.float() * c_gate_msa).type_as(ref)
+    ref = _per_token_reference(block, hidden_states, encoder_hidden_states, temb, current_len)
 
     assert out.shape == (BATCH, total, DIM)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
