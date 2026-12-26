@@ -24,9 +24,9 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2 import staged_writes
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker import staged_writes
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

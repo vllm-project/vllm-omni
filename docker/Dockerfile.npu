@@ -1,5 +1,5 @@
 ARG VLLM_ASCEND_IMAGE=quay.io/atlas-ci/vllm-ascend
-ARG VLLM_ASCEND_VERSION=v0.35.0
+ARG VLLM_ASCEND_VERSION=v0.36.0rc0
 ARG VLLM_ASCEND_DEVICE_SUFFIX=
 FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX}
 
@@ -19,6 +19,9 @@ RUN apt-get update && \
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.
 ENV LD_PRELOAD=libjemalloc.so.2
 
+COPY docker/install_npu_vllm.sh docker/
+RUN bash docker/install_npu_vllm.sh
+
 COPY requirements/npu.txt requirements/common.txt requirements/
 
 RUN export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi https://ascend.devcloud.huaweicloud.com/cann/pypi/simple" && \
@@ -27,6 +30,11 @@ RUN export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pyp
     export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/`uname -i`-linux/devlib && \
     python3 -m pip install --no-cache-dir -U pip && \
     python3 -m pip install -v --no-cache-dir -r requirements/npu.txt --default-timeout=60
+
+# Replace voxcpm's CUDA torchcodec with the CPU wheel (not in npu.txt, which setup.py exposes as install_requires).
+RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torchcodec==1.0.0+cpu"
 
 # Keep --no-deps so pip does not overwrite the Ascend torch build.
 RUN python3 -m pip install -v --no-cache-dir --no-deps \
@@ -40,5 +48,8 @@ RUN python3 -m pip install -v --no-cache-dir -e . \
 
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
+
+ARG NPU_EXPECTED_VLLM_VERSION=0.36.0
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 docker/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
 
 ENTRYPOINT []

@@ -35,6 +35,7 @@ from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     apply_normalized_diffusion_request_extra_args,
+    bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
@@ -261,6 +262,30 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return get_tool_call_id_type(self.model_config)
         except Exception:
             return "random"
+
+    @property
+    def chat_template(self) -> str | None:
+        """Server-side default chat template.
+
+        Upstream moved the startup chat-template settings off
+        ``OpenAIServingChat`` and onto the renderer's ``ChatTemplateConfig``
+        (``set_chat_template_config``), so read them back from the renderer to
+        keep omni's own call sites working.
+        """
+        config = getattr(self.renderer, "chat_template_config", None)
+        return getattr(config, "chat_template", None)
+
+    @property
+    def chat_template_content_format(self) -> ChatTemplateContentFormatOption:
+        """Server-side default chat template content format (see :attr:`chat_template`)."""
+        config = getattr(self.renderer, "chat_template_config", None)
+        return getattr(config, "chat_template_content_format", "auto")
+
+    @property
+    def trust_request_chat_template(self) -> bool:
+        """Whether request-supplied chat templates are trusted (see :attr:`chat_template`)."""
+        config = getattr(self.renderer, "chat_template_config", None)
+        return bool(getattr(config, "trust_request_chat_template", False))
 
     def _tool_parser_supports_required_and_named(self) -> bool:
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
@@ -720,6 +745,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if serves_diffusion:
             try:
                 normalized_extra_args, diffusion_request_args = self._normalize_diffusion_request_args(request)
+                bound_diffusion_stage_args(stage_configs, getattr(request, "sampling_params_list", None))
             except ValueError as exc:
                 return self._create_error_response(str(exc), status_code=400)
 
@@ -812,7 +838,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 error_check_ret = self.online_renderer.validate_chat_template(
                     request_chat_template=request.chat_template,
                     chat_template_kwargs=request.chat_template_kwargs,
-                    trust_request_chat_template=self.trust_request_chat_template,
                 )
                 if error_check_ret is not None:
                     return error_check_ret
@@ -896,11 +921,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 height, width = self._resolve_height_width_from_extra_body(extra_body)
 
                 num_inference_steps = extra_body.get("num_inference_steps")
-                if num_inference_steps is not None:
-                    try:
-                        num_inference_steps = int(num_inference_steps)
-                    except Exception:
-                        num_inference_steps = None
 
                 negative_prompt = extra_body.get("negative_prompt")
                 engine_prompt_image: dict[str, Any] | None = None
@@ -937,6 +957,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # detect image-generation requests and apply their own prompt
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
+                image_seed = extra_body.get("seed")
+                if image_seed is None:
+                    image_seed = getattr(request, "seed", None)
+                if is_img2img and image_seed is not None:
+                    mm_processor_kwargs["vae_generator_seed"] = image_seed
                 tprompt["mm_processor_kwargs"] = mm_processor_kwargs
                 if engine_prompt_image is not None:
                     tprompt["multi_modal_data"] = engine_prompt_image
@@ -1049,10 +1074,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if hasattr(sp, "num_inference_steps") and num_inference_steps is not None:
                         sp.num_inference_steps = num_inference_steps
                     if isinstance(sp, OmniDiffusionSamplingParams):
-                        quality = extra_body.get("quality")
+                        has_stage_seed = idx < len(getattr(request, "sampling_params_list", ())) and sp.seed is not None
                         self._set_if_supported(
                             sp,
-                            quality=quality,
+                            quality=extra_body.get("quality"),
+                            seed=None if has_stage_seed else extra_body.get("seed"),
                         )
                         apply_normalized_diffusion_request_extra_args(sp, normalized_extra_args)
                     else:
@@ -1165,13 +1191,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         tok_params = request.build_tok_params(self.model_config)
         mm_config = self.model_config.multimodal_config
-        chat_params = request.build_chat_params(
-            default_template,
-            default_template_content_format,
-        ).with_defaults(
-            resolved_template_kwargs,
+        # Upstream moved the startup defaults (chat template, content format,
+        # default template kwargs, reasoning effort) into
+        # ``BaseRenderer.resolve_chat_params``; ``build_chat_params()`` no
+        # longer takes them. ``default_template`` /
+        # ``default_template_content_format`` stay authoritative for omni's
+        # own callers, which already resolved them from the renderer config.
+        chat_params = renderer.resolve_chat_params(
+            request.build_chat_params(),
+            template_kwargs=resolved_template_kwargs,
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+        )
+        if chat_params.chat_template is None:
+            chat_params = replace(chat_params, chat_template=default_template)
+        if chat_params.chat_template_content_format == "auto":
+            chat_params = replace(chat_params, chat_template_content_format=default_template_content_format)
+        chat_params = chat_params.with_defaults(
+            None,
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
-            default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
         # HF templates such as MiMo-Audio's use output modalities to select
         # model task tokens. Apply this server-owned value after request-level
@@ -2522,7 +2559,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if req_state is not None and req_state_audio_ref is None:
                         req_state_audio_ref = req_state
                     now_ts = time.time()
-                    if req_state is not None and req_state.first_audio_ts is None:
+                    chunk_bytes = audio_chunk_pcm_bytes(omni_res) if req_state is not None else 0
+                    if req_state is not None and req_state.first_audio_ts is None and chunk_bytes > 0:
                         req_state.first_audio_ts = now_ts
                         replica_id = getattr(omni_res, "replica_id", None)
                         if replica_id is None:
@@ -2583,13 +2621,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 choice.finish_reason = "tool_calls"
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
-                    if req_state is not None and req_state.request_arrival_ts > 0:
-                        chunk_bytes = audio_chunk_pcm_bytes(omni_res)
-                        if chunk_bytes > 0:
-                            req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
-                            req_state.audio_chunk_bytes.append(chunk_bytes)
-                            if req_state.audio_sample_rate is None:
-                                req_state.audio_sample_rate = audio_chunk_sample_rate(omni_res)
+                    if req_state is not None and req_state.request_arrival_ts > 0 and chunk_bytes > 0:
+                        req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
+                        req_state.audio_chunk_bytes.append(chunk_bytes)
+                        if req_state.audio_sample_rate is None:
+                            req_state.audio_sample_rate = audio_chunk_sample_rate(omni_res)
                     chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
@@ -2811,6 +2847,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # merge them into the matching text choice after the loop instead
         # of appending duplicate-index choices (#7376).
         pending_audio_choices: list[OmniChatCompletionResponseChoice] = []
+        skipped_audio_indexes: set[int] = set()
 
         # Build requested modalities set for filtering
         requested_modalities = (
@@ -2861,6 +2898,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         )
                     ]
             elif omni_outputs.final_output_type == "audio":
+                # Audio may arrive before the corresponding text/tool result.
+                active_audio = []
+                for output in omni_outputs.outputs:
+                    if (getattr(output, "multimodal_output", None) or {}).get("skip_generation") is True:
+                        skipped_audio_indexes.add(output.index)
+                    else:
+                        active_audio.append(output)
+                if len(active_audio) != len(omni_outputs.outputs):
+                    if not active_audio:
+                        continue
+                    omni_outputs = replace(omni_outputs, outputs=active_audio)
                 audio_data, _ = self._create_audio_choice(omni_outputs, role, request, stream=False)
                 if isinstance(audio_data, ErrorResponse):
                     return audio_data
@@ -2884,6 +2932,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     response_metrics.update(extra)
             choices.extend(choices_data)
 
+        if skipped_audio_indexes and skipped_audio_indexes.difference(
+            choice.index for choice in choices if choice.message.content or choice.message.tool_calls
+        ):
+            return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
             choices = self._merge_audio_choices(choices, pending_audio_choices)
 

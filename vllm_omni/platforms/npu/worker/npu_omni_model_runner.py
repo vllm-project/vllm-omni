@@ -23,9 +23,13 @@ from vllm.v1.worker.gpu import model_runner as gpu_runner
 from vllm_ascend.worker.v2 import model_runner as ascend_runner
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-from vllm_omni.worker_v2.ngram_adapter import scheduler_ngram_factory, use_scheduler_ngram
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.ngram_adapter import (
+    add_ngram_single_token_graphs,
+    scheduler_ngram_factory,
+    use_scheduler_ngram,
+)
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig
@@ -315,12 +319,72 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
                 super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
             finally:
                 spec.num_speculative_tokens_per_batch_size = None
+            if (
+                self.num_speculative_steps == 7
+                and (self.vllm_config.additional_config or {}).get("ngram_single_token_graphs") is True
+            ):
+                self._extend_thinker_graphs()
         else:
             super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
         is_profiling = bool(kwargs.get("is_profiling", args[0] if args else False))
         self._init_omni_prefix_cache(is_profiling=is_profiling)
         if self.omni_prefix_cache is not None:
             logger.info("NPU MRv2 stage-output prefix cache initialized.")
+
+    def _extend_thinker_graphs(self) -> None:
+        # FA3 registers capture sizes in its metadata builder and refreshes tiling
+        # before replay. Other backends may bind update tasks by token count alone.
+        # Inspect the selected backend without importing the optional FA3 package.
+        groups = [group for layer_groups in self.attn_groups for group in layer_groups]
+        backends = {group.backend.full_cls_name() for group in groups}
+        if backends != {("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")}:
+            return
+
+        manager = self.cudagraph_manager
+        if manager is None:
+            return
+
+        try:
+            from vllm_ascend.worker.v2 import aclgraph_utils
+        except ImportError:
+            return
+
+        collect_sizes = None
+        if hasattr(aclgraph_utils, "collect_sorted_captured_token_sizes"):
+            collect_sizes = aclgraph_utils.collect_sorted_captured_token_sizes
+            if not callable(collect_sizes) or not isinstance(getattr(manager, "capture_sizes", None), list):
+                return
+        else:
+            # Both generations have _updatable_graph_replay. Only the per-graph
+            # task path removed the host size list and the legacy relay (#23671).
+            manager_cls = getattr(aclgraph_utils, "ModelAclGraphManager", None)
+            if (
+                not isinstance(manager_cls, type)
+                or not isinstance(manager, manager_cls)
+                or hasattr(manager, "capture_sizes")
+                or hasattr(manager, "_graph_relay")
+                or not isinstance(getattr(manager, "graphs", None), dict)
+                or not callable(getattr(manager, "_updatable_graph_replay", None))
+                or getattr(manager, "update_stream", None) is None
+            ):
+                return
+            for group in groups:
+                builders = getattr(group, "metadata_builders", None)
+                if not isinstance(builders, list) or not builders:
+                    return
+                if any(
+                    not callable(getattr(builder, "build_for_cudagraph_capture", None))
+                    or not isinstance(getattr(builder, "capture_sizes", None), set)
+                    or not isinstance(getattr(builder, "scheduler_buffers", None), dict)
+                    for builder in builders
+                ):
+                    return
+
+        if not add_ngram_single_token_graphs(manager):
+            return
+        if collect_sizes is not None:
+            manager.capture_sizes = collect_sizes(manager._capture_descs)
+        logger.info("MiniCPM-o: added single-token B2/B4/B8 graphs alongside Ngram verification")
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         OmniGPUModelRunner.load_model(self, *args, **kwargs)

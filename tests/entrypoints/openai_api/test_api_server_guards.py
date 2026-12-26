@@ -55,16 +55,24 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
+from vllm.model_executor import model_loader
+from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -91,6 +99,9 @@ class _FakeModels:
 
     async def init_static_loras(self):
         return None
+
+    def is_base_model(self, name: str) -> bool:
+        return any(model.name == name for model in self.base_model_paths)
 
 
 @pytest.fixture
@@ -422,6 +433,9 @@ def test_profiler_endpoints_detect_typed_stage_config():
 
 # Exact Omni router census on main. Update intentionally when routes change.
 _EXPECTED_ROUTER_ROUTES = {
+    ("GET", "/api/v1/models"),
+    ("WEBSOCKET", "/api/v1/session"),
+    ("WEBSOCKET", "/api/v1/session/{model_id:path}"),
     ("POST", "/v1/chat/completions"),
     ("POST", "/v1/chat/completions/batch"),
     ("POST", "/v1/audio/speech"),
@@ -1637,6 +1651,68 @@ def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     api_server._validate_chat_completion_raw_body(raw_body)
 
 
+@pytest.mark.parametrize("mode", ["http", "sse", "batch"])
+@pytest.mark.parametrize(
+    ("max_tokens", "input_tokens", "parameter"),
+    [(9, 1, "max_tokens"), (1, 9, "input_tokens")],
+    ids=["output-limit", "input-limit"],
+)
+async def test_chat_completion_preprocessing_validation_returns_bad_request(
+    mocker, request: pytest.FixtureRequest, mode: str, max_tokens: int, input_tokens: int, parameter: str
+) -> None:
+    engine_client = mocker.MagicMock(errored=False, stage_configs=[])
+    engine_client.resolve_entry_stage_id.return_value = 0
+    model_config = engine_client.model_config
+    model_config.max_model_len = 8
+    model_config.multimodal_config = None
+    model_config.renderer_num_workers = 1
+    model_config.supports_multimodal_inputs = False
+    engine_client.vllm_config.model_config = model_config
+    engine_client.vllm_config.kv_transfer_config = None
+
+    renderer = HfRenderer(engine_client.vllm_config, tokenizer=None)
+    request.addfinalizer(renderer.shutdown)
+    mocker.patch.object(renderer, "get_tokenizer", return_value=mocker.Mock())
+    mocker.patch.object(renderer, "render_messages_async", return_value=([], {"prompt_token_ids": [1] * input_tokens}))
+    engine_client.renderer = renderer
+    models = OpenAIServingModels(engine_client, [BaseModelPath(name="demo-model", model_path="unused")])
+    online_renderer = mocker.Mock()
+    online_renderer.validate_chat_template.return_value = None
+
+    path = "/v1/chat/completions"
+    messages = [{"role": "user", "content": "hello"}]
+    body = {"model": "demo-model", "messages": messages, "max_tokens": max_tokens, "stream": mode == "sse"}
+    serving_class = api_server.OmniOpenAIServingChat
+    state_key = "openai_serving_chat"
+    if mode == "batch":
+        path += "/batch"
+        body["messages"] = [messages]
+        serving_class = api_server.OmniOpenAIServingChatBatch
+        state_key = "openai_serving_chat_batch"
+
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False)
+    handler = serving_class(
+        engine_client,
+        models,
+        response_role="assistant",
+        online_renderer=online_renderer,
+        request_logger=None,
+    )
+    setattr(app.state, state_key, handler)
+    init_exception_handler(app)
+    app.include_router(api_server.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert error["param"] == parameter
+    assert error["code"] == 400
+    engine_client.generate.assert_not_called()
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
 def test_chat_cache_miss_preserves_native_retryable_error_at_http_boundary(mocker, stream):
     from tests.helpers.serving_chat import build_serving_chat
@@ -1972,6 +2048,34 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses.args[2] is state.online_renderer
     else:
         assert state.openai_serving_responses is None
+
+
+def test_hy_simulmt_realtime_activates_from_app_startup(multistage_handler, monkeypatch):
+    engine = _FakeEngineClient(stage_configs=[object()], supported_tasks=("generate",))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]),
+        get_diff_sampling_param=dict,
+    )
+    model = SimpleNamespace(
+        supports_segment_timestamp=False,
+        get_speech_to_text_config=lambda config, task: SpeechToTextConfig(),
+        get_streaming_post_processor_cls=lambda: None,
+    )
+    monkeypatch.setattr(model_loader, "get_model_cls", lambda config: model)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", OpenAIServingTranscription)
+    app = FastAPI()
+    args = _minimal_args()
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, args))
+    assert isinstance(app.state.openai_serving_transcription, OpenAIServingTranscription)
+    assert app.state.openai_serving_translation is None
+    app.add_api_websocket_route("/v1/realtime", api_server.realtime_websocket)
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/v1/realtime?model={args.model}") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({"type": "session.update", "session": {"translation": {"language": "en"}}})
+            assert ws.receive_json()["type"] == "session.updated"
+    finally:
+        app.state.openai_serving_transcription.shutdown()
 
 
 _CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}

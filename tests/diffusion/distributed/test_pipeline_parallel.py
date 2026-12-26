@@ -13,10 +13,10 @@ from typing import Literal
 
 import pytest
 import torch
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.model_executor.models.utils import PPMissingLayer, make_empty_intermediate_tensors_factory, make_layers
 from vllm.sequence import IntermediateTensors
 from vllm.utils.network_utils import get_file_store_init_method
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 import vllm_omni.diffusion.distributed.pipeline_parallel as pp_module
 from tests.helpers.distributed import collective_context, start_collective_workers
