@@ -83,7 +83,7 @@ class _SamplerGraph:
         self.capture_stream = torch.cuda.Stream(device=row.device)
         for generator in self.generators:
             self.graph.register_generator_state(generator)
-        with torch.cuda.graph(self.graph, stream=self.capture_stream):
+        with current_omni_platform.guarded_graph_capture(self.graph, stream=self.capture_stream):
             self.output = sample_rows()
 
     def replay(self, logits: list[torch.Tensor], generators: list[torch.Generator]) -> list[torch.Tensor]:

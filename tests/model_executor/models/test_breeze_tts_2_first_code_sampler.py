@@ -2,13 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """First-code sampler token, RNG, graph-cache and fallback contracts."""
 
+import gc
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.platforms import current_platform
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.breeze_tts_2.depth_decoder import sample_logits
-from vllm_omni.model_executor.models.breeze_tts_2.first_code_sampler import BreezeFirstCodeSampler
+from vllm_omni.model_executor.models.breeze_tts_2.first_code_sampler import BreezeFirstCodeSampler, _SamplerGraph
+from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import OmniPlatform
 
 pytestmark = [pytest.mark.core_model]
 
@@ -111,6 +117,35 @@ def test_invalid_batch_fails_before_advancing_any_generator(invalid: str) -> Non
     for generator, state in zip(generators, states, strict=True):
         torch.testing.assert_close(generator.get_state(), state, atol=0, rtol=0)
     assert not sampler._graphs
+
+
+@pytest.mark.cpu
+def test_capture_pauses_gc_on_the_sampler_stream(monkeypatch) -> None:
+    """Uses the CUDA capture explicitly, because this test also runs where XPU is active."""
+    captures = []
+
+    @contextmanager
+    def record_capture(graph, **kwargs):
+        captures.append((graph, kwargs["stream"], gc.isenabled()))
+        yield
+
+    graph = SimpleNamespace(register_generator_state=lambda generator: None)
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "graph", record_capture)
+    monkeypatch.setattr(current_omni_platform, "guarded_graph_capture", OmniPlatform.guarded_graph_capture)
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        _SamplerGraph(_logits(1, device="cpu")[0], 1, PARAMETERS)
+        assert gc.isenabled()
+    finally:
+        if not was_enabled:
+            gc.disable()
+
+    assert captures == [(graph, stream, False)]
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)

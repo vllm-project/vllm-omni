@@ -333,7 +333,7 @@ class BreezeDepthDecoder(nn.Module):
                 # request's RNG stream even when requests are batched.
                 for codebook in range(self.num_codebooks - 1):
                     entry.noise[row, codebook].exponential_(generator=generator)
-        entry.replay()
+        entry.replay(self)
         if entry.noise_generators is not None:
             # Replay advances host offsets without synchronizing the device.
             # Padded rows have no request state to update.
@@ -345,6 +345,12 @@ class BreezeDepthDecoder(nn.Module):
 
 
 class BreezeDepthGraph:
+    """Captured depth-decoder frame loop for one batch shape.
+
+    The decoder caches its graphs, so a graph must not store the decoder: the
+    cycle would leave captured graphs for the garbage collector to free.
+    """
+
     def __init__(
         self,
         model: BreezeDepthDecoder,
@@ -373,7 +379,6 @@ class BreezeDepthGraph:
         # Captured kernels retain addresses, not the Python tensors allocated
         # before capture. Keep every KV allocation alive with its graph.
         self.caches = model._allocate_cache(hidden)
-        self._model = model
         generator = torch.Generator(device=hidden.device)
         self._generator = generator
         for _ in range(3):
@@ -390,15 +395,15 @@ class BreezeDepthGraph:
             )
         current_omni_platform.synchronize()
         self.output: torch.Tensor | None = None
-        self.graph = current_omni_platform.capture_graph(self._capture, self.noise_generators or ())
+        self.graph = current_omni_platform.capture_graph(lambda: self._capture(model), self.noise_generators or ())
 
-    def _capture(self) -> None:
+    def _capture(self, model: BreezeDepthDecoder) -> None:
         if self.noise_generators is not None:
             self._fill_noise()
-        self._run()
+        self._run(model)
 
-    def _run(self) -> None:
-        self.output = self._model._generate_frame(
+    def _run(self, model: BreezeDepthDecoder) -> None:
+        self.output = model._generate_frame(
             self.hidden,
             self.first,
             self.caches,
@@ -410,8 +415,8 @@ class BreezeDepthGraph:
             greedy=self.greedy,
         )
 
-    def replay(self) -> None:
-        current_omni_platform.replay_graph(self.graph, self._run)
+    def replay(self, model: BreezeDepthDecoder) -> None:
+        current_omni_platform.replay_graph(self.graph, lambda: self._run(model))
 
     def _fill_noise(self) -> None:
         assert self.noise is not None and self.noise_generators is not None
