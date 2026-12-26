@@ -201,6 +201,27 @@ async def test_recent_visual_retention(max_images, compression_trigger_tokens, r
     assert sum(len(group.images) for group in context.groups) >= retained
 
 
+@pytest.mark.parametrize("dialogue_messages, keep_dialogue", [(4, 350), (0, 350), (0, None)])
+async def test_dialogue_chunk_does_not_limit_camera_progress(dialogue_messages, keep_dialogue):
+    owner = runtime(
+        compression_trigger_tokens=1200,
+        keep_recent_dialogue_tokens=keep_dialogue,
+        keep_recent_image_tokens=350,
+        chunk_messages=4,
+    )
+    owner.max_images = 100
+    state = owner.create_state()
+    history = text_history(dialogue_messages)
+    for added, covered in ((10, 8), (8, 16)):
+        history.extend(image_message("blue") for _ in range(added))
+        sync_history(state, history)
+        request = await owner.prepare(state)
+        assert request is not None and isinstance(request.model_source, VisualWork)
+        assert len(request.prompt["multi_modal_data"]["image"]) == 8
+        assert owner.apply(state, request, completion("Two players on court."))
+        assert state.visual.covered == covered
+
+
 @pytest.mark.parametrize(
     "clock, limits, expected_compressed",
     [

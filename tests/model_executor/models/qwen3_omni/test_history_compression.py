@@ -98,15 +98,13 @@ def test_audio_only_deployment_does_not_reserve_visual_output(mocker):
     assert owner.max_audio == 4
 
 
-def test_unreachable_compression_trigger_warns_at_bind(caplog):
-    with caplog.at_level("WARNING", logger="vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime"):
-        with pytest.raises(DuplexRuntimeConfigError, match="max_dialogue_summary_tokens"):
-            runtime(max_model_len=4096, compression_trigger_tokens=4096, max_dialogue_summary_tokens=4096)
-        assert "compression_trigger_tokens=4096" not in caplog.text
-        for _ in range(2):
-            runtime(max_model_len=4096, compression_trigger_tokens=4096)
-    assert caplog.text.count("compression_trigger_tokens=4096") == 1
-    assert "max_model_len=4096" in caplog.text
+def test_unreachable_compression_trigger_warns_at_bind(mocker):
+    logger = mocker.patch("vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime.logger")
+    with pytest.raises(DuplexRuntimeConfigError, match="max_dialogue_summary_tokens"):
+        runtime(max_model_len=4096, compression_trigger_tokens=4096, max_dialogue_summary_tokens=4096)
+    logger.warning_once.assert_not_called()
+    runtime(max_model_len=4096, compression_trigger_tokens=4096)
+    logger.warning_once.assert_called_once_with(mocker.ANY, 4096, 4096)
 
 
 @pytest.mark.parametrize("penalty", [0, -1, True, "1.05", None, float("nan"), float("inf"), float("-inf")])

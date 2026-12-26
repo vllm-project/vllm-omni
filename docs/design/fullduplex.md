@@ -557,7 +557,7 @@ for an `incremental` overlay that only sets `summary_tokens`.
 | `history_limits.chunk_tokens` | Use `dialogue_input_tokens_per_summary` for the dialogue batch size. |
 | `history_limits.summary_tokens` | Set both `max_dialogue_summary_tokens` and `max_visual_summary_tokens` to preserve the old output caps. |
 | `history_limits.visual_chunk_images` | Use `max_images_per_summary`. The default changed from 8 to 100. |
-| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. |
+| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. The default changed from 5 to 3. |
 | `history_limits.visual_max_long` | Use `max_long_term_visual_summaries`. |
 
 The [migrated token example](#dialogue-and-visual-summary-limits) keeps both
@@ -647,7 +647,9 @@ exceed the target if it fits the model context and media limits.
 For example, these settings trigger compression above 6000 original tokens.
 With 7000 tokens of dialogue, Qwen selects roughly 2000 tokens from the
 oldest turns and generates at most 512 summary tokens. About 5000 original
-tokens remain alongside the summary.
+tokens remain alongside the summary. This example keeps the default image
+retention target of 2048 tokens. For a trigger of 2048 tokens or less, lower
+`keep_recent_image_tokens` below the trigger or set it to `null`.
 
 ```yaml
 base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
@@ -748,8 +750,10 @@ must be measured for the actual stage placement.
 
 `recent_messages` opts into a message window when there is no explicit
 token trigger or retention target. `chunk_messages` limits how many eligible
-messages go into one summary without splitting a turn. It preserves the token
-trigger and recent dialogue and image retention targets. An explicit
+messages go into one dialogue summary without splitting a turn. With a token
+trigger, visual compression considers the full candidate range and uses
+`max_images_per_summary` for its own batch limit. Both retention targets
+remain in effect. An explicit
 `dialogue_input_tokens_per_summary` takes precedence over the batch count.
 An omitted count imposes no message limit. If both the trigger and
 `recent_messages` are `null`, dialogue length alone cannot trigger compression.

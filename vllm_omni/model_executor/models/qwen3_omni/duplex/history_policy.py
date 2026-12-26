@@ -74,7 +74,11 @@ def visual_metadata_only(memory: str) -> bool:
 
 @dataclass(frozen=True, kw_only=True)
 class HistoryLimits:
-    """Positive per-request and per-session strategy limits; not a total RSS cap."""
+    """Per-request and per-session strategy limits, excluding total RSS.
+
+    Use ``HistoryLimits.from_options()`` for partial deployment overrides.
+    Direct construction validates the supplied budgets without resolving overrides.
+    """
 
     # Trigger and retention budgets for unsummarized input.
     compression_trigger_tokens: int | None = 15360
@@ -357,6 +361,8 @@ class TokenWindow:
         for start, stop, tokens in self.turns:
             if start >= cutoff or stop > self.proposed.end:
                 break
+            if end > self.proposed.start and self.limits.exceeds_message_batch(stop - self.proposed.start):
+                break
             end = stop
             count += tokens
         return end, count
@@ -571,7 +577,12 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
                 continue
             if start >= cutoff or stop > state.completed_end:
                 break
-            if end > state.processed and limits.exceeds_message_batch(stop - state.processed):
+            # TokenWindow caps dialogue after visual planning has the full candidate range.
+            if (
+                limits.compression_trigger_tokens is None
+                and end > state.processed
+                and limits.exceeds_message_batch(stop - state.processed)
+            ):
                 break
             end = stop
         return (state.processed, end) if end > state.processed else None
