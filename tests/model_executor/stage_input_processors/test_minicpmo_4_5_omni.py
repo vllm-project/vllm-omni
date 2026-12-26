@@ -1169,7 +1169,7 @@ def test_venus_mixed_delegate_zero_frames_reaches_tool_parser(split_delegate, tu
     from vllm_omni.model_executor.models.realtime_venus.duplex import VenusDataPlane
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import tts2code2wav_async_chunk
     from vllm_omni.outputs import OmniRequestOutput
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     context = StreamingInputState(
         bridge_states={"duplex": {"epoch": 0, "model_turn_id": 0}},

@@ -50,12 +50,11 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-For a local, unsharded three-stage deployment on one CUDA GPU with one
-Thinker replica, the MiniCPM-o 4.5 duplex plugin enables a managed encoder,
-early CPU frame preparation and local P/D rotation after resolving overrides.
-It respects explicit Stage 0 options and skips the managed encoder when
-external endpoints are set. Set `duplex_encoder_config` to `null` to run both
-towers in the Thinker.
+By default, both audio and vision towers run inside the Thinker with Stage 0's
+configured encoder graphs. Managed encoder separation (`duplex_encoder_config`),
+early CPU frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and
+local P/D rotation (`minicpmo_duplex_split_prefill_decode`) are all opt-in via
+Stage 0 `additional_config` and disabled by default.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
@@ -2979,9 +2978,8 @@ that compression ran.
 
 ## Independent early CPU frame preparation
 
-MiniCPM-o Stage 0 accepts the boolean additional-config option
-`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `true` for the
-[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. In native duplex,
+MiniCPM-o Stage 0 accepts the opt-in boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `false`. In native duplex,
 the option enables the existing append-admission CPU frame prefetch hook and
 its CPU-budgeted worker pools even when the encoders remain in the Thinker.
 The engine binds the hook only for `UniProcExecutor` (including subclasses)
@@ -2998,9 +2996,8 @@ warning once and leaves the duplex hook unbound.
 
 ## Local P/D phase rotation
 
-The boolean Stage 0 additional-config option
-`minicpmo_duplex_split_prefill_decode` defaults to `true` for the
-[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. It applies only
+The opt-in boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
 to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
 or other models logs a warning once and keeps normal scheduling). When
 enabled, ready prefill and decode requests run in separate local scheduler
