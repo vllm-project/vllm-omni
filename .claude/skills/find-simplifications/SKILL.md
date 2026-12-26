@@ -78,6 +78,13 @@ For each candidate, answer:
 5. What is the smallest validation that would catch a bad simplification?
 6. Is the result net deletion after tests, adapters, migration glue, and documentation are counted?
 
+When a shared feature adds per-model declarations, trace what the runtime
+can already discover. Which required result would change without those
+declarations? For example, a scan for live graph runners returns the same
+empty list for an idle slot and a missing one. If callers need to tell
+them apart, identify where the expected slots are defined. If discovery
+alone meets the contract, show which model edits it can replace.
+
 For new instrumentation, assess three questions separately. What must the
 runtime record? Who needs a supported way to read it? Who needs the runtime
 to interpret the result? If only tests need that decision, show a direct
