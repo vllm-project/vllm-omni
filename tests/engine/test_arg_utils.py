@@ -874,6 +874,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("enable_cuda_graph_decode", False),
     ("cuda_graph_persistent_decode", True),
     ("enable_cfg_batching", True),
+    ("xpu_deepsymm_fused_qk_norm_rope", False),
     ("cache_backend", "tea_cache"),
     ("cache_config", '{"steps": [1, 2]}'),
     ("video_output_transport", {"backend": "zmq"}),
@@ -944,6 +945,7 @@ def test_non_parallel_diffusion_engine_args_reach_default_diffusion_config():
         "enable_cuda_graph_decode": False,
         "cuda_graph_persistent_decode": True,
         "enable_cfg_batching": True,
+        "xpu_deepsymm_fused_qk_norm_rope": False,
         "vae_encode_fast_path": "off",
         "enable_submodule_offload": True,
     }
@@ -960,6 +962,7 @@ def test_non_parallel_diffusion_engine_args_reach_default_diffusion_config():
     assert resolved["enable_cuda_graph_decode"] is False
     assert resolved["cuda_graph_persistent_decode"] is True
     assert resolved["enable_cfg_batching"] is True
+    assert resolved["xpu_deepsymm_fused_qk_norm_rope"] is False
     assert resolved["vae_encode_fast_path"] == "off"
     assert resolved["enable_submodule_offload"] is True
 
