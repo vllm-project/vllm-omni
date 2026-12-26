@@ -417,6 +417,16 @@ def temporal_rotary(
     return RotaryPhases(cosine, sine, (dim,))
 
 
+def try_dense_qkv(
+    qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, *, refiner: bool = False
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    if qkv.device.type != "npu":
+        return None
+    from vllm_omni.platforms.npu.models.vidu_s3 import eagle_dense_qkv
+
+    return eagle_dense_qkv(qkv, q_weight, k_weight, phases, refiner=refiner)
+
+
 def _apply_rms_norm_torch(
     x: Tensor,
     dim: int,

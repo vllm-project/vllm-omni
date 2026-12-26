@@ -557,6 +557,44 @@ def _torch_rotary_reference(
     return torch.cat([part.to(target_dtype) for part in parts], dim=-1)
 
 
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+@pytest.mark.parametrize("refiner", [False, True])
+@pytest.mark.parametrize("audio", [False, True])
+@torch.inference_mode()
+def test_vidu_eagle_dense_qkv(device: torch.device, refiner: bool, audio: bool) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import (
+        apply_rotary,
+        temporal_rotary,
+        try_dense_qkv,
+        video_rotary,
+    )
+    from vllm_omni.platforms.npu.models.vidu_s3 import _dense_rope_op
+
+    if _dense_rope_op("eagle_split_norm_rope_concat_v2") is None:
+        pytest.skip("Requires MindIE-SD with EagleSplitNormRopeConcatV2")
+    generator = torch.Generator().manual_seed(11)
+    tokens = 25 if audio else 32
+    packed = torch.randn((tokens, 8, 3, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    weights = torch.randn((2, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    phases = (
+        temporal_rotary(8, tokens, 32, device, mode="exp")
+        if audio
+        else video_rotary(((2, 4, 4),), 3, 128, device, mode="exp")
+    )
+    result = try_dense_qkv(packed, weights[0], weights[1], phases, refiner=refiner)
+    assert result is not None
+    for i, actual in enumerate(result):
+        expected = packed[:, :, i]
+        if i < 2:
+            expected = apply_rotary(
+                expected, phases, norm_weight=weights[i], apply_norm=True, intermediate_cast=not refiner
+            )
+        if refiner:
+            expected = expected.transpose(0, 1).unsqueeze(0)
+        tolerance = 1.6e-2 if i < 2 else 0.0
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
 @_shared_devices
 def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary

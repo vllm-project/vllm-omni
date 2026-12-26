@@ -18,7 +18,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import prepare_quantized_weights
-from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
+from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, try_dense_qkv, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
 from .layers import (
     AdaLN,
@@ -741,6 +741,7 @@ class ViduS3DenseBackbone(nn.Module):
                 [part.video[i] for part in cache],
                 video_rope,
                 history_rope,
+                write=write,
             )
             if write:
                 saved.append(kv)
@@ -941,6 +942,15 @@ class DenseAttention(nn.Module):
         self.c_proj = None if last else projections.linear("c_proj", nn.Linear, hidden, hidden, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
+    def _audio_qkv(self, qkv: Tensor, phases: RotaryPhases) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        key = self.a_k_layernorm(qkv.select(-2, 1))
+        fused = try_dense_qkv(qkv, self.a_q_layernorm.weight, self.a_k_layernorm.weight, phases)
+        if fused is not None:
+            return (*fused, key)
+        q, _, v = qkv.unbind(-2)
+        q = apply_rotary(q, phases, norm_weight=self.a_q_layernorm.weight, apply_norm=True)
+        return q, apply_rotary(key, phases), v.contiguous(), key
+
     def prepare_conditions(
         self,
         caption,
@@ -968,11 +978,8 @@ class DenseAttention(nn.Module):
 
         band = slice(self.head_start, self.head_start + self.local_heads)
         aqkv = self.a_qkv(audio).unflatten(-1, shape)[:, band]
-        aq, ak, av = aqkv.unbind(-2)
-        ak, av = self.a_k_layernorm(ak), av.contiguous()
-        raw_audio = KV(ak, av)
-        aq = apply_rotary(aq, audio_rope, norm_weight=self.a_q_layernorm.weight, apply_norm=True)
-        ak = apply_rotary(ak, audio_rope)
+        aq, ak, av, ak_raw = self._audio_qkv(aqkv, audio_rope)
+        raw_audio = KV(ak_raw, av)
         audio_kv = KV(ak, av)
         keys, values = [ak, ck], [av, cv]
         if history:
@@ -986,10 +993,14 @@ class DenseAttention(nn.Module):
         if reference is not None:
             ref_counts = sequence_counts(ref_rope.cos.shape[0], self.cp_group)
             rqkv = sequence_to_heads(self.x_qkv(reference).unflatten(-1, shape), ref_counts, self.cp_group)
-            rq, rk, rv = rqkv.unbind(-2)
-            rq = apply_rotary(rq, ref_rope, norm_weight=self.q_layernorm.weight, apply_norm=True)
-            rk = apply_rotary(rk, ref_rope, norm_weight=self.k_layernorm.weight, apply_norm=True)
-            rv = rv.contiguous()
+            fused = try_dense_qkv(rqkv, self.q_layernorm.weight, self.k_layernorm.weight, ref_rope)
+            if fused is None:
+                rq, rk, rv = rqkv.unbind(-2)
+                rq = apply_rotary(rq, ref_rope, norm_weight=self.q_layernorm.weight, apply_norm=True)
+                rk = apply_rotary(rk, ref_rope, norm_weight=self.k_layernorm.weight, apply_norm=True)
+                rv = rv.contiguous()
+            else:
+                rq, rk, rv = fused
             if self.r_embed is not None:
                 identity = self.r_embed(reference_ids).unsqueeze(1)
                 rq, rk = rq + identity, rk + identity
@@ -1018,10 +1029,7 @@ class DenseAttention(nn.Module):
         shape = (self.heads, 3, self.head_dim)
         band = slice(self.head_start, self.head_start + self.local_heads)
         aqkv = self.a_qkv(audio).unflatten(-1, shape)[:, band]
-        aq, ak, av = aqkv.unbind(-2)
-        ak_raw, av = self.a_k_layernorm(ak), av.contiguous()
-        aq = apply_rotary(aq, audio_rope, norm_weight=self.a_q_layernorm.weight, apply_norm=True)
-        ak = apply_rotary(ak_raw, audio_rope)
+        aq, ak, av, ak_raw = self._audio_qkv(aqkv, audio_rope)
         if hk.shape[0] > 0:
             keys = torch.cat((apply_rotary(hk, history_rope), ak, ck))
             values = torch.cat((hv, av, cv))
@@ -1085,39 +1093,32 @@ class DenseAttention(nn.Module):
     ):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
-        q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
+        packed = sequence_to_heads(qkv, counts, self.cp_group)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
+        k_slot = None
         if prepared_kv is not None:
             k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
-            v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
-            q = apply_rotary(
-                q,
-                video_rope,
-                norm_weight=self.q_layernorm.weight,
-                apply_norm=True,
-                add_bias=identity,
-            )
+        fused = try_dense_qkv(packed, self.q_layernorm.weight, self.k_layernorm.weight, video_rope)
+        if fused is None:
+            q, k, v = packed.unbind(-2)
             k_norm = self.k_layernorm(k)
-            apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
-            if write:
-                v_cont = v.contiguous()
-                v_slot.copy_(v_cont)
-                current: KV | None = KV(k_norm, v_cont)
-            else:
-                v_slot.copy_(v)
-                current = None
+            q = apply_rotary(q, video_rope, norm_weight=self.q_layernorm.weight, apply_norm=True, add_bias=identity)
+            k = apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
+        else:
+            q, k, v = fused
+            if identity is not None:
+                q, k = q + identity, k + identity
+            if k_slot is not None:
+                k_slot.copy_(k)
+            k_norm = self.k_layernorm(packed.select(-2, 1)) if write else None
+        if write or prepared_kv is None:
+            v = v.contiguous()
+        current = KV(k_norm, v) if write else None
+        if prepared_kv is not None:
+            v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
+            v_slot.copy_(v)
             out = self._attention(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
             return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
-        k, v = self.k_layernorm(k), v.contiguous()
-        current = KV(k, v)
-        q = apply_rotary(
-            q,
-            video_rope,
-            norm_weight=self.q_layernorm.weight,
-            apply_norm=True,
-            add_bias=identity,
-        )
-        k = apply_rotary(k, video_rope, add_bias=identity)
         keys, values = [], []
         assert conditions is not None
         if conditions.reference is not None:
