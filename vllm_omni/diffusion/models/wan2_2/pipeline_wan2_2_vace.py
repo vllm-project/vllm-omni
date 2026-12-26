@@ -24,6 +24,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.utils import empty_cache_between_requests
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
     check_scheduler_sigmas,
@@ -744,7 +745,7 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
         self._current_timestep = None
 
         if current_omni_platform.is_available():
-            current_omni_platform.empty_cache()
+            empty_cache_between_requests()
 
         # Trim reference frames from output before decoding
         # (reference images were prepended as extra temporal frames)
