@@ -78,11 +78,27 @@ while step execution would attempt to advance one scheduler step at a time.
 Use request mode, or use data-parallel replicas if concurrent requests are
 required.
 
+### Three-stage MiniMax-H3
+
+In the `minimax_h3_disaggregated_decode` pipeline, enabling submodule,
+layerwise, or distributed layerwise offload on Stage 1 also lets the other
+stages keep idle weights on the CPU:
+
+- Stage 0 loads the video and audio VAEs for encoding. In eager mode it also
+  stages the text and vision models, keeping them available across prefill
+  chunks and releasing them at sampling, cancellation, or the end of warmup.
+  Outside eager mode the text and vision models stay on the device.
+- Stage 2 loads its video and audio VAEs for decoding. An explicit Stage 2
+  offload strategy takes precedence, even when a legacy flag is set to
+  `false`.
+
+A compact `diffusion_offload_config` applies only to the stage that declares
+it. Selecting a component on Stage 1 does not move it to another stage.
+
 ### Reference KV
 
 Reference-KV staging and refresh policy remain independently owned by the
-reference-KV subsystem. Submodule offload only changes DiT weight residency; it
-does not alter reference-KV semantics.
+reference-KV subsystem. Submodule offload does not alter reference-KV semantics.
 
 ## Validation status
 

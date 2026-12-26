@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
-from functools import cached_property
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -136,14 +135,6 @@ class AuKForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, Sup
 
     def get_language_model(self) -> nn.Module:
         return self.thinker.get_language_model()
-
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.thinker, "sampler"):
-            return self.thinker.sampler
-        return Sampler()
 
     def embed_input_ids(
         self,

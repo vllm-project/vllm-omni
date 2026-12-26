@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Pinned VAD artifacts shared by Qwen3-Omni realtime tests."""
 
+from unittest.mock import Mock
+
 import pytest
 
 
@@ -43,3 +45,45 @@ def cached_silero_vad_artifact() -> str:
         filename=SILERO_VAD_FILENAME,
         revision=SILERO_VAD_REVISION,
     )
+
+
+def _resolve_chat_params(chat_params, *, template_config=None, template_kwargs=None, mm_processor_kwargs=None):
+    """Stand-in for ``BaseRenderer.resolve_chat_params`` on test doubles.
+
+    Mirrors upstream's no-startup-config branch: request params are kept and
+    the caller's template kwargs / MM processor kwargs become the defaults.
+    """
+    return chat_params.with_defaults(
+        template_kwargs,
+        default_mm_processor_kwargs=mm_processor_kwargs,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_resolve_chat_params_on_mock_renderers():
+    """Give ``MagicMock`` renderers a real ``resolve_chat_params``.
+
+    Upstream moved the startup chat-template defaults off the serving classes
+    and into ``BaseRenderer.resolve_chat_params``, which
+    ``OmniOpenAIServingChat._preprocess_chat`` now calls. Tests that drive the
+    real ``_preprocess_chat`` with a mocked renderer must therefore supply that
+    method; install it on such doubles only (real renderers and explicit stubs
+    are left untouched).
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    original = OmniOpenAIServingChat._preprocess_chat
+
+    async def _preprocess_chat(self, *args, **kwargs):
+        renderer = kwargs.get("renderer")
+        if renderer is None:
+            renderer = getattr(self, "renderer", None)
+        if renderer is not None and isinstance(getattr(renderer, "resolve_chat_params", None), Mock):
+            renderer.resolve_chat_params = _resolve_chat_params
+        return await original(self, *args, **kwargs)
+
+    OmniOpenAIServingChat._preprocess_chat = _preprocess_chat
+    try:
+        yield
+    finally:
+        OmniOpenAIServingChat._preprocess_chat = original

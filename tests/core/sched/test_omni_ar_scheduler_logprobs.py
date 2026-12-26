@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.engine import FinishReason
-from vllm.v1.outputs import LogprobsLists
+from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, _slice_sampled_logprobs
@@ -141,6 +141,7 @@ def _make_scheduler_stub(requests: list[_Request]) -> SimpleNamespace:
     # generic logprob-behavior tests.
     scheduler = SimpleNamespace(
         _talker_kstep_armed=lambda: False,
+        collect_stats=False,
         perf_metrics=None,
         connector=None,
         aux_output_connector=None,
@@ -328,6 +329,50 @@ def test_invalid_sampling_finishes_only_the_affected_scheduler_request(failure, 
     assert output_by_id["good"].multimodal_output == {"audio": "good"}
     if num_logprobs is not None:
         np.testing.assert_array_equal(output_by_id["good"].new_logprobs.logprob_token_ids[:, 0], [8])
+
+
+@pytest.mark.parametrize(("role", "stage_id"), [("receiver", 1), ("sender", 0), (None, 1)])
+@pytest.mark.parametrize("kind", ["prompt", "fixed", "sampled"])
+def test_async_producer_emits_only_rows_with_logprobs_when_stats_disabled(
+    kind: str, role: str | None, stage_id: int
+) -> None:
+    scored, plain = _Request("scored"), _Request("plain")
+    scored.sampling_params.num_logprobs = 1 if kind == "sampled" else None
+    plain.sampling_params.num_logprobs = None
+    scheduler = _make_scheduler_stub([scored, plain])
+    config = scheduler.vllm_config.model_config
+    config.async_chunk = True
+    config.final_output = False
+    config.stage_id = stage_id
+    config.stage_connector_config = {"extra": {"role": role}} if role else {}
+    config.custom_process_next_stage_input_func = "pipeline.send_chunk"
+    _bind_request_lifecycle(scheduler, update_request=lambda req, tokens: (tokens, False))
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={"scored": 3, "plain": 1},
+        scheduled_spec_decode_tokens={},
+        num_invalid_spec_tokens=0,
+    )
+    scores = torch.tensor([[-0.5, -1.5], [-0.2, -2.2]])
+    prompt = LogprobsTensors(torch.tensor([[1, 2], [2, 3]]), scores, torch.tensor([1, 1]))
+    runner_output = OmniModelRunnerOutput(
+        req_ids=["scored", "plain"],
+        sampled_token_ids=[[7], [8]],
+        prompt_logprobs_dict={"scored": prompt} if kind == "prompt" else {},
+        prompt_token_id_logprobs_dict={"scored": scores} if kind == "fixed" else {},
+        logprobs=_logprobs([[7], [8]], [[-0.7], [-0.8]]) if kind == "sampled" else None,
+    )
+
+    outputs = OmniARScheduler.update_from_output(scheduler, scheduler_output, runner_output)
+    (output,) = outputs[0].outputs
+    assert output.request_id == "scored"
+    assert output.new_token_ids == [7]
+    assert plain.output_token_ids == [8]
+    if kind == "prompt":
+        assert output.new_prompt_logprobs_tensors is prompt
+    elif kind == "fixed":
+        torch.testing.assert_close(output.prompt_token_id_logprobs, scores)
+    else:
+        np.testing.assert_allclose(output.new_logprobs.logprobs, [[-0.7]])
 
 
 @pytest.mark.parametrize("scored", [False, True])

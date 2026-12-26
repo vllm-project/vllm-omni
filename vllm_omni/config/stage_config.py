@@ -46,6 +46,7 @@ _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
+    "duplex_verifier_method",
     "supports_resumable_speech",
     "supports_live_sessions",
 )
@@ -500,6 +501,7 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     # Sampling keys this stage's V2 runner does not
     # support. Checked against ``default_sampling_params`` at deploy-merge time
@@ -1953,6 +1955,8 @@ def _build_engine_args(
         )
     )
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    if deploy.session_mode == "duplex" and ps.duplex_verifier_method:
+        engine_args["duplex_verifier_method"] = ps.duplex_verifier_method
     engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if ps.omni_kv_config:
         engine_args["omni_kv_config"] = dict(ps.omni_kv_config)
@@ -2213,6 +2217,10 @@ def merge_pipeline_deploy(
                 yaml_extras=extras,
             )
         )
+    if pipeline.model_type == "minimax_h3_disaggregated_decode":
+        from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
+
+        distribute_legacy_component_offload(result, cli_overrides or {})
     return result
 
 

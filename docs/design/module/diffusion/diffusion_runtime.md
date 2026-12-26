@@ -428,6 +428,28 @@ This split keeps infrastructure out of model pipelines. A pipeline receives a
 request batch or step state and performs model work; it should not inspect
 engine queues or change scheduler state.
 
+### Local transformer binding trials
+
+`TransformerForwardBinding` is an internal helper for a quiescent, eager
+pipeline with one directly registered `transformer`. A single coordinator
+owns the binding for the model runner's lifetime. It must exclude requests
+and other writers and supply a trusted mapping from approved artifact digests
+to already resolved Python functions. The helper checks membership, function
+identity and signature. It does not read files, authenticate artifacts, run
+candidate code during preflight or expose a loading endpoint.
+
+An apply changes only the instance's `forward` lookup. Calling the module
+normally still runs PyTorch hooks. A trial that raises does not undo itself:
+undo the exact last plan to recover the previous binding, or explicitly
+restore class lookup to return to startup. Both operations recheck the
+currently reachable module and method. On drift, keep the worker isolated;
+a successful write alone does not prove correct execution.
+
+This scope excludes aliases, custom dispatch, compiled layouts, Omni hook
+wrappers, cache and offload policies, and graph-backed dispatch. A retained
+denoise step must go through its graph owner, not a second writer. No
+serving behavior or default is changed.
+
 ## Lifecycle and cleanup
 
 ### Startup
@@ -443,6 +465,13 @@ workers before returning. This keeps deferred device work from carrying over
 to the first real request. If all warmups are skipped, no synchronization RPC
 is needed. If warmup or synchronization fails, the engine closes and propagates
 the error.
+
+### Verifying reuse of a warmed entry
+
+Take `replay_snapshot(kwargs, variant=...)` before and after an isolated
+request, then pass the two snapshots to `evaluate_graph_replay_window(before,
+after)`. Snapshots are process-local and must not be serialized or compared
+across processes.
 
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy

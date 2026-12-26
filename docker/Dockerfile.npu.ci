@@ -1,5 +1,5 @@
 ARG VLLM_ASCEND_IMAGE=quay.nju.edu.cn/atlas-ci/vllm-ascend
-ARG VLLM_ASCEND_VERSION=v0.35.0
+ARG VLLM_ASCEND_VERSION=v0.36.0rc0
 ARG VLLM_ASCEND_DEVICE_SUFFIX=
 FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX} AS deps
 
@@ -7,10 +7,6 @@ ENV VLLM_OMNI_TARGET_DEVICE=npu
 ARG APP_DIR=/vllm-workspace/vllm-omni
 ARG NPU_CI_PYPI_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple
 WORKDIR ${APP_DIR}
-
-# Record the vLLM version supplied by this device's base image before pip runs.
-RUN python3 -c 'from importlib.metadata import version; print(version("vllm"))' \
-    > /tmp/npu-ci-base-vllm-version
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -29,6 +25,9 @@ RUN apt-get update && \
 
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.
 ENV LD_PRELOAD=libjemalloc.so.2
+
+COPY docker/install_npu_vllm.sh docker/
+RUN PIP_INDEX_URL="${NPU_CI_PYPI_INDEX_URL}" bash docker/install_npu_vllm.sh
 
 COPY requirements/npu-test.txt requirements/
 
@@ -68,26 +67,17 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     VLLM_OMNI_VERSION_OVERRIDE=0.0.0+npu \
       python3 -m pip install -v -e . --no-deps --no-build-isolation
 
-# Fail the image build if dependency resolution replaced the base vLLM version.
-RUN python3 - <<'PY'
-from importlib.metadata import version
-from pathlib import Path
-
-record = Path("/tmp/npu-ci-base-vllm-version")
-expected = record.read_text().strip()
-actual = version("vllm")
-if actual != expected:
-    raise SystemExit(f"NPU CI expected base vLLM {expected}, found {actual} after dependency installation")
-print(f"Verified NPU CI vLLM version: {actual}")
-record.unlink()
-PY
-
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
-COPY --link . .
 
+ARG NPU_EXPECTED_VLLM_VERSION=0.36.0
+RUN --mount=type=bind,source=docker/check_npu_vllm.py,target=/tmp/check_npu_vllm.py \
+    --mount=type=bind,source=vllm_omni/diffusion/diffusion_kv/initialization.py,target=vllm_omni/diffusion/diffusion_kv/initialization.py \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /tmp/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
+
+COPY --link . .
 ENTRYPOINT []

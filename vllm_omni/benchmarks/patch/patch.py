@@ -103,6 +103,14 @@ from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VideoMMESampleRequest,
     resolve_videomme_local_root,
 )
+from vllm_omni.benchmarks.duplex.full_duplex_bench_serving import (
+    FullDuplexBenchSampleRequest,
+    annotate_full_duplex_bench_result,
+    attach_full_duplex_bench,
+    finalize_full_duplex_bench,
+    get_full_duplex_bench_samples,
+    prepare_full_duplex_bench_sample,
+)
 from vllm_omni.benchmarks.duplex.long_video_serving import (
     attach_long_video,
     finalize_long_video,
@@ -875,6 +883,8 @@ def get_samples(args, tokenizer, **kwargs):
         "sound-effect",
     )
     is_omniinteract = args.dataset_name == "omniinteract"
+    if args.dataset_name == "full-duplex-bench":
+        return get_full_duplex_bench_samples(args)
     if args.dataset_name == "omni-duplex-eval":
         return get_duplex_eval_samples(args)
     if args.dataset_name == "c3":
@@ -3974,14 +3984,19 @@ async def _async_request_duplex_eval(
     output.prompt_len = request.prompt_len
     output.start_time = time.perf_counter()
     output.tpot_measured = False
+    benchmark_name = "Duplex dataset"
     try:
         sample = getattr(request, "duplex_eval_sample", None)
-        if not isinstance(sample, OmniDuplexEvalSampleRequest) or sample.sample is None:
-            raise ValueError("Omni-DuplexEval requires a dataset sample")
+        if not isinstance(sample, OmniDuplexEvalSampleRequest | FullDuplexBenchSampleRequest) or sample.sample is None:
+            raise ValueError("Duplex dataset replay requires a dataset sample")
+        benchmark_name = "Full-Duplex-Bench" if isinstance(sample, FullDuplexBenchSampleRequest) else "Omni-DuplexEval"
         # The benchmark's concurrency slot bounds live decoded inputs. Keep
         # preparation off the event loop and outside this session's latency;
         # throughput still includes any client preparation stalls.
-        prepared = await asyncio.to_thread(prepare_duplex_eval_sample, sample)
+        if isinstance(sample, FullDuplexBenchSampleRequest):
+            prepared = await asyncio.to_thread(prepare_full_duplex_bench_sample, sample)
+        else:
+            prepared = await asyncio.to_thread(prepare_duplex_eval_sample, sample)
         headers = _get_headers()
         _update_headers_common(headers, request)
         result = None
@@ -4003,6 +4018,7 @@ async def _async_request_duplex_eval(
                         prepared=prepared,
                         admission=admission,
                         defer_artifacts=True,
+                        request_deadline=time.monotonic() + deadline,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,
@@ -4024,7 +4040,8 @@ async def _async_request_duplex_eval(
                     raise
                 output.duplex_retries += 1
                 logger.warning(
-                    "Omni-DuplexEval sample %s %s; retrying (%d/%d)",
+                    "%s sample %s %s; retrying (%d/%d)",
+                    benchmark_name,
                     sample.sample.id,
                     "timed out on an inner wait before the per-request timeout"
                     if inner_timeout
@@ -4037,7 +4054,8 @@ async def _async_request_duplex_eval(
             if retryable is not None and attempt + 1 < _DUPLEX_EVAL_ATTEMPTS:
                 output.duplex_retries += 1
                 logger.warning(
-                    "Omni-DuplexEval sample %s stalled at the transport level (%s); retrying (%d/%d)",
+                    "%s sample %s stalled at the transport level (%s); retrying (%d/%d)",
+                    benchmark_name,
                     sample.sample.id,
                     retryable,
                     attempt + 1,
@@ -4046,9 +4064,11 @@ async def _async_request_duplex_eval(
                 continue
             break
         if result is None:  # pragma: no cover - the loop either returns or raises
-            raise RuntimeError("Omni-DuplexEval produced no session result")
+            raise RuntimeError("Duplex dataset replay produced no session result")
         # Next to ``*.meta.json`` so CI can tell a retried sample from a clean one.
         result.metadata["retry_count"] = output.duplex_retries
+        if isinstance(sample, FullDuplexBenchSampleRequest):
+            annotate_full_duplex_bench_result(sample, result)
         output.generated_text = " ".join(str(row["sentence"]) for row in result.timed_sentences)
         output.output_tokens = result.output_tokens
         output.audio_frames = result.audio_bytes // 2
@@ -4076,7 +4096,7 @@ async def _async_request_duplex_eval(
         # its advisory timeouts (a stalled close or ack) in metadata only.
         output.error = (result.error or (_duplex_stall_reason(result) or "")) if not output.success else ""
         if output.error:
-            logger.error("Omni-DuplexEval sample %s failed: %s", sample.sample.id, output.error)
+            logger.error("%s sample %s failed: %s", benchmark_name, sample.sample.id, output.error)
         # Readiness/warmups run the identical session but retain no judge files.
         if request.request_id is not None:
             setattr(output, "duplex_eval_result", result)
@@ -4084,10 +4104,10 @@ async def _async_request_duplex_eval(
         if exc.code in _DUPLEX_BACKEND_UNAVAILABLE_CODES:
             output.duplex_fatal_error_code = exc.code
         output.error = f"{exc.code}: {exc}"
-        logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+        logger.error("%s Realtime request failed: %s", benchmark_name, output.error)
     except Exception:
         output.error = traceback.format_exc()
-        logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
+        logger.error("%s %s request failed: %s", benchmark_name, backend, output.error)
     if not output.success and admission.units_expected and output.duplex_session_metrics is None:
         from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
 
@@ -4910,6 +4930,7 @@ async def benchmark(
     _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
     _attach_sovbench_to_request_func_input(input_requests[0], test_input)
     attach_duplex_eval(input_requests[0], test_input)
+    attach_full_duplex_bench(input_requests[0], test_input)
     attach_c3_sample(input_requests[0], test_input)
     test_input = bind_realtime_video(input_requests[0], test_input)
     attach_long_video(input_requests[0], test_input)
@@ -5126,6 +5147,7 @@ async def benchmark(
                 _attach_omniinteract_to_request_func_input(request, request_func_input)
                 _attach_sovbench_to_request_func_input(request, request_func_input)
                 attach_duplex_eval(request, request_func_input)
+                attach_full_duplex_bench(request, request_func_input)
                 attach_c3_sample(request, request_func_input)
                 request_func_input = bind_realtime_video(request, request_func_input)
                 attach_long_video(request, request_func_input)
@@ -5196,6 +5218,9 @@ async def benchmark(
                 duplex_eval_summary["duplex_retried_samples"],
                 duplex_eval_summary["duplex_retry_count"],
             )
+    full_duplex_bench_summary = await asyncio.to_thread(finalize_full_duplex_bench, input_requests, outputs)
+    if full_duplex_bench_summary is not None:
+        full_duplex_bench_summary.update(_duplex_retry_tally(outputs))
     omniinteract_summary = _finalize_omniinteract_batch(input_requests, outputs)
     omniinteract_evaluation = await _evaluate_omniinteract_batch(input_requests, outputs)
     if omniinteract_summary is not None and omniinteract_evaluation is not None:
@@ -5405,6 +5430,8 @@ async def benchmark(
         if (accuracy := duplex_eval_summary.get("accuracy")) is not None:
             print("\nOmni-DuplexEval accuracy:")
             print(json.dumps(accuracy, indent=2))
+    if full_duplex_bench_summary is not None:
+        result["full_duplex_bench"] = full_duplex_bench_summary
     if c3_summary is not None:
         result["c3"] = c3_summary
         result.update(extract_flat_c3_result_fields(c3_summary))
