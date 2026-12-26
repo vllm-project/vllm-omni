@@ -766,6 +766,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py
     - vllm_omni/diffusion/quantization/
     - vllm_omni/diffusion/models/cosmos3/mixed_precision/
+    - vllm_omni/quantization/
 
   diffusion_sparse_models: &diffusion_sparse_models
     - *sparse_fa4
