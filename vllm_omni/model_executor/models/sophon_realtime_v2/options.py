@@ -65,8 +65,9 @@ class SophonV2Options:
     # Silence after which the turn is taken whatever the model says
     fallback: float = 2.0
     # After an utterance of 6 s or more the first sound waits this long: a user who goes on (a question in several
-    # sentences) withdraws the reply unheard. A session's engine option long_hold overrides it.
-    long_hold: float = 0.5
+    # sentences) withdraws the reply unheard. Off by default: the released package waits 0.5 s, which made the first
+    # sound 0.46 s later and no answer better on 200 BBA questions. A session's engine option long_hold overrides it.
+    long_hold: float = 0.0
     # The user's voice over a playing reply needed to stop it
     barge_ms: float = 450.0
     # The user going on within this long after the turn was taken merges the reply back into the utterance

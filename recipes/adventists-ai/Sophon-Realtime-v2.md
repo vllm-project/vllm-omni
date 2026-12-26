@@ -98,9 +98,10 @@ per-session engine options in `extra_body.engine`:
 The server's own defaults are those of the released Sophon-Realtime v2 package: the turn question is asked in
 Chinese (`turn_question_language: zh`, which the 27B answers more decisively whatever the conversation's language),
 the turn is taken at P(finished) 0.7, 0.6, 0.5, 0.35, 0.25, 0.15 after 0.2, 0.35, 0.5, 0.8, 1.3, 2.0 s of silence
-(`turn_thresholds`, `turn_checks`) or after 2.0 s whatever the model says (`fallback`), and after an utterance of
-6 s or more the first sound waits 0.5 s (`long_hold`). A deployment changes them in its deploy config, under
-`duplex_session.model_custom_options`:
+(`turn_thresholds`, `turn_checks`) or after 2.0 s whatever the model says (`fallback`). The package also holds the
+first sound for 0.5 s after an utterance of 6 s or more (`long_hold`); here that is off by default, since it made the
+first sound 0.46 s later and no answer better on 200 Big Bench Audio questions. A deployment changes them in its
+deploy config, under `duplex_session.model_custom_options`:
 
 ```yaml
 duplex_session:
@@ -108,7 +109,7 @@ duplex_session:
     turn_question_language: auto   # follow the conversation's language
     turn_thresholds: [0.8, 0.7, 0.55, 0.4, 0.3, 0.2]
     fallback: 1.4
-    long_hold: 0.0
+    long_hold: 0.5                 # as the released package
     tool_thinking: true            # a tool round thinks before it calls
 ```
 
