@@ -301,7 +301,7 @@ omni = Omni(
 )
 ```
 
-- Pass `path` (transformer only) or `components` for any subset of `transformer`, `video_vae`, `audio_vae`. Overriding `transformer` requires transformer `quantization_config=None`; offline `video_vae` excludes online `video_vae` MXFP8 and replacement decoders. `execution_mode` defaults to `native_auto` (`native_mx` on A5 via `vllm_omni/quantization/npu_mx.py`); set `execution_mode="dequantize"` explicitly on CPU without `torch_npu`.
+- Pass `path` (transformer only) or `components` for any subset of `transformer`, `video_vae`, `audio_vae`. Overriding `transformer` requires transformer `quantization_config=None`; offline `video_vae` excludes online `video_vae` MXFP8 and replacement decoders. `execution_mode` defaults to `native_auto` (`native_mx` on A5 via `vllm_omni/quantization/npu_mx.py`, `native_int` on A3; MX deliveries on A3 require explicit `execution_mode="dequantize"` because `native_auto` never converts MX weights to INT); set `execution_mode="dequantize"` explicitly on CPU without `torch_npu`.
 - Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
 - Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale); unlike preprocessed FP8 checkpoints above, `native_mx` stages in BF16 and encodes once into MX groups of 32 at load time.
 - Offline VAEs build from original modeling code on CPU before native replacement and resident transfer/staging, require both encoder and decoder enabled, and are rejected by split `vae_decode`.

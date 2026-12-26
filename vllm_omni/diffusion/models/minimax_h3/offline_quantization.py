@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import NamedTuple
@@ -14,7 +14,7 @@ import torch
 from safetensors import safe_open
 from vllm.logger import init_logger
 
-from vllm_omni.quantization.npu_mx import require_native_mx_device
+from vllm_omni.quantization.npu_mx import require_native_int_device, require_native_mx_device, resolve_npu_quant_family
 
 logger = init_logger(__name__)
 
@@ -23,6 +23,10 @@ MX4_DUAL_SCHEME = "W4A4_MXFP4_DUALSCALE"
 MX4_SINGLE_SCHEME = "W4A4_MXFP4"
 MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME})
 MX_SCHEMES = frozenset({*MX4_SCHEMES, MX8_SCHEME})
+INT8_SCHEME = "W8A8_DYNAMIC"
+INT4_SCHEME = "W4A4_DYNAMIC"
+INT_SCHEMES = frozenset({INT4_SCHEME, INT8_SCHEME})
+_SUPPORTED_SCHEMES = frozenset({"FLOAT", *MX_SCHEMES, *INT_SCHEMES})
 _FLOAT_DTYPES = {"F16", "BF16", "F32", "F64"}
 _RECONSTRUCT_ROW_CHUNK = 4096
 
@@ -34,6 +38,21 @@ def unpack_fp4(weight: torch.Tensor) -> torch.Tensor:
     codes = torch.stack((weight & 15, weight >> 4), dim=-1).flatten(-2).long()
     values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=weight.device)
     return values[codes & 7] * torch.where(codes & 8 != 0, -1.0, 1.0)
+
+
+def unpack_int4(packed: torch.Tensor) -> torch.Tensor:
+    """Decode signed two's-complement INT4 int32 words (8 nibbles/word, low nibble first)."""
+    if packed.dtype != torch.int32 or packed.ndim != 2:
+        raise ValueError("INT4 packed checkpoint must be an int32 matrix")
+    rows, words = packed.shape
+    out = torch.empty((rows, words * 8), dtype=torch.int8, device=packed.device)
+    step = max(1, (8 * 1024 * 1024) // max(1, words * 32))
+    for start in range(0, rows, step):
+        blk, dst = packed[start : start + step], out[start : start + step]
+        for i in range(8):
+            c = ((blk >> (4 * i)) & 15).to(torch.int8)
+            dst[:, i::8] = torch.where(c >= 8, c - 16, c)
+    return out
 
 
 def reconstruct_mx_weight(
@@ -113,30 +132,38 @@ class OfflineComponentCheckpoint:
         if index is not None and (missing := sorted(index.keys() - self.tensors.keys())):
             raise ValueError(f"missing indexed offline tensors: {missing[:5]}")
         schemes: set[str] = set()
+        expected_dtypes = {MX8_SCHEME: {"F8_E4M3"}, INT8_SCHEME: {"I8"}, INT4_SCHEME: {"I8", "I32"}}
+        expected_dtypes |= dict.fromkeys(MX4_SCHEMES, {"U8"})
         for name, spec in self.tensors.items():
             scheme = self.description.get(name, "FLOAT")
-            if scheme not in {"FLOAT", *MX_SCHEMES}:
-                raise ValueError(f"unsupported offline MX scheme {scheme!r} for {name}")
+            if scheme not in _SUPPORTED_SCHEMES:
+                raise ValueError(f"unsupported offline scheme {scheme!r} for {name}; static W8A8 is not dynamic W8A8")
             kind = name.rpartition(".")[2]
             if scheme == "FLOAT":
                 if kind in {"weight", "bias"} and spec.dtype not in _FLOAT_DTYPES:
                     raise ValueError(f"{name}: FLOAT {kind} requires floating-point dtype, got {spec}")
                 continue
-            if kind in {"weight_scale", "weight_dual_scale"}:
+            if kind in {"weight_scale", "weight_dual_scale"} or (kind == "weight_offset" and scheme in INT_SCHEMES):
                 weight_name = name[: -len(kind)] + "weight"
                 if weight_name not in self.tensors or self.description.get(weight_name) != scheme:
                     raise ValueError(f"{name}: {scheme} scale requires matching {weight_name}")
                 continue
             if kind == "bias" and spec.dtype in _FLOAT_DTYPES:
                 continue
-            expected_dtype = "F8_E4M3" if scheme == MX8_SCHEME else "U8"
-            if kind != "weight" or spec.dtype != expected_dtype or len(spec.shape) != 2:
-                raise ValueError(f"{name}: {scheme} requires {expected_dtype} matrix, got {spec}")
+            if kind != "weight" or spec.dtype not in expected_dtypes[scheme] or len(spec.shape) != 2:
+                raise ValueError(f"{name}: {scheme} requires {sorted(expected_dtypes[scheme])} matrix, got {spec}")
             n, packed_k = spec.shape
-            groups = (packed_k * (2 if scheme in MX4_SCHEMES else 1) + 31) // 32
             prefix = name.removesuffix("weight")
             sk, dk = prefix + "weight_scale", prefix + "weight_dual_scale"
             scale = self.tensors.get(sk)
+            if scheme in INT_SCHEMES:
+                if scale is None or scale.dtype != "F32" or scale.shape not in {(n,), (n, 1)}:
+                    raise ValueError(f"{name}: missing or invalid integer weight_scale")
+                if self.description.get(sk) != scheme:
+                    raise ValueError(f"{name}: weight_scale scheme mismatch")
+                schemes.add(scheme)
+                continue
+            groups = (packed_k * (2 if scheme in MX4_SCHEMES else 1) + 31) // 32
             if scale is None or scale.dtype != "U8" or scale.shape != (n, groups) or self.description.get(sk) != scheme:
                 raise ValueError(f"{name}: missing or invalid weight_scale")
             if scheme == MX4_DUAL_SCHEME and dk not in self.tensors:
@@ -148,36 +175,96 @@ class OfflineComponentCheckpoint:
             ):
                 raise ValueError(f"{name}: invalid or disallowed weight_dual_scale")
             schemes.add(scheme)
+        for name, spec in self.tensors.items():
+            module, _, kind = name.rpartition(".")
+            if self.description.get(module + ".weight") not in INT_SCHEMES:
+                continue
+            if kind in {"input_scale", "input_offset", "quant_bias", "deq_scale", "weight_dual_scale"}:
+                raise ValueError(f"{name}: static/grouped integer corrections are unsupported")
+            if self._is_int_offset(name):
+                wspec = self.tensors.get(module + ".weight")
+                if wspec is None or spec.dtype != "F32" or spec.shape not in {(wspec.shape[0],), (wspec.shape[0], 1)}:
+                    raise ValueError(f"{name}: invalid integer weight_offset")
         if not schemes:
             raise ValueError(f"offline checkpoint contains no quantized weights: {self.path}")
         self.schemes = frozenset(schemes)
         if self.single_scale_mx4:
             logger.warning("%s: FP4 weights lack weight_dual_scale; reconstructing single-scale MXFP4", self.path)
 
+    def _is_int_offset(self, name: str) -> bool:
+        module, dot, kind = name.rpartition(".")
+        return bool(dot) and kind == "weight_offset" and self.description.get(f"{module}.weight") in INT_SCHEMES
+
+    def _decode_int_weight(
+        self, name: str, scheme: str, read: Callable[[str], torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prefix = name.removesuffix("weight")
+        weight, scale = read(name), read(prefix + "weight_scale")
+        if not torch.isfinite(scale).all() or torch.any(scale <= 0):
+            raise ValueError(f"{name}: integer scale must be finite and positive")
+        offset = prefix + "weight_offset"
+        if offset in self.tensors and torch.any(read(offset) != 0):
+            raise ValueError(f"{offset}: asymmetric integer weights are unsupported")
+        if scheme == INT4_SCHEME:
+            weight = unpack_int4(weight) if weight.dtype == torch.int32 else weight
+            if torch.any(weight < -8) or torch.any(weight > 7):
+                raise ValueError(f"{name}: INT4 signed codes must be in [-8, 7]")
+        return weight, scale
+
+    def integer_weight(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read exact signed integer codes and FP32 scales without requantizing."""
+        scheme = self.description.get(name)
+        if scheme not in INT_SCHEMES or not name.endswith(".weight"):
+            raise ValueError(f"not an integer checkpoint weight: {name}")
+
+        def read(key: str) -> torch.Tensor:
+            with safe_open(str(self.tensors[key].file), framework="pt", device="cpu") as reader:
+                return reader.get_tensor(key)
+
+        return self._decode_int_weight(name, scheme, read)
+
     @property
     def diffusers_weights(self) -> bool:
         return any(name.startswith("transformer_blocks.") for name in self.tensors)
 
-    def iter_weights(self) -> Iterator[tuple[str, torch.Tensor]]:
-        """Stream tensors and reconstruct MX weights at load time."""
+    def iter_weights(
+        self, *, dequantize: bool | None = None, skip_int: bool = False
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Stream tensors, preserving exact integer codes/scales when native_int."""
+        reconstruct = self.execution_mode != "native_int" if dequantize is None else dequantize
         with ExitStack() as stack:
             readers = {
                 file: stack.enter_context(safe_open(str(file), framework="pt", device="cpu"))
                 for file in {spec.file for spec in self.tensors.values()}
             }
+            read = lambda key: readers[self.tensors[key].file].get_tensor(key)  # noqa: E731
             for name, spec in self.tensors.items():
+                if self._is_int_offset(name):
+                    continue
                 kind = name.rpartition(".")[2]
                 scheme = "FLOAT" if kind == "bias" else self.description.get(name, "FLOAT")
-                if scheme != "FLOAT" and kind != "weight":
+                if skip_int and scheme in INT_SCHEMES:
                     continue
-                weight = readers[spec.file].get_tensor(name)
-                if scheme != "FLOAT":
-                    prefix = name.removesuffix("weight")
-                    scale = readers[self.tensors[prefix + "weight_scale"].file].get_tensor(prefix + "weight_scale")
-                    dk = prefix + "weight_dual_scale"
-                    has_dual = scheme == MX4_DUAL_SCHEME and dk in self.tensors
-                    dual = readers[self.tensors[dk].file].get_tensor(dk) if has_dual else None
-                    weight = reconstruct_mx_weight(weight, scale, dual)
+                if scheme != "FLOAT" and kind != "weight":
+                    if not reconstruct and scheme in INT_SCHEMES and kind == "weight_scale":
+                        scale = read(name)
+                        if not torch.isfinite(scale).all() or torch.any(scale <= 0):
+                            raise ValueError(f"{name}: integer scale must be finite and positive")
+                        yield name, scale
+                    continue
+                if scheme in INT_SCHEMES:
+                    weight, scale = self._decode_int_weight(name, scheme, read)
+                    if reconstruct:
+                        weight = weight.float() * scale.reshape(-1, 1)
+                else:
+                    weight = read(name)
+                    if reconstruct and scheme != "FLOAT":
+                        prefix = name.removesuffix("weight")
+                        dk = prefix + "weight_dual_scale"
+                        dual = read(dk) if scheme == MX4_DUAL_SCHEME and dk in self.tensors else None
+                        weight = reconstruct_mx_weight(weight, read(prefix + "weight_scale"), dual)
+                    elif not reconstruct and scheme != "FLOAT":
+                        raise ValueError("native MX loading requires load-time reconstruction")
                 if weight.is_floating_point() and not torch.isfinite(weight).all():
                     raise ValueError(f"{name}: weight must be finite")
                 yield name, weight
@@ -187,11 +274,13 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
     """Resolve the supplied delivery root or explicit component paths."""
     if config is None:
         return {}
+    if not isinstance(config, Mapping):
+        raise ValueError("offline_quantization must be a mapping")
     if unknown := set(config) - {"path", "components", "execution_mode"}:
         raise ValueError(f"unknown offline_quantization options: {sorted(unknown)}")
     mode = config.get("execution_mode", "native_auto")
-    if mode not in {"native_auto", "dequantize", "native_mx"}:
-        raise ValueError("offline execution_mode must be native_auto, native_mx, or dequantize")
+    if mode not in {"native_auto", "dequantize", "native_mx", "native_int"}:
+        raise ValueError("offline execution_mode must be native_auto, native_mx, native_int, or dequantize")
     if "path" in config and "components" in config:
         raise ValueError("specify offline path or components, not both")
     paths = {"transformer": config["path"]} if "path" in config else config.get("components")
@@ -201,17 +290,35 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     if not all(isinstance(p, (str, Path)) and str(p).strip() for p in paths.values()):
         raise ValueError("offline component paths must be non-empty")
-    if mode != "dequantize":
+    if mode == "native_mx":
         require_native_mx_device()
-        mode = "native_mx"
-    return {k: OfflineComponentCheckpoint(p, str(mode)) for k, p in paths.items() if isinstance(p, (str, Path))}
+    elif mode == "native_int":
+        require_native_int_device()
+    elif mode == "native_auto":
+        mode = f"native_{resolve_npu_quant_family()}"
+    checkpoints = {k: OfflineComponentCheckpoint(p, str(mode)) for k, p in paths.items() if isinstance(p, (str, Path))}
+    if mode != "dequantize":
+        expected = MX_SCHEMES if mode == "native_mx" else INT_SCHEMES
+        if any(not cp.schemes <= expected for cp in checkpoints.values()):
+            label = "MXFP8/MXFP4" if mode == "native_mx" else "dynamic INT4/INT8"
+            raise ValueError(f"{mode} requires {label} component checkpoints; format conversion is never implicit")
+    return checkpoints
 
 
 def load_offline_vae_weights(model: torch.nn.Module, checkpoint: OfflineComponentCheckpoint) -> None:
     """Replace VAE state before inference patches (supports bias aliases & legacy weight_norm)."""
     state = model.state_dict(keep_vars=True)
     loaded: set[str] = set()
-    stream = checkpoint.iter_weights()
+    is_int = checkpoint.execution_mode == "native_int"
+    if is_int:
+        for name, spec in checkpoint.tensors.items():
+            if name.endswith(".weight") and checkpoint.description.get(name) in INT_SCHEMES:
+                shape = (spec.shape[0], spec.shape[1] * (8 if spec.dtype == "I32" else 1))
+                target = state.get(name)
+                if target is None or target.shape != shape or not target.is_floating_point():
+                    raise ValueError(f"offline VAE tensor does not match original architecture: {name}")
+                loaded.add(name)
+    stream = checkpoint.iter_weights(skip_int=True) if is_int else checkpoint.iter_weights()
     try:
         with torch.no_grad():
             for name, weight in stream:

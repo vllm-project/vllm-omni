@@ -56,6 +56,14 @@ class OmniWorkerMixin:
 
         load_omni_general_plugins()
 
+    def compile_or_warm_up_model(self):
+        result = super().compile_or_warm_up_model()  # type: ignore[misc]
+        runner = getattr(self, "model_runner", None)
+        release = getattr(getattr(runner, "model", None), "release_idle_weights", None)
+        if callable(release):
+            release()
+        return result
+
     def initialize_from_config(self, kv_cache_config) -> None:
         # The concrete GPU/NPU/XPU worker supplies this method through the MRO.
         super().initialize_from_config(kv_cache_config)  # type: ignore[misc]

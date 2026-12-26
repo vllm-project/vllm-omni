@@ -91,12 +91,16 @@ _FINAL_CLOSE_TIMEOUT_S = 20.0
 _ADMISSION_RETRY_WINDOW_S = 120.0
 # Optional session.stats fetch: the deadline covers the send as well as the reply.
 _SESSION_STATS_TIMEOUT_S = 5.0
+# After the first snapshot confirms queued audio, allow accepted input to finish
+# behind playback. A silent stats endpoint gets only the ordinary first read.
+_QUEUED_AUDIO_STATS_TIMEOUT_S = 45.0
 # How long a cancelled close may take to unwind before the transport goes down.
 _FORCE_CLOSE_GRACE_S = 5.0
 # Bound the commit write: it rides the session socket like the close, so a
 # server that stopped reading must not hold the sample open until the
 # benchmark's per-request timeout — the padding then still starts.
 _FINAL_COMMIT_TIMEOUT_S = 20.0
+_RECEIPT_STALL_S = 2.0
 # Slack over the clip's own duration when bounding the input: paced realtime
 # streaming and the encode of every frame must fit; anything longer is a
 # stalled write on the session socket.
@@ -838,21 +842,105 @@ def _drain_timeout_s(prepared_duration: float) -> float:
     return max(20.0, prepared_duration + _DRAIN_SLACK_S)
 
 
-async def _pad_silence_until_stopped(client, period_ms: int, stop: asyncio.Event) -> None:
-    """Keep appending silence so the server keeps stepping while the reply drains.
+def _has_pending_audio(stats: dict) -> bool:
+    turns = stats.get("turns")
+    if not isinstance(turns, list):
+        return False
+    for turn in turns:
+        if not isinstance(turn, dict) or turn.get("status") != "done" or turn.get("final") is not False:
+            continue
+        ids = turn.get("response_ids")
+        if not isinstance(ids, list) or not any(isinstance(i, str) and i for i in ids):
+            continue
+        chunks = turn.get("chunks", [])
+        if not isinstance(chunks, list) or (chunks and not any(isinstance(chunk, dict) for chunk in chunks)):
+            continue
+        if not any(isinstance(chunk, dict) and chunk.get("truncated") for chunk in chunks):
+            return True
+    return False
 
-    The step loop is driven by the frames the client appends, which stop at EOF.
-    The append goes through the client's own ``append_silence`` — the same event
-    shape streaming sends. The server acknowledges every padded unit with a
-    ``response.listen``; the drain deliberately counts only ``_DRAIN_ACTIVITY``
-    so those acknowledgements do not reset the quiet window (see
-    ``_DRAIN_ACTIVITY``). If drains start ending at ``_drain_timeout_s`` after
-    this padding, check what a padded unit produces server-side first.
-    """
+
+async def _collect_turn_stats(
+    client, request_ids: set[str], *, wait_for_work: bool, request_deadline: float | None = None
+) -> dict | None:
+    """Keep the last available snapshot if queued audio outlives the stats budget."""
+    deadline = time.monotonic() + (_QUEUED_AUDIO_STATS_TIMEOUT_S if wait_for_work else _SESSION_STATS_TIMEOUT_S)
+    if request_deadline is not None:
+        # Reserve the close handshake, cancellation join and forced transport close.
+        deadline = min(deadline, request_deadline - _FINAL_CLOSE_TIMEOUT_S - 3 * _FORCE_CLOSE_GRACE_S)
+    snapshot = None
+    delay = 0.25
+    while (remaining := deadline - time.monotonic()) > 0:
+        event_id = f"evt_{uuid4().hex}"
+        request_ids.add(event_id)
+        send_timeout = min(remaining, _SESSION_STATS_TIMEOUT_S)
+        try:
+            result = await client.get_session_stats(
+                timeout_s=send_timeout if snapshot is None else remaining,
+                send_timeout_s=send_timeout,
+                event_id=event_id,
+            )
+        except (TimeoutError, ConnectionError) as exc:
+            logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
+            break
+        if not isinstance(result, dict) or not result:
+            break
+        snapshot = result
+        if not wait_for_work or not _has_pending_audio(result):
+            break
+        await asyncio.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(2.0, 2 * delay)
+    return snapshot
+
+
+async def _pad_silence_until_stopped(
+    client, period_ms: int, stop: asyncio.Event, *, clip_units: int | None = None
+) -> None:
+    """Drive the server after EOF. Listen acknowledgements do not reset the drain quiet window."""
     period_ms = max(20, int(period_ms or 0))
+    period_us = period_ms * 1000
+    padded = 0
+    last_completed_us = 0
+    last_progress = time.monotonic()
+    probe_after_us: int | None = None
     while not stop.is_set():
         try:
+            if clip_units is not None:
+                completed_us = next(
+                    (
+                        event["audio_end_us"]
+                        for event in reversed(client.events.events)
+                        if event.get("type") == "input_audio_buffer.unit_done"
+                        and isinstance(event.get("audio_end_us"), int)
+                        and not isinstance(event["audio_end_us"], bool)
+                    ),
+                    0,
+                )
+                completed_units = (completed_us + period_us - 1) // period_us
+                now = time.monotonic()
+                if completed_us > last_completed_us:
+                    last_completed_us = completed_us
+                    last_progress = now
+                if padded >= 2 and completed_units < clip_units + padded - 1:
+                    probe_advanced = probe_after_us is not None and completed_us > probe_after_us
+                    if not probe_advanced and now - last_progress < _RECEIPT_STALL_S:
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=0.05)
+                        except TimeoutError:
+                            continue
+                        return
+                    if probe_after_us is None:
+                        logger.warning(
+                            "Duplex drain stalled at %d us of receipts after %d sent periods; probing with silence",
+                            completed_us,
+                            clip_units + padded,
+                        )
+                    probe_after_us = completed_us
+                    last_progress = now
+                else:
+                    probe_after_us = None
             await client.append_silence(period_ms)
+            padded += 1
         except (ConnectionClosed, OSError):
             # A dead transport ends the padding; anything else (a coding
             # error, a cancelled write) must surface instead of ending it
@@ -864,7 +952,9 @@ async def _pad_silence_until_stopped(client, period_ms: int, stop: asyncio.Event
             continue
 
 
-async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> tuple[asyncio.Task[None], str | None]:
+async def _commit_clip_then_pad(
+    client, period_ms: int, stop: asyncio.Event, *, clip_units: int | None = None
+) -> tuple[asyncio.Task[None], str | None]:
     """Commit the clip, then keep the session stepping while it drains.
 
     Padding must not start before the commit: an extra unit in the pre-commit
@@ -882,7 +972,9 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
         await asyncio.wait_for(asyncio.shield(commit), timeout=_FINAL_COMMIT_TIMEOUT_S)
     except TimeoutError as exc:
         commit_timeout = str(exc) or "input commit timed out"
-    return asyncio.create_task(_pad_silence_until_stopped(client, period_ms, stop)), commit_timeout
+    return asyncio.create_task(
+        _pad_silence_until_stopped(client, period_ms, stop, clip_units=clip_units)
+    ), commit_timeout
 
 
 @dataclass
@@ -1001,6 +1093,7 @@ async def generate_sample(
     admission: AdmissionMetrics | None = None,
     backend: str = BACKEND_REALTIME,
     voice: str | None = None,
+    request_deadline: float | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -1119,7 +1212,7 @@ async def generate_sample(
     server_errors: list[str] = []
     session_stats_errors: list[str] = []
     session_stats: dict[str, object] | None = None
-    stats_event_id: str | None = None
+    stats_event_ids: set[str] = set()
     input_committed = False
     stream_start: float | None = None
     input_duration_s: float | None = None
@@ -1246,7 +1339,9 @@ async def generate_sample(
                 if input_clock:
                     silence_task = asyncio.create_task(_pad_silence_until_stopped(client, period_ms, silence_stop))
                 elif not server_turns:
-                    silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
+                    silence_task, commit_timeout = await _commit_clip_then_pad(
+                        client, period_ms, silence_stop, clip_units=expected_units if unit_receipts else None
+                    )
                     input_committed = commit_timeout is None
                 await wait_for_condition(
                     responses_finished,
@@ -1319,16 +1414,12 @@ async def generate_sample(
             ack_timeout = str(exc) or "playback ack timed out"
             logger.warning("DuplexEval: playback ack not delivered for sample %s: %s", sample.id, exc)
         if _session_capabilities(client).get("supports_session_stats") is True:
-            stats_event_id = f"evt_{uuid4().hex}"
-            try:
-                fetched = await client.get_session_stats(
-                    timeout_s=_SESSION_STATS_TIMEOUT_S,
-                    event_id=stats_event_id,
-                )
-            except (TimeoutError, ConnectionError) as exc:
-                logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
-                fetched = None
-            session_stats = fetched or None
+            session_stats = await _collect_turn_stats(
+                client,
+                stats_event_ids,
+                wait_for_work=response_done and not drain_timeout,
+                request_deadline=request_deadline,
+            )
         try:
             await _close_duplex_session(client, timeout_s=_FINAL_CLOSE_TIMEOUT_S)
         except TimeoutError as exc:
@@ -1376,7 +1467,7 @@ async def generate_sample(
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
     for event in client.events.errors():
         code = _event_error_code(event)
-        if _correlates_to_request(event, stats_event_id):
+        if any(_correlates_to_request(event, request_id) for request_id in stats_event_ids):
             session_stats_errors.append(str(event))
             continue
         # As in OmniInteract, an ACK racing a later commit is harmless. All
