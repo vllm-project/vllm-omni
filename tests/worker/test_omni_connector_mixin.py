@@ -1277,6 +1277,28 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
         host._scheduling_metadata_adapter.extract.assert_not_called()
         host.shutdown_omni_connectors()
 
+    def test_poll_single_request_honors_explicit_window_placeholder(self):
+        host = self._make_host(rank=0)
+        host._scheduling_metadata_adapter = MagicMock()
+        host._pending_load_reqs["r1"] = object()
+        window = torch.arange(30, dtype=torch.long).reshape(10, 3)
+        payload = {
+            "codes": {"audio": window},
+            "meta": {"finished": torch.tensor(False), "next_stage_prompt_ids": [0]},
+        }
+        host._omni_connector.get.return_value = (payload, 1)
+
+        with patch.object(host, "_get_local_tp_group", return_value=None):
+            self.assertTrue(host._poll_single_request("r1"))
+
+        self.assertTrue(torch.equal(host.get_local_stage_payload("r1")["codes"]["audio"], window))
+        self.assertEqual(
+            host.get_omni_connector_output().request_metadata,
+            {"r1": SchedulingMetadataUpdate(prompt_token_ids=(0,))},
+        )
+        host._scheduling_metadata_adapter.extract.assert_not_called()
+        host.shutdown_omni_connectors()
+
     def test_finish_only_chunk_publishes_terminal_metadata_to_sink(self):
         host = self._make_host(rank=0)
         host._pending_load_reqs["r1"] = object()

@@ -953,7 +953,7 @@ def test_fish_kvcache_decode_reuses_long_workspace(monkeypatch):
 
 def test_fish_kvcache_decode_workspace_miss_rejects_cuda_graph_capture(monkeypatch):
     fish_kvcache_attn._WORKSPACE_CACHE.clear()
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(fish_kvcache_attn, "_is_cuda_graph_capturing", lambda: True)
 
     q = torch.zeros((2, 4, 128), dtype=torch.float16)
 
@@ -992,7 +992,7 @@ def test_fish_kvcache_backend_prewarms_capture_workspaces(monkeypatch):
         == 3
     )
 
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(fish_kvcache_attn, "_is_cuda_graph_capturing", lambda: True)
     q = torch.zeros((4, 4, 128), dtype=torch.float16)
     partial_m, partial_l, partial_acc = fish_kvcache_attn._get_decode_workspace(q, 2048)
 

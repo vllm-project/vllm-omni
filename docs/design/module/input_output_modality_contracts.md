@@ -151,7 +151,12 @@ A runner-side `SchedulingMetadataAdapter` owns model-specific lookup and
 normalization and produces the prompt updates; runner transport adds the
 terminal-input signal. Configured adapters apply to non-async full-payload
 receive. Native MRV2 async receive uses the built-in adapter and the same
-typed updates for every streaming edge.
+typed updates for every streaming edge. For non-AR stages, explicit
+`meta.next_stage_prompt_ids` take precedence over `codes.audio`. Fish DAC
+producers send `[0]` for a nonempty two-dimensional window. The decoder
+reads the codes from runtime information. An empty terminal window clears
+the prompt, whether the producer sends `[]` or an empty audio tensor.
+Flat Fish codes keep one prompt token per code.
 
 ## Candidate invariants
 

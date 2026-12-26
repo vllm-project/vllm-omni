@@ -128,6 +128,28 @@ def test_dac_decoder_uses_tensor_codes_from_runtime_info():
     assert audios[0].shape[0] == 50
 
 
+def test_dac_decoder_prefers_flat_runtime_codes_over_placeholder_ids():
+    _, FishSpeechDACDecoder, _ = _fish_speech_regression_modules()
+    decoder = object.__new__(FishSpeechDACDecoder)
+    torch.nn.Module.__init__(decoder)
+    decoder._codec = _RecordingCodec()
+    decoder._codec_decode_takes_lengths = True
+    decoder._num_codebooks = 2
+    decoder._output_sample_rate = 44100
+    decoder._hop_length = 512
+    decoder._logged_codec_stats = False
+    decoder._ensure_codec_loaded = lambda: None
+    codes = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+
+    out = decoder.forward(
+        input_ids=torch.zeros(2, dtype=torch.long),
+        runtime_additional_information=[{"codes": {"audio": codes}, "meta": {"left_context_size": 1}}],
+    )
+
+    assert decoder._codec.calls == [((1, 2, 2), (2,))]
+    assert out.multimodal_outputs["model_outputs"][0].shape[0] == 10
+
+
 def test_dac_decoder_supports_codec_decode_without_lengths():
     _, FishSpeechDACDecoder, _ = _fish_speech_regression_modules()
     decoder = object.__new__(FishSpeechDACDecoder)
@@ -388,9 +410,10 @@ def test_dac_stream_history_follows_the_drama3_chunker(left_context):
 
 
 @pytest.mark.parametrize(
-    "mode,load_format,warm", [("duplex", "auto", True), ("turn", "auto", False), ("duplex", "dummy", False)]
+    "mode,load_format",
+    [("duplex", "auto"), ("turn", "auto"), ("duplex", "dummy"), ("turn", "dummy")],
 )
-def test_duplex_dac_warms_one_first_window_without_claiming_a_stream(mode, load_format, warm, monkeypatch):
+def test_dac_loads_once_and_only_warms_a_first_window_for_duplex(mode, load_format, monkeypatch):
     _, FishSpeechDACDecoder, _ = _fish_speech_regression_modules()
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -402,7 +425,10 @@ def test_duplex_dac_warms_one_first_window_without_claiming_a_stream(mode, load_
     decoder = FishSpeechDACDecoder(vllm_config=cfg)
     codec = _RecordingCodec()
 
+    loads = []
+
     def load():
+        loads.append(codec)
         decoder._codec = codec
         decoder._codec_decode_takes_lengths = True
 
@@ -411,6 +437,8 @@ def test_duplex_dac_warms_one_first_window_without_claiming_a_stream(mode, load_
     assert decoder._codec is None
     decoder.capture_auxiliary_graphs()
     decoder.capture_auxiliary_graphs()
+    assert loads == ([codec] if load_format != "dummy" else [])
+    warm = mode == "duplex" and load_format != "dummy"
     assert codec.calls == ([((1, 10, 4), (4,))] if warm else [])
     assert not decoder._stream_slots and not decoder._stream_positions
 
