@@ -101,8 +101,7 @@ def test_camera_clock_is_opt_in_and_preserves_client_timestamps_across_policies(
     for policy in ("full_history", "incremental"):
         plugin = plugin_for(policy, camera_timestamps=enabled)
         state = plugin.create_session_state()
-        if plugin.uses_history_context:
-            plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
+        plugin.bind_history_context(state=state, snapshot=snapshot, ledger=session.context_ledger)
         prompt = plan(plugin, session.history, state=state)
         assert prompt["prompt"].count("<2.500000 seconds>") == int(enabled is True)
         assert prompt["prompt"].count("<15.000 seconds>") == 1
@@ -114,10 +113,9 @@ def test_camera_clock_is_opt_in_and_preserves_client_timestamps_across_policies(
 
 def test_camera_timestamps_reconfigure_without_changing_policy():
     plugin = plugin_for()
-    assert not plugin.uses_history_context
     for enabled in (True, False):
         plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_camera_timestamps": enabled}))
-        assert plugin.uses_history_context is enabled
+        assert plugin._history_runtime.camera_timestamps is enabled
     with pytest.raises(DuplexRuntimeConfigError, match="model_custom_options"):
         plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_camera_timestamps": "false"}))
 

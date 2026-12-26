@@ -46,9 +46,12 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     RECENT_PROMPT_IMAGES,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
+    finished_tool_messages,
+    finished_tools_start,
     format_qwen_history,
     ordered_tool_turns,
     splice_tool_turns,
+    tool_steps,
     tool_turns,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
@@ -381,7 +384,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.camera_timestamps
+        return True
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -616,11 +619,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
-        if source_id is not None and self._history_runtime.uses_budgeted_renderer:
-            sources = updated.get("qwen_call_sources")
-            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
         copied[call_id] = history_len
         kept, expired = _split_call_anchors(copied, history_len=history_len, window=self._tool_anchor_window)
+        if source_id is not None:
+            current = updated.get("qwen_call_sources")
+            sources = {**(current if isinstance(current, Mapping) else {}), call_id: source_id}
+            updated["qwen_call_sources"] = {key: value for key, value in sources.items() if key in kept}
         updated["qwen_call_anchors"] = kept
         _remember_expired(updated, expired)
         return updated
@@ -860,11 +864,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-            if self._history_runtime.uses_budgeted_renderer:
-                ordered = ordered_tool_turns([*owned, *tagged_waiting])
-                exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
-                if exchanges:
-                    return DuplexResponseCommit(updated, exchanges)
+            ordered = ordered_tool_turns([*owned, *tagged_waiting])
+            exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
+            if exchanges:
+                return DuplexResponseCommit(updated, exchanges)
         elif not committed and owned:
             restored = []
             for turn in owned:
@@ -1165,14 +1168,18 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         has_audio = bool(payload.get("audio"))
         retained = state.audio_history
         selected = self._history_runtime.select_original(state.history_policy_state, history)
+        tools_start = finished_tools_start(state.history_policy_state)
         messages = []
         included_audio = set()
         for index, end in selected:
             turn = history[index:end]
             resolved = []
             turn_audio = set()
+            steps = tool_steps(state.history_policy_state, max(index, tools_start), end)
             for offset, message in enumerate(turn):
                 src = index + offset
+                for _, exchange in steps.get(src, ()):
+                    resolved.extend({**step, "_src": end - 1} for step in finished_tool_messages(exchange))
                 source_content = message.get("content")
                 binding = None
                 if (
@@ -1348,7 +1355,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         history = list(history)
         earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
         inflight = [turn for turn in folded if earliest is None or cast(int, turn["history_len"]) > earliest]
-        history = splice_tool_turns(history, inflight)
+        # A waiting result follows the turns of the finished ones, even if its question came first.
+        committed = max((m["_src"] + 1 for m in history if m.get("role") == "tool" and "_src" in m), default=0)
+        history = splice_tool_turns(history, inflight, earliest=committed)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
         audios = []
