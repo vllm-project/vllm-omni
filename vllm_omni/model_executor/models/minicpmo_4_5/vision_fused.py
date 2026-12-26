@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
 from copy import copy
@@ -247,7 +248,15 @@ class VisionGraphEncoder:
                 for _ in range(1):
                     self._run(dummy_pixels, runs)
             torch.cuda.current_stream(like.device).wait_stream(stream)
-            adapter = _PackedVisionAdapter(self._run, runs, pixel_shape, out.shape)
+            encoder_ref = weakref.ref(self)
+
+            def _run_weak(pixels: torch.Tensor, run_layout: list[tuple[int, int, int]]) -> torch.Tensor:
+                encoder = encoder_ref()
+                if encoder is None:
+                    raise ReferenceError("VisionGraphEncoder has been collected")
+                return encoder._run(pixels, run_layout)
+
+            adapter = _PackedVisionAdapter(_run_weak, runs, pixel_shape, out.shape)
             config = copy(self.vllm_config) if self.vllm_config is not None else VllmConfig()
             if getattr(config, "model_config", None) is None:
                 config.model_config = ModelConfig.__new__(ModelConfig)

@@ -11,8 +11,9 @@ from __future__ import annotations
 import functools
 import math
 import time
+import weakref
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -332,6 +333,63 @@ class PromptFeatures:
     projected_speaker: torch.Tensor | None = None
 
 
+def _weak_encode_chunk(
+    owner_ref: weakref.ReferenceType[BatchedToken2Wav],
+    *,
+    last_chunk: bool | None = None,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Forward flow-encoder calls to ``owner_ref`` without creating a reference cycle."""
+
+    def _call(
+        tokens: torch.Tensor,
+        *,
+        cnn_cache: torch.Tensor,
+        att_cache: torch.Tensor,
+        last_chunk: bool | None = last_chunk,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        owner = owner_ref()
+        if owner is None:
+            raise ReferenceError("BatchedToken2Wav has been collected")
+        if last_chunk is None:
+            raise TypeError("missing required keyword-only argument: 'last_chunk'")
+        return owner._encode_chunk_eager(
+            tokens,
+            last_chunk=last_chunk,
+            cnn_cache=cnn_cache,
+            att_cache=att_cache,
+        )
+
+    return _call
+
+
+def _weak_position_tables(
+    owner_ref: weakref.ReferenceType[BatchedToken2Wav],
+) -> Callable[[], tuple[torch.Tensor, ...]]:
+    """Read encoder position tables from ``owner_ref`` without creating a reference cycle."""
+
+    def _call() -> tuple[torch.Tensor, ...]:
+        owner = owner_ref()
+        if owner is None:
+            raise ReferenceError("BatchedToken2Wav has been collected")
+        return owner._encoder_position_tables()
+
+    return _call
+
+
+def _weak_ragged_body(
+    owner_ref: weakref.ReferenceType[BatchedToken2Wav],
+) -> Callable[..., torch.Tensor]:
+    """Forward Whole-Euler ragged DiT calls to ``owner_ref`` without creating a reference cycle."""
+
+    def _call(*args: Any, **kwargs: Any) -> torch.Tensor:
+        owner = owner_ref()
+        if owner is None:
+            raise ReferenceError("BatchedToken2Wav has been collected")
+        return owner._ragged_body(*args, **kwargs)
+
+    return _call
+
+
 @dataclass(frozen=True)
 class BatchedToken2WavState:
     flow_cache: dict[str, torch.Tensor]
@@ -600,10 +658,11 @@ class BatchedToken2Wav(nn.Module):
         self._padded_flow_encoder = None
         self._terminal_flow_graph = None
         self._tail_encoder_graph: FlowEncoderGraphs | None = None
+        owner_ref = weakref.ref(self)
         self._chunk_encoder_graph = (
             FlowEncoderGraphs(
-                functools.partial(self._encode_chunk_eager, last_chunk=False),
-                chunk_forward=self._encode_chunk_eager,
+                _weak_encode_chunk(owner_ref, last_chunk=False),
+                chunk_forward=_weak_encode_chunk(owner_ref),
                 rows=encoder_cfg.get("rows", [1]),
                 max_graphs=int(encoder_cfg.get("max_graphs", 8)),
                 capture_after=int(encoder_cfg.get("capture_after", 2)),
@@ -774,7 +833,7 @@ class BatchedToken2Wav(nn.Module):
                         att_slots=(micro_batch_size + max(2, micro_batch_size // 8)) if slot_pool else 0,
                         # ``_ragged_body`` picks the configured body on every call, so a
                         # replaced body is the one a capture records.
-                        ragged_body=self._ragged_body if _supports_ragged_kernel(estimator) else None,
+                        ragged_body=_weak_ragged_body(owner_ref) if _supports_ragged_kernel(estimator) else None,
                         # Modulation depends only on the fixed Euler timestep.
                         # The NPU ragged body can reuse it without enabling the
                         # fused convolution/attention schedule.
@@ -1502,9 +1561,10 @@ class BatchedToken2Wav(nn.Module):
         ]
         # Default width: the steady duplex chunk, the left context plus one unit of new frames.
         unit = int(connector.get("initial_codec_chunk_frames", 0) or 0) or int(connector.get("codec_chunk_frames", 25))
+        owner_ref = weakref.ref(self)
         graphs = self._chunk_encoder_graph or FlowEncoderGraphs(
-            functools.partial(self._encode_chunk_eager, last_chunk=False),
-            chunk_forward=self._encode_chunk_eager,
+            _weak_encode_chunk(owner_ref, last_chunk=False),
+            chunk_forward=_weak_encode_chunk(owner_ref),
         )
         graphs.rows = tuple(sorted(set(config.get("rows") or [1])))
         graphs.token_widths = tuple(
@@ -1599,7 +1659,9 @@ class BatchedToken2Wav(nn.Module):
         graph.token_widths = widths
         graph.lookahead = lookahead
         graph.upsample = self._upsample_stride()
-        graph._held_tensors = self._encoder_position_tables
+        owner_ref = weakref.ref(self)
+        position_tables = _weak_position_tables(owner_ref)
+        graph._held_tensors = position_tables
         (state,) = self.setup_batch(features, 1)
         cnn = state.flow_cache["conformer_cnn_cache"]
         att = state.flow_cache["conformer_att_cache"]
@@ -1640,7 +1702,7 @@ class BatchedToken2Wav(nn.Module):
                         rows=max(graph.rows),
                         width=self._chunk_encoder_steady_width,
                         history=max(key[2] for key in keys),
-                        position_tables=self._encoder_position_tables,
+                        position_tables=position_tables,
                     )
                 except torch.OutOfMemoryError:
                     logger.info("Insufficient memory for masked final-chunk encoder graph")
@@ -1670,9 +1732,9 @@ class BatchedToken2Wav(nn.Module):
                 # emits all supplied token frames. Keep tail shapes and storage
                 # distinct from the continuation arena.
                 tails = FlowEncoderGraphs(
-                    functools.partial(self._encode_chunk_eager, last_chunk=True),
+                    _weak_encode_chunk(owner_ref, last_chunk=True),
                     upsample=graph.upsample,
-                    held_tensors=self._encoder_position_tables,
+                    held_tensors=position_tables,
                     terminal=True,
                 )
                 self._tail_encoder_graph = tails

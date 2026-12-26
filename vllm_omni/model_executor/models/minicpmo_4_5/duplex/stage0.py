@@ -7,6 +7,7 @@ import base64
 import copy
 import os
 import time
+import weakref
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -317,6 +318,7 @@ class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
     _reuse_running_vision = False
+    _weak_owner_default = False
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -334,6 +336,60 @@ class MiniCPMO45Stage0DuplexRuntime:
     image_start_token_id: int = -1
     image_end_token_id: int = -1
 
+    @property
+    def stage_model(self) -> Any:
+        ref = getattr(self, "_stage_model_ref", None)
+        if ref is not None:
+            value = ref()
+            if value is None:
+                raise ReferenceError(f"{type(self).__name__}'s stage_model has been collected")
+            return value
+        return getattr(self, "_stage_model_fallback", None)
+
+    @stage_model.setter
+    def stage_model(self, value: Any) -> None:
+        if getattr(self, "_weak_owner", False) and value is not None:
+            try:
+                self._stage_model_ref: weakref.ReferenceType[Any] | None = weakref.ref(value)
+                self._stage_model_fallback: Any = None
+                return
+            except TypeError:
+                pass
+        self._stage_model_ref = None
+        self._stage_model_fallback = value
+
+    @property
+    def thinker(self) -> Any:
+        ref = getattr(self, "_thinker_ref", None)
+        if ref is not None:
+            value = ref()
+            if value is None:
+                raise ReferenceError(f"{type(self).__name__}'s thinker has been collected")
+            return value
+        return getattr(self, "_thinker_fallback", None)
+
+    @thinker.setter
+    def thinker(self, value: Any) -> None:
+        if getattr(self, "_weak_owner", False) and value is not None:
+            try:
+                self._thinker_ref: weakref.ReferenceType[Any] | None = weakref.ref(value)
+                self._thinker_fallback: Any = None
+                return
+            except TypeError:
+                pass
+        self._thinker_ref = None
+        self._thinker_fallback = value
+
+    def _use_weak_owner(self) -> None:
+        """Weaken back-references once the owning stage model stores this runtime."""
+        self._weak_owner = True
+        stage_model = getattr(self, "_stage_model_fallback", None)
+        if stage_model is not None:
+            self.stage_model = stage_model
+        thinker = getattr(self, "_thinker_fallback", None)
+        if thinker is not None:
+            self.thinker = thinker
+
     def __init__(
         self,
         stage_model: nn.Module,
@@ -343,6 +399,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         colocated_npu_duplex: bool = False,
         early_cpu_preprocessing: bool = False,
     ) -> None:
+        self._weak_owner = self._weak_owner_default
         self.stage_model = stage_model
         self.model_path = model_path
         self.device = device
