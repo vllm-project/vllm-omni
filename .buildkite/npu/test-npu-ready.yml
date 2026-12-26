@@ -152,6 +152,7 @@ steps:
             tests/diffusion/models/vidu_s3/test_kernels.py
             tests/diffusion/models/cosmos3/test_qkv_npu.py
             tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
+            tests/diffusion/attention/test_ascend_scaled_layout.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             tests/diffusion/models/magi2/test_npu_mhc.py
             -m "core_model and npu and A5"
