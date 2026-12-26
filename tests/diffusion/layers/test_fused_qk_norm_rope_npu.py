@@ -225,6 +225,100 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.cpu
+def test_npu_eagle_caches_unpacked_cos_sin_and_invalidates_on_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs()
+    packed = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM))
+    q, k, v = packed.split(_HEAD_COUNTS, dim=1)
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def eagle(
+        qkv_in,
+        qw,
+        kw,
+        rope_cos,
+        rope_sin,
+        split_sizes,
+        norm_type,
+        rope_mode,
+        rotary_dim,
+        epsilon,
+        output_bnsd,
+    ):
+        del qkv_in, qw, kw, split_sizes, norm_type, rope_mode, rotary_dim, epsilon, output_bnsd
+        seen.append((rope_cos, rope_sin))
+        return q, k, v
+
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(fused, "fused_qk_norm_rope", Mock(side_effect=AssertionError("unexpected fallback")))
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    _run_packed(qkv, q_weight, k_weight, rope_table)
+    _run_packed(qkv, q_weight, k_weight, rope_table)
+    assert seen[0][0] is seen[1][0]
+    assert seen[0][1] is seen[1][1]
+
+    rope_table.mul_(0.5)
+    _run_packed(qkv, q_weight, k_weight, rope_table)
+    assert seen[2][0] is not seen[1][0]
+    assert seen[2][1] is not seen[1][1]
+    expected_cos, expected_sin = rope_table.chunk(2, dim=-1)
+    torch.testing.assert_close(seen[2][0], expected_cos, atol=0, rtol=0)
+    torch.testing.assert_close(seen[2][1], expected_sin, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
+def test_npu_eagle_bypasses_cache_for_inference_mode_rope_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def eagle(
+        qkv_in,
+        qw,
+        kw,
+        rope_cos,
+        rope_sin,
+        split_sizes,
+        norm_type,
+        rope_mode,
+        rotary_dim,
+        epsilon,
+        output_bnsd,
+    ):
+        del qw, kw, norm_type, rope_mode, rotary_dim, epsilon, output_bnsd
+        seen.append((rope_cos, rope_sin))
+        return qkv_in.split(split_sizes, dim=1)
+
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(fused, "fused_qk_norm_rope", Mock(side_effect=AssertionError("unexpected fallback")))
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    with torch.inference_mode():
+        qkv, q_weight, k_weight, rope_table = _packed_inputs()
+        assert torch.is_inference(rope_table)
+        _run_packed(qkv, q_weight, k_weight, rope_table)
+        assert not hasattr(rope_table, "_eagle_cos_sin_cache")
+        first_cos, first_sin = rope_table.chunk(2, dim=-1)
+        torch.testing.assert_close(seen[0][0], first_cos, atol=0, rtol=0)
+        torch.testing.assert_close(seen[0][1], first_sin, atol=0, rtol=0)
+
+        rope_table.mul_(0.5)
+        _run_packed(qkv, q_weight, k_weight, rope_table)
+        assert not hasattr(rope_table, "_eagle_cos_sin_cache")
+        assert seen[1][0] is not seen[0][0]
+        assert seen[1][1] is not seen[0][1]
+        updated_cos, updated_sin = rope_table.chunk(2, dim=-1)
+        torch.testing.assert_close(seen[1][0], updated_cos, atol=0, rtol=0)
+        torch.testing.assert_close(seen[1][1], updated_sin, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("is_npu", [True, False], ids=["npu-without-eagle", "non-npu-with-eagle"])
 def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
