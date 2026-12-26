@@ -5284,7 +5284,7 @@ def test_a_continue_into_source_is_held_from_acceptance_until_the_job_ends(
         started.append(video_id)
         await asyncio.Future()
 
-    monkeypatch.setattr(api_server, "_run_video_generation_job", not_started)
+    monkeypatch.setattr(video_router, "_run_video_generation_job", not_started)
     data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_into": source})}
     queued = test_client.post("/v1/videos", data=data).json()["id"]
     _wait_until(lambda: started == [queued])
