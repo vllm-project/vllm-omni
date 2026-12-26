@@ -150,12 +150,18 @@ def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> Diffusio
                 num_graphs=runner.num_graphs,
             )
         )
-    release = vars(pipeline).get("release_captured_graphs")
-    if "release_captured_graphs" not in vars(pipeline):
-        for cls in type(pipeline).__mro__:
-            if "release_captured_graphs" in vars(cls):
-                release = vars(cls)["release_captured_graphs"]
-                break
+    attrs = vars(pipeline)
+    if "release_captured_graphs" in attrs:
+        release = attrs["release_captured_graphs"]
+    else:
+        release = next(
+            (
+                vars(cls)["release_captured_graphs"]
+                for cls in type(pipeline).__mro__
+                if "release_captured_graphs" in vars(cls)
+            ),
+            None,
+        )
     if issubclass(type(release), (staticmethod, classmethod)):
         release = release.__func__
     return DiffusionGraphState(
