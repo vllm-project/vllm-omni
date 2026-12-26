@@ -36,7 +36,7 @@ from vllm_omni.diffusion.models.minimax_h3 import latent_cache as latent_cache_m
 from vllm_omni.diffusion.models.minimax_h3.latent_cache import CachedClip, LatentClipCache
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
-from vllm_omni.entrypoints.openai import api_server, video_api_utils
+from vllm_omni.entrypoints.openai import api_server, stores, video_api_utils
 from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.protocol.videos import (
     StreamingPacingConfig,
@@ -611,7 +611,7 @@ class CompletingDuringAbortHandler(BlockingVideoHandler):
         self._finish.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            job = await api_server.VIDEO_STORE.get(request_id)
+            job = await stores.JOB_STORE.get(request_id)
             if job is not None and job.status is VideoGenerationStatus.COMPLETED and job.file_name is not None:
                 return
             await asyncio.sleep(0.01)
@@ -682,13 +682,12 @@ class FakeServerSocket:
 @pytest.fixture(autouse=True)
 def isolated_video_backends(tmp_path, monkeypatch):
     """Use isolated in-memory metadata and local storage for each test."""
-    store: AsyncDictStore[VideoResponse] = AsyncDictStore()
+    store = AsyncDictStore()
     tasks = TaskRegistry()
     storage = LocalStorageManager(storage_path=str(tmp_path / "storage"))
-    monkeypatch.setattr(api_server, "VIDEO_STORE", store)
-    monkeypatch.setattr(api_server, "VIDEO_TASKS", tasks)
+    monkeypatch.setattr(stores, "JOB_STORE", store)
+    monkeypatch.setattr(stores, "JOB_TASKS", tasks)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
-    monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", store)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
     return store, tasks, storage
 
@@ -743,7 +742,7 @@ async def test_server_worker_keeps_engine_alive_until_http_shutdown(monkeypatch,
         return asyncio.create_task(wait_for_shutdown())
 
     async def fake_storage_start(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         events.append("storage_start")
 
     async def fake_storage_stop():
@@ -2428,7 +2427,7 @@ def test_create_video_cleans_timeline_guides_when_job_never_starts(test_client, 
         return path
 
     monkeypatch.setattr(video_generation_helpers, "_persist_uploaded_reference", recording_persist)
-    original_upsert = api_server.VIDEO_TASKS.upsert
+    original_upsert = stores.JOB_TASKS.upsert
 
     async def failing_upsert(video_id, task):
         if failure == "registration_error":
@@ -2437,7 +2436,7 @@ def test_create_video_cleans_timeline_guides_when_job_never_starts(test_client, 
         task.cancel()
         await original_upsert(video_id, task)
 
-    monkeypatch.setattr(api_server.VIDEO_TASKS, "upsert", failing_upsert)
+    monkeypatch.setattr(stores.JOB_TASKS, "upsert", failing_upsert)
     manifest = [{"frame_index": 0, "video": {"upload_index": 0}, "audio": {"upload_index": 1}}]
     request_kwargs = {
         "data": {"prompt": "guide", "timeline_guides": json.dumps(manifest)},
@@ -3841,9 +3840,9 @@ def test_list_videos_supports_order_after_and_limit(test_client, mocker: MockerF
         _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
         ids.append(video_id)
 
-    asyncio.run(api_server.VIDEO_STORE.update_fields(ids[0], {"created_at": 100}))
-    asyncio.run(api_server.VIDEO_STORE.update_fields(ids[1], {"created_at": 200}))
-    asyncio.run(api_server.VIDEO_STORE.update_fields(ids[2], {"created_at": 300}))
+    asyncio.run(stores.JOB_STORE.update_fields(ids[0], {"created_at": 100}))
+    asyncio.run(stores.JOB_STORE.update_fields(ids[1], {"created_at": 200}))
+    asyncio.run(stores.JOB_STORE.update_fields(ids[2], {"created_at": 300}))
 
     asc_resp = test_client.get("/v1/videos", params={"order": "asc"})
     assert asc_resp.status_code == 200
@@ -4071,8 +4070,8 @@ def test_delete_in_progress_job_cancels_task_and_removes_metadata(test_client):
     assert delete_resp.json()["object"] == "video.deleted"
 
     assert handler.cancelled.wait(timeout=2.0)
-    _wait_until(lambda: asyncio.run(api_server.VIDEO_TASKS.get(video_id)) is None)
-    assert asyncio.run(api_server.VIDEO_STORE.get(video_id)) is None
+    _wait_until(lambda: asyncio.run(stores.JOB_TASKS.get(video_id)) is None)
+    assert asyncio.run(stores.JOB_STORE.get(video_id)) is None
 
     retrieve_resp = test_client.get(f"/v1/videos/{video_id}")
     assert retrieve_resp.status_code == 404
@@ -4129,7 +4128,7 @@ def test_delete_removes_artifact_if_job_completes_during_abort(test_client):
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
     file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
     assert not os.path.exists(file_path)
-    assert asyncio.run(api_server.VIDEO_STORE.get(video_id)) is None
+    assert asyncio.run(stores.JOB_STORE.get(video_id)) is None
 
 
 def test_delete_aborts_engine_request_before_cancelling_task(test_client):
@@ -4149,7 +4148,7 @@ def test_delete_aborts_engine_request_before_cancelling_task(test_client):
     assert delete_resp.status_code == 200
     assert delete_resp.json()["deleted"] is True
     _wait_until(lambda: engine.aborted == [video_id])
-    assert asyncio.run(api_server.VIDEO_STORE.get(video_id)) is None
+    assert asyncio.run(stores.JOB_STORE.get(video_id)) is None
 
 
 def test_create_video_rolls_back_job_when_task_registration_fails(test_client, monkeypatch):
@@ -4164,14 +4163,14 @@ def test_create_video_rolls_back_job_when_task_registration_fails(test_client, m
         del video_id, task
         raise RuntimeError("task registry unavailable")
 
-    monkeypatch.setattr(api_server.VIDEO_TASKS, "upsert", failing_upsert)
+    monkeypatch.setattr(stores.JOB_TASKS, "upsert", failing_upsert)
 
     with pytest.raises(RuntimeError, match="task registry unavailable"):
         test_client.post("/v1/videos", data={"prompt": "Roll back this video"})
 
     assert cleanups
     assert not handler.started.is_set()
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 def test_create_video_cleans_references_when_task_cancelled_before_start(test_client, monkeypatch):
@@ -4181,14 +4180,14 @@ def test_create_video_cleans_references_when_task_cancelled_before_start(test_cl
     monkeypatch.setattr(
         video_generation_helpers.VideoRequestResources, "cleanup", lambda resources: cleanups.append(resources)
     )
-    original_upsert = api_server.VIDEO_TASKS.upsert
+    original_upsert = stores.JOB_TASKS.upsert
 
     async def cancelling_upsert(video_id, task):
         # The job coroutine never starts, so its own finally block cannot clean up.
         task.cancel()
         await original_upsert(video_id, task)
 
-    monkeypatch.setattr(api_server.VIDEO_TASKS, "upsert", cancelling_upsert)
+    monkeypatch.setattr(stores.JOB_TASKS, "upsert", cancelling_upsert)
 
     create_resp = test_client.post("/v1/videos", data={"prompt": "Cancel before start"})
     assert create_resp.status_code == 200
@@ -4196,10 +4195,42 @@ def test_create_video_cleans_references_when_task_cancelled_before_start(test_cl
     assert not handler.started.is_set()
 
 
+def test_delete_unknown_video_returns_404(test_client):
+    response = test_client.delete("/v1/videos/missing-video")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Video not found"
+
+
+def test_delete_completed_video_without_output_preserves_metadata(test_client):
+    job = VideoResponse(model="test-model", prompt="Missing output", status=VideoGenerationStatus.COMPLETED)
+    asyncio.run(stores.JOB_STORE.upsert(job.id, job))
+
+    response = test_client.delete(f"/v1/videos/{job.id}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Video output not yet available. Please try again later."
+    assert asyncio.run(stores.JOB_STORE.get(job.id)) is not None
+
+
+def test_delete_video_storage_error_preserves_metadata(test_client, monkeypatch):
+    job = VideoResponse(
+        model="test-model", prompt="Storage failure", status=VideoGenerationStatus.COMPLETED, file_name="video.mp4"
+    )
+    asyncio.run(stores.JOB_STORE.upsert(job.id, job))
+
+    async def fail_delete(key):
+        raise OSError("Storage unavailable")
+
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "delete", fail_delete)
+    with pytest.raises(OSError, match="Storage unavailable"):
+        test_client.delete(f"/v1/videos/{job.id}")
+    assert asyncio.run(stores.JOB_STORE.get(job.id)) is not None
+
+
 def test_delete_failed_job_removes_unpublished_partial_artifact(test_client):
     job = VideoResponse(model="test-model", prompt="Fail after partial save", status=VideoGenerationStatus.FAILED)
     assert job.file_name is None
-    asyncio.run(api_server.VIDEO_STORE.upsert(job.id, job))
+    asyncio.run(stores.JOB_STORE.upsert(job.id, job))
     file_path = api_server.STORAGE_MANAGER.get_full_file_path(job.id)
     Path(file_path).write_bytes(b"partial-video")
 
@@ -4208,7 +4239,7 @@ def test_delete_failed_job_removes_unpublished_partial_artifact(test_client):
     assert delete_resp.status_code == 200
     assert delete_resp.json()["deleted"] is True
     assert not os.path.exists(file_path)
-    assert asyncio.run(api_server.VIDEO_STORE.get(job.id)) is None
+    assert asyncio.run(stores.JOB_STORE.get(job.id)) is None
 
 
 @pytest.mark.asyncio
@@ -4227,10 +4258,10 @@ async def test_cancelled_delete_does_not_interrupt_job_cancellation_cleanup():
             raise
 
     ref = VideoResponse(model="test-model", prompt="Slow cleanup", status=VideoGenerationStatus.IN_PROGRESS)
-    await api_server.VIDEO_STORE.upsert(ref.id, ref)
+    await stores.JOB_STORE.upsert(ref.id, ref)
     task = asyncio.create_task(job())
     await asyncio.sleep(0)
-    await api_server.VIDEO_TASKS.upsert(ref.id, task)
+    await stores.JOB_TASKS.upsert(ref.id, task)
     raw_request = SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(openai_serving_video=BlockingVideoHandler()))
     )
@@ -4789,7 +4820,7 @@ def test_sync_null_ar_diffusion_tick_returns_400(test_client, mocker: MockerFixt
 
 
 def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
-    """The sync endpoint should NOT leave any record in VIDEO_STORE — it is
+    """The sync endpoint should NOT leave any record in JOB_STORE — it is
     stateless by design."""
     _mock_encode_video_bytes(mocker)
     response = test_client.post(
@@ -4799,7 +4830,7 @@ def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
     assert response.status_code == 200
     loop = asyncio.new_event_loop()
     try:
-        stored = loop.run_until_complete(api_server.VIDEO_STORE.list_values())
+        stored = loop.run_until_complete(stores.JOB_STORE.list_values())
     finally:
         loop.close()
     assert len(stored) == 0
@@ -5089,7 +5120,7 @@ def test_latent_sources_outlive_the_video_store_through_the_latent_directory(
     assert test_client.delete(f"/v1/videos/{deleted}").status_code == 200
     assert not (latents / f"{deleted}.pt").exists() and not (latents / f"{deleted}.done").exists()
     for job in (restarted, unpersisted):
-        asyncio.run(api_server.VIDEO_STORE.pop(job))
+        asyncio.run(stores.JOB_STORE.pop(job))
 
     def continue_from(source):
         data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": source})}
@@ -5115,7 +5146,7 @@ def test_delete_removes_the_latents_of_ids_the_video_store_no_longer_holds(
     _serve_latent_directory(engine, latents)
     restarted = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
     _wait_for_status(test_client, restarted, VideoGenerationStatus.COMPLETED.value)
-    asyncio.run(api_server.VIDEO_STORE.pop(restarted))
+    asyncio.run(stores.JOB_STORE.pop(restarted))
     orphan = "video_gen_orphan"
     for source in (restarted, orphan):
         (latents / f"{source}.pt").write_bytes(b"latents")
@@ -5227,7 +5258,7 @@ def test_ttl_expiration_that_cannot_remove_the_latents_keeps_the_job_for_a_delet
         response = continue_from(video_id)
         assert response.status_code == 400 and "is unknown, expired or has not completed" in response.text
         assert test_client.delete(f"/v1/videos/{video_id}").status_code == 404
-        assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+        assert asyncio.run(stores.JOB_STORE.list_values()) == []
     finally:
         test_client.portal.call(storage.stop)
 
@@ -5482,7 +5513,7 @@ def test_delete_reports_latent_files_it_cannot_remove_and_a_retry_removes_them(
         _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
         (latents / f"{video_id}.pt").write_bytes(b"latents")
     if state == "restarted":
-        asyncio.run(api_server.VIDEO_STORE.pop(video_id))
+        asyncio.run(stores.JOB_STORE.pop(video_id))
     unlink, blocked = Path.unlink, [latents.resolve() / f"{video_id}{failing}"]
 
     def flaky_unlink(self, missing_ok=False):
@@ -5506,7 +5537,7 @@ def test_delete_reports_latent_files_it_cannot_remove_and_a_retry_removes_them(
     response = test_client.post("/v1/videos", data=data)
     assert response.status_code == 400 and "is unknown, expired or has not completed" in response.text
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 404
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize("delete_first", [True, False], ids=["delete_while_writing", "delete_after_writing"])
@@ -5550,7 +5581,7 @@ def test_a_late_latent_writer_leaves_no_file_after_delete(
     data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": video_id})}
     response = test_client.post("/v1/videos", data=data)
     assert response.status_code == 400 and "is unknown, expired or has not completed" in response.text
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize("after", [1, 2], ids=["after_the_first_unlink", "after_the_second_unlink"])
@@ -5613,7 +5644,7 @@ def test_a_cancel_waits_for_a_stalled_latent_reservation_and_leaves_no_file(
     assert reserved.wait(30)
     assert response.status_code == 200 and response.json()["deleted"] is True
     assert generated == [] and list(latents.iterdir()) == []
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 def test_a_forked_child_runs_latent_file_operations_on_its_own_thread():
@@ -5753,7 +5784,7 @@ def test_h3_control_cleanup_preserves_client_named_file(endpoint, path_source, t
         assert response.status_code == 400
         assert "server-local" in response.json()["detail"]
         assert engine.captured_prompt is None
-        assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+        assert asyncio.run(stores.JOB_STORE.list_values()) == []
     else:
         assert response.status_code == 200, response.text
         if not endpoint.endswith("/sync"):
@@ -5770,7 +5801,7 @@ def test_h3_control_cleanup_when_task_cancelled_before_start(test_client, mocker
     engine.controlnet_model_path = "/configured/control.safetensors"
     created = []
     original_mkstemp = video_generation_helpers.tempfile.mkstemp
-    original_upsert = api_server.VIDEO_TASKS.upsert
+    original_upsert = stores.JOB_TASKS.upsert
 
     def track(*args, **kwargs):
         result = original_mkstemp(*args, **kwargs)
@@ -5782,7 +5813,7 @@ def test_h3_control_cleanup_when_task_cancelled_before_start(test_client, mocker
         await original_upsert(video_id, task)
 
     mocker.patch.object(video_generation_helpers.tempfile, "mkstemp", side_effect=track)
-    mocker.patch.object(api_server.VIDEO_TASKS, "upsert", side_effect=cancel_before_start)
+    mocker.patch.object(stores.JOB_TASKS, "upsert", side_effect=cancel_before_start)
     video_bytes = _make_test_video_bytes()
     response = test_client.post(
         "/v1/videos",
@@ -5887,7 +5918,7 @@ def test_h3_control_rejects_before_job_creation(endpoint, fields, roles, message
     assert message in response.json()["detail"]
     persist.assert_not_called()
     assert engine.captured_prompt is None
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize(("task", "accepted"), [("ref2va", True), ("t2va", False), (None, False)])
@@ -5944,7 +5975,7 @@ def test_h3_control_requires_configured_checkpoint(test_client):
     )
     assert response.status_code == 400
     assert "--controlnet-model-path" in response.json()["detail"]
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize("role", ["source", "mask"])
@@ -5992,7 +6023,7 @@ def test_h3_corrupt_mask_releases_prior_source(endpoint, bad_png_crc, test_clien
     assert response.status_code == 400, response.text
     assert "Invalid conditioning media" in response.json()["detail"]
     assert created and all(not Path(path).exists() for path in created)
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize(
@@ -6045,7 +6076,7 @@ def test_h3_ffmpeg_mask_failure_releases_all_uploads(failure_stage, error_type, 
     assert "test mask decoder failure" in response.json()["detail"]
     assert len(created) == 3 and all(not Path(path).exists() for path in created)
     assert engine.captured_prompt is None
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
@@ -6123,7 +6154,7 @@ def test_h3_inpaint_upload_limit(role, test_client, monkeypatch):
     )
     assert response.status_code == 400
     assert f"{role}_reference exceeds" in response.json()["detail"]
-    assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    assert asyncio.run(stores.JOB_STORE.list_values()) == []
 
 
 def test_conditioning_validation_stops_at_frame_budget(mocker):
@@ -6254,3 +6285,46 @@ def test_video_routes_inherit_engine_defaults(test_client, mocker: MockerFixture
         assert params.extra_args["stage_default"] == "keep"
         params.extra_args["stage_default"] = "mutated"
     assert defaults.extra_args == {"stage_default": "keep"}
+
+
+@pytest.mark.asyncio
+async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatch):
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def work():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleaned.set()
+            raise
+
+    monkeypatch.setattr(api_server, "VIDEO_ABORT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(api_server, "VIDEO_DELETE_TIMEOUT_S", 0.01)
+    job = VideoResponse(model="test-model", prompt="Slow cleanup", status=VideoGenerationStatus.IN_PROGRESS)
+    await stores.JOB_STORE.upsert(job.id, job)
+    task = asyncio.create_task(work())
+    await asyncio.sleep(0)
+    await stores.JOB_TASKS.upsert(job.id, task)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(openai_serving_video=BlockingVideoHandler())))
+    try:
+        # A timed-out DELETE can be retried while output cleanup is still running.
+        for _ in range(2):
+            with pytest.raises(HTTPException) as pending:
+                await api_server.delete_video(job.id, request)
+            assert pending.value.status_code == 409
+            assert cleanup_started.is_set()
+            assert not task.done()
+        release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cleaned.is_set()
+        assert (await api_server.delete_video(job.id, request)).deleted
+    finally:
+        release_cleanup.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

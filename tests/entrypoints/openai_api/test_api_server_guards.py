@@ -77,7 +77,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
-from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -271,7 +271,7 @@ async def test_omni_run_server_worker_forwards_client_config(
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
 
     async def fake_storage_start(*, on_expire) -> None:
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         return None
 
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
@@ -458,6 +458,11 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/realtime/sessions/{session_id}/status"),
     ("GET", "/health"),
     ("GET", "/v1/models"),
+    ("POST", "/v1/images"),
+    ("GET", "/v1/images"),
+    ("GET", "/v1/images/{job_id}"),
+    ("GET", "/v1/images/{job_id}/content"),
+    ("DELETE", "/v1/images/{job_id}"),
     ("POST", "/v1/images/generations"),
     ("POST", "/v1/images/edits"),
     ("POST", "/v1/images/segmentations"),
@@ -846,7 +851,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         return None
 
     async def start_storage(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         events.append("storage_started")
 
     async def stop_storage():
@@ -895,7 +900,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         storage_start.assert_not_awaited()
         storage_stop.assert_not_awaited()
     else:
-        storage_start.assert_awaited_once_with(on_expire=api_server.VIDEO_STORE.remove_many)
+        storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
         storage_stop.assert_awaited_once_with()
         assert events.index("storage_started") < events.index("storage_stopped") < events.index("engine_closed")
     if exit_path == "normal":
@@ -1044,7 +1049,7 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
         )
 
     async def fake_storage_start(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         captured["storage_started"] = True
 
     async def fake_storage_stop():

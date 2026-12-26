@@ -94,6 +94,7 @@ the default wrapper for every generation task.
 | Text-to-speech | `POST /v1/audio/speech` | JSON | Audio bytes or SSE | [Speech](speech_api.md) |
 | Sound, music, or ambient audio generation | `POST /v1/audio/generate` | JSON | Audio bytes | [Audio Generation](audio_generate_api.md) |
 | Text-to-image | `POST /v1/images/generations` | JSON | Base64 JSON or an image file | [Image Generation](image_generation_api.md) |
+| Text-to-image (async) | `POST /v1/images` | JSON | Asynchronous job JSON | [Image jobs](image_generation_api.md#asynchronous-jobs) |
 | Image editing | `POST /v1/images/edits` | Multipart form | Base64 JSON or SSE | [Image Edit](image_edit_api.md) |
 | Promptable image segmentation | `POST /v1/images/segmentations` | Multipart form | Instance masks, boxes, scores (JSON) | [Image Segmentation](image_segmentation_api.md) |
 | Video concept segmentation and tracking | `POST /v1/videos/segmentations` | Multipart form | Per-frame tracked instance masks, boxes, scores (JSON); optional mask videos | [Video Segmentation](video_segmentation_api.md) |
@@ -223,6 +224,7 @@ and closes the connection with code `1008`.
 | Batched conversations | `POST /v1/chat/completions/batch` | [Batch requests](chat_completions_api.md#batch-requests) |
 | Batched speech | `POST /v1/audio/speech/batch` | [Batch speech generation](speech_api.md#batch-speech-generation) |
 | TTS voice management | `GET/POST /v1/audio/voices`, `DELETE /v1/audio/voices/{name}` | [Voices](speech_api.md#voices-endpoint) |
+| Image job lifecycle | `GET /v1/images`, `GET/DELETE /v1/images/{job_id}`, `GET /v1/images/{job_id}/content` | [Image jobs](image_generation_api.md#asynchronous-jobs) |
 | Video job lifecycle | `GET /v1/videos`, `GET/DELETE /v1/videos/{video_id}`, `GET /v1/videos/{video_id}/content` | [Video endpoints](videos_api.md#endpoints) |
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
@@ -240,8 +242,7 @@ and closes the connection with code `1008`.
   return an OpenAI-style error or a WebSocket `error` event.
 - Use JSON for Chat, Speech, Audio Generation, and Image Generation. Use
   `multipart/form-data` when uploading images, videos, or other files.
-- Generation can take minutes for large diffusion models. Configure client
-  timeouts accordingly; prefer asynchronous video jobs over long blocking
-  requests.
+- Generation can take minutes for large diffusion models. Use asynchronous
+  image or video jobs to avoid keeping the client connection open.
 - Model-specific parameters are vLLM-Omni extensions. Check the endpoint
   reference before assuming an OpenAI SDK exposes them directly.
