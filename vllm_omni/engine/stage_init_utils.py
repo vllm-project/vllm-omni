@@ -1759,7 +1759,8 @@ def build_stage0_input_processor(stage_vllm_config: VllmConfig, *, replicated: b
 
     Replicated frontends reuse processing results but send tensors on every
     request: a frontend cache hit does not imply a hit in the selected
-    replica's receiver cache. This also applies before dynamic replicas join.
+    replica's receiver cache. This also applies before dynamic replicas join,
+    and to duplex frontends, whose stage-0 sender cache is the orchestrator's.
     """
 
     patch_generation_config_if_needed(stage_vllm_config.model_config)

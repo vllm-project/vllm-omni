@@ -44,11 +44,9 @@ def sender_cache(mocker):
 async def test_cache_miss_preserves_metadata_and_invalidates_owning_sender(stage_id, known_request, sender_cache):
     pools = _build_stage_pools([[FakeStageClient(stage_type="llm")] for _ in range(2)])
     orchestrator, queues = _build_bare_orchestrator(pools)
-    # Stage 0's sender lives on the frontend; later-stage senders live here.
-    if stage_id:
-        orchestrator._stage_input_processors[stage_id] = SimpleNamespace(
-            renderer=SimpleNamespace(mm_processor_cache=sender_cache)
-        )
+    orchestrator._stage_input_processors[stage_id] = SimpleNamespace(
+        renderer=SimpleNamespace(mm_processor_cache=sender_cache)
+    )
     if known_request:
         _register_request(orchestrator, "cache-drift", submitted_stage=stage_id)
     raw = EngineCoreOutputs(
@@ -64,8 +62,7 @@ async def test_cache_miss_preserves_metadata_and_invalidates_owning_sender(stage
     )
     try:
         await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
-        if stage_id:
-            assert not sender_cache.is_cached_item("missing")
+        assert not sender_cache.is_cached_item("missing")
         if known_request or stage_id == 0:
             msg = queues[1].sync_q.get_nowait()
             assert isinstance(msg, ErrorMessage)
