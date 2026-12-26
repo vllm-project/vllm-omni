@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
@@ -47,6 +47,7 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
+        self._batch_votes: dict[str, tuple[tuple[Any, str, tuple[Any, ...]], tuple[Any, ...], torch.Tensor]] = {}
         self.hits = self.misses = 0
 
     def clear(self) -> None:
@@ -54,6 +55,7 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input = None
         self._key = None
+        self._batch_votes.clear()
 
     def prepare(
         self,
@@ -75,10 +77,89 @@ class ExactProjectionCache:
             key = digest
         self._input = None
         self._key = None
+        self._batch_votes.clear()
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+
+    def prepare_batch_vote(
+        self,
+        named_modules: Iterable[tuple[str, nn.Module]],
+        embedding: torch.Tensor,
+        *,
+        scope: nn.Module | None = None,
+    ) -> None:
+        """Coalesce TP cache-hit votes for ``named_modules`` into one collective.
+
+        Each TP rank evaluates local hit status for every module in deterministic
+        order and participates in a single int32 AllReduce. Because every rank
+        receives the exact same reduced counts, the set of unanimously pre-voted
+        projection names is identical across all TP ranks.
+
+        Passing ``scope`` (for example, the enclosing model) conservatively votes
+        ``0`` on any rank where ``scope`` or its descendants carry forward hooks
+        (such as offload hooks that could mutate module weights mid-step), keeping
+        per-layer TP voting active on every rank for the entire step.
+
+        Step-invariance contract: once a projection name is unanimously approved
+        by ``prepare_batch_vote()``, callers must not mutate that module's weights,
+        hooks, or numerical/autocast settings before its :meth:`project` call in
+        the same step. Any mid-step invalidation of a pre-voted hit raises
+        ``RuntimeError`` rather than issuing an unmatched per-layer collective.
+        """
+        self._batch_votes.clear()
+        if (
+            torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or self._key is None
+            or self._input is None
+            or self._input() is not embedding
+        ):
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size <= 1:
+            return
+        items = list(named_modules)
+        if not items:
+            return
+        scope_has_hooks = bool(
+            module_hooks._global_forward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or (scope is not None and self._has_forward_hooks(scope))
+        )
+        num_settings = self._numerical_settings(embedding.device.type)
+        names: list[str] = []
+        keys: list[tuple[Any, str, tuple[Any, ...]]] = []
+        signatures: list[tuple[Any, ...] | None] = []
+        cached_values: list[torch.Tensor | None] = []
+        local_hits: list[int] = []
+        for name, module in items:
+            key = (self._key, name, num_settings)
+            signature: tuple[Any, ...] | None
+            if scope_has_hooks:
+                signature = None
+            else:
+                try:
+                    signature = self._signature(module)
+                    if self._has_forward_hooks(module):
+                        signature = None
+                except RuntimeError:
+                    signature = None
+            cached = self._entries.get(key)
+            hit = signature is not None and cached is not None and cached[0] == signature
+            names.append(name)
+            keys.append(key)
+            signatures.append(signature)
+            cached_values.append(cached[1] if hit and cached is not None else None)
+            local_hits.append(int(hit))
+        votes = torch.tensor(local_hits, device=embedding.device, dtype=torch.int32)
+        reduced = get_tp_group().all_reduce(votes).tolist()
+        for name, key, signature, value, count in zip(names, keys, signatures, cached_values, reduced):
+            if int(count) == world_size and signature is not None and value is not None:
+                self._batch_votes[name] = (key, signature, value)
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -95,11 +176,11 @@ class ExactProjectionCache:
     @staticmethod
     def _has_forward_hooks(module: nn.Module) -> bool:
         # Match nn.Module's global hooks as well as hooks on wrapped linears.
-        return bool(
-            module_hooks._global_forward_pre_hooks
-            or module_hooks._global_forward_hooks
-            or any(child._forward_pre_hooks or child._forward_hooks for child in module.modules())
-        )
+        if module_hooks._global_forward_pre_hooks or module_hooks._global_forward_hooks:
+            return True
+        if not module._modules:
+            return bool(module._forward_pre_hooks or module._forward_hooks)
+        return any(child._forward_pre_hooks or child._forward_hooks for child in module.modules())
 
     @staticmethod
     def _signature(module: nn.Module) -> tuple[Any, ...]:
@@ -148,6 +229,26 @@ class ExactProjectionCache:
             # weights stayed unchanged. Still participate in the TP vote.
             signature = None
         cached = self._entries.get(key)
+        batched = self._batch_votes.pop(name, None)
+        if batched is not None:
+            batched_key, batched_signature, batched_value = batched
+            if (
+                batched_key == key
+                and signature is not None
+                and batched_signature == signature
+                and cached is not None
+                and cached[0] == signature
+            ):
+                self.hits += 1
+                return batched_value
+            # Every TP rank agreed to skip the per-layer collective for ``name``
+            # during prepare_batch_vote(). Entering a per-layer AllReduce here
+            # would diverge from peers that took the fast path and risk hanging.
+            self._batch_votes.clear()
+            raise RuntimeError(
+                f"ExactProjectionCache pre-voted hit for {name!r} was invalidated mid-step; "
+                "pass scope= or keep per-layer voting when weights, hooks, or autocast can change mid-step"
+            )
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
