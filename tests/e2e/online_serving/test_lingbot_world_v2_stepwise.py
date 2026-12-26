@@ -15,10 +15,7 @@ import os
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import asyncio
-import base64
 import json
-import mimetypes
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,11 +24,13 @@ from vllm.assets.image import ImageAsset
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.benchmarks.realtime_video.client import resolve_image_reference
 
 MODEL = os.environ.get(
     "VLLM_OMNI_LINGBOT_WORLD_V2_CHECKPOINT_PATH",
     "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
 )
+
 # The pipeline resizes the first frame to the requested geometry, so any real
 # photograph conditions the rollout; the shared vLLM asset keeps the test
 # runnable with no environment setup and adds no binary to this repository.
@@ -60,10 +59,8 @@ pytestmark = [
 ]
 
 
-def _first_frame() -> Path:
-    if _IMAGE_PATH_OVERRIDE:
-        return Path(_IMAGE_PATH_OVERRIDE).expanduser().resolve()
-    return Path(ImageAsset(_IMAGE_ASSET).get_path("jpg"))
+def _first_frame() -> str:
+    return _IMAGE_PATH_OVERRIDE or str(ImageAsset(_IMAGE_ASSET).get_path("jpg"))
 
 
 lingbot_world_v2_stepwise_server_params = [
@@ -77,16 +74,14 @@ lingbot_world_v2_stepwise_server_params = [
 ]
 
 
-def _session_start(model: str, image: Path, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    media_type = mimetypes.guess_type(image.name)[0] or "image/png"
-    encoded = base64.b64encode(image.read_bytes()).decode()
+def _session_start(model: str, image: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = {
         "type": "session.start",
         "model": model,
         "prompt": _PROMPT,
         # LingBot is image-conditioned: without a first frame the request is
         # rejected during pre-processing.
-        "image_reference": {"image_url": f"data:{media_type};base64,{encoded}"},
+        "image_reference": {"image_url": resolve_image_reference(image)},
         "width": _WIDTH,
         "height": _HEIGHT,
         "num_frames": _NUM_FRAMES,
@@ -98,7 +93,7 @@ def _session_start(model: str, image: Path, overrides: dict[str, Any] | None = N
     return payload
 
 
-async def _stream_session(url: str, model: str, image: Path) -> tuple[list[dict[str, Any]], bytes, dict[str, Any]]:
+async def _stream_session(url: str, model: str, image: str) -> tuple[list[dict[str, Any]], bytes, dict[str, Any]]:
     import websockets
 
     events: list[dict[str, Any]] = []
@@ -129,6 +124,10 @@ def test_lingbot_world_v2_stepwise_streams_one_chunk_per_block(omni_server) -> N
     url = f"ws://{omni_server.host}:{omni_server.port}/v1/realtime/video"
     events, media, done = asyncio.run(_stream_session(url, omni_server.model, _first_frame()))
 
+    _assert_stream_contract(events, media, done)
+
+
+def _assert_stream_contract(events: list[dict[str, Any]], media: bytes, done: dict[str, Any]) -> None:
     started = [event for event in events if event["type"] == "video.start"]
     assert len(started) == 1, "one session.start must open exactly one rollout"
 
@@ -252,8 +251,10 @@ def _assert_paced_stop_contract(events: list[dict[str, Any]], done: dict[str, An
     assert 0 <= done["stop_latency_s"] < 30.0
     # An aborted paced session must not leave the engine paused for the next one.
     followup_events, _media, followup_done = asyncio.run(_stream_session(url, model, _first_frame()))
-    assert followup_done["stopped"] is False
-    assert any(event["type"] == "video.chunk_metadata" for event in followup_events)
+    _assert_stream_contract(followup_events, _media, followup_done)
+    assert {event["request_id"] for event in events if event["type"] == "video.start"}.isdisjoint(
+        event["request_id"] for event in followup_events if event["type"] == "video.start"
+    )
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
@@ -274,3 +275,41 @@ def test_lingbot_world_v2_stepwise_stop_during_paced_wait_releases_session(omni_
     url = f"ws://{omni_server.host}:{omni_server.port}/v1/realtime/video"
     events, done = asyncio.run(_paced_stop_session(url, omni_server.model))
     _assert_paced_stop_contract(events, done, url, omni_server.model)
+
+
+async def _paced_disconnect_session(url: str, model: str, *, abrupt: bool) -> list[dict[str, Any]]:
+    """Disconnect after the first media body, without sending session.stop."""
+    import websockets
+
+    events: list[dict[str, Any]] = []
+    async with websockets.connect(url, max_size=None, ping_interval=None, close_timeout=10) as websocket:
+        await websocket.send(json.dumps(_session_start(model, _first_frame(), _paced_overrides())))
+        while True:
+            message = await asyncio.wait_for(websocket.recv(), timeout=900)
+            if isinstance(message, bytes):
+                if any(event.get("kind") == "media" for event in events):
+                    assert message, "disconnect must follow a nonempty media body"
+                    if abrupt:
+                        websocket.transport.abort()
+                    else:
+                        await asyncio.wait_for(websocket.close(), timeout=15)
+                    return events
+                continue
+            event = json.loads(message)
+            events.append(event)
+            assert event["type"] not in {"error", "session.done"}, event
+
+
+@pytest.mark.full_model
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", lingbot_world_v2_stepwise_server_params, indirect=True)
+@pytest.mark.parametrize("abrupt", [False, True], ids=["close", "transport-abort"])
+def test_lingbot_world_v2_stepwise_disconnect_releases_session(omni_server, abrupt: bool) -> None:
+    """Orderly close and transport loss must both permit a complete fresh rollout."""
+    url = f"ws://{omni_server.host}:{omni_server.port}/v1/realtime/video"
+    events = asyncio.run(_paced_disconnect_session(url, omni_server.model, abrupt=abrupt))
+    followup, media, done = asyncio.run(_stream_session(url, omni_server.model, _first_frame()))
+    _assert_stream_contract(followup, media, done)
+    assert {event["request_id"] for event in events if event["type"] == "video.start"}.isdisjoint(
+        event["request_id"] for event in followup if event["type"] == "video.start"
+    )
