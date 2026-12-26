@@ -1074,20 +1074,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         cpu_group = group.cpu_group if self.pro_tp4_32gb else None
 
-        @contextmanager
-        def prepare_step(name: str) -> Iterator[None]:
-            """Finish each stage on all ranks so a retry cannot skip a sharded VAE call on a partial cache hit."""
-            if cpu_group is None:
-                yield
-                return
-            try:
-                with rank_local(cpu_group, name):
-                    yield
-            except Exception:
-                self.conditioning.entries.clear()
-                raise
-
-        with nullcontext() if self.od_config.step_execution else prepare_step("text encoding"):
+        with nullcontext() if self.od_config.step_execution else rank_local(cpu_group, "text encoding"):
             prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
         vae = self.vae if self.od_config.step_execution else self.stage_model("vae", group=group)
         if vae is None:
@@ -1097,7 +1084,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         try:
             if task == "avatar":
                 portrait = payload.get("image", payload.get("image_path"))
-                with prepare_step("portrait encoding"):
+                with rank_local(cpu_group, "portrait encoding"):
                     cond_latent, reference = self.conditioning.get(
                         "portrait",
                         lambda: (payload["digests"]["portrait"], w, h),
@@ -1121,7 +1108,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 soundtrack = soundtrack_holder[0] if soundtrack_holder else None
                 audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
             else:
-                with prepare_step("source encoding"):
+                with rank_local(cpu_group, "source encoding"):
                     cond_latent = self.conditioning.get(
                         "source",
                         lambda: (payload["digests"]["source"], w, h, num_frames, tuple(payload["source_size"])),
@@ -1142,7 +1129,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 references = payload.get("reference_images", payload.get("reference_image_paths"))
                 encoded = []
                 for index, (image, size) in enumerate(zip(references, ref_sizes, strict=True)):
-                    with prepare_step("reference encoding"):
+                    with rank_local(cpu_group, "reference encoding"):
                         latent = self.conditioning.get(
                             "reference",
                             lambda index=index, size=size: (payload["digests"]["references"][index], size),
@@ -1176,6 +1163,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _prepare_backbone(self, payload: dict, group: GroupCoordinator) -> tuple[_ViduS3Rollout, nn.Module]:
         if self._backbone_cache is None:
             return self._prepare_rollout(payload, group), self.stage_model("backbone", group=group)
+        try:
+            return self._prepare_tp4_backbone(payload, group)
+        except Exception:
+            self.conditioning.entries.clear()
+            raise
+
+    def _prepare_tp4_backbone(self, payload: dict, group: GroupCoordinator) -> tuple[_ViduS3Rollout, nn.Module]:
+        """Share one failure status across nested input guards and discard partial cache hits on error."""
+        assert self._backbone_cache is not None
         if self.task == "avatar":
             backbone = None
             with rank_local(group.cpu_group, "loading cached backbone"):
@@ -1192,21 +1188,21 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     backbone.finish_loading()
                 return rollout, backbone
             del backbone
-        with rank_local(group.cpu_group, "input preparation"):
+        with tp4_step(group.cpu_group, "input preparation"):
             rollout = self._prepare_rollout(payload, group)
         return rollout, self.stage_model("backbone", group=group)
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
         rollout, self.backbone = self._prepare_backbone(payload, group)
-        try:
-            if self._backbone_cache is not None:
-                with rank_local(group.cpu_group, "selecting resident experts"):
-                    self._backbone_cache.retain_experts(self.backbone)
-            with tp4_step(group.cpu_group if self.pro_tp4_32gb else None, "backbone"):
+        with tp4_step(group.cpu_group if self.pro_tp4_32gb else None, "backbone"):
+            try:
+                if self._backbone_cache is not None:
+                    with rank_local(group.cpu_group, "selecting resident experts"):
+                        self._backbone_cache.retain_experts(self.backbone)
                 windows = self.run_backbone(rollout=rollout)
-        finally:
-            self.backbone = None
-            self.release()
+            finally:
+                self.backbone = None
+                self.release()
 
         mp4_bytes = self.refine_to_mp4(windows=windows, rollout=rollout, group=group)
         if mp4_bytes is None:

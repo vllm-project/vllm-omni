@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from .pro_transfer import rank_local, select_experts, upload
+from .pro_transfer import rank_local, select_experts, tp4_step, upload
 
 _OFFLINE_EXPERT_BYTES = 16128 << 20
 
@@ -93,7 +93,7 @@ class OfflineStageCache:
 @contextmanager
 def overlap_upload(module: nn.Module, device: torch.device, cpu_group: dist.ProcessGroup) -> Iterator[None]:
     """Only the copy runs in a worker. All collectives stay on the caller thread."""
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with tp4_step(cpu_group, "input preparation and backbone upload"), ThreadPoolExecutor(max_workers=1) as pool:
         with rank_local(cpu_group, "starting backbone upload"):
             caller = torch.accelerator.current_stream(device)
             stream = torch.Stream(device=device)
@@ -104,12 +104,11 @@ def overlap_upload(module: nn.Module, device: torch.device, cpu_group: dist.Proc
                     upload(module, device)
 
             work = pool.submit(transfer)
-        with rank_local(cpu_group, "input preparation and backbone upload"):
-            try:
-                yield
-            finally:
-                work.result()
-                caller.wait_stream(stream)
-                for tensor in (*module.parameters(), *module.buffers()):
-                    if tensor.is_cuda:
-                        tensor.record_stream(caller)
+        try:
+            yield
+        finally:
+            work.result()
+            caller.wait_stream(stream)
+            for tensor in (*module.parameters(), *module.buffers()):
+                if tensor.is_cuda:
+                    tensor.record_stream(caller)

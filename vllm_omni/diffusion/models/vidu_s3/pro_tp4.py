@@ -127,13 +127,14 @@ def split_experts(
         work = dist.all_gather_into_tensor(packed, padded, group=group, async_op=True)
     with _overlap(work, cpu_group, "first MoE batch"):
         result = gathered.new_empty((rows, width))
+        first_out, second_out = result[:half], result[half:]
         first = compute(0)
 
-    work = dist.reduce_scatter_tensor(result[:half], first, group=group, async_op=True)
+    work = dist.reduce_scatter_tensor(first_out, first, group=group, async_op=True)
     with _overlap(work, cpu_group, "second MoE batch"):
         second = compute(half)
 
-    work = dist.reduce_scatter_tensor(result[half:], second, group=group, async_op=True)
+    work = dist.reduce_scatter_tensor(second_out, second, group=group, async_op=True)
     if audio is None:
         work.wait()
         return result, None

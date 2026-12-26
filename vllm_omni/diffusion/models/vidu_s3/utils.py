@@ -221,14 +221,9 @@ def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
     send = send.reshape(size * local, heads, *tail)
     output = value.new_empty((sum(counts), heads, *tail))
+    output_splits, input_splits = list(counts), [local] * size
     before_collective("sequence to heads")
-    dist.all_to_all_single(
-        output,
-        send,
-        output_split_sizes=list(counts),
-        input_split_sizes=[local] * size,
-        group=group,
-    )
+    dist.all_to_all_single(output, send, output_split_sizes=output_splits, input_split_sizes=input_splits, group=group)
     return output
 
 
@@ -242,14 +237,9 @@ def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     local = counts[dist.get_rank(group)]
     output = value.new_empty((size * local, *value.shape[1:]))
     send = value.contiguous()
+    output_splits, input_splits = [local] * size, list(counts)
     before_collective("heads to sequence")
-    dist.all_to_all_single(
-        output,
-        send,
-        output_split_sizes=[local] * size,
-        input_split_sizes=list(counts),
-        group=group,
-    )
+    dist.all_to_all_single(output, send, output_split_sizes=output_splits, input_split_sizes=input_splits, group=group)
     output = output.reshape(size, local, *value.shape[1:]).movedim(0, 1)
     return output.flatten(1, 2).contiguous()
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -116,6 +117,18 @@ def _moe(rank, group, cpu_group):
         ):
             run(True)
     retry(True)
+
+    for index in (0, 1):
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 2:
+                output = MagicMock()
+                output.__getitem__.side_effect = [x.new_empty((3, 16))] * index + [
+                    torch.OutOfMemoryError("injected TP4 failure")
+                ]
+                patch.setattr(x, "new_empty", lambda shape: output)
+            with _failure(rank, "first MoE batch"):
+                run(True)
+        retry(True)
 
     for overlap in (False, True):
         stages: list[tuple[int | str, str]] = [(1, "first MoE batch"), (2, "second MoE batch")]
@@ -413,7 +426,6 @@ def _refiner(rank, group, cpu_group):
 
 def _upload_errors(rank, group):
     from contextlib import nullcontext
-    from unittest.mock import MagicMock
 
     from vllm_omni.diffusion.models.vidu_s3 import pro_offload
 
@@ -432,6 +444,25 @@ def _upload_errors(rank, group):
                 dist.barrier(group=group)
 
         patch.setattr(pro_offload, "upload", lambda module, device: None)
+        for method, stage in (
+            ("__init__", "starting backbone upload"),
+            ("__exit__", "input preparation and backbone upload"),
+        ):
+            with pytest.MonkeyPatch.context() as pool:
+                if rank == 2:
+                    original = getattr(pro_offload.ThreadPoolExecutor, method)
+
+                    def fail_pool(*args, call=original, **kwargs):
+                        call(*args, **kwargs)
+                        _fail()
+
+                    pool.setattr(pro_offload.ThreadPoolExecutor, method, fail_pool)
+                with _failure(rank, stage):
+                    with pro_offload.overlap_upload(nn.Identity(), torch.device("cpu"), group):
+                        dist.barrier(group=group)
+            with pro_offload.overlap_upload(nn.Identity(), torch.device("cpu"), group):
+                dist.barrier(group=group)
+
         with pytest.raises(RuntimeError, match="preparation failed" if rank == 2 else "another TP rank"):
             with pro_offload.overlap_upload(nn.Identity(), torch.device("cpu"), group):
                 dist.barrier(group=group)

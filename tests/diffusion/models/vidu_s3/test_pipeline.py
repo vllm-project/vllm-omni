@@ -1260,6 +1260,10 @@ def _tp4_input_failures(pipe, payload, group):
             with failure("backbone"):
                 pipe.run({}, group)
             stages.setattr(pipe, "run_backbone", lambda **kwargs: [latent])
+            with pytest.MonkeyPatch.context() as cleanup:
+                cleanup.setattr(pipe, "release", read)
+                with failure("backbone"):
+                    pipe.run({}, group)
             stages.setattr(codec, "decode_local", read)
             with failure("VAE decode"):
                 pipe.run({}, group)
@@ -1271,6 +1275,12 @@ def _tp4_input_failures(pipe, payload, group):
         if pipe.task == "editing":
             patch.setattr(pipe, "load_vae", lambda: codec)
             patch.setattr(pipeline_vidu_s3, "load_video", read)
+            with pytest.MonkeyPatch.context() as cache:
+                if group.rank == 2:
+                    cache.setattr(pipe.conditioning, "get", read)
+                with failure("source video input"):
+                    pipe._prepare_backbone(payload, group)
+            assert not pipe.conditioning.entries
             with failure("source video input"):
                 pipe._prepare_backbone(payload, group)
             dist.barrier()
