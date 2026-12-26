@@ -93,6 +93,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def validate_fouroversix_policy(scale_alg: int, steps: list[int] | None, layers: list[str] | None) -> None:
+    if type(scale_alg) is not int or scale_alg != 0 or steps or layers:
+        raise ValueError("FourOverSix requires W4A4 with no scale-alg override and no W4A8 fallback")
+
+
 def _validate_w4a8_fallback_steps(steps: list[int] | None) -> list[int]:
     if steps is None:
         return []
@@ -175,8 +180,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
         if type(mxfp4_scale_alg) is not int or mxfp4_scale_alg not in (0, 2):
             raise ValueError("mxfp4_scale_alg must be 0 (OCP MX) or 2 (UOS with dst_type_max=7.25).")
         self.mxfp4_scale_alg = mxfp4_scale_alg
-        if mxfp4_recipe not in {"default", "mxfp4_c7"}:
-            raise ValueError("mxfp4_recipe must be default or mxfp4_c7")
+        if mxfp4_recipe not in {"default", "mxfp4_c7", "fouroversix"}:
+            raise ValueError("mxfp4_recipe must be default, mxfp4_c7 or fouroversix")
         if mxfp4_recipe == "mxfp4_c7" and (
             is_checkpoint_mxfp4_serialized
             or mxfp4_scale_alg != 0
@@ -185,6 +190,9 @@ class DiffusionMXFP4Config(QuantizationConfig):
         ):
             raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
         self.mxfp4_recipe = mxfp4_recipe
+        if mxfp4_recipe == "fouroversix":
+            validate_fouroversix_policy(mxfp4_scale_alg, self.w4a8_fallback_steps, self.w4a8_fallback_layers)
+            current_omni_platform.prepare_diffusion_op_runtime("mxfp4_fouroversix")
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -242,6 +250,11 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
                 raise NotImplementedError("native C7 execution requires Ascend NPU")
+            if self.mxfp4_recipe == "fouroversix":
+                from vllm_omni.platforms.npu import is_a5
+
+                if not current_omni_platform.is_npu() or not is_a5():
+                    raise NotImplementedError("MXFP4 FourOverSix requires an Ascend A5 (950) NPU")
             if current_omni_platform.is_npu():
                 if self.is_checkpoint_mxfp4_serialized:
                     return NPUMxfp4LinearMethod(self, prefix=prefix)
@@ -281,8 +294,21 @@ class DiffusionMXFP4Config(QuantizationConfig):
 # ---------------------------------------------------------------------------
 
 
+def _validate_fouroversix_input(dtype: torch.dtype, k: int) -> None:
+    if dtype != torch.bfloat16:
+        raise ValueError(f"FourOverSix requires BF16 input, got {dtype}. Use --dtype bfloat16.")
+    if k % 32:
+        raise ValueError(f"FourOverSix requires local K divisible by 32, got {k}. Check tensor parallel size.")
+
+
 def _npu_quantize_mxfp4(x: torch.Tensor, scale_alg: int, recipe: str = "default") -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize weight or activation using the same explicit FP4 algorithm."""
+    if recipe == "fouroversix":
+        _validate_fouroversix_input(x.dtype, x.shape[-1])
+        from mindiesd.layers._custom_ops import quant_four_over_six_a5
+
+        return quant_four_over_six_a5(x.contiguous())
+
     import torch_npu
 
     if recipe == "mxfp4_c7":
@@ -363,6 +389,8 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
+        if self.quant_config.mxfp4_recipe == "fouroversix":
+            _validate_fouroversix_input(params_dtype, input_size_per_partition)
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs.get("weight_loader")
 
@@ -512,6 +540,8 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
 
         if self.quant_config.mxfp4_recipe == "mxfp4_c7":
             logger.info_once("Executed native C7 MXFP4 W4A4 npu_quant_matmul; packed FP4 operands, E8M0 scales")
+        elif self.quant_config.mxfp4_recipe == "fouroversix":
+            logger.info_once("Executed MXFP4 FourOverSix W4A4 npu_quant_matmul with E8M0 block scales")
         return output
 
 
@@ -542,6 +572,8 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
         **extra_weight_attrs,
     ) -> None:
         """Validate the recipe dtype before the shared lazy loader allocates weights."""
+        if self.quant_config.mxfp4_recipe == "fouroversix":
+            _validate_fouroversix_input(params_dtype, input_size_per_partition)
         if self.quant_config.mxfp4_recipe == "mxfp4_c7" and params_dtype == torch.float16:
             raise ValueError("native C7 weight does not support torch.float16; use a BF16 model")
         super().create_weights(

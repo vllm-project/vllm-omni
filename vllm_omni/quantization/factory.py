@@ -154,7 +154,18 @@ def _build_mxfp4(**kw: Any) -> QuantizationConfig:
     """Lazy import for W4A4 MXFP4 diffusion config (NPU only)."""
     from .mxfp4_config import DiffusionMXFP4Config
 
+    _normalize_serialized_mxfp4_layer_policy("mxfp4", kw)
     return DiffusionMXFP4Config(**kw)
+
+
+def _fouroversix_kwargs(kw: dict[str, Any]) -> dict[str, Any]:
+    if kw.get("mxfp4_recipe", "fouroversix") != "fouroversix":
+        raise ValueError("mxfp4_fouroversix requires mxfp4_recipe='fouroversix'")
+    return {**kw, "mxfp4_recipe": "fouroversix"}
+
+
+def _build_mxfp4_fouroversix(**kw: Any) -> QuantizationConfig:
+    return _build_mxfp4(**_fouroversix_kwargs(kw))
 
 
 def _build_mxfp4_fake(**kw: Any) -> QuantizationConfig:
@@ -229,6 +240,7 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "bitsandbytes": _build_bitsandbytes,
     "mxfp8": _build_mxfp8,
     "mxfp4": _build_mxfp4,
+    "mxfp4_fouroversix": _build_mxfp4_fouroversix,
     "mxfp4_fake": _build_mxfp4_fake,
     "mxfp4_dualscale": _build_mxfp4_dualscale,
     "svdquant": _build_svdquant,
@@ -360,8 +372,13 @@ def _build_modelopt_from_config(method: str, config: Mapping[str, Any]) -> Quant
 
 def _pop_method_name(spec: dict[str, Any]) -> str | None:
     method = spec.pop("method", None)
+    quant_method = spec.pop("quant_method", None)
     if method is None:
-        method = spec.pop("quant_method", None)
+        return quant_method
+    if quant_method is not None and _normalize_quant_method_alias(method) != _normalize_quant_method_alias(
+        quant_method
+    ):
+        raise ValueError(f"Conflicting method={method!r} and quant_method={quant_method!r}")
     return method
 
 
@@ -584,14 +601,19 @@ def resolve_quant_config_from_disk(
         return quant_config
 
     if isinstance(disk_qc, str):
-        qc_method = disk_qc
+        qc_method: str | None = disk_qc
         qc_kwargs: dict[str, Any] = {}
     else:
-        if not isinstance(disk_qc, Mapping) or "quant_method" not in disk_qc:
+        if not isinstance(disk_qc, Mapping):
             return quant_config
-        qc_method = disk_qc["quant_method"]
-        qc_kwargs = {k: v for k, v in disk_qc.items() if k != "quant_method"}
+        qc_kwargs = dict(disk_qc)
+        qc_method = _pop_method_name(qc_kwargs)
 
+    if qc_method is None:
+        return quant_config
+    if _normalize_quant_method_alias(qc_method) == "mxfp4_fouroversix":
+        qc_method = "mxfp4"
+        qc_kwargs = _fouroversix_kwargs(qc_kwargs)
     _normalize_serialized_mxfp4_layer_policy(qc_method, qc_kwargs)
 
     if quant_config is None:
@@ -611,8 +633,17 @@ def resolve_quant_config_from_disk(
             "Pass a matching --quantization flag or omit it for auto-detection."
         )
 
-    if isinstance(disk_qc, str):
+    if isinstance(disk_qc, str) and not qc_kwargs:
         return quant_config
+
+    if getattr(quant_config, "mxfp4_recipe", None) == "fouroversix":
+        from .mxfp4_config import validate_fouroversix_policy
+
+        validate_fouroversix_policy(
+            qc_kwargs.get("mxfp4_scale_alg", 0),
+            qc_kwargs.get("w4a8_fallback_steps"),
+            qc_kwargs.get("w4a8_fallback_layers"),
+        )
 
     # Serialized checkpoint metadata owns storage and BF16 layer routing. The
     # active config owns runtime step/layer policies, including explicit empty
@@ -622,7 +653,9 @@ def resolve_quant_config_from_disk(
             qc_kwargs[policy] = list(getattr(quant_config, policy))
     if active_method == "mxfp4" and hasattr(quant_config, "mxfp4_recipe"):
         recipe = quant_config.mxfp4_recipe
-        disk_recipe = qc_kwargs.get("mxfp4_recipe", recipe)
+        serialized = qc_kwargs.get("is_checkpoint_mxfp4_serialized", False)
+        default_recipe = "default" if serialized and recipe == "fouroversix" else recipe
+        disk_recipe = qc_kwargs.get("mxfp4_recipe", default_recipe)
         if disk_recipe != recipe:
             raise ValueError(
                 f"Checkpoint mxfp4_recipe={disk_recipe!r} conflicts with the active mxfp4_recipe={recipe!r}. "

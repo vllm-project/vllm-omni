@@ -26,6 +26,22 @@ Blackwell section.
 
 ## Hardware Support
 
+### Ascend A5 with MXFP4 FourOverSix
+
+Use an Ascend 950 with MindIE SD providing `quant_four_over_six_a5`.
+For the original BF16 model, run the following command in a fresh process.
+
+```bash
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni \
+    --enforce-eager --dtype bfloat16 --quantization mxfp4_fouroversix
+```
+
+The option applies to the high-noise and low-noise DiT experts. Check the
+worker log for `Executed MXFP4 FourOverSix W4A4 npu_quant_matmul` after the
+first forward pass. For an exported model, point `vllm serve` at the
+converted directory and omit `--quantization`. See the
+[checkpoint requirements](../../docs/user_guide/quantization/mxfp4.md#fouroversix-for-wan22-t2v-a14b-on-ascend-a5).
+
 ## GPU
 
 ### 8x NVIDIA H20 / H100 / A100 (standard multi-card serving)
