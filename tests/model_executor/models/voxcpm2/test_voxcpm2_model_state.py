@@ -787,7 +787,7 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
     vae = AudioVAE()
     tts = SimpleNamespace(audio_vae=vae, _encode_sample_rate=8000, patch_size=4, chunk_size=1, audio_start_token=9)
     model = _talker(torch.device("cpu"))
-    state = _state(model, 3, torch.device("cpu"), monkeypatch)
+    state = _state(model, 4, torch.device("cpu"), monkeypatch)
     model._pending_requests = []
     model._tts = tts
     model.config.bos_token_id = 1
@@ -809,24 +809,28 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
     )
     tts.text_tokenizer = lambda _text: [6]
     infos = []
-    for index, samples in enumerate(([1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0])):
+    named_bytes = np.asarray([1.0, 2.0, 3.0], dtype=np.float32).tobytes()
+    for index, samples in enumerate(([1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0], [8.0, 9.0, 10.0], None)):
         req_id = f"voice-{index}"
         state.add_request(index, SimpleNamespace(req_id=req_id))
         info = state.intermediate_buffer.buffers[index]
-        ref_bytes = np.asarray(samples, dtype=np.float32).tobytes()
-        info.update(req_id=req_id, text_token_ids=[[1, index + 2]], ref_audio=[[ref_bytes, 8000]])
-        if index == 0:
+        info.update(req_id=req_id, text_token_ids=[[1, index + 2]])
+        if samples is not None:
+            info.update(ref_audio=[[np.asarray(samples, dtype=np.float32).tobytes(), 8000]])
+        if index in (0, 3):
             info.update(voice_name="named", voice_created_at=42)
         if index == 2:
             prompt_bytes = np.asarray([11.0, 12.0, 13.0], dtype=np.float32).tobytes()
             info.update(prompt_audio=[[prompt_bytes, 8000]], prompt_text=["hello"])
+        if index == 3:
+            info.update(prompt_audio=[[named_bytes, 8000]], prompt_text=["named transcript"])
         infos.append(info)
     model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
-    assert vae.batch_sizes == [1, 1, 1, 1]
+    assert vae.batch_sizes == [1, 1, 1, 1, 1]
     for index, info in enumerate(infos):
         cache, embeds, text_mask, audio_mask, audio_feat, feat_embed = info["prepared_prefill"]
         individual_cache = model._build_prompt_cache(
-            ref_audio=info["ref_audio"][0],
+            ref_audio=info["ref_audio"][0] if info.get("ref_audio") else None,
             prompt_audio=info["prompt_audio"][0] if info.get("prompt_audio") else None,
             prompt_text=info["prompt_text"][0] if info.get("prompt_text") else None,
         )
@@ -835,7 +839,11 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
         text = model.model.embed_input_ids(inputs.text_token)
         feat = tts.enc_to_lm_proj(tts.feat_encoder(inputs.audio_feat))
         expected = (inputs.text_mask.unsqueeze(-1) * text + inputs.audio_mask.unsqueeze(-1) * feat).squeeze(0)
-        torch.testing.assert_close(cache["ref_audio_feat"], individual_cache["ref_audio_feat"])
+        assert cache["mode"] == individual_cache["mode"]
+        torch.testing.assert_close(
+            {key: value for key, value in cache.items() if isinstance(value, torch.Tensor)},
+            {key: value for key, value in individual_cache.items() if isinstance(value, torch.Tensor)},
+        )
         torch.testing.assert_close(embeds, expected)
         for actual, reference in zip(
             (text_mask, audio_mask, audio_feat, feat_embed),
@@ -855,19 +863,34 @@ def test_voice_clone_individual_encode_and_batched_embeddings_match_individual(m
             voice_name=info.get("voice_name"),
             voice_created_at=info.get("voice_created_at"),
             prepared_prefill=info["prepared_prefill"],
+            **{key: info[key] for key in ("ref_audio", "prompt_audio", "prompt_text") if key in info},
         )
         torch.testing.assert_close(consumed, expected)
     torch.testing.assert_close(
         speaker_cache[("named", "voxcpm2", 42)]["ref_audio_feat"],
         infos[0]["prepared_prefill"][0]["ref_audio_feat"],
     )
-    infos[0].pop("prepared_prefill")
-    state.slots[0].prefill_embeds = None
-    state.slots[0].prompt_cache = None
+    assert speaker_cache[("named", "voxcpm2", 42)]["mode"] == "reference"
+    continuation = speaker_cache[("named", "voxcpm2.continuation", 42)]
+    assert continuation["mode"] == "continuation"
+    torch.testing.assert_close(continuation["audio_feat"], infos[3]["prepared_prefill"][0]["audio_feat"])
+    for index in (0, 3):
+        infos[index].pop("prepared_prefill")
+        state.slots[index].prefill_embeds = None
+        state.slots[index].prompt_cache = None
     before = list(vae.batch_sizes)
     model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
     assert "prepared_prefill" not in infos[0]
+    assert "prepared_prefill" not in infos[3]
     assert vae.batch_sizes == before
+    del speaker_cache[("named", "voxcpm2", 42)]
+    infos[1].pop("prepared_prefill")
+    state.slots[1].prefill_embeds = None
+    state.slots[1].prompt_cache = None
+    model.preprocess_batch_mrv2(req_infos=infos, device=torch.device("cpu"))
+    assert infos[0]["prepared_prefill"][0]["mode"] == "reference"
+    assert "prepared_prefill" not in infos[3]
+    assert vae.batch_sizes == [*before, 1, 1]
 
 
 def test_raw_audio_encode_can_keep_features_on_model_device(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1040,3 +1063,62 @@ def test_prepared_reference_prefill_speaker_cache_owns_snapshot(monkeypatch):
     )
     feature.zero_()
     torch.testing.assert_close(cache_store["speaker"]["ref_audio_feat"], torch.ones(1, 4, 2))
+
+
+def test_named_voice_reference_and_continuation_prompt_caches_stay_separate(monkeypatch):
+    from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
+
+    model = _talker(torch.device("cpu"))
+    model._pending_requests, model._pending_batch_rows = [], []
+    model.config.bos_token_id = 1
+    state = _state(model, 4, torch.device("cpu"), monkeypatch)
+    model._get_multichar_zh_split = lambda: {}
+    model._speaker_cache = SpeakerEmbeddingCache(max_bytes=1 << 20)
+    model.model = SimpleNamespace(embed_input_ids=lambda ids: torch.zeros(*ids.shape, 6))
+    model._tts = SimpleNamespace(feat_encoder=lambda feat: torch.zeros(*feat.shape[:2], 6), enc_to_lm_proj=lambda x: x)
+    builds, prefills = [], []
+
+    def build_prompt_cache(ref_audio=None, prompt_audio=None, prompt_text=None):
+        if prompt_audio is None:
+            builds.append("reference")
+            return {"mode": "reference", "ref_audio_feat": torch.ones(3, 4, 2)}
+        builds.append("continuation")
+        return {"mode": "continuation", "audio_feat": torch.ones(3, 4, 2), "prompt_text": prompt_text}
+
+    def build_prefill_inputs(_token_ids, _dev, *, state):
+        prefills.append(dict(state.prompt_cache))
+        return _PrefillInputs(
+            text_token=torch.zeros(1, 4, dtype=torch.int32),
+            audio_feat=torch.zeros(1, 4, 4, 2),
+            text_mask=torch.ones(1, 4, dtype=torch.int32),
+            audio_mask=torch.zeros(1, 4, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(model, "_build_prompt_cache", build_prompt_cache)
+    monkeypatch.setattr(model, "_build_prefill_inputs", build_prefill_inputs)
+    audio = [np.zeros(8, dtype=np.float32).tobytes(), 16000]
+    requests = [
+        {"ref_audio": [audio]},
+        {"prompt_audio": [audio], "prompt_text": ["first transcript"]},
+        {"prompt_audio": [audio], "prompt_text": ["second transcript"]},
+        {"ref_audio": [audio]},
+    ]
+    for slot, conditioning in enumerate(requests):
+        req_id = f"req-{slot}"
+        state.add_request(slot, SimpleNamespace(req_id=req_id))
+        model.preprocess(
+            torch.ones(4, dtype=torch.long),
+            None,
+            req_id=req_id,
+            slot_index=slot,
+            batch_row=slot,
+            _omni_is_prefill=True,
+            text_token_ids=[[1, 2]],
+            voice_name="alice",
+            voice_created_at=7,
+            **conditioning,
+        )
+
+    assert builds == ["reference", "continuation"]
+    assert [cache["mode"] for cache in prefills] == ["reference", "continuation", "continuation", "reference"]
+    assert prefills[2]["prompt_text"] == "second transcript"

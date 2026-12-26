@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Explicit VoxCPM2 reference audio must not inherit a named-voice identity."""
+"""VoxCPM2 named-voice conditioning: inline references and stored transcripts."""
 
 import asyncio
 
@@ -71,3 +71,20 @@ def test_registered_reference_keeps_cache_identity(adapter, voice):
     else:
         adapter.ctx.server._load_uploaded_audio.assert_not_called()
         assert info["voice_profile"] == adapter.capabilities.precomputed_speakers[voice]
+
+
+@pytest.mark.parametrize(
+    ("request_ref_text", "expected"),
+    [(None, "stored transcript"), ("  ", "stored transcript"), ("request transcript", "request transcript")],
+)
+def test_uploaded_voice_uses_stored_ref_text_for_continuation(adapter, request_ref_text, expected):
+    adapter.ctx.server.uploaded_speakers["alice"]["ref_text"] = "stored transcript"
+    request = OpenAICreateSpeechRequest(input="Hello", voice="alice", ref_text=request_ref_text)
+
+    prepared = asyncio.run(adapter.build(request, [], has_inline_ref_audio=False))
+
+    info = prepared.prompt["additional_information"]
+    assert "reference_audio" not in info
+    assert info["prompt_text"] == [expected]
+    assert info["prompt_audio"][0][1] == 16000
+    assert info["voice_name"] == "alice"
