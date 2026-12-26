@@ -30,6 +30,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     HostWeightPlan,
     HostWeightPlanResult,
     TensorBinding,
+    _add_safetensors_source,
     build_checkpoint_binding_plan,
     build_checkpoint_mmap_plan,
 )
@@ -2640,6 +2641,25 @@ def test_hsdp_checkpoint_plan_honors_remap_and_rejects_missing(tmp_path, checkpo
     else:
         assert result.plan is None
         assert "no checkpoint binding" in result.fallback_reason
+
+
+@pytest.mark.parametrize(
+    "allow_patterns",
+    [None, ["model.safetensors", "model-*.safetensors"], ["model-*.safetensors", "model.safetensors"]],
+)
+def test_plan_bracketed_folder(tmp_path, allow_patterns):
+    folder = tmp_path / "H3[beta]"
+    folder.mkdir()
+    save_file({"a": torch.zeros(1)}, folder / "model.safetensors")
+    save_file({"a": torch.ones(1)}, folder / "model-00001.safetensors")
+    save_file({"b": torch.ones(1)}, folder / "model-00002.safetensors")
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001.safetensors", "b": "model-00002.safetensors"}})
+    )
+    bindings: dict[str, list[tuple[str, str]]] = {}
+    _add_safetensors_source(str(folder), "", None, bindings, allow_patterns=allow_patterns)
+    _, files, _ = _make_loader_with_weights([])._prepare_weights(str(folder), None, None, False, allow_patterns)
+    assert {path for entries in bindings.values() for _, path in entries} == set(files)
 
 
 @pytest.mark.parametrize(

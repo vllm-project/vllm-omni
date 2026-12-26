@@ -3,7 +3,7 @@
 
 import importlib
 import inspect
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 from vllm.logger import init_logger
@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 _NATIVE_SINGLE_FILE_MODELS = {
     "AnimaPipeline": ("AnimaModularPipeline",),
+    "MiniMaxH3Pipeline": ("MiniMaxH3ModularPipeline",),
 }
 
 
@@ -38,6 +39,17 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
         if model_class_name == canonical or model_class_name in aliases:
             return canonical
     return None
+
+
+_SINGLE_FILE_CONFIGS = {
+    "MiniMaxH3Pipeline": "vllm_omni.diffusion.models.minimax_h3.single_file.transformer_config",
+}
+
+
+def single_file_config(canonical: str, path: str) -> dict[str, Any]:
+    """Return the DiT config a native single-file pipeline derives from its checkpoint."""
+    qualname = _SINGLE_FILE_CONFIGS.get(canonical)
+    return {} if qualname is None else resolve_obj_by_qualname(qualname)(path)
 
 
 _DIFFUSION_MODELS = {

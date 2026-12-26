@@ -95,6 +95,11 @@ class _MiniMaxH3DirectMmapAdapter:
                 fuse=_fuse_rows,
                 expected_shapes=gate_expected,
             )
+        if getattr(self.pipeline.get_submodule(runtime_name.partition(".")[0]), "_comfy_layout", False):
+            return DirectMmapTensorPolicy(
+                allow_custom_loader=True,
+                transform=torch.Tensor.float if target.dtype == torch.float32 else None,
+            )
         transform = None
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):

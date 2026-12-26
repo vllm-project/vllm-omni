@@ -96,6 +96,8 @@ def resolve_minimax_h3_encoder_model_root(
     task_type: str | None,
 ) -> str:
     path = Path(model)
+    if path.is_file():
+        raise ValueError("disaggregated MiniMax-H3 deployments need a component tree, not a single-file checkpoint")
     partition = resolve_minimax_h3_partition(model, task_type, auto_partition="fl2va")
     modular = is_minimax_h3_modular(model, revision)
     if modular:
