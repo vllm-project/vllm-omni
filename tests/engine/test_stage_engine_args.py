@@ -57,6 +57,8 @@ from vllm_omni.engine.stage_init_utils import (
     build_engine_args_dict_from_omni_stage_config,
     build_legacy_engine_args_dict,
 )
+from vllm_omni.model_executor.models.qwen2_5_omni.pipeline import QWEN2_5_OMNI_PIPELINE
+from vllm_omni.model_executor.models.qwen3_omni.pipeline import QWEN3_OMNI_PIPELINE
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -589,6 +591,27 @@ def test_typed_llm_engine_args_preserve_legacy_adapter_behavior(tmp_path, adapte
     assert talker_args["worker_cls"] == "test.generation.Worker"
     assert talker_args["disable_hybrid_kv_cache_manager"] is True
     assert talker_args["enable_prefix_caching"] is False
+
+
+@pytest.mark.parametrize("pipeline", [QWEN2_5_OMNI_PIPELINE, QWEN3_OMNI_PIPELINE], ids=["qwen2.5", "qwen3"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_generation_stage_forces_prefix_caching_off(tmp_path, pipeline, enabled):
+    model = _fake_model_root(pipeline, tmp_path)
+    deploy = load_deploy_config(_DEPLOY_DIR / pipeline.default_deploy_config_name)
+    legacy_stages, omni_config = _legacy_and_typed_stages(
+        pipeline,
+        deploy,
+        model,
+        cli_overrides={"enable_prefix_caching": enabled},
+    )
+    assert stage_init_utils._to_dict(legacy_stages[2].engine_args)["enable_prefix_caching"] is enabled
+    assert omni_config.stage_by_id(2).cache_config.enable_prefix_caching is enabled
+
+    for stage_id, expected in ((0, enabled), (1, enabled), (2, False)):
+        legacy_args = build_legacy_engine_args_dict(legacy_stages[stage_id], model)
+        typed_args = build_engine_args_dict_from_omni_stage_config(omni_config.stage_by_id(stage_id), model)
+        assert legacy_args["enable_prefix_caching"] is expected
+        assert typed_args["enable_prefix_caching"] is expected
 
 
 def test_stage_lora_reaches_projected_engine_args_only_on_owning_stage(tmp_path):
