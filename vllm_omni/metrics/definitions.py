@@ -30,6 +30,26 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
+# First-audio timestamp as reported by the active request backend; the
+# scope differs per backend and the printed header must not claim one:
+# - HTTP /v1/audio/speech (async_request_openai_audio_speech): client-side
+#   delivery arrival; includes the initial-burst reserve hold from #10194.
+# - HTTP openai-chat-omni audio path (async_request_openai_chat_omni_completions):
+#   client-side arrival of the first audio chunk; does not pass through the
+#   initial-burst reserve (that reserve is speech-endpoint only).
+# - WebSocket duplex backends (duplex eval / omniinteract /
+#   openai-realtime-duplex / openai-realtime-tts): the server's
+#   accepted-native-append -> first-audio measurement when the server
+#   reports ttfp_ms (engine_session stamps the origin server-monotonic;
+#   pending turns keep the latest append before first output, so
+#   overlapping user speech can shorten it; the client prefers the
+#   server number over its own receive delta), else the client receive
+#   delta.
+# - Realtime seed-TTS WS bench (run_realtime_seed_tts): the client
+#   receive delta measured from the end of reference speech; no server
+#   ttfp preference.
+# The generation-side stage metric is reported separately as AUDIO_TTFPS
+# ("Serving Time to First Packet").
 AUDIO_TTFP = "audio_ttfp"
 AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
