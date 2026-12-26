@@ -7,8 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator
-from functools import wraps
+from collections.abc import Callable, Iterator
+from functools import lru_cache, wraps
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
 
 logger = init_logger(__name__)
@@ -187,6 +189,123 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     recovered_addend = total - product
     sum_error = (product - (total - recovered_addend)) + (addend - recovered_addend)
     return total + (product_error + sum_error)
+
+
+def prepare_pro_rope() -> None:
+    """Register the SD vendor paths before CANN initializes its custom-op registry."""
+    if is_a5() and find_spec("mindiesd") is not None:
+        import mindiesd  # noqa: F401
+
+
+@lru_cache(maxsize=2)
+def _eagle_op(name: str) -> Callable | None:
+    """Use only pre-registered ops. CANN can freeze its vendor paths before the first forward."""
+    from inspect import signature
+
+    if not is_a5():
+        return None
+    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
+    if native is None:
+        return None
+    try:
+        from mindiesd import fused_ops
+    except ImportError:
+        return None
+    op = getattr(fused_ops, name, None)
+    if op is None:
+        return None
+    required = {"rotary_dim", "rope_fused"}
+    if name == "eagle_split_norm_rope_concat_v2":
+        required.update(("norm_bf16_gain", "k_cache_mode"))
+    for args in (signature(op).parameters.keys(), {arg.name for arg in native._schema.arguments}):
+        if "rope_sections" in args or not required <= args:
+            return None
+    available = True
+
+    @wraps(op)
+    def invoke(*args, **kwargs):
+        nonlocal available
+        if not available:
+            return None
+        try:
+            return op(*args, **kwargs)
+        except RuntimeError as exc:
+            if "EZ1008" not in str(exc) or "The tiling function does not exist" not in str(exc):
+                raise
+            available = False
+            logger.warning(
+                "CANN cannot find %s tiling. Load MindIE-SD before NPU initialization. Using Vidu RoPE.", name
+            )
+            return None
+
+    return invoke
+
+
+def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None) -> bool:
+    cos, sin, widths = phases
+    return (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.shape[-1] == 128
+        and 1 <= x.shape[1] <= 128
+        and 0 < x.numel() <= 2**31 - 1
+        and widths in ((32, 48, 48), (32,))
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.shape == sin.shape == (x.shape[0], sum(widths) // 2)
+        and all(w is None or w.dtype == torch.bfloat16 for w in weights)
+    )
+
+
+def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, *, fused: bool) -> Tensor | None:
+    if not _supports_pro_rope(x, phases, weight):
+        return None
+    qkv_head_stride = 3 * x.shape[-1]
+    if not x.is_contiguous() and x.stride() != (x.shape[1] * qkv_head_stride, qkv_head_stride, 1):
+        return None
+    op = _eagle_op("eagle_norm_rope")
+    if op is None:
+        return None
+    return op(
+        x,
+        None if weight is None else weight.contiguous(),
+        phases.cos.contiguous(),
+        phases.sin.contiguous(),
+        rotary_dim=list(phases.widths),
+        rope_fused=fused,
+        epsilon=1e-6,
+    )
+
+
+def try_eagle_qkv(
+    packed: Tensor,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    phases: RotaryPhases,
+    *,
+    fused: bool,
+    k_output: str,
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None] | None:
+    if not _supports_pro_rope(packed, phases, q_weight, k_weight):
+        return None
+    op = _eagle_op("eagle_split_norm_rope_concat_v2")
+    if op is None:
+        return None
+    return op(
+        packed.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        phases.cos.contiguous(),
+        phases.sin.contiguous(),
+        split_sizes=None,
+        norm_type=3,
+        rope_mode=1,
+        epsilon=1e-6,
+        output_bnsd=False,
+        rotary_dim=list(phases.widths),
+        rope_fused=fused,
+        norm_bf16_gain=True,
+        k_cache_mode={"none": 0, "raw": 1, "normalized": 2}[k_output],
+    )
 
 
 def apply_grouped_rotary(

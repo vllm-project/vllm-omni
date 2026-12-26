@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import torch
 import torch.distributed as dist
@@ -17,10 +17,11 @@ from torch.nn import functional as F
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
-from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
+from .kernels.rope import RotaryPhases, apply_pro_qkv, apply_pro_rope, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
@@ -48,6 +49,8 @@ from .utils import (
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
+
+current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
 
 
 class EditingWindow(NamedTuple):
@@ -579,6 +582,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_pending=caption_pending,
                         reference_kv=None if reference_kv is None else reference_kv[i],
                         reference_pending=reference_pending,
+                        save_kv=save_kv,
                     )
                     if save_kv:
                         pending.append((*history, current) if paged is None else current)
@@ -635,6 +639,7 @@ class ViduS3MoEBackbone(nn.Module):
                         history,
                         cache_sink,
                         workspace=workspace,
+                        save_kv=save_kv,
                     )
                     if save_kv:
                         if workspace is not None:
@@ -772,7 +777,7 @@ def history_parts(history: EditingHistory, pos: EditingPositions) -> tuple[list[
     values = [value for _, value in history[: pos.sink_frames]]
     if len(history) > pos.sink_frames:
         hk, hv = (torch.cat(parts) for parts in zip(*history[pos.sink_frames :]))
-        keys.append(apply_rotary(hk, pos.window, fused=True))
+        keys.append(apply_pro_rope(hk, pos.window, fused=True))
         values.append(hv)
     return keys, values
 
@@ -1045,8 +1050,10 @@ class MoEAttention(nn.Module):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        save_kv: bool = True,
     ):
         shape = (self.heads, 3, self.head_dim)
+        k_output: Literal["raw", "none"] = "raw" if save_kv else "none"
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
         video = gather_sequence(video, video_counts, self.tp_group)
@@ -1054,10 +1061,20 @@ class MoEAttention(nn.Module):
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        qkv = self.x_qkv(video)
-        q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-        del qkv
-        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
+        q, k, v, raw_k = apply_pro_qkv(
+            self.x_qkv(video).unflatten(-1, shape),
+            pos.video,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            k_output=k_output,
+        )
+        aq, ak, av, raw_ak = apply_pro_qkv(
+            self.a_qkv(audio).unflatten(-1, shape),
+            pos.audio,
+            self.a_q_layernorm.weight,
+            self.a_k_layernorm.weight,
+            k_output=k_output,
+        )
         if caption_kv is None:
             cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
             cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
@@ -1066,31 +1083,14 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = (
-            apply_rotary(q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-            + identity
-        )
-        k = (
-            apply_rotary(raw_k, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-            + identity
-        )
-        aq = apply_rotary(aq, pos.audio, norm_weight=self.a_q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-        ak = apply_rotary(
-            raw_ak, pos.audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-        )
+        q = q + identity
+        k = k + identity
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(
-                apply_rotary(
-                    hk, pos.history_video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-                )
-                + identity
-            )
+            video_keys.append(apply_pro_rope(hk, pos.history_video, self.k_layernorm.weight) + identity)
             video_values.append(hv)
-            hak = apply_rotary(
-                hak, pos.history_audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-            )
+            hak = apply_pro_rope(hak, pos.history_audio, self.a_k_layernorm.weight)
             video_keys.append(hak)
             video_values.append(history_audio_value)
             audio_keys.append(hak)
@@ -1104,25 +1104,27 @@ class MoEAttention(nn.Module):
         elif pos.references is not None:
             ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
             refs = gather_sequence(refs, ref_counts, self.tp_group)
-            rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
-            identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = (
-                apply_rotary(
-                    rk, pos.references, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+            if self.c_proj is not None:
+                rq, rk, rv, _ = apply_pro_qkv(
+                    self.x_qkv(refs).unflatten(-1, shape),
+                    pos.references,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
                 )
-                + identity
-            )
+                identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
+                rk = rk + identity
+                rq = rq + identity
+            else:
+                rqkv = self.x_qkv(refs).unflatten(-1, shape)
+                rv = rqkv[:, :, 2, :].contiguous()
+                identity = self.r_embed(pos.reference_ids).to(rqkv.dtype).unsqueeze(1)
+                rk = apply_pro_rope(rqkv[:, :, 1, :], pos.references, self.k_layernorm.weight) + identity
+                del rqkv
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             video_keys.append(rk)
             video_values.append(rv)
             if self.c_proj is not None:
-                rq = (
-                    apply_rotary(
-                        rq, pos.references, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-                    )
-                    + identity
-                )
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [
                     self._attention(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)
@@ -1140,7 +1142,8 @@ class MoEAttention(nn.Module):
         if self.c_proj is not None and caption_kv is None:
             out = self._attention(cq[None], ck[None], cv[None])
             caption_out = reduce_scatter_sequence(self.c_proj(out[0].flatten(1)), caption_counts, self.tp_group)
-        return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
+        current = (raw_k, v, raw_ak, av) if save_kv else None
+        return video_out, audio_out, ref_out, caption_out, current
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
         shape = (self.heads, 3, self.head_dim)
@@ -1155,13 +1158,7 @@ class MoEAttention(nn.Module):
                 self.x_qkv(refs[offset : offset + size]).unflatten(-1, shape),
                 self.tp_group,
             )
-            rq, rk, rv = (x.contiguous() for x in rqkv.unbind(-2))
-            rq = apply_rotary(
-                rq, rope, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
-            )
-            rk = apply_rotary(
-                rk, rope, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
-            )
+            rq, rk, rv, _ = apply_pro_qkv(rqkv, rope, self.q_layernorm.weight, self.k_layernorm.weight, fused=True)
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
             ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
             ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
@@ -1203,26 +1200,27 @@ class MoEAttention(nn.Module):
         cache_sink: bool,
         *,
         workspace: EditingAttentionWorkspace | None = None,
+        save_kv: bool = True,
     ):
-        shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
-        q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-        del qkv
-        normalized_k = self.k_layernorm(k)
-        q = apply_rotary(
-            q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+        shape = (self.heads, 3, self.head_dim)
+        save_rolling_k = save_kv and not cache_sink
+        normalize_k_separately = video.device.type == "cuda" or save_rolling_k
+        q, k, v, normalized_k = apply_pro_qkv(
+            self.x_qkv(gather_sequence(video, counts, self.tp_group)).unflatten(-1, shape),
+            pos.video,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            fused=True,
+            k_output="normalized" if normalize_k_separately else "none",
         )
-        k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
-            qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
-            sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-            del qkv
-            sq = apply_rotary(
-                sq, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
-            )
-            sk = apply_rotary(
-                sk, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            sq, sk, sv, _ = apply_pro_qkv(
+                self.x_qkv(gather_sequence(source, counts, self.tp_group)).unflatten(-1, shape),
+                pos.video,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+                fused=True,
             )
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)
@@ -1246,7 +1244,8 @@ class MoEAttention(nn.Module):
         if source is not None and self.c_proj is not None:
             out = self._attention(sq[None], sk[None], sv[None])
             source_out = self.x_proj(heads_to_sequence(out[0], counts, self.tp_group).flatten(1))
-        return video_out, source_out, (k if cache_sink else normalized_k, v)
+        current = (k if cache_sink else normalized_k, v) if save_kv else None
+        return video_out, source_out, current
 
 
 class MoEBlock(ViduS3BackboneBlock):
@@ -1325,6 +1324,7 @@ class MoEBlock(ViduS3BackboneBlock):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        save_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
@@ -1344,6 +1344,7 @@ class MoEBlock(ViduS3BackboneBlock):
             caption_pending=caption_pending,
             reference_kv=reference_kv,
             reference_pending=reference_pending,
+            save_kv=save_kv,
         )
         if rx is not None:
             refs = refs + self.norm(rx) * rg
@@ -1391,6 +1392,7 @@ class MoEBlock(ViduS3BackboneBlock):
         cache_sink,
         *,
         workspace: EditingAttentionWorkspace | None = None,
+        save_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         if source is not None:
@@ -1403,6 +1405,7 @@ class MoEBlock(ViduS3BackboneBlock):
             history,
             cache_sink,
             workspace=workspace,
+            save_kv=save_kv,
         )
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         video = video + self.norm(vx) * xg

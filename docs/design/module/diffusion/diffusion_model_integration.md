@@ -162,6 +162,32 @@ cached thought tokens or receiving incomplete image/CFG coverage is rejected
 before injection. Full recomputation can still drop thoughts. Standalone text
 requests and AR outputs without a completed CoT retain their template path.
 
+## Vidu-S3 Pro RoPE on Ascend
+
+On Ascend 950, the Avatar and Editing backbones use MindIE-SD Eagle V2
+for compatible BF16 QKV projections. When imported, the Pro backbone calls
+`prepare_diffusion_op_runtime("vidu_s3_pro_rope")`. The NPU platform loads
+MindIE-SD on A5 to register its vendor paths. The adapter caches the device
+and API checks per operator, and validates each input's shape, dtype and
+layout at dispatch. Launchers that initialize CANN before
+importing the model should load MindIE-SD before NPU setup. If CANN
+cannot find an Eagle tiling function, Pro falls back for that operator.
+Both the Python wrapper and the native operator must accept section
+widths through `rotary_dim`. Older builds with
+`rope_sections` fall back to the model implementation because their RMSNorm
+rounding can differ. Run `test_vidu_pro_eagle_v2_matches_reference` on the
+installed build to check Q, K, V and the cached keys.
+
+Avatar caches raw video and audio keys. Editing caches rotated sink keys
+and normalized rolling keys. MindIE-SD `eagle_norm_rope` handles
+history keys and the last Avatar layer's reference keys. Editing passes
+no weight for normalized rolling keys. Its second segment rotation stays
+in BF16 after spatial RoPE. Mini and Refiner keep their existing paths.
+When the entry point is unavailable or the input layout is unsupported,
+the backbone applies the same operations through the existing rotary path.
+On CUDA and ROCm, Editing continues to normalize the target key in PyTorch
+before applying rotary embeddings, even when the step discards that key.
+
 ## Shared RMSNorm residual precision on NPU
 
 The shared `RMSNorm.forward_npu` uses `torch_npu.npu_add_rms_norm` when `x`
