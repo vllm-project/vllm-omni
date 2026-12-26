@@ -68,7 +68,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
     require_request_id,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
@@ -390,7 +390,6 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         # Omni AR runner contract.
         self.have_multimodal_outputs = True
         self.has_preprocess = True
-        self.prefer_model_sampler = True
         self.has_postprocess = True  # per-step greedy function-channel token
         self.requires_full_prefix_cached_hidden_states = False
         # The per-step function token is a scalar; no GPU-resident buffers needed.

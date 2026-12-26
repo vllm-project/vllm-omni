@@ -390,6 +390,7 @@ class OmniEngineArgs(EngineArgs):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
@@ -731,6 +732,7 @@ class OmniEngineArgs(EngineArgs):
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
             supports_duplex_mrv2=self.supports_duplex_mrv2,
+            duplex_verifier_method=self.duplex_verifier_method,
             supports_resumable_speech=self.supports_resumable_speech,
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
