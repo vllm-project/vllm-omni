@@ -5,8 +5,17 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from typing import Any
+
+import numpy as np
+import torch
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN = 2048
 
 FISH_TEXT_ONLY_SYSTEM_PROMPT = "convert the provided text to speech"
 FISH_CLONE_SYSTEM_PROMPT_PREFIX = "convert the provided text to speech reference to the following:\n\nText:\n"
@@ -136,3 +145,96 @@ def estimate_fish_voice_clone_prompt_len_from_normalized(
         [0] * semantic_len,
     )
     return len(prompt_ids)
+
+
+def _reference_audio_sample_count(wav: list[float] | np.ndarray | torch.Tensor) -> int:
+    shape = wav.shape if isinstance(wav, (np.ndarray, torch.Tensor)) else np.asarray(wav).shape
+    if not shape or 0 in shape:
+        return 0
+    if len(shape) == 1:
+        return int(shape[0])
+    if len(shape) == 2:
+        channels_first = shape[0] <= 8 and shape[1] > shape[0]
+        channels_last = not channels_first and shape[-1] <= 8 and shape[0] > shape[-1]
+        return int(shape[0] if channels_last else shape[1])
+    return int(shape[-1])
+
+
+def estimate_fish_ref_code_len(
+    ref_audio_wav: list[float] | np.ndarray | torch.Tensor,
+    ref_audio_sr: int,
+) -> int:
+    """Estimate Fish Speech DAC semantic token length from decoded reference audio."""
+    from vllm_omni.model_executor.models.fish_speech.dac_utils import (
+        DAC_HOP_LENGTH,
+        DAC_SAMPLE_RATE,
+    )
+
+    if isinstance(ref_audio_sr, bool):
+        raise ValueError("Reference audio sample rate must be a positive integer")
+    sr = int(ref_audio_sr)
+    n_samples = _reference_audio_sample_count(ref_audio_wav)
+    if sr <= 0 or n_samples <= 0:
+        raise ValueError("Reference audio must contain samples and a positive sample rate")
+    resampled_len = max(1, math.ceil(n_samples * DAC_SAMPLE_RATE / sr))
+    return max(1, math.ceil(resampled_len / DAC_HOP_LENGTH))
+
+
+def _to_float32_wav_tensor(ref_audio_wav: list[float] | np.ndarray | torch.Tensor) -> torch.Tensor:
+    if isinstance(ref_audio_wav, torch.Tensor):
+        return ref_audio_wav.detach().to(dtype=torch.float32)
+    wav_np = np.asarray(ref_audio_wav, dtype=np.float32)
+    if not wav_np.flags.writeable:
+        wav_np = wav_np.copy()
+    return torch.from_numpy(wav_np)
+
+
+def build_fish_clone_inputs(
+    tokenizer: Any,
+    text: str,
+    ref_text: str,
+    ref_audio_wav: list[float] | np.ndarray | torch.Tensor,
+    ref_audio_sr: int,
+    *,
+    fallback_prompt_len: int | None = None,
+) -> tuple[list[int], dict[str, Any]]:
+    """Build placeholder token IDs and structured voice-clone metadata for Fish Speech.
+
+    Preserves the decoded waveform's channel layout (for example, offline stereo
+    arrays passed through to the DAC encoder) as a float32 tensor. When
+    ``fallback_prompt_len`` is ``None``, prompt-length estimation errors
+    propagate; when set, estimation failures log a warning and fall back to that
+    placeholder length.
+    """
+    if fallback_prompt_len is not None and (isinstance(fallback_prompt_len, bool) or fallback_prompt_len <= 0):
+        raise ValueError("fallback_prompt_len must be a positive integer or None")
+
+    normalized_text, normalized_ref_text = normalize_fish_voice_clone_texts(text, ref_text)
+    wav_tensor = _to_float32_wav_tensor(ref_audio_wav)
+
+    try:
+        semantic_len = estimate_fish_ref_code_len(wav_tensor, ref_audio_sr)
+        prompt_len = estimate_fish_voice_clone_prompt_len_from_normalized(
+            tokenizer,
+            normalized_text,
+            normalized_ref_text,
+            semantic_len,
+        )
+    except Exception as exc:
+        if fallback_prompt_len is None:
+            raise
+        logger.warning(
+            "Failed to estimate Fish Speech prompt length, using fallback %d: %s",
+            fallback_prompt_len,
+            exc,
+        )
+        prompt_len = fallback_prompt_len
+
+    additional_information: dict[str, Any] = {
+        "text": normalized_text,
+        "ref_text": normalized_ref_text,
+        "ref_audio_wav": wav_tensor,
+        "ref_audio_sr": int(ref_audio_sr),
+        "fish_structured_voice_clone": True,
+    }
+    return [1] * prompt_len, additional_information

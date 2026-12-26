@@ -87,8 +87,11 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.stats import OrchestratorAggregator
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import COSYVOICE3_PIPELINE
 from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
+    DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN,
     FISH_TEXT_ONLY_SYSTEM_PROMPT,
     build_fish_voice_clone_prompt_ids,
+    estimate_fish_ref_code_len,
+    estimate_fish_voice_clone_prompt_len_from_normalized,
 )
 from vllm_omni.model_executor.models.ming_flash_omni.reference_audio import unpack_reference_audio
 from vllm_omni.model_executor.models.ming_tts.constants import (
@@ -6119,9 +6122,9 @@ class TestFishSpeechServing:
         assert "<|speaker:0|>你好，[laughing]欢迎回来。<|speaker:1|>我也来了。" in encoded_texts
         assert all(allowed_special is None for _, _, allowed_special in tokenizer.calls)
 
-    def test_build_fish_clone_prompt_normalizes_text_fields(self, fish_speech_server, mocker: MockerFixture):
-        fish_speech_server._adapter._tokenizer = _FakeFishTokenizer()
-        fish_speech_server._adapter._estimate_prompt_len = mocker.MagicMock(return_value=123)
+    def test_build_fish_clone_prompt_normalizes_text_fields(self, fish_speech_server):
+        tokenizer = _FakeFishTokenizer()
+        fish_speech_server._adapter._tokenizer = tokenizer
 
         request = OpenAICreateSpeechRequest(
             input="<speaker:1>你好，欢迎回来。",
@@ -6134,18 +6137,97 @@ class TestFishSpeechServing:
             has_inline_ref_audio=False,
         )
 
-        assert prompt["prompt_token_ids"] == [1] * 123
+        expected_semantic_len = estimate_fish_ref_code_len([0.1, 0.2, 0.3], 24000)
+        expected_len = estimate_fish_voice_clone_prompt_len_from_normalized(
+            _FakeFishTokenizer(),
+            "<|speaker:1|>你好，欢迎回来。",
+            "<|speaker:0|>参考音频的原始文本。",
+            expected_semantic_len,
+        )
+        assert prompt["prompt_token_ids"] == [1] * expected_len
         info = prompt["additional_information"]
         assert info["text"] == "<|speaker:1|>你好，欢迎回来。"
         assert info["ref_text"] == "<|speaker:0|>参考音频的原始文本。"
         assert info["fish_structured_voice_clone"] is True
         assert isinstance(info["ref_audio_wav"], torch.Tensor)
         assert info["ref_audio_wav"].dtype == torch.float32
-        fish_speech_server._adapter._estimate_prompt_len.assert_called_once_with(
-            "<|speaker:1|>你好，欢迎回来。",
-            "<|speaker:0|>参考音频的原始文本。",
-            ([0.1, 0.2, 0.3], 24000),
+        assert info["ref_audio_sr"] == 24000
+
+    def test_build_fish_clone_prompt_falls_back_to_2048_on_estimation_error(self, fish_speech_server, caplog):
+        tokenizer = _FakeFishTokenizer()
+        tokenizer._vocab.pop("<|audio_start|>")
+        fish_speech_server._adapter._tokenizer = tokenizer
+
+        request = OpenAICreateSpeechRequest(
+            input="<speaker:1>你好。",
+            ref_text="参考文本。",
         )
+
+        with caplog.at_level("WARNING"):
+            prompt = fish_speech_server._adapter._build_prompt(
+                request,
+                ref_audio_data=([0.1, 0.2, 0.3], 24000),
+                has_inline_ref_audio=False,
+            )
+
+        assert prompt["prompt_token_ids"] == [1] * DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN
+        assert "using fallback 2048" in caplog.text
+        info = prompt["additional_information"]
+        assert info["text"] == "<|speaker:1|>你好。"
+        assert info["ref_text"] == "<|speaker:0|>参考文本。"
+        assert info["fish_structured_voice_clone"] is True
+
+    def test_build_fish_clone_prompt_preserves_uploaded_voice_and_inline_precedence(
+        self, fish_speech_server, mocker: MockerFixture
+    ):
+        fish_speech_server._adapter._tokenizer = _FakeFishTokenizer()
+        fish_speech_server.uploaded_speakers["myvoice"] = {"created_at": 1700000000}
+        fish_speech_server._voice_created_at = mocker.MagicMock(return_value=1700000000)
+
+        request = OpenAICreateSpeechRequest(
+            input="hello fish",
+            ref_text="reference transcript",
+            voice="MyVoice",
+            max_new_tokens=512,
+        )
+
+        uploaded_prompt = fish_speech_server._adapter._build_prompt(
+            request,
+            ref_audio_data=([0.1, 0.2, 0.3], 24000),
+            has_inline_ref_audio=False,
+        )
+        uploaded_info = uploaded_prompt["additional_information"]
+        assert uploaded_info["voice_name"] == "myvoice"
+        assert uploaded_info["voice_created_at"] == 1700000000
+        assert uploaded_info["max_new_tokens"] == 512
+
+        inline_prompt = fish_speech_server._adapter._build_prompt(
+            request,
+            ref_audio_data=([0.1, 0.2, 0.3], 24000),
+            has_inline_ref_audio=True,
+        )
+        inline_info = inline_prompt["additional_information"]
+        assert "voice_name" not in inline_info
+        assert "voice_created_at" not in inline_info
+        assert inline_info["max_new_tokens"] == 512
+
+    def test_fish_speech_adapter_build_preserves_cache_salt_and_ref_audio_key(
+        self, fish_speech_server, mocker: MockerFixture
+    ):
+        fish_speech_server._adapter._tokenizer = _FakeFishTokenizer()
+        fish_speech_server._resolve_ref_audio = mocker.AsyncMock(return_value=([0.1, 0.2, 0.3], 24000, "audio-key-1"))
+
+        request = OpenAICreateSpeechRequest(
+            input="hello fish",
+            ref_audio="file:///tmp/ref.wav",
+            ref_text="reference transcript",
+        )
+        prepared = asyncio.run(fish_speech_server._adapter.build(request, [], has_inline_ref_audio=True))
+
+        assert prepared.model_type == "fish_speech"
+        assert prepared.tts_params == {"ref_audio_cache_key": "audio-key-1"}
+        assert isinstance(prepared.prompt.get("cache_salt"), str) and prepared.prompt["cache_salt"]
+        assert prepared.prompt["additional_information"]["fish_structured_voice_clone"] is True
 
     def test_build_fish_clone_prompt_keeps_audio_boundary_tokens(self):
         tokenizer = _FakeFishTokenizer()
