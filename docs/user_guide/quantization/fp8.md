@@ -80,9 +80,12 @@ keeps the unfused FlashInfer path.
 
 #### Compile cache and warmup
 
-quack JIT-compiles its kernel once per distinct GEMM shape (tens of seconds, longer
-the first time across all autotuned configs). The compiled `.o` files are cached on
-disk and reused on later runs, so this is a one-time cost — **not** per request.
+By default, Quack autotunes each new GEMM shape, which can take tens of seconds.
+Pass `--no-diffusion-quack-autotune` to `vllm serve --omni` to keep Quack and skip this search when
+requests vary in frame count or resolution. Skipping the search can leave Quack
+with a slower kernel for repeated requests. The steady-state cost depends on the
+GEMM shape. First use can still compile a kernel.
+Compiled `.o` files are cached on disk and reused on later runs.
 
 vLLM-Omni points that cache at `~/.cache/vllm_omni/quack` (override with
 `QUACK_CACHE_DIR`) instead of quack's default under `/tmp`, so it survives restarts.
@@ -90,8 +93,8 @@ In containers, set `QUACK_CACHE_DIR` to a mounted/persistent path — or bake it
 the image — so the first cold start does not recompile. The engine's startup dummy
 run exercises the kernels, but new shapes, layouts, dtypes, or bias settings may
 still need compilation or tuning. The warmup helper uses inference mode and
-transposed weights without bias. Daemon workers compile candidates in-process
-while retaining autotuning and caching.
+transposed weights without bias. When autotuning is enabled, daemon workers compile
+candidate kernels in-process and cache them.
 
 Scale validation and Quack/FlashInfer dispatch run inside a PyTorch custom op.
 This keeps layer-specific scale addresses and validation-cache updates out of
