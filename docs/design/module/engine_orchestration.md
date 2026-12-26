@@ -183,6 +183,10 @@ transfer per request increase. Local single-replica deployments and disabled
 or already processor-only caches retain their existing behavior. Renderer
 resource cleanup remains owned by upstream vLLM.
 
+`mm_processor_cache_type: shm` is not supported. Workers attach to the shared
+memory while the engines start, before any input processor creates it.
+`build_vllm_config` therefore uses `lru` and logs a warning.
+
 `tests/engine/test_stage0_multimodal_cache.py` exercises startup selection,
 repeated media across independent receivers, eviction, and late joins.
 

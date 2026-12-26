@@ -1642,6 +1642,13 @@ def build_vllm_config(
         filtered_engine_args_dict["_api_process_count"] = api_process_count
         filtered_engine_args_dict["_api_process_rank"] = api_process_rank
 
+    if filtered_engine_args_dict.get("mm_processor_cache_type") == "shm":
+        logger.warning(
+            "Stage %s: mm_processor_cache_type='shm' is not supported by vLLM-Omni; using 'lru'.",
+            stage_config.stage_id,
+        )
+        filtered_engine_args_dict["mm_processor_cache_type"] = "lru"
+
     # _to_dict serializes dataclass fields (e.g. StructuredOutputsConfig) into
     # plain dicts.  When OmniEngineArgs is instantiated with the dict, these
     # fields remain dicts instead of being reconstructed as dataclass objects.
