@@ -1250,12 +1250,16 @@ class OmniStreamingVideoOutputHandler:
         self,
         request: VideoGenerationRequest,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
-        """Build text-only diffusion inputs for the streaming endpoint."""
+        """Build text-only diffusion inputs for the streaming endpoint.
+
+        A deployment-default ``preencode_mp4`` is dropped, because this endpoint encodes each chunk itself.
+        """
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
         if request.negative_prompt is not None:
             prompt["negative_prompt"] = request.negative_prompt
 
         gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(self._engine_client))
+        gen_params.extra_args.pop("preencode_mp4", None)
         gen_params.streaming_buffer_seconds = request.streaming_buffer_seconds
         if request.streaming_pacing is not None and request.streaming_pacing.enabled:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
