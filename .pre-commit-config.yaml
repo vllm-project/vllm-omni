@@ -96,7 +96,7 @@ repos:
         types_or: [python, pyi]
         require_serial: true
         additional_dependencies:
-          - mypy==1.11.1
+          - mypy==1.18.2
           - msgspec
           - regex
           - types-cachetools
