@@ -79,6 +79,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_FINAL_LAYER_FP32_CHUNK_MIN_ROWS = 4096
+_FINAL_LAYER_FP32_NUM_CHUNKS = 4
+_LOCAL_PATCH_PROJ_CHUNK_ROWS = 16384
+
 
 @dataclass(slots=True, eq=False)
 class MiniMaxH3RefinedText:
@@ -771,9 +775,17 @@ class MiniMaxH3FinalLayer(nn.Module):
         h = self.norm(x)
         h = indexed_scale_shift_(h, shift, scale, inverse_indices)
         # Preserve full precision through both final output projections.
-        h = h.to(_FP32_DTYPE)
         if self.pdd_steps is not None:
+            h = h.to(_FP32_DTYPE)
             return self.video_out(h, pdd_step), self.audio_out(h, pdd_step)
+        t_rows = int(h.shape[0])
+        if (
+            t_rows >= _FINAL_LAYER_FP32_CHUNK_MIN_ROWS
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            return self._forward_chunked_fp32(h, pdd_step)
+        h = h.to(_FP32_DTYPE)
         if self.fused_pdd_heads is not None:
             video = self._fused_pdd_project(h, "video_out", pdd_step)
         else:
@@ -783,6 +795,51 @@ class MiniMaxH3FinalLayer(nn.Module):
         if self.fused_pdd_heads is not None:
             return video, self._fused_pdd_project(h, "audio_out", pdd_step)
         audio, _ = self.audio_out(h)
+        return video, audio
+
+    def _forward_chunked_fp32(
+        self,
+        h: torch.Tensor,
+        pdd_step: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Cast and project ``h`` in contiguous FP32 row chunks."""
+        t_rows = int(h.shape[0])
+        if self.fused_pdd_heads is not None:
+            v_stack = self.fused_pdd_heads["video_out.weight"]
+            if pdd_step is None or not 0 <= pdd_step < v_stack.shape[0]:
+                raise ValueError(f"MiniMax-H3 PDD has {v_stack.shape[0]} fused heads; got pdd_step={pdd_step!r}")
+            v_w = v_stack[pdd_step].to(device=h.device, dtype=_FP32_DTYPE)
+            v_b = self.fused_pdd_heads["video_out.bias"][pdd_step].to(device=h.device, dtype=_FP32_DTYPE)
+            video_dim = int(v_w.shape[0])
+            a_w = a_b = None
+            audio_dim = 0
+            if self.audio_out is not None:
+                a_stack = self.fused_pdd_heads["audio_out.weight"]
+                if not 0 <= pdd_step < a_stack.shape[0]:
+                    raise ValueError(f"MiniMax-H3 PDD has {a_stack.shape[0]} fused heads; got pdd_step={pdd_step!r}")
+                a_w = a_stack[pdd_step].to(device=h.device, dtype=_FP32_DTYPE)
+                a_b = self.fused_pdd_heads["audio_out.bias"][pdd_step].to(device=h.device, dtype=_FP32_DTYPE)
+                audio_dim = int(a_w.shape[0])
+        else:
+            v_w = v_b = a_w = a_b = None
+            video_dim = int(self.video_out.output_size)
+            audio_dim = int(self.audio_out.output_size) if self.audio_out is not None else 0
+        video = torch.empty((t_rows, video_dim), device=h.device, dtype=_FP32_DTYPE)
+        audio = torch.empty((t_rows, audio_dim), device=h.device, dtype=_FP32_DTYPE)
+        chunk_rows = (t_rows + _FINAL_LAYER_FP32_NUM_CHUNKS - 1) // _FINAL_LAYER_FP32_NUM_CHUNKS
+        for off in range(0, t_rows, chunk_rows):
+            end = min(off + chunk_rows, t_rows)
+            h_chunk = h[off:end].to(_FP32_DTYPE)
+            if v_w is not None:
+                video[off:end].copy_(F.linear(h_chunk, v_w, v_b))
+            else:
+                video[off:end].copy_(self.video_out(h_chunk)[0])
+            if self.audio_out is not None:
+                if a_w is not None:
+                    audio[off:end].copy_(F.linear(h_chunk, a_w, a_b))
+                else:
+                    audio[off:end].copy_(self.audio_out(h_chunk)[0])
+            del h_chunk
         return video, audio
 
 
@@ -1339,10 +1396,89 @@ class MiniMaxH3DiTModel(nn.Module):
         if rope_table.dtype != _BF16_DTYPE:
             raise ValueError(f"rope_table must be {_BF16_DTYPE}, got {rope_table.dtype}.")
 
+    def _invalidate_local_patch_proj_cache(self) -> None:
+        self._vp_local_sig: tuple[Any, ...] | None = None
+        self._vp_local_shards: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+
+    def _project_video_patch_local(self, x_rows: torch.Tensor) -> torch.Tensor | None:
+        """Replicate small FP32 ``video_patch_proj`` shards locally under TP > 1."""
+        from torch.nn.modules import module as module_hooks
+        from vllm.distributed import get_tp_group
+
+        proj = self.video_patch_proj
+        tp_world = get_tensor_model_parallel_world_size()
+        if (
+            tp_world <= 1
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or proj.bias is None
+            or not getattr(proj, "gather_output", True)
+        ):
+            return None
+
+        device = x_rows.device
+        weight = proj.weight
+        bias = proj.bias
+        sig: tuple[Any, ...] | None = None
+        local_eligible = (
+            weight.device == device
+            and bias.device == device
+            and weight.shape[0] * tp_world == self.hidden_size
+            and not getattr(proj, "lora_a_stacked", None)
+            and not proj._forward_pre_hooks
+            and not proj._forward_hooks
+            and not module_hooks._global_forward_pre_hooks
+            and not module_hooks._global_forward_hooks
+        )
+        if local_eligible:
+            try:
+                sig = (
+                    device,
+                    tp_world,
+                    weight.data_ptr(),
+                    weight._version,
+                    bias.data_ptr(),
+                    bias._version,
+                )
+            except RuntimeError:
+                local_eligible = False
+
+        shards = getattr(self, "_vp_local_shards", None)
+        local_warm = local_eligible and shards is not None and getattr(self, "_vp_local_sig", None) == sig
+
+        tp_group = get_tp_group()
+        vote = torch.tensor([int(local_eligible), int(local_warm)], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(vote, group=tp_group.device_group)
+        if int(vote[0].item()) != tp_world:
+            return None
+
+        if int(vote[1].item()) != tp_world:
+            w_sh = weight.detach().to(device=device, dtype=_FP32_DTYPE).contiguous()
+            b_sh = bias.detach().to(device=device, dtype=_FP32_DTYPE).contiguous()
+            w_list = [torch.empty_like(w_sh) for _ in range(tp_world)]
+            b_list = [torch.empty_like(b_sh) for _ in range(tp_world)]
+            torch.distributed.all_gather(w_list, w_sh, group=tp_group.device_group)
+            torch.distributed.all_gather(b_list, b_sh, group=tp_group.device_group)
+            shards = tuple((w.contiguous(), b.contiguous()) for w, b in zip(w_list, b_list))
+            self._vp_local_shards = shards
+            self._vp_local_sig = sig
+
+        n_img = int(x_rows.shape[0])
+        shard_h = self.hidden_size // tp_world
+        video_embed = torch.empty((n_img, self.hidden_size), device=device, dtype=_BF16_DTYPE)
+        for off in range(0, n_img, _LOCAL_PATCH_PROJ_CHUNK_ROWS):
+            end = min(off + _LOCAL_PATCH_PROJ_CHUNK_ROWS, n_img)
+            xr = x_rows[off:end]
+            for idx, (w_i, b_i) in enumerate(shards):
+                col = idx * shard_h
+                video_embed[off:end, col : col + shard_h].copy_(F.linear(xr, w_i, b_i).to(_BF16_DTYPE))
+        return video_embed
+
     def _apply(self, fn, recurse=True):
         # Derived outputs must not keep the old device alive after offload/move.
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        self._invalidate_local_patch_proj_cache()
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
@@ -1367,6 +1503,7 @@ class MiniMaxH3DiTModel(nn.Module):
         adaln_cache = getattr(self, "adaln_cache", None)
         if adaln_cache is not None:
             adaln_cache.clear()
+        self._invalidate_local_patch_proj_cache()
         params = dict(self.named_parameters())
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
@@ -1680,7 +1817,9 @@ class MiniMaxH3DiTModel(nn.Module):
         # Latent embedders stay fp32 in and out; their outputs are cast to the
         # bf16 sequence dtype only during indexed scattering.
         x_rows = x.view(-1, x.shape[-1]).index_select(0, img_global_pos).to(_FP32_DTYPE)
-        video_embed, _ = self.video_patch_proj(x_rows)
+        video_embed = self._project_video_patch_local(x_rows)
+        if video_embed is None:
+            video_embed, _ = self.video_patch_proj(x_rows)
         audio_rows = audio_x.view(-1, audio_x.shape[-1])
         audio_rows = audio_rows.index_select(0, audio_global_pos).to(_FP32_DTYPE)
         if self.audio_patch_proj is None:
