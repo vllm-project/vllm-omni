@@ -11,6 +11,7 @@ from transformers.models.t5gemma2.modeling_t5gemma2 import (
     sliding_window_mask_function,
 )
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import compile_breeze
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -20,7 +21,7 @@ class BreezeTextEncoderCompiled:
     def __init__(self, encoder: T5Gemma2TextEncoder, projection: nn.Linear) -> None:
         self.encoder = encoder
         self.projection = projection
-        self._layer = torch.compile(
+        self._layer = compile_breeze(
             T5Gemma2EncoderLayer.forward,
             fullgraph=True,
             dynamic=True,
