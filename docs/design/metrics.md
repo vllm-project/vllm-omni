@@ -343,7 +343,13 @@ mixing files from older runs or gauge modes.
 
 ### LLM stage-level (wrapped `vllm:*`)
 
-After the wrap, every upstream `vllm:*` family — TTFT, ITL, TPOT, e2e latency, KV cache usage, scheduler running/waiting, request success counts, etc. — carries `{model_name, stage, replica}` labels. For the full upstream catalog see [the vLLM docs](https://github.com/vllm-project/vllm/blob/main/docs/usage/metrics.md); note that metrics depending on features unsupported in vLLM-Omni (e.g. speculative decoding, LoRA) will not be available.
+After the wrap, every upstream `vllm:*` family — TTFT, ITL, TPOT, e2e latency, KV cache usage, scheduler running/waiting, request success counts, etc. — carries `{model_name, stage, replica}` labels. For the full upstream catalog see [the vLLM docs](https://github.com/vllm-project/vllm/blob/main/docs/usage/metrics.md).
+
+Each stage uses its own speculative decoding configuration. For example, a
+Thinker with 15 draft positions and a Talker with seven share the same
+counter families. A Talker replica only exposes positions 0 through 6, even
+if it joins after startup. A stage with speculative decoding disabled does
+not publish speculative decoding counters.
 
 ## Naming Convention
 
