@@ -74,6 +74,16 @@ Do not increase the decoder tile size: 384/480 px tiles previously produced a vi
 16 px lattice. Keep `taomate_h3_lora_merge: false`: merging into FP8 student weights
 previously erased much of the small adapter delta and blurred the video.
 
+### Optional per-channel FP8 with USP4
+
+Use the same `taomate_h3_usp4_realtime.yaml` preset on GPU and Ascend 950PR.
+To quantize eligible DiT linears while keeping the text encoder and excluded
+projections in BF16, append this argument to the USP4 serve command:
+
+```bash
+--diffusion-quantization-config '{"transformer":{"method":"fp8_per_channel","ignore":["*patch_proj*","*condition_proj*","*time_embedder*","*token_refiner*","*final_layer*","*adaln_proj*"]},"text_encoder":null}'
+```
+
 ### Ascend 950PR validation setup (four NPUs, BF16)
 
 Use the A5 vLLM-Omni image and the checkpoint layout described in the
