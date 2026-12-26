@@ -892,6 +892,7 @@ class MiniMaxH3Pipeline(
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
 
     attention_strategy_components = ("transformer", "transformers_ref")
+    _use_ulysses_laser = False
 
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformers_ref"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -1781,16 +1782,19 @@ class MiniMaxH3Pipeline(
         tile_expand = additional_config.get("minimax_h3_npu_lora_expand", True)
         if type(tile_expand) is not bool:
             raise ValueError("minimax_h3_npu_lora_expand must be a boolean")
-        if (
-            tile_expand
-            and current_omni_platform.is_npu()
+        native_npu_dit = (
+            current_omni_platform.is_npu()
             and type(self) is MiniMaxH3Pipeline
-            and self.partition == "fl2va"
             and od_config.dtype == torch.bfloat16
             and transformer_quant_config is None
             and self._fasth3_checkpoint is None
             and not self.lora_is_fused
-        ):
+        )
+        if native_npu_dit:
+            from .npu.ulysses_laser import LaserRequest
+
+            self._use_ulysses_laser = LaserRequest.supports(od_config, self.transformer.blocks)
+        if tile_expand and native_npu_dit and self.partition == "fl2va":
             from .npu.lora_expand import configure
 
             configure(self.transformer, self.device, automatic="minimax_h3_npu_lora_expand" not in additional_config)
@@ -2994,6 +2998,11 @@ class MiniMaxH3Pipeline(
             token_tags=tags,
             device=self.device,
         )
+
+        if self._use_ulysses_laser and task == "t2va" and not guide_blocks and control_rows is None:
+            from .npu.ulysses_laser import LaserRequest
+
+            branch.static_kwargs["laser_request"] = LaserRequest(branch.seq_len, branch.used_len)
 
         if control_rows is not None:
             branch.static_kwargs.update(
