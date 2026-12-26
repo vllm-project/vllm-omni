@@ -453,6 +453,8 @@ class OpenAIFullDuplexConnection:
         # Input transcription logprobs are not implemented; do not echo a
         # request for them as if it took effect.
         sanitized.include = None
+        if not sanitized.output_modalities:
+            sanitized.output_modalities = ["audio"]
 
         self._reject_mcp(sanitized, prefix="session")
 
@@ -1069,14 +1071,14 @@ class OpenAIFullDuplexConnection:
         if response_cfg is not None:
             self._reject_mcp(response_cfg, prefix="response")
         tools, tool_choice = self._resolve_tools_and_choice(s, response_cfg)
-        modalities = s.config.output_modalities
+        modalities = s.config.output_modalities or ["audio"]
         max_output_tokens = s.config.max_output_tokens
         response_input = None
         instructions = None
         metadata = None
         response_voice = None
         if response_cfg is not None:
-            if response_cfg.output_modalities is not None:
+            if response_cfg.output_modalities:
                 modalities = response_cfg.output_modalities
             if response_cfg.max_output_tokens is not None:
                 max_output_tokens = response_cfg.max_output_tokens
