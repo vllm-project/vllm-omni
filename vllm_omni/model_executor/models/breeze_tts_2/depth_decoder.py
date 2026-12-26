@@ -7,12 +7,16 @@ frame overwrites its causal cache before reading it. Captured workspaces
 belong to their graphs; generated frames and RNG state belong to requests.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.platforms import current_platform
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import maybe_compile_breeze
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -157,9 +161,17 @@ class BreezeDepthLayer(nn.Module):
 
 
 class BreezeDepthDecoder(nn.Module):
-    def __init__(self, config: PretrainedConfig) -> None:
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        *,
+        vllm_config: Any = None,
+        enforce_eager: bool = False,
+    ) -> None:
         super().__init__()
         self.config = config
+        self._vllm_config = vllm_config
+        self._enforce_eager = enforce_eager
         self.num_codebooks = config.num_codebooks
         self.vocab_size = config.vocab_size
         self.embed_tokens = nn.Embedding(self.num_codebooks * self.vocab_size, config.audio_embed_size)
@@ -190,8 +202,8 @@ class BreezeDepthDecoder(nn.Module):
             persistent=False,
         )
         self._graphs: dict[tuple[int, int, bool], BreezeDepthGraph] = {}
-        self._compiled_layer = None
-        self._compiled_sampler = None
+        self._compiled_layer: Callable[..., torch.Tensor] | None = None
+        self._compiled_sampler: Callable[..., torch.Tensor] | None = None
 
     def _allocate_cache(self, hidden: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
         shape = (hidden.shape[0], self.config.num_key_value_heads, self.num_codebooks, self.config.head_dim)
@@ -287,13 +299,23 @@ class BreezeDepthDecoder(nn.Module):
         entry = self._graphs.get(key)
         if entry is None:
             if self._compiled_layer is None:
-                self._compiled_layer = torch.compile(
+                self._compiled_layer = maybe_compile_breeze(
                     BreezeDepthLayer.forward,
+                    component="depth_decoder.layer",
+                    vllm_config=self._vllm_config,
+                    enforce_eager=self._enforce_eager,
                     fullgraph=True,
                     dynamic=True,
                     options=_depth_layer_compile_options(),
                 )
-                self._compiled_sampler = torch.compile(sample_graph_logits, fullgraph=True, dynamic=False)
+                self._compiled_sampler = maybe_compile_breeze(
+                    sample_graph_logits,
+                    component="depth_decoder.sampler",
+                    vllm_config=self._vllm_config,
+                    enforce_eager=self._enforce_eager,
+                    fullgraph=True,
+                    dynamic=False,
+                )
             entry = BreezeDepthGraph(
                 self,
                 hidden.new_empty((batch_bucket, hidden.shape[-1])),
@@ -365,8 +387,14 @@ class BreezeDepthGraph:
             if self.greedy
             else hidden.new_ones((first.shape[0], model.num_codebooks - 1, model.vocab_size), dtype=torch.float32)
         )
+        enforce_eager = bool(getattr(model, "_enforce_eager", False))
         self.noise_generators: list[torch.Generator] | None = None
-        if not self.greedy and current_platform.is_cuda() and hasattr(torch.cuda.CUDAGraph, "register_generator_state"):
+        if (
+            not self.greedy
+            and not enforce_eager
+            and current_platform.is_cuda()
+            and hasattr(torch.cuda.CUDAGraph, "register_generator_state")
+        ):
             self.noise_generators = [torch.Generator(device=hidden.device) for _ in range(first.shape[0])]
             # Materialize the distribution kernel before graph capture.
             self._fill_noise()
@@ -376,21 +404,24 @@ class BreezeDepthGraph:
         self._model = model
         generator = torch.Generator(device=hidden.device)
         self._generator = generator
-        for _ in range(3):
-            model._generate_frame(
-                self.hidden,
-                self.first,
-                self.caches,
-                *parameters,
-                generator,
-                self.noise,
-                self.guidance_scale,
-                self.parameters,
-                greedy=self.greedy,
-            )
-        current_omni_platform.synchronize()
         self.output: torch.Tensor | None = None
-        self.graph = current_omni_platform.capture_graph(self._capture, self.noise_generators or ())
+        if enforce_eager:
+            self.graph = None
+        else:
+            for _ in range(3):
+                model._generate_frame(
+                    self.hidden,
+                    self.first,
+                    self.caches,
+                    *parameters,
+                    generator,
+                    self.noise,
+                    self.guidance_scale,
+                    self.parameters,
+                    greedy=self.greedy,
+                )
+            current_omni_platform.synchronize()
+            self.graph = current_omni_platform.capture_graph(self._capture, self.noise_generators or ())
 
     def _capture(self) -> None:
         if self.noise_generators is not None:

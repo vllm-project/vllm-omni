@@ -9,6 +9,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import maybe_compile_breeze
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
 )
@@ -54,8 +55,10 @@ class BreezeReferenceEncoder(nn.Module):
         self.num_quantizers = config.encoder_valid_num_quantizers
         # Reference convolutions have large temporary workspaces. Compile
         # without a graph's permanently reserved workspace for every length.
-        self._compiled_encode = torch.compile(
+        self._compiled_encode = maybe_compile_breeze(
             self._encode_impl,
+            component="reference_encoder",
+            vllm_config=vllm_config,
             fullgraph=True,
             dynamic=True,
             options={"triton.cudagraphs": False, "epilogue_fusion": False},
@@ -86,7 +89,8 @@ class BreezeReferenceEncoder(nn.Module):
                 lengths = torch.full((batch,), _WARMUP_FRAMES * 1920, device=device, dtype=torch.long)
                 # Initialize the codec's normalized codebooks before tracing.
                 self._encode_impl(waveform_frames, lengths)
-                self._compiled_encode(waveform_frames, lengths)
+                if self._compiled_encode != self._encode_impl:
+                    self._compiled_encode(waveform_frames, lengths)
         torch.accelerator.empty_cache()
 
     def _encode_impl(self, waveform_frames: torch.Tensor, sample_lengths: torch.Tensor) -> torch.Tensor:
