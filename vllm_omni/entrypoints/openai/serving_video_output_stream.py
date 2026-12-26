@@ -527,6 +527,8 @@ class OmniStreamingVideoOutputHandler:
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
+            if request.seconds is not None:
+                request.resolve_video_params()
             self._validate_local_media(request.extra_params)
         except ValueError as e:
             await self._send_error(websocket, f"Invalid session.start: {e}")

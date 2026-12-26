@@ -3239,6 +3239,69 @@ def test_invalid_size_parse_returns_422(test_client):
     assert body["detail"][0]["input"] == "640x"
 
 
+def test_positive_video_dimensions_with_leading_zeros():
+    request = VideoGenerationRequest(prompt="test", size="01280x0720", seconds="4")
+    params = request.resolve_video_params()
+    assert (params.width, params.height, params.num_frames) == (1280, 720, 96)
+
+
+@pytest.mark.parametrize(
+    ("fps", "seconds", "expected"),
+    [(1, 2**63 - 1, 2**63 - 1), (2, 2**62 - 1, 2**63 - 2), (24, 4, 96), (23.976, 4, 95)],
+)
+def test_derived_video_frames_preserve_precision(fps, seconds, expected):
+    request = VideoGenerationRequest(prompt="test", seconds=str(seconds), fps=fps)
+    assert request.resolve_video_params().num_frames == expected
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"fps": 2},
+        {"fps": 2.5},
+        {"video_params": VideoParams(fps=2)},
+        {},
+    ],
+)
+def test_derived_video_frames_reject_overflow(fields):
+    request = VideoGenerationRequest(prompt="test", seconds=str(2**62), **fields)
+    with pytest.raises(ValueError, match="num_frames"):
+        request.resolve_video_params()
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_derived_video_frames_reject_overflow_before_generation(endpoint):
+    from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+
+    app = FastAPI()
+    app.state.api_server_count = 1
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    init_exception_handler(app)
+    app.include_router(router)
+    engine = FakeAsyncOmni()
+    app.state.openai_serving_video = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    with TestClient(app) as client:
+        response = client.post(endpoint, data={"prompt": "test", "seconds": str(2**62), "fps": "2"})
+
+    assert response.status_code == 400
+    assert "num_frames" in response.json()["error"]["message"]
+    assert engine.captured_prompt is None
+
+
+def test_derived_video_frames_respect_frame_and_fps_precedence():
+    request = VideoGenerationRequest(prompt="test", seconds=str(2**62), fps=2)
+    assert request.resolve_video_params(default_num_frames=81).num_frames == 81
+    request.num_frames = 8
+    assert request.resolve_video_params(default_num_frames=81).num_frames == 8
+    request.num_frames = None
+    request.video_params = VideoParams(num_frames=9)
+    assert request.resolve_video_params().num_frames == 9
+
+    deferred = VideoGenerationRequest(prompt="test", seconds=str(2**62))
+    assert deferred.resolve_video_params(default_fps=None).num_frames is None
+    assert deferred.resolve_video_params(default_fps=1).num_frames == 2**62
+
+
 def test_rejects_input_reference_and_image_reference_together(test_client):
     response = test_client.post(
         "/v1/videos",
