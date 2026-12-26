@@ -14,6 +14,35 @@ from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("payload", ["!!!!", "not-valid-base64!!ab", "AB$CD", "QQ==!", "QUJD\u00a0"])
+def test_decode_base64_media_rejects_invalid_characters(payload):
+    with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
+        media_input.decode_base64_media(payload, max_bytes=None, source="test")
+
+
+def test_decode_base64_media_rejects_whitespace_only():
+    with pytest.raises(InvalidInputReferenceError, match="media data is empty"):
+        media_input.decode_base64_media(" \r\n\t", max_bytes=None, source="test")
+
+
+@pytest.mark.parametrize("payload", ["UklGRjEyMzRXQVZF", "UklGRjEy\r\nMzRXQVZF"])
+def test_decode_base64_media_accepts_valid_payload(payload):
+    assert media_input.decode_base64_media(payload, max_bytes=None, source="test") == b"RIFF1234WAVE"
+
+
+@pytest.mark.parametrize("payload", ["QUJDRA==", "QUJD", "QUI="])
+def test_decode_base64_media_rejects_oversized_payload_before_decode(payload, mocker):
+    decode = mocker.spy(media_input.base64, "b64decode")
+    with pytest.raises(media_input.MediaInputTooLargeError):
+        media_input.decode_base64_media(payload, max_bytes=1, source="test")
+    decode.assert_not_called()
+
+
+@pytest.mark.parametrize(("payload", "expected"), [("QQ==", b"A"), ("QUI=", b"AB"), ("QUJD", b"ABC")])
+def test_decode_base64_media_accepts_exact_limit(payload, expected):
+    assert media_input.decode_base64_media(payload, max_bytes=len(expected), source="test") == expected
+
+
 @pytest.fixture
 def install_transport(monkeypatch):
     def install(handler):
