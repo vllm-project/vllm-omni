@@ -71,8 +71,9 @@ MINIMAX_H3_ADALN_MODALITY_NUM = 3
 # platforms ignore it). The kernel stores unscaled QK^T in an fp16 GM
 # workspace, and H3's outlier activations (per-element amax in the hundreds)
 # push dot products past fp16 max 65504, turning whole 128-row blocks NaN.
-# 256 is a power of two, so pre-dividing q/k/v and the compensating
-# kernel-scale/output multiplies are exact in floating point.
+# 256 is a power of two, so pre-dividing q/k and the compensating
+# kernel-scale multiply are exact in floating point (V needs no scaling:
+# softmax rows sum to one, so a V scale and the output scale cancel).
 MINIMAX_H3_LASER_INPUT_SCALE = 256.0
 
 

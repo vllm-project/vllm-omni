@@ -1739,12 +1739,15 @@ def test_prefix_kv_slice_applies_laser_input_scaling(monkeypatch):
     assert captured["value"].shape == (1, 5, 2, 4)
     assert captured["query"].shape == (1, 8, 2, 4)
     assert captured["attn_mask"] is None
-    # Pre-divide q/k/v by the factor and compensate the kernel scale by its
-    # square (exact for power-of-two); output scaled back by the factor.
+    # Pre-divide only q/k by the factor and compensate the kernel scale by
+    # its square (exact for power-of-two); V is passed through unscaled and
+    # the output is not rescaled — softmax rows sum to one, so a V scale and
+    # the compensating output scale cancel exactly.
     torch.testing.assert_close(captured["query"], q / 256.0)
     torch.testing.assert_close(captured["key"], q[:, :5] / 256.0)
+    torch.testing.assert_close(captured["value"], q[:, :5])
     assert captured["scale"] == pytest.approx(0.5 * 256.0**2)
-    torch.testing.assert_close(out, torch.ones(1, 8, 2, 4) * 256.0)
+    torch.testing.assert_close(out, torch.ones(1, 8, 2, 4))
 
 
 @pytest.mark.cpu

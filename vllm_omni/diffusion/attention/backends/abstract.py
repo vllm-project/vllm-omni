@@ -417,10 +417,12 @@ class AttentionMetadata:
     #   "laser_input_scale": float — model opt-in input pre-scale for the NPU
     #     ascend_laser_attention path. The kernel stores unscaled QK^T in an
     #     fp16 workspace, so outlier activations overflow 65504 into NaN rows;
-    #     with this set (>1), q/k/v are divided by the factor before the op,
-    #     the kernel scale_value is multiplied by its square, and the output
-    #     is scaled back (exact for power-of-two factors). Absent means no
-    #     pre-scaling. See FlashAttentionImpl._forward_prefix_kv_slice_npu.
+    #     with this set (>1), only q/k are divided by the factor before the op
+    #     and the kernel scale_value is multiplied by its square (exact for
+    #     power-of-two factors). V needs no pre-scaling: softmax rows sum to
+    #     one, so a V scale and the compensating output scale cancel exactly.
+    #     Absent means no pre-scaling. See
+    #     FlashAttentionImpl._forward_prefix_kv_slice_npu.
 
     # Piecewise attention metadata (mixed causal/full masks).
     # full_attn_spans: per-sample [start, end) spans in global coordinates using full attention.
