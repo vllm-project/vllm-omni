@@ -52,12 +52,17 @@ logger = init_logger(__name__)
 
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
+_DISABLE_EXECUTE_MODEL_RPC_TIMEOUT = os.environ.get("VLLM_OMNI_DISABLE_EXECUTE_MODEL_RPC_TIMEOUT") == "1"
 _WORKER_SHUTDOWN_GRACE_S = 15.0
 # TorchNPU runtime finalization can outlast application-level worker cleanup.
 _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+
+
+def _execute_model_rpc_timeout() -> float | None:
+    return None if _DISABLE_EXECUTE_MODEL_RPC_TIMEOUT else _DLO_DP_WAVE_TIMEOUT_S
 
 
 @dataclass
@@ -584,7 +589,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             try:
                 results = self.collective_rpc(
                     "execute_model",
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                    timeout=_execute_model_rpc_timeout(),
                     args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
@@ -623,7 +628,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 args: tuple = (req, self.od_config, scheduler_output.kv_prefetch_job)
                 if new_req.diffusion_kv_metadata is not None:
                     args += (new_req.diffusion_kv_metadata,)
-                timeout_options: dict[str, Any] = {"timeout": _DLO_DP_WAVE_TIMEOUT_S}
+                timeout_options: dict[str, Any] = {"timeout": _execute_model_rpc_timeout()}
                 result = self.collective_rpc(
                     "execute_model",
                     args=args,
