@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
+from openai.types.responses import ToolChoiceFunction
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
@@ -1430,7 +1431,8 @@ async def _run_text_response(
     outputs: list[Any],
     prompt_token_ids: list[int],
     submitted_params: list[list[SamplingParams]] | None = None,
-    tool_choice: str | None = "none",
+    tool_choice: Any = "none",
+    tools: list[types.RealtimeFunctionTool] | None = None,
     modalities: list[str] | None = None,
     reasoning_effort: str | None = None,
 ):
@@ -1446,7 +1448,7 @@ async def _run_text_response(
         instructions=None,
         modalities=modalities or ["text"],
         max_output_tokens="inf",
-        tools=None,
+        tools=tools,
         tool_choice=tool_choice,
         metadata=None,
         reasoning_effort=reasoning_effort,
@@ -1535,6 +1537,39 @@ async def test_run_response_accepts_unset_tool_choice(monkeypatch) -> None:
     events = _websocket_events(websocket)
     deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
     assert deltas == ["Hello"]
+
+
+@pytest.mark.asyncio
+async def test_run_response_accepts_named_tool_choice(monkeypatch) -> None:
+    """A named function choice must survive ChatCompletionRequest validation."""
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    parser_requests: list[ChatCompletionRequest] = []
+
+    def build(request: ChatCompletionRequest):
+        parser_requests.append(request)
+        return _StubResponseParser()
+
+    monkeypatch.setattr(connection, "_build_response_parser", build)
+    tool = types.RealtimeFunctionTool(
+        type="function",
+        name="get_weather",
+        description="Get the current weather",
+        parameters={"type": "object", "properties": {"city": {"type": "string"}}},
+    )
+
+    await _run_text_response(
+        connection,
+        [_text_output("Hello", [7])],
+        prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
+        tool_choice=ToolChoiceFunction(type="function", name="get_weather"),
+        tools=[tool],
+    )
+
+    done = next(event for event in _websocket_events(websocket) if event["type"] == "response.done")
+    assert done["response"]["status"] == "completed"
+    assert parser_requests[0].tool_choice.function.name == "get_weather"
+    assert parser_requests[0].tools[0].function.name == "get_weather"
 
 
 @pytest.mark.asyncio
