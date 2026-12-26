@@ -1839,6 +1839,8 @@ async def test_third_round_review_regressions_all_ten():
     fake_orch.session_manager = SimpleNamespace(register_request=lambda *_a: None)  # type: ignore[assignment]
     fake_orch.async_chunk = False
     fake_orch._window_replicas = {}
+    fake_orch._stage_input_submission_locks = {}
+    fake_orch._stage_input_processors = {}
     fake_orch._session_route = lambda *_a: None  # type: ignore[assignment]
     fake_orch._register_running_request = lambda *_a: None  # type: ignore[assignment]
     fake_orch._prewarm_downstream_stages = lambda *_a: asyncio.sleep(0)  # type: ignore[assignment]

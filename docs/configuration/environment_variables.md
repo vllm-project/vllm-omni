@@ -236,7 +236,7 @@ collection, examples, bug reports, or logs.
 
 ## Model-specific variables
 
-The inventory includes 121 variables read by a single model or pipeline family. They are
+The inventory includes 140 variables read by a single model or pipeline family. They are
 not listed as public usage options here because doing so would turn implementation
 escape hatches into an accidental compatibility contract.
 
@@ -245,15 +245,19 @@ Every audited model-specific name has a migration disposition in the
 
 | Disposition | Count | Required outcome |
 | --- | ---: | --- |
-| Promote | 88 | Move a stable setting into typed stage or model configuration. |
+| Promote | 102 | Move a stable setting into typed stage or model configuration. |
 | Request scope | 5 | Move request-varying behavior into a declared request-option schema. |
-| External | 1 | Retain only when a supported third-party library owns the contract. |
+| External | 6 | Retain only when a supported third-party library owns the contract. |
 | Internalize | 16 | Keep a debug or diagnostic switch out of public documentation and configuration. |
 | Deprecate/remove | 11 | Remove a compatibility escape hatch that has no continuing contract. |
 
 The disposition is a migration target, not a statement that the existing
 environment switch is stable. Promote or request-scope work should land in
 model-owner-reviewed follow-up changes with validation and model-page updates.
+For example, `VLLM_OMNI_DUO_SESSION_CONFIG` selects the required JSON file in the
+[Duo inference guide](../user_guide/examples/online_serving/duo/README.md); it is
+read when Duo first initializes its session resources and is classified for
+migration to typed model configuration.
 The family-sized migration packages and their ownership gate are tracked in
 [#6232](https://github.com/vllm-project/vllm-omni/issues/6232).
 
