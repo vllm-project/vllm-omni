@@ -2026,17 +2026,21 @@ class OpenAIFullDuplexConnection:
                 event_id=event.event_id,
             )
             return
-        if active.closing:
-            # Generation already finished and only the closing events are
-            # being sent (#12880): cancelling now would tear the finished
-            # item out of the conversation. Let the closing events finish;
-            # response.done (with the full output) follows momentarily.
-            return
         await self._cancel_active_response()
 
     async def _cancel_active_response(self) -> None:
         active = self.session.active_response
         if active is None:
+            return
+        if active.closing and self._connected:
+            # Generation already finished and only the closing events are
+            # being sent (#12880): cancelling now would tear the finished
+            # item out of the conversation. Let the closing events finish;
+            # response.done (with the full output) follows momentarily.
+            # This guard covers all cancellation entry points: explicit
+            # response.cancel, a new response.create supplanting this one,
+            # and server-VAD turns, so the shared boundary enforces the
+            # closing state uniformly.
             return
         self._response_cancel_event.set()
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
