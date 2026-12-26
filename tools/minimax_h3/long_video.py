@@ -178,11 +178,13 @@ def segment_bounds(segments: list[dict], fps: int) -> list[tuple[int, int]]:
         if not isinstance(segment, dict):
             raise ValueError(f"segment {n}: must be an object with a duration and a prompt")
         duration = segment.get("duration")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 < duration < math.inf:
             raise ValueError(f"segment {n}: duration must be a positive number of seconds")
         if not isinstance(segment.get("prompt"), str) or not segment["prompt"].strip():
             raise ValueError(f"segment {n}: prompt must be a non-empty string")
         seconds += duration
+        if not math.isfinite(seconds * fps):
+            raise ValueError(f"segment {n}: the storyboard is {seconds:g} s long, too long to plan")
         edges.append(round(seconds * fps))
     return list(zip(edges[:-1], edges[1:]))
 
@@ -370,6 +372,14 @@ def plan_film(
     if window != requested:
         warnings.append(f"hop_frames {requested} snapped to {window}")
     cuts = _clean_cuts(cuts, frames, geometry.fps, warnings)
+    edges = [0, *cuts, frames] if cuts and cut_mode == "hard" else [0, frames]
+    if split != "never":
+        for s, (start, end) in enumerate(zip(edges[:-1], edges[1:])):
+            if end - start > geometry.max_chain_frames:
+                raise ValueError(
+                    f"shot {s}: {end - start} frames exceed the {geometry.max_chain_frames}-frame "
+                    f"({geometry.max_chain_seconds:g} s) limit of one chain; add a cut"
+                )
     native_limit = window if tracking else geometry.max_frames
     last_limit = window if tracking or task == "fl2va" else geometry.legal_windows()[-1]
     chained = "tracking" if tracking else "continuous"
@@ -384,7 +394,6 @@ def plan_film(
     elif cuts and cut_mode == "hard":
         if hops:
             raise ValueError("hops list the windows of one chain; with cuts, set cut_mode=chained")
-        edges = [0, *cuts, frames]
         chains = []
         for start, end in zip(edges[:-1], edges[1:]):
             if split == "auto" and end - start <= native_limit:
@@ -1152,6 +1161,8 @@ def make_plan(args: argparse.Namespace, work: Path) -> tuple[dict, Path | None, 
         segments = storyboard["segments"]
     frames = args.frames
     if frames is None and args.duration is not None:
+        if not math.isfinite(args.duration * fps):
+            raise ValueError(f"--duration {args.duration:g} s is too long to plan")
         frames = round(args.duration * fps)
     if frames is None and segments is None:
         frames = reference_frames
@@ -1196,7 +1207,7 @@ def frame_size(value: str) -> str:
 
 
 def nonnegative_seconds(value: str) -> float:
-    """Return the ``--poll-seconds`` or ``--timeout`` argument ``value`` as a float.
+    """Return the ``--duration``, ``--poll-seconds`` or ``--timeout`` argument ``value`` as a float.
 
     Raises:
         argparse.ArgumentTypeError: ``value`` is not a finite number of at least 0.
@@ -1357,9 +1368,6 @@ def cmd_regen(args: argparse.Namespace) -> None:
     """
     out_dir = Path(args.out_dir)
     manifest = load_manifest(out_dir)
-    if args.base_url:
-        manifest["base_url"] = args.base_url.rstrip("/")
-        save_manifest(out_dir, manifest)
     hops = manifest["plan"]["hops"]
     if not 0 <= args.hop < len(hops):
         raise ValueError(f"--hop {args.hop} is outside the plan's hops 0 to {len(hops) - 1}")
@@ -1377,6 +1385,8 @@ def cmd_regen(args: argparse.Namespace) -> None:
     made = manifest["hops"][args.hop]
     if args.reroll is not None and args.reroll in {made["reroll"], *(old["reroll"] for old in made.get("history", []))}:
         raise ValueError(f"hop {args.hop} already has a clip of re-roll {args.reroll}: pick another --reroll")
+    if args.base_url:
+        manifest["base_url"] = args.base_url.rstrip("/")
     for index in range(args.hop, end):
         old = manifest["hops"][index]
         first = index == args.hop
@@ -1420,7 +1430,7 @@ def add_planner_args(parser: argparse.ArgumentParser) -> list[argparse.Action]:
     text = parser.add_mutually_exclusive_group()
     return [
         length.add_argument("--frames", type=int, help="Film length in frames"),
-        length.add_argument("--duration", type=float, help="Film length in seconds"),
+        length.add_argument("--duration", type=nonnegative_seconds, help="Film length in seconds"),
         text.add_argument("--prompt", help="One prompt for every hop"),
         text.add_argument("--prompt-file", help="Read the prompt for every hop from a file"),
         parser.add_argument(

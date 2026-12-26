@@ -3,6 +3,8 @@
 
 import asyncio
 import json
+import math
+import re
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -23,6 +25,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import CONTINUE_INTO, resolve_continuation_request
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
+from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import MINIMAX_H3_SUPPORTED_ASPECT_RATIOS
 from vllm_omni.model_executor.models.minimax_h3.reference_video import MINIMAX_H3_MAX_REFERENCE_DURATION
 
@@ -258,6 +261,26 @@ def test_chain_limit(reference):
     assert len(long_video.plan_film(7300, prompt="p", cuts=[3600], reference_frames=reference)["shots"]) == 2
 
 
+def test_a_shot_past_the_chain_limit_is_refused_by_its_length():
+    message = r"^shot 1: 10000000 frames exceed the 7200-frame \(300 s\) limit of one chain; add a cut$"
+    with pytest.raises(ValueError, match=message):
+        long_video.plan_film(100 + 10**7, prompt="p", cuts=[100])
+
+
+@pytest.mark.parametrize(
+    ("durations", "message"),
+    [
+        ([math.inf], "segment 0: duration must be a positive number of seconds"),
+        ([math.nan], "segment 0: duration must be a positive number of seconds"),
+        ([1e307], "segment 0: the storyboard is 1e+307 s long, too long to plan"),
+        ([5e306, 5e306], "segment 1: the storyboard is 1e+307 s long, too long to plan"),
+    ],
+)
+def test_storyboard_durations_must_be_finite(durations, message):
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        long_video.plan_film(segments=segments(*((d, "p") for d in durations)))
+
+
 def test_prompts_follow_the_segment_with_most_new_frames():
     unused = "segment 1 is not used: no hop has most of its new frames in it"
     plan = long_video.plan_film(segments=segments((8, "a"), (4, "b"), (18, "c")), cut_mode="chained")
@@ -416,6 +439,7 @@ def test_client_tables_match_the_server():
     assert long_video.ASPECT_RATIOS == MINIMAX_H3_SUPPORTED_ASPECT_RATIOS
     assert long_video.Geometry().max_reference_seconds == MINIMAX_H3_MAX_REFERENCE_DURATION
     assert long_video.MAX_REFERENCE_VIDEO_BYTES == MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES
+    assert long_video.Geometry().max_chain_seconds == MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
 
 @pytest.mark.parametrize("key", ["continue_from", "continue_into"])

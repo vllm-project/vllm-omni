@@ -296,7 +296,11 @@ FastH3 Preview weights, and with an active LoRA under
 these tail-guide limits apply, plain `continue_from` hops still run, so
 regenerate with `--onward`. Control, `keep_steps`, `latent_refine` and
 `regenerate` refuse `continue_from` too, so a film that uses them cannot be
-chained. A `--kv-isolate` server, and latent-mask editing,
+chained. A server started with a Pika H3 Flex adapter directory as
+`--lora-path` serves single requests and refuses `continue_from` and
+`continue_into`: only a film whose every shot fits one request runs there; a
+chain's first hop runs and the second fails with the server's 400. A
+`--kv-isolate` server, and latent-mask editing,
 also refuse the default `--pin-head video` and `all`: the first hop runs and
 the second fails with the server's 400. `run --resume` keeps the plan's pin,
 so start such a film again in a new `--out-dir` with `--pin-head none`.

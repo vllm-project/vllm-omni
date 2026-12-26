@@ -444,6 +444,17 @@ def test_regen_refuses_a_hop_outside_the_plan_or_without_a_clip(film, server):
     assert server.posts[-1]["extra_params"]["continue_from"] == "v3"
 
 
+@pytest.mark.parametrize(
+    ("argv", "refusal"),
+    [(["--hop", "3"], "outside the plan's hops"), (["--hop", "1", "--reroll", "0"], "already has a clip of re-roll 0")],
+)
+def test_a_refused_regen_keeps_the_manifest_base_url(film, server, argv, refusal):
+    with pytest.raises(SystemExit, match=refusal):
+        long_video.main(["regen", "--out-dir", str(film), "--base-url", "http://other", *argv])
+    assert long_video.load_manifest(film)["base_url"] == "http://server"
+    assert len(server.posts) == 3
+
+
 def test_an_expired_source_names_the_hop_to_regenerate_from(film, server, monkeypatch):
     accept = long_video.requests.post
 
@@ -646,6 +657,30 @@ def test_poll_seconds_and_timeout_take_finite_seconds(server, tmp_path, capsys, 
     expected = f"argument {option}: expected a finite number of seconds of at least 0, got {value!r}"
     assert expected in capsys.readouterr().err
     assert not out.exists() and server.posts == []
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "1e400", "soon"])
+def test_duration_takes_finite_seconds(capsys, value):
+    with pytest.raises(SystemExit) as refused:
+        long_video.main(["plan", f"--duration={value}", "--prompt", "p"])
+    assert refused.value.code == 2
+    expected = f"argument --duration: expected a finite number of seconds of at least 0, got {value!r}"
+    assert expected in capsys.readouterr().err
+
+
+def test_a_duration_too_long_to_count_in_frames_is_refused():
+    with pytest.raises(SystemExit, match=r"--duration 1e\+307 s is too long to plan"):
+        long_video.main(["plan", "--duration=1e307", "--prompt", "p"])
+
+
+def test_a_regen_refused_before_its_request_keeps_the_manifest_base_url(film, server):
+    manifest = long_video.load_manifest(film)
+    manifest["hops"][2] = {}
+    long_video.save_manifest(film, manifest)
+    with pytest.raises(SystemExit, match="hop 1 needs the video id of hop 2"):
+        long_video.main(["regen", "--out-dir", str(film), "--base-url", "http://other", "--hop", "1"])
+    assert long_video.load_manifest(film)["base_url"] == "http://server"
+    assert len(server.posts) == 3
 
 
 def test_a_zero_timeout_leaves_a_running_job_to_resume(monkeypatch, tmp_path, capsys):
