@@ -13,6 +13,7 @@ from vllm.platforms.rocm import RocmPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+from vllm_omni.platforms.rocm.aiter_support import is_aiter_flash_attn_supported
 from vllm_omni.platforms.rocm.patch import apply_patches
 
 if TYPE_CHECKING:
@@ -113,16 +114,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         Returns:
             Fully qualified class path of the selected backend.
         """
-        from vllm._aiter_ops import is_aiter_found_and_supported
-        from vllm.platforms.rocm import on_gfx1250
-
-        # Check if aiter is available for Flash Attention support
-        # aiter currently only is supported on gfx942, gfx950 and gfx1250
-        # https://github.com/vllm-project/vllm/blob/main/vllm/_aiter_ops.py
-        compute_capability = torch.cuda.get_device_capability()
-        major, minor = compute_capability
-        capability = major * 10 + minor
-        aiter_supported = is_aiter_found_and_supported() and (90 < capability < 100 or on_gfx1250())
+        aiter_supported = is_aiter_flash_attn_supported()
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
@@ -138,7 +130,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             if backend_upper == "FLASH_ATTN" and not aiter_supported:
                 logger.warning(
                     "Flash Attention requires `aiter` library which is only supported "
-                    "on gfx942, gfx950 and gfx1250. Falling back to TORCH_SDPA backend."
+                    "on gfx942, gfx950, gfx1201 and gfx1250. Falling back to TORCH_SDPA backend."
                 )
                 logger.debug("Defaulting to diffusion attention backend SDPA")
                 return DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
