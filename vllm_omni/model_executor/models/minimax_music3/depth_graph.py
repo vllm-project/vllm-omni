@@ -48,15 +48,19 @@ class DepthGraphCache:
     """Replay the depth loop from a graph once its shape has settled.
 
     Args:
-        run_eager: The loop itself, taking ``(cond_hidden, uncond_hidden, c0,
-            seeds, positions)`` and returning ``(codes, depth_hidden)``.
+        run_eager: Optional default eager loop, taking ``(cond_hidden,
+            uncond_hidden, c0, seeds, positions)`` and returning
+            ``(codes, depth_hidden)``. Callers that own this cache should pass
+            their bound method to :meth:`run` instead so the cache does not
+            retain a strong reference back to its owner and pin captured CUDA
+            graphs until cyclic GC.
         warmup_steps: How many times a pair count runs eagerly before it is
             recorded.
     """
 
     def __init__(
         self,
-        run_eager: Callable[..., _DepthOutputs],
+        run_eager: Callable[..., _DepthOutputs] | None = None,
         *,
         warmup_steps: int = 2,
     ) -> None:
@@ -66,16 +70,23 @@ class DepthGraphCache:
         self._eager_steps: dict[int, int] = {}
         self._disabled: set[int] = set()
 
-    def run(self, *inputs: torch.Tensor) -> _DepthOutputs:
+    def run(
+        self,
+        *inputs: torch.Tensor,
+        run_eager: Callable[..., _DepthOutputs] | None = None,
+    ) -> _DepthOutputs:
         """Run one depth loop, recording or replaying it where possible."""
         pairs = int(inputs[2].shape[0])
         entry = self._captured.get(pairs)
         if entry is None:
+            eager_fn = self._run_eager if run_eager is None else run_eager
+            if eager_fn is None:
+                raise ValueError("DepthGraphCache.run requires run_eager when none was bound at init.")
             if not self._should_capture(pairs, inputs[0]):
-                return self._run_eager(*inputs)
-            entry = self._capture(pairs, inputs)
+                return eager_fn(*inputs)
+            entry = self._capture(pairs, inputs, eager_fn)
             if entry is None:
-                return self._run_eager(*inputs)
+                return eager_fn(*inputs)
 
         for static, live in zip(entry.inputs, inputs, strict=True):
             static.copy_(live)
@@ -103,7 +114,12 @@ class DepthGraphCache:
         # pick an algorithm, neither of which belongs inside the recording.
         return count > self._warmup_steps
 
-    def _capture(self, pairs: int, inputs: _DepthInputs) -> _CapturedDepth | None:
+    def _capture(
+        self,
+        pairs: int,
+        inputs: _DepthInputs,
+        run_eager: Callable[..., _DepthOutputs],
+    ) -> _CapturedDepth | None:
         try:
             static = tuple(torch.empty_like(tensor) for tensor in inputs)
             for target, live in zip(static, inputs, strict=True):
@@ -121,7 +137,7 @@ class DepthGraphCache:
                     capture_error_mode="thread_local",
                 ),
             ):
-                codes, depth_hidden = self._run_eager(*static)
+                codes, depth_hidden = run_eager(*static)
             entry = _CapturedDepth(graph=graph, inputs=static, codes=codes, depth_hidden=depth_hidden)
             self._captured[pairs] = entry
             logger.info("MiniMax Music 3 captured the RVQ depth CUDA graph for %d guided pair(s)", pairs)
