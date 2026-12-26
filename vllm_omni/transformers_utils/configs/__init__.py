@@ -14,6 +14,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "Audio8TTSConfig": "vllm_omni.transformers_utils.configs.audio8_tts",
     "Audio8TTSSlowARConfig": "vllm_omni.transformers_utils.configs.audio8_tts",
     "Audio8TTSFastARConfig": "vllm_omni.transformers_utils.configs.audio8_tts",
+    "BreezeConfig": "vllm_omni.transformers_utils.configs.breeze_tts_2",
     "HiggsAudioV3Config": "vllm_omni.transformers_utils.configs.higgs_audio_v3",
     "Mammothmoda2Config": "vllm_omni.transformers_utils.configs.mammoth_moda2",
     "Mammothmoda2Qwen2_5_VLConfig": "vllm_omni.transformers_utils.configs.mammoth_moda2",
@@ -58,6 +59,7 @@ __all__ = [
     "AuKConfig",
     "Audio8TTSFastARConfig",
     "Audio8TTSSlowARConfig",
+    "BreezeConfig",
     "HiggsAudioV3Config",
     "Mammothmoda2Config",
     "Mammothmoda2Qwen2_5_VLConfig",
@@ -123,6 +125,7 @@ from vllm.transformers_utils.config import _CONFIG_REGISTRY  # noqa: E402
 
 from vllm_omni.transformers_utils.configs import audio8_tts as _audio8_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import auk as _auk  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import breeze_tts_2 as _breeze_tts_2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import chatterbox as _chatterbox  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import confucius4_tts as _confucius4_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import cosyvoice3 as _cosyvoice3  # noqa: F401, E402

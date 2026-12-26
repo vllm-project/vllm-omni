@@ -8,15 +8,20 @@ preempt one branch while its partner continues. Reservations account for pages;
 the ordinary paged attention manager still allocates pages as tokens arrive.
 """
 
+import logging
 from collections.abc import Iterable
 from typing import Any
 
+from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.engine.serialization import deserialize_additional_information
+
+logger = init_logger(__name__)
+CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX = "OmniCFGARScheduler concurrent logical requests:"
 
 
 class OmniCFGARScheduler(OmniARScheduler):
@@ -38,6 +43,7 @@ class OmniCFGARScheduler(OmniARScheduler):
             raise ValueError("Atomic CFG requires max_num_batched_tokens >= 2 * max_model_len")
         self._pairs: dict[str, dict[str, str]] = {}
         self._request_pairs: dict[str, str] = {}
+        self._last_overlap_units: frozenset[str] = frozenset()
         self._prefill_min_output_tokens = int(self.vllm_config.additional_config.get("cfg_prefill_delay_tokens", 0))
         if self._prefill_min_output_tokens < 0:
             raise ValueError("cfg_prefill_delay_tokens cannot be negative")
@@ -146,6 +152,14 @@ class OmniCFGARScheduler(OmniARScheduler):
                 ]
                 if progress[0] != progress[1]:
                     raise RuntimeError("CFG branches reached different generation steps")
+        if logger.isEnabledFor(logging.DEBUG):
+            scheduled_units = frozenset(self._request_pairs.get(rid, rid) for rid in output.num_scheduled_tokens)
+            if len(scheduled_units) >= 2:
+                if scheduled_units != getattr(self, "_last_overlap_units", frozenset()):
+                    logger.debug("%s count=%d", CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, len(scheduled_units))
+                self._last_overlap_units = scheduled_units
+            else:
+                self._last_overlap_units = frozenset()
         return output
 
     def finish_requests(self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus) -> list[Request]:

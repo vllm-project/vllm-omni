@@ -9,6 +9,10 @@ from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import (
+    maybe_compile_breeze,
+    resolve_breeze_execution_settings,
+)
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
 )
@@ -25,7 +29,13 @@ _WARMUP_FRAMES = 32
 
 
 class BreezeReferenceEncoder(nn.Module):
-    def __init__(self, vllm_config: VllmConfig) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        use_compile: bool | None = None,
+        compile_disabled_reason: str | None = None,
+    ) -> None:
         super().__init__()
         config = Qwen3TTSTokenizerV2Config.from_pretrained(
             vllm_config.model_config.model,
@@ -54,8 +64,13 @@ class BreezeReferenceEncoder(nn.Module):
         self.num_quantizers = config.encoder_valid_num_quantizers
         # Reference convolutions have large temporary workspaces. Compile
         # without a graph's permanently reserved workspace for every length.
-        self._compiled_encode = torch.compile(
+        if use_compile is None:
+            _, use_compile, compile_disabled_reason = resolve_breeze_execution_settings(vllm_config)
+        self._compiled_encode = maybe_compile_breeze(
             self._encode_impl,
+            component="reference_encoder",
+            use_compile=use_compile,
+            disabled_reason=compile_disabled_reason,
             fullgraph=True,
             dynamic=True,
             options={"triton.cudagraphs": False, "epilogue_fusion": False},
@@ -86,7 +101,8 @@ class BreezeReferenceEncoder(nn.Module):
                 lengths = torch.full((batch,), _WARMUP_FRAMES * 1920, device=device, dtype=torch.long)
                 # Initialize the codec's normalized codebooks before tracing.
                 self._encode_impl(waveform_frames, lengths)
-                self._compiled_encode(waveform_frames, lengths)
+                if self._compiled_encode != self._encode_impl:
+                    self._compiled_encode(waveform_frames, lengths)
         torch.accelerator.empty_cache()
 
     def _encode_impl(self, waveform_frames: torch.Tensor, sample_lengths: torch.Tensor) -> torch.Tensor:
