@@ -82,8 +82,11 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve "$MODEL_DIR" --omni \
 ```
 
 Request `size=1280x720` for this landscape input or `size=720x1280` for a
-portrait input of the same dimensions. Keep the requested output size equal to
-the input size when testing restoration without upscaling.
+portrait input of the same dimensions. Landscape and portrait mean the display
+orientation: the loader honors the MP4/MOV display matrix, so a portrait phone
+video whose coded frames are landscape must be requested as portrait. Keep the
+requested output size equal to the display size when testing restoration without
+upscaling.
 
 The multipart API requires a prompt field; a single space supplies a blank
 prompt. Nonblank text is rejected. Omit `fps` to retain the source frame rate;
