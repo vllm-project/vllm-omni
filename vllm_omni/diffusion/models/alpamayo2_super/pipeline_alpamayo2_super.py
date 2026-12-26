@@ -60,6 +60,7 @@ class _Row:
     metadata: Mapping[str, Any]
     history: tuple[torch.Tensor, torch.Tensor]
     sample: int
+    noise: torch.Tensor | None = None
 
 
 class Alpamayo2SuperPipeline(nn.Module):
@@ -68,7 +69,9 @@ class Alpamayo2SuperPipeline(nn.Module):
     Each request carries the ego history in
     ``sampling_params.extra_args["robot_obs"]`` (``ego_history_xyz`` ``(16, 3)``,
     ``ego_history_rot`` ``(16, 3, 3)``); ``seed`` fixes the expert's noise and
-    ``num_inference_steps`` (default 10) sets the Euler steps.
+    ``num_inference_steps`` (default 10) sets the Euler steps. Optional
+    ``action_latents`` of shape ``(samples, waypoints, action_dim)`` supply the
+    initial noise in sample order and take precedence over seed and generator.
     """
 
     supports_request_batch: ClassVar[bool] = True
@@ -140,6 +143,7 @@ class Alpamayo2SuperPipeline(nn.Module):
                 continue
             try:
                 history = self._history(params.extra_args)
+                noise = self._action_noise(params.action_latents, len(kvs))
             except ValueError as exc:
                 outputs[index] = DiffusionOutput(error=str(exc))
                 continue
@@ -148,7 +152,7 @@ class Alpamayo2SuperPipeline(nn.Module):
                 outputs[index] = DiffusionOutput(error=f"num_inference_steps must be >= 1, got {steps}")
                 continue
             groups.setdefault(steps, []).extend(
-                _Row(index, request, kv, metadata, history, sample)
+                _Row(index, request, kv, metadata, history, sample, None if noise is None else noise[sample])
                 for sample, (kv, metadata) in enumerate(zip(kvs, metadatas, strict=True))
             )
         for steps, rows in groups.items():
@@ -204,7 +208,12 @@ class Alpamayo2SuperPipeline(nn.Module):
 
         # Per-request noise, so a request's trajectory does not depend on its batch.
         action = torch.cat(
-            [torch.randn(1, num_waypoints, action_dim, device=device, generator=self._generator(row)) for row in rows]
+            [
+                row.noise.unsqueeze(0)
+                if row.noise is not None
+                else torch.randn(1, num_waypoints, action_dim, device=device, generator=self._generator(row))
+                for row in rows
+            ]
         )
         time_steps = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
         for i in range(num_steps):
@@ -225,6 +234,26 @@ class Alpamayo2SuperPipeline(nn.Module):
         history_rot = torch.stack([row.history[1] for row in rows])
         trajectory_xyz, _ = expert.action_space.action_to_traj(action, history_xyz, history_rot)
         return list(trajectory_xyz.cpu().unbind(0))
+
+    def _action_noise(self, noise: torch.Tensor | None, samples: int) -> torch.Tensor | None:
+        if noise is None:
+            return None
+        shape = (samples, *self.expert.action_space.get_action_space_dims())
+        if (
+            not isinstance(noise, torch.Tensor)
+            or nn.parameter.is_lazy(noise)
+            or noise.is_meta
+            or noise.is_nested
+            or noise.layout != torch.strided
+            or tuple(noise.shape) != shape
+        ):
+            raise ValueError(f"action_latents must be a materialized dense tensor with shape {shape}.")
+        if not noise.is_floating_point():
+            raise ValueError("action_latents must be floating point.")
+        noise = noise.float()
+        if not torch.isfinite(noise).all():
+            raise ValueError("action_latents must contain finite float32 values.")
+        return noise.to(self.device)
 
     def _generator(self, row: _Row) -> torch.Generator:
         params = row.request.sampling_params
