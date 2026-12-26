@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -37,6 +37,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.speaker_cache import get_speaker_cache
+from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 from .configuration_fish_speech import FishSpeechConfig, FishSpeechFastARConfig, FishSpeechSlowARConfig
 from .dac_encoder import _load_dac_codec, encode_reference_audio_codes
@@ -177,6 +178,13 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
     Stage 0: text → semantic tokens (+ residual codebook codes via Fast AR).
     """
 
+    # The backbone returns a tensor. make_omni_output allocates fresh code
+    # and validity buffers after forward, including after graph replay.
+    mrv2_forward_returns_tensor = True
+    mm_outputs_fresh_per_step = True
+    omni_pooler_payload_include_hidden = False
+    get_mtp_seed = staticmethod(get_tts_local_seed)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
@@ -206,6 +214,9 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         # the 310P patch for Qwen3-TTS (talker_mtp_graph_safe=False).
         self.talker_mtp_graph_safe = not current_omni_platform.is_npu()
         self.mtp_graph_safe = self.talker_mtp_graph_safe
+        sampling = getattr(vllm_config.model_config, "subtalker_sampling_params", None)
+        self.mtp_sampling_params = dict(sampling) if isinstance(sampling, Mapping) else {}
+        self._eager_text_step: torch.Tensor | None = None
 
         # Qwen3 transformer backbone.
         self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
@@ -306,6 +317,15 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
                 rope_parameters=rope_params,
             )
         logger.info("Fixed RoPE style to interleaved (GPT-J) for %d layers", len(self.model.layers))
+
+    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+        if device.type == "npu":
+            from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
+
+            return NPUOmniModelState(vllm_config, self, encoder_cache, device)
+        from .model_state import FishSpeechModelState
+
+        return FishSpeechModelState(vllm_config, self, encoder_cache, device)
 
     # -------------------- vLLM required hooks --------------------
 
@@ -632,6 +652,19 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         return result.to(dtype=torch.bfloat16)
 
     # -------------------- GPU-side MTP fast-path --------------------
+
+    def eager_decode_settled(self, info: dict[str, Any]) -> bool:
+        """Decode preprocess never changes per-request state, so every decode row is settled."""
+        return True
+
+    def eager_settled_text_step(self) -> torch.Tensor:
+        """Zero: a decode input is the previous frame's embedding with no text added."""
+        step = self._eager_text_step
+        if step is None:
+            weight = self.codebook_embeddings.weight
+            step = torch.zeros((1, int(weight.shape[1])), dtype=weight.dtype, device=weight.device)
+            self._eager_text_step = step
+        return step
 
     def mtp_frame_valid(self, semantic_ids: torch.Tensor) -> torch.Tensor:
         return (semantic_ids >= self._semantic_begin_id) & (semantic_ids <= self._semantic_end_id)
