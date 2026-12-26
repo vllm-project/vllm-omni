@@ -1052,22 +1052,28 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
     assert not initialized.training
 
 
-def test_rlinf_eager_replay_config():
-    assert not Pi05Config().rlinf_eager_replay
+def test_rlinf_replay_config():
+    assert not Pi05Config().rlinf_replay_enabled
+    assert Pi05Config.from_model_config({"rlinf_compiled_replay": True}).rlinf_replay_enabled
+    with pytest.raises(ValueError, match="rlinf_compiled_replay"):
+        Pi05Config.from_model_config({"rlinf_compiled_replay": "true"})
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        Pi05Config(rlinf_eager_replay=True, rlinf_compiled_replay=True)
     assert Pi05Config.from_model_config({"rlinf_eager_replay": True}).rlinf_eager_replay
     with pytest.raises(ValueError, match="rlinf_eager_replay"):
         Pi05Config.from_model_config({"rlinf_eager_replay": "false"})
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("mode", ["default", "eager", "compiled"])
 @torch.inference_mode()
-def test_openpi_bfloat16_rollout_and_weight_reload(eager, mocker):
+def test_openpi_bfloat16_rollout_and_weight_reload(mode, mocker):
     from vllm_omni.diffusion.models.pi.common import inference_dtype
 
     model = _tiny_pi05_model().eval()
     inference_dtype.apply_pi_inference_dtype(model, torch.bfloat16)
-    model.config.rlinf_eager_replay = eager
+    model.config.rlinf_eager_replay = mode == "eager"
+    model.config.rlinf_compiled_replay = mode == "compiled"
     model.enable_openpi_bf16()
 
     suffix = mocker.spy(modeling_pi05, "_compute_layer_suffix_only")
@@ -1087,6 +1093,9 @@ def test_openpi_bfloat16_rollout_and_weight_reload(eager, mocker):
         model.load_weights(weights.items(), strict=False)
         torch.testing.assert_close(params[norm], weights[norm].bfloat16().float(), atol=0, rtol=0)
         torch.testing.assert_close(params["action_out_proj.bias"], weights["action_out_proj.bias"], atol=0, rtol=0)
+        model.load_weights(weights.items(), strict=False, allowed_keys=set(weights), from_actor=True)
+        expected = weights[norm].bfloat16().float() if mode == "default" else weights[norm]
+        torch.testing.assert_close(params[norm], expected, atol=0, rtol=0)
 
     actions, chain, logp = model.sample_actions_with_trace(
         images=[torch.zeros(1, 3, 224, 224) for _ in range(3)],
@@ -1098,8 +1107,9 @@ def test_openpi_bfloat16_rollout_and_weight_reload(eager, mocker):
         sigmas=torch.tensor([0.3, 0.0]),
         step_noises=torch.ones(2, 1, 4, 8),
     )
-    assert suffix.call_args.kwargs["gated_residual"] is (modeling_pi05._gated_residual if eager else torch.addcmul)
-    assert embed.call_args.args[1].is_contiguous(memory_format=torch.channels_last) == eager
+    residual = modeling_pi05._gated_residual if mode == "eager" else torch.addcmul
+    assert suffix.call_args.kwargs["gated_residual"] is residual
+    assert embed.call_args.args[1].is_contiguous(memory_format=torch.channels_last) == (mode != "default")
     assert actions.dtype == chain.dtype == logp.dtype == torch.float32
     assert torch.isfinite(chain).all() and torch.isfinite(logp).all()
     torch.testing.assert_close(actions, chain[:, -1], atol=0, rtol=0)

@@ -292,7 +292,7 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
                 position_ids,
                 gemma_expert=self.gemma_expert,
                 adarms_cond=adarms_cond,
-                # Eager RLinf rounds the BF16 product before adding it to the residual.
+                # Only the eager actor rounds the BF16 product before adding it to the residual.
                 gated_residual=torch.addcmul if self.openpi_bf16 and not self.rlinf_eager_replay else _gated_residual,
             )
         hidden_states, _ = expert_lm.norm(hidden_states, adarms_cond)
@@ -481,7 +481,7 @@ class Pi05ForActionPrediction(nn.Module):
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        if self.paligemma_with_expert.rlinf_eager_replay:
+        if self.paligemma_with_expert.openpi_bf16 and self.config.rlinf_replay_enabled:
             # RLinf permutes NHWC observations to NCHW just before the SigLIP stem.
             # Preserve those strides to match its convolution rounding before the BF16 cast.
             images = [image.contiguous(memory_format=torch.channels_last) for image in images]
@@ -628,6 +628,7 @@ class Pi05ForActionPrediction(nn.Module):
         *,
         strict: bool = True,
         allowed_keys: set[str] | None = None,
+        from_actor: bool = False,
     ):
         """Load and audit a LeRobot π0.5 safetensors checkpoint.
 
@@ -681,12 +682,13 @@ class Pi05ForActionPrediction(nn.Module):
                 continue
             if mapped in params_dict:
                 param = params_dict[mapped]
-                # OpenPI casts the entire inner model to BF16, then restores
-                # norms and vision embeddings to FP32. Do this for WTE chunks too.
+                # OpenPI initializes these FP32 parameters through BF16. Live actor
+                # updates already have the intended precision after the optimizer step.
                 if (
                     mapped.startswith("paligemma_with_expert.")
                     and param.dtype == torch.float32
                     and self.paligemma_with_expert.openpi_bf16
+                    and not (from_actor and self.config.rlinf_replay_enabled)
                 ):
                     loaded_weight = loaded_weight.bfloat16()
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)

@@ -179,8 +179,8 @@ class Pi05Pipeline(nn.Module):
         self.tokenizer_source = str(custom_args.get("tokenizer", default_tokenizer))
 
         self._torch_dtype = self._resolve_dtype(od_config)
-        if self.config.rlinf_eager_replay and (not self._openpi_checkpoint or self._torch_dtype != torch.bfloat16):
-            raise ValueError("rlinf_eager_replay requires a config-less OpenPI checkpoint and bfloat16 serving.")
+        if self.config.rlinf_replay_enabled and (not self._openpi_checkpoint or self._torch_dtype != torch.bfloat16):
+            raise ValueError("RLinf replay requires a config-less OpenPI checkpoint and bfloat16 serving.")
         self._device = pipeline_helpers.resolve_device()
 
         self.tokenizer = self._load_tokenizer()
@@ -278,7 +278,9 @@ class Pi05Pipeline(nn.Module):
         weight_list = list(weights)
         if not weight_list:
             return None
-        filled = self.model.load_weights(weight_list, strict=False, allowed_keys=self._checkpoint_keys)
+        filled = self.model.load_weights(
+            weight_list, strict=False, allowed_keys=self._checkpoint_keys, from_actor=True
+        )
         return {f"model.{k}" for k in filled}
 
     # ------------------------------------------------------------------
