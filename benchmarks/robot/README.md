@@ -11,7 +11,7 @@ a new policy may need a new profile. The handshake gives the image resolution;
 a profile gives the observation keys:
 
 | Profile | Policy | Notes |
-|---|---|---|
+| --- | --- | --- |
 | `pi0` | π0 | 3 cameras, 32-wide state |
 | `pi05` | π0.5 (`lerobot/pi05_base`) | 3 cameras, 32-wide state; for fine-tuned checkpoints set `--state-dim` to their width |
 | `gr00t-droid` | GR00T-N1.7, DROID embodiment | nested `video` / `state` / `language` |
@@ -22,7 +22,7 @@ a profile gives the observation keys:
 ## Pacing
 
 | `--mode` | Robot behavior | Use it for |
-|---|---|---|
+| --- | --- | --- |
 | `closed` | Sends the next observation as soon as a chunk arrives | Peak throughput |
 | `paced` | Executes `--exec-steps` actions at `--control-hz`, then sends and stands still until the reply | Synchronous deployments |
 | `async` | Sends the next observation while `--prefetch-steps` actions are still left; the reply must arrive before they run out | Asynchronous / real-time chunking deployments |
