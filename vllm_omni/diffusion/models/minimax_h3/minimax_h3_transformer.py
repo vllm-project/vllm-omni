@@ -929,6 +929,9 @@ class MiniMaxH3DiTModel(nn.Module):
                 for i in range(arch.num_layers)
             ]
         )
+        if arch.num_layers == 50 and attention_cls is MiniMaxH3Attention:
+            for block in self.blocks:
+                block.attn.dense07_layer = block.layer_index
         self.controlnet = None
         if getattr(od_config, "controlnet_model_path", None):
             self.controlnet = MiniMaxH3ControlNet(arch)

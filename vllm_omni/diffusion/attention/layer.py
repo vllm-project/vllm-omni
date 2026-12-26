@@ -1254,7 +1254,19 @@ class Attention(nn.Module):
         # 1. Prepare inputs (Communication / Resharding)
         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v
         # For Ring: Concat joint_q
+        tracked = attn_metadata is not None and "dense07_layer" in attn_metadata.extra
+        if tracked:
+            from .backends.dense07 import log
+            info = attn_metadata.extra
+            if any(getattr(attn_metadata, field, None) is not None
+                   for field in ("joint_query","joint_key","joint_value","joint_attn_mask")):
+                info["dense07_block"] = "joint"
+            before = [(tuple(t.shape),str(t.dtype)) for t in (query,key,value)]
         query, key, value, attn_metadata, ctx = strategy.pre_attention(query, key, value, attn_metadata)
+        if tracked:
+            log("transport",abi=1,layer=info["dense07_layer"],step=info.get("dense07_step"),
+                strategy=strategy.name,before=before,
+                after=[(tuple(t.shape),str(t.dtype)) for t in (query,key,value)])
 
         # MiniMax-H3 Tier2 stores reference K/V in the balanced layout produced
         # by Ulysses. Keeping this hook at the generic post-parallel boundary
