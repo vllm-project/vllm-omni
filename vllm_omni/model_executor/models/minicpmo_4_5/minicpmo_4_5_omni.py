@@ -36,6 +36,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.model_executor.common.streaming_slice import (
+    VirtualPaddedPrompt,
+    optional_int,
+    resolve_preprocess_phase,
+    slice_streaming_step_inputs,
+)
 from vllm_omni.model_executor.duplex_action_capture import (
     CaptureStep,
     DuplexActionCaptureProducer,
@@ -187,6 +193,180 @@ def _generator_rewind(generator: torch.Generator) -> Callable[[], None]:
 def _side_channel_column(chunks: dict[int, torch.Tensor], count: int) -> list[Any]:
     """The per-position slices a draw filled its side channel with, as one host read."""
     return torch.stack([chunks[position] for position in range(count)]).reshape(-1).tolist()
+
+
+def _passthrough_preprocess(
+    model: Any,
+    input_ids: torch.Tensor,
+    input_embeds: torch.Tensor | None,
+    updates: dict[str, object] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    embeds = input_embeds if input_embeds is not None else model.get_input_embeddings(input_ids)
+    return input_ids, embeds, updates if updates is not None else {}
+
+
+def _preprocess_duplex_append(
+    model: Any,
+    *,
+    input_ids: torch.Tensor,
+    input_embeds: torch.Tensor | None,
+    duplex: dict[str, Any],
+    req_id: Any,
+    prompt_len_meta: int | None,
+    token_offset: int,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+        _UnrecoverableWindowError,
+        align_first_stage0_header,
+        record_stage0_replay_snapshot,
+        recover_preempted_stage0_prompt,
+    )
+
+    helper = model._duplex_data_plane_helper()
+    session_id = str(duplex.get("session_id") or "")
+    payload = duplex.get("payload")
+    if not session_id or not isinstance(payload, dict):
+        return _passthrough_preprocess(
+            model, input_ids, input_embeds, {"duplex": {"prefill_success": False, "reason": "bad_duplex_payload"}}
+        )
+
+    # A deferred sample of this session updates the latches its append reads.
+    model._commit_minicpmo45_duplex_pending_samples(session_ids={session_id})
+    state = model._minicpmo45_duplex_session_state(helper, session_id, duplex)
+    if req_id is not None:
+        # Own the session from its first append: MRv2 samples no partial
+        # prefill row, so a request cancelled mid-prefill never reaches
+        # prepare_duplex_sampling and on_requests_finished must still free it.
+        model._minicpmo45_duplex_request_session_map()[str(req_id)] = session_id
+
+    prefill_kwargs = model._minicpmo45_duplex_prefill_kwargs(duplex, payload)
+    seq = prefill_kwargs["seq"]
+    result = helper.take_staged_prefill(state, prefill_kwargs["epoch"], seq)
+    if result is None:  # not built by this step's preprocess_batch
+        audio_waveform = helper._decode_audio_payload(payload)
+        try:
+            prefill_kwargs.update(helper.frame_kwargs(duplex, payload))
+        except ValueError as exc:
+            return _passthrough_preprocess(
+                model, input_ids, input_embeds, {"duplex": {"prefill_success": False, "reason": str(exc)}}
+            )
+        result = helper._stage_prefill_embeddings_only(state, audio_waveform, **prefill_kwargs)
+
+    update_result = dict(result)
+    update_result["duplex_explicit_reply"] = (
+        duplex.get("final") is True and payload.get("_native_explicit_reply") is True
+    )
+    if result.get("stage0_window_replaced") is True:
+        window = duplex.get("stage0_window", {})
+        logger.info(
+            "MiniCPM-o Stage-0 window replaced: mode=%s drop_units=%s tokens=%s seq=%s",
+            window.get("mode"),
+            window.get("drop_units"),
+            result.get("num_input_tokens"),
+            seq,
+        )
+    update_result.pop("inputs_embeds", None)
+    if result.get("success") is not True:
+        failure_updates: dict[str, object] = {"duplex": update_result}
+        if error := result.get("request_error"):
+            failure_updates["request_error"] = error
+        return _passthrough_preprocess(model, input_ids, input_embeds, failure_updates)
+
+    target_dtype = input_embeds.dtype if input_embeds is not None else model.get_input_embeddings(input_ids[:1]).dtype
+    suffix_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
+    suffix_token_ids = list(result.get("input_token_ids") or [])
+    prompt_len = prompt_len_meta if prompt_len_meta is not None else int(suffix_embeds.shape[0])
+
+    if (
+        token_offset == 0
+        and seq is not None
+        and seq > 1
+        and (state.replay_inputs or duplex.get("stage0_window", {}).get("tail_rollback", {}).get("in_place"))
+        and suffix_embeds.shape[0] < prompt_len
+        and not result.get("stage0_window_replaced")
+    ):
+        try:
+            recovered = recover_preempted_stage0_prompt(
+                helper,
+                state,
+                duplex,
+                prompt_len=prompt_len,
+                device=input_ids.device,
+                dtype=target_dtype,
+            )
+        except _UnrecoverableWindowError as exc:
+            return _passthrough_preprocess(model, input_ids, input_embeds, {"request_error": str(exc)})
+        if recovered is not None:
+            suffix_embeds, suffix_token_ids = recovered
+
+    pad_token_id = helper.stage_padding_token_id()
+    cached_pad: torch.Tensor | None = None
+
+    def pad_embed_fn() -> torch.Tensor:
+        nonlocal cached_pad
+        if cached_pad is None:
+            pad_id = torch.tensor([pad_token_id], dtype=input_ids.dtype, device=input_ids.device)
+            cached_pad = model.get_input_embeddings(pad_id).to(dtype=suffix_embeds.dtype)
+        return cached_pad
+
+    raw_start = duplex.get("open_input_start")
+    start = raw_start if isinstance(raw_start, int) and not isinstance(raw_start, bool) else None
+    first_header = (
+        seq == 1
+        and state.window_enabled
+        and start is not None
+        and not duplex.get("stage0_window", {}).get("replay_cut")
+    )
+    header_padding = 0
+    if first_header:
+        suffix_embeds, suffix_token_ids, header_padding = align_first_stage0_header(
+            state,
+            embeds=suffix_embeds,
+            token_ids=suffix_token_ids,
+            prompt_len=prompt_len,
+            start=start,
+            pad_token_id=pad_token_id,
+            pad_embed_fn=pad_embed_fn,
+        )
+    if prompt_len < int(suffix_embeds.shape[0]):
+        logger.warning(
+            "MiniCPM-o duplex append produced %d embeddings but the scheduler "
+            "reserved only %d prompt slots; the tail will be truncated. "
+            "Increase the duplex scheduler token budget.",
+            int(suffix_embeds.shape[0]),
+            prompt_len,
+        )
+
+    prompt = VirtualPaddedPrompt(
+        suffix_embeds=suffix_embeds,
+        suffix_token_ids=suffix_token_ids,
+        prompt_len=prompt_len,
+        pad_token_id=pad_token_id,
+    )
+    record_stage0_replay_snapshot(
+        state,
+        duplex,
+        prompt,
+        seq=seq,
+        start=start,
+        first_header=first_header,
+        header_padding=header_padding,
+        pad_embed_fn=pad_embed_fn,
+    )
+
+    sliced = slice_streaming_step_inputs(
+        prompt,
+        input_ids=input_ids,
+        token_offset=token_offset,
+        pad_embed_fn=pad_embed_fn,
+        embed_tokens=model.get_input_embeddings,
+    )
+    if sliced is None:
+        return _passthrough_preprocess(model, input_ids, input_embeds, {"duplex": update_result})
+    req_input_ids, req_embeds = sliced
+    if getattr(model, "_emits_downstream_latent", True):
+        update_result["duplex_prompt_token_ids"] = prompt.materialize_token_ids()
+    return req_input_ids, req_embeds, {"duplex": update_result}
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -393,6 +573,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # must run ``preprocess`` on every resumable update.
         is_live = bool(getattr(vllm_config.model_config, "supports_live_sessions", False))
         self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and (is_duplex or is_live))
+        if self.model_stage == "llm" and (is_duplex or is_live):
+            # Thinker preprocess only builds/replaces prompt-unit embeddings;
+            # decode rows already hold standard token embeddings from MRv2.
+            self.mrv2_decode_preprocess_is_identity = True
         # The duplex Thinker also serves media chat requests, whose image,
         # audio and video features come from the native MRv2 encoder.
         self.preprocess_keeps_mm_inputs = self.model_stage == "llm" and (is_duplex or is_live)
@@ -650,24 +834,25 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         input_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
-        """Model-runner data-plane hook for MiniCPM-o 4.5 duplex audio.
+        """Model-runner data-plane hook for MiniCPM-o 4.5 duplex and live audio.
 
         The scheduler owns the request, block table, attention metadata, KV,
-        and sampler. This hook only turns the current duplex audio append into
-        the prompt embeddings consumed by the normal runner forward.
+        and sampler. This hook only turns the current audio/vision/text append
+        into the scheduled prompt slice consumed by the normal runner forward.
         """
         if self.model_stage == "tts":
             return self.talker.preprocess(input_ids=input_ids, input_embeds=input_embeds, **kwargs)
         if self.model_stage != "llm":
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        if self.model_stage == "llm":
-            req_id = kwargs.get("req_id")
-            if req_id is not None:
-                if not hasattr(self, "_mrv2_sampling_infos"):
-                    self._mrv2_sampling_infos = {}
-                self._mrv2_sampling_infos[str(req_id)] = kwargs
+        req_id = kwargs.get("req_id")
+        if req_id is not None:
+            sampling_infos = getattr(self, "_mrv2_sampling_infos", None)
+            if sampling_infos is None:
+                sampling_infos = {}
+                self._mrv2_sampling_infos = sampling_infos
+            sampling_infos[str(req_id)] = kwargs
+
         if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
             # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
             embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
@@ -675,230 +860,28 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if live_state is not None:
                 kwargs[LIVE_ENCODER_KEY] = live_state
             applied = apply_live_audio(self.thinker, input_ids, embeds, kwargs)
-            if applied is None:
-                return input_ids, embeds, {}
-            return input_ids, applied[0], applied[1]
+            return (input_ids, applied[0], applied[1]) if applied is not None else (input_ids, embeds, {})
 
         duplex = kwargs.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        prompt_len_meta = kwargs.get("_omni_prompt_len")
-        if prompt_len_meta is None:
-            prompt_len_meta = kwargs.get("duplex_prompt_len")
-        token_offset_meta = kwargs.get("_omni_num_computed_tokens")
-        if token_offset_meta is None:
-            token_offset_meta = kwargs.get("duplex_token_offset", 0)
-        if (
-            isinstance(prompt_len_meta, int)
-            and isinstance(token_offset_meta, int)
-            and token_offset_meta >= prompt_len_meta
-        ):
+        prompt_len_meta, token_offset, is_decode = resolve_preprocess_phase(kwargs)
+        if is_decode:
             # Decode step of the resumable duplex request: input_ids are the
             # runner-sampled tokens and the normal embedding lookup is the
-            # correct input. Slicing the (prompt-only) duplex embeddings here
-            # would come up empty and pad-fill, feeding a </unit> embedding in
-            # place of every sampled token and corrupting generation.
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            # correct input.
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        helper = self._duplex_data_plane_helper()
-        session_id = str(duplex.get("session_id") or "")
-        payload = duplex.get("payload")
-        if not session_id or not isinstance(payload, dict):
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {"duplex": {"prefill_success": False, "reason": "bad_duplex_payload"}}
-
-        # A deferred sample of this session updates the latches its append reads.
-        self._commit_minicpmo45_duplex_pending_samples(session_ids={session_id})
-        state = self._minicpmo45_duplex_session_state(helper, session_id, duplex)
-        req_id = kwargs.get("req_id")
-        if req_id is not None:
-            # Own the session from its first append: MRv2 samples no partial
-            # prefill row, so a request cancelled mid-prefill never reaches
-            # prepare_duplex_sampling and on_requests_finished must still free it.
-            self._minicpmo45_duplex_request_session_map()[str(req_id)] = session_id
-        prefill_kwargs = self._minicpmo45_duplex_prefill_kwargs(duplex, payload)
-        seq = prefill_kwargs["seq"]
-        result = helper.take_staged_prefill(state, prefill_kwargs["epoch"], seq)
-        if result is None:  # not built by this step's preprocess_batch
-            audio_waveform = helper._decode_audio_payload(payload)
-            try:
-                prefill_kwargs.update(helper.frame_kwargs(duplex, payload))
-            except ValueError as exc:
-                embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-                return input_ids, embeds, {"duplex": {"prefill_success": False, "reason": str(exc)}}
-            result = helper._stage_prefill_embeddings_only(state, audio_waveform, **prefill_kwargs)
-        update_result = dict(result)
-        update_result["duplex_explicit_reply"] = (
-            duplex.get("final") is True and payload.get("_native_explicit_reply") is True
+        return _preprocess_duplex_append(
+            self,
+            input_ids=input_ids,
+            input_embeds=input_embeds,
+            duplex=duplex,
+            req_id=req_id,
+            prompt_len_meta=prompt_len_meta,
+            token_offset=token_offset,
         )
-        if result.get("stage0_window_replaced") is True:
-            window = duplex.get("stage0_window", {})
-            logger.info(
-                "MiniCPM-o Stage-0 window replaced: mode=%s drop_units=%s tokens=%s seq=%s",
-                window.get("mode"),
-                window.get("drop_units"),
-                result.get("num_input_tokens"),
-                seq,
-            )
-        update_result.pop("inputs_embeds", None)
-        if result.get("success") is not True:
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            if error := result.get("request_error"):
-                return input_ids, embeds, {"request_error": error, "duplex": update_result}
-            return input_ids, embeds, {"duplex": update_result}
-
-        target_dtype = (
-            input_embeds.dtype if input_embeds is not None else self.get_input_embeddings(input_ids[:1]).dtype
-        )
-        full_req_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
-        full_input_token_ids = list(result.get("input_token_ids") or [])
-        prompt_len = kwargs.get("_omni_prompt_len")
-        if prompt_len is None:
-            prompt_len = kwargs.get("duplex_prompt_len")
-        try:
-            prompt_len = int(prompt_len) if prompt_len is not None else int(full_req_embeds.shape[0])
-        except (TypeError, ValueError):
-            prompt_len = int(full_req_embeds.shape[0])
-        if (
-            token_offset_meta == 0
-            and seq is not None
-            and seq > 1
-            and (state.replay_inputs or duplex.get("stage0_window", {}).get("tail_rollback", {}).get("in_place"))
-            and full_req_embeds.shape[0] < prompt_len
-            and not result.get("stage0_window_replaced")
-        ):
-            # Preemption restarts a persistent request at row zero. A normal
-            # append only supplies its suffix because prior KV usually exists.
-            # Recover the complete physical prompt before processing any slice.
-            cfg = duplex["runtime_config"]["duplex_window_config"]
-            rebuild = {
-                "replace": True,
-                "mode": cfg["sliding_window_mode"],
-                "previous_token_ids": state.window_previous_ids,
-                "previous_marker_token_ids": state.window_previous_marker,
-            }
-            # Reserve surplus rows at the start of the pending unit. Rows of
-            # the already accepted prefix must remain in their original positions.
-            rebuild.update(recompute=True, replacement_prompt_len=prompt_len)
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _UnrecoverableWindowError
-
-            try:
-                parts = helper._window_replacement_parts(state, rebuild)
-            except _UnrecoverableWindowError as exc:
-                embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-                return input_ids, embeds, {"request_error": str(exc)}
-            if parts is not None:
-                parts_embeds, rebuilt_ids = parts
-                restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
-                full_req_embeds = state.prepared_inputs_embeds = restored
-                full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
-        start = duplex.get("open_input_start")
-        first_header = (
-            seq == 1
-            and state.window_enabled
-            and isinstance(start, int)
-            and not duplex.get("stage0_window", {}).get("replay_cut")
-        )
-        pad_token_id = helper.stage_padding_token_id()
-        pad_len = max(0, prompt_len - int(full_req_embeds.shape[0]))
-        header_rows = len(state.context_token_ids) if first_header else 0
-        header_padding = min(pad_len, max(0, start - header_rows)) if first_header else 0
-        if pad_len:
-            pad_ids = torch.full(
-                (pad_len,),
-                pad_token_id,
-                dtype=input_ids.dtype,
-                device=input_ids.device,
-            )
-            pad_embeds = self.get_input_embeddings(pad_ids).to(dtype=full_req_embeds.dtype)
-            if first_header and header_padding < pad_len:
-                full_req_embeds = torch.cat(
-                    (
-                        pad_embeds[:header_padding],
-                        full_req_embeds[:header_rows],
-                        pad_embeds[header_padding:],
-                        full_req_embeds[header_rows:],
-                    ),
-                    dim=0,
-                )
-                full_input_token_ids[header_rows:header_rows] = [pad_token_id] * (pad_len - header_padding)
-                full_input_token_ids[:0] = [pad_token_id] * header_padding
-            else:
-                full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
-                full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
-            if first_header:
-                state.prepared_inputs_embeds = full_req_embeds
-                state.prepared_input_token_ids = full_input_token_ids
-        elif prompt_len < int(full_req_embeds.shape[0]):
-            logger.warning(
-                "MiniCPM-o duplex append produced %d embeddings but the scheduler "
-                "reserved only %d prompt slots; the tail will be truncated. "
-                "Increase the duplex scheduler token budget.",
-                int(full_req_embeds.shape[0]),
-                prompt_len,
-            )
-
-        if seq is not None and state.window_enabled and isinstance(start, int) and seq not in state.replay_inputs:
-            # Use the positions the runner actually consumes, including reserved
-            # padding. A single physical slice can end inside an audio tensor.
-            if first_header:
-                prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
-                state.context_prefix_embeds = [full_req_embeds[:prefix_len].clone()]
-                state.context_prefix_token_ids = full_input_token_ids[:prefix_len]
-                state.context_suffix_embeds = [full_req_embeds[prefix_len:start].clone()]
-                state.context_suffix_token_ids = full_input_token_ids[prefix_len:start]
-                state.context_embeds = [*state.context_prefix_embeds, *state.context_suffix_embeds]
-                state.context_token_ids = state.context_prefix_token_ids + state.context_suffix_token_ids
-            rows = max(0, prompt_len - start)
-            ids = full_input_token_ids[start:prompt_len]
-            tensor = full_req_embeds[start:prompt_len]
-            if rows == len(ids) == tensor.shape[0] and rows and state.pending_window_unit is not None:
-                if tensor.untyped_storage().nbytes() > 2 * tensor.numel() * tensor.element_size():
-                    tensor = tensor.clone()
-                state.pending_window_unit.embeds = [tensor]
-                state.pending_window_unit.token_ids = ids
-                lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
-                state.replay_inputs[seq] = (
-                    list(state.window_units),
-                    start,
-                    ids,
-                    tensor,
-                    lengths,
-                    list(state.archived_tools),
-                )
-                state.replay_samples[seq] = (list(state.generated_tokens), [])
-                if len(state.replay_samples) > 2:
-                    del state.replay_samples[min(state.replay_samples)]
-                if len(state.replay_inputs) > 2:
-                    del state.replay_inputs[min(state.replay_inputs)]
-        span_len = int(input_ids.shape[0])
-        token_offset = kwargs.get("_omni_num_computed_tokens")
-        if token_offset is None:
-            token_offset = kwargs.get("duplex_token_offset", 0)
-        try:
-            token_offset = max(0, int(token_offset))
-        except (TypeError, ValueError):
-            token_offset = 0
-        prompt_rows = min(span_len, max(0, prompt_len - token_offset))
-        if prompt_rows == 0:
-            req_embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, req_embeds, {"duplex": update_result}
-        req_embeds = full_req_embeds[token_offset : token_offset + prompt_rows]
-        input_token_ids = full_input_token_ids[token_offset : token_offset + prompt_rows]
-        req_input_ids = index_to_device(input_token_ids, input_ids.device, input_ids.dtype)
-        if getattr(self, "_emits_downstream_latent", True):
-            update_result["duplex_prompt_token_ids"] = full_input_token_ids
-        if prompt_rows < span_len:
-            # A resumed request can schedule both the end of its prompt and
-            # already-generated tokens in a single prefill. Preserve the actual
-            # sampled IDs from the runner for that suffix.
-            suffix_ids = input_ids[prompt_rows:]
-            req_input_ids = torch.cat((req_input_ids, suffix_ids))
-            req_embeds = torch.cat((req_embeds, self.get_input_embeddings(suffix_ids).to(req_embeds.dtype)))
-        return req_input_ids, req_embeds, {"duplex": update_result}
 
     def preprocess_batch(
         self,
@@ -1010,8 +993,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @staticmethod
     def _minicpmo45_duplex_prefill_kwargs(duplex: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Keyword arguments of ``_stage_prefill_embeddings_only`` for one append, frames aside."""
-        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _optional_int
-
         window = duplex.get("stage0_window")
         runtime_config = duplex.get("runtime_config")
         text_token_ids = runtime_config.get(APPEND_TEXT_TOKEN_IDS_KEY) if isinstance(runtime_config, dict) else None
@@ -1022,8 +1003,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else None
         )
         return {
-            "epoch": _optional_int(duplex.get("epoch")),
-            "seq": _optional_int(duplex.get("seq")),
+            "epoch": optional_int(duplex.get("epoch")),
+            "seq": optional_int(duplex.get("seq")),
             "is_speech": bool(payload.get("is_speech", False)),
             "input_text_token_ids": payload.get("text_token_ids"),
             "text_before_unit": payload.get("text_before_unit") is True,
