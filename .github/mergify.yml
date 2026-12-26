@@ -42,8 +42,8 @@ pull_request_rules:
         > <code>mypy</code> and <code>markdownlint</code> are run differently in CI. If the failure is related to either of these checks, please use the following commands to run them locally:
         >
         > ```bash
-        > # For mypy (substitute "3.10" with the failing version if needed)
-        > pre-commit run --hook-stage manual mypy-3.10
+        > # For mypy (substitute "3.11" with the failing version if needed)
+        > pre-commit run --hook-stage manual mypy-3.11
         > # For markdownlint
         > pre-commit run markdownlint-cli2
         > ```

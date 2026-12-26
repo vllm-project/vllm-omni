@@ -72,8 +72,8 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | Hook id | Enforces | GitHub Actions |
 | ------- | -------- | -------------- |
 | `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | runs |
-| `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
-| `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
+| `mypy-3.11` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
+| `mypy-3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
 | `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | runs |
 | `check-test` | New direct test-case imports and selected module-level process launches | runs |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
@@ -187,7 +187,7 @@ and exits 1. AMD and other vendor scripts are **not** excluded.
 
 #### mypy
 
-`mypy-3.10` runs on commit for changed files. `[tool.mypy]` uses Python 3.12,
+`mypy-3.11` runs on commit for changed files. `[tool.mypy]` uses Python 3.12,
 `ignore_missing_imports = true`, and `follow_imports = "silent"`. Wrapper
 `tools/pre_commit/mypy.py` skips `vllm_omni/model_executor/models/` and
 `vllm_omni/diffusion/models/`, and type-checks `tests/` with
