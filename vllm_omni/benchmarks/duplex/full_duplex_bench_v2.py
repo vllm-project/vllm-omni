@@ -25,6 +25,7 @@ from .playout import Playout
 
 SPLITS = ("Daily", "Correction", "EntityTracking", "Safety")
 PROMPTS = "prompts_staged_200.json"
+BARGE_IN_REQUEST_LIMIT = 5
 FRAME_MS = 20
 SPEECH_POWER = (32768 * 10 ** (-40 / 20)) ** 2
 
@@ -149,7 +150,7 @@ async def _bridge(
             }
         )
         await examiner.send({"type": "input_audio_buffer.append", "audio": base64.b64encode(right).decode()})
-        if mode == "barge-in" and requests < 5 and trigger.ready(right, busy=pending or any(left)):
+        if mode == "barge-in" and requests < BARGE_IN_REQUEST_LIMIT and trigger.ready(right, busy=pending or any(left)):
             await examiner.send({"type": "input_audio_buffer.commit"})
             await examiner.send({"type": "response.create"})
             pending = True
@@ -225,7 +226,12 @@ def main() -> None:
     parser.add_argument("--ref-audio", type=Path)
     parser.add_argument("--instructions", default="Streaming Omni Conversation.")
     parser.add_argument("--examiner-url", required=True, help="Authorized Realtime WebSocket receiving model audio")
-    parser.add_argument("--examiner-mode", choices=("fast", "slow", "barge-in"), default="fast")
+    parser.add_argument(
+        "--examiner-mode",
+        choices=("fast", "slow", "barge-in"),
+        default="fast",
+        help=f"barge-in allows up to {BARGE_IN_REQUEST_LIMIT} examiner requests per task, including the opening prompt",
+    )
     parser.add_argument("--barge-in-ms", type=int, default=1000)
     parser.add_argument("--duration", type=int, default=60)
     parser.add_argument("--splits", nargs="+", choices=SPLITS, default=["Correction", "EntityTracking"])

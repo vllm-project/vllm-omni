@@ -550,10 +550,17 @@ python -m vllm_omni.benchmarks.duplex.full_duplex_bench_v2 \
 Use a new output directory per run. `fast` and `slow` use the upstream
 examiner prompts and VAD settings over WebSockets. Direct PCM transport
 has different buffering from upstream WebRTC. The extra `barge-in` stress
-mode disables examiner VAD and requests the next stage after the specified
+mode disables examiner VAD and requests another examiner turn after the specified
 amount of model speech (20 ms frames above -40 dBFS), or 600 ms of silence
-after a shorter reply of at least 100 ms. The examiner can take time to
-respond. A request alone does not establish that an interruption occurred.
+after a shorter reply of at least 100 ms.
+
+In `barge-in` mode, the runner makes at most **five examiner requests per
+task**, including the opening prompt and up to four follow-ups. This fixed
+limit matches `settings.turn_limit` in the [upstream prompts](https://github.com/DanielLin94144/Full-Duplex-Bench/blob/35c6a95dfb0070341b148498d590b589e0f0ce55/v2/prompts_staged_200.json#L5-L7).
+After the fifth request, recording continues until `--duration` expires.
+Increasing the duration does not raise the limit. The examiner may respond
+after the assistant stops, so a request alone does not count as an interruption.
+
 The runner saves `A.wav` (examiner), `B.wav` (assistant) and the task list
 with a hash of the staged prompts. It never sends future task details to
 the assistant. Use `--splits Daily Correction EntityTracking Safety` and

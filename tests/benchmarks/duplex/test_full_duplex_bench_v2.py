@@ -7,6 +7,7 @@ import json
 import sys
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import Mock
 
 import pybase64 as base64
 import pytest
@@ -53,6 +54,50 @@ def test_examiner_modes_and_short_reply(tmp_path):
     assert trigger.ready(bytes(960), busy=False)
     for _ in range(50):
         assert not trigger.ready(b"\x00\x10" * 480, busy=True)
+
+
+@pytest.mark.asyncio
+async def test_barge_in_request_limit_includes_opening_and_keeps_recording(tmp_path, monkeypatch):
+    examiner = live.RealtimeDuplexClient("ws://examiner")
+    model = live.RealtimeDuplexClient("ws://model")
+    examiner.events.add({"type": "session.updated"})
+    model.events.add({"type": "session.created", "session": {}})
+    elapsed_ms = 0
+    requests = []
+
+    def speak(client, rid, frames):
+        client.events.add(
+            {
+                "type": "response.output_audio.delta",
+                "response_id": rid,
+                "delta": base64.b64encode(b"\x00\x10" * frames).decode(),
+            },
+            received_at_s=elapsed_ms / 1000,
+        )
+
+    async def send(event):
+        if event["type"] == "response.create":
+            requests.append(elapsed_ms)
+            speak(examiner, str(len(requests)), 480)
+            examiner.events.add({"type": "response.done", "response": {"status": "completed"}})
+
+    async def advance(event):
+        nonlocal elapsed_ms
+        elapsed_ms = event["audio_end_ms"]
+
+    async def skip_sleep(delay):
+        pass
+
+    monkeypatch.setattr(live, "time", Mock(monotonic=lambda: elapsed_ms / 1000))
+    monkeypatch.setattr(live, "asyncio", Mock(sleep=skip_sleep))
+    monkeypatch.setattr(examiner, "send", send)
+    monkeypatch.setattr(model, "send", advance)
+    speak(model, "reply", 60 * 24000)
+    a, b = await live._bridge(examiner, model, _prompts(tmp_path), mode="barge-in", duration_s=60, barge_in_ms=1000)
+    assert requests == [0, 1020, 2040, 3060, 4080]
+    assert len(a) == 60 * 16000 * 2
+    assert len(b) == 60 * 24000 * 2
+    assert elapsed_ms == 60_000
 
 
 @pytest.mark.asyncio
