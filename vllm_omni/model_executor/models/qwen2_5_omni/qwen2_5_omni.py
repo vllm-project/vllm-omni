@@ -128,6 +128,7 @@ class Qwen2_5OmniForConditionalGeneration(
         # AR forwards return tensors; only Code2Wav returns OmniOutput.
         self.mrv2_forward_returns_tensor = self.model_stage in ("thinker", "talker")
         if self.model_stage == "thinker":
+            self.supports_mrv2_prefix_cache_outputs = True
             # Initialize thinker model (multimodal processing)
             self.thinker = init_vllm_registered_model(
                 vllm_config=vllm_config,
