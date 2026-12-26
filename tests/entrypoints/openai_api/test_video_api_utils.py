@@ -682,6 +682,34 @@ def test_audio_sample_rate_defaults_and_path_log(monkeypatch, video, expected_pa
     assert "effective_audio_sample_rate=24000" in path_logs[0]
 
 
+@pytest.mark.parametrize(
+    ("video", "enable_borrowed_frames"),
+    [
+        (np.transpose(np.zeros((3, 2, 4, 4), dtype=np.float32), (1, 2, 3, 0)), False),
+        (np.zeros((2, 4, 4, 3), dtype=np.uint8), True),
+    ],
+    ids=["direct-planar", "borrowed-rgb"],
+)
+def test_direct_mux_runs_audio_in_parallel(monkeypatch, video, enable_borrowed_frames):
+    calls = []
+
+    def fake_planar_mux(frames, width, height, audio_waveform, **kwargs):
+        calls.append(kwargs)
+        return b"planar-video"
+
+    monkeypatch.setattr(media_utils, "mux_av_video_audio_bytes", fake_planar_mux)
+
+    encoded = video_api_utils._encode_video_bytes(
+        video,
+        fps=8,
+        audio=np.zeros((1, 16), dtype=np.float32),
+        enable_borrowed_frames=enable_borrowed_frames,
+    )
+
+    assert encoded == b"planar-video"
+    assert calls[0]["parallel_audio"] is True
+
+
 def test_explicit_audio_sample_rate_bypasses_default_log(monkeypatch):
     log_messages = []
     monkeypatch.setattr(
@@ -1149,6 +1177,9 @@ def test_mux_closes_container_and_preserves_generator_error(monkeypatch):
 
         def add_stream(self, codec, rate):
             return FakeStream()
+
+        def start_encoding(self):
+            pass
 
         def mux(self, packet):
             pass
