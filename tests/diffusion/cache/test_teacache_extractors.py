@@ -877,6 +877,12 @@ def _minimax_h3_small_od_config():
     return SimpleNamespace(
         tf_model_config=arch,
         parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
+        # Pin the AdaLN projection to resident weights: the CPU test runs on
+        # arbitrary hosts, and on SM120 CUDA the model defaults to
+        # offload_weights=True, which makes the projection refuse CPU tensors
+        # (minimax_h3_blocks._prepare_weight_stager) regardless of the test's
+        # device. See issue #13001.
+        cache_config={"minimax_h3_adaln_offload": False},
     )
 
 
