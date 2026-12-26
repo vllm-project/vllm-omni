@@ -1150,6 +1150,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_stack_tiles: bool = True
     vae_tile_auto_batch: bool = False
     vae_tile_graph: bool = False
+    vae_dtype: str | None = None
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)

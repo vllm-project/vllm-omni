@@ -240,6 +240,24 @@ def test_serve_parser_accepts_vae_fast_path(option: str) -> None:
         parser.parse_args(["serve", "fake-model", "--omni", flag, "fast"])
 
 
+def test_serve_parser_accepts_vae_dtype() -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert getattr(args, "vae_dtype") is None
+    assert "vae_dtype" not in args.get_explicit_kwargs_dict()
+
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--vae-dtype", "bfloat16"])
+    assert getattr(args, "vae_dtype") == "bfloat16"
+    assert args.get_explicit_kwargs_dict()["vae_dtype"] == "bfloat16"
+
+    # A typo must fail at parse time with a usage error, not at config construction.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["serve", "fake-model", "--omni", "--vae-dtype", "bf16"])
+
+
 def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     """Parse a ``serve`` argv through the real Omni parser, returning the
     TrackingNamespace (with ``explicit_keys``) that ``validate`` receives."""

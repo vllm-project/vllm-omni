@@ -466,6 +466,7 @@ class OmniEngineArgs(EngineArgs):
     vae_stack_tiles: bool | None = None
     vae_tile_auto_batch: bool | None = None
     vae_tile_graph: bool | None = None
+    vae_dtype: str | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     enable_multithread_weight_load: bool | None = None
@@ -924,6 +925,7 @@ class OrchestratorArgs:
     vae_stack_tiles: bool = True
     vae_tile_auto_batch: bool = False
     vae_tile_graph: bool = False
+    vae_dtype: str | None = None
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
     vae_spatial_temporal_chunk_size: int | None = None
@@ -1016,6 +1018,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "vae_stack_tiles",
         "vae_tile_auto_batch",
         "vae_tile_graph",
+        "vae_dtype",
         "vae_fast_path",
         "vae_encode_fast_path",
         "enable_multithread_weight_load",

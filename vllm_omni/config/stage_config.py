@@ -826,6 +826,7 @@ class StageDeployConfig:
     vae_stack_tiles: bool | None = None
     vae_tile_auto_batch: bool | None = None
     vae_tile_graph: bool | None = None
+    vae_dtype: str | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     vae_spatial_temporal_chunk_size: int | None = None

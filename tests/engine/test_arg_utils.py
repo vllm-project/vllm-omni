@@ -849,6 +849,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("vae_stack_tiles", False),
     ("vae_tile_auto_batch", True),
     ("vae_tile_graph", True),
+    ("vae_dtype", "bfloat16"),
     ("vae_fast_path", "channels_last"),
     ("vae_encode_fast_path", "off"),
     ("enable_multithread_weight_load", False),
