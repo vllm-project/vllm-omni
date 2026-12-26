@@ -46,6 +46,7 @@ from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.func_utils import supports_kw
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
@@ -86,7 +87,7 @@ from .denoise_loop import (
     MiniMaxH3DenoiseBranch,
     minimax_h3_publish_denoise_progress,
 )
-from .encoder import _NATIVE_QWEN_ENCODE_IDS, MiniMaxH3Qwen3VLEncoder
+from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_blocks import MiniMaxH3Attention
@@ -883,8 +884,6 @@ class MiniMaxH3ImagePipeline(
             and not offload_enabled(self.od_config)
             and not model_offload
             and not manual_offload
-            and type(self.text_encoder) is MiniMaxH3Qwen3VLEncoder
-            and getattr(self.text_encoder.encode_ids, "__func__", None) is _NATIVE_QWEN_ENCODE_IDS
         )
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
@@ -895,7 +894,7 @@ class MiniMaxH3ImagePipeline(
                     hidden = self.text_encoder.encode_ids(ids, **vision)
             else:
                 self.text_encoder.load_to_device()
-                if keep_on_device:
+                if keep_on_device and supports_kw(self.text_encoder.encode_ids, "return_on_device"):
                     hidden = self.text_encoder.encode_ids(ids, return_on_device=True, **vision)
                 else:
                     hidden = self.text_encoder.encode_ids(ids, **vision)

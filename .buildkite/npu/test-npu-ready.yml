@@ -115,11 +115,7 @@ steps:
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_4
         timeout_in_minutes: 20
-        source_file_dependencies:
-          - "vllm_omni/diffusion/models/minimax_h3/"
-          - "vllm_omni/diffusion/cache/exact_projection_cache.py"
-          - "tests/diffusion/models/minimax_h3/"
-          - ".buildkite/npu/test-npu-ready.yml"
+        source_file_dependencies: diffusion_minimax_h3_eager_npu
         commands:
           # Each collective test starts its own workers on the allocated devices.
           - >-

@@ -474,6 +474,7 @@ def test_tiled_forward_preserves_batch_dependent_child_hook(decode):
     vae = image_vae.MiniMaxH3ImageVAE.__new__(image_vae.MiniMaxH3ImageVAE)
     torch.nn.Module.__init__(vae)
     vae.tile_size, vae.tile_overlap_min = 32, 16
+    vae.assemble_tiles = image_vae._assemble_tiles
     stage = torch.nn.Sequential(torch.nn.Identity())
     if decode:
         vae.decoder, vae.post_quant_conv = stage, torch.nn.Identity()

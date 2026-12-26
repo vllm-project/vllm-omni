@@ -1600,7 +1600,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
 
 _NATIVE_QWEN_ENCODE = MiniMaxH3Qwen3VLEncoder._encode
-_NATIVE_QWEN_ENCODE_IDS = MiniMaxH3Qwen3VLEncoder.encode_ids
 
 
 __all__ = ["MiniMaxH3Qwen3VLEncoder"]

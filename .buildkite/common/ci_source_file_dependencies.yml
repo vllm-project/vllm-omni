@@ -2226,6 +2226,13 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_minimax_h3_image.py
     - tests/assets/qwen_image_edit/
 
+  diffusion_minimax_h3_eager_npu:
+    - *test_infrastructure
+    - *minimax_h3
+    - vllm_omni/diffusion/cache/exact_projection_cache.py
+    - tests/diffusion/models/minimax_h3/
+    - .buildkite/npu/test-npu-ready.yml
+
   diffusion_minimax_h3_image_npu_function:
     - *test_infrastructure
     - *diffusion_runtime
