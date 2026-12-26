@@ -262,6 +262,13 @@ class TeaCacheBackend(CacheBackend):
         # Mark as enabled
         self.enabled = True
 
+    def disable(self, pipeline: Any) -> None:
+        """Remove the TeaCache hook so later requests run every transformer block."""
+        if not self.enabled:
+            return
+        pipeline.transformer._hook_registry.remove_hook(TeaCacheHook._HOOK_NAME)
+        self.enabled = False
+
     def refresh(self, pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:
         """
         Refresh TeaCache state for new generation.

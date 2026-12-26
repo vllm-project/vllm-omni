@@ -957,6 +957,21 @@ class DiffusionWorker:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
 
+    def reload_cache(self, cache_backend: str, cache_config: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Switch the diffusion cache of the loaded pipeline on this rank.
+
+        A refused request is returned as a failed result instead of raised, because the Ray
+        executor shuts the engine down when a worker raises.
+        """
+        if self.model_runner is None:
+            raise RuntimeError("Model runner must be initialized before reloading its cache")
+        try:
+            self.model_runner.reload_cache(cache_backend, cache_config)
+        except (TypeError, ValueError) as error:
+            logger.warning("The diffusion cache was not switched to %s", cache_backend, exc_info=True)
+            return {"supported": False, "error": f"{type(error).__name__}: {error}"}
+        return None
+
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""
 
@@ -2578,6 +2593,8 @@ class WorkerProc:
 
         if isinstance(result, bool):
             status["bool_result"] = result
+        elif isinstance(result, dict) and result.get("supported") is False:
+            status.update({"ok": False, "error": result.get("error"), "error_type": "Refused"})
 
         if collect_rank_status:
             from vllm_omni.distributed.weight_sharing.runtime import CONTROL_METHOD, RANK_RESULTS_KEY

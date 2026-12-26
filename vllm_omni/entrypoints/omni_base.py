@@ -28,6 +28,7 @@ from vllm_omni.engine.messages import (
     ErrorMessage,
     OutputMessage,
     StageMetricsMessage,
+    raise_for_collective_rpc_failure,
 )
 from vllm_omni.engine.omni_engine_base import OmniEngineBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
@@ -871,6 +872,47 @@ class OmniBase(PDDisaggregationMixin):
             List of results from each stage.
         """
         return self.engine.collective_rpc(method="profile", args=(False, None), stage_ids=stages)
+
+    def _require_diffusion_stages(self, stage_ids: list[int] | None) -> list[int]:
+        diffusion_ids = [i for i, stage in enumerate(self.engine.stage_configs) if stage.stage_type == "diffusion"]
+        targets = diffusion_ids if stage_ids is None else stage_ids
+        if not targets or not set(targets) <= set(diffusion_ids):
+            raise ValueError(f"Expected one or more diffusion stages from {diffusion_ids}, got stage_ids={stage_ids}")
+        return targets
+
+    def reload_diffusion_cache(
+        self,
+        cache_backend: str,
+        cache_config: dict[str, Any] | None = None,
+        stage_ids: list[int] | None = None,
+    ) -> None:
+        """Switch the diffusion cache of loaded models without a restart.
+
+        A running request finishes with the cache it started with. Requests that
+        start after this call returns use the new one.
+
+        Args:
+            cache_backend: ``"tea_cache"``, ``"cache_dit"``, or ``"none"`` to turn caching off.
+            cache_config: Settings of the new cache, as for ``Omni(cache_config=...)``.
+                ``None`` uses the built-in defaults, not the settings the engine started with.
+            stage_ids: Diffusion stages to switch, one after another. ``None`` means all of them.
+
+        Raises:
+            ValueError: If ``stage_ids`` names anything but diffusion stages.
+            RuntimeError: If a stage refuses the switch. Earlier stages have already switched.
+        """
+        for stage_id in self._require_diffusion_stages(stage_ids):
+            args = (cache_backend, cache_config)
+            results = self.engine.collective_rpc(method="reload_cache", args=args, stage_ids=[stage_id])
+            self._check_cache_reload(stage_id, results)
+
+    @staticmethod
+    def _check_cache_reload(stage_id: int, results: list[Any]) -> None:
+        if not results:
+            raise RuntimeError(f"Stage {stage_id} has no running replica to switch")
+        raise_for_collective_rpc_failure(
+            results, lambda failure: f"Stage {stage_id} did not switch its cache: {failure.get('error') or failure}"
+        )
 
     def _shutdown_base(self) -> None:
         if getattr(self, "_shutdown_called", False):

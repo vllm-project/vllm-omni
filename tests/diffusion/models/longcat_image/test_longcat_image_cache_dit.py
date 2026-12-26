@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import copy
+
 import pytest
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
 from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
+from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -18,6 +21,7 @@ from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.models.longcat_image.longcat_image_transformer import LongCatImageTransformer2DModel
 from vllm_omni.diffusion.models.longcat_image.pipeline_longcat_image import LongCatImagePipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.platforms import current_omni_platform
@@ -77,16 +81,16 @@ def cpu_diffusion_config(tmp_path, monkeypatch):
         destroy_distributed_env()
 
 
-def test_t2i_cache_dit_counts_both_block_lists_when_cfg_changes(cpu_diffusion_config, monkeypatch):
+def _tiny_t2i_pipeline(config: OmniDiffusionConfig, monkeypatch: pytest.MonkeyPatch) -> LongCatImagePipeline:
     pipeline = LongCatImagePipeline.__new__(LongCatImagePipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = cpu_diffusion_config
+    pipeline.od_config = config
     pipeline.device = torch.device("cpu")
     pipeline.vae_scale_factor = 8
     pipeline.tokenizer_max_length = 512
     pipeline.scheduler = FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True)
 
-    model = LongCatImageTransformer2DModel(cpu_diffusion_config).eval()
+    model = LongCatImageTransformer2DModel(config).eval()
     for parameter in model.parameters():
         parameter.normal_(mean=0.0, std=0.05)
     for module in model.modules():
@@ -98,23 +102,33 @@ def test_t2i_cache_dit_counts_both_block_lists_when_cfg_changes(cpu_diffusion_co
     positive = torch.randn(1, 4, 24)
     negative = torch.zeros_like(positive)
     monkeypatch.setattr(pipeline, "_encode_prompt", lambda prompts: positive if prompts[0] else negative)
+    return pipeline
+
+
+def _t2i_request(latents: torch.Tensor, guidance_scale: float, denoise_steps: int | None) -> OmniDiffusionRequest:
+    return OmniDiffusionRequest(
+        prompt="a cat on a chair",
+        request_id="longcat-t2i",
+        sampling_params=OmniDiffusionSamplingParams(
+            height=32,
+            width=32,
+            guidance_scale=guidance_scale,
+            num_inference_steps=denoise_steps,
+            latents=latents.clone(),
+            output_type="latent",
+            extra_args={"enable_prompt_rewrite": False},
+        ),
+    )
+
+
+def test_t2i_cache_dit_counts_both_block_lists_when_cfg_changes(cpu_diffusion_config, monkeypatch):
+    pipeline = _tiny_t2i_pipeline(cpu_diffusion_config, monkeypatch)
+    model = pipeline.transformer
     initial_latents = torch.randn(1, 4, 64)
     denoise_steps = 4
 
     def run_request(guidance_scale):
-        request = OmniDiffusionRequest(
-            prompt="a cat on a chair",
-            request_id="longcat-t2i",
-            sampling_params=OmniDiffusionSamplingParams(
-                height=32,
-                width=32,
-                guidance_scale=guidance_scale,
-                num_inference_steps=denoise_steps,
-                latents=initial_latents.clone(),
-                output_type="latent",
-                extra_args={"enable_prompt_rewrite": False},
-            ),
-        )
+        request = _t2i_request(initial_latents, guidance_scale, denoise_steps)
         result = pipeline(DiffusionRequestBatch(requests=[request]))
         assert pipeline.scheduler.step_index == denoise_steps
         return result.output
@@ -133,3 +147,46 @@ def test_t2i_cache_dit_counts_both_block_lists_when_cfg_changes(cpu_diffusion_co
                 assert context.executed_steps == denoise_steps
     finally:
         backend.disable(pipeline)
+
+
+def test_t2i_live_cache_switches_match_cold_starts(cpu_diffusion_config, monkeypatch):
+    caches = {
+        "none": None,
+        "tea_cache": {"rel_l1_thresh": 0.5, "coefficients": [0.0, 0.0, 0.0, 1.0, 0.0]},
+        "cache_dit": {"max_warmup_steps": 2, "residual_diff_threshold": 10.0},
+    }
+    initial_latents = torch.randn(1, 4, 64)
+
+    def start(cache: str) -> DiffusionModelRunner:
+        torch.manual_seed(19)
+        runner = object.__new__(DiffusionModelRunner)
+        runner.offload_backend = None
+        runner.od_config = copy.copy(cpu_diffusion_config)
+        runner.od_config.cache_backend = cache
+        runner.pipeline = _tiny_t2i_pipeline(runner.od_config, monkeypatch)
+        runner.cache_backend = get_cache_backend(cache, caches[cache])
+        if runner.cache_backend is not None:
+            runner.cache_backend.enable(runner.pipeline)
+        return runner
+
+    def generate(runner: DiffusionModelRunner, guidance_scale: float, denoise_steps: int | None) -> torch.Tensor:
+        request = _t2i_request(initial_latents, guidance_scale, denoise_steps)
+        runner._refresh_cache_for_requests([request], od_config=runner.od_config)
+        return runner.pipeline(DiffusionRequestBatch(requests=[request])).output
+
+    def cold_start(cache: str, guidance_scale: float, denoise_steps: int | None) -> torch.Tensor:
+        runner = start(cache)
+        generate(runner, guidance_scale=1.0, denoise_steps=2)
+        return generate(runner, guidance_scale, denoise_steps)
+
+    requests = ((1.0, None), (1.0, 8), (4.0, 8), (1.0, None))
+    cold = {cache: [cold_start(cache, *request) for request in requests] for cache in caches}
+    for index, request in enumerate(requests):
+        assert not torch.equal(cold["tea_cache"][index], cold["none"][index]), request
+        assert not torch.equal(cold["cache_dit"][index], cold["none"][index]), request
+
+    live = start("none")
+    for cache in ("tea_cache", "cache_dit", "none", "cache_dit", "tea_cache", "none"):
+        live.reload_cache(cache, caches[cache])
+        for index, request in enumerate(requests):
+            assert torch.equal(generate(live, *request), cold[cache][index]), (cache, request)

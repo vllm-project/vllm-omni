@@ -228,6 +228,8 @@ class QwenImageEditPipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    supports_cache_reload: ClassVar[bool] = True
+    default_num_inference_steps: ClassVar[int] = 50
 
     def __init__(
         self,
@@ -669,7 +671,7 @@ class QwenImageEditPipeline(
         else:
             raise RuntimeError("Missing preprocess image that should have been created by the preprocess function.")
 
-        num_inference_steps = req.sampling_params.num_inference_steps or 50
+        num_inference_steps = req.sampling_params.num_inference_steps or self.default_num_inference_steps
         sigmas = req.sampling_params.sigmas
         max_sequence_length = req.sampling_params.max_sequence_length or 1024
         generator = req.sampling_params.generator

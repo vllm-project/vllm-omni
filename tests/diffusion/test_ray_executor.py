@@ -9,8 +9,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.executor import ray_executor as ray_module
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerWrapperBase
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -257,6 +259,29 @@ def test_rpc_failure_kills_peers_and_rejects_subsequent_work(monkeypatch, failur
     executor.shutdown()
     assert fake_ray.kill.call_count == len(actors)
     callback.assert_called_once_with()
+
+
+def test_a_refused_cache_reload_keeps_the_engine_running(monkeypatch):
+    fake_ray = Mock()
+    fake_ray.get.side_effect = lambda values, **kwargs: values
+    monkeypatch.setattr(ray_module, "ray", fake_ray)
+    actors = []
+    for rank in range(2):
+        wrapper = object.__new__(WorkerWrapperBase)
+        wrapper.worker = object.__new__(DiffusionWorker)
+        wrapper.worker.model_runner = object.__new__(DiffusionModelRunner)
+        wrapper.worker.model_runner.pipeline = torch.nn.Identity()
+        wrapper.worker.model_runner.od_config = OmniDiffusionConfig()
+        actor = ray_module.RayDiffusionWorkerWrapper(rank)
+        actor.worker = wrapper
+        actors.append(SimpleNamespace(execute_rpc=SimpleNamespace(remote=actor.execute_rpc)))
+    executor = _make_executor(fake_ray, actors)
+
+    results = executor.collective_rpc("reload_cache", args=("tea_cache", None))
+
+    assert [result["supported"] for result in results] == [False, False]
+    assert "has not enabled cache reloading" in results[0]["error"]
+    assert not executor.is_dead
 
 
 def test_actor_death_during_shutdown_does_not_report_failure():

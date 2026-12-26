@@ -1540,6 +1540,18 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         return await self.collective_rpc(method="profile", args=(False, None), stage_ids=stages)
 
+    async def reload_diffusion_cache(  # type: ignore[override]
+        self,
+        cache_backend: str,
+        cache_config: dict[str, Any] | None = None,
+        stage_ids: list[int] | None = None,
+    ) -> None:
+        """Async variant of :meth:`OmniBase.reload_diffusion_cache`."""
+        for stage_id in self._require_diffusion_stages(stage_ids):
+            args = (cache_backend, cache_config)
+            results = await self.collective_rpc(method="reload_cache", args=args, stage_ids=[stage_id])
+            self._check_cache_reload(stage_id, results)
+
     async def _clear_frontend_mm_cache(self) -> None:
         """Clear P0 through the renderer's serialized multimodal executor."""
         renderer = self.renderer
