@@ -112,6 +112,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "silence_ban_frames",
         "subtalker_sampling_params",
         "supports_duplex_mrv2",
+        "duplex_verifier_method",
         "supports_resumable_speech",
         "supports_live_sessions",
         "supports_native_mrv2_data_plane",

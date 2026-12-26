@@ -875,8 +875,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     @staticmethod
     def _uses_native_duplex_sampler(request: Request) -> bool:
-        if request.resumable:
-            return True
+        return request.resumable or OmniARScheduler._uses_duplex_data_plane(request)
+
+    @staticmethod
+    def _uses_duplex_data_plane(request: Request) -> bool:
         payload = getattr(request, "additional_information", None)
         if isinstance(payload, AdditionalInformationPayload):
             entry = payload.entries.get("duplex")
@@ -912,27 +914,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         A buffer must be empty or contain exactly num_spec_tokens drafts.
         Clear inconsistent buffers together so the next decode has uniform spans."""
-        config = getattr(self, "vllm_config", None)
-        speculative = getattr(config, "speculative_config", None)
-        model = getattr(config, "model_config", None)
-        if (
-            getattr(model, "model_stage", None) == "llm"
-            and any("MiniCPMO45" in arch for arch in (getattr(model, "architectures", None) or ()))
-            and getattr(model, "session_mode", None) == "duplex"
-            and speculative is not None
-            and speculative.method == "dspark"
-        ):
-            filtered = []
-            for request_id, tokens in zip(draft_token_ids.req_ids, draft_token_ids.draft_token_ids):
-                request = self.requests.get(request_id)
-                payload = getattr(request, "additional_information", None)
-                info = deserialize_additional_information(payload) if payload is not None else {}
-                duplex = info.get("duplex")
-                native_duplex = info.get("native_duplex") or (
-                    isinstance(duplex, dict) and duplex.get("data_plane") is True
-                )
-                filtered.append([] if native_duplex else tokens)
-            draft_token_ids = DraftTokenIds(draft_token_ids.req_ids, filtered)
         if getattr(self, "_scheduler_ngram", None) is not None:
             draft_token_ids = DraftTokenIds(
                 draft_token_ids.req_ids,
@@ -1091,6 +1072,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if req.spec_token_ids:
                 req.spec_token_ids = []
 
+    def _uses_duplex_verifier(self) -> bool:
+        config = getattr(self, "vllm_config", None)
+        method = getattr(getattr(config, "speculative_config", None), "method", None)
+        model = getattr(config, "model_config", None)
+        return method is not None and method == getattr(model, "duplex_verifier_method", None)
+
     def _limit_thinker_drafts(self, scheduler_output: SchedulerOutput) -> None:
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if not spec_tokens:
@@ -1136,6 +1123,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         and in-flight tokens. Rewriting after booking leaks in-flight tokens."""
         if getattr(self, "_thinker_ngram", False):
             self._limit_thinker_drafts(scheduler_output)
+        elif self._uses_duplex_verifier() and scheduler_output.scheduled_spec_decode_tokens:
+            policies = {self._uses_duplex_data_plane(self.requests[r]) for r in scheduler_output.num_scheduled_tokens}
+            if len(policies) > 1:
+                for req_id, drafts in scheduler_output.scheduled_spec_decode_tokens.items():
+                    scheduler_output.num_scheduled_tokens[req_id] -= len(drafts)
+                    scheduler_output.total_num_scheduled_tokens -= len(drafts)
+                scheduler_output.scheduled_spec_decode_tokens.clear()
         self._enforce_kstep_span_uniformity(scheduler_output)
         self._trim_minicpmo45_terminal_drafts(scheduler_output)
         if self._window_policy is not None:
