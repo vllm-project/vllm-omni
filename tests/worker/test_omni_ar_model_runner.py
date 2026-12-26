@@ -475,7 +475,9 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
         assert finished_req_ids == {"finished"}
         return connector_output
 
-    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(side_effect=post_forward))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(side_effect=post_forward), add_kv_checksums=lambda output: output
+    )
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
@@ -636,7 +638,7 @@ def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode)
         compute_prompt_logprobs=compute_prompt_logprobs, compute_prompt_token_id_logprobs=lambda *_: {}
     )
     runner.postprocess_sampled = mocker.Mock()
-    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock())
+    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock(), add_kv_checksums=lambda output: output)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", lambda **_: SimpleNamespace(copy_event=None))
 
     runner.sample_tokens(None)
@@ -692,7 +694,9 @@ def two_request_ar_runner(monkeypatch):
     )
     runner.num_speculative_steps = 0
     runner.speculator = None
-    runner.kv_connector = MagicMock()
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(), requires_step_completion=False, add_kv_checksums=lambda output: output
+    )
     runner.postprocess_sampled = MagicMock()
     monkeypatch.setattr(
         omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=SimpleNamespace(copy_event=None))
@@ -737,8 +741,11 @@ def test_sample_tokens_publishes_capture_in_batch_order_for_one_step(two_request
 
 
 @pytest.mark.parametrize("num_spec_tokens", [3, 2])
+@pytest.mark.parametrize("requires_step_completion", [False, True])
 @pytest.mark.cpu
-def test_sample_tokens_drafts_from_target_layers_after_postprocess(two_request_ar_runner, num_spec_tokens) -> None:
+def test_sample_tokens_drafts_from_target_layers_after_postprocess(
+    monkeypatch, two_request_ar_runner, num_spec_tokens, requires_step_completion
+) -> None:
     """MRv2 AR stages propose the next drafts from this step's target layers."""
     runner = two_request_ar_runner
     state = runner.execute_model_state
@@ -746,11 +753,19 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(two_request_a
     input_batch, hidden, aux = state.input_batch, state.hidden_states, state.aux_hidden_states
     _, num_sampled, num_rejected = runner.sample.return_value
     runner.sampler = SimpleNamespace(
-        sampling_states=SimpleNamespace(temperature=SimpleNamespace(gpu="temp"), seeds=SimpleNamespace(gpu="seeds"))
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(gpu="target_temp"),
+            draft_temperature=SimpleNamespace(gpu="draft_temp"),
+            seeds=SimpleNamespace(gpu="seeds"),
+        )
     )
     order = []
     runner.postprocess_sampled = MagicMock(side_effect=lambda *_: order.append("postprocess"))
-    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(side_effect=lambda _: order.append("kv")))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(side_effect=lambda _: order.append("kv")),
+        requires_step_completion=requires_step_completion,
+        add_kv_checksums=MagicMock(side_effect=lambda output: output),
+    )
     runner.num_speculative_steps = 3
     runner._draft_workspace_lane = 1
     runner.adaptive_verification = None
@@ -763,14 +778,24 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(two_request_a
         return torch.tensor([[7, 8, 9], [4, 5, 6]])
 
     runner.speculator.propose.side_effect = propose
+    mock_out = SimpleNamespace(copy_event=None, wait_for_stream=MagicMock())
+    monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
-    runner.sample_tokens(None)
+    assert runner.sample_tokens(None) is mock_out
+    # The KV connector's checksum gate sees the finalized output.
+    runner.kv_connector.add_kv_checksums.assert_called_once_with(mock_out)
 
     assert order == ["postprocess", "propose", "kv"]
+    # A KV producer/receiver must not see this step's output before the
+    # drafter's KV writes; the output waits only when the connector asks for it.
+    if requires_step_completion:
+        mock_out.wait_for_stream.assert_called_once_with(runner.main_stream)
+    else:
+        mock_out.wait_for_stream.assert_not_called()
     args, kwargs = runner.speculator.propose.call_args
     assert args[:5] == (input_batch, "attn", "slots", hidden, aux)
     assert args[5] is num_sampled and args[6] is num_rejected
-    assert args[7:] == ("last", "next", "temp", "seeds")
+    assert args[7:] == ("last", "next", "draft_temp", "seeds")
     assert kwargs["num_speculative_tokens"] == num_spec_tokens
     assert kwargs["mm_inputs"] is None
     # Rows follow idx_mapping; drafts past this step's width are disabled.
@@ -830,7 +855,9 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
     runner.speculator = SimpleNamespace(propose=MagicMock(return_value=proposed.clone()))
     runner.sampler = SimpleNamespace(
         sampling_states=SimpleNamespace(
-            temperature=SimpleNamespace(gpu=torch.ones(3)), seeds=SimpleNamespace(gpu=torch.zeros(3))
+            temperature=SimpleNamespace(gpu=torch.ones(3)),
+            draft_temperature=SimpleNamespace(gpu=torch.ones(3)),
+            seeds=SimpleNamespace(gpu=torch.zeros(3)),
         )
     )
     runner.req_states = SimpleNamespace(

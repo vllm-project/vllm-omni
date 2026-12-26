@@ -1643,7 +1643,8 @@ def test_nonreply_tp_rank_releases_terminal_without_materializing_output(plane, 
     worker.worker = SimpleNamespace(sample_tokens=lambda: deferred)
     worker.rank, worker.use_async_scheduling, worker.worker_response_mq = 1, False, None
     monkeypatch.setattr(multiproc_executor, "get_watch_dog", lambda: SimpleNamespace(feed=lambda: None))
-    worker._execute_worker_rpc(("sample_tokens", (), {}, 0))
+    # Upstream's RPC request tuple leads with the call id.
+    worker._execute_worker_rpc((0, "sample_tokens", (), {}, 0))
     plane.request_terminal({request.req_id})
 
     assert not plane._native_outputs_in_flight
