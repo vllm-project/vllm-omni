@@ -3,6 +3,7 @@
 
 """MindIE-SD execution for diffusion routed experts on Ascend."""
 
+import inspect
 from dataclasses import dataclass
 from typing import cast
 
@@ -10,7 +11,14 @@ import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tp_group
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+from vllm_omni.diffusion.layers.fused_moe import LocalExpertWeights
+
+
+def _normalize_activation(activation: str | MoEActivation) -> MoEActivation:
+    return activation if isinstance(activation, MoEActivation) else MoEActivation.from_str(activation)
 
 
 @dataclass(frozen=True)
@@ -87,13 +95,27 @@ class MindIESDExpertMethod(QuantizeMethodBase):
 
         from mindiesd import fused_moe
 
+        if isinstance(layer, LocalExpertWeights):
+            w1, w2 = layer.up.weight, layer.down.weight
+            expected = torch.float8_e4m3fn if self.mode else torch.bfloat16
+            if w1.dtype != expected or w2.dtype != expected:
+                raise ValueError(f"Unsupported expert precision pair: {w1.dtype}, {w2.dtype}")
+            s1 = getattr(layer.up, "scale", None) if self.mode else None
+            s2 = getattr(layer.down, "scale", None) if self.mode else None
+            if self.mode and (s1 is None or s2 is None):
+                raise ValueError("Local MXFP8 weights require both expert scales")
+        else:
+            w1, w2 = layer.w13_weight, layer.w2_weight
+            if not layer.packed_nz:
+                w1, w2 = w1.transpose(1, 2), w2.transpose(1, 2)
+            s1, s2 = layer.w13_weight_scale, layer.w2_weight_scale
         return fused_moe(
             hidden_states=hidden_states,
             router_logits=router_logits,
-            w13_weight=layer.w13_weight if layer.packed_nz else layer.w13_weight.transpose(1, 2),
-            w2_weight=layer.w2_weight if layer.packed_nz else layer.w2_weight.transpose(1, 2),
-            w13_weight_scale=layer.w13_weight_scale,
-            w2_weight_scale=layer.w2_weight_scale,
+            w13_weight=w1,
+            w2_weight=w2,
+            w13_weight_scale=s1,
+            w2_weight_scale=s2,
             quant_config=self.kernel_config,
             **kwargs,
         )
@@ -182,6 +204,19 @@ class MindIESDFusedMoE(nn.Module):
     """Route local diffusion tokens over framework-owned TP and EP groups."""
 
     make_token_layout = MindIESDMoELayout
+    local_weights: LocalExpertWeights | None = None
+
+    @staticmethod
+    def validate_local_weights(activation: str | MoEActivation) -> None:
+        if _normalize_activation(activation) != MoEActivation.GELU_NO_MUL:
+            raise ValueError("Local FC1/FC2 weights require activation='gelu_no_mul'")
+        try:
+            from mindiesd import fused_moe
+        except ImportError as exc:
+            raise ImportError("Install MindIE-SD with non-gated GELU support (!1108 or newer)") from exc
+
+        if "activation" not in inspect.signature(fused_moe).parameters:
+            raise RuntimeError("Install MindIE-SD with non-gated GELU support (!1108 or newer)")
 
     def __init__(
         self,
@@ -203,8 +238,25 @@ class MindIESDFusedMoE(nn.Module):
         dp_size=None,
         pcp_size=None,
         reduce_results=True,
+        activation: str | MoEActivation = "silu",
+        local_weights: LocalExpertWeights | None = None,
     ):
         super().__init__()
+        self.local_weights = local_weights
+        self.num_experts = num_experts
+        self.top_k = top_k
+        if local_weights is not None:
+            self.validate_local_weights(activation)
+            if quant_config is not None or enable_eplb or num_redundant_experts or routed_scaling_factor != 1.0:
+                raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
+            if reduce_results or shared_experts is not None or custom_routing_function is not None:
+                raise ValueError("Pre-routed local experts require external routing and output reduction")
+            if local_weights.quant_mode not in (None, "mxfp8"):
+                raise ValueError(f"Unsupported local expert quantization: {local_weights.quant_mode!r}")
+            self.local_method = MindIESDExpertMethod(local_weights.quant_mode, prefix)
+            return
+        if _normalize_activation(activation) != MoEActivation.SILU:
+            raise ValueError(f"MindIE-SD MoE requires activation='silu' without local_weights, got {activation!r}")
         parallel = get_current_vllm_config().parallel_config
         if enable_eplb or parallel.enable_eplb or num_redundant_experts:
             raise ValueError("MindIE-SD diffusion MoE requires fixed expert placement; select vllm_ascend for EPLB")
@@ -223,8 +275,6 @@ class MindIESDFusedMoE(nn.Module):
             self.sp = get_sp_group()
             self.independent_inputs = self.ep.world_size > self.sp.world_size * (self.tp.world_size if self.tp else 1)
         self.shared_experts = shared_experts
-        self.num_experts = num_experts
-        self.top_k = top_k
         self.renormalize = renormalize
         self.route = custom_routing_function
         self.routed_scaling_factor = routed_scaling_factor
@@ -254,9 +304,34 @@ class MindIESDFusedMoE(nn.Module):
     def create_expert_quant_method(mode: str, prefix: str, *, offline: bool) -> MindIESDExpertMethod:
         return MindIESDExpertMethod(mode, prefix, offline=offline)
 
+    def forward_routed(self, hidden_states: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+        """Execute caller-owned local shards using the caller's per-token top-k choices."""
+        local = self.local_weights
+        if local is None:
+            raise ValueError("Pre-routed execution requires local expert weights")
+        if scores.shape != (hidden_states.shape[0], self.top_k) or indices.shape != scores.shape:
+            raise ValueError("Expected one top-k score and index vector per token")
+        return self.local_method.apply(
+            local,
+            hidden_states=hidden_states,
+            router_logits=scores[:, :1].expand(-1, self.num_experts),
+            num_experts=self.num_experts,
+            top_k=self.top_k,
+            custom_routing_function=lambda **_: (scores, indices),
+            tp_group=None if local.expert_parallel else local.group,
+            ep_group=local.group if local.expert_parallel else None,
+            inputs_sharded=False,
+            dispatcher_type="static",
+            reduce_routed_out=False,
+            activation="gelu",
+            use_fused_op=False,
+        )
+
     def forward(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, *, layout: MindIESDMoELayout | None = None
     ) -> torch.Tensor:
+        if self.local_weights is not None:
+            raise ValueError("Use forward_routed with precomputed top-k scores and indices")
         if self.independent_inputs:
             if layout is None:
                 return self._forward_independent_rows(hidden_states, router_logits)

@@ -168,6 +168,11 @@ class OmniPlatform(Platform):
         return SharedMemoryConnector
 
     @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        """Check support for pre-routed local experts without constructing a runner."""
+        raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
+
+    @classmethod
     def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
         """Return a platform runner, or use the upstream diffusion adapter."""
         return None

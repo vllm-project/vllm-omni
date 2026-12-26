@@ -120,6 +120,7 @@ from .utils import (
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
+    resolve_moe_backend,
     same_device,
     watermark_frames,
 )
@@ -382,12 +383,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
         self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
         backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        self.moe_backend = resolve_moe_backend(self.moe_parallel_mode, cfg.get("moe_backend"))
         if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
             raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
-        if self.backbone_quant_config is not None:
+        if self.moe_backend == "fused" or self.backbone_quant_config is not None:
             if backbone_precision not in (None, "bf16"):
-                raise ValueError("Vidu S3 online quantization requires backbone_precision='bf16'")
+                source = "FusedMoE" if self.moe_backend == "fused" else "Vidu S3 online quantization"
+                raise ValueError(f"{source} requires backbone_precision='bf16'")
             backbone_precision = "bf16"
+        if self.moe_backend == "fused":
+            current_omni_platform.validate_diffusion_moe_local_weights(activation="gelu_no_mul")
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -709,6 +717,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
+                    moe_parallel_mode=self.moe_parallel_mode,
+                    moe_backend=self.moe_backend,
                 )
             if (
                 self.expert_int8_weights
