@@ -269,7 +269,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
           batch minimum (10-09: a uniform 3-frame batch) leaves the runner
           no graph to replay and it stalls silently -- stage 1 emitted no
           chunks and stage 2 errored every request after a 600s wait. On a
-          draftless step ``constant_drafts`` re-arms the full K-step, so
+          draftless step the runner re-arms the full K-step, so
           one single-frame step is all the recovery the pipeline needs.
 
         CUDA eager execution with a dynamic draft lookup is the exception:
@@ -355,7 +355,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 # backend has no graph for q_len in (1, 1+num_spec), so a
                 # trim-to-minimum rewrite stalls the runner silently. Drop
                 # every draft and let the single-frame step re-arm the K-step
-                # (constant_drafts re-drafts after a draftless step).
+                # on the next draftless step.
                 for rid, v in spec_tokens.items():
                     if v:
                         num_scheduled_tokens[rid] -= len(v)
