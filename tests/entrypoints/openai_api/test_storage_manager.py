@@ -10,9 +10,14 @@ import time
 
 import pytest
 
-from vllm_omni.entrypoints.openai import storage as storage_module
+from vllm_omni.config.server_settings import FileBackend
 from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
-from vllm_omni.entrypoints.openai.storage import FileStorageHandle, LocalStorageManager, LocalStorageTTLManager
+from vllm_omni.entrypoints.openai.storage import (
+    FileStorageHandle,
+    LocalStorageManager,
+    LocalStorageTTLManager,
+    get_storage_manager,
+)
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -55,7 +60,7 @@ def test_local_storage_ttl_save_sets_expiration_metadata(tmp_path, monkeypatch):
         ttl_seconds=60,
         sweep_interval_seconds=300,
     )
-    monkeypatch.setattr(storage_module.time, "time", lambda: 1_700_000_000)
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000)
 
     save_context = asyncio.run(storage.save(b"video-bytes", "video-ttl"))
 
@@ -130,7 +135,7 @@ async def test_local_storage_ttl_start_reports_only_successfully_deleted_keys(tm
     for path in [storage_path / "directory", target, storage_path / "symlink"]:
         os.utime(path, (expired_mtime, expired_mtime), follow_symlinks=False)
 
-    remove = storage_module.os.remove
+    remove = os.remove
 
     def remove_with_failures(path):
         if path == storage.get_full_file_path(failed_key):
@@ -139,7 +144,7 @@ async def test_local_storage_ttl_start_reports_only_successfully_deleted_keys(tm
         if path == storage.get_full_file_path(missing_key):
             raise FileNotFoundError("Artifact disappeared before deletion")
 
-    monkeypatch.setattr(storage_module.os, "remove", remove_with_failures)
+    monkeypatch.setattr(os, "remove", remove_with_failures)
     batches: list[list[str]] = []
     notified, release_callback, swept = asyncio.Event(), asyncio.Event(), asyncio.Event()
     sweep_results: list[int] = []
@@ -227,3 +232,16 @@ async def test_async_dict_store_remove_many_preserves_unrelated_items():
 
     assert await store.get(expired.id) is None
     assert await store.list_values() == [retained]
+
+
+def test_get_storage_manager_without_ttl_returns_the_plain_manager(tmp_path):
+    manager = get_storage_manager(FileBackend(path=str(tmp_path / "storage")))
+
+    assert type(manager) is LocalStorageManager
+
+
+def test_get_storage_manager_with_ttl_returns_the_ttl_manager(tmp_path):
+    manager = get_storage_manager(FileBackend(path=str(tmp_path / "storage"), file_ttl=60))
+
+    assert isinstance(manager, LocalStorageTTLManager)
+    assert manager._ttl_seconds == 60
