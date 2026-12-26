@@ -3,12 +3,21 @@
 """Original scheduled prompt reconstruction and guidance request metadata."""
 
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
-from tests.model_executor.models.chatterbox.helpers import DEPLOY, build_stage, random_voice, stage_vllm_config
+from tests.model_executor.models.chatterbox.helpers import (
+    DEPLOY,
+    build_stage,
+    load_stage_weights,
+    random_voice,
+    stage_vllm_config,
+    write_model_dir,
+    write_t3_checkpoint,
+)
 from vllm_omni.model_executor.models.chatterbox.chatterbox import ChatterboxForConditionalGeneration
 from vllm_omni.model_executor.models.chatterbox.chatterbox_original_t3 import ChatterboxOriginalT3
 from vllm_omni.model_executor.models.chatterbox.conditioning import build_prompt
@@ -103,6 +112,41 @@ def test_model_runner_v2_registers_the_pair_its_sampling_parameters_carry(model,
 
     model.preprocess(torch.tensor([8]), None, _omni_is_prefill=False, _omni_num_computed_tokens=41, **metadata)
     assert model.cfg_pairs == {}
+
+
+def test_prefix_caching_is_refused_at_startup(model_dir: str) -> None:
+    """Every prompt is the same placeholder id, so a cache would match on length alone."""
+    config = stage_vllm_config(model_dir, DEPLOY["original"], 0, enable_prefix_caching=True)
+    assert config.cache_config.enable_prefix_caching is True
+
+    with pytest.raises(ValueError, match="enable_prefix_caching=False"):
+        build_stage(config, "cpu")
+
+
+@pytest.mark.usefixtures("process_groups")
+def test_load_weights_fills_the_heads_and_names_every_parameter(tmp_path: Path) -> None:
+    """vLLM's loader fails the load on a parameter the returned set does not name.
+
+    The file is in the released layout: transformers' backbone under
+    ``tfmr.``, the heads under the checkpoint's names, and the training-only
+    ``text_head``. It loads through vLLM's loader into a stage built from the
+    deploy file; the heads hold the file's values and so does the backbone,
+    in vLLM's own layout.
+    """
+    model_dir = write_model_dir(tmp_path)
+    config = stage_vllm_config(model_dir, DEPLOY["original"], 0)
+    stage = build_stage(config, "cpu")
+    checkpoint = write_t3_checkpoint(model_dir, stage.model, seed=2)
+
+    load_stage_weights(stage, config)
+
+    parameters = dict(stage.named_parameters())
+    heads = stage.model.heads.state_dict()
+    assert all(torch.equal(tensor, checkpoint[name]) for name, tensor in heads.items())
+    qkv = [checkpoint[f"tfmr.layers.0.self_attn.{part}_proj.weight"] for part in "qkv"]
+    assert torch.equal(parameters["model.tfmr.layers.0.self_attn.qkv_proj.weight"], torch.cat(qkv))
+    assert stage.load_weights(iter(checkpoint.items())) == set(parameters)
+    assert all(name.startswith("model.") for name in parameters)
 
 
 @pytest.mark.usefixtures("process_groups")

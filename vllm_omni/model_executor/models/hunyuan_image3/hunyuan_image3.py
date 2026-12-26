@@ -90,7 +90,12 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.tensor_schema import TensorSchema
 
 from vllm_omni.inputs.mm_processor import OmniMultiModalProcessor
-from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RandomDrawSpec, RequestRNGProvider
+from vllm_omni.model_executor.mm_request_rng import (
+    MM_RNG_ITEM_KEY,
+    RandomDrawSpec,
+    RequestRNGProvider,
+    validate_vae_generator_seed,
+)
 from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import (
     HunYuanMLP,
     HunYuanModel,
@@ -1074,18 +1079,10 @@ class HunyuanImage3DummyInputsBuilder(BaseDummyInputsBuilder[HunyuanImage3Proces
 class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3ProcessingInfo]):
     """Multimodal processor for HunyuanImage3 model."""
 
-    @staticmethod
-    def _validate_vae_generator_seed(seed: object) -> int:
-        # The per-image transport field is torch.long, even on platforms whose
-        # Generator also accepts unsigned 64-bit seeds.
-        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not -(2**63) <= seed < 2**63:
-            raise VLLMValidationError("Hunyuan vae_generator_seed must be a signed 64-bit integer")
-        return int(seed)
-
     def apply(self, inputs: ProcessorInputs, timing_ctx: TimingContext) -> MultiModalInput:
         seed = inputs.hf_processor_mm_kwargs.get("vae_generator_seed")
         if seed is not None:
-            self._validate_vae_generator_seed(seed)
+            validate_vae_generator_seed(seed, "Hunyuan")
         return super().apply(inputs, timing_ctx)
 
     def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:

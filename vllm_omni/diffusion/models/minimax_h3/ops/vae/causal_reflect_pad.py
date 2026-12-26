@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.triton_utils import tldevice as libdevice
@@ -118,7 +119,7 @@ def try_causal_reflect_pad_exact(
         HAS_TRITON
         and torch.version.hip is None
         and not torch.is_grad_enabled()
-        and source.is_cuda
+        and source.device.type in ("cuda", "xpu")
         and source.device.index == torch.accelerator.current_device_index()
         and source.dtype == torch.float32
         and source.ndim == 5
@@ -168,4 +169,25 @@ def try_causal_reflect_pad_exact(
     return output
 
 
-__all__ = ["try_causal_reflect_pad_exact"]
+def try_causal_reflect_pad_exact_torch_silu(
+    source: torch.Tensor,
+    *,
+    front: int,
+    top: int,
+    bottom: int,
+    left: int,
+    right: int,
+    apply_silu: bool,
+) -> torch.Tensor | None:
+    """``try_causal_reflect_pad_exact`` with SiLU left to ``F.silu``, for devices where the kernel's SiLU is
+    not bitwise equal to the eager one (XPU)."""
+    if apply_silu:
+        if torch.compiler.is_compiling() or torch.is_grad_enabled() or source.dtype != torch.float32:
+            return None
+        source = F.silu(source)
+    return try_causal_reflect_pad_exact(
+        source, front=front, top=top, bottom=bottom, left=left, right=right, apply_silu=False
+    )
+
+
+__all__ = ["try_causal_reflect_pad_exact", "try_causal_reflect_pad_exact_torch_silu"]

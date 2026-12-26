@@ -248,7 +248,7 @@ def _window_worker(rank, world_size, rendezvous):
                     lambda *_args, **_kwargs: SDPABackend,
                 )
                 patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
-                init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="gloo")
+                init_distributed_environment(world_size=world_size, rank=rank, local_rank=0, backend="gloo")
                 initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="gloo")
                 try:
                     with set_forward_context(vllm_config=config):
@@ -493,7 +493,9 @@ def halo_and_hybrid_worker(rank: int, world_size: int, rendezvous: str, backend:
             )
             if device.type == "cpu":
                 patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
-            init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend=backend)
+            init_distributed_environment(
+                world_size=world_size, rank=rank, local_rank=rank if device.type == "cuda" else 0, backend=backend
+            )
             initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend=backend)
             try:
                 with set_forward_context(vllm_config=config):

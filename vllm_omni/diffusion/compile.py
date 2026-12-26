@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from typing import Any
 
 import torch
@@ -26,6 +26,71 @@ def _matches_repeated_block(
 
     parts = name.split(".")
     return len(parts) >= 2 and parts[-2] in repeated_block_attrs and parts[-1].isdigit()
+
+
+_ABSENT = object()
+
+
+def capture_regional_forward_state(model: nn.Module):
+    repeated_blocks = getattr(model, "_repeated_blocks", None)
+    if not repeated_blocks:
+        return None
+    repeated_block_attrs = getattr(model, "_layerwise_offload_blocks_attrs", [])
+    state = []
+    for name, submod in model.named_modules():
+        if _matches_repeated_block(name, submod, repeated_blocks, repeated_block_attrs):
+            entry = [
+                submod,
+                vars(submod).get("forward", _ABSENT),
+                vars(submod).get("_omni_original_forward", _ABSENT),
+                [],
+            ]
+            registry = getattr(submod, "_hook_registry", None)
+            hook_names = tuple(sorted(getattr(registry, "_hooks", ()))) if registry is not None else ()
+            if registry is not None:
+                for hook_name in hook_names:
+                    fn_ref = getattr(registry._hooks[hook_name], "fn_ref", None)
+                    if fn_ref is not None:
+                        entry[3].append((fn_ref, getattr(fn_ref, "original_forward", _ABSENT)))
+            entry.extend((registry, hook_names))
+            state.append(entry)
+    return state
+
+
+def validate_regional_forward_state(previous, current) -> None:
+    if previous is None:
+        return
+    if current is None:
+        raise RuntimeError("Regional forward modules changed")
+    current_by_module = {id(entry[0]): entry for entry in current}
+    if len(current_by_module) != len(current) or len(current) != len(previous):
+        raise RuntimeError("Regional forward modules changed")
+    for submod, _forward, _original, hooks, registry, hook_names in previous:
+        current_entry = current_by_module.get(id(submod))
+        if current_entry is None:
+            raise RuntimeError("Regional forward modules changed")
+        if current_entry[4] is not registry or current_entry[5] != hook_names:
+            raise RuntimeError("Regional forward hook topology changed")
+        current_hooks = current_entry[3]
+        if sorted(id(fn_ref) for fn_ref, _ in current_hooks) != sorted(id(fn_ref) for fn_ref, _ in hooks):
+            raise RuntimeError("Regional forward hook references changed")
+
+
+def restore_regional_forward_state(state) -> None:
+    if state is None:
+        return
+    for submod, forward, original, hooks, _registry, _hook_names in state:
+        for key, value in (("forward", forward), ("_omni_original_forward", original)):
+            if value is _ABSENT:
+                vars(submod).pop(key, None)
+            else:
+                vars(submod)[key] = value
+        for fn_ref, value in hooks:
+            if value is _ABSENT:
+                if hasattr(fn_ref, "original_forward"):
+                    del fn_ref.original_forward
+            else:
+                fn_ref.original_forward = value
 
 
 def regionally_compile(
