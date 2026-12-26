@@ -1,5 +1,8 @@
 # vLLM-Omni Benchmark CLI Guide
 
+For speaker attribution with video and embedded audio, use the standalone
+[SocialOmni benchmark](https://github.com/vllm-project/vllm-omni/tree/main/benchmarks/socialomni).
+
 The vllm bench command launches the vLLM-Omni benchmark to evaluate the performance of multimodal models.
 
 ## Notes
