@@ -34,6 +34,20 @@ def _stub_tokenizer(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("top_k", "expected"), [(None, 100), (12, 12)])
+async def test_streaming_top_k_on_create_and_update(monkeypatch, top_k, expected):
+    _stub_tokenizer(monkeypatch)
+    plugin = _plugin()
+    config = DuplexSessionConfig(modalities=("text",), top_k=top_k)
+    runtime = await plugin.prepare_runtime_config(config, model_config=None)
+    assert runtime["duplex_stage_sampling_params"]["0"]["top_k"] == expected
+    runtime["duplex_stage_sampling_params"]["0"]["top_k"] = 7
+    updated = plugin.runtime_config_for_update(config, runtime)
+    assert updated["duplex_stage_sampling_params"]["0"]["top_k"] == expected
+    assert updated["duplex_stage_max_tokens"]["0"] == 20
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("extra_body", "mode"), [({}, "basic"), ({"sliding_window_mode": "off"}, "off")])
 async def test_window_defaults_to_basic_and_can_be_disabled(monkeypatch, extra_body, mode):
     _stub_tokenizer(monkeypatch)
