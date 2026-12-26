@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 
 import soundfile as sf
@@ -155,7 +156,7 @@ def _save_output(output: OmniRequestOutput, directory: Path) -> str | None:
 def run_multimodal(
     args: TrackingNamespace,
     model_type: str,
-    sampling_params: list[SamplingParams],
+    sampling_params: SamplingParams | list[SamplingParams],
     *,
     trust_remote_code: bool = False,
 ) -> None:
@@ -176,10 +177,14 @@ def run_multimodal(
             **engine_args,
         )
     ) as omni:
+        if isinstance(sampling_params, SamplingParams):
+            stage_params = [sampling_params, *deepcopy(omni.default_sampling_params_list[1:])]
+        else:
+            stage_params = sampling_params[: omni.num_stages]
         with profile_generation(
             omni, enabled=args.profiler_config is not None or args.enable_profiler, stages=args.profiler_stages
         ):
-            for output in omni.generate(prompts, sampling_params[: omni.num_stages], py_generator=args.py_generator):
+            for output in omni.generate(prompts, stage_params, py_generator=args.py_generator):
                 if (failure := _save_output(output, directory)) is not None:
                     failures.append(failure)
     if failures:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Run MiniCPM-o 4.5 offline with its Thinker and Talker/Token2Wav stages."""
+"""Run MiniCPM-o 4.5 offline with its Thinker, Talker and Code2Wav stages."""
 
 from vllm import SamplingParams
 
@@ -19,8 +19,7 @@ def parse_args() -> TrackingNamespace:
 
 def main(args: TrackingNamespace) -> None:
     thinker = SamplingParams(temperature=0.0, top_k=-1, max_tokens=2048, seed=42, repetition_penalty=1.1)
-    talker = SamplingParams(temperature=0.0, top_k=-1, max_tokens=1, seed=42, detokenize=False)
-    run_multimodal(args, "minicpmo", [thinker, talker], trust_remote_code=True)
+    run_multimodal(args, "minicpmo", thinker, trust_remote_code=True)
 
 
 if __name__ == "__main__":
