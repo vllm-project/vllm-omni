@@ -1556,7 +1556,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
         try:
             host_positions = (
-                keep_on_device
+                return_on_device
                 and getattr(self._encode, "__func__", None) is _NATIVE_QWEN_ENCODE
                 and self.device_target.type == "npu"
                 and input_ids.device.type == "cpu"

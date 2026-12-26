@@ -100,7 +100,7 @@ def test_npu_text_residency_preserves_replaced_encoder_api(monkeypatch):
         device=SimpleNamespace(type="npu"),
         _uses_manual_component_offload=lambda module: False,
     )
-    hidden, actual_tags = MiniMaxH3ImagePipeline._encode_text(pipe, "input", [])
+    hidden, actual_tags = MiniMaxH3ImagePipeline._encode_text(pipe, "input", [], prepared=(ids, tags, 2, {}))
     assert torch.equal(hidden, ids[:2, None])
     assert actual_tags is tags
 
@@ -120,5 +120,5 @@ def test_encode_ids_respects_replaced_encode_signature():
         _encode=encode,
     )
     ids = torch.tensor([3, 5])
-    result = MiniMaxH3Qwen3VLEncoder.encode_ids(encoder, ids, keep_on_device=True)
+    result = MiniMaxH3Qwen3VLEncoder.encode_ids(encoder, ids, return_on_device=True)
     assert torch.equal(result, ids[:, None])

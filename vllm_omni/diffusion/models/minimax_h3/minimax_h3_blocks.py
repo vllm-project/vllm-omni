@@ -52,8 +52,8 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
-    from .npu.sp_input_exchange import InputExchange
     from .npu.row_parallel import RowParallelResidual
+    from .npu.sp_input_exchange import InputExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -641,8 +641,8 @@ class MiniMaxH3Attention(nn.Module):
             )
         projected = input_exchange.project(self, x) if input_exchange is not None else None
         if native_rows is not None:
-            projected = native_rows.column(self.qkv_proj, x)
-            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window, projected=projected)
+            native_qkv = native_rows.column(self.qkv_proj, x)
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window, projected=native_qkv)
             total = q.shape[0]
         elif projected is None:
             q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)

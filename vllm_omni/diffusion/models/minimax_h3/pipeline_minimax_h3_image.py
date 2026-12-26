@@ -444,8 +444,20 @@ class MiniMaxH3ImagePipeline(
         # pipeline does; the fused PDD heads stay FP32.
         from vllm_omni.quantization import resolve_component_quant_config
 
-        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
-        self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
+        self._transformer_quantized = transformer_quant_config is not None
+        npu = self.device.type == "npu"
+        attention_cls = MiniMaxH3Attention
+        if npu:
+            from vllm_omni.platforms.npu._310p import is_310p
+
+            if not is_310p(self.device):
+                from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
+
+                attention_cls = MiniMaxH3ImageNPUAttention
+        self.transformer = MiniMaxH3DiTModel(
+            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+        )
         self._use_request_projection_replicas = (
             current_omni_platform.is_npu()
             and od_config.enforce_eager
@@ -466,6 +478,17 @@ class MiniMaxH3ImagePipeline(
         )
         self._reuse_refined_text = additional.get(
             "minimax_h3_reuse_refined_text", npu and can_reuse_text and od_config.dtype == torch.bfloat16
+        )
+        self._npu_step_invariant_text = (
+            current_omni_platform.is_npu()
+            and od_config.enforce_eager
+            and get_tensor_model_parallel_world_size() == 4
+            and od_config.diffusion_attention_schedule is None
+            and not od_config.lora_path
+            and not od_config.enable_cpu_offload
+            and not od_config.enable_layerwise_offload
+            and not od_config.enable_diffusion_pipeline_profiler
+            and od_config.cache_backend in (None, "none")
         )
         requested_reuse = additional.get("minimax_h3_reuse_refined_text")
         if "minimax_h3_reuse_refined_text" in additional and type(requested_reuse) is not bool:
@@ -491,12 +514,17 @@ class MiniMaxH3ImagePipeline(
                     block.attn.attention.attn_backend is not FlashAttentionBackend
                     for block in self.transformer.token_refiner.blocks
                 )
-            )
-            if requested_reuse and not (
-                (self._npu_step_invariant_text and native_refiner)
-                or (native_refiner and current_omni_platform.is_cuda() and get_tensor_model_parallel_world_size() == 2)
             ):
                 raise ValueError("Text reuse requires CUDA Flash TP1, TP2, or TP4 with USP1")
+        self._native_text_modules = ()
+        if self._npu_step_invariant_text and self._reuse_refined_text:
+            from weakref import ref
+
+            self._native_text_modules = tuple(
+                (ref(layer), getattr(layer.forward, "__func__", layer.forward))
+                for subtree in (self.transformer.condition_proj, self.transformer.token_refiner)
+                for layer in subtree.modules()
+            )
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
@@ -848,17 +876,29 @@ class MiniMaxH3ImagePipeline(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
         ids, tags, text_len, vision = self._prepare_text_inputs(prompt, references) if prepared is None else prepared
-        keep_on_device = self.device.type == "npu" and not offload_enabled(self.od_config)
+        model_offload = has_sequential_offload_hook(self.text_encoder)
+        manual_offload = not model_offload and self._uses_manual_component_offload(self.text_encoder)
+        keep_on_device = (
+            self.device.type == "npu"
+            and not offload_enabled(self.od_config)
+            and not model_offload
+            and not manual_offload
+            and type(self.text_encoder) is MiniMaxH3Qwen3VLEncoder
+            and getattr(self.text_encoder.encode_ids, "__func__", None) is _NATIVE_QWEN_ENCODE_IDS
+        )
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if has_sequential_offload_hook(self.text_encoder):
+            if model_offload:
                 hidden = self.text_encoder(ids, **vision)
-            elif self._uses_manual_component_offload(self.text_encoder):
+            elif manual_offload:
                 with self._component_on_device(self.text_encoder):
                     hidden = self.text_encoder.encode_ids(ids, **vision)
             else:
                 self.text_encoder.load_to_device()
-                hidden = self.text_encoder.encode_ids(ids, return_on_device=keep_on_device, **vision)
+                if keep_on_device:
+                    hidden = self.text_encoder.encode_ids(ids, return_on_device=True, **vision)
+                else:
+                    hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
         return (hidden if keep_on_device else hidden.cpu()), tags
@@ -886,10 +926,12 @@ class MiniMaxH3ImagePipeline(
             if isinstance(subtree := getattr(self.transformer, field, None), nn.Module)
             for layer in subtree.modules()
         ]
+        context = get_forward_context() if is_forward_context_available() else None
         eligible = (
             self._reuse_refined_text
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
+            and (context is None or not (context.attention_schedule or context.attention_sigma_schedule))
             and type(self.transformer) is MiniMaxH3DiTModel
             and getattr(self.transformer.forward, "__func__", None) is _NATIVE_DIT_FORWARD
             and not ExactProjectionCache._has_forward_hooks(self)
@@ -955,10 +997,12 @@ class MiniMaxH3ImagePipeline(
         if getattr(self, "_npu_step_invariant_text", False):
             if self._can_reuse_npu_text():
                 refined_text = MiniMaxH3RefinedText()
-        elif self._reuse_refined_text and not grids:
+        elif self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
-            refined_text = MiniMaxH3RefinedText()
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
+                refined_text = MiniMaxH3RefinedText()
         extra = {}
         if (
             getattr(self, "_use_request_projection_replicas", False)
@@ -969,9 +1013,6 @@ class MiniMaxH3ImagePipeline(
             from .npu.row_parallel import RequestProjectionReplicas
 
             extra["request_projection_replicas"] = RequestProjectionReplicas()
-            context = get_forward_context() if is_forward_context_available() else None
-            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
-                refined_text = MiniMaxH3RefinedText()
         try:
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
