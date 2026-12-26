@@ -633,6 +633,7 @@ class SessionControl:
                 prepared_item["name"] = call.origin.name
             if call.origin.arguments is not None:
                 prepared_item["arguments"] = call.origin.arguments
+            prepared_item["response_id"] = call.origin.response_id
             candidate_runtime_config = self._ctx.plugin.runtime_config_for_function_output(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
