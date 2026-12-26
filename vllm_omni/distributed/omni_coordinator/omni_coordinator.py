@@ -384,11 +384,18 @@ class OmniCoordinator:
         input_addr = event.input_addr
         info = self._replicas[input_addr]
 
+        reviving = info.status != ReplicaStatus.UP
+
         if event.status is not None:
             info.status = event.status
 
         if event.queue_length is not None:
             info.queue_length = event.queue_length
+
+        if reviving and info.status == ReplicaStatus.UP:
+            now = time()
+            info.last_heartbeat = now
+            info.registered_at = now
 
     def _remove_replica_locked(self, event: ReplicaEvent) -> None:
         input_addr = event.input_addr
