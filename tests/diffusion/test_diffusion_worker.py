@@ -14,11 +14,9 @@ import pytest
 import torch
 from pytest_mock import MockerFixture
 
-from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def patch_cumem_allocator(mocker: MockerFixture):
@@ -31,36 +29,21 @@ def patch_cumem_allocator(mocker: MockerFixture):
 
 
 @pytest.fixture
-def mock_od_config(mocker: MockerFixture):
-    """Create a mock OmniDiffusionConfig."""
-    config = mocker.Mock()
-    config.diffusion_attention_config = AttentionConfig()
-    config.num_gpus = 1
-    config.master_port = 12345
-    config.enable_sleep_mode = False
-    config.cache_backend = None
-    config.cache_config = None
-    config.model = "test-model"
-    return config
-
-
-@pytest.fixture
-def mock_gpu_worker(mocker: MockerFixture, mock_od_config):
-    """Create a DiffusionWorker with mocked initialization."""
-    mocker.patch.object(DiffusionWorker, "init_device")
+def mock_gpu_worker(mocker: MockerFixture):
+    """Exercise worker control flow without starting a device or process group."""
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize")
-    mocker.patch.object(DiffusionWorker, "load_model")
-    worker = DiffusionWorker(local_rank=0, rank=0, od_config=mock_od_config)
-    # Mock the model_runner with pipeline
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    worker.rank = 0
+    worker.od_config = mocker.Mock(enable_sleep_mode=False)
+    worker.lora_manager = None
     worker.model_runner = mocker.Mock()
     worker.model_runner._kv_receive_progress = None
     worker.model_runner.pipeline = mocker.Mock()
-    worker.device = torch.device("cuda", 0)
+    worker.device = torch.device("cpu")
     worker._sleep_saved_buffers = {}
     return worker
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerSleep:
     """Test DiffusionWorker.sleep method."""
 
@@ -203,7 +186,6 @@ class TestDiffusionWorkerSleep:
         assert bool(result) is True
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerWakeUp:
     """Test DiffusionWorker.wake_up method."""
 
@@ -306,7 +288,6 @@ class TestDiffusionWorkerWakeUp:
         assert result is True
 
 
-@pytest.mark.cpu
 class TestDiffusionWorkerShutdown:
     def test_releases_collective_resources_before_process_groups(self, mocker: MockerFixture):
         worker = DiffusionWorker.__new__(DiffusionWorker)
@@ -335,7 +316,6 @@ class TestDiffusionWorkerShutdown:
         destroy.assert_called_once_with()
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 class TestDiffusionWorkerInitLoraManager:
     """Test DiffusionWorker.init_lora_manager method."""
 
