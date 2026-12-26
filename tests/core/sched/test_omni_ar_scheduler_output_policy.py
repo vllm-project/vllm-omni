@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_omni.core.sched.omni_ar_scheduler import _should_emit_engine_output
+from vllm_omni.distributed.omni_connectors.utils.config import stage_receives_chunks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -62,3 +63,23 @@ def test_async_chunk_orchestrator_only_stage_still_emits_tokens(
     )
 
     assert _should_emit_engine_output(model_config, stopped=False, has_control=False) is expected
+
+
+def test_async_chunk_receiver_with_downstream_producer_keeps_receiving() -> None:
+    model_config = SimpleNamespace(
+        stage_id=1,
+        async_chunk=True,
+        final_output=False,
+        stage_connector_config={"extra": {"role": "receiver"}},
+        custom_process_next_stage_input_func=None,
+    )
+    assert _should_emit_engine_output(model_config, stopped=False, has_control=False)
+
+    model_config.custom_process_next_stage_input_func = "pipeline.send_chunk"
+    assert stage_receives_chunks(model_config)
+    assert not _should_emit_engine_output(model_config, stopped=False, has_control=False)
+    assert _should_emit_engine_output(model_config, stopped=True, has_control=False)
+    assert _should_emit_engine_output(model_config, stopped=False, has_control=True)
+
+    model_config.final_output = True
+    assert _should_emit_engine_output(model_config, stopped=False, has_control=False)

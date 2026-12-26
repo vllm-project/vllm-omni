@@ -4,7 +4,7 @@
 from collections.abc import Iterable
 from dataclasses import fields as dataclass_fields
 from itertools import count
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -21,6 +21,10 @@ from vllm.v1.engine.output_processor import (
 )
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats, RequestStateStats
+from vllm.v1.outputs import LogprobsLists
+
+if TYPE_CHECKING:
+    from vllm.v1.engine.admission_control import SharedAdmissionStats
 
 from vllm_omni.data_entry_keys import flatten_payload, unflatten_payload
 from vllm_omni.metrics import definitions as defs
@@ -33,6 +37,8 @@ from vllm_omni.outputs.multimodal_accumulation import (
     replace_snapshot_keys,
 )
 from vllm_omni.outputs.output_modality import OutputModality
+from vllm_omni.utils.vllm_compat import logprobs_rows as _logprobs_rows
+from vllm_omni.utils.vllm_compat import resolve_collect_stats as _resolve_collect_stats
 
 logger = init_logger(__name__)
 
@@ -65,6 +71,22 @@ def _modality_to_type_string(modality: OutputModality) -> str:
         if "token_ids" in lowered:
             return "token_ids"
     return "text"
+
+
+# Upstream pads sampled-token arrays with PLACEHOLDER_TOKEN_ID (-1, see
+# ``SamplerOutput.sampled_token_ids``) and gives a candidate that does not
+# exist a -inf logprob. The constants are mirrored here rather than imported
+# because their home module pulls in the sampler's device dependencies.
+_LOGPROB_PAD_TOKEN_ID = -1
+_LOGPROB_PAD_VALUE = float("-inf")
+
+
+def _pad_logprob_columns(array: np.ndarray, width: int, fill: int | float) -> np.ndarray:
+    """Right-pad a ``[num_rows, k]`` logprobs array out to ``width`` columns."""
+    missing = width - int(array.shape[1])
+    if missing <= 0:
+        return array
+    return np.pad(array, ((0, 0), (0, missing)), mode="constant", constant_values=fill)
 
 
 _TPOT_ELAPSED_MS = "_tpot_elapsed_ms"
@@ -503,18 +525,26 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         self,
         tokenizer: TokenizerLike | None,
         *,
-        log_stats: bool,
+        collect_stats: bool | None = None,
         stream_interval: int = 1,
         tracing_enabled: bool = False,
+        admission_stats: "SharedAdmissionStats | None" = None,
         engine_core_output_type: str | None = None,
         output_modality: OutputModality = OutputModality.TEXT,
+        log_stats: bool | None = None,
     ):
         """Initialize the multimodal output processor.
 
         Args:
             tokenizer: Tokenizer for detokenizing text outputs
-            log_stats: Whether to log statistics
+            collect_stats: Whether to collect statistics. This is upstream's
+                name (vLLM 0.35) for what Omni calls ``log_stats``. At least one
+                of the two must be given; an explicit ``collect_stats`` wins and
+                conflicting explicit values raise ``ValueError``.
             stream_interval: Stream interval for output generation
+            tracing_enabled: Whether request tracing is enabled
+            admission_stats: Shared admission-control stats forwarded to the
+                base processor (upstream contract).
             engine_core_output_type: Optional output type string (e.g.,
                 "image", "audio", "latent", "token_ids"). Converted to OutputModality
                 internally. Kept for backward compatibility with
@@ -522,12 +552,19 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             output_modality: Type-safe output modality flag. Used to tag
                 multimodal outputs with the correct modality key when
                 per-output type info is unavailable.
+            log_stats: Omni's legacy keyword for ``collect_stats``.
         """
+        collect_stats = _resolve_collect_stats(
+            collect_stats,
+            log_stats,
+            owner="MultimodalOutputProcessor",
+        )
         super().__init__(
             tokenizer=tokenizer,
-            collect_stats=log_stats,
+            collect_stats=collect_stats,
             stream_interval=stream_interval,
             tracing_enabled=tracing_enabled,
+            admission_stats=admission_stats,
         )
         # Convert string-based engine_core_output_type to OutputModality
         if engine_core_output_type is not None:
@@ -662,6 +699,10 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                     abort_outputs.extend(child_outputs)
                 if commit_state:
                     self.parent_requests.pop(request_id, None)
+        if commit_state:
+            # Mirrors upstream abort_requests: only a committed abort changed
+            # the unfinished-request count that admission control reads.
+            self._update_admission_stats()
         return request_ids_to_abort, abort_outputs
 
     def commit_aborted_request_state(self, request_ids: Iterable[str], *, internal: bool) -> None:
@@ -705,6 +746,9 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                 if parent.child_requests:
                     self.commit_aborted_request_state(list(parent.child_requests), internal=True)
                 self.parent_requests.pop(request_id, None)
+        # The two-phase abort commits its state here, so this is where the
+        # admission-control count changes (see abort_requests_collecting_outputs).
+        self._update_admission_stats()
 
     def add_request(
         self,
@@ -757,6 +801,10 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
         self.external_req_ids[req_state.external_req_id].append(request_id)
+        # Upstream's add_request/abort/finish all republish the unfinished count
+        # for admission control; this override replaces add_request, so it has to
+        # keep that invariant (a no-op when no admission_stats was passed).
+        self._update_admission_stats()
 
     def remove_request(self, request_id: str) -> None:
         """Rollback one previously registered request if it was never submitted."""
@@ -776,6 +824,187 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         parent_req = getattr(req_state, "parent_req", None)
         if parent_req is not None:
             self.parent_requests.pop(parent_req.request_id, None)
+        self._update_admission_stats()
+
+    @staticmethod
+    def _packed_row_span(packed_logprobs: LogprobsLists, output_idx: int) -> tuple[int, int] | None:
+        """Row range that ``packed_logprobs`` holds for batch position ``output_idx``.
+
+        Mirrors ``LogprobsLists.slice_request``: with ``cu_num_generated_tokens``
+        the start comes from the cumulative table and the end from the next entry
+        (or the row count, for the last output); without it the carrier holds
+        exactly one row per output, so position ``i`` is row ``i``. Returns
+        ``None`` when the carrier does not cover that position, and an empty
+        span for outputs the scheduler gathered no logprobs for (upstream's
+        ``gather_requests`` gives those a zero-length slice).
+        """
+        num_rows = len(packed_logprobs.logprobs)
+        cu = packed_logprobs.cu_num_generated_tokens
+        if cu is None:
+            if not 0 <= output_idx < num_rows:
+                return None
+            return output_idx, output_idx + 1
+        if not 0 <= output_idx < len(cu):
+            return None
+        start = int(cu[output_idx])
+        end = int(cu[output_idx + 1]) if output_idx + 1 < len(cu) else num_rows
+        return start, max(start, min(end, num_rows))
+
+    @classmethod
+    def _align_packed_logprobs(
+        cls,
+        outputs: list[EngineCoreOutput],
+        original_indices: list[int],
+        packed_logprobs: LogprobsLists | None,
+        first_output_idx: int,
+    ) -> tuple[LogprobsLists | None, int]:
+        """Align a batch logprobs carrier with the subset delegated upstream.
+
+        Upstream indexes ``packed_logprobs`` by the output's position in the
+        batch the scheduler gathered it for (``first_output_idx + i``, see
+        ``Scheduler.update_from_output`` -> ``LogprobsLists.gather_requests``).
+        This class hands only part of that batch to
+        ``super().process_outputs`` -- multimodal-only and admission-error
+        outputs are peeled off first -- so the delegated positions no longer
+        match. ``original_indices`` carries each delegated output's position in
+        the incoming batch, captured *before* filtering, and is what the rows
+        are selected by here.
+
+        Returns ``(carrier, first_output_idx_for_super)``:
+
+        * Unpartitioned batch, no legacy rows: upstream's own carrier and
+          offset, untouched, so the common path behaves exactly like upstream.
+        * Partitioned batch: a carrier re-gathered through upstream's
+          ``gather_requests``, indexed by the delegated position, with offset 0.
+        * Outputs whose rows only exist on Omni's per-output ``new_logprobs``
+          (upstream's ``LogprobsProcessor`` no longer reads that field, having
+          moved to ``EngineCoreOutputs.packed_logprobs``): a carrier
+          concatenated from both sources, with offset 0.
+        * No rows from either source: ``(None, 0)``, i.e. upstream's
+          no-logprobs behavior; the offset is unused when the carrier is None.
+        """
+        assert len(original_indices) == len(outputs)
+
+        # Rows per delegated position, as a gather plan for the packed carrier
+        # (upstream's ``(output_idx, req_idx, num_positions)`` triples) plus
+        # already-materialized arrays, which the mixed path concatenates.
+        plan: list[tuple[int, int, int]] = []
+        rows_by_position: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        has_legacy_rows = False
+
+        for position, (original_idx, eco) in enumerate(zip(original_indices, outputs)):
+            span = None if packed_logprobs is None else cls._packed_row_span(packed_logprobs, original_idx)
+            if span is not None and span[1] > span[0]:
+                start, end = span
+                plan.append((position, original_idx, end - start))
+                rows_by_position[position] = (
+                    packed_logprobs.logprob_token_ids[start:end],  # type: ignore[union-attr]
+                    packed_logprobs.logprobs[start:end],  # type: ignore[union-attr]
+                    packed_logprobs.sampled_token_ranks[start:end],  # type: ignore[union-attr]
+                )
+                continue
+            # Nothing packed for this output: fall back to Omni's carrier.
+            rows = _logprobs_rows(getattr(eco, "new_logprobs", None))
+            if rows is not None and rows[0].shape[0] > 0:
+                rows_by_position[position] = rows
+                has_legacy_rows = True
+
+        if (
+            packed_logprobs is not None
+            and not has_legacy_rows
+            and original_indices == list(range(first_output_idx, first_output_idx + len(outputs)))
+        ):
+            # Nothing was filtered out, so upstream's own indexing already
+            # holds: forward its carrier and offset untouched.
+            return packed_logprobs, first_output_idx
+
+        if not rows_by_position:
+            return None, 0
+
+        if not has_legacy_rows:
+            assert packed_logprobs is not None
+            return packed_logprobs.gather_requests(plan, len(outputs)), 0
+
+        return cls._concat_packed_logprobs(rows_by_position, len(outputs)), 0
+
+    @staticmethod
+    def _concat_packed_logprobs(
+        rows_by_position: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
+        num_outputs: int,
+    ) -> LogprobsLists | None:
+        """Concatenate per-output rows into one carrier indexed by position.
+
+        ``cu_num_generated_tokens`` gets one cumulative start per delegated
+        output, including the outputs with no rows (they end up with a
+        zero-length slice, as in ``gather_requests``), so
+        ``LogprobsLists.slice_request(position)`` yields that output's rows.
+
+        A carrier holds one logprobs width, but the outputs in one batch may
+        have been sampled with different ``max_num_logprobs`` (Omni's legacy
+        per-output rows in particular are gathered per stage). Narrower rows
+        are therefore right-padded out to the widest row in the batch with
+        upstream's sampling placeholders -- ``PLACEHOLDER_TOKEN_ID`` for token
+        ids, ``-inf`` for logprobs -- instead of being dropped. Padding only
+        appends columns: the original columns keep their positions and values,
+        and a request reads just its own leading ``num_logprobs + 1`` of them
+        (``LogprobsProcessor._update_sample_logprobs``), so the padding is
+        never consumed. The exception is a request that asked for *all*
+        logprobs (``num_logprobs == -1``), which reads the full row width; it
+        then sees the trailing placeholders, which is why they are the values
+        upstream already uses for "no candidate here" rather than real ids.
+
+        Rows that cannot be padded coherently -- not 2-D, or with token-id,
+        logprob and rank arrays that disagree on shape -- are still dropped
+        with a warning rather than concatenated into misaligned columns.
+        """
+        token_ids: list[np.ndarray] = []
+        logprobs: list[np.ndarray] = []
+        ranks: list[np.ndarray] = []
+        starts: list[int] = []
+        total_rows = 0
+        dropped = 0
+
+        # Pass 1: keep the rows that can be concatenated and find the width to
+        # pad them all to.
+        valid: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        width = 0
+        for position, rows in rows_by_position.items():
+            row_token_ids, row_logprobs, row_ranks = rows
+            if (
+                row_token_ids.ndim != 2
+                or row_logprobs.shape != row_token_ids.shape
+                or row_ranks.ndim != 1
+                or row_ranks.shape[0] != row_token_ids.shape[0]
+            ):
+                dropped += 1
+                continue
+            valid[position] = rows
+            width = max(width, int(row_token_ids.shape[1]))
+
+        # Pass 2: concatenate in position order, padding the narrow rows.
+        for position in range(num_outputs):
+            starts.append(total_rows)
+            entry = valid.get(position)
+            if entry is None:
+                continue
+            token_ids.append(_pad_logprob_columns(entry[0], width, _LOGPROB_PAD_TOKEN_ID))
+            logprobs.append(_pad_logprob_columns(entry[1], width, _LOGPROB_PAD_VALUE))
+            ranks.append(entry[2])
+            total_rows += int(entry[0].shape[0])
+
+        if dropped:
+            logger.warning_once(
+                "Dropping sample logprobs for %d output(s) whose logprobs rows are malformed",
+                dropped,
+            )
+        if not token_ids:
+            return None
+        return LogprobsLists(
+            np.concatenate(token_ids, axis=0),
+            np.concatenate(logprobs, axis=0),
+            np.concatenate(ranks, axis=0),
+            starts,
+        )
 
     def process_outputs(
         self,
@@ -783,6 +1012,8 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
         weight_version: str | None = None,
+        packed_logprobs: LogprobsLists | None = None,
+        first_output_idx: int = 0,
     ) -> OutputProcessorOutput:
         default_mm_type = _modality_to_type_string(self.output_modality)
 
@@ -790,11 +1021,15 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         # pooling) from multimodal-only outputs (no detokenizer, no pooling)
         # that would trigger upstream's `assert detokenizer is not None`.
         upstream_outputs: list[EngineCoreOutput] = []
+        # Position of each delegated output in ``engine_core_outputs``, in the
+        # caller's numbering, captured before filtering: it is what indexes
+        # ``packed_logprobs``. See ``_align_packed_logprobs``.
+        upstream_original_indices: list[int] = []
         mm_only_outputs: list[EngineCoreOutput] = []
         admission_outputs: list[OmniRequestOutput] = []
         admission_aborts: list[str] = []
 
-        for eco in engine_core_outputs:
+        for original_idx, eco in enumerate(engine_core_outputs, first_output_idx):
             req_state = self.request_states.get(eco.request_id)
             if req_state is None:
                 continue
@@ -862,6 +1097,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                 mm_only_outputs.append(eco)
             else:
                 upstream_outputs.append(eco)
+                upstream_original_indices.append(original_idx)
 
         # Handle multimodal-only outputs (generation stages) locally.
         mm_request_outputs, mm_reqs_to_abort = self._process_mm_only_outputs(
@@ -870,12 +1106,23 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             iteration_stats=iteration_stats,
         )
 
-        # Delegate text/pooling outputs to upstream.
+        # Delegate text/pooling outputs to upstream. When the batch was
+        # partitioned above, the delegated subset is re-indexed from 0 and its
+        # logprobs carrier is re-gathered to match; an unpartitioned batch is
+        # forwarded with upstream's own carrier and offset.
+        subset_packed_logprobs, subset_first_output_idx = self._align_packed_logprobs(
+            upstream_outputs,
+            upstream_original_indices,
+            packed_logprobs,
+            first_output_idx,
+        )
         upstream_processed = super().process_outputs(
             upstream_outputs,
             engine_core_timestamp=engine_core_timestamp,
             iteration_stats=iteration_stats,
             weight_version=weight_version,
+            packed_logprobs=subset_packed_logprobs,
+            first_output_idx=subset_first_output_idx,
         )
         return OutputProcessorOutput(
             request_outputs=admission_outputs + mm_request_outputs + upstream_processed.request_outputs,
@@ -1031,10 +1278,16 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         finish_reason: FinishReason | None,
         iteration_stats: IterationStats | None,
     ):
-        super()._update_stats_from_finished(req_state, finish_reason, None)
-
         native_stats = req_state.native_text_stats if isinstance(req_state, OmniRequestState) else None
-        if iteration_stats is None or native_stats is None or finish_reason is None:
+        if native_stats is None:
+            # A plain upstream state has no native stats to feed, so upstream
+            # owns the whole accounting for it, iteration stats included.
+            if finish_reason is not None:
+                super()._update_stats_from_finished(req_state, finish_reason, iteration_stats)
+            return
+
+        if iteration_stats is None or finish_reason is None:
+            # Upstream returns before touching anything in this case too.
             return
 
         # Upstream records watermark status on the per-request stats. Native
@@ -1051,6 +1304,21 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             max_tokens_param=req_state.max_tokens_param,
             req_stats=native_stats,
             num_cached_tokens=req_state.num_cached_tokens,
+        )
+        # The finished-request record above is built from *native_stats*, which
+        # is why upstream's ``_update_stats_from_finished`` is not called with
+        # these ``iteration_stats``: it would append a second record, built from
+        # the (never updated) ``req_state.stats``. The rest of what upstream
+        # does on finish is not tied to that record, so it is replayed here:
+        # releasing the request's LoRA slot and folding its token count into the
+        # parent request's n>1 aggregate. Both run exactly once per finished
+        # request, after ``_finish_request`` removed it from its parent, as in
+        # upstream's ``process_outputs``.
+        self.lora_states.request_finished(req_state.request_id, req_state.lora_name)
+        ParentRequest.observe_finished_request(
+            req_state.parent_req,
+            iteration_stats,
+            native_stats.num_generation_tokens,
         )
         self._native_text_metric_record(req_state.external_req_id).update(_native_phase_metrics(native_stats))
         if not iteration_stats.finished_requests:
