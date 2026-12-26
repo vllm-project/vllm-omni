@@ -2213,6 +2213,10 @@ def merge_pipeline_deploy(
                 yaml_extras=extras,
             )
         )
+    if pipeline.model_type == "minimax_h3_disaggregated_decode":
+        from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
+
+        distribute_legacy_component_offload(result, cli_overrides or {})
     return result
 
 

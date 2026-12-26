@@ -1760,7 +1760,7 @@ class Cosmos3OmniDiffusersPipeline(
             loaded.add(target)
 
         for prefix, projection in fused_projections.items():
-            if hasattr(projection, "weight_scale"):
+            if f"{prefix}.weight_scale" in loaded_shards:
                 requantize = parse_qkv_fusion_policy(self.od_config) == "requantize"
                 prepare_qkv_scales(projection, prefix, requantize=requantize)
         self.transformer.post_load_weights()

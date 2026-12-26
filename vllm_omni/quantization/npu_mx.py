@@ -20,24 +20,45 @@ def is_ascend_a5_name(device_name: str) -> bool:
     return device_name.upper().replace("_", "").replace("-", "").startswith("ASCEND950")
 
 
+def npu_quant_family(device_name: str) -> str:
+    """Explicit device allowlist; unknown NPU generations never guess a format."""
+    if is_ascend_a5_name(device_name):
+        return "mx"
+    name = device_name.upper().replace("_", "").replace("-", "")
+    if name.startswith(("ASCEND910C", "ASCEND91093")):
+        return "int"
+    raise ValueError(f"unsupported native quantization NPU: {device_name}")
+
+
 @lru_cache(maxsize=16)
-def _require_a5_index(index: int) -> None:
+def _device_quant_family(index: int) -> str:
     import torch_npu
 
-    device_name = torch_npu.npu.get_device_name(index)
-    if not is_ascend_a5_name(device_name):
-        raise ValueError(f"unsupported native MX NPU: {device_name}")
+    return npu_quant_family(torch_npu.npu.get_device_name(index))
 
 
-def require_native_mx_device(device: torch.device | None = None) -> None:
-    if device is not None and device.type != "npu":
-        raise ValueError("native MX weights require an Ascend950 NPU")
+def resolve_npu_quant_family(device: torch.device | str | None = None) -> str:
     try:
         import torch_npu
     except ImportError as exc:
-        raise ValueError("native MX requires torch_npu; use execution_mode='dequantize' on CPU") from exc
-    index = device.index if device is not None else None
-    _require_a5_index(torch_npu.npu.current_device() if index is None else index)
+        raise ValueError("native quantization requires torch_npu; use execution_mode='dequantize' on CPU") from exc
+    index = torch.device(device).index if isinstance(device, str) else getattr(device, "index", None)
+    return _device_quant_family(torch_npu.npu.current_device() if index is None else index)
+
+
+def _require_native_family(family: str, device: torch.device | None = None) -> None:
+    if device is not None and device.type != "npu":
+        raise ValueError(f"native {family} weights require a compatible Ascend NPU")
+    if resolve_npu_quant_family(device) != family:
+        raise ValueError(f"native {family} weights are incompatible with the selected NPU")
+
+
+def require_native_mx_device(device: torch.device | None = None) -> None:
+    _require_native_family("mx", device)
+
+
+def require_native_int_device(device: torch.device | None = None) -> None:
+    _require_native_family("int", device)
 
 
 @torch.no_grad()
@@ -106,6 +127,24 @@ def native_mx_linear(
     if bias is not None:
         output = output + bias.to(output_dtype)
     return output.reshape(*shape[:-1], weight.shape[0])
+
+
+class NativeMXLinear(nn.Module):
+    """Quantized Linear with packed uint8 MX storage and floating input/output contract."""
+
+    def __init__(self, linear: nn.Linear, bits: int, device: torch.device) -> None:
+        super().__init__()
+        self.in_features, self.out_features, self.bits = linear.in_features, linear.out_features, bits
+        weight, scale = quantize_mx_weight(linear.weight, bits, device)
+        storage_device = linear.weight.device
+        self.packed_weight = nn.Parameter(weight.to(storage_device), requires_grad=False)
+        self.weight_scale = nn.Parameter(scale.to(storage_device), requires_grad=False)
+        self.register_parameter("bias", linear.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise ValueError("native MX input does not match logical Linear width")
+        return native_mx_linear(x, self.packed_weight, self.weight_scale, self.bits, self.bias)
 
 
 class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):
