@@ -1154,6 +1154,7 @@ class OmniDiffusionConfig:
     # HuggingFace specific parameters
     trust_remote_code: bool = False
     revision: str | None = None
+    download_dir: str | None = None
 
     num_gpus: int | None = None
 
@@ -1283,6 +1284,7 @@ class OmniDiffusionConfig:
     enable_multithread_weight_load: bool = True
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
+    enable_weights_prewarm: bool = False
 
     weight_backend: str = "legacy"
     # Read rank-local checkpoint slices into sharded storage.
