@@ -1564,6 +1564,11 @@ def supports_eagle_head_partitions() -> bool:
     return "num_head_partitions" in signature(eagle_split_norm_rope_concat).parameters
 
 
+def _eagle_device_supported(qkv: torch.Tensor) -> bool:
+    """Eagle only registers a PrivateUse1 kernel, so it needs NPU tensors."""
+    return qkv.device.type == "npu"
+
+
 def fused_qkv_split_norm_rope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -1579,7 +1584,11 @@ def fused_qkv_split_norm_rope(
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
-    if current_omni_platform.is_npu():
+    # The Eagle op only registers a PrivateUse1 kernel, so gate on the tensor
+    # device as well as the platform: CPU tensors (unit tests, reference and
+    # compile paths) must reach the torch fallback instead of raising
+    # NotImplementedError on an NPU host (issue #12971).
+    if current_omni_platform.is_npu() and _eagle_device_supported(qkv):
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
         except ImportError:
