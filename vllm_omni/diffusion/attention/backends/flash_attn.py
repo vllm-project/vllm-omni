@@ -1911,10 +1911,13 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         The laser kernel stores unscaled S=QK^T in an fp16 GM workspace, so
         bf16 activations with large outliers overflow 65504 into ±inf and the
         affected rows turn NaN. Models may opt into exact power-of-two input
-        pre-scaling via extra["laser_input_scale"] (see abstract.py): q/k/v
-        are divided by the factor, the kernel scale_value is multiplied by its
-        square, and the output is scaled back. Absent or invalid factor means
-        no pre-scaling.
+        pre-scaling via extra["laser_input_scale"] (see abstract.py): only q/k
+        are divided by the factor and the kernel scale_value is multiplied by
+        its square, because softmax(P) rows sum to one, so pre-scaling V and
+        rescaling the output cancel exactly (out = s * (P @ (V / s)) == P @ V)
+        — skipping both saves a full-tensor elementwise pass over V plus the
+        output rescale without changing the result. Absent or invalid factor
+        means no pre-scaling.
         """
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
@@ -1941,23 +1944,17 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if preserve_input_range:
             query = query / input_scale
             key = key / input_scale
-            value = value / input_scale
         scale = self.softmax_scale
         if preserve_input_range:
             scale *= input_scale**2
 
-        def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
-
-        return _postprocess(
-            attention_forward(
-                query,
-                key,
-                value,
-                attn_mask=None,
-                opt_mode="manual",
-                op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
-                layout=layout,
-                scale=scale,
-            )
+        return attention_forward(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            opt_mode="manual",
+            op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
+            layout=layout,
+            scale=scale,
         )
