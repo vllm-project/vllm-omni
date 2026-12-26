@@ -227,6 +227,7 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
         self.paligemma, self.gemma_expert = backbone.build_backbones(vlm_config, action_expert_config)
 
         self.openpi_bf16 = False
+        self.rlinf_eager_replay = False
         self.adarms_cond_dim = action_expert_config.width
         self._install_adarms_norms(action_expert_config)
 
@@ -291,8 +292,8 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
                 position_ids,
                 gemma_expert=self.gemma_expert,
                 adarms_cond=adarms_cond,
-                # Match RLinf's fused residual: avoid rounding the product before the addition.
-                gated_residual=torch.addcmul if self.openpi_bf16 else _gated_residual,
+                # Eager RLinf rounds the BF16 product before adding it to the residual.
+                gated_residual=torch.addcmul if self.openpi_bf16 and not self.rlinf_eager_replay else _gated_residual,
             )
         hidden_states, _ = expert_lm.norm(hidden_states, adarms_cond)
         return [None, hidden_states], None
@@ -354,6 +355,7 @@ class Pi05ForActionPrediction(nn.Module):
         """Adapt the LeRobot mixed layout to RLinf's OpenPI vision and expert numerics."""
         inner = self.paligemma_with_expert
         inner.openpi_bf16 = True
+        inner.rlinf_eager_replay = self.config.rlinf_eager_replay
         model = inner.paligemma.model
         tower = model.vision_tower
         vision = getattr(tower, "vision_model", tower)
@@ -478,6 +480,11 @@ class Pi05ForActionPrediction(nn.Module):
                 noise = torch.randn(bsize, *noise_shape, dtype=torch.float32, device=device, generator=generator)
         else:
             noise = noise.to(device=device, dtype=torch.float32)
+
+        if self.paligemma_with_expert.rlinf_eager_replay:
+            # RLinf permutes NHWC observations to NCHW just before the SigLIP stem.
+            # Preserve those strides to match its convolution rounding before the BF16 cast.
+            images = [image.contiguous(memory_format=torch.channels_last) for image in images]
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = backbone.embed_multimodal_prefix(
             images,

@@ -1052,14 +1052,26 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
     assert not initialized.training
 
 
+def test_rlinf_eager_replay_config():
+    assert not Pi05Config().rlinf_eager_replay
+    assert Pi05Config.from_model_config({"rlinf_eager_replay": True}).rlinf_eager_replay
+    with pytest.raises(ValueError, match="rlinf_eager_replay"):
+        Pi05Config.from_model_config({"rlinf_eager_replay": "false"})
+
+
 @pytest.mark.slow
+@pytest.mark.parametrize("eager", [False, True])
 @torch.inference_mode()
-def test_openpi_bfloat16_rollout_and_weight_reload():
+def test_openpi_bfloat16_rollout_and_weight_reload(eager, mocker):
     from vllm_omni.diffusion.models.pi.common import inference_dtype
 
     model = _tiny_pi05_model().eval()
     inference_dtype.apply_pi_inference_dtype(model, torch.bfloat16)
+    model.config.rlinf_eager_replay = eager
     model.enable_openpi_bf16()
+
+    suffix = mocker.spy(modeling_pi05, "_compute_layer_suffix_only")
+    embed = mocker.spy(backbone, "embed_image")
     paligemma = model.paligemma_with_expert.paligemma
     tower = paligemma.model.vision_tower
     vision = getattr(tower, "vision_model", tower)
@@ -1086,6 +1098,8 @@ def test_openpi_bfloat16_rollout_and_weight_reload():
         sigmas=torch.tensor([0.3, 0.0]),
         step_noises=torch.ones(2, 1, 4, 8),
     )
+    assert suffix.call_args.kwargs["gated_residual"] is (modeling_pi05._gated_residual if eager else torch.addcmul)
+    assert embed.call_args.args[1].is_contiguous(memory_format=torch.channels_last) == eager
     assert actions.dtype == chain.dtype == logp.dtype == torch.float32
     assert torch.isfinite(chain).all() and torch.isfinite(logp).all()
     torch.testing.assert_close(actions, chain[:, -1], atol=0, rtol=0)

@@ -172,7 +172,12 @@ class Pi05Config:
     # prompt serializes, not a padding target. See processor_pi05.as_state_vector.
     state_dim: int = field(init=False)
 
+    # Match an eager RLinf OpenPI actor with pytorch_numerics=True.
+    rlinf_eager_replay: bool = False
+
     def __post_init__(self) -> None:
+        if not isinstance(self.rlinf_eager_replay, bool):
+            raise ValueError("rlinf_eager_replay must be a boolean.")
         # Coerce list → tuple (JSON has no tuples). Squareness is a real
         # constraint: SigLIP only takes square inputs.
         res = self.image_resolution

@@ -179,6 +179,8 @@ class Pi05Pipeline(nn.Module):
         self.tokenizer_source = str(custom_args.get("tokenizer", default_tokenizer))
 
         self._torch_dtype = self._resolve_dtype(od_config)
+        if self.config.rlinf_eager_replay and (not self._openpi_checkpoint or self._torch_dtype != torch.bfloat16):
+            raise ValueError("rlinf_eager_replay requires a config-less OpenPI checkpoint and bfloat16 serving.")
         self._device = pipeline_helpers.resolve_device()
 
         self.tokenizer = self._load_tokenizer()
