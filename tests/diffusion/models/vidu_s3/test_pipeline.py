@@ -883,7 +883,15 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 @pytest.mark.parametrize(
     ("is_cuda", "capability", "m", "n", "group_size", "expected", "expected_musa"),
     [
-        (True, (8, 0), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 8192, 4096, 64, (128, 64, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
+        (True, (8, 0), 3456, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 3456, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 3456, 21760, 128, (128, 64, 128, 4, 3), (128, 256, 32, 16, 1)),
+        (True, (8, 0), 2048, 4096, 32, (64, 128, 32, 4, 2), (128, 256, 32, 16, 1)),
+        (True, (8, 6), 3456, 12288, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (True, (8, 6), 3456, 4096, 64, (64, 128, 64, 4, 2), (128, 256, 32, 16, 1)),
+        (True, (8, 6), 3456, 21760, 128, (128, 128, 128, 8, 2), (128, 256, 32, 16, 1)),
         (True, (8, 9), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
         (True, (8, 9), 511, 4096, 64, (64, 128, 64, 4, 3), (16, 128, 64, 4, 1)),
         (True, (8, 9), 512, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
@@ -914,6 +922,25 @@ def test_int8_tile_follows_the_product_size_and_the_card(
     )
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "group_size", "expected"),
+    [
+        (8192, 4096, 64, (128, 128, 64, 8, 2)),
+        (64, 4096, 64, (16, 64, 64, 4, 2)),
+        (3456, 12288, 64, (128, 128, 64, 8, 2)),
+        (3456, 4096, 64, (64, 128, 64, 4, 2)),
+        (3456, 21760, 128, (128, 128, 128, 8, 2)),
+        (2048, 4096, 32, (64, 128, 32, 4, 2)),
+    ],
+)
+def test_int8_tile_keeps_the_sm80_pro_fallback_on_the_generic_tail(monkeypatch, m, n, group_size, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(gemm.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(gemm.current_omni_platform, "get_device_capability", lambda device_id=0: (8, 0))
+    assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0), 10880) == expected
 
 
 def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
