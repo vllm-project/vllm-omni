@@ -341,15 +341,16 @@ def test_answer_cut_to_a_sliver_stays_pending():
 
 
 def test_short_answer_is_never_cut():
-    runtime = accepted(output="It is smoking.")
-    newer = delegation.DelegationResult(call_id="new", question="q", output="y" * 1900)
-    used = len(f"Question: {newer.question}\nAnswer: {newer.output}")
-    window = used + len("Question: Is the pot overheated?\nAnswer: It is")
-    block, rendered = delegation.render_result_blocks(
-        [*delegation.unanswered_results(runtime), newer], window_chars=window
-    )
+    """Only "It is" would fit in the first chunk, so the whole answer waits for the next one."""
+    runtime = accepted(call_id="old", output="It is smoking.")
+    for call_id, length in (("mid", 1914), ("new", 2000)):
+        runtime = accepted(call_id=call_id, question="q", output="x" * length, runtime=runtime)
+    block, rendered, runtime = _committed_reply(runtime, chunk="c0")
     assert "It is" not in block
-    assert rendered == ["new"]
+    assert rendered == ["mid", "new"]
+    block, rendered, _ = _committed_reply(runtime, chunk="c1")
+    assert "Answer: It is smoking." in block
+    assert rendered == ["old"]
 
 
 def test_partly_cut_answer_is_shown_and_booked():
