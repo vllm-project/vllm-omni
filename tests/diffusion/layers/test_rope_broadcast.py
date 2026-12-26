@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
-Shape broadcasting regression tests for RotaryEmbedding.forward_native.
-
-Covers the batch-dimension shape mismatch fix: forward_native now strips the
-batch dim from 3D cos/sin before applying RoPE, consistent with forward_cuda,
-forward_hip, and apply_rotary_emb_torch_npu paths.
+Shared and per-request position-table regression tests for RotaryEmbedding.
 """
 
 from __future__ import annotations
@@ -80,14 +76,37 @@ class TestRotaryEmbeddingNativeShapeRegression:
         assert not torch.isnan(output).any()
         assert not torch.isinf(output).any()
 
-    # ── 3D cos/sin — batch-dim stripping ──────────────────────────────
+    # ── 3D cos/sin — preserve per-request angles ─────────────────────
 
-    @pytest.mark.parametrize("cos_batch", [1, 2, 4])
-    def test_3d_cos_sin_no_error(self, rope_neox: RotaryEmbedding, cos_batch: int) -> None:
-        """3D cos/sin with batch dim should not raise errors."""
-        x, cos, sin = _make_inputs(batch=2, seq_len=16, num_heads=8, head_dim=64, cos_batch=cos_batch)
-        output = rope_neox.forward_native(x, cos, sin)
-        assert output.shape == x.shape
+    @pytest.mark.parametrize(
+        "backend,half_head_dim", [("native", True), ("cuda", True), ("hip", True), ("musa", False)]
+    )
+    def test_3d_cos_sin_matches_individual_rows(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str, half_head_dim: bool
+    ) -> None:
+        rope = RotaryEmbedding(is_neox_style=True, half_head_dim=half_head_dim)
+        x, angles, _ = _make_inputs(batch=2, seq_len=16, num_heads=8, head_dim=64)
+        if backend in ("cuda", "hip"):
+            x = x.bfloat16()
+        cos, sin = angles.cos(), angles.sin()
+        if not half_head_dim:
+            cos, sin = torch.cat((cos, cos), -1), torch.cat((sin, sin), -1)
+        calls = []
+
+        def fused(x, cos, sin, interleaved):
+            assert cos.dim() == sin.dim() == 2
+            calls.append(True)
+            return x
+
+        monkeypatch.setattr(rope, "apply_rotary_emb_flash_attn", fused)
+        monkeypatch.setattr(rope, "apply_rotary_emb_vllm_flash_attn", fused)
+        output = getattr(rope, f"forward_{backend}")(x, cos, sin)
+        expected = torch.cat([rope.forward_native(x[i : i + 1], cos[i], sin[i]) for i in range(len(x))])
+        assert output.dtype == x.dtype
+        torch.testing.assert_close(output, expected.to(x.dtype), atol=0, rtol=0)
+        assert not calls
+        getattr(rope, f"forward_{backend}")(x, cos[:1], sin[:1])
+        assert len(calls) == int(backend in ("cuda", "hip"))
 
     @pytest.mark.parametrize("interleaved", [False, True])
     def test_3d_cos_identical_to_2d(self, interleaved: bool) -> None:
@@ -112,9 +131,8 @@ class TestRotaryEmbeddingNativeShapeRegression:
     @pytest.mark.parametrize(
         "x_batch,cos_batch",
         [
-            (2, 1),  # cos has fewer batch elements
-            (1, 2),  # cos has more batch elements (takes [0])
-            (4, 1),  # large x batch, single cos
+            (2, 1),
+            (4, 1),
         ],
     )
     def test_batch_size_mismatch_regression(
@@ -123,12 +141,7 @@ class TestRotaryEmbeddingNativeShapeRegression:
         x_batch: int,
         cos_batch: int,
     ) -> None:
-        """forward_native works when cos batch dim differs from x batch dim.
-
-        This is the exact regression scenario — before the fix, a 3D cos/sin
-        with a different batch size than x would cause a shape mismatch error
-        inside apply_rotary_emb_torch during broadcast.
-        """
+        """A singleton position table broadcasts to every activation row."""
         x, cos, sin = _make_inputs(batch=x_batch, seq_len=16, num_heads=8, head_dim=64, cos_batch=cos_batch)
         output = rope_neox.forward_native(x, cos, sin)
         assert output.shape == x.shape
@@ -213,14 +226,14 @@ class TestRotaryEmbeddingNativeShapeRegression:
     # ── CFG-style doubled batch ───────────────────────────────────────
 
     def test_cfg_style_doubled_batch(self, rope_neox: RotaryEmbedding) -> None:
-        """CFG (classifier-free guidance) doubles batch — cos may have
-        original batch size while x has 2× batch."""
+        """CFG position rows follow the explicit cond/uncond activation order."""
         B, S, H, D = 2, 16, 8, 64
         # Simulate CFG: x has 2× batch (cond + uncond concatenated)
         x = torch.randn(B * 2, S, H, D)
-        # cos/sin only have the original batch
+        # Repeat the request tables in the same cond/uncond order as x.
         cos = torch.randn(B, S, D // 2)
         sin = torch.randn(B, S, D // 2)
+        cos, sin = torch.cat((cos, cos)), torch.cat((sin, sin))
 
         output = rope_neox.forward_native(x, cos, sin)
         assert output.shape == (B * 2, S, H, D)
