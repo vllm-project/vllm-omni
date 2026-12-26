@@ -2472,3 +2472,670 @@ def test_fish_realtime_plugin_disables_text_only_turns():
     plugin = FishRealtimeDuplexPlugin(encode_audio=lambda *_a, **_kw: (b"", "pcm"))
     caps = plugin.capabilities(max_sessions=4)
     assert caps.supports_text_only_turn is False
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_s2_pro_ref_audio_speaker_locking():
+    """Session ref_audio + ref_text register session-scoped voice_name, handle clear/replace/invalid, and clean up."""
+    import base64 as std_base64
+    import io
+    import wave
+
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.model_executor.stage_input_processors import fish_realtime as fish_sip
+
+    def _make_wav_data_url(fill_value: int) -> str:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_out:
+            wav_out.setnchannels(1)
+            wav_out.setsampwidth(2)
+            wav_out.setframerate(44100)
+            wav_out.writeframes((np.full(4410, fill_value, dtype=np.int16)).tobytes())
+        return "data:audio/wav;base64," + std_base64.b64encode(buf.getvalue()).decode("ascii")
+
+    ref_url_a = _make_wav_data_url(100)
+    ref_url_b = _make_wav_data_url(500)
+
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    cfg_a = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": ref_url_a, "ref_text": "Hello, I am voice A."},
+    )
+    rt_a = await plugin.prepare_runtime_config(cfg_a, model_config=None)
+    voice_a = str(rt_a["voice_name"])
+    assert voice_a.startswith("fish_ref_")
+    assert rt_a.get("ref_text") == "Hello, I am voice A."
+    assert rt_a.get("voice_created_at") == 1
+    # Opening without plan_append does not populate the process-global registry.
+    assert voice_a not in fish_sip._ref_audio_registry
+
+    # Stage 0 plan binds ownership to session_id and carries only lightweight metadata.
+    plan_a = plugin.plan_append(
+        request_id="req-ref-a",
+        fence=DuplexFence(session_id="ref-sess-1", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config=rt_a,
+        seq=0,
+        turn_seq=0,
+        payload={"text": "Hi"},
+        final=True,
+        sampling_params=None,
+    )
+    addl = plan_a.prompt["additional_information"]
+    assert addl["voice_name"] == voice_a
+    assert addl["ref_text"] == "Hello, I am voice A."
+    assert "ref_audio_wav" not in addl
+    assert voice_a in fish_sip._ref_audio_registry
+
+    # thinker2s2pro resolves the registered waveform and enables structured voice cloning + speaker cache key.
+    class _FakeS2Tok:
+        unk_token_id = 0
+        _sp = {
+            "<|im_start|>": 10,
+            "<|im_end|>": 11,
+            "<|voice|>": 12,
+            "<|audio_start|>": 13,
+            "<|audio_end|>": 14,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self._sp.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [20] * max(1, len(text))
+
+    fake_out = SimpleNamespace(request_id="req-ref-a", outputs=[SimpleNamespace(text="plan</think>Hello there!")])
+    s2_prompts = fish_sip.thinker2s2pro(
+        [fake_out], prompt={"additional_information": {**addl, "_tts_tokenizer": _FakeS2Tok()}}
+    )
+    assert len(s2_prompts) == 1
+    s2_addl = s2_prompts[0]["additional_information"]
+    assert s2_addl["fish_structured_voice_clone"] is True
+    assert s2_addl["voice_name"] == voice_a
+    assert s2_addl["voice_created_at"] == 1
+    assert s2_addl["ref_audio_sr"] == 44100
+    assert s2_addl["ref_audio_wav"].numel() == 4410
+
+    # A second live session sharing voice_a keeps it alive when ref-sess-1 closes.
+    plugin.plan_append(
+        request_id="req-ref-a2",
+        fence=DuplexFence(session_id="ref-sess-2", epoch=0, turn_id=0),
+        session_config={},
+        runtime_config=rt_a,
+        seq=0,
+        turn_seq=0,
+        payload={"text": "Hi again"},
+        final=True,
+        sampling_params=None,
+    )
+    plugin.data_plane.close_session("ref-sess-1")
+    assert voice_a in fish_sip._ref_audio_registry
+
+    # Replacing voice_a with voice_b on ref-sess-2 switches cleanly: the old entry loses its
+    # last owner but stays resolvable in the bounded drain tail for in-flight stage work.
+    cfg_b = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": ref_url_b, "ref_text": "Hello, I am voice B."},
+    )
+    rt_b = plugin.runtime_config_for_update(cfg_b, rt_a)
+    voice_b = str(rt_b["voice_name"])
+    assert voice_b != voice_a
+    plugin.plan_append(
+        request_id="req-ref-b",
+        fence=DuplexFence(session_id="ref-sess-2", epoch=0, turn_id=1),
+        session_config={},
+        runtime_config=rt_b,
+        seq=1,
+        turn_seq=1,
+        payload={"text": "Switch voice"},
+        final=True,
+        sampling_params=None,
+    )
+    assert voice_a not in fish_sip._ref_audio_owners
+    assert voice_a in fish_sip._ref_audio_registry
+    assert voice_b in fish_sip._ref_audio_registry
+    assert "ref-sess-2" in fish_sip._ref_audio_owners[voice_b]
+
+    # An in-flight stage prompt still carrying voice_a resolves it (no mid-response voice flip).
+    inflight_addl = {"voice_name": voice_a, "ref_text": "Hello, I am voice A.", "session_id": "ref-sess-2"}
+    inflight_prompts = fish_sip.thinker2s2pro(
+        [SimpleNamespace(request_id="req-ref-a", outputs=[SimpleNamespace(text="plan" + "</" + "think>Hello there!")])],
+        prompt={"additional_information": {**inflight_addl, "_tts_tokenizer": _FakeS2Tok()}},
+    )
+    assert inflight_prompts[0]["additional_information"]["fish_structured_voice_clone"] is True
+    assert inflight_prompts[0]["additional_information"]["voice_name"] == voice_a
+
+    # The drain tail is bounded: forcing the unowned cap to zero evicts released entries while
+    # owned entries stay pinned.
+    original_unowned_cap = fish_sip._MAX_UNOWNED_REF_AUDIO
+    fish_sip._MAX_UNOWNED_REF_AUDIO = 0
+    try:
+        fish_sip.register_ref_audio("fish_ref_probe", np.zeros(8, dtype=np.float32), 16000, "probe")
+        assert voice_a not in fish_sip._ref_audio_registry
+        assert voice_b in fish_sip._ref_audio_registry  # owned by ref-sess-2: pinned against eviction
+    finally:
+        fish_sip._MAX_UNOWNED_REF_AUDIO = original_unowned_cap
+
+    # Invalid replacement raises DuplexRuntimeConfigError without mutating rt_b.
+    bad_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": "not-valid-base64!!!", "ref_text": "ignored"},
+    )
+    with pytest.raises(DuplexRuntimeConfigError) as exc_bad:
+        plugin.runtime_config_for_update(bad_cfg, rt_b)
+    assert exc_bad.value.code == "invalid_ref_audio"
+    assert rt_b["voice_name"] == voice_b
+
+    # Missing ref_text when ref_audio is provided is also rejected explicitly.
+    no_text_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": ref_url_b},
+    )
+    with pytest.raises(DuplexRuntimeConfigError) as exc_notext:
+        plugin.runtime_config_for_update(no_text_cfg, rt_b)
+    assert exc_notext.value.code == "invalid_ref_audio"
+
+    # Malformed ref_audio is rejected at session open too (atomic open failure, nothing registered).
+    open_bad_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": "not-valid-base64!!!", "ref_text": "ignored"},
+    )
+    with pytest.raises(DuplexRuntimeConfigError) as exc_open_bad:
+        await plugin.prepare_runtime_config(open_bad_cfg, model_config=None)
+    assert exc_open_bad.value.code == "invalid_ref_audio"
+
+    # Explicit clear (ref_audio=None) drops derived voice fields and releases ownership.
+    cfg_b.apply_realtime_update({"extra_body": {"ref_audio": None}}, session_id="ref-sess-2")
+    rt_cleared = plugin.runtime_config_for_update(cfg_b, rt_b)
+    assert "voice_name" not in rt_cleared
+    assert "ref_text" not in rt_cleared
+    assert "_fish_ref_audio" not in rt_cleared
+    plan_cleared = plugin.plan_append(
+        request_id="req-ref-clear",
+        fence=DuplexFence(session_id="ref-sess-2", epoch=0, turn_id=2),
+        session_config={},
+        runtime_config=rt_cleared,
+        seq=2,
+        turn_seq=2,
+        payload={"text": "Back to default"},
+        final=True,
+        sampling_params=None,
+    )
+    assert "voice_name" not in plan_cleared.prompt["additional_information"]
+    assert voice_b not in fish_sip._ref_audio_owners
+    assert voice_b in fish_sip._ref_audio_registry  # drain tail keeps it resolvable, bounded
+    plugin.data_plane.close_session("ref-sess-2")
+    plugin.data_plane.close_session("ref-sess-2")  # repeated close stays idempotent
+    assert voice_b not in fish_sip._ref_audio_owners
+
+    # extra_body.ref_audio=None overrides a top-level config.ref_audio set at session open.
+    top_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        ref_audio=ref_url_a,
+        extra_body={"ref_text": "Hello, I am voice A."},
+    )
+    rt_top = await plugin.prepare_runtime_config(top_cfg, model_config=None)
+    assert rt_top["voice_name"] == voice_a
+    top_cfg.apply_realtime_update({"extra_body": {"ref_audio": None}}, session_id="ref-sess-3")
+    rt_top_cleared = plugin.runtime_config_for_update(top_cfg, rt_top)
+    assert "voice_name" not in rt_top_cleared
+    assert "_fish_ref_audio" not in rt_top_cleared
+
+    # A session without any ref_audio keeps the default voice and no derived keys.
+    no_ref_cfg = DuplexSessionConfig(model="fishaudio/realtime1-mini-thinker")
+    rt_noref = await plugin.prepare_runtime_config(no_ref_cfg, model_config=None)
+    assert rt_noref["voice"] == "Vivian"
+    assert "voice_name" not in rt_noref
+    assert "ref_text" not in rt_noref
+    assert "_fish_ref_audio" not in rt_noref
+    rt_noref_updated = plugin.runtime_config_for_update(no_ref_cfg, rt_noref)
+    assert "voice_name" not in rt_noref_updated
+
+    # Reset module-global registry state so other tests start clean.
+    fish_sip.release_session_ref_audio("ref-sess-2")
+    fish_sip._ref_audio_registry.clear()
+    fish_sip._ref_audio_owners.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trunc_bytes", [1, 2], ids=["short-by-one-byte", "short-by-one-frame"])
+async def test_fish_realtime_truncated_ref_audio_rejected_and_previous_voice_kept(trunc_bytes):
+    """A WAV data chunk shorter than its header declares rejects the update with
+    ``invalid_ref_audio`` (never a raw ValueError or a silently shorter clip) and the
+    previously accepted reference/voice stays intact; the untruncated WAV still works."""
+    import base64 as std_base64
+    import io as std_io
+    import wave as std_wave
+
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.model_executor.stage_input_processors import fish_realtime as fish_sip
+
+    def _make_wav_bytes(fill_value: int) -> bytes:
+        buf = std_io.BytesIO()
+        with std_wave.open(buf, "wb") as wav_out:
+            wav_out.setnchannels(1)
+            wav_out.setsampwidth(2)
+            wav_out.setframerate(44100)
+            wav_out.writeframes(np.full(4410, fill_value, dtype=np.int16).tobytes())
+        return buf.getvalue()
+
+    def _to_data_url(wav_bytes: bytes) -> str:
+        return "data:audio/wav;base64," + std_base64.b64encode(wav_bytes).decode("ascii")
+
+    try:
+        plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+        cfg_valid = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": _to_data_url(_make_wav_bytes(100)), "ref_text": "Hello, I am voice A."},
+        )
+        rt_a = await plugin.prepare_runtime_config(cfg_valid, model_config=None)
+        voice_a = str(rt_a["voice_name"])
+
+        # Slicing the file keeps the header (frame count) intact but shortens the data
+        # chunk: Python's WAV reader hands back a short buffer instead of raising.
+        truncated_url = _to_data_url(_make_wav_bytes(500)[:-trunc_bytes])
+        cfg_truncated = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": truncated_url, "ref_text": "truncated clip"},
+        )
+        with pytest.raises(DuplexRuntimeConfigError) as exc_trunc:
+            plugin.runtime_config_for_update(cfg_truncated, rt_a)
+        assert exc_trunc.value.code == "invalid_ref_audio"
+
+        # The rejected session.update keeps the previously accepted reference/voice.
+        assert rt_a["voice_name"] == voice_a
+        assert rt_a["ref_text"] == "Hello, I am voice A."
+        assert rt_a["_fish_ref_audio"][0] == voice_a
+        assert voice_a not in fish_sip._ref_audio_registry  # nothing registered for the rejected clip
+
+        # A rejected open reports the same contract instead of a raw ValueError.
+        with pytest.raises(DuplexRuntimeConfigError) as exc_open:
+            await plugin.prepare_runtime_config(cfg_truncated, model_config=None)
+        assert exc_open.value.code == "invalid_ref_audio"
+
+        # The untruncated fixture with identical content still parses and switches the voice.
+        cfg_full = DuplexSessionConfig(
+            model="fishaudio/realtime1-mini-thinker",
+            extra_body={"ref_audio": _to_data_url(_make_wav_bytes(500)), "ref_text": "Hello, I am voice B."},
+        )
+        rt_b = plugin.runtime_config_for_update(cfg_full, rt_a)
+        assert str(rt_b["voice_name"]) != voice_a
+        assert rt_b["ref_text"] == "Hello, I am voice B."
+        assert rt_b["_fish_ref_audio"][2] == 44100
+        assert len(rt_b["_fish_ref_audio"][1]) == 4410 * 4  # full float32 PCM payload
+    finally:
+        fish_sip._ref_audio_registry.clear()
+        fish_sip._ref_audio_owners.clear()
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_ref_replacement_requires_transcript_but_preserves_echoes():
+    """Replacing the effective reference clip requires a fresh nonblank transcript in the
+    same session.update; same-clip echoes and unrelated updates keep the current voice."""
+    import base64 as std_base64
+    import io as std_io
+    import wave as std_wave
+
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    def _make_wav_data_url(fill_value: int) -> str:
+        buf = std_io.BytesIO()
+        with std_wave.open(buf, "wb") as wav_out:
+            wav_out.setnchannels(1)
+            wav_out.setsampwidth(2)
+            wav_out.setframerate(44100)
+            wav_out.writeframes(np.full(4410, fill_value, dtype=np.int16).tobytes())
+        return "data:audio/wav;base64," + std_base64.b64encode(buf.getvalue()).decode("ascii")
+
+    ref_url_a = _make_wav_data_url(100)
+    ref_url_b = _make_wav_data_url(500)
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        extra_body={"ref_audio": ref_url_a, "ref_text": "good morning"},
+    )
+    rt_a = await plugin.prepare_runtime_config(cfg, model_config=None)
+    voice_a = str(rt_a["voice_name"])
+
+    # Replacing the clip without a transcript is rejected; the accepted voice/config stays.
+    cfg.apply_realtime_update({"extra_body": {"ref_audio": ref_url_b}}, session_id="ref-fresh")
+    with pytest.raises(DuplexRuntimeConfigError) as exc_no_text:
+        plugin.runtime_config_for_update(cfg, rt_a)
+    assert exc_no_text.value.code == "invalid_ref_audio"
+    assert rt_a["voice_name"] == voice_a
+    assert rt_a["ref_text"] == "good morning"
+
+    # A replacement that carries its own transcript in the same update succeeds.
+    cfg.apply_realtime_update(
+        {"extra_body": {"ref_audio": ref_url_b, "ref_text": "good night"}}, session_id="ref-fresh"
+    )
+    rt_b = plugin.runtime_config_for_update(cfg, rt_a)
+    assert str(rt_b["voice_name"]) != voice_a
+    assert rt_b["ref_text"] == "good night"
+
+    # After an explicit clear the stale transcript survives in the merged extra_body;
+    # setting a clip again still requires its transcript in the same update.
+    cfg.apply_realtime_update({"extra_body": {"ref_audio": None}}, session_id="ref-fresh")
+    rt_cleared = plugin.runtime_config_for_update(cfg, rt_b)
+    assert "voice_name" not in rt_cleared
+    cfg.apply_realtime_update({"extra_body": {"ref_audio": ref_url_b}}, session_id="ref-fresh")
+    with pytest.raises(DuplexRuntimeConfigError) as exc_after_clear:
+        plugin.runtime_config_for_update(cfg, rt_cleared)
+    assert exc_after_clear.value.code == "invalid_ref_audio"
+
+    # Setting the clip after the clear succeeds once the update carries the transcript.
+    cfg.apply_realtime_update(
+        {"extra_body": {"ref_audio": ref_url_b, "ref_text": "good evening"}}, session_id="ref-fresh"
+    )
+    rt_evening = plugin.runtime_config_for_update(cfg, rt_cleared)
+    assert str(rt_evening["voice_name"]) != voice_a
+    assert rt_evening["ref_text"] == "good evening"
+
+    # Re-sending the current clip without a transcript is a safe echo: same voice, same words.
+    cfg.apply_realtime_update({"extra_body": {"ref_audio": ref_url_b}}, session_id="ref-fresh")
+    rt_echo = plugin.runtime_config_for_update(cfg, rt_evening)
+    assert rt_echo["voice_name"] == rt_evening["voice_name"]
+    assert rt_echo["ref_text"] == "good evening"
+
+    # An unrelated update leaves the effective reference untouched.
+    cfg.apply_realtime_update({"temperature": 0.5}, session_id="ref-fresh")
+    rt_unrelated = plugin.runtime_config_for_update(cfg, rt_echo)
+    assert rt_unrelated["voice_name"] == rt_echo["voice_name"]
+    assert rt_unrelated["ref_text"] == "good evening"
+
+    # A session opened through the typed top-level field keeps the same echo behavior:
+    # re-sending that clip via extra_body without a transcript changes nothing.
+    top_cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        ref_audio=ref_url_a,
+        extra_body={"ref_text": "good morning"},
+    )
+    rt_top = await plugin.prepare_runtime_config(top_cfg, model_config=None)
+    assert rt_top["voice_name"] == voice_a
+    top_cfg.apply_realtime_update({"extra_body": {"ref_audio": ref_url_a}}, session_id="ref-top")
+    rt_top_echo = plugin.runtime_config_for_update(top_cfg, rt_top)
+    assert rt_top_echo["voice_name"] == voice_a
+    assert rt_top_echo["ref_text"] == "good morning"
+
+
+@pytest.mark.asyncio
+async def test_fish_realtime_ref_audio_session_runner_lifecycle():
+    """Real DuplexSessionManager/Runner path: ref_audio open -> append registration -> update
+    replace + atomic invalid rejection -> clear -> close releases ownership."""
+    import asyncio
+    import base64 as std_base64
+    import io as std_io
+    import wave as std_wave
+
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+    from vllm_omni.engine.duplex import commands
+    from vllm_omni.engine.duplex.config import DuplexOverlapPolicy, DuplexSessionConfig
+    from vllm_omni.engine.duplex.contracts import (
+        DuplexStagePort,
+        DuplexStageRequestContext,
+        DuplexStageSubmission,
+        DuplexStageSubmissionResult,
+    )
+    from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+    from vllm_omni.engine.duplex.messages import (
+        CloseDuplexSessionMessage,
+        DuplexControlResultMessage,
+        DuplexSessionCommandMessage,
+        OpenDuplexSessionMessage,
+    )
+    from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.model_executor.stage_input_processors import fish_realtime as fish_sip
+
+    def _make_wav_data_url(fill_value: int) -> str:
+        buf = std_io.BytesIO()
+        with std_wave.open(buf, "wb") as wav_out:
+            wav_out.setnchannels(1)
+            wav_out.setsampwidth(2)
+            wav_out.setframerate(44100)
+            wav_out.writeframes(np.full(4410, fill_value, dtype=np.int16).tobytes())
+        return "data:audio/wav;base64," + std_base64.b64encode(buf.getvalue()).decode("ascii")
+
+    class _FakePort(DuplexStagePort):
+        def __init__(self) -> None:
+            self.submissions: list[DuplexStageSubmission] = []
+
+        @property
+        def stage_count(self) -> int:
+            return 4
+
+        def turn_controller_stage_id(self) -> int:
+            return 1
+
+        def sampling_defaults(self) -> tuple[object, ...]:
+            return tuple(SamplingParams(max_tokens=8) for _ in range(4))
+
+        def ensure_request(self, context: DuplexStageRequestContext) -> None:
+            del context
+
+        async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
+            self.submissions.append(submission)
+            return DuplexStageSubmissionResult(
+                request_id=submission.context.request_id,
+                stage_id=submission.context.stage_id,
+                replica_id=0,
+            )
+
+        async def submit_turn_controller(
+            self,
+            context: DuplexStageRequestContext,
+            prompt: object,
+            *,
+            already_submitted: bool = False,
+        ) -> DuplexStageSubmissionResult:
+            del prompt, already_submitted
+            return DuplexStageSubmissionResult(
+                request_id=context.request_id,
+                stage_id=context.stage_id,
+                replica_id=0,
+            )
+
+        async def close_turn_controller(self, request_id: str, *, abort: bool = True) -> None:
+            del request_id, abort
+
+        async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None:
+            del request_ids, abort
+
+        async def abort_requests(self, request_ids: list[str]) -> None:
+            del request_ids
+
+    plugin = FishRealtimeDuplexPlugin(lambda audio, sr, fmt, speed: "PCM16_B64")
+    port = _FakePort()
+    output_q: asyncio.Queue[object] = asyncio.Queue()
+    result_q: asyncio.Queue[object] = asyncio.Queue()
+    limits = DuplexSessionRuntimeConfig()
+    out_buf = DuplexOutputBuffer(
+        max_bytes=limits.max_pending_output_bytes_per_session,
+        max_events=limits.max_pending_output_events_per_session,
+    )
+    manager = DuplexSessionManager(
+        plugin=plugin,
+        stage_port=port,
+        output_sink=output_q,
+        result_sink=result_q,
+        runtime_config=limits,
+        model_config=None,
+    )
+    session_id = "fish-ref-runner-e2e"
+    ref_url_a = _make_wav_data_url(100)
+    ref_url_b = _make_wav_data_url(500)
+    cfg = DuplexSessionConfig(
+        model="fishaudio/realtime1-mini-thinker",
+        modalities=["text", "audio"],
+        overlap_policy=DuplexOverlapPolicy.TURN_CONTROLLER.value,
+        extra_body={"auto_response": True, "ref_audio": ref_url_a, "ref_text": "Hello, I am voice A."},
+    )
+
+    async def _drain_events() -> list[object]:
+        events: list[object] = []
+        while out_buf.pending_events:
+            ev = await out_buf.get()
+            if ev is not None:
+                events.append(ev)
+        return events
+
+    try:
+        # 1. Open through the real manager: runtime config carries the derived voice keys.
+        await manager.handle(
+            OpenDuplexSessionMessage(
+                control_id="open-ref-1",
+                session_id=session_id,
+                session_config=cfg,
+                output_buffer=out_buf,
+            )
+        )
+        res = await asyncio.wait_for(result_q.get(), timeout=2.0)
+        assert isinstance(res, DuplexControlResultMessage) and res.ok, res
+        runner = manager.runners[session_id]
+        voice_a = str(runner.session.runtime_config["voice_name"])
+        assert voice_a.startswith("fish_ref_")
+        assert fish_sip.is_session_ref_audio_registered(session_id, voice_a) is False
+
+        # 2. A real runner append (model-channel path) runs plan_append, which registers the
+        #    reference under the live session and stamps lightweight voice metadata.
+        plugin._fish_data_plane.bind_session_state(session_id, runner.model_state)
+        append_cmd = commands.AppendAudio(
+            event_id="evt-ref-append",
+            audio=np.ones(16000, dtype=np.float32).tobytes(),
+            sample_rate_hz=16000,
+            format="pcm_f32le",
+        )
+        prefill_task = await runner._start_append(append_cmd.payload(), final=False)
+        assert await prefill_task
+        prefill_sub = port.submissions[-1]
+        addl = prefill_sub.prompt["additional_information"]
+        assert addl["voice_name"] == voice_a
+        assert addl["ref_text"] == "Hello, I am voice A."
+        assert "ref_audio_wav" not in addl
+        assert fish_sip.is_session_ref_audio_registered(session_id, voice_a) is True
+        await _drain_events()
+
+        # 2.5 Replacing the clip without a transcript is rejected through the real update
+        #     path: the stale merged ref_text must not silently pair with the new clip.
+        manager.dispatch(
+            DuplexSessionCommandMessage(
+                session_id=session_id,
+                command=commands.UpdateSession(
+                    event_id="evt-ref-notext",
+                    patch={"extra_body": {"ref_audio": ref_url_b}},
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+        notext_events = await _drain_events()
+        notext_errors = [ev for ev in notext_events if getattr(ev, "type", "") == "error"]
+        assert notext_errors, notext_events
+        assert any(getattr(ev, "code", "") == "invalid_ref_audio" for ev in notext_errors)
+        assert runner.session.runtime_config["voice_name"] == voice_a
+        assert runner.session.runtime_config["ref_text"] == "Hello, I am voice A."
+
+        # 3. Real session.update replacing the reference adopts the new voice atomically.
+        manager.dispatch(
+            DuplexSessionCommandMessage(
+                session_id=session_id,
+                command=commands.UpdateSession(
+                    event_id="evt-ref-update",
+                    patch={"extra_body": {"ref_audio": ref_url_b, "ref_text": "Hello, I am voice B."}},
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+        updated_events = await _drain_events()
+        assert any(getattr(ev, "type", "") == "session.updated" for ev in updated_events), updated_events
+        voice_b = str(runner.session.runtime_config["voice_name"])
+        assert voice_b != voice_a
+        assert runner.session.runtime_config["ref_text"] == "Hello, I am voice B."
+        # The next real append registers voice_b and moves voice_a to the drain tail: it
+        # stays resolvable for in-flight work while the live session speaks voice_b.
+        switch_task = await runner._start_append(append_cmd.payload(), final=False)
+        assert await switch_task
+        switch_addl = port.submissions[-1].prompt["additional_information"]
+        assert switch_addl["voice_name"] == voice_b
+        assert fish_sip.is_session_ref_audio_registered(session_id, voice_b) is True
+        assert voice_a in fish_sip._ref_audio_registry
+        await _drain_events()
+
+        # 4. A malformed replacement is rejected through the real control path: the session
+        #    emits an error event and keeps the accepted voice_b untouched.
+        manager.dispatch(
+            DuplexSessionCommandMessage(
+                session_id=session_id,
+                command=commands.UpdateSession(
+                    event_id="evt-ref-bad",
+                    patch={"extra_body": {"ref_audio": "not-valid-base64!!!", "ref_text": "ignored"}},
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+        bad_events = await _drain_events()
+        error_events = [ev for ev in bad_events if getattr(ev, "type", "") == "error"]
+        assert error_events, bad_events
+        assert any(getattr(ev, "code", "") == "invalid_ref_audio" for ev in error_events)
+        assert runner.session.runtime_config["voice_name"] == voice_b
+
+        # 5. An explicit clear through the real update path drops the derived fields, and the
+        #    next real append releases the session's ownership (bounded drain tail keeps it).
+        manager.dispatch(
+            DuplexSessionCommandMessage(
+                session_id=session_id,
+                command=commands.UpdateSession(
+                    event_id="evt-ref-clear",
+                    patch={"extra_body": {"ref_audio": None}},
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+        await _drain_events()
+        assert "voice_name" not in runner.session.runtime_config
+        assert "_fish_ref_audio" not in runner.session.runtime_config
+        clear_task = await runner._start_append(append_cmd.payload(), final=False)
+        assert await clear_task
+        cleared_addl = port.submissions[-1].prompt["additional_information"]
+        assert "voice_name" not in cleared_addl
+        assert fish_sip.is_session_ref_audio_registered(session_id, voice_b) is False
+        assert voice_b in fish_sip._ref_audio_registry
+
+        # 5.5 Setting a clip after the clear still requires its transcript in the same
+        #     update: the pre-clear ref_text is stale and must not be reused either.
+        manager.dispatch(
+            DuplexSessionCommandMessage(
+                session_id=session_id,
+                command=commands.UpdateSession(
+                    event_id="evt-ref-notext-after-clear",
+                    patch={"extra_body": {"ref_audio": ref_url_b}},
+                ),
+            )
+        )
+        await asyncio.sleep(0.1)
+        after_clear_events = await _drain_events()
+        after_clear_errors = [ev for ev in after_clear_events if getattr(ev, "type", "") == "error"]
+        assert after_clear_errors, after_clear_events
+        assert any(getattr(ev, "code", "") == "invalid_ref_audio" for ev in after_clear_errors)
+        assert "voice_name" not in runner.session.runtime_config
+        assert "_fish_ref_audio" not in runner.session.runtime_config
+
+        # 6. Close through the real manager: the session's reference ownership is released.
+        await manager.handle(CloseDuplexSessionMessage(control_id="close-ref-1", session_id=session_id))
+        await asyncio.sleep(0.05)
+        assert session_id not in plugin._fish_data_plane._session_states
+        assert fish_sip.is_session_ref_audio_registered(session_id, voice_a) is False
+        assert voice_b not in fish_sip._ref_audio_owners
+    finally:
+        fish_sip._ref_audio_registry.clear()
+        fish_sip._ref_audio_owners.clear()
+        await manager.shutdown()
