@@ -28,6 +28,28 @@ from vllm_omni.model_executor.models.model_local_kv import (
 logger = init_logger(__name__)
 
 
+def _is_stream_capturing(device: torch.device | None = None) -> bool:
+    dev_type = device.type if device is not None else None
+    if dev_type == "npu" or (dev_type is None and hasattr(torch, "npu") and torch.npu.is_available()):
+        return bool(torch.npu.is_current_stream_capturing())
+    if torch.cuda.is_available():
+        return bool(torch.cuda.is_current_stream_capturing())
+    return False
+
+
+def _new_graph(device: torch.device):
+    if device.type == "npu":
+        return torch.npu.NPUGraph()
+    return CUDAGraph()
+
+
+def _graph_capture_ctx(device: torch.device, graph, stream=None, npu_pool=None):
+    if device.type == "npu":
+        pool = npu_pool if npu_pool is not None else torch.npu.graph_pool_handle()
+        return torch.npu.graph(graph, stream=stream, pool=pool)
+    return torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool())
+
+
 class CUDAGraphDecoderWrapper:
     """
     CUDA Graph wrapper for Qwen3TTSTokenizerV2Decoder.
@@ -76,7 +98,13 @@ class CUDAGraphDecoderWrapper:
         self.stateless_states: dict[tuple[int, int], dict] = {}
 
         self._device = None
-        self.prefix_length = int(getattr(self.decoder.config, "sliding_window", 0) or 0)
+        self._capture_stream = None
+        self._npu_graph_pool = None
+        self.prefix_length = (
+            self.decoder._effective_sliding_window()
+            if hasattr(self.decoder, "_effective_sliding_window")
+            else int(getattr(self.decoder.config, "sliding_window", 0) or 0)
+        )
         self.codec_chunk_frames = int(codec_chunk_frames)
         self.codec_chunk_ramp = [int(size) for size in codec_chunk_ramp or ()]
         self.initial_chunk_frames = self.codec_chunk_ramp[0] if self.codec_chunk_ramp else int(initial_chunk_frames)
@@ -156,7 +184,7 @@ class CUDAGraphDecoderWrapper:
         if (
             not getattr(self, "_stats_enabled", False)
             or getattr(self, "_suppress_stats", False)
-            or torch.cuda.is_current_stream_capturing()
+            or _is_stream_capturing(self._device)
         ):
             return
         self._stats_total_requests += request_count
@@ -168,7 +196,7 @@ class CUDAGraphDecoderWrapper:
         if (
             not getattr(self, "_stats_enabled", False)
             or getattr(self, "_suppress_stats", False)
-            or torch.cuda.is_current_stream_capturing()
+            or _is_stream_capturing(self._device)
         ):
             return
         self._stats_total_requests += request_count
@@ -227,7 +255,8 @@ class CUDAGraphDecoderWrapper:
 
         # Physical, not logical: the sliding window truncates on every write,
         # so a stream of thousands of frames never occupies more than this.
-        physical = self.prefix_length - 1
+        sliding_window = int(getattr(self.decoder.config, "sliding_window", 0) or 0)
+        physical = self.prefix_length - 1 if self.prefix_length == sliding_window else self.prefix_length
         retained = [
             *self._retained_kv_caches(self.combined_states),
             *self._retained_kv_caches(self.icl_prefix_states),
@@ -306,7 +335,7 @@ class CUDAGraphDecoderWrapper:
             dtype=model_dtype,
         )
         dummy_kv = DynamicCache(config=config)
-        assert self.prefix_length == config.sliding_window
+        assert 0 < self.prefix_length <= config.sliding_window
         head_dim = getattr(
             config,
             "head_dim",
@@ -320,7 +349,9 @@ class CUDAGraphDecoderWrapper:
         for layer_idx in range(config.num_hidden_layers):
             dummy_kv.update(prefix_keys, prefix_values, layer_idx)
 
-        expected_kv_length = self.prefix_length - 1
+        expected_kv_length = (
+            self.prefix_length - 1 if self.prefix_length == config.sliding_window else self.prefix_length
+        )
         if dummy_kv.get_seq_length() != self.prefix_length or any(
             layer.keys.shape[-2] != expected_kv_length for layer in dummy_kv.layers
         ):
@@ -376,10 +407,13 @@ class CUDAGraphDecoderWrapper:
         device: torch.device,
         dtype: torch.dtype = torch.long,
     ):
-        if device.type != "cuda" or not self.enabled or self._warmed_up:
+        if device.type not in ("cuda", "npu") or not self.enabled or self._warmed_up:
             return
 
         self._device = device
+        if device.type == "npu":
+            self._capture_stream = torch.npu.Stream(device=device)
+            self._npu_graph_pool = torch.npu.graph_pool_handle()
         self.decoder.eval()
 
         self.capture_batch_sizes = [bs for bs in self.capture_batch_sizes if bs > 0]
@@ -501,10 +535,12 @@ class CUDAGraphDecoderWrapper:
             _ = self.decoder._forward_exact(static_input)
         torch.accelerator.synchronize(device)
 
-        graph = CUDAGraph()
+        graph = _new_graph(device)
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with _graph_capture_ctx(device, graph, stream=self._capture_stream, npu_pool=self._npu_graph_pool):
                 static_output = self.decoder._forward_exact(static_input)
+        if device.type == "npu":
+            torch.npu.current_stream(device).wait_stream(self._capture_stream)
 
         self.stateless_states[key] = {
             "graph": graph,
@@ -580,9 +616,9 @@ class CUDAGraphDecoderWrapper:
             )
         torch.accelerator.synchronize(device)
 
-        graph = CUDAGraph()
+        graph = _new_graph(device)
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with _graph_capture_ctx(device, graph, stream=self._capture_stream, npu_pool=self._npu_graph_pool):
                 outputs = self._run_combined_suffix(
                     mode,
                     static_codes,
@@ -592,6 +628,8 @@ class CUDAGraphDecoderWrapper:
                     target_frames,
                     static_mask,
                 )
+        if device.type == "npu":
+            torch.npu.current_stream(device).wait_stream(self._capture_stream)
 
         self.combined_states[key] = {
             "graph": graph,
@@ -632,9 +670,9 @@ class CUDAGraphDecoderWrapper:
         prefix_attention_mask = torch.ones(batch_size, self.prefix_length, dtype=torch.bool, device=device)
         suffix_attention_mask = torch.ones(batch_size, size, dtype=torch.bool, device=device)
 
-        graph = CUDAGraph()
+        graph = _new_graph(device)
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with _graph_capture_ctx(device, graph, stream=self._capture_stream, npu_pool=self._npu_graph_pool):
                 static_output = self.decoder._decode_icl_first_chunk(
                     static_input,
                     caches,
@@ -644,6 +682,8 @@ class CUDAGraphDecoderWrapper:
                     prefix_attention_mask=prefix_attention_mask,
                     suffix_attention_mask=suffix_attention_mask,
                 )
+        if device.type == "npu":
+            torch.npu.current_stream(device).wait_stream(self._capture_stream)
 
         self.icl_prefix_states[batch_size] = {
             "graph": graph,
@@ -692,10 +732,12 @@ class CUDAGraphDecoderWrapper:
             device=device,
         )
         caches: dict = {"past_key_values": prefix_cache}
-        graph = CUDAGraph()
+        graph = _new_graph(device)
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with _graph_capture_ctx(device, graph, stream=self._capture_stream, npu_pool=self._npu_graph_pool):
                 static_output = first_chunk(static_input, caches)
+        if device.type == "npu":
+            torch.npu.current_stream(device).wait_stream(self._capture_stream)
 
         states = self.xvec_prefix_state_only_states if state_only else self.xvec_prefix_states
         states[batch_size] = {
@@ -771,7 +813,7 @@ class CUDAGraphDecoderWrapper:
         request_caches: list[dict],
     ) -> list[torch.Tensor] | None:
         available = set(self.icl_prefix_states)
-        if torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(self._device):
             self._record_graph_fallback("icl_prefix:capture", len(codes_list))
             return None
         if not available:
@@ -854,7 +896,7 @@ class CUDAGraphDecoderWrapper:
         if not available:
             self._record_graph_fallback("xvec_prefix:no_graph", len(codes_list))
             return None
-        if torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(self._device):
             self._record_graph_fallback("xvec_prefix:capture", len(codes_list))
             return None
         if any(int(codes.shape[-1]) != self.initial_chunk_frames for codes in codes_list):
@@ -918,7 +960,7 @@ class CUDAGraphDecoderWrapper:
             for graph_mode, batch, target in self.combined_states
             if graph_mode == mode and target == target_frames
         }
-        if torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(self._device):
             self._record_graph_fallback(f"suffix_{target_frames}:capture", len(codes_list))
             return None
         if not available:
@@ -1002,7 +1044,7 @@ class CUDAGraphDecoderWrapper:
         codes_list: list[torch.Tensor],
         request_caches: list[dict],
     ) -> list[torch.Tensor]:
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        if _is_stream_capturing(self._device):
             return [self.decoder._forward_exact(codes) for codes in codes_list]
         previous_suppression = getattr(self, "_suppress_stats", False)
         self._suppress_stats = previous_suppression or (
@@ -1152,7 +1194,7 @@ class CUDAGraphDecoderWrapper:
     def _decode_stateless(self, codes: torch.Tensor, *, clone_graph_output: bool) -> torch.Tensor:
         if self.async_chunk:
             raise RuntimeError("Stateless decode is unavailable when async_chunk=True")
-        if not self.enabled or not self._warmed_up or torch.cuda.is_current_stream_capturing():
+        if not self.enabled or not self._warmed_up or _is_stream_capturing(self._device):
             return self.decoder._forward_exact(codes)
 
         batch_size = int(codes.shape[0])
@@ -1234,6 +1276,6 @@ class CUDAGraphDecoderWrapper:
         if not wavs:
             return self.decoder._forward_exact(codes)
         output = torch.cat(wavs, dim=-1)
-        if output.is_cuda and not torch.cuda.is_current_stream_capturing():
-            torch.cuda.current_stream(output.device).synchronize()
+        if output.device.type in ("cuda", "npu") and not _is_stream_capturing(output.device):
+            torch.accelerator.current_stream(output.device).synchronize()
         return output
