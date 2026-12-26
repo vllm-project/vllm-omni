@@ -345,6 +345,9 @@ def build_duplex_data_plane_prompt(
     turn_seq: int,
     payload: object,
     final: bool,
+    vision_tokens: int | None = None,
+    extra_tokens: int = 0,
+    force_listen: bool | None = None,
 ) -> dict[str, object]:
     # Computed once: with a known tile this decodes the stacked pair's first frame.
     # The buffer marks the first payload that actually carries PCM. A VISION
@@ -354,7 +357,8 @@ def build_duplex_data_plane_prompt(
     first_audio_window = isinstance(payload, dict) and payload.get("first_audio_window") is True
     if first_audio_window:
         payload = {key: value for key, value in payload.items() if key != "first_audio_window"}
-    vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
+    if vision_tokens is None:
+        vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
     token_budget = _duplex_audio_token_budget(payload) + vision_tokens
     if isinstance(payload, dict) and payload.get("type") == "text":
         if payload.get(INTERRUPTION_KEY) is True:
@@ -397,13 +401,10 @@ def build_duplex_data_plane_prompt(
         token_id = 0 if raw_token_id is None else max(0, int(raw_token_id))
     except (TypeError, ValueError):
         token_id = 0
-    force_listen_count = _duplex_force_listen_count(extra_body)
-    if (
-        force_listen_count > 0
-        and turn_seq <= force_listen_count
-        and isinstance(payload, dict)
-        and payload.get("force_listen") is not True
-    ):
+    if force_listen is None:
+        force_listen_count = _duplex_force_listen_count(extra_body)
+        force_listen = force_listen_count > 0 and turn_seq <= force_listen_count
+    if force_listen and isinstance(payload, dict) and payload.get("force_listen") is not True:
         payload = {**payload, "force_listen": True}
     raw_listen_scale = runtime_config.get("duplex_listen_prob_scale")
     try:
@@ -433,7 +434,7 @@ def build_duplex_data_plane_prompt(
         turn_seq=turn_seq,
         payload=payload,
         final=final,
-        prompt_token_ids=[token_id] * token_budget,
+        prompt_token_ids=[token_id] * (token_budget + extra_tokens),
         model_fields=fields,
     )
 
