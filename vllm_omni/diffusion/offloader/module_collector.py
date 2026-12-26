@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from operator import attrgetter
 
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
+from vllm_omni.diffusion.models.interface import (
+    FALLBACK_DIT_ATTRS,
+    FALLBACK_ENCODER_ATTRS,
+    FALLBACK_VAE_ATTRS,
+    SupportsComponentDiscovery,
+)
 
 logger = init_logger(__name__)
 
@@ -65,35 +71,10 @@ class ModuleDiscovery:
     scanning well-known attribute names.
     """
 
-    # Fallback attribute names for pipelines that do not implement
-    # SupportsComponentDiscovery.
-    _FALLBACK_DIT_ATTRS = [
-        "transformer",
-        "transformer_2",
-        "dit",
-        "sr_dit",
-        "language_model",
-        "transformer_blocks",
-        "model",
-    ]
-    _FALLBACK_ENCODER_ATTRS = [
-        "text_encoder",
-        "text_encoder_2",
-        "text_encoder_3",
-        "image_encoder",
-        "vision_encoder",
-        "mllm",
-    ]
-    _FALLBACK_VAE_ATTRS = [
-        "vae",
-        "audio_vae",
-        "sound_tokenizer",
-    ]
-
     @staticmethod
     def _collect_modules(
         pipeline: nn.Module,
-        attr_names: list[str],
+        attr_names: Sequence[str],
         *,
         warn_missing: bool = False,
     ) -> tuple[list[nn.Module], list[str]]:
@@ -142,14 +123,14 @@ class ModuleDiscovery:
         """
         declared = isinstance(pipeline, SupportsComponentDiscovery)
         if declared:
-            dit_attrs = pipeline._dit_modules
-            enc_attrs = pipeline._encoder_modules
-            vae_attrs = pipeline._vae_modules
+            dit_attrs: Sequence[str] = pipeline._dit_modules
+            enc_attrs: Sequence[str] = pipeline._encoder_modules
+            vae_attrs: Sequence[str] = pipeline._vae_modules
             res_attrs = pipeline._resident_modules
         else:
-            dit_attrs = ModuleDiscovery._FALLBACK_DIT_ATTRS
-            enc_attrs = ModuleDiscovery._FALLBACK_ENCODER_ATTRS
-            vae_attrs = ModuleDiscovery._FALLBACK_VAE_ATTRS
+            dit_attrs = FALLBACK_DIT_ATTRS
+            enc_attrs = FALLBACK_ENCODER_ATTRS
+            vae_attrs = FALLBACK_VAE_ATTRS
             res_attrs = []
 
         dit_modules, dit_names = ModuleDiscovery._collect_modules(pipeline, dit_attrs, warn_missing=declared)

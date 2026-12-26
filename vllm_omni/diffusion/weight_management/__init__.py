@@ -10,12 +10,14 @@ weight backend selector (01-2), the offload execution facts (01-3), the replica-
 confirmation protocol (01-4), the startup driver (01-5) and the worker dispatch
 (01-6).
 
-This package root exports the backend and startup state enums and the error types, so
-importing it never pulls in a concrete Loader, host weight manager, Offloader or
-configuration implementation.
+This package root exports state, errors and the execution-device query without
+importing a concrete Loader, host weight manager, Offloader or configuration
+implementation. Device resolution is deferred until the query is called.
 """
 
 from __future__ import annotations
+
+import torch
 
 from vllm_omni.diffusion.weight_management.errors import (
     AllocationError,
@@ -60,4 +62,12 @@ __all__ = [
     "WeightBackend",
     "WeightManagementError",
     "WriteError",
+    "execution_device",
 ]
+
+
+def execution_device() -> torch.device:
+    """Return this rank's execution device independently of weight placeholders."""
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    return get_local_device()

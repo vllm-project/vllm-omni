@@ -33,6 +33,8 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankFingerprints,
     StartupContext,
     Topology,
+    storage_span,
+    valid_layout,
 )
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -409,3 +411,17 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result_path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "shape,stride,span",
+    [((), (), 1), ((0, 3), (3, 1), 0), ((2, 3), (5, 1), 8), ((5, 3), (0, 1), 3)],
+)
+def test_strided_storage_span(shape, stride, span):
+    assert valid_layout(shape, stride)
+    assert storage_span(shape, torch.float16, stride) == span * 2
+
+
+@pytest.mark.parametrize("shape,stride", [((1,), ()), ((-1,), (1,)), ((1,), (-1,))])
+def test_invalid_layout(shape, stride):
+    assert not valid_layout(shape, stride)
