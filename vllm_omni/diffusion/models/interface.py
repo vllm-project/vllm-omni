@@ -199,8 +199,14 @@ class SupportsSamplingStep(Protocol):
 
 
 def supports_step_execution(pipeline: object) -> bool:
-    """Return whether the pipeline implements either supported step protocol."""
+    """Return whether the pipeline implements either supported step protocol.
 
+    A pipeline that sets ``supports_step_execution = False`` opts out even when
+    it has the step methods (an inherited or stub implementation).
+    """
+
+    if not getattr(pipeline, "supports_step_execution", True):
+        return False
     return isinstance(pipeline, SupportsStepExecution) or (
         isinstance(pipeline, SupportsSamplingStep) and pipeline.denoise_step_updates_state
     )

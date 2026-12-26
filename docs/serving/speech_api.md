@@ -9,7 +9,7 @@ vLLM-Omni provides an OpenAI-compatible API for text-to-speech (TTS) generation.
 - **CosyVoice3** (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) -- 2-stage talker + flow-matching code2wav. Voice cloning via `ref_audio` + `ref_text` (no presets). Output: 24 kHz.
 - **Gepard-1.0** (`nineninesix/gepard-1.0`) -- single-stage native-AR TTS with a 22.05 kHz NanoCodec. Zero-shot default voice only.
 
-See the [Supported Models](#supported-models) section below for the full list, including OmniVoice, VoxCPM2, MOSS-TTS-Nano, and Breeze-TTS-2.
+See the [Supported Models](#supported-models) section below for the full list, including OmniVoice, Reverb-TTS, VoxCPM2, MOSS-TTS-Nano, and Breeze-TTS-2.
 
 !!! tip "Deployment recipes"
     TTS deployment recipes are published at
@@ -1239,6 +1239,23 @@ Voice cloning uses the supplied or automatically transcribed reference text and 
     }
 }
 ```
+
+### Reverb-TTS
+
+| Model | Description |
+| ------- | ------------- |
+| `software-mansion/Reverb-TTS` | A 297M-parameter OmniVoice, pruned and distilled so it needs no classifier-free guidance. Mono 24 kHz speech in German, English, Spanish, French, Italian, Polish and Portuguese, with 16 preset voices, uploaded voices, or voice cloning with `ref_audio` and optional `ref_text`. Model weights are CC BY-NC 4.0 (non-commercial use only). |
+
+Reverb-TTS reuses OmniVoice's reference preparation, Whisper transcription of a reference sent without `ref_text`, long-text chunking (`audio_chunk_duration`, `audio_chunk_threshold`) and output post-processing, described above. Differences in the request contract:
+
+- `voice` names a preset (listed by `GET /v1/audio/voices`) or an uploaded voice. A preset voice together with `ref_audio` returns 400.
+- `language` takes a code or an English name for `de`, `en`, `es`, `fr`, `it`, `pl` or `pt`, and defaults to the preset voice's language. Cloning from `ref_audio` or an uploaded voice requires it. Other values, including `Auto`, return 400.
+- `instructions` returns 400: there is no voice design.
+- `seed` must be an integer in `[0, 2**63)`.
+- `extra_params.num_inference_steps` sets the main sampler passes (default 8); two polish passes always follow.
+- The input text, and a cloned voice's reference transcript, are written out as words (numbers, dates, money, units) by Verbalis in the target language. This needs `pip install 'vllm-omni[reverb]'`. Without it, requests return 400 unless `extra_params.prepare_text` is `false` and the text is already written out.
+
+The default `reverb_tts.yaml` runs whole requests without step execution: requests that share a batch (up to `max_num_seqs: 8`) return when the longest has finished all its chunks. Streaming responses are not supported. See the [recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/software-mansion/Reverb-TTS-L4.md) for setup and known differences from the reference `reverb-tts` package.
 
 ### VoxCPM2
 

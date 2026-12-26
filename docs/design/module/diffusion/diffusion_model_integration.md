@@ -122,6 +122,13 @@ those collectives, or between two of them, is not published.
 Test registry selection, checkpoint loading, minimal inference, input and output
 contracts, and every declared optional capability.
 
+A pipeline that inherits or stubs the step methods but must run whole requests
+sets `supports_step_execution = False`. `interface.supports_step_execution`
+then reports it as request-only, so `streaming_output` keeps it in
+`REQUEST_BATCH` and `step_execution=True` fails at load. Reverb-TTS, which
+inherits OmniVoice's step methods, and `DiffusersAdapterPipeline`, whose step
+methods only reject step mode, rely on this.
+
 Qwen-Image-Edit-Plus initializes its Qwen2.5-VL encoder on CPU before sharding
 and moving it to the execution device. Its non-persistent FP32 RoPE frequency
 buffers must match Diffusers' CPU initialization: computing them on the
