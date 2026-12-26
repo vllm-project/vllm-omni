@@ -20,6 +20,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 
+from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
@@ -695,6 +696,7 @@ class MiniMaxH3MLP(nn.Module):
         quant_config: QuantizationConfig | None,
         *,
         prefix: str,
+        use_int8_swiglu: bool = False,
     ) -> None:
         super().__init__()
         self.fc1 = MergedColumnParallelLinear(
@@ -719,7 +721,19 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
+        self._int8_swiglu = False
+        if use_int8_swiglu:
+            from .ops.int8_swiglu import configure_int8_mlp
+
+            self._int8_swiglu = configure_int8_mlp(self)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_int8_swiglu", False):
+            from .ops.int8_swiglu import try_int8_mlp
+
+            output = try_int8_mlp(self, x)
+            if output is not None:
+                return output
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
@@ -929,6 +943,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             arch,
             quant_config,
             prefix=f"{prefix}.mlp",
+            use_int8_swiglu=current_omni_platform.is_npu() and envs.VLLM_OMNI_MINIMAX_H3_NPU_INT8_MLP,
         )
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,

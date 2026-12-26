@@ -9,7 +9,7 @@ on CUDA and NPU platforms.
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from torch.nn import Module
@@ -632,11 +632,28 @@ class Int8OnlineLinearMethod(LazyWeightMixin, Int8LinearMethod):
         layer._already_called_process_weights_after_loading = True
 
 
+class NPUInt8WeightLayout(Protocol):
+    """A packed online weight must also provide its ordinary (unfused) dispatch."""
+
+    def pack(self, weight: torch.Tensor) -> torch.Tensor: ...
+
+    def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor | None: ...
+
+
 class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
     """
     NPU Online version of Int8LinearMethod, loads the fp16/bf16 checkpoint
     and quantized the weights during loading.
     """
+
+    weight_layout: NPUInt8WeightLayout | None = None
+
+    def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        if self.weight_layout is not None:
+            result = self.weight_layout.apply(layer, x, bias)
+            if result is not None:
+                return result
+        return super().apply(layer, x, bias)
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         # NPUInt8LinearMethod's override is unreachable from here: LazyWeightMixin
@@ -671,6 +688,9 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
             weight_scale = weight_scale.flatten().to(torch.float32).contiguous()
         else:
             qweight = qweight.t().contiguous()
+
+        if self.weight_layout is not None:
+            qweight = self.weight_layout.pack(qweight)
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)

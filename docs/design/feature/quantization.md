@@ -169,6 +169,19 @@ completion tracking. The quantizer computes its scales from the fused policy. Th
 rejects pre-quantized checkpoints and never reconstructs quantized base weights.
 See the [LoRA guide](../../user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3).
 
+For MiniMax H3 on Ascend 910B, the optional
+[MindIE-SD H3 operator](https://gitcode.com/Ascend/MindIE-SD/pull/1291)
+can pass a dynamically quantized SwiGLU result and per-token scales
+directly to the down projection. Set `VLLM_OMNI_MINIMAX_H3_NPU_INT8_MLP=1`
+before model construction on all ranks. It defaults to off. This path
+requires the optional native library, online INT8, unsharded DiT MLPs
+and contiguous BF16 inference inputs with 4096 to 65536 local rows.
+The token refiner is excluded. Packing changes the in-memory gate/up
+layout, so reload from the original checkpoint when changing the flag.
+Unsupported input lengths use the unfused path, including unpacking if
+needed. FP16 staging introduces rounding; validate quality with your
+workload before enabling this experimental optimization.
+
 MiniMax H3's `additional_config.offline_quantization` overrides component weight
 sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4 or
 dynamic INT4/INT8 deliveries while keeping the original architecture (`dequantize`
