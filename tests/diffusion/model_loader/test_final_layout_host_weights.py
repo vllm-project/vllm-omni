@@ -360,11 +360,13 @@ def _reduced_flux2_klein(
     device: torch.device | str = "cpu",
 ) -> nn.Module:
     from vllm_omni.diffusion.models.flux2_klein import flux2_klein_transformer as flux2
+    from vllm_omni.diffusion.models.flux_common import flux2_layers
 
     monkeypatch.setattr(flux2, "ColumnParallelLinear", _FakeFluxLinear)
-    monkeypatch.setattr(flux2, "MergedColumnParallelLinear", _FakeFluxLinear)
     monkeypatch.setattr(flux2, "QKVParallelLinear", _FakeFluxLinear)
-    monkeypatch.setattr(flux2, "RowParallelLinear", _FakeFluxLinear)
+    for module in (flux2, flux2_layers):
+        monkeypatch.setattr(module, "MergedColumnParallelLinear", _FakeFluxLinear)
+        monkeypatch.setattr(module, "RowParallelLinear", _FakeFluxLinear)
     monkeypatch.setattr(flux2, "Attention", _FakeFluxAttention)
 
     transformer = flux2.Flux2Transformer2DModel(
@@ -1339,6 +1341,9 @@ def test_reduced_flux2_klein_declares_complete_final_layout_contract(
     assert any(name.startswith("transformer.single_transformer_blocks.0.") for name in target_names)
     assert "transformer.transformer_blocks.0.attn.to_qkv.weight" in target_names
     assert "transformer.transformer_blocks.0.attn.add_kv_proj.weight" in target_names
+    for stream in ("ff", "ff_context"):
+        assert f"transformer.transformer_blocks.0.{stream}.linear_in.weight" in target_names
+        assert f"transformer.transformer_blocks.0.{stream}.linear_out.weight" in target_names
     assert "transformer.single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight" in target_names
     assert "transformer.transformer_blocks.0.attn.attn.beta" in target_names
     assert "transformer.transformer_blocks.0.attn.attn.eps" in target_names
