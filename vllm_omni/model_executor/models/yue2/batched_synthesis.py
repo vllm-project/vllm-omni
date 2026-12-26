@@ -4,6 +4,7 @@
 
 import math
 import time
+import weakref
 from collections import defaultdict
 from itertools import zip_longest
 
@@ -95,6 +96,28 @@ class BatchedSynthesisQueue(_SynthesisQueue):
         self.cancelled = set()
         self.sizes = []
         self.ready = {}
+
+    @property
+    def model(self):
+        if self._model_ref is None:
+            return self._model_fallback
+        model = self._model_ref()
+        if model is None:
+            raise ReferenceError("Owning Yue2ForCausalLM has already been garbage-collected")
+        return model
+
+    @model.setter
+    def model(self, model) -> None:
+        if model is None:
+            self._model_ref = None
+            self._model_fallback = None
+            return
+        try:
+            self._model_ref = weakref.ref(model)
+            self._model_fallback = None
+        except TypeError:
+            self._model_ref = None
+            self._model_fallback = model
 
     def submit(self, state):
         codec = [token - CODEC_OFFSET for token in state.history]

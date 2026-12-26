@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """AR detachment keeps the native request alive until audio or cancellation."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 from transformers import PretrainedConfig
@@ -242,3 +245,78 @@ def test_semantic_transition_carries_client_seed_and_isolation_flag(mocker):
             assert "omni_user_seed" not in rebuilt.extra_args
         # The model-local seed is separate and untouched.
         assert rebuilt.extra_args["yue2_seed"] == 5
+
+
+def test_dropped_yue2_batched_model_frees_queue_and_graphs_without_gc(mocker) -> None:
+    """Dropping Yue2ForCausalLM with BatchedSynthesisQueue releases queue and CUDA graphs immediately."""
+    from vllm_omni.model_executor.models.yue2.batched_synthesis import BatchedSynthesisQueue
+
+    hf_config = PretrainedConfig(yue2_nar_batch_size=2, yue2_vae_batch_size=1, yue2_vae_tile_frames=1024)
+    config = mocker.Mock(
+        spec=VllmConfig,
+        parallel_config=mocker.Mock(spec=ParallelConfig, tensor_parallel_size=1, pipeline_parallel_size=1),
+        scheduler_config=mocker.Mock(spec=SchedulerConfig, async_scheduling=False),
+        model_config=mocker.Mock(spec=ModelConfig, use_v2_model_runner=True, hf_config=hf_config),
+        cache_config=mocker.Mock(spec=CacheConfig, enable_prefix_caching=False),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    mocker.patch("vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__", autospec=True, return_value=None)
+    model = Yue2ForCausalLM(vllm_config=config)
+    assert isinstance(model._synthesis, BatchedSynthesisQueue)
+
+    class _FakeGraph:
+        pass
+
+    model._sampler_graphs = {"k": _FakeGraph()}
+    model._synthesis.graph_pool._anchor = _FakeGraph()
+    model_ref = weakref.ref(model)
+    queue_ref = weakref.ref(model._synthesis)
+    sampler_graph_ref = weakref.ref(model._sampler_graphs["k"])
+    pool_graph_ref = weakref.ref(model._synthesis.graph_pool._anchor)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert model_ref() is None
+        assert queue_ref() is None
+        assert sampler_graph_ref() is None
+        assert pool_graph_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_batched_synthesis_queue_raises_reference_error_when_model_dropped(mocker) -> None:
+    """Holding BatchedSynthesisQueue alone must not keep the owning model alive, while None remains valid."""
+    from vllm_omni.model_executor.models.yue2.batched_synthesis import BatchedSynthesisQueue
+
+    assert BatchedSynthesisQueue(None, 2, 1, 1024).model is None
+
+    hf_config = PretrainedConfig(yue2_nar_batch_size=2, yue2_vae_batch_size=1, yue2_vae_tile_frames=1024)
+    config = mocker.Mock(
+        spec=VllmConfig,
+        parallel_config=mocker.Mock(spec=ParallelConfig, tensor_parallel_size=1, pipeline_parallel_size=1),
+        scheduler_config=mocker.Mock(spec=SchedulerConfig, async_scheduling=False),
+        model_config=mocker.Mock(spec=ModelConfig, use_v2_model_runner=True, hf_config=hf_config),
+        cache_config=mocker.Mock(spec=CacheConfig, enable_prefix_caching=False),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    mocker.patch("vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__", autospec=True, return_value=None)
+    model = Yue2ForCausalLM(vllm_config=config)
+    queue = model._synthesis
+
+    model_ref = weakref.ref(model)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert model_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    with pytest.raises(ReferenceError):
+        _ = queue.model
