@@ -40,7 +40,9 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Callable
 from fnmatch import fnmatch
+from glob import escape, iglob
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -56,8 +58,11 @@ SCRIPTS_DIR = ".buildkite/common/scripts"
 PYTHONPATH_EXPORT = f'export PYTHONPATH="{SCRIPTS_DIR}$${{PYTHONPATH:+:$$PYTHONPATH}}"'
 ARTIFACT_PATHS = ["timings/jobs/*.json"]
 _SHARD_SUFFIX = re.compile(r" · Shard(?: %N/%t| \d+/\d+)$")
-_SHELL_EXPAND_ARG = re.compile(r"^(?:--(?:num-shards|shard-id)=)?\${1,2}[A-Za-z_][A-Za-z0-9_]*$")
-_SHELL_PYTEST_PREFIX = re.compile(r"""^[ \t]*(?:timeout[ \t]+[^\r\n]*?[ \t]+)?(?:pytest|"pytest"|'pytest')(?=[ \t])""")
+_SHELL_PYTEST_PREFIX = re.compile(
+    r"""^[ \t]*(?:timeout[ \t]+[^\r\n]*?[ \t]+)?(?:pytest|"pytest"|'pytest')(?=\s|$)""", re.MULTILINE
+)
+_SHELL_QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.""")
+_NORECURSEDIRS = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]
 FILE_SHARD_ENV = "VLLM_OMNI_FILE_SHARD_LIST"
 FILE_SHARD_ROOT = Path("timings/file-shards")
 _VALUE_OPTIONS = {
@@ -65,12 +70,13 @@ _VALUE_OPTIONS = {
     "--run-level",
     "-k",
     "--deselect",
+    "--confcutdir",
+    "--rootdir",
+    "--dist",
     "-n",
     "--num-shards",
     "--shard-id",
     "-p",
-    "--override-ini",
-    "-o",
     "--tb",
     "-c",
 }
@@ -298,17 +304,28 @@ def apply_automatic_shard(
 
 def discover_test_files(command: str, root: Path) -> list[str]:
     """Test modules a plain pytest command would collect, excluding ``node::id`` selections."""
-    argv = _pytest_argv(command)
+    argv = _pytest_argv(command, root)
     if argv is None:
         return []
-    targets, ignored, ignore_globs = _collection_paths(argv)
+    targets, ignored, ignore_globs, norecursedirs = _collection_paths(argv)
     ignored_paths = {(root / name).resolve() for name in ignored}
     ignored_patterns = [os.path.abspath(root / pattern) for pattern in ignore_globs]
+    paths = {(root / target).resolve() for target in targets if "::" not in target}
+    explicit: set[Path] = set()
+    if "--keep-duplicates" in argv or "--keepduplicates" in argv:
+        explicit = paths | {parent for path in paths for parent in path.parents}
+
+    def is_ignored(path: Path, is_dir: bool) -> bool:
+        if path in explicit:
+            return False
+        if path in ignored_paths or any(fnmatch(str(path), pattern) for pattern in ignored_patterns):
+            return True
+        return is_dir and (path.name == "__pycache__" or any(_matches_directory(path, p) for p in norecursedirs))
+
     files: list[str] = []
-    for target in targets:
-        if "::" in target:
-            continue
-        files.extend(_files_for_target(target, root, ignored_paths, ignored_patterns))
+    for path in paths:
+        if paths.isdisjoint(path.parents):
+            files.extend(_files_for_target(path, root, is_ignored))
     return sorted(set(files))
 
 
@@ -734,37 +751,7 @@ def _instrument_commands(commands: list[Any], indexes: list[int]) -> list[Any]:
 def _inject_plugin(command: str) -> str:
     if PLUGIN_MODULE in command:
         return command
-    plain = _pytest_argv(command)
-    if plain is not None and command.lstrip().startswith(("pytest", "timeout")):
-        targets, _, _ = _collection_paths(plain)
-        if any(_has_path_glob(target.split("::", 1)[0]) for target in targets):
-            # Keep the original quoting so the shell can expand target globs.
-            rewritten, substitutions = _SHELL_PYTEST_PREFIX.subn(rf"\g<0> {PLUGIN_FLAG}", command, count=1)
-            if substitutions:
-                return rewritten
-        # Keep a single-line pytest / timeout pytest command as one argv list.
-        argv = shlex.split(command)
-        try:
-            pytest_at = next(i for i, arg in enumerate(argv) if arg == "pytest" or arg.endswith("/pytest"))
-        except StopIteration:
-            return command
-        argv.insert(pytest_at + 1, "-p")
-        argv.insert(pytest_at + 2, PLUGIN_MODULE)
-        return _shell_join(argv)
-
-    # Multi-line scripts: rewrite every bare pytest invocation.
-    lines = command.splitlines(keepends=True)
-    out: list[str] = []
-    for line in lines:
-        stripped = line.lstrip()
-        indent = line[: len(line) - len(stripped)]
-        if stripped.startswith("pytest ") and PLUGIN_MODULE not in stripped:
-            out.append(f"{indent}pytest {PLUGIN_FLAG} {stripped[len('pytest ') :]}")
-        elif stripped.startswith("timeout ") and " pytest " in stripped and PLUGIN_MODULE not in stripped:
-            out.append(line.replace(" pytest ", f" pytest {PLUGIN_FLAG} ", 1))
-        else:
-            out.append(line)
-    return "".join(out)
+    return _SHELL_PYTEST_PREFIX.sub(rf"\g<0> {PLUGIN_FLAG}", command)
 
 
 def _plan_weights(
@@ -833,29 +820,22 @@ def _file_shard_command(command: str, slug: str) -> str:
     )
 
 
-def _shell_join(argv: list[str]) -> str:
-    """Quote like a shell, but leave ``$BUILDKITE_*`` shard flags for expansion.
-
-    Buildkite turns ``$$`` into ``$`` before the shell runs. ``shlex.join``
-    would wrap those tokens in quotes, so the shell would pass the variable
-    name through as a literal shard index.
-    """
-    parts: list[str] = []
-    for arg in argv:
-        if _SHELL_EXPAND_ARG.fullmatch(arg):
-            parts.append(arg)
-        else:
-            parts.append(shlex.quote(arg))
-    return " ".join(parts)
-
-
-def _pytest_argv(command: str) -> list[str] | None:
+def _pytest_argv(command: str, root: Path | None = None) -> list[str] | None:
     try:
         argv = shlex.split(command)
     except ValueError:
         return None
     if not argv:
         return None
+    if root is not None and _has_path_glob(command):
+        patterns = shlex.split(_SHELL_QUOTED.sub(lambda m: escape(m[0]), command))
+        expanded: list[str] = []
+        for word, pattern in zip(argv, patterns, strict=True):
+            if not word.startswith("-") and "::" not in word and _has_path_glob(word):
+                expanded.extend(sorted(iglob(pattern, root_dir=root)) or [word])
+            else:
+                expanded.append(word)
+        argv = expanded
     if argv[0] == "timeout":
         try:
             return argv[argv.index("pytest") :]
@@ -866,41 +846,44 @@ def _pytest_argv(command: str) -> list[str] | None:
     return argv
 
 
-def _collection_paths(argv: list[str]) -> tuple[list[str], list[str], list[str]]:
+def _collection_paths(argv: list[str]) -> tuple[list[str], list[str], list[str], list[str]]:
     targets: list[str] = []
     exclusions: dict[str, list[str]] = {"--ignore": [], "--ignore-glob": []}
+    norecursedirs = _NORECURSEDIRS
     index = 1
     while index < len(argv):
         arg = argv[index]
         option, separator, value = arg.partition("=")
-        if option in exclusions:
+        if option in exclusions or option in ("-o", "--override-ini"):
             if not separator and index + 1 < len(argv):
                 index += 1
                 value = argv[index]
-            exclusions[option].append(value)
+            if option in exclusions:
+                exclusions[option].append(value)
+            elif value.startswith("norecursedirs="):
+                norecursedirs = shlex.split(value.partition("=")[2])
+        elif option == "-onorecursedirs":
+            norecursedirs = shlex.split(value)
         elif arg in _VALUE_OPTIONS:
             index += 2
             continue
         elif not arg.startswith("-"):
             targets.append(arg)
         index += 1
-    return targets, exclusions["--ignore"], exclusions["--ignore-glob"]
-
-
-def _is_ignored(path: Path, ignored: set[Path], patterns: list[str]) -> bool:
-    return path in ignored or any(fnmatch(str(path), pattern) for pattern in patterns)
+    return targets, exclusions["--ignore"], exclusions["--ignore-glob"], norecursedirs
 
 
 def _has_path_glob(path: str) -> bool:
     return any(char in path for char in "*?[")
 
 
-def _files_for_target(target: str, root: Path, ignored: set[Path], patterns: list[str]) -> list[str]:
-    # pytest applies collection exclusions below an explicit target, including shell-expanded paths.
-    if _has_path_glob(target):
-        matches = [path for path in root.glob(target) if path.is_file() and _is_test_module(path)]
-        return [_relative(path, root) for path in matches]
-    path = (root / target).resolve()
+def _matches_directory(path: Path, pattern: str) -> bool:
+    if "/" in pattern or os.sep in pattern:
+        return fnmatch(str(path), os.path.join("*", pattern))
+    return fnmatch(path.name, pattern)
+
+
+def _files_for_target(path: Path, root: Path, is_ignored: Callable[[Path, bool], bool]) -> list[str]:
     if path.is_file() and _is_test_module(path):
         return [_relative(path, root)]
     if not path.is_dir():
@@ -908,10 +891,10 @@ def _files_for_target(target: str, root: Path, ignored: set[Path], patterns: lis
     found: list[str] = []
     for folder, dirs, files in os.walk(path):
         directory = Path(folder)
-        dirs[:] = [name for name in dirs if not _is_ignored(directory / name, ignored, patterns)]
+        dirs[:] = [name for name in dirs if not is_ignored(directory / name, True)]
         for name in files:
             file = directory / name
-            if fnmatch(name, "*.py") and _is_test_module(file) and not _is_ignored(file, ignored, patterns):
+            if fnmatch(name, "*.py") and _is_test_module(file) and not is_ignored(file, False):
                 found.append(_relative(file, root))
     return found
 
