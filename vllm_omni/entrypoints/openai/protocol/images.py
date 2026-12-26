@@ -119,6 +119,13 @@ class ImageGenerationRequest(BaseModel):
         description="Number of output layers for layered image models. Supported range: 2-10.",
     )
 
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, v):
+        if not v or not v.strip():
+            raise ValueError("prompt must be a non-empty string")
+        return v
+
     @field_validator("size")
     @classmethod
     def validate_size(cls, v):
@@ -147,6 +154,13 @@ class ImageGenerationRequest(BaseModel):
     def validate_layers(cls, v):
         """Validate the layers parameter for layered image models."""
         return validate_layered_layers(v)
+
+    @field_validator("system_prompt")
+    @classmethod
+    def validate_system_prompt(cls, v: str | None) -> str | None:
+        if v is not None and not v.strip():
+            raise ValueError("field must be a non-empty string or null")
+        return v
 
     # vllm-omni extensions for diffusion control
     negative_prompt: str | None = Field(default=None, description="Text describing what to avoid in the image")
@@ -239,6 +253,17 @@ class ImageGenerationRequest(BaseModel):
         default=None,
         description="Return stage metrics for benchmark clients.",
     )
+
+    @field_validator("output_format")
+    @classmethod
+    def validate_output_format(cls, v: str | None) -> str | None:
+        valid = {"png", "jpg", "jpeg", "webp"}
+        if v is None:
+            return None
+        normalized = v.lower()
+        if normalized not in valid:
+            raise ValueError(f"output_format must be one of {sorted(valid)}, got: '{v}'")
+        return normalized
 
 
 class ImageData(BaseModel):
