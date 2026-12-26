@@ -486,13 +486,14 @@ def test_forward_emits_request_local_typed_media_after_vae_decode() -> None:
     assert outputs[0].media.video.spec.value_range is VideoValueRange.NEGATIVE_ONE_TO_ONE
 
 
-def test_forward_keeps_legacy_output_on_non_owner_vae_rank() -> None:
+@pytest.mark.parametrize("placeholder", [None, torch.empty(0)], ids=["pipeline-parallel", "distributed-vae"])
+def test_forward_keeps_legacy_output_on_non_owner_vae_rank(placeholder) -> None:
     # Distributed VAE decode uses broadcast_result=False, so non-owner ranks get
     # an empty placeholder instead of the full video. Wrapping that as typed media
     # would fail split_diffusion_output_by_request's batch check on every non-owner
     # rank, so the pipeline must keep the placeholder on the legacy output field.
     pipeline = _make_pipeline()
-    pipeline.vae.decode = lambda latents, return_dict=False: (torch.empty(0),)  # type: ignore[assignment]
+    pipeline.vae.decode = lambda latents, return_dict=False: (placeholder,)  # type: ignore[assignment]
     pipeline.diffuse = lambda **kwargs: torch.zeros_like(kwargs["latents"])  # type: ignore[method-assign]
 
     batch = DiffusionRequestBatch(
@@ -514,8 +515,10 @@ def test_forward_keeps_legacy_output_on_non_owner_vae_rank() -> None:
 
     assert len(outputs) == 1
     assert outputs[0].media is None
-    assert outputs[0].output is not None
-    assert outputs[0].output.numel() == 0
+    if placeholder is None:
+        assert outputs[0].output is None
+    else:
+        torch.testing.assert_close(outputs[0].output, placeholder)
 
 
 def test_forward_tolerates_none_decode_on_non_decoding_pp_stage() -> None:
@@ -714,7 +717,7 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
     published = [(0, pytest.approx(0.007), 3), (1, pytest.approx(0.003), 3), (2, pytest.approx(0.001), 3)]
     assert seen == (published[:2] if fail else published)
     # Sigma windows publish the scheduler noise at each step; step ranges never compute it.
-    expected_sigmas = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
+    expected_sigmas: list[float | None] = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
     assert sigmas_seen == expected_sigmas[: len(seen)]
     assert after == (None, None, None, None)
 
