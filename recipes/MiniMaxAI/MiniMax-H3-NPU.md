@@ -28,6 +28,32 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+## Optional audio decode on Ascend 910B1 and 910B2
+
+The native decoder is the default. To try batching time residues instead of
+running dilated convolutions, set
+`--additional-config '{"minimax_h3_audio_vae_fast_ops":true}'`. For disaggregated
+decode, set the same key in the FL2VA decoder stage's `additional_config`.
+Use JSON booleans or integers `0`/`1`; strings such as `"false"` are invalid.
+The patch runs on **every eligible decode**. It targets cold convolution cost;
+first-response gains vary across independent service starts.
+
+Use native BF16 FL2VA (including T2VA) with default VAE construction, no
+`transformer_checkpoint`, LoRA, ControlNet or quantized DiT. The full pipeline
+also requires local text and VAE encoders (`model_loaded`), no FastH3 or
+distilled base schedule. The standalone decoder loads no DiT or encoders and
+requires an unquantized decoder stage. Offline audio VAE checkpoints and
+`minimax_h3_vae_build_fp32` disable the optimization. File-backed offload
+requires CUDA and cannot activate this NPU path.
+
+The [32 kHz checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/FL2VA/audio_vae/dac_audio_vae.py#L175-L191)
+uses seven BigVGAN stages with three `AMPBlock1` kernels (3, 7, 11) each.
+Only the 42 weight-normalized `convs1` layers with dilation 3 or 5 are patched.
+A layout mismatch keeps native convolutions and emits a debug log. Only FP32
+stereo inputs on the aligned `17n+5` frame grid through 209 frames use the
+optimized path; other lengths, training, gradients, hooks, autocast and
+compilation use the original convolutions.
+
 ## Resident W8A8 sequence parallelism on A3
 
 On Ascend910_9392, MiniMax-H3 enables pre-QKV INT8 input exchange by default

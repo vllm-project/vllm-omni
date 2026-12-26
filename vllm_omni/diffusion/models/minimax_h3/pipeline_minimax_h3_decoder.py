@@ -129,6 +129,15 @@ class MiniMaxH3DecoderPipeline(
             trust_remote_code=od_config.trust_remote_code,
             additional_config=od_config.additional_config,
             build_fp32=vae_build_fp32,
+            allow_npu_fast_ops=(
+                self.device.type == "npu"
+                and type(self) is MiniMaxH3DecoderPipeline
+                and model_path.name == "FL2VA"
+                and od_config.dtype == torch.bfloat16
+                and quantization_config is None
+                and not (od_config.controlnet_model_path or od_config.lora_path)
+                and (od_config.additional_config or {}).get("transformer_checkpoint") is None
+            ),
         )
         self.vae = self.video_vae
         self.weights_sources = []
