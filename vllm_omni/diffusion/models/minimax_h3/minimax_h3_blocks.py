@@ -1084,4 +1084,5 @@ _NATIVE_ROW_FORWARDS = {
         SiluAndMul,
     )
 }
+_NATIVE_PROJECT_QKV = MiniMaxH3Attention._project_qkv
 _NATIVE_LINEAR_APPLY = UnquantizedLinearMethod.apply

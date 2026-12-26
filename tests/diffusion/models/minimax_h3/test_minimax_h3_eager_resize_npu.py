@@ -28,5 +28,5 @@ def test_npu_downsize_preserves_cpu_rgb(width, height, oom, mocker):
         kernel = mocker.spy(pipeline, "resize_lanczos_uint8")
     actual = pipeline.minimax_h3_resize_image_output(tensor, width, height)
     kernel.assert_called_once()
-    assert actual.device.type == "cpu" and actual.is_contiguous()
-    np.testing.assert_array_equal(actual[0].permute(1, 2, 0).numpy(), expected)
+    assert actual.device.type == ("cpu" if oom else "npu")
+    np.testing.assert_array_equal(actual[0].permute(1, 2, 0).cpu().numpy(), expected)

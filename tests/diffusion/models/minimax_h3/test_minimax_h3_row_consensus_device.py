@@ -34,11 +34,11 @@ def _check_consensus(rank, rendezvous):
     )
 
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import (
-        MiniMaxH3Attention,
         MiniMaxH3DiTBlock,
         MiniMaxH3MLP,
     )
     from vllm_omni.diffusion.models.minimax_h3.npu.row_parallel import RowParallelResidual, native_residual
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
     torch_npu.npu.set_device(rank)
     device = torch.device("npu", rank)
@@ -52,7 +52,7 @@ def _check_consensus(rank, rendezvous):
         model = nn.Module()
         block = _module(MiniMaxH3DiTBlock)
         model.blocks = nn.ModuleList([block])
-        block.attn = _module(MiniMaxH3Attention)
+        block.attn = _module(MiniMaxH3ImageNPUAttention)
         block.mlp = _module(MiniMaxH3MLP)
         block.attn.vdn = block.attn.to_gate_compress = None
         block.attn.qkv_proj, block.mlp.fc1 = _module(QKVParallelLinear), _module(MergedColumnParallelLinear)
@@ -90,6 +90,10 @@ def _check_consensus(rank, rendezvous):
             with ExitStack() as stack:
                 if rank == 2:
                     stack.enter_context(patch.object(ColumnParallelLinear, "forward", lambda *args: None))
+                assert native_residual(model, sample, eligible_step=True) is None
+            with ExitStack() as stack:
+                if rank == 2:
+                    stack.enter_context(patch.object(block.attn, "_project_qkv", lambda *args: None))
                 assert native_residual(model, sample, eligible_step=True) is None
             with torch.autocast("npu", dtype=torch.float16, enabled=rank == 3):
                 assert native_residual(model, sample, eligible_step=True) is None

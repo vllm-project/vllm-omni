@@ -235,7 +235,9 @@ or an attention schedule, ranks agree on whether to reuse the text.
 A hook or replaced refiner on one rank selects the ordinary path for all
 four ranks. The reported editing checks used one reference. On Ascend 910B1, the
 separate native row-parallel projection path also requires
-`HCCL_DETERMINISTIC=true` for a reproducible reduction order.
+`HCCL_DETERMINISTIC=true` for a reproducible reduction order. Use
+`--additional-config '{"npu_disable_internal_format":true}'` to retain ND
+projection weights. The row-parallel path falls back for FRACTAL_NZ weights.
 
 In eval and no-grad mode, the first denoising step computes the refined text
 activation at the original point in the forward pass. Later steps within that

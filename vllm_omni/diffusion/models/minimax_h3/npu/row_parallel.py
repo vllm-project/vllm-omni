@@ -226,11 +226,13 @@ def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowP
 
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import (
         _NATIVE_LINEAR_APPLY,
+        _NATIVE_PROJECT_QKV,
         _NATIVE_ROW_FORWARDS,
         MiniMaxH3Attention,
         MiniMaxH3DiTBlock,
         MiniMaxH3MLP,
     )
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
     tp = get_tp_group()
     rows, width = tensor.shape
@@ -264,7 +266,8 @@ def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowP
         )
         and all(
             type(block) is MiniMaxH3DiTBlock
-            and type(block.attn) is MiniMaxH3Attention
+            and type(block.attn) in (MiniMaxH3Attention, MiniMaxH3ImageNPUAttention)
+            and getattr(block.attn._project_qkv, "__func__", None) is _NATIVE_PROJECT_QKV
             and type(block.mlp) is MiniMaxH3MLP
             and getattr(block.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[MiniMaxH3DiTBlock]
             and getattr(block.attn.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[MiniMaxH3Attention]

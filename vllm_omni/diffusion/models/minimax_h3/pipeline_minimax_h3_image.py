@@ -195,21 +195,11 @@ def minimax_h3_resize_image_output(images: torch.Tensor, width: int, height: int
     if images.dtype != torch.uint8 or images.ndim != 4 or images.shape[1] != 3:
         raise ValueError(f"expected uint8 [B, 3, H, W] images, got {images.dtype} {list(images.shape)}")
     if images.is_cuda or images.device.type == "npu":
-        # Same fixed-point arithmetic as Pillow, on the device (image_resize.py).
-        return resize_lanczos_uint8(images, width, height)
-    in_height, in_width = images.shape[-2:]
-    if (
-        images.device.type == "npu"
-        and images.nbytes >= 1024**2
-        and 0 < width <= in_width <= 4 * width
-        and 0 < height <= in_height <= 4 * height
-    ):
-        # Reduce the transferred image on device with the same fixed-point
-        # filter. Small images and wide filters remain less expensive on CPU.
         try:
-            return resize_lanczos_uint8(images, width, height).cpu()
+            return resize_lanczos_uint8(images, width, height)
         except torch.OutOfMemoryError:
-            pass
+            if images.device.type != "npu":
+                raise
     resized = []
     for image in images.permute(0, 2, 3, 1).contiguous().cpu().numpy():
         output = Image.fromarray(image).resize((width, height), Image.Resampling.LANCZOS)
