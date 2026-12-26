@@ -119,7 +119,7 @@ realtime sessions may sleep between turns and wake on the next generation.
 
 Automatic sleep uses level 1 and all stages. A request arriving during sleep
 waits for that transition; the first remaining request then starts shared
-`wake_up()` (followed by `resume_generation()` when AR admission is held).
+`wake_up()`.
 Cancelling a request does not cancel the shared transition. Admission wait time
 spent on sleep/wake is exported via `vllm_omni:idle_wake_wait_s` without
 altering warm request `submit_ts` timing. Manual sleep, wake, pause, resume and
