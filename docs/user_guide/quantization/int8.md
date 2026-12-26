@@ -67,13 +67,11 @@ Python API:
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-omni = Omni(model="<your-model>", quantization="int8")
-
-omni_with_skips = Omni(
-    model="<your-model>",
+omni = Omni(
+    model="Qwen/Qwen-Image",
     quantization_config={
         "method": "int8",
-        "ignored_layers": ["<layer-name>"],
+        "ignored_layers": ["transformer_blocks.0.img_mlp.net.0.proj"],
     },
 )
 
@@ -87,9 +85,12 @@ CLI:
 
 ```bash
 python text_to_image.py --model <your-model> --quantization int8
-python text_to_image.py --model <your-model> --quantization int8 --ignored-layers "img_mlp"
+python text_to_image.py --model Qwen/Qwen-Image --quantization int8 --ignored-layers "transformer_blocks.0.img_mlp.net.0.proj"
 vllm serve <your-model> --omni --quantization int8
 ```
+
+The Qwen-Image example excludes one linear projection in block 0. To exclude
+the same projection in other blocks, add each block's full runtime prefix.
 
 ## Parameters
 
@@ -97,7 +98,7 @@ vllm serve <your-model> --omni --quantization int8
 | ------------------------------- | --------- | ----------- | ---------------------------------------------------------------------- |
 | `method`                        | str       | Required    | Quantization method (`"int8"`)                                         |
 | `activation_scheme`             | str       | `"dynamic"` | `"dynamic"` selects online activation scaling; static is not supported |
-| `ignored_layers`                | list[str] | `[]`        | Layer name patterns to keep in BF16/FP16                               |
+| `ignored_layers`                | list[str] | `[]`        | Full runtime layer prefixes to keep in BF16/FP16                       |
 | `is_checkpoint_int8_serialized` | bool      | `False`     | Set by checkpoint config when loading serialized Int8 weights          |
 
 ## Validation and Notes

@@ -264,10 +264,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--ignored-layers",
         type=str,
         default=None,
-        help="Comma-separated list of layer name patterns to skip quantization. "
-        "Only used when --quantization is set. "
-        "Available layers: to_qkv, to_out, add_kv_proj, to_add_out, img_mlp, txt_mlp, proj_out. "
-        "Example: --ignored-layers 'add_kv_proj,to_add_out'",
+        help="Comma-separated runtime layer prefixes to skip quantization. "
+        "Only used when --quantization is set. The model and method determine whether short names match. "
+        "Qwen-Image example: --ignored-layers 'transformer_blocks.0.img_mlp.net.0.proj'",
     )
     parser.add_argument(
         "--vae-use-slicing",
