@@ -359,6 +359,7 @@ def _reference_loop_assemble_tiles(
     [
         ((1, 3, 24, 32), [6, 10], [4, 12, 8]),
         ((1, 3, 32, 24), [16], [8, 12]),
+        ((2, 3, 1, 16, 24), [10, 10, 7], [13, 13, 13, 12, 12]),
     ],
 )
 def test_vae_tiles_vectorized_assembly_matches_loop_reference(dtype, tile_shape, y_ov, x_ov):
@@ -373,6 +374,69 @@ def test_vae_tiles_vectorized_assembly_matches_loop_reference(dtype, tile_shape,
     # Confirm the independent tiles actually exercise unblended-neighbor corner semantics.
     blended_neighbor = _reference_loop_assemble_tiles(rows, y_ov, x_ov, use_blended_left_neighbor=True)
     assert not torch.equal(actual, blended_neighbor)
+
+
+@pytest.mark.parametrize(("y_ov", "x_ov"), [([], [4, 4]), ([4, 4], [])])
+def test_vae_assembly_preserves_strided_input_tiles(y_ov, x_ov):
+    tiles = torch.randn(len(y_ov) + 1, len(x_ov) + 1, 1, 3, 12, 16, generator=torch.Generator().manual_seed(17))
+    original = tiles.clone()
+    rows = [[tile[..., ::2] for tile in row] for row in tiles]
+    expected = _reference_loop_assemble_tiles(rows, y_ov, x_ov)
+    actual = image_vae._assemble_tiles(rows, y_ov, x_ov)
+    assert torch.equal(actual, expected)
+    assert torch.equal(tiles, original)
+
+
+@pytest.mark.parametrize("latent_in", [False, True])
+@pytest.mark.parametrize("gathered", [False, True])
+def test_vae_tiled_honors_assembly_override(monkeypatch, latent_in, gathered):
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    side = 32 if latent_in else 2
+    tiles = torch.randn(15, 1, 3, 1, side, side, generator=torch.Generator().manual_seed(17))
+    outputs = tiles if gathered else list(tiles)
+    monkeypatch.setattr(image_vae, "_run_tiles", lambda *args, **kwargs: outputs)
+    sentinel = torch.tensor(42)
+
+    def assemble(rows, y_overlap, x_overlap):
+        assert isinstance(rows, list) and all(isinstance(row, list) for row in rows)
+        assert [len(row) for row in rows] == [5, 5, 5]
+        assert torch.equal(torch.stack([tile for row in rows for tile in row]), tiles)
+        overlap = 16 if latent_in else 1
+        assert y_overlap == [overlap] * 2 and x_overlap == [overlap] * 4
+        return sentinel
+
+    vae.assemble_tiles = assemble
+    x = torch.zeros(1, 24, 1, 4, 6) if latent_in else torch.zeros(1, 3, 1, 64, 96)
+    assert vae._tiled(x, torch.clone, latent_in=latent_in) is sentinel
+
+
+def test_vae_assembly_after_padded_gather(monkeypatch):
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    tiles = torch.randn(15, 1, 3, 1, 32, 32, generator=torch.Generator().manual_seed(17))
+    rows = [list(row) for row in tiles.view(3, 5, *tiles.shape[1:])]
+    expected = _reference_loop_assemble_tiles(rows, [16] * 2, [16] * 4)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+    storage = []
+
+    def all_gather(out, inp, group=None):
+        assert torch.equal(inp, tiles[:8])
+        out[:8] = inp
+        out[8:15] = tiles[8:]
+        out[15] = torch.nan
+        storage.append(out.data_ptr())
+
+    assemble = image_vae._assemble_grid
+
+    def check_grid(grid, y_overlap, x_overlap):
+        assert [grid.data_ptr()] == storage
+        return assemble(grid, y_overlap, x_overlap)
+
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
+    monkeypatch.setattr(image_vae, "_assemble_grid", check_grid)
+    rank_zero = iter(tiles[:8])
+    latent = torch.zeros(1, 24, 1, 4, 6)
+    actual = vae._tiled(latent, lambda _: next(rank_zero), latent_in=True, group=object())
+    assert torch.equal(actual, expected)
 
 
 def _tiny_vae_config() -> dict:
@@ -531,8 +595,9 @@ def test_uint8_output_path_matches_the_released_float_path():
     assert (post(h3i.minimax_h3_quantize_image(pixels), output_type="np") == post(pixels, output_type="np")).all()
 
 
-@pytest.mark.parametrize(("world", "count"), [(4, 121), (4, 6), (3, 7), (4, 3)])
-def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
+@pytest.mark.parametrize(("world", "count"), [(4, 121), (4, 6), (3, 7), (4, 3), (2, 15), (2, 16)])
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count, batch_size):
     tiles = [torch.full((1, 2), float(index)) for index in range(count)]
 
     def fn(tile):
@@ -544,14 +609,17 @@ def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
         monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
 
         def all_gather(out, inp, group=None):
-            # Every rank stacks its round-robin share, padded to the same length.
             per_rank = inp.shape[0]
-            for peer in range(world):
-                local = [fn(tiles[index]) for index in range(peer, count, world)]
-                out[peer * per_rank : peer * per_rank + len(local)] = torch.stack(local)
+            shards = list(torch.stack(expected).split(per_rank))
+            if len(shards) < world:
+                shards = [torch.stack(expected[peer::world]) for peer in range(world)]
+            assert torch.equal(inp[: len(shards[rank])], shards[rank])
+            out.fill_(torch.nan)
+            for peer, shard in enumerate(shards):
+                out[peer * per_rank : peer * per_rank + len(shard)] = shard
 
         monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
-        results.append(image_vae._run_tiles(tiles, fn, group=object()))
+        results.append(image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size))
     for got in results:
         assert len(got) == count
         assert all(torch.equal(a, b) for a, b in zip(got, expected))
