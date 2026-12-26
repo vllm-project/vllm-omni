@@ -6432,3 +6432,139 @@ def test_create_video_owner_precedes_job_record(
     _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
 
     assert seen == [[]]
+
+
+def test_review_gap_prune_uses_latent_expiry_callback(test_client, isolated_video_backends, tmp_path):
+    store, _tasks, storage = isolated_video_backends
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+    now = int(time.time())
+    old = now - 10_000
+    video_id = "video-gap-pruned"
+    job = VideoResponse(
+        model="test-model",
+        prompt="prune latent",
+        id=video_id,
+        status=VideoGenerationStatus.COMPLETED,
+        created_at=old,
+        completed_at=old,
+        file_name=f"{video_id}.mp4",
+    )
+    asyncio.run(store.upsert(video_id, job))
+    asyncio.run(storage.save(video_id, b"mp4"))
+    (latents / f"{video_id}.pt").write_bytes(b"clip")
+    (latents / f"{video_id}.done").touch()
+
+    removed = asyncio.run(
+        store.prune_expired_jobs(
+            now=now,
+            retention_seconds=3600,
+            on_expire=video_generation_helpers._video_expiry(handler),
+        )
+    )
+
+    assert removed == 1
+    assert asyncio.run(storage.record_get(video_id)) is None
+    assert not (latents / f"{video_id}.pt").exists()
+    assert not (latents / f"{video_id}.done").exists()
+    assert test_client.get(f"/v1/videos/{video_id}").status_code == 404
+
+
+def test_review_gap_prune_retains_failed_latent_cleanup_record(
+    test_client, isolated_video_backends, monkeypatch, tmp_path
+):
+    store, _tasks, storage = isolated_video_backends
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+    now = int(time.time())
+    old = now - 10_000
+    video_id = "video-gap-prune-fail"
+    job = VideoResponse(
+        model="test-model",
+        prompt="prune latent fail",
+        id=video_id,
+        status=VideoGenerationStatus.COMPLETED,
+        created_at=old,
+        completed_at=old,
+        file_name=f"{video_id}.mp4",
+    )
+    asyncio.run(store.upsert(video_id, job))
+    asyncio.run(storage.save(video_id, b"mp4"))
+    (latents / f"{video_id}.pt").write_bytes(b"clip")
+    (latents / f"{video_id}.done").touch()
+    blocked_path = (latents / f"{video_id}.done").resolve()
+    should_block = [True]
+    original_unlink = Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if should_block[0] and self.resolve() == blocked_path:
+            raise PermissionError(f"cannot remove {self.name}")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+    removed = asyncio.run(
+        store.prune_expired_jobs(
+            now=now,
+            retention_seconds=3600,
+            on_expire=video_generation_helpers._video_expiry(handler),
+        )
+    )
+
+    assert removed == 0
+    job_response = test_client.get(f"/v1/videos/{video_id}")
+    assert job_response.status_code == 500
+    payload = job_response.json()
+    assert payload["status"] == VideoGenerationStatus.FAILED.value
+    assert "Delete it to retry" in payload["error"]["message"]
+    assert blocked_path.exists()
+
+    should_block[0] = False
+    assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
+    assert not (latents / f"{video_id}.pt").exists()
+    assert test_client.get(f"/v1/videos/{video_id}").status_code == 404
+
+
+def test_review_gap_promotion_finalizes_existing_latent_clip(
+    test_client, isolated_video_backends, monkeypatch, mocker, tmp_path
+):
+    _store, tasks, storage = isolated_video_backends
+    backend = _FailCompletedWrites(storage, failures=10**9)
+    store = VideoStore(backend)
+    monkeypatch.setattr(api_server, "VIDEO_STORE", store)
+    monkeypatch.setattr(video_generation_helpers, "VIDEO_STORE", store)
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    _serve_latent_directory(handler._engine_client, latents)
+
+    response = test_client.post("/v1/videos", data={"prompt": "recover latent clip"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        raw = asyncio.run(storage.record_get(f".jobs/{video_id}/owner"))
+        if raw is not None and json.loads(raw).get("owner") == "" and not asyncio.run(tasks.keys()):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("terminal failure did not release job ownership")
+
+    (latents / f"{video_id}.pt").write_bytes(b"clip")
+
+    backend.remaining = 0
+    assert asyncio.run(store.reconcile_orphans(active_only=True)) == []
+    promoted = test_client.get(f"/v1/videos/{video_id}").json()
+    assert promoted["status"] == VideoGenerationStatus.COMPLETED.value
+    assert (latents / f"{video_id}.done").exists()
+    assert not (latents / f"{video_id}.pending").exists()
+
+    continued = _continue_from(test_client, video_id)
+    assert continued.status_code == 200
+    _wait_for_status(test_client, continued.json()["id"], VideoGenerationStatus.COMPLETED.value)

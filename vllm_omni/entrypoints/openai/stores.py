@@ -7,7 +7,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -198,10 +198,9 @@ class VideoStore(AsyncDictStore[VideoResponse]):
         if self._backend is None:
             return
         if self._worker_task is None or self._worker_task.done():
-            try:
-                await self._touch_worker_presence()
-            except Exception:
-                logger.warning("Failed to register API worker presence", exc_info=True)
+            # Presence is required before this worker may accept jobs; another
+            # worker's maintenance leader relies on it to decide liveness.
+            await self._touch_worker_presence()
             self._worker_task = asyncio.create_task(self._worker_heartbeat_loop())
 
     async def stop(self) -> None:
@@ -557,6 +556,7 @@ class VideoStore(AsyncDictStore[VideoResponse]):
             return 0
         removed = 0
         for control_key in control_keys:
+            expected_raw: bytes | None = None
             if control_key.startswith(WORKER_RECORD_PREFIX):
                 if control_key == self._worker_record_key(self._worker_id):
                     continue
@@ -577,6 +577,7 @@ class VideoStore(AsyncDictStore[VideoResponse]):
                     stale = True
                 if not stale:
                     continue
+                expected_raw = raw
             elif control_key.startswith(JOB_CONTROL_PREFIX):
                 remainder = control_key[len(JOB_CONTROL_PREFIX) :]
                 job_id = remainder.rsplit("/", 1)[0] if "/" in remainder else remainder
@@ -594,30 +595,34 @@ class VideoStore(AsyncDictStore[VideoResponse]):
                 except Exception:
                     logger.warning("Could not read job control %s", control_key, exc_info=True)
                     continue
-                if control_raw is not None:
-                    try:
-                        control = json.loads(control_raw)
-                    except ValueError:
-                        control = None
-                    if isinstance(control, dict):
-                        control_times = (
-                            control.get("created_at"),
-                            control.get("released_at"),
-                            control.get("requested_at"),
-                        )
-                        if any(
-                            isinstance(control_time, int | float)
-                            and now_ts - float(control_time) < JOB_CONTROL_GRACE_SECONDS
-                            for control_time in control_times
-                        ):
-                            continue
+                if control_raw is None:
+                    continue
+                try:
+                    control = json.loads(control_raw)
+                except ValueError:
+                    control = None
+                if isinstance(control, dict):
+                    control_times = (
+                        control.get("created_at"),
+                        control.get("released_at"),
+                        control.get("requested_at"),
+                    )
+                    if any(
+                        isinstance(control_time, int | float)
+                        and now_ts - float(control_time) < JOB_CONTROL_GRACE_SECONDS
+                        for control_time in control_times
+                    ):
+                        continue
+                expected_raw = control_raw
             else:
                 continue
             try:
-                await self._backend.record_pop(control_key)
-                removed += 1
+                removed_now = await self._backend.record_pop_if_equal(control_key, expected_raw)
             except Exception:
                 logger.warning("Failed to remove stale control record %s", control_key, exc_info=True)
+                continue
+            if removed_now:
+                removed += 1
         return removed
 
     async def prune_expired_jobs(
@@ -625,6 +630,7 @@ class VideoStore(AsyncDictStore[VideoResponse]):
         *,
         now: float | None = None,
         retention_seconds: int = DEFAULT_JOB_RECORD_RETENTION_SECONDS,
+        on_expire: Callable[[list[str]], Awaitable[set[str] | None]] | None = None,
     ) -> int:
         """Delete terminal job records and artifacts past the retention window."""
         if self._backend is None or retention_seconds <= 0:
@@ -635,7 +641,7 @@ class VideoStore(AsyncDictStore[VideoResponse]):
         if isinstance(backend_ttl, int | float) and backend_ttl > effective_retention:
             effective_retention = int(backend_ttl)
         jobs = await self.list_values()
-        removed = 0
+        candidates: list[str] = []
         for job in jobs:
             if job.status not in (VideoGenerationStatus.COMPLETED, VideoGenerationStatus.FAILED):
                 continue
@@ -653,14 +659,35 @@ class VideoStore(AsyncDictStore[VideoResponse]):
                     continue
             try:
                 for key in (lidar_storage_key(job.id), job.id):
-                    await self._backend.delete(key)
+                    await self._backend.delete_artifact(key)
             except Exception:
                 logger.warning("Failed to prune expired video job %s", job.id, exc_info=True)
                 continue
-            self._record_cache.pop(job.id, None)
-            await self.clear_job_controls(job.id)
+            candidates.append(job.id)
+
+        kept: set[str] = set()
+        if candidates and on_expire is not None:
+            try:
+                kept_raw = await on_expire(candidates)
+                if kept_raw:
+                    kept = set(kept_raw)
+            except Exception:
+                logger.warning("Expiry handler failed while pruning video jobs %s", candidates, exc_info=True)
+                kept = set(candidates)
+
+        removed = 0
+        for video_id in candidates:
+            if video_id in kept:
+                continue
+            try:
+                await self._backend.record_pop(video_id)
+            except Exception:
+                logger.warning("Failed to remove pruned video job record %s", video_id, exc_info=True)
+                continue
+            self._record_cache.pop(video_id, None)
+            await self.clear_job_controls(video_id)
             async with self._lock:
-                self._items.pop(job.id, None)
+                self._items.pop(video_id, None)
             removed += 1
         if removed:
             logger.info("Pruned %d expired video job record(s)", removed)

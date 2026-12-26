@@ -860,3 +860,121 @@ def test_cleanup_stale_controls_removes_aged_owner_without_job_record(tmp_path):
 
     assert asyncio.run(store.cleanup_stale_controls(now=now)) == 1
     assert asyncio.run(storage.record_get(".jobs/video-old/owner")) is None
+
+
+def test_review_gap_start_requires_presence_registration(tmp_path):
+    storage = build_file_storage(tmp_path)
+    target_key = ".workers/w1"
+
+    class _FailInitialPresence:
+        def __init__(self, inner):
+            self._inner = inner
+            self._failed = False
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        async def record_set(self, key, data):
+            if key == target_key and not self._failed:
+                self._failed = True
+                raise OSError("presence store unavailable")
+            await self._inner.record_set(key, data)
+
+    async def scenario():
+        store = VideoStore(_FailInitialPresence(storage), worker_id="w1")
+        start_error = None
+        try:
+            await store.start()
+        except Exception as exc:
+            start_error = exc
+        try:
+            if start_error is None:
+                assert await storage.record_get(target_key) is not None
+                await store.upsert("video-gap", _job("video-gap", VideoGenerationStatus.IN_PROGRESS))
+                await store.register_job_owner("video-gap")
+                leader = VideoStore(storage, worker_id="leader")
+                assert await leader.reconcile_orphans() == []
+                job = await leader.get("video-gap")
+                assert job is not None and job.status is VideoGenerationStatus.IN_PROGRESS
+        finally:
+            await store.stop()
+
+    asyncio.run(scenario())
+
+
+def test_review_gap_cleanup_stale_controls_preserves_refreshed_heartbeat(tmp_path):
+    import threading
+
+    storage = build_file_storage(tmp_path)
+    now = time.time()
+    key = ".workers/worker-1"
+    stale = json.dumps({"worker_id": "worker-1", "pid": 1, "heartbeat_at": now - 100}).encode()
+    fresh = json.dumps({"worker_id": "worker-1", "pid": 1, "heartbeat_at": now}).encode()
+    asyncio.run(storage.record_set(key, stale))
+    read_done = threading.Event()
+    allow_continue = threading.Event()
+
+    class _PauseOnWorkerRead:
+        def __init__(self, inner):
+            self._inner = inner
+            self._paused = False
+            self._pause_lock = threading.Lock()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        async def record_get(self, k):
+            raw = await self._inner.record_get(k)
+            if k == key:
+                with self._pause_lock:
+                    should_pause = not self._paused
+                    self._paused = True
+                if should_pause:
+                    read_done.set()
+                    if not await asyncio.to_thread(allow_continue.wait, 5):
+                        raise RuntimeError("test barrier timed out")
+            return raw
+
+    proxy = _PauseOnWorkerRead(storage)
+    store = VideoStore(proxy, worker_id="current", worker_ttl_seconds=10)
+
+    async def scenario():
+        cleanup_task = asyncio.create_task(store.cleanup_stale_controls(now=now))
+        assert await asyncio.to_thread(read_done.wait, 2)
+        await storage.record_set(key, fresh)
+        allow_continue.set()
+        return await cleanup_task, await storage.record_get(key)
+
+    removed, final = asyncio.run(scenario())
+
+    assert removed == 0
+    assert final == fresh
+
+
+def test_review_gap_active_only_lists_only_control_directories(tmp_path, monkeypatch):
+    storage = build_file_storage(tmp_path)
+    writer = VideoStore(storage)
+    for idx in range(4):
+        video_id = f"video-done-{idx}"
+        asyncio.run(writer.upsert(video_id, _job(video_id, VideoGenerationStatus.COMPLETED)))
+    asyncio.run(writer.upsert("video-live", _job("video-live", VideoGenerationStatus.IN_PROGRESS)))
+    asyncio.run(writer.register_job_owner("video-live"))
+    listed_paths = []
+
+    class _RecordingOp:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def list(self, path, *args, **kwargs):
+            listed_paths.append(path)
+            return self._inner.list(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_op", _RecordingOp(storage._op))
+    restarted = VideoStore(storage)
+    asyncio.run(restarted.reconcile_orphans(active_only=True))
+
+    assert listed_paths
+    assert all(path.startswith("meta/.") for path in listed_paths), listed_paths

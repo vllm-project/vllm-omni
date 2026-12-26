@@ -399,3 +399,61 @@ def test_storage_path_can_be_repointed(tmp_path):
     assert asyncio.run(storage.open("video-1")) is None
     asyncio.run(storage.save("video-2", b"video-bytes"))
     assert os.path.exists(os.path.join(str(other_root), "artifacts", "video-2"))
+
+
+def test_review_gap_fs_record_pop_is_serialized_with_cas(tmp_path):
+    import threading
+
+    storage_a = build_file_storage(tmp_path)
+    storage_b = build_file_storage(tmp_path)
+    cas_started = threading.Event()
+    allow_cas_write = threading.Event()
+    original_atomic_write = storage_a._fs_atomic_write
+
+    def blocked_atomic_write(target, data):
+        cas_started.set()
+        if not allow_cas_write.wait(5):
+            raise RuntimeError("test barrier timed out")
+        original_atomic_write(target, data)
+
+    async def scenario():
+        await storage_a.record_set("race", b"old")
+        storage_a._fs_atomic_write = blocked_atomic_write
+        cas_task = asyncio.create_task(storage_a.record_compare_and_swap("race", b"old", b"new"))
+        assert await asyncio.to_thread(cas_started.wait, 2)
+        pop_task = asyncio.create_task(storage_b.record_pop("race"))
+        await asyncio.sleep(0.1)
+        allow_cas_write.set()
+        return await cas_task, await pop_task, await storage_a.record_get("race")
+
+    cas_ok, popped, final = asyncio.run(scenario())
+
+    assert cas_ok is True
+    assert popped == b"new"
+    assert final is None
+
+
+@pytest.mark.parametrize("operation", ["create", "replace"])
+def test_review_gap_fs_atomic_failure_leaves_no_temp_file(tmp_path, monkeypatch, operation):
+    storage = build_file_storage(tmp_path)
+    if operation == "replace":
+        asyncio.run(storage.record_create("key", b"old"))
+
+    def failing_fsync(fd):
+        raise OSError("injected fsync failure")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+
+    with pytest.raises(OSError, match="injected fsync failure"):
+        if operation == "create":
+            asyncio.run(storage.record_create("new-key", b"new"))
+        else:
+            asyncio.run(storage.record_compare_and_swap("key", b"old", b"new"))
+
+    temp_files = [
+        os.path.join(directory, name)
+        for directory, _, files in os.walk(storage.storage_path)
+        for name in files
+        if name.endswith(".tmp")
+    ]
+    assert temp_files == []

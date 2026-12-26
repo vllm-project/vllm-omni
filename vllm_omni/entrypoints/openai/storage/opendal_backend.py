@@ -122,18 +122,17 @@ class OpenDALBackend(StorageBackend):
         tmp = os.path.join(directory, f".{os.path.basename(target)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
-            with os.fdopen(fd, "wb", closefd=False) as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-        finally:
-            os.close(fd)
-        try:
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                os.close(fd)
             os.replace(tmp, target)
-        except Exception:
+        finally:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            raise
 
     @staticmethod
     def _fs_atomic_create(target: str, data: bytes) -> bool:
@@ -143,30 +142,33 @@ class OpenDALBackend(StorageBackend):
         tmp = os.path.join(directory, f".{os.path.basename(target)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
-            with os.fdopen(fd, "wb", closefd=False) as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-        finally:
-            os.close(fd)
-        try:
-            os.link(tmp, target)
-        except FileExistsError:
-            return False
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                return False
+            return True
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-        return True
+
+    def _fs_record_lock_path(self) -> str:
+        lock_name = f".{self._record_prefix.replace('/', '_')}.lock" if self._record_prefix else ".records.lock"
+        return self._fs_path(lock_name)
 
     def _fs_record_update(self, path: str, expected: bytes | None, data: bytes) -> bool:
         """Atomic record create/CAS for a local filesystem, serialized by flock."""
         import fcntl
 
         target = self._fs_path(path)
-        lock_name = f".{self._record_prefix.replace('/', '_')}.lock" if self._record_prefix else ".records.lock"
-        lock_path = self._fs_path(lock_name)
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        lock_fd = os.open(self._fs_record_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             if expected is None:
@@ -180,6 +182,53 @@ class OpenDALBackend(StorageBackend):
                 return False
             self._fs_atomic_write(target, data)
             return True
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    def _fs_record_set(self, path: str, data: bytes) -> None:
+        import fcntl
+
+        target = self._fs_path(path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        lock_fd = os.open(self._fs_record_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            self._fs_atomic_write(target, data)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    def _fs_record_remove(
+        self,
+        path: str,
+        expected: bytes | None = None,
+        *,
+        compare: bool = False,
+    ) -> bytes | None:
+        import fcntl
+
+        target = self._fs_path(path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        lock_fd = os.open(self._fs_record_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                with open(target, "rb") as f:
+                    current = f.read()
+            except FileNotFoundError:
+                return None
+            if compare and current != expected:
+                return None
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                return None
+            return current
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -233,8 +282,11 @@ class OpenDALBackend(StorageBackend):
     async def delete(self, key: str) -> bool:
         async with self._io_semaphore:
             removed = await self._remove_artifact(key)
-        async with self._record_lock:
-            await self._remove(self.record_path(key))
+        if self._local_root is not None:
+            await asyncio.to_thread(self._fs_record_remove, self.record_path(key))
+        else:
+            async with self._record_lock:
+                await self._remove(self.record_path(key))
         return removed
 
     async def delete_artifact(self, key: str) -> bool:
@@ -262,16 +314,33 @@ class OpenDALBackend(StorageBackend):
         return await self._read_record(key)
 
     async def record_set(self, key: str, data: bytes) -> None:
+        if self._local_root is not None:
+            await asyncio.to_thread(self._fs_record_set, self.record_path(key), data)
+            return
         async with self._record_lock:
             await self._write_record(key, data)
 
     async def record_pop(self, key: str) -> bytes | None:
+        if self._local_root is not None:
+            return await asyncio.to_thread(self._fs_record_remove, self.record_path(key))
         async with self._record_lock:
             data = await self._read_record(key)
             if data is None:
                 return None
             await self._remove(self.record_path(key))
             return data
+
+    async def record_pop_if_equal(self, key: str, expected: bytes) -> bool:
+        path = self.record_path(key)
+        if self._local_root is not None:
+            removed = await asyncio.to_thread(self._fs_record_remove, path, expected, compare=True)
+            return removed is not None
+        async with self._record_lock:
+            current = await self._read_record(key)
+            if current != expected:
+                return False
+            await self._remove(path)
+            return True
 
     async def _write_record_if_absent(self, path: str, data: bytes) -> bool | None:
         """Conditionally create a record, or return None when unsupported."""
@@ -389,13 +458,40 @@ class OpenDALBackend(StorageBackend):
             return None
         return {key: versions[key] for key in sorted(versions)}
 
+    async def _record_keys_under(self, key_prefix: str) -> list[str]:
+        record_root = f"{self._record_prefix}/"
+        keys: list[str] = []
+        async for path, _ in self._iter_files(f"{record_root}{key_prefix.strip('/')}"):
+            if not (path.startswith(record_root) and path.endswith(RECORD_SUFFIX)):
+                continue
+            key = path[len(record_root) : -len(RECORD_SUFFIX)]
+            if key.startswith(key_prefix):
+                keys.append(key)
+        return keys
+
     async def control_record_keys(self, prefix: str = "") -> list[str]:
         if not self.supports_list:
             return []
-        keys = [key for key in await self._all_record_keys() if key.startswith(".")]
+        key_prefix = prefix.strip("/")
+        if key_prefix:
+            prefixes = [key_prefix]
+        else:
+            prefixes = [".workers", ".jobs"]
+        keys: list[str] = []
+        for control_prefix in prefixes:
+            try:
+                keys.extend(await self._record_keys_under(control_prefix))
+            except Exception:
+                logger.warning("Could not enumerate control records under %s", control_prefix, exc_info=True)
+        if not key_prefix or key_prefix.startswith(".owner"):
+            try:
+                if await self._read_record(".owner") is not None:
+                    keys.append(".owner")
+            except Exception:
+                logger.warning("Could not read owner lease record", exc_info=True)
         if prefix:
             keys = [key for key in keys if key.startswith(prefix)]
-        return sorted(keys)
+        return sorted(set(keys))
 
     # ---- enumeration --------------------------------------------------
     @property

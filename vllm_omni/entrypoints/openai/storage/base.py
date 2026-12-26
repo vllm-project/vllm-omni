@@ -145,6 +145,17 @@ class StorageBackend(ABC):
         """Remove and return the record for ``key``, or None if absent."""
         raise NotImplementedError(f"{type(self).__name__} does not support records")
 
+    async def record_pop_if_equal(self, key: str, expected: bytes) -> bool:
+        """Remove the record only when it still equals ``expected``.
+
+        Returns True when the record was removed. Backends should override
+        this with an atomic conditional delete where supported; the default
+        is a check-then-pop fallback for non-atomic backends.
+        """
+        if await self.record_get(key) != expected:
+            return False
+        return await self.record_pop(key) == expected
+
     async def record_keys(self) -> list[str]:
         """List the keys that currently have a record.
 

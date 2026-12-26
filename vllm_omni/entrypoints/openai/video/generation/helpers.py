@@ -558,6 +558,10 @@ async def _run_video_generation_job(
         # job completed must still find it (and its artifact) after a restart.
         # A failure to persist the terminal record must NOT delete the already
         # saved artifacts; release ownership so reconcile can promote/retry it.
+        # Mark the latent clip done before persisting the terminal record: if the
+        # record write keeps failing, reconciliation can promote the saved MP4
+        # and continue_from still finds the completed latent clip.
+        await _on_latent_files(_mark_latent_source, handler, video_id)
         updated, committed = await _persist_terminal_record(video_id, updated_fields)
         if not committed:
             return
@@ -566,7 +570,6 @@ async def _run_video_generation_job(
             await _cleanup_video(video_id)
             await _on_latent_files(_discard_latent_source, handler, video_id)
             return
-        await _on_latent_files(_mark_latent_source, handler, video_id)
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
 

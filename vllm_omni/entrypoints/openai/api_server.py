@@ -598,7 +598,8 @@ async def omni_run_server_worker(
                         prune = getattr(VIDEO_STORE, "prune_expired_jobs", None)
                         if prune is not None:
                             try:
-                                await prune()
+                                expiry = _video_expiry(getattr(app.state, "openai_serving_video", None))
+                                await prune(on_expire=expiry)
                             except asyncio.CancelledError:
                                 raise
                             except Exception:
