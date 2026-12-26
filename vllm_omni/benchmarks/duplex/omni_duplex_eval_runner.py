@@ -1148,7 +1148,10 @@ async def generate_sample(
         # Use the deployment default; a text-only deployment rejects audio.
         modalities=None,
     ) as client:
-        frame_transport = select_frame_transport(_session_capabilities(client))
+        capabilities = _session_capabilities(client)
+        if prepared.capture_playout:
+            Playout.require_audio(capabilities)
+        frame_transport = select_frame_transport(capabilities)
         if input_clock:
             from vllm_omni.clients.duplex import chunk_period_ms
 
@@ -1422,6 +1425,8 @@ async def generate_sample(
             at_limit = (
                 status == "incomplete" and isinstance(details, dict) and details.get("reason") == "continuation_limit"
             )
+            if at_limit and prepared.capture_playout:
+                meta["continuation_limit"] = True
             if status not in {"completed", "cancelled"} and not at_limit:
                 errors.append(f"Response did not complete: {response}")
     # A turn may be created while closing the continuous session. Record this

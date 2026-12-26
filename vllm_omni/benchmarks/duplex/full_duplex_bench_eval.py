@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Offline scoring of paired Full-Duplex-Bench v1.5 realtime exports."""
+"""Offline scoring of Full-Duplex-Bench v1.0 and v1.5 realtime exports."""
 
 from __future__ import annotations
 
@@ -127,18 +127,26 @@ def evaluate(
     detect: Callable[[Path], Segments],
     judge: Callable[[Path], str] | None = None,
     asr: Callable[[Path], None] | None = None,
+    official: Path | None = None,
 ) -> dict[str, object]:
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    samples = discover_full_duplex_bench(root, version="1.5")
-    if not samples or len(samples) != manifest["exported_pairs"]:
-        raise ValueError("Expected all exported FDB v1.5 pairs, with at least one complete pair")
+    v10 = "exported_samples" in manifest
+    if v10 and judge is not None:
+        raise ValueError("The C-axis behavior judge requires paired FDB v1.5 recordings")
+    samples = discover_full_duplex_bench(root, version="1.0" if v10 else "1.5")
+    if not samples or len(samples) != manifest["exported_samples" if v10 else "exported_pairs"]:
+        raise ValueError("Expected all exported FDB sources, with at least one complete source")
     for sample in samples:
-        for name in ("output.wav", "clean_output.wav"):
+        for name in ("output.wav",) if v10 else ("output.wav", "clean_output.wav"):
             path = root / sample.id / name
             if not path.is_file() or path.is_symlink():
                 raise ValueError(f"Expected regular FDB recording: {path}")
     if asr:
         asr(root)
+    if v10:
+        from .full_duplex_bench_v10 import score_v10
+
+        return {"coverage": manifest, **score_v10(samples, detect, official)}
     rows = []
     subsets = {}
     for sample in samples:
@@ -170,9 +178,13 @@ def evaluate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, type=Path, help="The fdb-v1.5 directory written by --fdb-export-eval.")
+    parser.add_argument(
+        "--root", required=True, type=Path, help="The fdb-v1.0 or fdb-v1.5 directory written by --fdb-export-eval."
+    )
     parser.add_argument("--official-dir", type=Path, help="Trusted Full-Duplex-Bench v1_v1.5 checkout.")
-    parser.add_argument("--asr", action="store_true", help="Run official NeMo ASR on the four tracks (requires CUDA).")
+    parser.add_argument(
+        "--asr", action="store_true", help="Run official NeMo ASR on evaluation tracks (requires CUDA)."
+    )
     parser.add_argument(
         "--judge-base-url", help="Opt in to sending aligned transcripts to this OpenAI-compatible endpoint."
     )
@@ -197,12 +209,14 @@ def main() -> None:
         if args.judge_base_url:
             judge = BehaviorJudge(args.official_dir, args.judge_base_url, args.judge_model)
             sources["behavior_prompt_sha256"] = sha256(judge.prompt.encode()).hexdigest()
-    report = evaluate(root, detect, judge, asr)
+    report = evaluate(root, detect, judge, asr, args.official_dir)
     report["sources"] = sources
     report["silero_vad"] = version("silero-vad")
     report["judge_model"] = args.judge_model if judge else None
     report["asr_run"] = args.asr
-    target = root / ("quality.json" if judge else "timing.json")
+    coverage = report["coverage"]
+    quality = judge is not None or (isinstance(coverage, dict) and "exported_samples" in coverage)
+    target = root / ("quality.json" if quality else "timing.json")
     tmp = target.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     tmp.replace(target)

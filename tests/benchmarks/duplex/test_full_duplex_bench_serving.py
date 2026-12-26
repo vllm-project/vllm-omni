@@ -346,10 +346,31 @@ def test_failed_input_clock_units_and_rtf_coverage_survive_export(tmp_path: Path
     assert report["real_time_factor_coverage"]["excluded_failed_session"] == int(has_result)
 
 
-def test_fdb_export_rejects_v10(tmp_path):
-    args = _args(tmp_path, "--fdb-version", "1.0", "--fdb-export-eval")
-    with pytest.raises(ValueError, match="--fdb-export-eval"):
-        preprocess_serve_args(args)
+def test_fdb_export_v10(tmp_path):
+    from vllm_omni.benchmarks.duplex.playout import Playout
+
+    for key in ("1", "2", "3"):
+        _v10_sample(tmp_path / "dataset", "synthetic_pause_handling", key)
+    args = _args(tmp_path, "--fdb-version", "1.0", "--fdb-export-eval", "--num-prompts", "0")
+    preprocess_serve_args(args)
+    samples = patch.get_samples(args, None)
+    assert adapter.prepare_full_duplex_bench_sample(samples[0]).capture_playout
+    rows = []
+    for sample, metadata in zip(
+        samples, [{}, {"continuation_limit": True}, {"unfinished_response_ids": ["x"]}], strict=True
+    ):
+        output = patch.MixRequestFuncOutput(success=True)
+        output.duplex_eval_result = runner.GenerateSampleResult(
+            output=tmp_path / "unused", metadata=metadata, playout=Playout(0)
+        )
+        rows.append((sample, output))
+    result = adapter._export_recordings(rows, [0, 1, 2])
+    assert result["selected_samples"] == 3 and result["exported_samples"] == 1
+    folder = Path(result["root"]) / "synthetic_pause_handling/1"
+    assert folder.parent.parent.name == "fdb-v1.0"
+    assert {path.name for path in folder.iterdir()} == {"input.wav", "output.wav", "pause.json"}
+    with wave.open(str(folder / "output.wav")) as wav:
+        assert wav.getnframes() == 480
 
 
 @pytest.mark.asyncio

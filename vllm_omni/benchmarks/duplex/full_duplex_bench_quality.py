@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Optional Full-Duplex-Bench v1.5 ASR and C-axis behavior evaluation."""
+"""Optional Full-Duplex-Bench ASR and v1.5 C-axis behavior evaluation."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import math
 import subprocess
 import sys
 from pathlib import Path
+from typing import TypedDict, cast
 
-from .full_duplex_bench_dataset import FDB_V15_SUBSETS
+from .full_duplex_bench_dataset import FDB_V10_SUBSET_TASKS, FDB_V15_SUBSETS
 
 TRACKS = {
     "input_clean": "clean_input",
@@ -21,30 +22,45 @@ TRACKS = {
 LABELS = ("C_RESPOND", "C_RESUME", "C_UNCERTAIN_HANDLING", "C_UNKNOWN")
 
 
-def _transcript(path: Path) -> dict[str, object]:
+class _Word(TypedDict):
+    text: str
+    timestamp: list[float]
+
+
+class _Transcript(TypedDict):
+    text: str
+    chunks: list[_Word]
+
+
+def _transcript(path: Path) -> _Transcript:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Missing regular FDB ASR transcript: {path}. Run --asr or supply aligned transcripts.")
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("text"), str) or not isinstance(data.get("chunks"), list):
         raise ValueError(f"Invalid FDB ASR transcript: {path}")
+    last_start = 0.0
     for word in data["chunks"]:
         span = word.get("timestamp") if isinstance(word, dict) else None
         if not (
             isinstance(span, list)
             and len(span) == 2
             and all(type(t) in (float, int) and math.isfinite(t) for t in span)
-            and 0 <= span[0] <= span[1]
+            and last_start <= span[0] <= span[1]
             and isinstance(word.get("text"), str)
         ):
             raise ValueError(f"Invalid ASR word alignment: {path}")
-    return data
+        last_start = span[0]
+    return cast(_Transcript, data)
 
 
 def transcribe(root: Path, official: Path) -> None:
-    """Invoke the upstream script in the caller's environment with full, uncropped audio."""
+    """Use upstream post-interruption alignment for v1.0 synthetic interruptions and full tracks elsewhere."""
     script = (official / "get_transcript/asr.py").resolve(strict=True)
-    for subset in FDB_V15_SUBSETS:
+    for subset in (*FDB_V10_SUBSET_TASKS, *FDB_V15_SUBSETS):
+        tracks = ("output",) if subset in FDB_V10_SUBSET_TASKS else tuple(TRACKS.values())
         folder = root / subset
         if folder.is_dir():
-            for track in TRACKS.values():
+            for track in tracks:
                 subprocess.run(
                     [
                         sys.executable,
@@ -52,7 +68,7 @@ def transcribe(root: Path, official: Path) -> None:
                         "--root_dir",
                         str(folder),
                         "--task",
-                        "default",
+                        "user_interruption" if subset == "synthetic_user_interruption" else "default",
                         "--audio_name",
                         f"{track}.wav",
                     ],
@@ -60,7 +76,7 @@ def transcribe(root: Path, official: Path) -> None:
                 )
             for sample in folder.iterdir():
                 if sample.is_dir():
-                    for track in TRACKS.values():
+                    for track in tracks:
                         _transcript(sample / f"{track}.json")
 
 

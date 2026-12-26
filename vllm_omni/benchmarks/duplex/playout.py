@@ -25,18 +25,29 @@ class Playout:
         self._packet_index: dict[str, int] = {}
         self._acked_ms: dict[str, int] = {}
 
+    @staticmethod
+    def require_audio(capabilities: dict[str, object]) -> None:
+        for key in ("default_output_modalities", "supported_output_modalities"):
+            modalities = capabilities.get(key)
+            if isinstance(modalities, (list, tuple)) and "audio" not in modalities:
+                raise ValueError("Playout capture requires a session with audio output")
+
     def _clear(self, rid: str | None, at: int) -> None:
         if rid:
             self._cleared.add(rid)
         kept = []
+        tail = 0
         for offset, owner, pcm in self._segments:
             if rid is None or owner == rid:
                 self._cleared.add(owner)
                 pcm = pcm[: 2 * max(0, at - offset)]
             if pcm:
+                if offset >= at:
+                    offset = max(at, tail)
                 kept.append((offset, owner, pcm))
+                tail = offset + len(pcm) // 2
         self._segments = kept
-        self._tail = max((offset + len(pcm) // 2 for offset, _, pcm in kept), default=0)
+        self._tail = tail
 
     def ingest(self, events: EventCollector) -> None:
         """Retain references to new PCM packets until post-measurement rendering."""
@@ -80,12 +91,26 @@ class Playout:
             played[rid] = played.get(rid, 0) + min(len(pcm) // 2, max(0, cursor - offset))
         return {rid: frames * 1000 // self.rate for rid, frames in played.items()}
 
-    async def acknowledge(self, client: RealtimeDuplexClient) -> None:
+    async def acknowledge(self, client: RealtimeDuplexClient, *, now_s: float | None = None) -> None:
         self.ingest(client.events)
-        for rid, ms in self.played_ms(time.monotonic()).items():
+        for rid, ms in self.played_ms(time.monotonic() if now_s is None else now_s).items():
             if rid not in self._cleared and ms > self._acked_ms.get(rid, -1):
                 await client.send_playback_ack(rid, ms)
                 self._acked_ms[rid] = ms
+
+    def window(self, start_ms: int, end_ms: int) -> bytes:
+        """Read elapsed PCM only, padding gaps without rendering the queued tail."""
+        start = start_ms * self.rate // 1000
+        end = end_ms * self.rate // 1000
+        frame = bytearray(2 * (end - start))
+        for offset, _, pcm in reversed(self._segments):
+            limit = offset + len(pcm) // 2
+            if limit <= start:
+                break
+            left, right = max(start, offset), min(end, limit)
+            if right > left:
+                frame[2 * (left - start) : 2 * (right - start)] = pcm[2 * (left - offset) : 2 * (right - offset)]
+        return bytes(frame)
 
     def render(self, duration_s: float) -> bytes:
         frames = max(round(duration_s * self.rate), self._tail)

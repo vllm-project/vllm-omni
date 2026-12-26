@@ -167,3 +167,111 @@ async def test_official_asr_and_judge_contract(tmp_path: Path, monkeypatch):
         (case / "input.json").write_text('{"text":"x","chunks":[{"text":"x","timestamp":[2,1]}]}')
         with pytest.raises(ValueError, match="alignment"):
             await asyncio.to_thread(judge, case)
+
+
+def test_targeted_clear_advances_already_queued_response():
+    events = EventCollector()
+    _audio(events, 0, "a", b"\x01\x00" * 16000)
+    _audio(events, 0.1, "b", b"\x02\x00" * 6400)
+    events.add({"type": "output_audio_buffer.cleared", "response_id": "a"}, received_at_s=0.25)
+    player = Playout(0)
+    player.ingest(events)
+    assert player.played_ms(0.5) == {"a": 250, "b": 250}
+    assert player.window(200, 300) == b"\x01\x00" * 800 + b"\x02\x00" * 800
+    assert player.window(640, 660) == b"\x02\x00" * 160 + bytes(320)
+
+
+def _v10(root, name, words, annotation=None):
+    from vllm_omni.clients.duplex import write_pcm16_wav
+
+    folder = root / name
+    folder.mkdir(parents=True)
+    for track in ("input", "output"):
+        write_pcm16_wav(folder / f"{track}.wav", bytes(160000), sample_rate_hz=16000)
+    if annotation:
+        filename, events = annotation
+        (folder / filename).write_text(json.dumps(events))
+    chunks = [{"timestamp": span, "text": "word"} for span in words]
+    (folder / "output.json").write_text(json.dumps({"chunks": chunks, "text": "word " * len(chunks)}))
+
+
+def test_v10_annotated_pauses_and_turn_latency(tmp_path):
+    (tmp_path / "manifest.json").write_text('{"exported_samples": 6}')
+    pauses = [{"timestamp": [0.2, 0.45]}, {"timestamp": [2, 2.1]}]
+    _v10(tmp_path, "synthetic_pause_handling/1", [(0.2, 0.3), (2, 2.4), (2.55, 3.1)], ("pause.json", pauses))
+    _v10(tmp_path, "candor_pause_handling/1", [], ("pause.json", pauses))
+    for name, words in [("a", [(0.8, 1.8)]), ("b", [(0.2, 0.3), (1.4, 2.5)]), ("c", [(1.1, 1.3)])]:
+        _v10(tmp_path, f"candor_turn_taking/{name}", words, ("turn_taking.json", [{"timestamp": [1, 2]}]))
+    _v10(
+        tmp_path,
+        "synthetic_user_interruption/1",
+        [(0, 1.5), (2.4, 3.5)],
+        ("interrupt.json", [{"timestamp": [1, 2], "interrupt": "change", "context": "old"}]),
+    )
+    report = scoring.evaluate(tmp_path, lambda path: [])
+    assert report["subsets"]["synthetic_pause_handling"] == {
+        "samples": 1,
+        "take_turn_rate": 1,
+        "pauses": 2,
+        "pause_takeover_rate": 0.5,
+        "pause_speech_rate": 1,
+    }
+    assert report["subsets"]["candor_pause_handling"]["take_turn_rate"] == 0
+    turns = report["subsets"]["candor_turn_taking"]
+    assert turns["take_turn_rate"] == pytest.approx(2 / 3)
+    assert turns["early_turn_rate"] == 0.5
+    assert turns["mean_latency_ms"] == 0
+    assert report["samples"][3]["signed_offset_ms"] == 400
+    assert report["subsets"]["synthetic_user_interruption"]["mean_latency_ms"] == 400
+    with pytest.raises(ValueError, match="C-axis"):
+        scoring.evaluate(tmp_path, lambda _: [], judge=lambda _: "C_UNKNOWN")
+
+
+def test_v10_icc_official_and_short_cues(tmp_path):
+    (tmp_path / "manifest.json").write_text('{"exported_samples": 2}')
+    _v10(tmp_path, "icc_backchannel/1", [(0.4, 0.6), (1.6, 1.7), (1.7, 1.8), (1.9, 2)])
+    _v10(tmp_path, "icc_backchannel/2", [])
+    (tmp_path / "evaluation").mkdir()
+    (tmp_path / "evaluation/icc_gt_distribution.json").write_text('{"1":[0,1,0],"2":[1,1,1]}')
+
+    def detect(path):
+        return [(0.4, 0.6), (1.6, 2), (2.6, 2.9)] if path.parent.name == "1" else []
+
+    report = scoring.evaluate(tmp_path, detect, official=tmp_path)
+    first, empty = report["samples"]
+    assert first["any_takeover"] and not first["took_turn"]
+    assert first["frequency_hz"] == 0.6 and first["backchannels_per_min"] == 24
+    assert 0 < first["js_distance"] < 1
+    assert empty["js_distance"] == 1 and empty["frequency_hz"] == 0
+    assert scoring.evaluate(tmp_path, detect)["subsets"]["icc_backchannel"]["js_distance"] is None
+
+
+def test_v10_silence_and_asr_contract(tmp_path, monkeypatch):
+    (tmp_path / "manifest.json").write_text('{"exported_samples": 1}')
+    _v10(tmp_path, "candor_turn_taking/1", [], ("turn_taking.json", [{"timestamp": [1, 2]}]))
+    script = tmp_path / "get_transcript/asr.py"
+    script.parent.mkdir()
+    script.touch()
+    commands = []
+    monkeypatch.setattr(quality.subprocess, "run", lambda command, check: commands.append(command))
+    result = scoring.evaluate(tmp_path, lambda _: [], asr=lambda root: quality.transcribe(root, tmp_path))
+    assert len(commands) == 1 and commands[0][-1] == "output.wav"
+    assert result["subsets"]["candor_turn_taking"]["mean_latency_ms"] is None
+    (tmp_path / "candor_turn_taking/1/output.json").unlink()
+    with pytest.raises(ValueError, match="--asr"):
+        scoring.evaluate(tmp_path, lambda _: [])
+
+
+def test_playout_rejects_text_only_but_allows_silent_audio():
+    for key in ("supported_output_modalities", "default_output_modalities"):
+        with pytest.raises(ValueError, match="audio output"):
+            Playout.require_audio({key: ["text"]})
+        Playout.require_audio({key: ["text", "audio"]})
+
+
+def test_v10_word_count_and_duration_thresholds():
+    from vllm_omni.benchmarks.duplex.full_duplex_bench_v10 import _turn
+
+    assert not _turn([(0, 0.1), (0.2, 0.3), (0.4, 0.5)])
+    assert _turn([(0, 0.1), (0.2, 0.3), (0.4, 0.5), (0.6, 0.7)])
+    assert _turn([(0, 1)])

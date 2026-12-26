@@ -309,7 +309,7 @@ def add_full_duplex_bench_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--fdb-export-eval",
         action="store_true",
-        help="Export paired v1.5 evaluation WAVs after replay. Native audio uses 20 ms appends for alignment.",
+        help="Export v1.0 or paired v1.5 evaluation WAVs after replay. Native audio uses 20 ms appends for alignment.",
     )
     group.add_argument(
         "--fdb-ref-audio",
@@ -1259,10 +1259,8 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
         or getattr(args, "realtime_video_candidate", None)
     ):
         _preprocess_realtime_video_args(args)
-    if getattr(args, "fdb_export_eval", False) and (
-        args.dataset_name != "full-duplex-bench" or args.fdb_version != "1.5"
-    ):
-        raise ValueError("--fdb-export-eval requires --dataset-name full-duplex-bench --fdb-version 1.5")
+    if getattr(args, "fdb_export_eval", False) and args.dataset_name != "full-duplex-bench":
+        raise ValueError("--fdb-export-eval requires --dataset-name full-duplex-bench")
     if getattr(args, "dataset_name", None) == "full-duplex-bench":
         if args.backend != "openai-realtime-duplex" or args.endpoint != "/v1/realtime":
             raise ValueError("Full-Duplex-Bench requires --backend openai-realtime-duplex --endpoint /v1/realtime")

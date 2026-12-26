@@ -17,6 +17,8 @@ from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput, RequestFuncOutput
 
 from vllm_omni.benchmarks.duplex.full_duplex_bench_dataset import (
+    FDB_V10_ANNOTATIONS,
+    FDB_V10_SUBSET_TASKS,
     FullDuplexBenchInput,
     FullDuplexBenchSample,
     discover_full_duplex_bench,
@@ -174,7 +176,7 @@ def finalize_full_duplex_bench(
         [output for _, output in rows],
     )
     if rows[0][0].export_eval:
-        summary["evaluation"] = _export_pairs(rows, published)
+        summary["evaluation"] = _export_recordings(rows, published)
     if summary["published_with_unfinished_responses"]:
         logger.warning(
             "Published Full-Duplex-Bench sessions with unfinished responses: %d/%d",
@@ -189,18 +191,21 @@ def finalize_full_duplex_bench(
     }
 
 
-def _export_pairs(
+def _export_recordings(
     rows: list[tuple[FullDuplexBenchSampleRequest, RequestFuncOutput]], published: list[int]
 ) -> dict[str, object]:
-    """Only publish complete, measured input/control pairs for offline scoring."""
+    """Only publish complete, measured sources for offline scoring."""
     from vllm_omni.clients.duplex import write_pcm16_wav
 
-    root = rows[0][0].response_root / "fdb-v1.5"
+    version = rows[0][0].version
+    paired = version == "1.5"
+    required = {"input", "clean_input"} if paired else {"input"}
+    root = rows[0][0].response_root / f"fdb-v{version}"
     root.mkdir()
-    pairs: dict[str, dict[str, tuple[FullDuplexBenchSampleRequest, GenerateSampleResult]]] = {}
+    sources: dict[str, dict[str, tuple[FullDuplexBenchSampleRequest, GenerateSampleResult]]] = {}
     completed = set(published)
     for index, (request, output) in enumerate(rows):
-        variants = pairs.setdefault(request.source_id, {})
+        variants = sources.setdefault(request.source_id, {})
         if index not in completed:
             continue
         result = getattr(output, "duplex_eval_result", None)
@@ -208,12 +213,13 @@ def _export_pairs(
             isinstance(result, GenerateSampleResult)
             and result.playout is not None
             and not result.metadata.get("unfinished_response_ids")
+            and not result.metadata.get("continuation_limit")
         ):
             variants[request.variant] = request, result
 
     excluded = []
-    for source_id, variants in pairs.items():
-        if variants.keys() != {"input", "clean_input"}:
+    for source_id, variants in sources.items():
+        if variants.keys() != required:
             excluded.append(source_id)
             continue
         folder = root / source_id
@@ -223,10 +229,22 @@ def _export_pairs(
             playout = result.playout
             assert source is not None and playout is not None
             if variant == "input":
-                shutil.copyfile(source.with_name("metadata.json"), folder / "metadata.json")
+                annotation = (
+                    "metadata.json" if paired else FDB_V10_ANNOTATIONS.get(FDB_V10_SUBSET_TASKS[request.subset])
+                )
+                if annotation:
+                    shutil.copyfile(source.with_name(annotation), folder / annotation)
             shutil.copyfile(source, folder / f"{variant}.wav")
             target = "output.wav" if variant == "input" else "clean_output.wav"
-            write_pcm16_wav(folder / target, playout.render(request.input_duration_s), sample_rate_hz=playout.rate)
-    manifest = {"selected_pairs": len(pairs), "exported_pairs": len(pairs) - len(excluded), "excluded_ids": excluded}
+            pcm = playout.render(request.input_duration_s)
+            if not paired and FDB_V10_SUBSET_TASKS[request.subset] in ("pause_handling", "backchannel"):
+                pcm = pcm[: 2 * round(request.input_duration_s * playout.rate)]
+            write_pcm16_wav(folder / target, pcm, sample_rate_hz=playout.rate)
+    unit = "pairs" if paired else "samples"
+    manifest = {
+        f"selected_{unit}": len(sources),
+        f"exported_{unit}": len(sources) - len(excluded),
+        "excluded_ids": excluded,
+    }
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {"root": str(root), **manifest}
