@@ -42,10 +42,14 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
-    uses_native_mrv2_data_plane,
+    uses_native_data_plane,
 )
 from vllm_omni.model_executor.mm_request_rng import supports_mm_request_rng
-from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode, supports_multi_frame_decode
+from vllm_omni.model_executor.models.interfaces import (
+    SupportsKStepDecode,
+    get_model_capability,
+    supports_multi_frame_decode,
+)
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker import staged_writes
@@ -56,7 +60,7 @@ from vllm_omni.worker.model_states.intermediate_buffer import (
 )
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
-from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
+from vllm_omni.worker.prefix_cache import StageOutputPrefixCacheMixin
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 from vllm_omni.worker.sampling_utils import sanitize_sampling_params_min_tokens_stop_ids
 from vllm_omni.worker.warmup import is_warmup_request
@@ -90,25 +94,25 @@ def _needs_capture_tensor_unwrap(model: Any) -> bool:
     if getattr(model, "_returns_tuple", False):
         return True
     # Native drafters own their (hidden states, target layers) tuple.
-    if getattr(model, "mrv2_forward_returns_native_aux", False) is True:
+    if get_model_capability(model, "forward_returns_native_aux") is True:
         return False
     # Some models build multimodal outputs from the live batch after replay.
     return bool(getattr(model, "have_multimodal_outputs", False)) and (
-        getattr(model, "mrv2_forward_returns_tensor", False) is not True
+        get_model_capability(model, "forward_returns_tensor") is not True
     )
 
 
 def _supports_full_graph_aux_outputs(model: Any) -> bool:
     """Tuple-returning model whose auxiliary output FULL graphs may replay.
 
-    The model declares ``supports_mrv2_full_graph_aux_outputs`` when its
+    The model declares ``supports_full_graph_aux_outputs`` when its
     auxiliary output is a tensor-only pytree with the same structure for every
     batch shape and each leaf's leading dimension is the token axis.
     """
-    return _needs_capture_tensor_unwrap(model) and bool(getattr(model, "supports_mrv2_full_graph_aux_outputs", False))
+    return _needs_capture_tensor_unwrap(model) and bool(get_model_capability(model, "supports_full_graph_aux_outputs"))
 
 
-class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
+class OmniGPUModelRunner(StageOutputPrefixCacheMixin, GPUModelRunner):
     """Thin layer over v2 ``GPUModelRunner`` for Omni lifecycle hooks."""
 
     supports_mm_inputs: bool
@@ -189,7 +193,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         num_tokens = hidden.shape[0]
         if not leaves or any(not isinstance(leaf, torch.Tensor) or leaf.shape[:1] != (num_tokens,) for leaf in leaves):
             raise RuntimeError(
-                f"{type(self.model).__name__} declares supports_mrv2_full_graph_aux_outputs, but its auxiliary "
+                f"{type(self.model).__name__} declares supports_full_graph_aux_outputs, but its auxiliary "
                 "output is not a non-empty tensor pytree on the token axis"
             )
         if self._aux_output_spec is None:
@@ -333,7 +337,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._hidden_state_req_ids = set()
         self._omni_data_plane = (
             OmniRunnerDataPlane(self.vllm_config, self.model_config)
-            if uses_native_mrv2_data_plane(self.model_config)
+            if uses_native_data_plane(self.model_config)
             else None
         )
 
@@ -870,7 +874,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         frames = talker_kstep_frames(
             self.model_config.model_stage, self.vllm_config.speculative_config, model_config=self.model_config
         )
-        supports_multi_frame_decode(self.model, mrv2=frames > 1)
+        supports_multi_frame_decode(self.model, require_kstep_hooks=frames > 1)
         return frames
 
     def _prompt_logits_fn(self) -> Any:
@@ -941,7 +945,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     marked.append(info)
             extra["model_intermediate_buffer"] = marked
             extra["runtime_additional_information"] = marked
-        cast(SupportsMRv2MultiFrameDecode, self.model).prepare_kstep_inputs(
+        cast(SupportsKStepDecode, self.model).prepare_kstep_inputs(
             extra,
             num_reqs=num_reqs,
             prefilling=prefilling,
@@ -964,7 +968,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         spans = extra.get("request_token_spans") or []
         # Replace the first placeholder with the confirmed previous codec.
-        cast(SupportsMRv2MultiFrameDecode, self.model).rewrite_kstep_initial_embeds(
+        cast(SupportsKStepDecode, self.model).rewrite_kstep_initial_embeds(
             model_inputs.get("inputs_embeds"), extra, spans, model_inputs.get("input_ids")
         )
         from vllm_omni.worker.talker_cuda_graph import begin_cuda_narrow_step
@@ -1237,7 +1241,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
             expected_frames = self._kstep_frames
             if expected_frames and not any(is_warmup_request(req_id) for req_id in input_batch.req_ids):
-                cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
+                cast(SupportsKStepDecode, self.model).flush_cuda_kstep_feedback()
                 kstep_extra = self._build_kstep_model_kwargs_extra(model_inputs, input_batch)
             if kstep_extra and scheduler_output.scheduled_spec_decode_tokens:
                 kstep_frames = talker_multiframe.applies(self.model, kstep_extra)

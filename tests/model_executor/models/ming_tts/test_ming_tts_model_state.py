@@ -58,19 +58,19 @@ def test_ming_tts_bundled_profiles_resolve_on_native_mrv2(
     )
     assert resolution.pipeline_config is pipeline
     assert [s.model_config.use_v2_model_runner for s in resolution.stage_configs] == [True, True]
-    assert [s.model_config.supports_native_mrv2_data_plane for s in resolution.stage_configs] == [True, True]
+    assert [s.model_config.supports_native_data_plane for s in resolution.stage_configs] == [True, True]
     # Stage-0 decode state is not in the token stream, so recompute must fail loudly.
     assert resolution.stage_by_id(0).model_config.recompute_preemption == "fail"
 
     engine_args = [build_engine_args_dict_from_omni_stage_config(stage, model) for stage in resolution.stage_configs]
     assert [args["use_v2_model_runner"] for args in engine_args] == [True, True]
-    assert [args["supports_native_mrv2_data_plane"] for args in engine_args] == [True, True]
+    assert [args["supports_native_data_plane"] for args in engine_args] == [True, True]
     assert engine_args[0]["recompute_preemption"] == "fail"
 
     deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform=platform)
     legacy_stages = merge_pipeline_deploy(pipeline, deploy)
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in legacy_stages] == [True, True]
-    assert [s.yaml_engine_args["supports_native_mrv2_data_plane"] for s in legacy_stages] == [True, True]
+    assert [s.yaml_engine_args["supports_native_data_plane"] for s in legacy_stages] == [True, True]
     assert legacy_stages[0].yaml_engine_args["recompute_preemption"] == "fail"
 
 

@@ -96,7 +96,7 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
 
     # forward returns only temporal hidden states; the model-state builds
     # multimodal outputs after replay, so MRv2 can capture the full backbone.
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -180,7 +180,7 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
     # ------------------------------------------------------------------
     # Core forward / logits
     # ------------------------------------------------------------------
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import PersonaPlexModelState
 
         # The state owns fresh token-major outputs, filled after sampling.

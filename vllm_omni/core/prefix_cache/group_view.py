@@ -18,7 +18,7 @@ import torch
 from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, OmniPrefixCacheUnmatchError, PrefixCacheConfig
 
 
-class MRv2FullAttentionGroupView:
+class BlockLedgerGroupView:
     """View for Model Runner V2, whose block table has no host copy.
 
     Block ids come from the adapter's per-request ledger (built from the
@@ -37,7 +37,7 @@ class MRv2FullAttentionGroupView:
 
     def _batch(self) -> Any:
         if self._input_batch is None:
-            raise OmniPrefixCacheUnmatchError("MRv2 prefix-cache view has no bound input batch")
+            raise OmniPrefixCacheUnmatchError("prefix-cache block ledger has no bound input batch")
         return self._input_batch
 
     def batch_req_ids(self) -> list[str]:
@@ -71,8 +71,8 @@ class MRv2FullAttentionGroupView:
         return torch.from_numpy(np.concatenate(parts))
 
 
-def check_mrv2_prefix_cache_layout(*, block_sizes: list[int], block_size: int, dcp_size: int) -> None:
-    """Reject MRv2 layouts the ledger slot math cannot mirror.
+def check_prefix_cache_layout(*, block_sizes: list[int], block_size: int, dcp_size: int) -> None:
+    """Reject layouts the block ledger cannot mirror.
 
     MRv2 block tables hold allocator block ids and its slot mapping uses the
     allocator block size; kernel-block splitting stays inside attention
@@ -208,3 +208,7 @@ def stage_prefix_cache_config(
         scheduler_config=scheduler_config,
         model_config=model_config,
     )
+
+
+MRv2FullAttentionGroupView = BlockLedgerGroupView
+check_mrv2_prefix_cache_layout = check_prefix_cache_layout

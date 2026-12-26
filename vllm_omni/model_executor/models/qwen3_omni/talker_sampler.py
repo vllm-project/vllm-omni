@@ -159,5 +159,5 @@ class Qwen3OmniTalkerSampler(OmniSampler):
         return sampled, masked
 
 
-def mrv2_talker_sampler(sampler: Any) -> tuple[Qwen3OmniTalkerSampler, None]:
+def create_talker_sampler(sampler: Any) -> tuple[Qwen3OmniTalkerSampler, None]:
     return Qwen3OmniTalkerSampler(sampler), None

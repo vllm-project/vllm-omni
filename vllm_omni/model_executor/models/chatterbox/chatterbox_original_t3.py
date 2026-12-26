@@ -10,7 +10,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.llama import LlamaModel
 from vllm.sampling_params import SamplingParams
 
-from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2CFGSampler
+from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxCFGSamplerAdapter
 from vllm_omni.model_executor.models.chatterbox.chatterbox_t3 import ChatterboxT3ForConditionalGeneration
 from vllm_omni.model_executor.models.chatterbox.original_heads import (
     ORIGINAL_SPEECH_POSITIONS,
@@ -116,7 +116,7 @@ class ChatterboxOriginalT3(ChatterboxT3ForConditionalGeneration):
         )
         return input_ids, original_speech_embeds(self.heads, input_ids, positions), [{} for _ in req_infos]
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self, *, input_ids: torch.Tensor, input_embeds: torch.Tensor, req_infos: list[dict]
     ) -> tuple:
         ids, embeds, updates = self.preprocess_decode_batch(input_ids=input_ids, req_infos=req_infos)
@@ -127,8 +127,8 @@ class ChatterboxOriginalT3(ChatterboxT3ForConditionalGeneration):
         """Return raw logits; reserved-token masking follows the CFG subtraction."""
         return self.heads.speech_head(hidden_states)
 
-    def mrv2_custom_sampler(self, sampler):
-        return ChatterboxMRv2CFGSampler(sampler, self.cfg_pairs), None
+    def create_custom_sampler(self, sampler):
+        return ChatterboxCFGSamplerAdapter(sampler, self.cfg_pairs), None
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         for req_id in req_ids:

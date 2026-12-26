@@ -816,7 +816,7 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
-    model._mrv2_encoded_conditioning = OrderedDict()
+    model._encoded_conditioning = OrderedDict()
     tokens = [torch.tensor([2, 3]), torch.tensor([4, 5, 6])]
     feats = [torch.full((4, 2), 1.0), torch.full((6, 2), 2.0)]
     speakers = [torch.full((1, 3), 1.0), torch.full((1, 3), 2.0)]
@@ -1024,7 +1024,7 @@ def test_talker_output_contract(monkeypatch, mrv2, packed):
     model.make_omni_output = lambda *args, **kwargs: sentinel
     if mrv2:
         model._sampling_eps = 1e-6
-        model.mrv2_custom_sampler(SimpleNamespace(penalties_state=None))
+        model.create_custom_sampler(SimpleNamespace(penalties_state=None))
     output = model.forward(torch.ones(2, dtype=torch.long), torch.arange(2), inputs_embeds=hidden)
     assert output is hidden
 

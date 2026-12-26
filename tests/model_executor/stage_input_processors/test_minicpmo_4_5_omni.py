@@ -1198,15 +1198,15 @@ def test_venus_mixed_delegate_zero_frames_reaches_tool_parser(split_delegate, tu
         # Without sentence-final punctuation, turn-end draining permits EOS
         # immediately. Verify the real sampler mask before injecting that sample.
         prefill, _ = _batch([dict(slot=0, prompt_len=1, computed=0, span=[0], prefill=True)])
-        talker.make_omni_output_mrv2(
+        talker.make_omni_output_from_batch(
             torch.zeros((1, 4)),
             input_batch=prefill,
             req_states=_req_states({0: 1}),
             model_intermediate_buffer=[info],
         )
-        assert not talker._mrv2_masked_eos[0].item()
+        assert not talker._masked_eos[0].item()
         batch, _ = _batch([dict(slot=0, prompt_len=1, computed=1, span=[_EOS], prefill=False)])
-        output = talker.make_omni_output_mrv2(
+        output = talker.make_omni_output_from_batch(
             torch.zeros((1, 4)),
             input_batch=batch,
             req_states=_req_states({0: 1}),

@@ -370,7 +370,7 @@ source or another backend's CI lane does not establish support for a retired
 workflow.
 
 MRv2 native downstream receivers accept turn-based requests. A pipeline that
-sets `supports_duplex_mrv2` also accepts duplex sessions on those stages;
+sets `supports_duplex` also accepts duplex sessions on those stages;
 Qwen3-Omni and MiniCPM-o 4.5 set that flag. Resumable streaming input without
 a model-owned V2 implementation is unsupported. Pipeline parallelism and
 prefill context parallelism greater than one remain unsupported by the Omni
@@ -378,6 +378,22 @@ V2 runner. These are source-defined limits, not a claim that model or hardware
 validation has passed.
 
 ### Stage fields
+
+#### Pipeline capabilities
+
+Pipeline authors declare `supports_native_data_plane` and `supports_duplex`
+on `StagePipelineConfig`. Deploy YAML and CLI overrides cannot enable these
+capabilities. The stage sampler lists unsupported keys in
+`unsupported_sampling_params`. An active value fails during deployment for
+stage defaults or before queue admission for request parameters. Neutral
+values such as `repetition_penalty=1.0` pass. An explicit `logprobs=0` still
+requests a log probability and fails if the stage excludes `logprobs`.
+
+Existing pipeline constructors may still pass `supports_native_mrv2_data_plane`,
+`supports_duplex_mrv2` and `mrv2_unsupported_sampling_params`. Passing a
+canonical field and its deprecated alias with conflicting values raises
+`ValueError`. Access and serialize the resulting config with the canonical
+names.
 
 #### Operator backends
 

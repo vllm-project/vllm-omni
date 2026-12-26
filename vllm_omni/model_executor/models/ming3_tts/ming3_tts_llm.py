@@ -136,7 +136,7 @@ class Ming3TTSLLMModel(MingLLMModel, HasInnerState, IsHybrid, SupportsPP):
         self._pending_postprocess_updates: dict[str, dict[str, Any]] = {}
         self._last_ming_next_token_ids = None
         # Model Runner V2: the step's continue/stop tokens, decided on the device.
-        self._mrv2_next_token_ids: torch.Tensor | None = None
+        self._next_token_ids: torch.Tensor | None = None
         self._last_text_mode = False
         self._init_cfm_graph_state()
         self._request_generators: dict[str, torch.Generator] = {}
@@ -460,10 +460,10 @@ class Ming3TTSLLMModel(MingLLMModel, HasInnerState, IsHybrid, SupportsPP):
     def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: Any = None) -> torch.Tensor | None:
         if self._last_text_mode or hidden_states is None or hidden_states.numel() == 0:
             return super().compute_logits(hidden_states, sampling_metadata)
-        device_token_ids = self._mrv2_next_token_ids
+        device_token_ids = self._next_token_ids
         if device_token_ids is not None and device_token_ids.numel() == hidden_states.shape[0]:
             # Model Runner V2 decides every row's token on the device.
-            self._mrv2_next_token_ids = None
+            self._next_token_ids = None
             logits = torch.full(
                 (hidden_states.shape[0], self.ming_config.llm_vocab_size),
                 float("-inf"),

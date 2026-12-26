@@ -320,7 +320,7 @@ def test_moss_realtime_talker_mrv2_enables_full_cuda_graph_capture() -> None:
     model = object.__new__(MossTTSRealtimeTalkerForGeneration)
     nn.Module.__init__(model)
     assert model.have_multimodal_outputs is True
-    assert model.mrv2_forward_returns_tensor is True
+    assert model.forward_returns_tensor is True
 
     runner = object.__new__(OmniGPUModelRunner)
     runner.model = model

@@ -9,10 +9,10 @@ import math
 import re
 import warnings
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import InitVar, asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 from transformers import PretrainedConfig
 from vllm.config import KernelConfig
@@ -44,6 +44,8 @@ _RUNTIME_ONLY_OVERRIDE_FIELDS = frozenset(
 
 _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
+    "supports_native_data_plane",
+    "supports_duplex",
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
     "supports_resumable_speech",
@@ -453,6 +455,54 @@ def _scheduler_path(cls: type[VLLMScheduler] | None) -> str | None:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+_StageConfigT = TypeVar("_StageConfigT")
+
+_STAGE_CAPABILITY_ALIASES: tuple[tuple[str, str, bool], ...] = (
+    ("supports_native_data_plane", "supports_native_mrv2_data_plane", False),
+    ("supports_duplex", "supports_duplex_mrv2", False),
+    ("unsupported_sampling_params", "mrv2_unsupported_sampling_params", True),
+)
+
+
+def _normalize_stage_capability_aliases(cls: type[_StageConfigT]) -> type[_StageConfigT]:
+    """Normalize deprecated capability keywords once at the config boundary."""
+    generated_init = cls.__init__
+    positional_indices = {
+        f.name: idx for idx, f in enumerate(f for f in fields(cast(Any, cls)) if f.init and not f.kw_only)
+    }
+
+    @functools.wraps(generated_init)
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        for canonical, legacy, is_tuple in _STAGE_CAPABILITY_ALIASES:
+            legacy_value = kwargs.pop(legacy, None)
+            if legacy_value is None:
+                continue
+            normalized_legacy = tuple(legacy_value) if is_tuple else legacy_value
+            idx = positional_indices[canonical]
+            if idx < len(args):
+                canonical_value = args[idx]
+                has_canonical = True
+            elif canonical in kwargs:
+                canonical_value = kwargs[canonical]
+                has_canonical = True
+            else:
+                canonical_value = None
+                has_canonical = False
+            if has_canonical:
+                normalized_canonical = (
+                    tuple(canonical_value) if is_tuple and canonical_value is not None else canonical_value
+                )
+                if normalized_canonical != normalized_legacy:
+                    raise ValueError(f"Conflicting values for {canonical} and its deprecated alias {legacy}")
+            else:
+                kwargs[canonical] = normalized_legacy
+        generated_init(self, *args, **kwargs)
+
+    cls.__init__ = init  # type: ignore[method-assign]
+    return cls
+
+
+@_normalize_stage_capability_aliases
 @dataclass(frozen=True)
 class StagePipelineConfig:
     """Fixed topology for one stage (frozen, not user-configurable)."""
@@ -498,17 +548,10 @@ class StagePipelineConfig:
     # Alternates picked by ``merge_pipeline_deploy`` based on ``deploy.async_chunk``.
     async_chunk_process_next_stage_input_func: str | None = None
     sync_process_input_func: str | None = None
-    supports_native_mrv2_data_plane: bool = False
-    supports_duplex_mrv2: bool = False
+    supports_native_data_plane: bool = False
+    supports_duplex: bool = False
     supports_resumable_speech: bool = False
-    # Sampling keys this stage's V2 runner does not
-    # support. Checked against ``default_sampling_params`` at deploy-merge time
-    # and request sampling at the frontend admission boundary. An unsupported
-    # default fails at startup, while an unsupported
-    # request fails before it can enter the engine queue. Keys whose
-    # engine-default value is neutral (e.g. repetition_penalty=1.0) pass; any
-    # non-neutral value fails.
-    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
+    unsupported_sampling_params: tuple[str, ...] = ()
     # Rewrites the Stage-0 view of a raw prompt before vLLM input processing.
     # The callable receives ``(prompt, sampling_params_list)``; downstream
     # stages continue to receive the original prompt. It also runs on
@@ -571,6 +614,20 @@ class StagePipelineConfig:
     extras: dict[str, Any] = field(default_factory=dict)
     # Set by a model whose stage cannot start on the current runner.
     unsupported_runner_reason: str | None = None
+
+    supports_native_mrv2_data_plane: InitVar[bool | None] = field(default=None, kw_only=True)
+    supports_duplex_mrv2: InitVar[bool | None] = field(default=None, kw_only=True)
+    mrv2_unsupported_sampling_params: InitVar[tuple[str, ...] | list[str] | None] = field(default=None, kw_only=True)
+
+    def __post_init__(
+        self,
+        supports_native_mrv2_data_plane: bool | None,
+        supports_duplex_mrv2: bool | None,
+        mrv2_unsupported_sampling_params: tuple[str, ...] | list[str] | None,
+    ) -> None:
+        del supports_native_mrv2_data_plane, supports_duplex_mrv2, mrv2_unsupported_sampling_params
+        if not isinstance(self.unsupported_sampling_params, tuple):
+            object.__setattr__(self, "unsupported_sampling_params", tuple(self.unsupported_sampling_params))
 
     def default_worker_cls(self) -> str | None:
         if not self.worker_cls_by_platform:
@@ -1549,21 +1606,21 @@ def _extract_platform_overrides(ps: dict[str, Any]) -> PlatformOverrides:
 # Unlisted keys have no scalar neutral; an empty value (None, [], {}) passes.
 # logprobs/prompt_logprobs stay unlisted: 0 still requests the sampled
 # token's logprob, and the request path rejects any explicit value.
-_MRV2_NEUTRAL_SAMPLING_VALUES: dict[str, Any] = {
+_NEUTRAL_SAMPLING_VALUES: dict[str, Any] = {
     "frequency_penalty": 0.0,
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0,
     "min_tokens": 0,
     "min_p": 0.0,
 }
-_MRV2_EXPLICIT_SAMPLING_PARAMS = frozenset({"logprobs", "prompt_logprobs"})
+_EXPLICIT_SAMPLING_PARAMS = frozenset({"logprobs", "prompt_logprobs"})
 
 
-def get_unsupported_mrv2_sampling_params(
+def get_unsupported_sampling_params(
     params: Mapping[str, Any] | Any,
     unsupported: Collection[str],
 ) -> tuple[str, ...]:
-    """Return unsupported MRV2 sampling keys that are active in *params*.
+    """Return unsupported sampling keys that are active in *params*.
 
     The same neutral-value rules apply to deploy defaults and request objects.
     ``logprobs`` and ``prompt_logprobs`` are presence-sensitive: even zero
@@ -1573,10 +1630,10 @@ def get_unsupported_mrv2_sampling_params(
     bad: list[str] = []
     for key in unsupported:
         value = params.get(key) if isinstance(params, Mapping) else getattr(params, key, None)
-        if key in _MRV2_EXPLICIT_SAMPLING_PARAMS:
+        if key in _EXPLICIT_SAMPLING_PARAMS:
             invalid = value is not None
-        elif key in _MRV2_NEUTRAL_SAMPLING_VALUES:
-            invalid = value not in (_MRV2_NEUTRAL_SAMPLING_VALUES[key], None, [], {})
+        elif key in _NEUTRAL_SAMPLING_VALUES:
+            invalid = value not in (_NEUTRAL_SAMPLING_VALUES[key], None, [], {})
         else:
             # Collection-valued options (allowed_token_ids, bad_words, and
             # logit_bias) are neutral when empty; any populated value is active.
@@ -1782,13 +1839,13 @@ def resolve_stage_runner_args(
     """Resolve the stage's runner and transport capabilities for both config projections."""
     if ps.unsupported_runner_reason:
         raise ValueError(f"stage {ps.stage_id} ({ps.model_stage}): {ps.unsupported_runner_reason}")
-    use_mrv2 = ps.execution_type is not StageExecutionType.DIFFUSION
-    streaming = use_mrv2 and resolve_stage_async_chunk(deploy, stage)
-    validate_native_mrv2_session(deploy, ps, streaming=streaming)
+    is_llm_stage = ps.execution_type is not StageExecutionType.DIFFUSION
+    streaming = is_llm_stage and resolve_stage_async_chunk(deploy, stage)
+    validate_native_session(deploy, ps, streaming=streaming)
     if (
-        use_mrv2
+        is_llm_stage
         and not streaming
-        and not ps.supports_native_mrv2_data_plane
+        and not ps.supports_native_data_plane
         and (
             (has_downstream_stages and ps.custom_process_next_stage_input_func)
             or (bool(ps.input_sources) and ps.requires_full_payload_input)
@@ -1796,23 +1853,27 @@ def resolve_stage_runner_args(
     ):
         raise ValueError(
             f"stage {ps.stage_id} ({ps.model_stage}): non-streaming worker connector transport "
-            "requires supports_native_mrv2_data_plane=True (or enable async_chunk: true)"
+            "requires supports_native_data_plane=True (or enable async_chunk: true)"
         )
     return {
-        "use_v2_model_runner": use_mrv2,
-        "supports_native_mrv2_data_plane": streaming or ps.supports_native_mrv2_data_plane,
+        "use_v2_model_runner": is_llm_stage,
+        "supports_native_data_plane": streaming or ps.supports_native_data_plane,
         "supports_resumable_speech": ps.supports_resumable_speech,
     }
 
 
-def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig, *, streaming: bool = False) -> None:
-    """Reject session modes a downstream MRv2 native-data-plane stage lacks."""
-    if not (streaming or ps.supports_native_mrv2_data_plane) or not ps.input_sources:
+def validate_native_session(deploy: DeployConfig, ps: StagePipelineConfig, *, streaming: bool = False) -> None:
+    """Check that a downstream native receiver supports the requested session mode."""
+    if not (streaming or ps.supports_native_data_plane) or not ps.input_sources:
         return
-    if deploy.session_mode == "duplex" and ps.supports_duplex_mrv2:
+    if deploy.session_mode == "duplex" and ps.supports_duplex:
         return
     if deploy.session_mode != "turn":
         raise ValueError(f"stage {ps.stage_id} supports session_mode 'turn' only, got {deploy.session_mode!r}")
+
+
+get_unsupported_mrv2_sampling_params = get_unsupported_sampling_params
+validate_native_mrv2_session = validate_native_session
 
 
 def resolve_stage_async_chunk(deploy: DeployConfig, stage: StageDeployConfig | None) -> bool:
@@ -1952,7 +2013,7 @@ def _build_engine_args(
             has_downstream_stages=bool(engine_args["has_downstream_stages"]),
         )
     )
-    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    engine_args["supports_duplex"] = bool(ps.supports_duplex)
     engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if ps.omni_kv_config:
         engine_args["omni_kv_config"] = dict(ps.omni_kv_config)
@@ -1983,11 +2044,11 @@ def merge_sampling_constraints(
 def resolve_stage_sampling_defaults(ps: StagePipelineConfig, ds: StageDeployConfig | None) -> dict[str, Any]:
     """Merge stage defaults and enforce the model's sampling limits on the effective values."""
     params = merge_sampling_constraints(ds.default_sampling_params if ds is not None else None, ps.sampling_constraints)
-    bad = get_unsupported_mrv2_sampling_params(params, ps.mrv2_unsupported_sampling_params)
+    bad = get_unsupported_sampling_params(params, ps.unsupported_sampling_params)
     if bad:
         raise ValueError(
             f"stage {ps.stage_id}: default_sampling_params {bad} are not supported by this model's "
-            "Model Runner V2 path; remove the unsupported parameters"
+            "stage sampler; remove the unsupported parameters"
         )
     return params
 
@@ -2019,8 +2080,8 @@ def _build_extras(
         extras["first_frame_connector_spec_func"] = ps.first_frame_connector_spec_func
     if ps.first_frame_finalize_func:
         extras["first_frame_finalize_func"] = ps.first_frame_finalize_func
-    if ps.mrv2_unsupported_sampling_params:
-        extras["mrv2_unsupported_sampling_params"] = tuple(ps.mrv2_unsupported_sampling_params)
+    if ps.unsupported_sampling_params:
+        extras["unsupported_sampling_params"] = tuple(ps.unsupported_sampling_params)
     if ps.extras:
         extras.update(ps.extras)
     return extras

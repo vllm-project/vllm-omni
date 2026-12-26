@@ -65,7 +65,7 @@ def test_make_omni_output_emits_live_codes_per_request_by_req_id():
 def test_personaplex_talker_creates_owned_v2_state():
     model = SimpleNamespace()
     with patch("vllm_omni.model_executor.models.personaplex.model_state.PersonaPlexModelState") as state:
-        result = PersonaPlexTalkerForConditionalGeneration.create_mrv2_model_state(model, "config", None, "cpu")
+        result = PersonaPlexTalkerForConditionalGeneration.create_model_state(model, "config", None, "cpu")
     state.assert_called_once_with("config", model, None, "cpu")
     assert result is state.return_value
     assert model.mm_outputs_fresh_per_step is True

@@ -271,7 +271,7 @@ def test_load_model_captures_custom_sampler_warmups_without_leaking_context(monk
             raise RuntimeError("custom sampler initialization failed")
         return sampler, None
 
-    runner.model.mrv2_custom_sampler = custom_sampler
+    runner.model.create_custom_sampler = custom_sampler
 
     def upstream_load(self):
         # Match the target's ordering: model state and its sampler hook are
@@ -628,7 +628,7 @@ def test_capture_exclusion_keeps_native_decode_dispatch_consistent(mode, support
     manager = cudagraph_utils.CudaGraphManager(config, torch.device("cpu"), mode, {1: 64, 8: 64, 16: 64}, [0, 2])
     runner = _make_runner()
     runner.model = SimpleNamespace(
-        _returns_tuple=True, supports_mrv2_full_graph_aux_outputs=supports_full, forward=lambda: ()
+        _returns_tuple=True, supports_full_graph_aux_outputs=supports_full, forward=lambda: ()
     )
     runner._configure_cudagraph_output_contract()
     runner.use_aux_hidden_state_outputs = False
@@ -751,8 +751,9 @@ def test_hybrid_omni_stage_keeps_recurrent_state_and_omni_lifecycle(monkeypatch,
     assert callable(state.run_preprocess) and callable(state.postprocess_state)
 
 
-def test_hybrid_model_keeps_its_mrv2_state_factory():
-    """Drama 3 is hybrid and owns create_mrv2_model_state.
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hybrid_model_keeps_its_state_factory(legacy, monkeypatch):
+    """Drama 3 is hybrid and owns create_model_state.
 
     The generic hybrid state has no Ascend attention metadata, so the NPU
     runner exits before it is ready. The model's factory must win.
@@ -783,9 +784,13 @@ def test_hybrid_model_keeps_its_mrv2_state_factory():
     class DramaModel:
         have_multimodal_outputs = True
 
-        def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+        def create_model_state(self, vllm_config, encoder_cache, device):
             seen["device"] = device
             return sentinel
+
+    if legacy:
+        monkeypatch.setattr(DramaModel, "create_mrv2_model_state", DramaModel.create_model_state, raising=False)
+        monkeypatch.delattr(DramaModel, "create_model_state")
 
     state = init_omni_model_state(
         SimpleNamespace(model_config=object.__new__(HybridConfig)),
@@ -959,7 +964,7 @@ def test_aux_hidden_state_contract_uses_tuple_slot_not_structured_output():
 @pytest.mark.parametrize("stage,declared", [("thinker", False), ("custom_ar", True)])
 def test_capture_contract_uses_model_declaration(stage, declared):
     runner = _make_runner()
-    runner.model = SimpleNamespace(model_stage=stage, _returns_tuple=declared, mrv2_forward_returns_native_aux=True)
+    runner.model = SimpleNamespace(model_stage=stage, _returns_tuple=declared, forward_returns_native_aux=True)
     runner._configure_cudagraph_output_contract()
     assert runner._model_has_structured_output is declared
     assert runner._exclude_full_graph is declared
@@ -980,8 +985,8 @@ def test_minicpmo_capture_contract(stage, returns_aux):
     model.model_stage = stage
     model._returns_aux_hidden_states = returns_aux
     model.have_multimodal_outputs = True
-    assert model.mrv2_forward_returns_tensor is (stage == "tts" or not returns_aux)
-    assert model.mrv2_forward_returns_native_aux is (stage == "llm" and returns_aux)
+    assert model.forward_returns_tensor is (stage == "tts" or not returns_aux)
+    assert model.forward_returns_native_aux is (stage == "llm" and returns_aux)
 
     runner = _make_runner()
     runner.model = model
@@ -1070,7 +1075,7 @@ def test_capture_aux_contract_preserves_payload(mode, consumer):
 
     runner = object.__new__(OmniGPUModelRunner)
     runner._staged_writes = staged_writes.StagedWrites()
-    runner.model = SimpleNamespace(_returns_tuple=True, supports_mrv2_full_graph_aux_outputs=True)
+    runner.model = SimpleNamespace(_returns_tuple=True, supports_full_graph_aux_outputs=True)
     runner._configure_cudagraph_output_contract()
     assert runner._full_graph_aux_outputs and not runner._exclude_full_graph
 
@@ -1128,16 +1133,16 @@ def test_capture_aux_contract_preserves_payload(mode, consumer):
 def test_full_graph_aux_contract_rejects_invalid_outputs(aux):
     runner = object.__new__(OmniGPUModelRunner)
     runner._staged_writes = staged_writes.StagedWrites()
-    runner.model = SimpleNamespace(_returns_tuple=True, supports_mrv2_full_graph_aux_outputs=True)
+    runner.model = SimpleNamespace(_returns_tuple=True, supports_full_graph_aux_outputs=True)
     runner._configure_cudagraph_output_contract()
-    with pytest.raises(RuntimeError, match="supports_mrv2_full_graph_aux_outputs"):
+    with pytest.raises(RuntimeError, match="supports_full_graph_aux_outputs"):
         runner._flatten_capture_aux_output((torch.zeros(3, 2), aux))
 
 
 def test_full_graph_aux_contract_rejects_structure_change():
     runner = object.__new__(OmniGPUModelRunner)
     runner._staged_writes = staged_writes.StagedWrites()
-    runner.model = SimpleNamespace(_returns_tuple=True, supports_mrv2_full_graph_aux_outputs=True)
+    runner.model = SimpleNamespace(_returns_tuple=True, supports_full_graph_aux_outputs=True)
     runner._configure_cudagraph_output_contract()
     runner._flatten_capture_aux_output((torch.zeros(3, 2), {"layers": {0: torch.zeros(3, 2)}}))
     with pytest.raises(RuntimeError, match="structure changed"):

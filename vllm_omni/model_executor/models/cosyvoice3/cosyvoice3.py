@@ -266,7 +266,7 @@ def _audio_conditioning(proc, audio, model_dir: str, config, mm_kwargs: Mapping[
 
 
 _PROMPT_SCRATCH_TOKENS = 1 << 20
-_MRV2_CONDITIONING_ENTRIES = 4096
+_MAX_CONDITIONING_ENTRIES = 4096
 
 
 def _generated_only_penalty_writes(state) -> None:
@@ -301,7 +301,7 @@ def _generated_only_penalty_writes(state) -> None:
     state.presence_penalty.copy_to_uva()
 
 
-def _ras_mrv2_sample(
+def _sample_with_ras(
     sampler,
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -852,7 +852,7 @@ class CosyVoice3Model(
     _sampling_eps = 1e-5
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         """Declare the Talker's base MRv2 output contract.
 
         The Talker returns hidden states directly. When DSpark requests target
@@ -1302,10 +1302,10 @@ class CosyVoice3Model(
             raise RuntimeError("CosyVoice3 sampled-token feedback belongs to another step")
         return tokens
 
-    def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+    def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Model Runner V2: the V1 sampling policies on the MRv2 sampler.
 
-        RAS replaces the sampling step (``_ras_mrv2_sample``). Standard
+        RAS replaces the sampling step (``_sample_with_ras``). Standard
         sampling penalizes generated speech tokens only: the V1 path hides the
         prompt from penalties (SGLang parity: text and reference speech are
         never penalized), while MRv2 keeps penalty statistics on the GPU and
@@ -1318,7 +1318,7 @@ class CosyVoice3Model(
         if not cosyvoice3_standard_sampling(self.config):
             sampling_cfg = dict(self.config.llm.get("sampling", {}))
             ras = partial(
-                _ras_mrv2_sample,
+                _sample_with_ras,
                 default_top_p=float(sampling_cfg.get("top_p", 0.8)),
                 default_top_k=int(sampling_cfg.get("top_k", 25)),
                 win_size=int(sampling_cfg.get("win_size", 10)),
@@ -1331,7 +1331,7 @@ class CosyVoice3Model(
             state.apply_staged_writes = MethodType(_generated_only_penalty_writes, state)
         # MRv2 hands make_omni_output no multimodal kwargs; carry each prompt's
         # conditioning from the encoder call to its batch row instead.
-        self._mrv2_encoded_conditioning = OrderedDict()
+        self._encoded_conditioning = OrderedDict()
         if getattr(self, "_dspark_config", None) is not None:
             if not cosyvoice3_standard_sampling(self.config):
                 from vllm_omni.model_executor.models.cosyvoice3.dspark import (
@@ -1406,7 +1406,7 @@ class CosyVoice3Model(
                 embeddings = [self.model.speech_embedding(t).reshape(-1, emb_dim) for t in speech_token]
             else:
                 embeddings = self.model.speech_embedding(speech_token)
-            encoded = getattr(self, "_mrv2_encoded_conditioning", None)
+            encoded = getattr(self, "_encoded_conditioning", None)
             if encoded is not None:
                 conditioning = self._split_prompt_conditioning(
                     speech_token, kwargs.get("speech_feat"), kwargs.get("embedding"), kwargs.get("speech_token_len")
@@ -1419,7 +1419,7 @@ class CosyVoice3Model(
                     key = embedding.data_ptr()
                     encoded[key] = tuple(None if values is None else values[item] for values in conditioning)
                     encoded.move_to_end(key)
-                while len(encoded) > _MRV2_CONDITIONING_ENTRIES:
+                while len(encoded) > _MAX_CONDITIONING_ENTRIES:
                     encoded.popitem(last=False)
             return embeddings
         else:
@@ -1496,7 +1496,7 @@ class CosyVoice3Model(
                 i for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if any(mm_mask[start:end])
             ]
             self._conditioning_request_count = len(boundaries) - 1
-            self._mrv2_step_conditioning = []
+            self._step_conditioning = []
 
             text_embeds = self.model.llm.model.embed_tokens(input_ids)
             sos = self.model.speech_embedding.weight[self.model.sos].reshape(1, -1)
@@ -1517,14 +1517,14 @@ class CosyVoice3Model(
                     raise ValueError("CosyVoice3 prefill is missing its speech embedding")
                 speech = multimodal_embeddings[mm_index]
                 mm_index += 1
-                encoded = getattr(self, "_mrv2_encoded_conditioning", None)
+                encoded = getattr(self, "_encoded_conditioning", None)
                 if encoded is not None:
                     key = speech.data_ptr()
                     conditioning = encoded.get(key)
                     if conditioning is None:
                         raise ValueError("CosyVoice3 MRv2 prefill lost its prompt conditioning")
                     encoded.move_to_end(key)
-                    self._mrv2_step_conditioning.append(conditioning)
+                    self._step_conditioning.append(conditioning)
                 prefix_len = 2 + speech.shape[0]
                 # The processor marks SOS, TASK_ID and all speech placeholders.
                 # Rearrangement needs the complete prompt block in this call.
@@ -1694,9 +1694,9 @@ class CosyVoice3Model(
         """
         multimodal_outputs = {}
 
-        step_conditioning = getattr(self, "_mrv2_step_conditioning", None)
+        step_conditioning = getattr(self, "_step_conditioning", None)
         if "speech_token" not in kwargs and step_conditioning:
-            self._mrv2_step_conditioning = None
+            self._step_conditioning = None
             speech_token, speech_feat, embedding, speech_token_len = (
                 list(values) for values in zip(*step_conditioning)
             )

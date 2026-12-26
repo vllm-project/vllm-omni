@@ -520,7 +520,7 @@ class OmniEngineBase:
                 final_output_type=cast(FinalOutputModalityType | None, metadata.final_output_type),
                 stage_type=metadata.stage_type,
                 model_stage=metadata.model_stage,
-                mrv2_unsupported_sampling_params=metadata.mrv2_unsupported_sampling_params,
+                unsupported_sampling_params=metadata.unsupported_sampling_params,
             )
             for metadata in metadata_by_stage
         ]

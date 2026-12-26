@@ -15,9 +15,9 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
-import vllm_omni.worker.prefix_cache as mrv2_prefix_cache
+import vllm_omni.worker.prefix_cache as prefix_cache
 from tests.worker.test_omni_ar_model_runner import _async_output
-from vllm_omni.core.prefix_cache import MRv2FullAttentionGroupView
+from vllm_omni.core.prefix_cache import BlockLedgerGroupView
 from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, OmniPrefixCacheUnmatchError, PrefixCacheConfig
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.distributed.kv_transfer.mooncake.connector import OmniMooncakeStoreConnector
@@ -57,9 +57,25 @@ class _FakePrefixCache:
 @pytest.mark.parametrize("opted_in", [False, True])
 def test_policy_is_native_kv_only_unless_model_opts_in(opted_in):
     runner = object.__new__(OmniGPUModelRunner)
-    runner._snapshot_prefix_cache_model_policy(SimpleNamespace(supports_mrv2_prefix_cache_outputs=opted_in))
+    runner._snapshot_prefix_cache_model_policy(SimpleNamespace(supports_prefix_cache_outputs=opted_in))
     assert runner._omni_cache_policy.native_kv_cache_only is (not opted_in)
     assert runner._omni_cache_policy.needs_full_hidden_states is opted_in
+
+
+def test_output_cache_legacy_opt_in_and_explicit_opt_out():
+    class LegacyModel:
+        supports_mrv2_prefix_cache_outputs = True
+
+    class NativeOnlyModel(LegacyModel):
+        supports_prefix_cache_outputs = False
+
+    class DisabledModel(LegacyModel):
+        supports_prefix_cache_outputs = None
+
+    assert ModelCachePolicy.for_stage(DisabledModel()).native_kv_cache_only
+    assert ModelCachePolicy.for_stage(object()).native_kv_cache_only
+    assert ModelCachePolicy.for_stage(LegacyModel()).needs_full_hidden_states
+    assert ModelCachePolicy.for_stage(NativeOnlyModel()).native_kv_cache_only
 
 
 def test_shutdown_releases_cache_after_runner_resources(monkeypatch):
@@ -82,7 +98,7 @@ def _init_runner(monkeypatch, cfg, *, block_sizes=(16,), dcp_size=1, concurrent=
     runner.dcp_size = dcp_size
     runner._shutdown_omni_prefix_cache = MagicMock()
     runner._build_omni_prefix_cache = MagicMock()
-    monkeypatch.setattr(mrv2_prefix_cache, "stage_prefix_cache_config", MagicMock(return_value=cfg))
+    monkeypatch.setattr(prefix_cache, "stage_prefix_cache_config", MagicMock(return_value=cfg))
     return runner
 
 
@@ -197,7 +213,7 @@ def test_save_keeps_step_only_for_rewrites(monkeypatch, rewrite_ids, output_type
     runner._prefix_cache_save_step = MagicMock(return_value=9)
     batch = SimpleNamespace(req_ids=["a", "b", "pad"], num_reqs=2, num_tokens=3, num_tokens_after_padding=4)
 
-    rewrite = runner._prefix_cache_save_mrv2(batch, torch.zeros(4, 2), {})
+    rewrite = runner._prefix_cache_save_outputs(batch, torch.zeros(4, 2), {})
 
     assert [c.args[0] for c in view.bind.call_args_list] == [batch, None]
     assert runner._prefix_cache_save_step.call_args.kwargs == {"num_tokens_unpadded": 3, "num_tokens_padded": 4}
@@ -211,7 +227,7 @@ def test_save_keeps_step_only_for_rewrites(monkeypatch, rewrite_ids, output_type
 def test_save_is_a_noop_without_cache():
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     runner._prefix_cache_save_step = MagicMock()
-    assert runner._prefix_cache_save_mrv2(SimpleNamespace(), torch.zeros(1), None) is None
+    assert runner._prefix_cache_save_outputs(SimpleNamespace(), torch.zeros(1), None) is None
     runner._prefix_cache_save_step.assert_not_called()
 
 
@@ -334,7 +350,7 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
     runner.omni_prefix_cache = cache
     runner.is_pooling_model = False
     runner._prefix_cache_adapter = PrefixCacheSchedulerAdapter(track_requests=True)
-    runner._prefix_cache_group_view = MRv2FullAttentionGroupView(runner._prefix_cache_adapter, 4)
+    runner._prefix_cache_group_view = BlockLedgerGroupView(runner._prefix_cache_adapter, 4)
     runner.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(engine_output_type="latent"),
         parallel_config=SimpleNamespace(distributed_executor_backend=executor_backend),
@@ -352,7 +368,7 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
         batch.num_tokens = batch.num_tokens_after_padding = 8 - computed
         batch.query_start_loc_np = np.array([0, batch.num_tokens])
         hidden = torch.arange(computed, 8, dtype=torch.float32).reshape(-1, 1)
-        rewrite = runner._prefix_cache_save_mrv2(batch, hidden, {})
+        rewrite = runner._prefix_cache_save_outputs(batch, hidden, {})
         finalize = runner._prefix_cache_output_finalizer(rewrite, None, mergeable=True)
         return _async_output(req_ids=[req_id], text_hidden=hidden, input_batch=batch, finalize_output=finalize)
 

@@ -38,7 +38,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
-from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler as GPUSampler
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.speaker_cache import get_speaker_cache
@@ -375,15 +375,15 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         token_ids = self._local_to_token_id(local_ids).to(dtype=torch.int32)
         return SamplerOutput(sampled_token_ids=token_ids.unsqueeze(-1), logprobs_tensors=None)
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
-        if type(sampler) is not MRv2Sampler or self.vllm_config.speculative_config is not None:
+    def create_custom_sampler(self, sampler: GPUSampler) -> tuple[GPUSampler, None] | None:
+        if type(sampler) is not GPUSampler or self.vllm_config.speculative_config is not None:
             return None
         # As in GLM-TTS, replace the draw and retain MRv2's request state,
         # prefill accounting, and output handling in Sampler.__call__.
-        sampler.sample = partial(self._mrv2_sample, sampler=sampler, fallback_sample=sampler.sample)
+        sampler.sample = partial(self._sample_audio_tokens, sampler=sampler, fallback_sample=sampler.sample)
         return sampler, None
 
-    def _mrv2_sample(
+    def _sample_audio_tokens(
         self,
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
@@ -395,7 +395,7 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
         *,
-        sampler: MRv2Sampler,
+        sampler: GPUSampler,
         fallback_sample: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample

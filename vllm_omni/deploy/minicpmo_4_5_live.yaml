@@ -48,7 +48,7 @@ platforms:
         speculative_config: null
       - stage_id: 1
         # The NPU Talker's K-step frame loop needs session_mode: duplex; Live
-        # runs turn-based sessions, and mrv2_custom_sampler rejects that mix
+        # runs turn-based sessions, and create_custom_sampler rejects that mix
         # while loading the model. CUDA keeps its K-step because the fused
         # graph path supports turn rows.
         speculative_config: null

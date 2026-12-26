@@ -195,3 +195,31 @@ def test_extract_stage_metadata_defaults_missing_engine_input_source():
     metadata = extract_stage_metadata(legacy_config)
 
     assert metadata.engine_input_source == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({"mrv2_unsupported_sampling_params": ["logprobs"]}, ("logprobs",), id="legacy-only"),
+        pytest.param(
+            {"unsupported_sampling_params": [], "mrv2_unsupported_sampling_params": ["logprobs"]},
+            (),
+            id="explicit-empty-canonical-wins",
+        ),
+        pytest.param(
+            {"unsupported_sampling_params": None, "mrv2_unsupported_sampling_params": ["logprobs"]},
+            (),
+            id="explicit-none-canonical-wins",
+        ),
+        pytest.param({"mrv2_unsupported_sampling_params": None}, (), id="legacy-none"),
+    ],
+)
+def test_extract_legacy_stage_metadata_unsupported_sampling_params_fallback(overrides, expected):
+    pipeline, deploy = _metadata_inputs()
+    legacy_config = merge_pipeline_deploy(pipeline, deploy)[0].to_omegaconf()
+    for key, value in overrides.items():
+        legacy_config[key] = value
+
+    metadata = extract_legacy_stage_metadata(legacy_config)
+
+    assert metadata.unsupported_sampling_params == expected

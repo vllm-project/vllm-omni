@@ -379,7 +379,7 @@ def test_make_omni_output_mrv2_uses_request_slots_and_sampling_cfg():
     )()
     hidden_states = torch.zeros((3, 4))
 
-    output = model.make_omni_output_mrv2(
+    output = model.make_omni_output_from_batch(
         hidden_states,
         input_batch=input_batch,
         req_states=None,
@@ -427,7 +427,7 @@ def test_make_omni_output_mrv2_filters_intermediate_prefill_frames_by_request():
         },
     )()
 
-    output = model.make_omni_output_mrv2(
+    output = model.make_omni_output_from_batch(
         torch.zeros((3, 4)),
         input_batch=input_batch,
         req_states=None,
@@ -445,7 +445,7 @@ def test_voxtral_pipeline_declares_both_mrv2_stages_native():
     from vllm_omni.model_executor.models.voxtral_tts.pipeline import VOXTRAL_TTS_PIPELINE
 
     assert len(VOXTRAL_TTS_PIPELINE.stages) == 2
-    assert all(stage.supports_native_mrv2_data_plane for stage in VOXTRAL_TTS_PIPELINE.stages)
+    assert all(stage.supports_native_data_plane for stage in VOXTRAL_TTS_PIPELINE.stages)
 
 
 def test_tts_postprocess_uses_explicit_batch_row_without_advancing_v1_counter():

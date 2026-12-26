@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Dispatch tests for MiniCPM-o Talker ``mrv2_custom_sampler``.
+"""Dispatch tests for MiniCPM-o Talker ``create_custom_sampler``.
 
 The stage-1 ``speculative_config`` carries two unrelated meanings on the
 MRv2 Talker: a duplex session uses it to arm the K-step frame loop (the
@@ -30,14 +30,14 @@ def test_duplex_kstep_returns_no_speculator(monkeypatch):
     # Duplex + K>0 is how the K-step count reaches the Talker; it must not
     # raise and must not install a draft speculator.
     fake_sampler = object()
-    monkeypatch.setattr(tts_mod, "_install_mrv2_talker_sampler", lambda s, talker: s)
+    monkeypatch.setattr(tts_mod, "_install_talker_sampler", lambda s, talker: s)
     talker = object.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
     talker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(session_mode="duplex"),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
     )
     talker._k_step_frames = 8
-    assert tts_mod.MiniCPMO45OmniTTSForConditionalGeneration.mrv2_custom_sampler(talker, fake_sampler) == (
+    assert tts_mod.MiniCPMO45OmniTTSForConditionalGeneration.create_custom_sampler(talker, fake_sampler) == (
         fake_sampler,
         None,
     )
@@ -86,7 +86,7 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     monkeypatch.setattr(rejection_sampler, "RejectionSampler", lambda *args: ("stock", *args))
     monkeypatch.setattr(minicpmo_dspark_sampler, "MiniCPMONPUDSparkRejectionSampler", lambda *args: ("native", *args))
 
-    sampler, verifier = omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
+    sampler, verifier = omni_mod.MiniCPMO45OmniForConditionalGeneration.create_custom_sampler(model, base_sampler)
 
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
     assert verifier == ((expected, base_sampler, spec, device) if expected is not None else None)

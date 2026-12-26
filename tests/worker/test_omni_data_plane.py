@@ -1601,7 +1601,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
             stage_id=stage.stage_id,
             model_stage=stage.model_stage,
             async_chunk=async_chunk,
-            supports_native_mrv2_data_plane=stage.supports_native_mrv2_data_plane,
+            supports_native_data_plane=stage.supports_native_data_plane,
             supports_resumable_speech=stage.supports_resumable_speech,
             requires_full_payload_input=stage.requires_full_payload_input,
             custom_process_next_stage_input_func=processor,
@@ -1612,7 +1612,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
         )
         runner = OmniGPUModelRunner(config, torch.device("cpu"))
         plane = runner._omni_data_plane
-        if not async_chunk and not stage.supports_native_mrv2_data_plane:
+        if not async_chunk and not stage.supports_native_data_plane:
             assert plane is None
             continue
         assert plane is not None, f"stage {stage.stage_id} has no payload transport owner"

@@ -228,8 +228,8 @@ class _ModelEngineOverrides(TypedDict, total=False):
     final_output: bool
     active_stream_window: int
     use_v2_model_runner: bool
-    supports_native_mrv2_data_plane: bool
-    supports_duplex_mrv2: bool
+    supports_native_data_plane: bool
+    supports_duplex: bool
     supports_resumable_speech: bool
     supports_live_sessions: bool
     enable_sleep_mode: bool
@@ -686,8 +686,8 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     session_mode: str = "turn"
     duplex_max_sessions: int = Field(default=1, ge=1)
     use_v2_model_runner: bool = True
-    supports_native_mrv2_data_plane: bool = False
-    supports_duplex_mrv2: bool = False
+    supports_native_data_plane: bool = False
+    supports_duplex: bool = False
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
@@ -2450,7 +2450,7 @@ def _build_model_config(
             has_downstream_stages=bool(kwargs["has_downstream_stages"]),
         )
     )
-    kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    kwargs.setdefault("supports_duplex", topology.supports_duplex)
     kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))

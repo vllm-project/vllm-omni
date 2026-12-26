@@ -5342,7 +5342,7 @@ async def test_dflash_resumable_speech_admission(
             model_config=SimpleNamespace(
                 supports_resumable_speech=capable,
                 session_mode="duplex" if runner == "duplex" else "turn",
-                supports_native_mrv2_data_plane=runner != "orchestrator",
+                supports_native_data_plane=runner != "orchestrator",
                 async_chunk=async_chunk,
             ),
             scheduler_config=SimpleNamespace(async_scheduling=runner == "async-scheduling"),
@@ -5353,7 +5353,7 @@ async def test_dflash_resumable_speech_admission(
     downstream_config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_resumable_speech=capable and runner != "undeclared-receiver",
-            supports_native_mrv2_data_plane=runner != "orchestrator",
+            supports_native_data_plane=runner != "orchestrator",
             async_chunk=async_chunk,
         )
     )
@@ -5404,10 +5404,8 @@ async def test_dflash_resumable_speech_admission(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("supports_duplex_mrv2", [True, False])
-async def test_resumable_admission_requires_native_streaming_receiver(
-    mocker, tmp_path, supports_duplex_mrv2: bool
-) -> None:
+@pytest.mark.parametrize("supports_duplex", [True, False])
+async def test_resumable_admission_requires_native_streaming_receiver(mocker, tmp_path, supports_duplex: bool) -> None:
     artifact_dir = tmp_path / "request-artifacts"
     artifact_dir.mkdir()
     entry_pool = StagePool(
@@ -5417,7 +5415,7 @@ async def test_resumable_admission_requires_native_streaming_receiver(
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="minicpmo"),
                 use_v2_model_runner=True,
-                supports_native_mrv2_data_plane=True,
+                supports_native_data_plane=True,
                 async_chunk=True,
             ),
             speculative_config=None,
@@ -5430,8 +5428,8 @@ async def test_resumable_admission_requires_native_streaming_receiver(
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="minicpmo"),
                 use_v2_model_runner=True,
-                supports_native_mrv2_data_plane=True,
-                supports_duplex_mrv2=supports_duplex_mrv2,
+                supports_native_data_plane=True,
+                supports_duplex=supports_duplex,
                 async_chunk=True,
             )
         ),
@@ -5462,7 +5460,7 @@ async def test_resumable_admission_requires_native_streaming_receiver(
             request_artifact_dirs=[str(artifact_dir)],
         )
     )
-    if supports_duplex_mrv2:
+    if supports_duplex:
         dispatch.assert_awaited_once()
         assert artifact_dir.exists()
     else:

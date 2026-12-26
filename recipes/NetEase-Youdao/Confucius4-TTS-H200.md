@@ -62,7 +62,7 @@ requests.
 - Python: `>=3.11,<3.14`, as declared by the current project
 - vLLM: `0.34.0`, the version the current checkout requires. vLLM-Omni now runs
   every LLM stage on Model Runner V2, and both stages of this pipeline declare
-  `supports_native_mrv2_data_plane`.
+  `supports_native_data_plane`.
 - vLLM-Omni: install or load the current checkout rather than pinning the
   original qualification commit
 
@@ -180,7 +180,7 @@ above.
   states.
 - The talker's `forward()` returns the hidden-state tensor and builds its
   multimodal payload afterwards in `make_omni_output`, so it declares
-  `mrv2_forward_returns_tensor = True`. Without that declaration MRv2 treats it
+  `forward_returns_tensor = True`. Without that declaration MRv2 treats it
   as a structured-output model, drops FULL CUDA graph capture, and Stage 0
   falls back to PIECEWISE graphs: single-request latency was about twice as
   high (1.5 s instead of 0.9 s for the first prompt below, 3.8 s instead of

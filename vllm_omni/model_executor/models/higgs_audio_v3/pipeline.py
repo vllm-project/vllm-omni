@@ -37,7 +37,7 @@ HIGGS_AUDIO_V3_PIPELINE = PipelineConfig(
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             owns_tokenizer=True,
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
             engine_output_type="latent",
             # stop_token_ids: the model-owned sampler forces eos at ramp-down
@@ -50,7 +50,7 @@ HIGGS_AUDIO_V3_PIPELINE = PipelineConfig(
             },
             # The v2 path's self-owned sampler captures tensor-valued temperature/
             # top-k/top-p only; text-generation sampling machinery is not wired into it.
-            mrv2_unsupported_sampling_params=(
+            unsupported_sampling_params=(
                 "frequency_penalty",
                 "presence_penalty",
                 "repetition_penalty",
@@ -74,7 +74,7 @@ HIGGS_AUDIO_V3_PIPELINE = PipelineConfig(
             engine_output_type="audio",
             model_arch="HiggsAudioV3Code2WavForConditionalGeneration",
             sync_process_input_func=f"{_PROC}.talker2code2wav_token_only",
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             requires_full_payload_input=True,
             sampling_constraints={"detokenize": True},
         ),

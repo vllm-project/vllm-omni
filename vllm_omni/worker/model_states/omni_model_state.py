@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_omni.model_executor.models.interfaces import requires_request_sample_eligibility
+from vllm_omni.model_executor.models.interfaces import get_model_capability, requires_request_sample_eligibility
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker.model_states.intermediate_buffer import (
@@ -210,7 +210,7 @@ class OmniModelState(DefaultModelState):
         self.have_multimodal_outputs: bool = getattr(model, "have_multimodal_outputs", False)
         self._supports_prefill_token_mask = bool(getattr(model, "supports_prefill_token_mask", False))
         self._decode_preprocess = self._resolve_decode_preprocess(model)
-        self._decode_preprocess_is_identity = bool(getattr(model, "mrv2_decode_preprocess_is_identity", False))
+        self._decode_preprocess_is_identity = bool(get_model_capability(model, "decode_preprocess_is_identity"))
         # Talker's codec_embedding dim may differ from hf_text_config.hidden_size; probe real dim.
         self._embed_dim = self._get_embed_dim(model, device) if self.has_preprocess else 0
 
@@ -300,8 +300,8 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.suspend_audio(req_id, req_index)
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``)."""
-        hook = getattr(self.model, "mrv2_custom_sampler", None)
+        """Let the model replace or wrap the runner sampler."""
+        hook = get_model_capability(self.model, "create_custom_sampler")
         if callable(hook):
             return hook(sampler)
         return super().custom_sampler(sampler)
@@ -310,11 +310,11 @@ class OmniModelState(DefaultModelState):
     def _resolve_decode_preprocess(model: nn.Module) -> Callable | None:
         """Resolve the model's decode hooks once, outside the per-step hot path.
 
-        Keep the V2 hook precedence for models with an optimized implementation.
+        Prefer the row hook for models with an optimized implementation.
         Both hooks share the return contract; only the embedding argument is
         optional in the original one. Errors inside a hook propagate.
         """
-        hook = getattr(model, "preprocess_decode_batch_mrv2", None)
+        hook = get_model_capability(model, "preprocess_decode_rows")
         if not callable(hook):
             hook = getattr(model, "preprocess_decode_batch", None)
         if not callable(hook):
@@ -854,7 +854,7 @@ class OmniModelState(DefaultModelState):
         prefill_updates_owned = bool(getattr(self.model, "preprocess_prefill_updates_owned", False))
         # Rows the model preprocesses for the whole batch at once skip the per-request preprocess.
         batched_indices: set[int] = set()
-        preprocess_prefill_rows = getattr(self.model, "preprocess_prefill_rows_mrv2", None)
+        preprocess_prefill_rows = get_model_capability(self.model, "preprocess_prefill_rows")
         prefill_entries = [entry for entry in preprocess_entries if entry[5]]
         if callable(preprocess_prefill_rows) and prefill_entries:
             prefill_results = preprocess_prefill_rows(
@@ -872,15 +872,15 @@ class OmniModelState(DefaultModelState):
                     self.intermediate_buffer.update(entry[1], updates, gpu_keys, owned=prefill_updates_owned)
                     batched_indices.add(entry[0])
 
-        preprocess_batch_mrv2 = getattr(self.model, "preprocess_batch_mrv2", None)
-        if callable(preprocess_batch_mrv2):
+        prepare_prefill_batch = get_model_capability(self.model, "prepare_prefill_batch")
+        if callable(prepare_prefill_batch):
             prefill_infos = [
                 self.intermediate_buffer.buffers[req_idx]
                 for i, req_idx, _start, _n_tok, _info, is_prefill in preprocess_entries
                 if is_prefill and i not in batched_indices
             ]
             if prefill_infos:
-                preprocess_batch_mrv2(req_infos=prefill_infos, device=embeds.device)
+                prepare_prefill_batch(req_infos=prefill_infos, device=embeds.device)
                 for i, req_idx, _start, _n_tok, info, is_prefill in preprocess_entries:
                     if not is_prefill or i in batched_indices:
                         continue
@@ -1109,7 +1109,7 @@ class OmniModelState(DefaultModelState):
             # The last hidden it stores only fed the deferred decode MTP.
             return
         gpu_keys: set[str] = getattr(self.model, "gpu_resident_buffer_keys", set())
-        batch_postprocess = getattr(self.model, "postprocess_batch_mrv2", None)
+        batch_postprocess = get_model_capability(self.model, "postprocess_batch")
         if callable(batch_postprocess) and input_batch.num_reqs:
             req_indices = [int(input_batch.idx_mapping_np[i]) for i in range(input_batch.num_reqs)]
             buffers = [self.intermediate_buffer.buffers[req_idx] for req_idx in req_indices]
@@ -1247,11 +1247,15 @@ class OmniModelState(DefaultModelState):
         Handles ``OmniOutput`` unwrapping and ``make_omni_output``
         conversion.
         """
-        make_output_mrv2 = getattr(self.model, "make_omni_output_mrv2", None)
-        if not isinstance(model_output, OmniOutput) and callable(make_output_mrv2) and self.have_multimodal_outputs:
+        make_output_from_batch = get_model_capability(self.model, "make_omni_output_from_batch")
+        if (
+            not isinstance(model_output, OmniOutput)
+            and callable(make_output_from_batch)
+            and self.have_multimodal_outputs
+        ):
             # Device-side output: the hook reads this step's batch and request
             # state directly instead of per-request host views.
-            model_output = make_output_mrv2(
+            model_output = make_output_from_batch(
                 model_output,
                 input_batch=input_batch,
                 req_states=req_states,

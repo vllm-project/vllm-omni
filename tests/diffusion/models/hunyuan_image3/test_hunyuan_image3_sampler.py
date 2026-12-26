@@ -65,7 +65,7 @@ class FakeSamplerModel:
         HunyuanImage3ForConditionalGeneration as _Real,
     )
 
-    mrv2_custom_sampler = _Real.mrv2_custom_sampler
+    create_custom_sampler = _Real.create_custom_sampler
 
 
 class FakeTokenEmbedding:
@@ -278,4 +278,4 @@ class TestMRv2Sampler:
         model = FakeSamplerModel()
         model.vllm_config = mocker.Mock(speculative_config=object())
         with pytest.raises(NotImplementedError, match="speculative decoding"):
-            model.mrv2_custom_sampler(mocker.Mock())
+            model.create_custom_sampler(mocker.Mock())

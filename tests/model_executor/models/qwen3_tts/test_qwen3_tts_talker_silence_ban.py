@@ -59,7 +59,7 @@ def _make_talker(*, ban_frames: int, logits: torch.Tensor, modes=None):
     object.__setattr__(talker, "_silence_mask", silence_mask)
     object.__setattr__(talker, "_codec_disallowed_mask", torch.zeros((_VOCAB,), dtype=torch.bool))
     object.__setattr__(talker, "_batch_req_ids", req_ids)
-    object.__setattr__(talker, "_mrv2_silence_ban_mask", None)
+    object.__setattr__(talker, "_silence_ban_mask", None)
     object.__setattr__(
         talker,
         "_req_x_vector_only",
@@ -81,7 +81,7 @@ def _banned(row: torch.Tensor) -> set[int]:
 
 def test_mrv2_silence_ban_tracks_batch_order_scope_and_decode_window() -> None:
     talker = _make_talker(ban_frames=3, logits=torch.zeros((3, _VOCAB)), modes=[True, False, True])
-    with talker.mrv2_sampling_context(
+    with talker.sampling_context(
         req_ids=["req2", "req1", "req0"],
         num_output_tokens=torch.tensor([3, 0, 1]),
     ):
@@ -94,7 +94,7 @@ def test_mrv2_silence_ban_tracks_batch_order_scope_and_decode_window() -> None:
     # Prompt logprobs are computed after sampling and must remain unmasked.
     assert not torch.isneginf(talker.compute_logits(torch.zeros((3, 4)))).any()
 
-    with talker.mrv2_sampling_context(
+    with talker.sampling_context(
         req_ids=["req2", "req1", "req0"],
         num_output_tokens=torch.tensor([4, 1, 3]),
     ):

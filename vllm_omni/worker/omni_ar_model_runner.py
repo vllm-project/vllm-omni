@@ -45,7 +45,7 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
 from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
-from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode
+from vllm_omni.model_executor.models.interfaces import SupportsKStepDecode, get_model_capability
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
@@ -418,7 +418,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # The raw forward cannot publish this state: make_omni_output()
             # above creates the current feedback frame.
             self.model_state.run_postprocess(text_hidden, input_batch, multimodal_outputs)
-        prefix_cache_rewrite = self._prefix_cache_save_mrv2(input_batch, text_hidden, multimodal_outputs)
+        prefix_cache_rewrite = self._prefix_cache_save_outputs(input_batch, text_hidden, multimodal_outputs)
         mooncake_rewrite = snapshot_mooncake_output(self, input_batch)
 
         uses_scheduler_speculative_payload = self._uses_scheduler_speculative_payload()
@@ -433,8 +433,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         # --- Standard v2 sampling ---
         sampling_context = nullcontext()
-        model_sampling_context = getattr(self.model, "mrv2_sampling_context", None)
-        needs_runtime_info = getattr(self.model, "mrv2_sampling_needs_runtime_info", False) is True
+        model_sampling_context = get_model_capability(self.model, "sampling_context")
+        needs_runtime_info = get_model_capability(self.model, "sampling_needs_runtime_info") is True
         if callable(model_sampling_context) and (
             needs_runtime_info or getattr(self.model, "logitsprocs_need_output_token_ids", False)
         ):
@@ -730,7 +730,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if self._kstep_frames > 1:
             # The placeholders reserve query positions for the next Talker
             # step. Only rows with confirmed codec state may enter that loop.
-            model = cast(SupportsMRv2MultiFrameDecode, self.model)
+            model = cast(SupportsKStepDecode, self.model)
             ready = not any(is_warmup_request(req_id) for req_id in input_batch.req_ids) and (
                 model.kstep_rows_ready(input_batch.req_ids)
             )

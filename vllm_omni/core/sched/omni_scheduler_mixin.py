@@ -37,7 +37,7 @@ from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
     uses_full_payload_input_coordinator,
-    uses_native_mrv2_data_plane,
+    uses_native_data_plane,
     uses_native_resumable_speech,
 )
 from vllm_omni.core.sched.output import (
@@ -381,7 +381,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         # into the model declare "fail": a recompute preemption replays the
         # prompt from the token stream, which cannot rebuild that state.
         self.recompute_preemption_fails = getattr(model_config, "recompute_preemption", "allow") == "fail"
-        self._native_data_plane = uses_native_mrv2_data_plane(model_config)
+        self._native_data_plane = uses_native_data_plane(model_config)
         self._native_resumable = uses_native_resumable_speech(model_config)
         self._pending_chunk_commits: list[OmniChunkCommit] = []
         self._resume_chunk_receivers: set[str] = set()

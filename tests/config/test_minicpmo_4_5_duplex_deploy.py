@@ -367,12 +367,12 @@ def test_live_deploy_disables_thinker_speculation(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["speculative_config"] == duplex_stages[1].yaml_engine_args["speculative_config"]
     # Live resumable requests cross MRv2 receivers, so every stage keeps the
     # pipeline's native streaming-session declaration.
-    assert all(stage.yaml_engine_args["supports_duplex_mrv2"] for stage in stages)
+    assert all(stage.yaml_engine_args["supports_duplex"] for stage in stages)
     # Live unit audio reaches the Thinker through the resumable-request hook,
     # which MRv2 only runs for stages that declare the Live deployment.
     assert [stage.yaml_engine_args["supports_live_sessions"] for stage in stages] == [True, True, True]
     structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
-    assert all(stage.model_config.supports_duplex_mrv2 for stage in structured.stage_configs)
+    assert all(stage.model_config.supports_duplex for stage in structured.stage_configs)
     assert all(stage.model_config.supports_live_sessions for stage in structured.stage_configs)
 
 

@@ -46,7 +46,7 @@ QWEN3_TTS_PIPELINE = PipelineConfig(
             engine_output_type="latent",
             prompt_transform_func="vllm_omni.model_executor.models.qwen3_tts.prompt_checks.check_tts_prompt",
             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2code2wav_async_chunk"),
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
             sampling_constraints={
                 "detokenize": False,
@@ -65,7 +65,7 @@ QWEN3_TTS_PIPELINE = PipelineConfig(
             final_output_type="audio",
             engine_output_type="audio",
             model_arch="Qwen3TTSCode2Wav",
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             # ``sync_process_input_func`` is the only input-proc override for
             # this stage in sync (non-async-chunk) mode: a length-only
             # ``_token_only`` placeholder.  The bulk codec payload itself
@@ -104,7 +104,7 @@ QWEN3_TTS_FUSED_PIPELINE = PipelineConfig(
             # The API output processor tags ``model_outputs`` by this modality.
             engine_output_type="audio",
             supports_running_prefix_cache_reset=False,
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             sampling_constraints={
                 "detokenize": False,
                 "stop_token_ids": [2150],

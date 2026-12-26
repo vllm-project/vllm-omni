@@ -74,7 +74,7 @@ from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
     prepare_speculative_payload,
 )
 from vllm_omni.model_executor.models.qwen3_omni.talker_rows import talker_placeholder_token_ids
-from vllm_omni.model_executor.models.qwen3_omni.talker_sampler import mrv2_talker_sampler
+from vllm_omni.model_executor.models.qwen3_omni.talker_sampler import create_talker_sampler
 from vllm_omni.model_executor.models.qwen3_omni.tool_speech import spoken_span_end
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, safe_tensor_reshape
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp, ramp_decode_windows
@@ -306,7 +306,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         self._returns_tuple = self.model_stage == "thinker" and self.is_staged_run
         # The captured layers are a fixed-structure tensor dict on the token
         # axis, so MRv2 may replay decode in FULL graphs and return them too.
-        self.supports_mrv2_full_graph_aux_outputs = self._returns_tuple
+        self.supports_full_graph_aux_outputs = self._returns_tuple
 
         if self.model_stage == "thinker":
             spec_config = vllm_config.speculative_config
@@ -354,7 +354,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.publishes_sampled_embeddings = self.is_staged_run and vllm_config.speculative_config is None
             # MRv2: every Thinker output row is on the token axis before
             # sampling, so prefix-cache hits can be merged from cached rows.
-            self.supports_mrv2_prefix_cache_outputs = True
+            self.supports_prefix_cache_outputs = True
             # Initialize thinker model (multimodal processing + text generation)
             # Create a new vllm_config with thinker_config as the hf_config
             thinker_vllm_config = vllm_config.with_hf_config(
@@ -382,7 +382,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             )
         elif self.model_stage == "talker":
             # forward returns a tensor; multimodal outputs are attached after replay.
-            self.mrv2_forward_returns_tensor = True
+            self.forward_returns_tensor = True
             # The outer wrapper exposes talker_mtp for every stage, but only
             # the talker stage owns the module that the method invokes.
             self.talker_mtp_graph_safe = current_omni_platform.supports_talker_mtp_graph_capture()
@@ -433,7 +433,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.mtp_fused_seeded_uniforms = (
                 self._get_codec_connector_extra().get("code_predictor_fused_seeded_uniforms") is True
             )
-            self.mrv2_custom_sampler = mrv2_talker_sampler
+            self.create_custom_sampler = create_talker_sampler
             self.mtp_sample_steps = max(0, int(talker_config.code_predictor_config.num_code_groups) - 1)
             self.mtp_sample_vocab_size = self._codec_codebook_size
             self.talker_mtp_accepts_per_row_generators = True

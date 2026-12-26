@@ -121,7 +121,7 @@ def test_native_data_plane_uses_the_selected_input_protocol(async_chunk, stage_i
     model_config.stage_id = stage_id
     model_config.async_chunk = async_chunk
     model_config.requires_full_payload_input = required
-    model_config.supports_native_mrv2_data_plane = True
+    model_config.supports_native_data_plane = True
     model_config.use_v2_model_runner = True
     scheduler.vllm_config = object.__new__(VllmConfig)
     scheduler.vllm_config.model_config = model_config
@@ -298,7 +298,7 @@ def test_native_downstream_sender_stage_does_not_wait_for_chunks(role, coordinat
     model_config.stage_id = 1
     model_config.async_chunk = True
     model_config.requires_full_payload_input = False
-    model_config.supports_native_mrv2_data_plane = True
+    model_config.supports_native_data_plane = True
     model_config.use_v2_model_runner = True
     model_config.stage_connector_config = {"name": "SharedMemoryConnector", "extra": {"role": role} if role else {}}
     scheduler.vllm_config = object.__new__(VllmConfig)
@@ -357,7 +357,7 @@ def test_init_omni_io_scheduling_state_wires_active_stream_window():
     model_config.stage_id = 1
     model_config.async_chunk = True
     model_config.requires_full_payload_input = False
-    model_config.supports_native_mrv2_data_plane = True
+    model_config.supports_native_data_plane = True
     model_config.use_v2_model_runner = True
     model_config.active_stream_window = 2
     model_config.stage_connector_config = {"name": "SharedMemoryConnector", "extra": {"role": "receiver"}}

@@ -9,7 +9,7 @@ import pytest
 import torch
 from vllm.v1.worker.gpu.sample import gumbel
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler as GPUSampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 
 from vllm_omni.model_executor.models.audio8_tts.audio8_tts_slow_ar import Audio8TTSSlowARForConditionalGeneration
@@ -169,7 +169,7 @@ def _state(tensor: torch.Tensor) -> SimpleNamespace:
     return SimpleNamespace(gpu=tensor, np=tensor.numpy())
 
 
-def _mrv2_sampler() -> tuple[MRv2Sampler, Mock]:
+def _gpu_sampler() -> tuple[GPUSampler, Mock]:
     model = object.__new__(Audio8TTSSlowARForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.vllm_config = SimpleNamespace(speculative_config=None)
@@ -196,7 +196,7 @@ def _mrv2_sampler() -> tuple[MRv2Sampler, Mock]:
         all_token_ids=_state(torch.tensor([[10, 10, 0, 0], [3, 4, 0, 0], [3, 12, 11, 10], [3, 10, 0, 0]])),
     )
     fallback = Mock()
-    sampler = object.__new__(MRv2Sampler)
+    sampler = object.__new__(GPUSampler)
     sampler.sample = fallback
     sampler.sampling_states = states
     sampler.req_states = req_states
@@ -205,18 +205,18 @@ def _mrv2_sampler() -> tuple[MRv2Sampler, Mock]:
     sampler.logits_processors = []
     sampler.thinking_budget_state = SimpleNamespace(apply=Mock())
     sampler.use_fp64_gumbel = False
-    assert model.mrv2_custom_sampler(sampler) == (sampler, None)
+    assert model.create_custom_sampler(sampler) == (sampler, None)
     return sampler, fallback
 
 
-def _mrv2_sample_args(slots: list[int], positions: list[int] | None = None) -> tuple:
+def _sample_args(slots: list[int], positions: list[int] | None = None) -> tuple:
     indices = torch.tensor(slots, dtype=torch.int32)
     pos = torch.tensor(positions if positions is not None else [0] * len(slots), dtype=torch.int64)
     return indices, indices, indices.numpy(), pos, pos, torch.zeros_like(indices), pos.numpy() + 1
 
 
 def test_mrv2_ras_uses_generated_history_and_preserves_eos_and_greedy(monkeypatch):
-    sampler, fallback = _mrv2_sampler()
+    sampler, fallback = _gpu_sampler()
 
     def mask_eos(logits, _):
         logits[1, 4] = float("-inf")
@@ -231,7 +231,7 @@ def test_mrv2_ras_uses_generated_history_and_preserves_eos_and_greedy(monkeypatc
     logits[:, semantic_and_eos_ids] = torch.log(torch.tensor([0.60, 0.30, 0.09, 0.01]))
     logits[2, semantic_and_eos_ids] = torch.log(torch.tensor([0.09, 0.01, 0.30, 0.60]))
     # Put slot 2 first to make batch position differ from request-state index.
-    args = _mrv2_sample_args([2, 0, 1, 3], [3, 0, 1, 1])
+    args = _sample_args([2, 0, 1, 3], [3, 0, 1, 1])
     tokens, _ = sampler.sample(logits, *args)
 
     # Generated repeats redraw. At position 0, slot 0 has a match in the
@@ -255,10 +255,10 @@ def test_mrv2_ras_uses_generated_history_and_preserves_eos_and_greedy(monkeypatc
 
 @pytest.mark.parametrize("feature", ["logprobs", "mask", "penalty", "min_p", "bad_words"])
 def test_mrv2_ras_preserves_native_sampler_fallback(feature, monkeypatch):
-    sampler, fallback = _mrv2_sampler()
+    sampler, fallback = _gpu_sampler()
     monkeypatch.setattr(gumbel, "gumbel_sample", Mock(side_effect=AssertionError("RAS must fall back")))
     logits = torch.zeros(1, 16)
-    args = _mrv2_sample_args([0])
+    args = _sample_args([0])
     if feature == "mask":
         sampler.return_sampling_mask = True
     elif feature == "penalty":

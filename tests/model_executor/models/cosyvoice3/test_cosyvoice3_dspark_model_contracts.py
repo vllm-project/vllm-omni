@@ -90,10 +90,10 @@ def test_capture_layers_match_converted_checkpoint_conventions():
     assert [int(value[0, 0]) for value in captured] == config["eagle_aux_hidden_state_layer_ids"]
     assert config["target_layer_ids"] == [index - 1 for index in layers]
     assert config["dflash_config"]["target_layer_ids"] == config["target_layer_ids"]
-    assert model.mrv2_forward_returns_tensor is True
+    assert model.forward_returns_tensor is True
     # Drafter layers must not opt into the distinct Omni-owned aux tuple slot.
     assert not getattr(model, "_returns_tuple", False)
-    assert not getattr(model, "supports_mrv2_full_graph_aux_outputs", False)
+    assert not getattr(model, "supports_full_graph_aux_outputs", False)
     assert not hasattr(model, "_last_captured_layers")
 
 
@@ -143,7 +143,7 @@ def test_code2wav_keeps_structured_output_capture_contract():
     runner.model = model
     runner._configure_cudagraph_output_contract()
 
-    assert model.mrv2_forward_returns_tensor is False
+    assert model.forward_returns_tensor is False
     assert runner._model_has_structured_output is True
     assert runner._exclude_full_graph is True
 
@@ -179,8 +179,8 @@ def test_talker_draft_tuple_is_unwrapped_before_logits_and_omni_output(cg_mode, 
     # Match the real constructor plus sampler hook: conditioning is attached
     # after forward, while the native Eagle tuple belongs to the drafter.
     model.have_multimodal_outputs = True
-    model.mrv2_custom_sampler(SimpleNamespace(req_states=SimpleNamespace(device=torch.device("cpu"))))
-    assert model.mrv2_forward_returns_tensor is True
+    model.create_custom_sampler(SimpleNamespace(req_states=SimpleNamespace(device=torch.device("cpu"))))
+    assert model.forward_returns_tensor is True
 
     runner = object.__new__(OmniGPUModelRunner)
     runner._staged_writes = staged_writes.StagedWrites()

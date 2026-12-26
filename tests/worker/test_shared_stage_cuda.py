@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm":
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_aux_pytree_tracks_replayed_graph_values():
     runner = object.__new__(OmniGPUModelRunner)
-    runner.model = SimpleNamespace(_returns_tuple=True, supports_mrv2_full_graph_aux_outputs=True)
+    runner.model = SimpleNamespace(_returns_tuple=True, supports_full_graph_aux_outputs=True)
     runner._configure_cudagraph_output_contract()
     source = torch.ones((4, 3), device="cuda")
     graph = torch.cuda.CUDAGraph()

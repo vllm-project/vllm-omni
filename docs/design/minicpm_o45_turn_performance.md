@@ -378,7 +378,7 @@ Thinker DSpark.
 ## Thinker prefix cache with drafts
 
 With a stage-0 `speculative_config` the MRv2 Thinker does not set
-`supports_mrv2_prefix_cache_outputs`, so it reuses native KV alone: no output
+`supports_prefix_cache_outputs`, so it reuses native KV alone: no output
 rows are saved or merged and no host cache is allocated. `llm2tts` picks the
 Talker's rows from the row ledger (`latent_input_ids`, `latent_positions`).
 The reply starts after `<|tts_bos|>`, the last prompt token, and the prompt's

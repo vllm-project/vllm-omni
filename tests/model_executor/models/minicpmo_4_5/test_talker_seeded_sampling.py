@@ -74,7 +74,7 @@ def _reference_sample(
     return torch.where(greedy, logits.argmax(dim=-1), (probs / noise).argmax(dim=-1))
 
 
-def _mrv2_sample(
+def _sample_audio_tokens(
     logits: torch.Tensor,
     *,
     temperature: torch.Tensor,
@@ -107,7 +107,9 @@ def test_seeded_codec_ids_match_reference_across_steps():
         reference_ids = _reference_sample(
             logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=reference_generators
         )
-        mrv2_ids = _mrv2_sample(logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=mrv2_generators)
+        mrv2_ids = _sample_audio_tokens(
+            logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=mrv2_generators
+        )
         assert torch.equal(reference_ids, mrv2_ids), step
 
 
@@ -119,7 +121,9 @@ def test_mixed_greedy_rows_match_reference_and_keep_the_generator():
     reference_ids = _reference_sample(
         logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=_generators(2, 7)
     )
-    mrv2_ids = _mrv2_sample(logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=_generators(2, 7))
+    mrv2_ids = _sample_audio_tokens(
+        logits, temperature=temperature, top_k=top_k, top_p=top_p, generators=_generators(2, 7)
+    )
     assert torch.equal(reference_ids, mrv2_ids)
     assert int(reference_ids[0]) == int(logits[0].argmax())
 
@@ -128,7 +132,7 @@ def test_mixed_greedy_rows_match_reference_and_keep_the_generator():
     greedy_logits = torch.randn(2, _VOCAB)
     held = _generators(2, 7)
     fresh = _generators(2, 7)
-    _mrv2_sample(
+    _sample_audio_tokens(
         greedy_logits,
         temperature=torch.zeros(2),
         top_k=None,
@@ -138,8 +142,8 @@ def test_mixed_greedy_rows_match_reference_and_keep_the_generator():
     follow = torch.randn(2, _VOCAB)
     warm = torch.tensor([0.8, 0.8])
     assert torch.equal(
-        _mrv2_sample(follow, temperature=warm, top_k=top_k, top_p=top_p, generators=held),
-        _mrv2_sample(follow, temperature=warm, top_k=top_k, top_p=top_p, generators=fresh),
+        _sample_audio_tokens(follow, temperature=warm, top_k=top_k, top_p=top_p, generators=held),
+        _sample_audio_tokens(follow, temperature=warm, top_k=top_k, top_p=top_p, generators=fresh),
     )
 
 
@@ -214,7 +218,7 @@ def test_partial_prefill_preserves_seeded_streams_with_upstream_sampling_states(
     base.req_states = SimpleNamespace(
         index_to_req_id={0: "prefill", 1: "decode"}, prefill_len=SimpleNamespace(gpu=torch.tensor([6, 1]))
     )
-    talker = SimpleNamespace(take_mrv2_forced_eos=lambda *args: None)
+    talker = SimpleNamespace(take_forced_eos=lambda *args: None)
     wrapped = tts.MiniCPMO45TalkerSampler(base, talker)
     actual = _generators(2, 42)
     reference = _generators(2, 42)
@@ -351,7 +355,7 @@ def test_runner_finish_path_drops_finished_generators_and_keeps_preempted(mocker
     base = mocker.Mock()
     base.req_states = SimpleNamespace(device="cpu", index_to_req_id={0: "done", 1: "paused"})
     sampler = tts.MiniCPMO45TalkerSampler(base, talker)
-    talker._mrv2_sampler = sampler
+    talker._talker_sampler = sampler
     sampler.add_request(0, SamplingParams(seed=1))
     sampler.add_request(1, SamplingParams(seed=2))
     paused = sampler._seeded_generators["paused"]

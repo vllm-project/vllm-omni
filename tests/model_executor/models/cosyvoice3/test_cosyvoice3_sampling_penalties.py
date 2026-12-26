@@ -89,11 +89,11 @@ def _ras_sampler(tokens, prompt_len, total_len, temperature, top_k, top_p, seeds
 
 
 def _sample(sampler, logits, pos, fused):
-    from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import _ras_mrv2_sample
+    from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import _sample_with_ras
 
     rows = logits.shape[0]
     idx = torch.arange(rows, dtype=torch.int32, device=logits.device)
-    sampled, _ = _ras_mrv2_sample(
+    sampled, _ = _sample_with_ras(
         sampler,
         logits,
         idx,

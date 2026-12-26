@@ -110,8 +110,8 @@ through the default `minicpmo_4_5.yaml`.
 - Output is not bitwise identical to V1. MRv2 downstream stages support turn
   mode; duplex needs the dedicated overlay and separate measurement.
 - Enabling native MRv2 transport for a new model is P2: it needs
-  `supports_native_mrv2_data_plane=True` in the pipeline and a full parity
-  pass. Duplex additionally needs `supports_duplex_mrv2=True` on downstream
+  `supports_native_data_plane=True` in the pipeline and a full parity
+  pass. Duplex additionally needs `supports_duplex=True` on downstream
   native-data-plane stages and separate duplex validation; declaring the flag
   alone does not implement support (see `add-omni-model`).
 

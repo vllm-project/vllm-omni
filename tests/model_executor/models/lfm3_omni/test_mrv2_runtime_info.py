@@ -220,4 +220,4 @@ def test_model_runner_v2_contract_declarations():
     # Without these, MRv2 drops media inputs and never sends the full codec payload.
     assert Lfm3OmniForConditionalGeneration.preprocess_keeps_mm_inputs
     for pipeline in (LFM3_OMNI_PIPELINE, LFM3_OMNI_TEXT_PIPELINE):
-        assert all(stage.supports_native_mrv2_data_plane for stage in pipeline.stages)
+        assert all(stage.supports_native_data_plane for stage in pipeline.stages)

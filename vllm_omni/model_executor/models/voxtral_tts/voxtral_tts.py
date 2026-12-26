@@ -626,7 +626,7 @@ class VoxtralTTSForConditionalGeneration(
         return self.model.embed_multimodal(**kwargs)
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         return self.model_stage == "audio_generation"
 
     def forward(
@@ -822,7 +822,7 @@ class VoxtralTTSForConditionalGeneration(
 
         raise ValueError(f"Unsupported model_outputs type: {type(model_outputs)}")
 
-    def make_omni_output_mrv2(
+    def make_omni_output_from_batch(
         self,
         model_outputs: torch.Tensor | OmniOutput,
         *,

@@ -43,6 +43,10 @@ if TYPE_CHECKING:
 
     from vllm_omni.inputs.data import OmniTokensPrompt
 
+    class _StageClientBase(StageClientBase, AsyncMPClient): ...
+else:
+    _StageClientBase = StageClientBase
+
 logger = init_logger(__name__)
 
 
@@ -76,7 +80,7 @@ def _default_process_engine_inputs(
     ]
 
 
-class StageEngineCoreClientBase(StageClientBase):
+class StageEngineCoreClientBase(_StageClientBase):
     """Shared stage-aware behavior for async EngineCore clients.
 
     The concrete transport/load-balancing behavior is supplied by the
@@ -140,7 +144,7 @@ class StageEngineCoreClientBase(StageClientBase):
                     timeout = configured
         # Both concrete clients place an upstream MPClient after this mixin
         # in their MRO; StageClientBase itself has no process manager.
-        super().shutdown(timeout=timeout)  # type: ignore[misc]
+        super().shutdown(timeout=timeout)
 
     def __init__(
         self,
@@ -180,7 +184,7 @@ class StageEngineCoreClientBase(StageClientBase):
             self.final_output = metadata.final_output
             self.final_output_type = metadata.final_output_type
             self.default_sampling_params = metadata.default_sampling_params
-            self.mrv2_unsupported_sampling_params = tuple(getattr(metadata, "mrv2_unsupported_sampling_params", ()))
+            self.unsupported_sampling_params = tuple(getattr(metadata, "unsupported_sampling_params", ()))
             self.prompt_transform_func = metadata.prompt_transform_func
             self.prompt_expand_func = metadata.prompt_expand_func
             self.custom_process_input_func = metadata.custom_process_input_func
@@ -218,11 +222,9 @@ class StageEngineCoreClientBase(StageClientBase):
         )
 
         try:
-            # Concrete clients place AsyncMPClient next in the cooperative MRO;
-            # the mixin's declared base exposes only object.__init__ to mypy.
             # vLLM v0.35 renamed the upstream parameter to ``collect_stats``;
             # Omni's own ``log_stats`` name is translated at this call.
-            super().__init__(  # type: ignore[call-arg]
+            super().__init__(
                 vllm_config,
                 executor_class,
                 collect_stats=log_stats,
@@ -321,7 +323,7 @@ class StageEngineCoreClientBase(StageClientBase):
             if not address:
                 continue
             host = urlparse(address).hostname
-            if host in {None, "", "*", "0.0.0.0", "::"}:
+            if not host or host in {"*", "0.0.0.0", "::"}:
                 continue
             if _is_loopback_host(host):
                 detected = self._detect_local_ip()

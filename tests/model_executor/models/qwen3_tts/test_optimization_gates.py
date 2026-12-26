@@ -50,7 +50,7 @@ def test_disabled_custom_sampler_preserves_stock_registration(monkeypatch, reaso
     if reason == "plugin":
         base.logits_processors.append(object())
     talker = object.__new__(Qwen3TTSTalkerForConditionalGeneration)
-    assert talker.mrv2_custom_sampler(base) is None
+    assert talker.create_custom_sampler(base) is None
 
 
 def test_cuda_sampler_registers_when_supported(monkeypatch):
@@ -58,7 +58,7 @@ def test_cuda_sampler_registers_when_supported(monkeypatch):
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     talker = object.__new__(Qwen3TTSTalkerForConditionalGeneration)
-    registered = talker.mrv2_custom_sampler(_base_sampler())
+    registered = talker.create_custom_sampler(_base_sampler())
     assert registered is not None
     sampler, rejection = registered
     assert sampler.enabled and rejection is None
