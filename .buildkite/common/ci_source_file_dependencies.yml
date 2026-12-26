@@ -1609,8 +1609,8 @@ source_file_dependencies:
     - vllm_omni/metrics/utils.py
     - vllm_omni/outputs/
 
-  # CosyVoice3 cross-request voice isolation (nightly TTS L4 step, listed next to
-  # tts_qwen3_tts_function). Covers the model, its stage processor, the deploy
+  # CosyVoice3 voice isolation runs in CUDA weekly and AMD nightly.
+  # Covers the model, its stage processor, the deploy
   # yaml the test uses, the speech adapter that sets voice_name for registered
   # voices, the voice upload/delete routes, the speaker cache keyed by voice name,
   # and the shared payload/batching path that carries per-request conditioning
@@ -1626,7 +1626,10 @@ source_file_dependencies:
     - vllm_omni/worker/
     - vllm_omni/entrypoints/openai/serving_speech.py
     - tests/e2e/online_serving/test_cosyvoice3_voice_isolation.py
+    - tests/helpers/client.py
+    - vllm_omni/engine/duplex/vad.py
     - tests/helpers/speaker_similarity.py
+    - tests/helpers/voice_isolation.py
 
   tts_voxcpm2_function:
     - vllm_omni/model_executor/models/voxcpm2/

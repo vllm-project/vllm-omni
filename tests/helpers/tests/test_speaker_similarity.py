@@ -117,6 +117,27 @@ def test_score_first_window_and_short_clip_flag():
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_opening_speech_check_only_gates_the_cropped_window():
+    outputs = [("v0", REFS["v0"]), ("v1", REFS["v2"])]
+    embedders = [_ToneEmbedder("a", FREQS)]
+    seen = []
+
+    def has_speech(clip):
+        seen.append(clip)
+        return len(seen) == 2
+
+    full = score(outputs, REFS, embedders, window_has_speech=has_speech)
+    assert not seen
+    assert [r.label for r in full] == [LABEL_CORRECT, LABEL_WRONG_BOTH_AGREE]
+
+    first = score(outputs, REFS, embedders, window=2.0, window_has_speech=has_speech)
+    assert [r.label for r in first] == [LABEL_UNSCORABLE, LABEL_WRONG_BOTH_AGREE]
+    assert first[0].argmax == {} and first[1].wrong_voice == "v2"
+    np.testing.assert_array_equal(seen, [wav[: 2 * SAMPLE_RATE] for _, wav in outputs])
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_min_margins_per_embedder():
     outputs = [("v0", REFS["v0"]), ("v1", REFS["v2"])]
     results = score(outputs, REFS, [_ToneEmbedder("a", FREQS)])
