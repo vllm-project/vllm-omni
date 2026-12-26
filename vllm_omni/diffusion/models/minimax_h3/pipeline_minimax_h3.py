@@ -168,6 +168,7 @@ from .denoise_loop import (
     minimax_h3_prepare_denoise_rows,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
+from .encoder_config import encoder_weight_transfer
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
 from .latent_cache import (
@@ -209,6 +210,7 @@ from .npu.lora import (
     NativeDistilledLoRASpec,
     load_minimax_h3_native_distilled_lora,
 )
+from .offline_quantization import resolve_offline_components
 from .packed_sequence import (
     MINIMAX_H3_MAX_PAD_SEQ_LEN,
     MINIMAX_H3_SEQ_ALIGN,
@@ -880,6 +882,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _encoder_weight_transfer: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1003,6 +1006,8 @@ class MiniMaxH3Pipeline(
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
         self._validate_diffusion_lora_load()
+        if getattr(self, "_offline_checkpoints", None):
+            raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1329,10 +1334,29 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        self._encoder_weight_transfer = encoder_weight_transfer(additional_config)
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        self._offline_checkpoints = resolve_offline_components(additional_config.get("offline_quantization"))
+        if self._offline_checkpoints:
+            if file_backed or getattr(od_config.parallel_config, "use_hsdp", False):
+                raise ValueError("offline H3 component loading does not support file-backed offload or HSDP")
+            if (
+                getattr(od_config, "lora_path", None)
+                or getattr(od_config, "enable_lora", False)
+                or getattr(od_config, "lora_application", "runtime") in ("merged", "startup-merge")
+            ):
+                raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
+            if getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled":
+                raise ValueError("offline H3 component loading requires host_weight_runtime_mode='disabled'")
+            if "video_vae" in self._offline_checkpoints and (
+                additional_config.get("video_vae_decoder") or additional_config.get("lightvae_decoder_path")
+            ):
+                raise ValueError("offline video_vae weights cannot be combined with replacement decoders")
+            if "transformer" in self._offline_checkpoints and additional_config.get("transformer_checkpoint"):
+                raise ValueError("offline transformer overrides cannot be combined with transformer_checkpoint")
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1371,8 +1395,21 @@ class MiniMaxH3Pipeline(
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
+        offload = resolve_offload(od_config)
+        self._encoder_weight_transfer = (
+            self._encoder_weight_transfer
+            and self.device.type == "npu"
+            and self.load_text_encoder
+            and offload.strategy
+            in (OffloadStrategy.MODEL_LEVEL, OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE)
+            and (offload.public is None or offload.offloads(TEXT_ENCODER_COMPONENT))
+        )
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        if {"video_vae", "audio_vae"} & self._offline_checkpoints.keys() and not (
+            self.load_vae_encoder and self.load_vae_decoder
+        ):
+            raise ValueError("offline VAE overrides require both vae_encoder and vae_decoder enabled")
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
@@ -1625,6 +1662,31 @@ class MiniMaxH3Pipeline(
         resolved_offload = resolve_offload(od_config)
         for quant_config in (transformer_quant_config, ref_quant_config):
             validate_h3_transformer_offload(quant_config, resolved_offload)
+        offline_transformer = self._offline_checkpoints.get("transformer")
+        native_config = None
+        if self._offline_checkpoints and (modular or ref2va_model_path is not None or control_path):
+            raise ValueError("offline component overrides currently require a standalone native H3 partition")
+        if offline_transformer is not None:
+            if transformer_quant_config is not None:
+                raise ValueError("offline transformer loading requires transformer quantization_config=None")
+            if offline_transformer.execution_mode == "native_int":
+                from .native_int import H3NativeIntConfig
+
+                native_config = H3NativeIntConfig.from_checkpoint(offline_transformer)
+            elif offline_transformer.execution_mode == "native_mx":
+                from .native_mx import H3NativeMXConfig
+
+                native_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
+            if native_config is not None:
+                transformer_quant_config = native_config
+            self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
+                str(offline_transformer.path),
+                None,
+                None,
+                "transformer.",
+                fall_back_to_pt=False,
+                weight_iterator_factory=offline_transformer.iter_weights,
+            )
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
@@ -1632,7 +1694,7 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit.is_file():
+        if offline_transformer is None and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -1660,9 +1722,13 @@ class MiniMaxH3Pipeline(
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
-                diffusers_weights=modular,
+                diffusers_weights=offline_transformer.diffusers_weights if offline_transformer is not None else modular,
             )
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
+        if offline_transformer is not None:
+            self.transformer._strict_offline_loading = True
+            if native_config is not None:
+                native_config.validate_model_targets(self.transformer)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -1742,6 +1808,7 @@ class MiniMaxH3Pipeline(
             expected_partition,
             self._fasth3.source if self._fasth3 is not None else None,
             eligible=transformer_quant_config is None
+            and offline_transformer is None
             and not modular
             and self._vdn is None
             and self._regenerate is None,
@@ -1837,6 +1904,7 @@ class MiniMaxH3Pipeline(
                     "video_vae_decoder",
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
                     if lightvae_decoder_path is None
+                    and "video_vae" not in self._offline_checkpoints
                     and (model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors").is_file()
                     else None,
                 ),
@@ -1848,6 +1916,7 @@ class MiniMaxH3Pipeline(
                     current_omni_platform,
                 ),
                 build_fp32=vae_build_fp32,
+                offline_checkpoint=self._offline_checkpoints.get("video_vae"),
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
@@ -1858,6 +1927,7 @@ class MiniMaxH3Pipeline(
                 trust_remote_code=od_config.trust_remote_code,
                 additional_config=od_config.additional_config,
                 build_fp32=vae_build_fp32,
+                offline_checkpoint=self._offline_checkpoints.get("audio_vae"),
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
@@ -2445,18 +2515,22 @@ class MiniMaxH3Pipeline(
         input_ids: torch.Tensor,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        if getattr(self, "_model_cpu_offload_modules", None):
-            # Invoke nn.Module.__call__ so the generic model-level offloader
-            # swaps the resident DiT and encoder.
-            return self.text_encoder(input_ids, **vision_kwargs)
-
-        if self._uses_manual_component_offload(self.text_encoder):
+        encode_kwargs = dict(vision_kwargs)
+        if self.device.type == "npu":
+            encode_kwargs["return_on_device"] = True
+        sequential = bool(getattr(self, "_model_cpu_offload_modules", None))
+        if sequential and not self._encoder_weight_transfer:
+            return self.text_encoder(input_ids, **encode_kwargs)
+        if sequential or self._uses_manual_component_offload(self.text_encoder):
+            if not sequential and self._encoder_weight_transfer and self._dlo_component_cache is None:
+                self._dlo_component_cache = BoundedAllocatorCache(self.device)
+                self.text_encoder.set_omni_component_cache(self._dlo_component_cache)
             with self._component_on_device(self.text_encoder):
-                return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+                return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
         # Keep Qwen resident when it is not selected for layerwise offload.
         self.text_encoder.load_to_device()
-        return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+        return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
         od_config = getattr(self, "od_config", None)
@@ -2519,6 +2593,10 @@ class MiniMaxH3Pipeline(
             }
         elif upscaler is not None:
             selection_options["offload_encoder_modules"] = selected_stages
+        if self._encoder_weight_transfer:
+            selection_options["encoder_stager_factories"] = {
+                self.text_encoder: partial(self.text_encoder.prepare_weight_offload, pin_memory=pin_memory)
+            }
         apply_sequential_offload(
             dit_modules=dits,
             encoder_modules=stages,
@@ -3751,7 +3829,12 @@ class MiniMaxH3Pipeline(
         )
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        _, rank, _ = _dit_cpu_rank_world()
+        """Encode the prompt on the encoder ranks and broadcast the result.
+
+        Only rank 0 supplies the broadcast. On NPU, the other encoder ranks
+        drop their local hidden states before allocating receive buffers.
+        """
+        _, rank, world_size = _dit_cpu_rank_world()
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3835,6 +3918,8 @@ class MiniMaxH3Pipeline(
                 try:
                     ids = self._distribute_encode_inputs(ids, vision_kwargs)
                     hidden = self._encode_text_hidden(ids, vision_kwargs)
+                    if self.device.type == "npu" and world_size > 1:
+                        current_omni_platform.current_stream().synchronize()
                 except Exception as exc:
                     encode_error = exc
             # Every rank calls this helper, including the ranks that did not run
@@ -3848,6 +3933,8 @@ class MiniMaxH3Pipeline(
                 _publish_any_rank_exception(encode_error)
             else:
                 _broadcast_rank0_result(None, encode_error)
+            if self.device.type == "npu" and rank != 0:
+                hidden = None
         result = (
             _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device),
             _broadcast_tensor(tags, dtype=torch.long, device=self.device),

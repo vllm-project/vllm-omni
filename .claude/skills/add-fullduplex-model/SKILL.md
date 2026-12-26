@@ -28,7 +28,7 @@ WebSocket (/v1/realtime?duplex=1) or Python (DuplexClient / InlineDuplexClient)
       ├─ DuplexSessionManager (admission, backpressure, replica placement, lease reaper)
       └─ DuplexSessionRunner ×N (ONE DuplexEngineSession, ordered mailbox, VAD/tools/metrics)
            └─ <Model>DuplexPlugin (DuplexModelPlugin ABC + DuplexDataPlane)
-                └─ Stage workers (vllm_omni/worker_v2/: resumable or turn-scoped MRv2 requests)
+                └─ Stage workers (vllm_omni/worker/: resumable or turn-scoped MRv2 requests)
 ```
 
 > **Prerequisites**: If the base model does not yet exist in `vllm-omni`, build its staged topology with [add-omni-model](../add-omni-model/SKILL.md) or [add-tts-model](../add-tts-model/SKILL.md) first (single-stage frame-locked models can build Stage 0 + `duplex/plugin.py` together).
@@ -54,7 +54,7 @@ Check all seven invariants at the end of every phase.
 - **I4. Atomic fences & preemption safety.** Derive stage request IDs from `DuplexFence(session_id=..., epoch=..., turn_id=...)` so barge-in/cancel advances `epoch` atomically. Set `recompute_preemption="fail"` on any stateful AR stage whose worker state cannot be recomputed from `prompt_token_ids`.
 - **I5. Per-request MRv2 isolation & hot-loop discipline.** Key all worker/codec state by `request_id`, route batch metadata per row (never broadcast row `0`), release only finished IDs in `on_requests_finished()`, keep `enable_prefix_caching: false` on placeholder-slot stages, and avoid `.item()`/`.cpu()`/`.tolist()` syncs inside per-frame loops.
 - **I6. Honest capabilities, mandatory `session_mode`, non-blocking loop.** Every duplex deploy YAML must set `session_mode: duplex` explicitly. Set `supports_input_append=True`, separate `supports_multi_session` from `supports_multi_session_same_replica`, offload blocking I/O in `prepare_runtime_config()` via `asyncio.to_thread()`, and set safe CUDA Graph / `warmup_frames` directly in the shipped deploy YAML.
-- **I7. Source is authoritative & honest evidence.** Confirm exact field names and hook signatures in `stage_config.py`, `engine/duplex/plugin.py`, and `worker_v2/` before copying from docs. Never infer voiced speech quality or multi-session isolation from `/health` or silent warmup.
+- **I7. Source is authoritative & honest evidence.** Confirm exact field names and hook signatures in `stage_config.py`, `engine/duplex/plugin.py`, and `worker/` before copying from docs. Never infer voiced speech quality or multi-session isolation from `/health` or silent warmup.
 
 ## Phase 1: Reference Analysis & Pattern Selection
 
@@ -102,7 +102,7 @@ Complete skeletons, startup validators, and capability matrix: [references/plugi
 
 ## Phase 4: MRv2 Worker Hooks & Streaming State Isolation
 
-**Goal**: Wire Stage 0 (and downstream stages) on Model Runner V2 (`vllm_omni/worker_v2/`) with strict per-request isolation.
+**Goal**: Wire Stage 0 (and downstream stages) on Model Runner V2 (`vllm_omni/worker/`) with strict per-request isolation.
 
 1. **Stage 0 MRv2 hooks** (Patterns A, B1, B2):
    - Real per-step order: `on_requests_finished()` runs **first**, then `model_state.run_preprocess()`, `forward()`, `postprocess_model_output()`, `sample_with_output()`, and `model_state.post_sample()`.

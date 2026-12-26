@@ -28,13 +28,13 @@ def _entry(session_id: str = "s1", **overrides) -> dict:
 
 
 def test_step_encodes_every_entry_and_expects_each() -> None:
-    encoded, expected = encode_action_capture_step({"r0": _entry(), "r1": _entry(session_id="s2")}, ["r1", "r0"])
-    assert expected == {"r0", "r1"}
+    encoded = encode_action_capture_step({"r0": _entry(), "r1": _entry(session_id="s2")}, ["r1", "r0"])
+    assert encoded.keys() == {"r0", "r1"}
     assert decode_unit_payload(encoded["r1"])["session_id"] == "s2"
 
 
 def test_empty_step_encodes_nothing() -> None:
-    assert encode_action_capture_step({}, ["r0"]) == ({}, set())
+    assert encode_action_capture_step({}, ["r0"]) == {}
 
 
 @pytest.mark.parametrize("key", ["r-stale", 7, None])

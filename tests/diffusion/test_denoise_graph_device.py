@@ -38,7 +38,7 @@ def _graph_config() -> SimpleNamespace:
     )
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @torch.inference_mode()
 def test_flux3_flow_map_replays_changed_inputs_and_reuses_shapes():
     class Transformer(nn.Module):
@@ -53,7 +53,7 @@ def test_flux3_flow_map_replays_changed_inputs_and_reuses_shapes():
     def progress_bar(*, total):
         yield SimpleNamespace(update=lambda: None)
 
-    device = torch.device("cuda", 0)
+    device = torch.device(current_omni_platform.device_type, 0)
     pipe = object.__new__(Flux3Pipeline)
     nn.Module.__init__(pipe)
     pipe.od_config = _graph_config()

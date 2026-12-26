@@ -10,6 +10,7 @@ to DiffusionModelRunner.
 
 from __future__ import annotations
 
+import errno
 import gc
 import multiprocessing as mp
 import os
@@ -20,7 +21,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -71,10 +72,12 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     initialize_model_parallel,
     model_parallel_is_initialized,
     validate_hccl_overlap_config,
+    warmup_device_communicators,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
+    StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
 )
@@ -109,7 +112,9 @@ from vllm_omni.diffusion.worker.utils import (
     _vae_tile_runtime_of,
     _vae_tile_submission,
 )
+from vllm_omni.engine.stage_client import WEIGHT_TRANSFER_RPC_METHODS
 from vllm_omni.engine.stage_init_utils import set_death_signal
+from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.platforms import current_omni_platform
@@ -270,12 +275,12 @@ def _force_cutlass_fp8_linear_kernel(quant_config: object | None) -> Iterator[No
         from vllm.platforms import current_platform
 
         if current_platform.is_cuda() and current_platform.has_device_capability(89):
-            from vllm.model_executor.kernels.linear import CutlassFP8ScaledMMLinearKernel
+            from vllm.model_executor.kernels.linear.fp8 import CutlassFp8LinearKernel
 
             original_init_fp8_linear_kernel = vllm_modelopt.init_fp8_linear_kernel
 
             def init_fp8_linear_kernel_with_cutlass(*args: Any, **kwargs: Any) -> Any:
-                kwargs.setdefault("force_kernel", CutlassFP8ScaledMMLinearKernel)
+                kwargs.setdefault("force_kernel", CutlassFp8LinearKernel)
                 return original_init_fp8_linear_kernel(*args, **kwargs)
 
             vllm_modelopt.init_fp8_linear_kernel = init_fp8_linear_kernel_with_cutlass
@@ -478,6 +483,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    rank_vote_methods = WEIGHT_TRANSFER_RPC_METHODS
+    _weight_update_id: str | None = None
     _async_output_drain: Callable[[float | None], bool] | None = None
     _vae_tile_update_closure: GateClosure | None = None
     _vae_tile_sleeping_pools: frozenset[str] = frozenset()
@@ -659,6 +666,9 @@ class DiffusionWorker:
                 use_hsdp=parallel_config.use_hsdp,
                 hsdp_data_parallel=getattr(parallel_config, "hsdp_data_parallel", False),
             )
+            if current_omni_platform.eager_device_communicator_init():
+                # Lazy communicator creation mid-request hung CFG-parallel runs; see the helper.
+                warmup_device_communicators()
             _setup_diffusion_worker_proc_title_and_log_prefix(
                 enable_ep=parallel_config.enable_expert_parallel,
                 use_hsdp=parallel_config.use_hsdp,
@@ -1216,6 +1226,8 @@ class DiffusionWorker:
             init_info: Dictionary containing backend-specific initialization info
         """
         engine = self._get_weight_transfer_engine()
+        if hasattr(init_info, "init_info"):
+            init_info = init_info.init_info
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
@@ -1273,6 +1285,15 @@ class DiffusionWorker:
             self._vae_tile_restore_pending = True
             _resume_vae_tiles(self)
 
+    def _supports_inplace_weight_reload(self, engine: WeightTransferEngine) -> bool:
+        """Packed transfers and merged adapters need their engine's full lifecycle."""
+        from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+        if isinstance(engine, MergedLoRAIPCWeightTransferEngine) or getattr(engine, "packed", False) is True:
+            return False
+        pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
+        return getattr(pipeline, "supports_inplace_weight_reload", False) is True
+
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
         engine = self._get_weight_transfer_engine()
@@ -1282,17 +1303,19 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        inplace = self._supports_inplace_weight_reload(engine)
         self._begin_vae_tile_weight_mutation("weight_update")
         try:
-            if update_id is not None:
-                from vllm_omni.lora.weight_transfer import _accepts_update_id
+            if not inplace:
+                if update_id is not None:
+                    from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                    if _accepts_update_id(engine.start_weight_update):
+                        engine.start_weight_update(update_id=update_id)
+                    else:
+                        engine.start_weight_update()
                 else:
                     engine.start_weight_update()
-            else:
-                engine.start_weight_update()
         except BaseException:
             try:
                 engine.reset_weight_update_target()
@@ -1304,7 +1327,7 @@ class DiffusionWorker:
             self._end_vae_tile_weight_mutation()
             raise
         self._weight_update_active = True
-        self._weight_update_id: str | None = update_id
+        self._weight_update_id = update_id
 
     def start_weight_update_with_id(self, update_id: str) -> None:
         """Start a weight update session tagged with a caller-supplied ``update_id``."""
@@ -1348,8 +1371,10 @@ class DiffusionWorker:
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
         committed = False
+        inplace = self._supports_inplace_weight_reload(engine)
         try:
-            engine.finish_weight_update()
+            if not inplace:
+                engine.finish_weight_update()
             committed = True
         finally:
             self._weight_update_active = False
@@ -1366,31 +1391,36 @@ class DiffusionWorker:
             finally:
                 self._end_vae_tile_weight_mutation(committed=committed)
 
-    def abort_weight_update(self, update_id: str | None = None) -> bool:
-        """Abort an active weight update session without committing staged tensors."""
+    def finish_weight_update_with_id(self, update_id: str) -> None:
+        """Validate ownership before touching the worker's active session."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        if not self._weight_update_active or self._weight_update_id != update_id:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session on this worker")
+        self.finish_weight_update()
+
+    def abort_weight_update(self, update_id: str | None = None) -> bool | None:
+        """Return False on ID conflict, True for untouched weights, None if uncertain."""
         engine = self._get_weight_transfer_engine()
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
         if not self._weight_update_active:
-            return False
-        if update_id is not None and getattr(self, "_weight_update_id", None) != update_id:
+            return None
+        if self._weight_update_id != update_id:
             return False
         self._weight_update_active = False
         self._weight_update_id = None
         abort_fn = getattr(engine, "abort_weight_update", None)
         try:
             if callable(abort_fn):
-                abort_fn()
-            else:
-                engine.reset_weight_update_target()
+                return True if abort_fn() is True else None
+            engine.reset_weight_update_target()
+            return None
         except Exception:
-            logger.warning(
-                "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
-                exc_info=True,
-            )
+            logger.warning("Failed to abort diffusion weight update.", exc_info=True)
+            return None
         finally:
             self._end_vae_tile_weight_mutation()
-        return True
 
     def _attention_strategy_runners(self):
         from vllm_omni.diffusion.attention.strategy import iter_attention_strategy_runners
@@ -2085,6 +2115,9 @@ class CustomPipelineWorkerExtension:
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
+    _video_shm: StreamingVideoSHM | None = None
+    _chunk_video_shm: StreamingVideoSHM | None = None
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
@@ -2123,6 +2156,7 @@ class WorkerProc:
         self._async_output_queue: queue.Queue | None = None
         self._async_output_thread: threading.Thread | None = None
         self._async_output_done = threading.Condition()
+        self._video_shm = StreamingVideoSHM() if self.od_config.step_execution else None
         self._async_output_pending = 0
         # CHUNK_READY packs share ``_async_output_pending`` so drain waits for
         # them, and use this counter so COMPUTE_DONE is enqueued only after
@@ -2200,7 +2234,10 @@ class WorkerProc:
 
         # Sync path (original, or async fallback).
         try:
-            pack_diffusion_output_shm(output)
+            if self._video_shm is None:
+                pack_diffusion_output_shm(output)
+            else:
+                pack_diffusion_output_shm(output, video_shm=self._video_shm)
         except (TypeError, ValueError):
             raise
         except Exception as e:
@@ -2208,7 +2245,7 @@ class WorkerProc:
             # pack is failure-atomic and does not mutate it), so enqueueing it
             # would ship a broken payload. Re-raise memory/packing failures here
             # instead of swallowing them for typed media.
-            if payload_carries_typed_media(output):
+            if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or payload_carries_typed_media(output):
                 raise
             if hasattr(output, "output"):
                 logger.warning("SHM pack failed for model output: %s", e)
@@ -2220,6 +2257,11 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
+        with closing(StreamingVideoSHM()) as video_shm:
+            self._chunk_video_shm = video_shm
+            self._process_async_outputs(video_shm)
+
+    def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
         # init_device() already selected the worker's device. gpu_id is the
         # worker rank, which need not be the device index on every platform.
         # Platforms whose get_torch_device() omits the index (e.g. TPU) use
@@ -2228,7 +2270,7 @@ class WorkerProc:
         if device.index is None and device.type != "cpu":
             device = torch.device(device.type, torch.accelerator.current_device_index())
         d2h_stream = torch.Stream(device=device)
-        transport_options = {}
+        transport_options: dict[str, Any] = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
         output_queue = self._async_output_queue
@@ -2243,7 +2285,12 @@ class WorkerProc:
                 # writing the output tensors before the side stream reads.
                 if job.gpu_event is not None:
                     d2h_stream.wait_event(job.gpu_event)
-                pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
+                if job.kind == AsyncOutputKind.CHUNK_READY:
+                    pack_diffusion_output_shm(
+                        job.output, d2h_stream=d2h_stream, video_shm=video_shm, **transport_options
+                    )
+                else:
+                    pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
                 if (
                     job.output is not None
@@ -2368,6 +2415,9 @@ class WorkerProc:
                 )
                 raise SystemExit("Request chunk outputs did not drain; refusing to reuse the Worker") from forward_error
 
+            if self._chunk_video_shm is not None:
+                self._chunk_video_shm.discard()
+
     def drain_async_outputs(self, timeout: float | None = None) -> bool:
         """Block until background D2H/SHM packing has no work left.
 
@@ -2394,6 +2444,11 @@ class WorkerProc:
         """Stop background work and release worker-owned IPC resources."""
         self._running = False
 
+        if self._video_shm is not None:
+            try:
+                self._video_shm.close()
+            except Exception:
+                logger.warning("Worker %d: Failed to close streaming video SHM", self.gpu_id, exc_info=True)
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:
@@ -2489,14 +2544,25 @@ class WorkerProc:
             "bool_result": None,
         }
 
+        rank_vote = collect_rank_status and method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
                 raise TimeoutError("Diffusion async outputs did not drain before pause")
             if method in _MEMORY_RELEASING_METHODS:
                 self.drain_async_outputs()
+            if method == "release_step_requests" and self._video_shm is not None:
+                self._video_shm.discard()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
+                if rank_vote and result is not None and not isinstance(result, bool):
+                    raise TypeError(f"{method} returned an invalid rank vote: {type(result).__name__}")
+            if self._video_shm is not None and isinstance(result, BatchRunnerOutput):
+                steps = result.runner_outputs
+                if not steps or any(step.finished and step.result is None for step in steps):
+                    self._video_shm.discard()
         except Exception as e:
+            if method == "execute_stepwise" and self._video_shm is not None:
+                self._video_shm.discard()
             logger.error(f"Error executing RPC: {e}", exc_info=True)
             status.update(
                 {
@@ -2520,7 +2586,10 @@ class WorkerProc:
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)
             if should_reply:
-                if method == CONTROL_METHOD:
+                if rank_vote:
+                    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+                    result = [item["bool_result"] for item in rank_statuses] if len(rank_statuses) == world_size else []
+                elif method == CONTROL_METHOD:
                     result = {RANK_RESULTS_KEY: [item[RANK_RESULTS_KEY] for item in rank_statuses]}
                 return (
                     {

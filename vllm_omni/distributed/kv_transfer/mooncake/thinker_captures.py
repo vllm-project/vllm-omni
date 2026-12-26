@@ -232,6 +232,7 @@ class RequestHS:
         while begin < end:
             # Do not allocate a fragment that can never form a prompt block.
             if self._save_cursor + self.block_size > self.prompt_tokens:
+                self.save_enabled = False
                 return
             if self._partial is None:
                 if self.buffered_bytes + self.block_size * bytes_per_row > self.max_bytes:
