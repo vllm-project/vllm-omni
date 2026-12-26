@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
+from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3.comfy_image import Curve, bind, expand_pdd_heads, remaining, unpack
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
@@ -21,6 +23,21 @@ def test_curve_interpolation_including_last_interval() -> None:
     curve = Curve(torch.tensor([[0.0, 1.0], [4.0, 3.0], [6.0, 5.0]]))
     result = curve(torch.tensor([-0.1, 0.25, 0.75, 1.0, 1.5]))
     torch.testing.assert_close(result, torch.tensor([[0.0, 1.0], [2.0, 2.0], [5.0, 4.0], [6.0, 5.0], [6.0, 5.0]]))
+
+
+def test_adaln_applies_silu_only_to_native_embeddings() -> None:
+    arch = MiniMaxH3DiTArchConfig(hidden_size=2, time_embed_dim=4)
+    with patch.object(blocks, "ColumnParallelLinear") as linear:
+        linear.return_value.side_effect = lambda x: (x, None)
+        projection = blocks.MiniMaxH3AdalnProj(
+            arch, 4, None, expand_ratio=2, modality_num=1, prefix="final_layer.adaln_proj"
+        )
+    embedding = torch.tensor([[-1.0, 0.0, 1.0, 2.0]])
+    activated = nn.functional.silu(embedding)
+    expected = activated.to(torch.bfloat16)
+    torch.testing.assert_close(torch.cat(projection(embedding), -1), expected)
+    projection.curve_input = True
+    torch.testing.assert_close(torch.cat(projection(activated), -1), expected)
 
 
 @pytest.mark.parametrize("shape", [(6,), (6, 4)])
