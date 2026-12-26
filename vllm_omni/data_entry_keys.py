@@ -194,6 +194,7 @@ class OmniPayloadMeta(TypedDict, total=False):
     decode_span: bool
     committed_token_count: int
     consumed_input_span: bool
+    has_seed_row: bool
 
 
 class OmniPayload(TypedDict, total=False):
@@ -333,6 +334,7 @@ class MetaStruct(_StructBase):
     decode_span: bool | None = None
     committed_token_count: int | None = None
     consumed_input_span: bool | None = None
+    has_seed_row: bool | None = None
 
 
 class OmniPayloadStruct(_StructBase):

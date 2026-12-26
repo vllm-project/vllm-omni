@@ -136,11 +136,13 @@ def test_pending_metadata_only_flushes_after_a_real_successful_forward(monkeypat
         return output
 
     monkeypatch.setattr(OmniGPUModelRunner, "execute_model", forward)
+    runner._pending_duplex_draft = (object(),) * 5
     if step == "failed":
         with pytest.raises(RuntimeError, match="forward failed"):
             runner.execute_model(SimpleNamespace())
     else:
         assert runner.execute_model(SimpleNamespace(), dummy_run=step == "dummy") is output
+    assert runner._pending_duplex_draft is None
     if step == "no_hook":
         flush.assert_not_called()
     else:
@@ -386,11 +388,13 @@ def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, 
 
 
 @pytest.mark.parametrize("needs_history", [False, True])
-@pytest.mark.parametrize("include_hidden", [None, False, True])
+@pytest.mark.parametrize(
+    ("include_hidden", "async_scheduling"), [(None, False), (False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("engine_output_type", ["text", "latent"])
 @pytest.mark.cpu
 def test_last_pp_rank_orchestration_and_kv_resolver(
-    monkeypatch, needs_history, include_hidden, engine_output_type
+    monkeypatch, needs_history, include_hidden, async_scheduling, engine_output_type
 ) -> None:
     # Native prompt-logprob preparation otherwise pins memory using CUDA.
     monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
@@ -475,7 +479,36 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
+    draft_phase = None
+    if engine_output_type == "latent" and not needs_history and include_hidden is not None:
+        draft_phase = "prefill" if include_hidden else "decode"
+    events = []
+    if draft_phase:
+        runner.model.early_duplex_sample = True
+        runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
+        runner.num_speculative_steps = 4
+        runner.vllm_config.parallel_config = SimpleNamespace(data_parallel_size=1)
+        input_batch.is_prefilling_np = np.array([draft_phase == "prefill"])
+        state.attn_metadata = state.slot_mappings_by_layer = state.aux_hidden_states = state.dp_sync_state = None
+        state.num_spec_tokens_to_schedule = 4
+        runner._propose_draft_tokens = lambda *args: events.append("draft")
+        monkeypatch.setattr(
+            omni_ar_model_runner.OmniGPUModelRunner, "take_draft_token_ids", lambda self: events.append("read")
+        )
+
+    runner._pending_duplex_draft = tuple(object() for _ in range(5))
     assert runner.sample_tokens(None) is mock_out
+    if draft_phase:
+        events.append("return")
+        runner.take_draft_token_ids()
+        assert events == (
+            ["return", "draft", "read"]
+            if draft_phase == "prefill" and not async_scheduling
+            else ["draft", "return", "read"]
+        )
+        runner.take_draft_token_ids()
+        assert events.count("draft") == 1
+    assert runner._pending_duplex_draft is None
     assert logprobs_mock.call_args.args[0] is compute_prompt_logits
     if requires_multimodal_postprocess:
         runner.model_state.run_postprocess.assert_called_once_with(text_hidden, input_batch, multimodal_outputs)
@@ -2590,7 +2623,7 @@ def test_stream_history_allocates_only_for_scheduled_requests():
     [
         pytest.param("dflash", True, True, True, False, "turn", True, id="dflash"),
         pytest.param("dflash", True, True, True, True, "turn", True, id="dflash-native-turn"),
-        pytest.param("dflash", True, True, True, True, "duplex", False, id="dflash-native-duplex"),
+        pytest.param("dflash", True, True, True, True, "duplex", True, id="dflash-native-duplex"),
         pytest.param("dflash", False, True, True, False, "turn", False, id="dflash-without-shared-aux"),
         pytest.param("ngram_gpu", False, True, True, False, "turn", True, id="ngram_gpu"),
         pytest.param("ngram_gpu", False, True, True, True, "turn", True, id="ngram_gpu-native-turn"),
@@ -2636,3 +2669,24 @@ def test_native_resumable_requires_declared_speech_support():
         hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
     )
     assert not uses_native_resumable_speech(config)
+
+
+@pytest.mark.cpu
+def test_failed_deferred_draft_is_not_retried(monkeypatch):
+    runner = object.__new__(OmniARModelRunner)
+    args = tuple(object() for _ in range(5))
+    runner._pending_duplex_draft = args
+
+    def fail(*actual):
+        assert actual == args
+        assert runner._pending_duplex_draft is None
+        assert torch.is_inference_mode_enabled()
+        raise RuntimeError("failed proposal")
+
+    runner._propose_draft_tokens = fail
+    readback = MagicMock(return_value="tokens")
+    monkeypatch.setattr(omni_ar_model_runner.OmniGPUModelRunner, "take_draft_token_ids", readback)
+    with pytest.raises(RuntimeError, match="failed proposal"):
+        runner.take_draft_token_ids()
+    readback.assert_not_called()
+    assert runner.take_draft_token_ids() == "tokens"
