@@ -3421,7 +3421,15 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert c64["seed_tts_wer_eval"] is True
     assert c64["max_seed_tts_mean_wer"] == 0.05
     assert c64["min_seed_tts_mean_sim"] == 0.80
-    assert all(not point.get("baseline") for point in (c1, c64, mid))
+    core = {"request_throughput", "mean_ttft_ms", "mean_audio_ttfp_ms", "mean_audio_rtf"}
+    for point, width in ((c1, 1), (mid, 2), (c64, 1)):
+        baseline = point["baseline"]["H100"]
+        assert set(baseline) == core
+        for value in baseline.values():
+            if width == 1:
+                assert isinstance(value, (int, float)) and value > 0
+            else:
+                assert isinstance(value, list) and len(value) == width and all(item > 0 for item in value)
 
     pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
     assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
