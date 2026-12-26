@@ -356,8 +356,13 @@ The extra captures can increase startup time and HBM use. Set
 `ngram_single_token_graphs: false` under NPU stage 0
 `engine_extras.additional_config` to restore the previous capture plan
 while keeping Ngram enabled. Other attention backends retain that plan.
-The runner also keeps the original plan if it cannot import
-`collect_sorted_captured_token_sizes` from vllm-ascend.
+
+The runner selects the capture path by the available interfaces. For
+managers with a host `capture_sizes` list, it refreshes the list using
+`collect_sorted_captured_token_sizes`. For managers that check update tasks
+on each graph, FA3 registers the actual token buckets during capture and
+updates its tiling buffers before replay. Missing or inconsistent manager,
+FA3 or dispatch interfaces leave the native plan unchanged.
 
 To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
