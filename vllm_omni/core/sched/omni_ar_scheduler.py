@@ -875,6 +875,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     @staticmethod
     def _uses_native_duplex_sampler(request: Request) -> bool:
+        return request.resumable or OmniARScheduler._uses_duplex_data_plane(request)
+
+    @staticmethod
+    def _uses_duplex_data_plane(request: Request) -> bool:
         payload = getattr(request, "additional_information", None)
         if isinstance(payload, AdditionalInformationPayload):
             entry = payload.entries.get("duplex")
@@ -889,7 +893,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             request is None
             or request.is_finished()
             or request.is_prefill_chunk
-            or request.resumable
             or self._uses_native_duplex_sampler(request)
             or request.sampling_params is None
             or request.sampling_params.sampling_type != SamplingType.GREEDY
@@ -1089,10 +1092,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Native duplex needs one logit row per request. On the MRv2
             # scheduler Ngram path, also keep non-greedy requests on the
             # ordinary sampler when they share a step with greedy requests.
-            if (
-                request.resumable
-                or self._uses_native_duplex_sampler(request)
-                or (scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY)
+            if self._uses_native_duplex_sampler(request) or (
+                scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY
             ):
                 draft_limit = 0
                 break
@@ -1122,10 +1123,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         and in-flight tokens. Rewriting after booking leaks in-flight tokens."""
         if getattr(self, "_thinker_ngram", False):
             self._limit_thinker_drafts(scheduler_output)
-        elif scheduler_output.scheduled_spec_decode_tokens and self._uses_duplex_verifier():
-            policies = {
-                self._uses_native_duplex_sampler(self.requests[r]) for r in scheduler_output.num_scheduled_tokens
-            }
+        elif self._uses_duplex_verifier() and scheduler_output.scheduled_spec_decode_tokens:
+            policies = {self._uses_duplex_data_plane(self.requests[r]) for r in scheduler_output.num_scheduled_tokens}
             if len(policies) > 1:
                 for req_id, drafts in scheduler_output.scheduled_spec_decode_tokens.items():
                     scheduler_output.num_scheduled_tokens[req_id] -= len(drafts)
