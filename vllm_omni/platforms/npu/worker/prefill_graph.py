@@ -414,12 +414,13 @@ def _capture_shape(runner, context, names, template, table, size):
     local.slot_mapping = dict.fromkeys(names, m.slot_mapping)
     local.batch_descriptor = BatchDescriptor(num_tokens=size)
     local.skip_compiled = False
+    # Distinct rows expose misplaced KV writes without consuming the sampling RNG.
+    columns = torch.arange(runner.model_config.get_hidden_size(), device=device, dtype=torch.int32)
+    pattern = (17 * positions.int()[:, None] + 31 * columns) % 251 - 125
     inputs = dict(
         input_ids=torch.ones(size, device=device, dtype=torch.int32),
         positions=positions,
-        inputs_embeds=torch.full(
-            (size, runner.model_config.get_hidden_size()), 0.02, device=device, dtype=torch.bfloat16
-        ),
+        inputs_embeds=(pattern / 4096).to(torch.bfloat16),
         model_intermediate_buffer=[{}],
     )
     with override_forward_context(local):

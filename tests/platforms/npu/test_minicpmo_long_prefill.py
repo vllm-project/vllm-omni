@@ -28,6 +28,7 @@ def thinker_runner(monkeypatch):
     runner.vllm_config = SimpleNamespace(
         model_config=runner.model_config,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
+        additional_config={},
         parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
         speculative_config=SimpleNamespace(method="ngram", num_speculative_tokens=15),
     )
@@ -57,6 +58,7 @@ def thinker_runner(monkeypatch):
         ("vllm_config.speculative_config", None),
         ("vllm_config.speculative_config.method", "mtp"),
         ("vllm_config.speculative_config.num_speculative_tokens", 14),
+        ("vllm_config.additional_config", {"minicpmo_prefill_graph_startup": False}),
         ("max_num_tokens", 159),
         ("_visual_a16_prefill", True),
         ("_minicpmo_rope_model.return_value", object()),

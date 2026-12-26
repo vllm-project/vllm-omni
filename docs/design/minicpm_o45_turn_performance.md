@@ -46,6 +46,10 @@ states and KV writes. Prefix-cached queries use the normal forward path.
 This trades startup time and graph memory for lower interactive latency.
 Capture stops when free device memory falls below the existing 6 GiB floor.
 It sends no inference requests and does not run the Talker or Code2Wav.
+To skip startup qualification while keeping 15 Ngram drafts, set
+`minicpmo_prefill_graph_startup: false` in the NPU stage 0
+`engine_extras.additional_config` alongside `per_request_rope`.
+Eligible fresh prompts can still qualify on first use.
 
 Turn shares the two-device layout and connector settings with Duplex.
 Its stage 2 `additional_config` replaces the Duplex map so reference routing

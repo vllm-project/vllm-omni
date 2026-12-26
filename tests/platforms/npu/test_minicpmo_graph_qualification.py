@@ -101,7 +101,7 @@ def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
 def test_thinker_second_shape_stop(monkeypatch, stop):
     cache = torch.zeros(4, 128, 1, 1)
     impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
-    impl.key_cache, impl.value_cache = cache, cache.clone()
+    impl.key_cache, impl.value_cache = cache.clone(), cache
     runner = SimpleNamespace(_thinker_prefill_target_attention={"layer"}, model_config=Mock(get_hidden_size=lambda: 4))
     runner.vllm_config = Mock()
     runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
@@ -113,8 +113,11 @@ def test_thinker_second_shape_stop(monkeypatch, stop):
     free = prefill_graph.PREFILL_CAPTURE_FREE_BYTES
     monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(free,), (free,), (free - (stop == "memory"),)]))
 
+    def write_values(rows):
+        cache[1:3].view(-1)[: len(rows)].copy_(rows[:, 0])
+
     def reference(inputs_embeds, **kwargs):
-        cache[1:3].fill_(1)
+        write_values(inputs_embeds)
         return inputs_embeds
 
     def capture(runner, model, embeds, *args, **kwargs):
@@ -123,13 +126,14 @@ def test_thinker_second_shape_stop(monkeypatch, stop):
         if second and stop == "exception":
             graph.replay.side_effect = RuntimeError("replay failed")
         else:
-            graph.replay.side_effect = lambda: cache[1:3].fill_(2 if second and stop == "kv" else 1)
+            graph.replay.side_effect = lambda: write_values(embeds.roll(1, 0) if second and stop == "kv" else embeds)
         hidden = embeds + 1 if second and stop == "hidden" else embeds
         return SimpleNamespace(graph=graph, hidden=hidden, kv=[("layer", cache.flatten(0, 1))])
 
-    runner.model = reference
+    runner.model = Mock(side_effect=reference)
     monkeypatch.setattr(prefill_graph, "PrefillGraph", capture)
     prefill_graph.capture_thinker_prefills(runner)
+    assert runner.model.call_count == (2 if stop in ("hidden", "kv") else 1)
     assert not cache.any()
     assert getattr(runner, "_exact_prefill_disabled", False) == (stop != "memory")
     expected = {128} if stop == "memory" else set()

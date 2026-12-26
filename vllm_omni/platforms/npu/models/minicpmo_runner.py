@@ -245,6 +245,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             or config.speculative_config is None
             or config.speculative_config.method != "ngram"
             or config.speculative_config.num_speculative_tokens != 15
+            or (config.additional_config or {}).get("minicpmo_prefill_graph_startup") is False
             or self.max_num_tokens < 160
             or self._visual_a16_prefill
             or self._minicpmo_rope_model() is not None
