@@ -388,6 +388,34 @@ async def test_truncation_to_empty_selects_no_items_when_overhead_fits() -> None
     assert [item.id for item in connection.session.model_context_items()] == ["appended"]
 
 
+def test_model_context_includes_root_insert_while_history_is_in_scope() -> None:
+    session = AudioFullDuplexSessionState()
+    session.insert_item(_message_item("first"))
+    session.insert_item(_message_item("prepended"), previous_item_id="root")
+    assert [item.id for item in session.model_context_items()] == ["prepended", "first"]
+
+    session.commit_model_context_items(session.items)
+    session.insert_item(_message_item("earliest"), previous_item_id="root")
+    assert session.model_context_first_item_id == "earliest"
+    assert [item.id for item in session.model_context_items()] == ["earliest", "prepended", "first"]
+
+
+def test_model_context_root_insert_preserves_truncation() -> None:
+    session = AudioFullDuplexSessionState()
+    session.insert_item(_message_item("dropped"))
+    session.insert_item(_message_item("kept"))
+    session.commit_model_context_items(session.items[1:])
+    session.insert_item(_message_item("before"), previous_item_id="root")
+    assert [item.id for item in session.model_context_items()] == ["kept"]
+
+    session.commit_model_context_items([])
+    session.insert_item(_message_item("earlier"), previous_item_id="root")
+    assert session.model_context_cursor_at_end
+    assert session.model_context_items() == []
+    session.insert_item(_message_item("next"))
+    assert [item.id for item in session.model_context_items()] == ["next"]
+
+
 def test_model_context_cursor_moves_only_forward() -> None:
     session = AudioFullDuplexSessionState()
 
