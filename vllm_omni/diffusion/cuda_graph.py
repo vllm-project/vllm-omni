@@ -44,6 +44,7 @@ import torch.nn as nn
 from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -256,8 +257,13 @@ class GraphedForward:
         }
 
     def clear(self) -> None:
-        """Release captured graphs before their external weight buffers are freed."""
+        """Invalidate captured graphs but retain the pool handle for recapture."""
         self._entries.clear()
+
+    def release_captured_graphs(self) -> None:
+        """Drop this idle runner's graphs and pool handle without re-enabling capture."""
+        self.clear()
+        self._pool = None
 
     def disable(self, reason: str) -> None:
         if self.enabled:
@@ -343,7 +349,7 @@ class GraphedForward:
     def _capture_graph(self, body: Callable[[], Any]) -> tuple[Any, Any]:
         """Capture ``body`` into a graph; return the graph and the outputs it writes."""
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pool):
             outputs = body()
         if self._pool is None:
             self._pool = graph.pool()

@@ -4,7 +4,7 @@ The vllm bench command launches the vLLM-Omni benchmark to evaluate the performa
 
 ## Notes
 
-vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `omniinteract` dataset.
+vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `c3`, `omniinteract`, and `full-duplex-bench` datasets.
 
 `openai-chat-omni` retries explicit `ServiceUnavailableError` responses with
 code 503 up to three times, provided no text, reasoning, tool, audio, or image
@@ -40,7 +40,9 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
 
 - `--dataset-name`
   The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio),
-  `omniinteract` replays official OmniInteract videos, and `videomme` loads Video-MME MCQ videos
+  `c3` runs bilingual spoken-dialogue disambiguation (`ChengqianMa/C3`),
+  `omniinteract` replays official OmniInteract videos, `full-duplex-bench` replays local
+  Full-Duplex-Bench v1.0/v1.5 audio, and `videomme` loads Video-MME MCQ videos
   (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
 
 - `--num-prompts`
@@ -333,6 +335,60 @@ Duplex backends keep their per-response/session clocks described below and do
 not synthesize a request audio-completion latency from their mean RTF.
 
 </details>
+
+### Full-Duplex-Bench Native Realtime Replay
+
+`full-duplex-bench` streams the official v1.0 or v1.5 audio into one native
+`/v1/realtime` session per benchmark session. It measures serving performance;
+it does not run the Full-Duplex-Bench ASR or quality evaluators.
+
+```bash
+vllm bench serve --omni \
+  --backend openai-realtime-duplex --endpoint /v1/realtime \
+  --base-url http://127.0.0.1:8000 \
+  --model openbmb/MiniCPM-o-4_5 \
+  --dataset-name full-duplex-bench \
+  --dataset-path /path/to/Full-Duplex-Bench/dataset \
+  --fdb-version 1.5 --fdb-max-per-subset 2 \
+  --fdb-ref-audio /path/to/reference.wav \
+  --num-prompts 8 --disable-shuffle --max-concurrency 1 \
+  --num-warmups 0 --ready-check-timeout-sec 0 \
+  --save-result --result-dir ./fdb-runs
+```
+
+`--dataset-path` may point directly at a version directory containing the
+subset directories, or at its parent containing `v1.0/` and `v1.5/`.
+`--fdb-subsets` and `--fdb-sample-ids subset/sample ...` select exact inputs;
+`--fdb-max-per-subset` takes the first N samples in natural numeric order.
+`--num-prompts` remains the global session cap over that candidate pool. Unless
+`--disable-shuffle` is set, source samples are shuffled with `--seed`.
+
+Every v1.0 source sample produces one session from `input.wav`. Every v1.5
+source pair produces two adjacent sessions, first `input.wav` (overlap) and
+then `clean_input.wav` (control). Accordingly, `--num-prompts` counts sessions
+and must be even for v1.5; `0` selects all complete pairs. Pair selection and
+shuffling happen before expansion, so a run never drops one half of a pair.
+The default is two sessions (or all requested `--fdb-sample-ids`) and one
+concurrent session.
+Discovery stops at the first invalid selected sample and reports its ID.
+With `--num-prompts 0`, one malformed sample in the selected pool aborts the
+entire run before replay starts.
+
+Readiness probes and warmups replay the first sample without publishing
+artifacts. Only measured sessions contribute to the `full_duplex_bench`
+summary. Its `failed_without_result` count covers requests that ended before
+a session result was available, such as a connection failure.
+
+The adapter uses the same realtime pacing, commit/drain behavior, playback
+acknowledgements and server session metrics as the native duplex serving
+benchmark. `--fdb-turn-detection none` is the default for MiniCPM-o. Reference
+audio is encoded once and shared by all sessions. Each invocation creates a
+new `run-*` artifact directory under `--result-dir`, containing per-session
+response metadata and `duplex_metrics.json`. If `--result-dir` is omitted,
+artifacts default to `full-duplex-bench-output/`. Standard TTFT, audio TTFP and
+per-response RTF use the backend-provided response metrics when present;
+separately named `duplex_client_*` and `duplex_stream_*` fields retain
+client-observed timing.
 
 ### Omni-DuplexEval Realtime Benchmark
 
@@ -762,7 +818,9 @@ length because input is paced in real time.
 
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
-| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
+| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output. Pooled TTFT mixes Thinker-first-text and protocol-first-text; compare `duplex_response_thinker_ttft_ms` / `duplex_response_fallback_ttft_ms` when both origins are present |
+| `duplex_response_thinker_ttft_ms` | server: request accepted by the engine | first non-empty Thinker text, before protocol emission (MiniCPM-o 4.5 stamps this once per producer turn) |
+| `duplex_response_fallback_ttft_ms` | server: request accepted by the engine | first non-empty protocol text packet |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
@@ -811,6 +869,15 @@ With no measurable replies the percentiles are `null`.
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
+
+For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
+audio and vision dispatch intervals of prefetched embeddings used by the turn.
+Queueing and embedding transfer add no separate spans. Work that overlaps a
+scheduled step counts once. Earlier builds that omitted this work can report a
+lower busy RTF and a higher stall ratio for the same execution. When launching
+an external encoder separately, use the same revision as the Thinker so both
+processes support timed requests.
+
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 
@@ -1258,6 +1325,134 @@ failures, duplicate question IDs, and missing gold answers. This checks the samp
 it does not establish that a supplied local mirror contains the entire official dataset.
 Use `--videomme-save-eval-items` (or `VIDEOMME_SAVE_EVAL_ITEMS=1`) for per-request
 `videomme_eval_items` rows.
+
+### C3 Spoken Dialogue Benchmark
+
+C3 (`--dataset-name c3`) evaluates bilingual (English and Mandarin Chinese) spoken-dialogue disambiguation across five linguistic phenomena (`phonological`, `semantic`, `omission`, `coreference`, and `multi-turn`) and 25 subtasks (1,079 instances total; 21 LLM-judged automatic subtasks with 1,045 instances by default). Both single-turn utterances and sequential multi-turn dialogues are driven through `--backend openai-chat-omni` on `/v1/chat/completions`, with visible assistant history (`<think>...</think>` stripped) carried across turns.
+
+If `--dataset-path` is omitted, `vllm bench` automatically resolves or downloads the pinned `ChengqianMa/C3` Hugging Face snapshot (`451b53144ab4276a6a020609c16e324bf91e8410`) and verifies its `SHA256SUMS` inventory and 24 kHz mono audio headers before sending traffic. You can also pre-fetch the snapshot explicitly:
+
+```bash
+vllm bench c3 --omni prepare --output-dir /path/to/C3
+```
+
+Start the target omni server (for example `Qwen/Qwen3-Omni-30B-A3B-Instruct` or `openbmb/MiniCPM-o-4_5`):
+
+```bash
+# Qwen3-Omni
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
+
+# MiniCPM-o 4.5 (raise stage-0 audio limit for up-to-16-turn C3 dialogues)
+vllm serve openbmb/MiniCPM-o-4_5 --omni --port 8091 \
+  --trust-remote-code \
+  --stage-overrides '{"0":{"limit_mm_per_prompt":{"audio":16}}}'
+```
+
+Run online serving measurement (plus optional post-timing LLM judging when an OpenAI-compatible judge server such as `Qwen/Qwen3-235B-A22B-Instruct-2507` is running):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --base-url http://127.0.0.1:8091 \
+  --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --dataset-name c3 \
+  --dataset-path /path/to/C3 \
+  --c3-scope automatic \
+  --c3-language all \
+  --c3-output-dir ./c3-qwen3-omni \
+  --max-concurrency 4 \
+  --num-warmups 0 \
+  --ready-check-timeout-sec 0 \
+  --c3-evaluate \
+  --c3-judge-base-url http://127.0.0.1:30000/v1 \
+  --c3-judge-model Qwen/Qwen3-235B-A22B-Instruct-2507 \
+  --save-result
+```
+
+Key options and behavior:
+
+- **Subset & smoke controls:** Omit `--num-prompts` (or pass `0`) to run all selected C3 instances. For fast smoke checks, pass `--c3-mini`, `--c3-categories /ambiguity/phonological/pause`, `--c3-max-instances-per-subtask 2`, or a positive `--num-prompts N` (which automatically marks the run scope as `partial` so partial runs are never mislabeled as full benchmark tables).
+- **Model profiles & modalities:** `--c3-model-profile auto` detects `qwen3_omni` and `minicpm_o` from `--served-model-name` / `--model` or the model identifier discovered from `/v1/models` (for example setting `chat_template_kwargs.use_tts_template=true` on MiniCPM-o when output `modalities` are specified). Use `--c3-enable-thinking true|false` to toggle model reasoning, `--c3-modalities text,audio` to measure audio generation (`audio_ttfp`, `audio_rtf`) and retain generated audio under `<c3-output-dir>/generated_audio/`, and `--c3-asr-base-url` to transcribe audio-only model replies via `/v1/audio/transcriptions`.
+- **Post-timing & offline scoring:** Judging runs strictly after the timed serving window closes, writing `predictions.json`, `judgments.json`, `RESULTS.md`, and `c3_results.json` under `--c3-output-dir` and projecting `c3_*` accuracy fields into `--save-result` JSON. Multi-turn dialogues aggregate per-turn token counts and latencies into one sample observation, with TTFT taken from turn 0.
+
+To score or re-summarize saved `--c3-output-dir` artifacts offline (for example after swapping judges, supplying a multi-judge `--judge-config`, or adding `--manual-annotations` for the four manual speech-generation subtasks under `--scope full`):
+
+```bash
+vllm bench c3 --omni evaluate \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3 \
+  --judge-base-url http://127.0.0.1:30000/v1 \
+  --judge-model Qwen/Qwen3-235B-A22B-Instruct-2507
+
+vllm bench c3 --omni summarize \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3
+```
+
+### SOVBench-O Benchmark
+
+SOVBench-O (`--dataset-name sovbench-o`) scores multiple-choice questions over
+audio-video streams that keep advancing as a session progresses. Every turn reveals one
+new clip; the request replays the clips accumulated since the session start (the
+reference replay protocol — advancing a persistent duplex session would be a future
+option), and the dialogue history is built from the model's own previous predictions,
+never the gold answers. The protocol, prompt text, and scorer are ported from the
+reference VLMEvalKit integration in the StreamOV repository: 172 sessions, 969 groups,
+1739 turns (694 Real-time, 97 Recall, 948 Proactive).
+
+One benchmark request covers one whole session: turns are chained in order, and each
+turn is a fresh `/v1/chat/completions` call through `--backend openai-chat-omni`. Media
+follows the reference's session-relative sampling grid: the `--sovbench-fps` grid
+(default 1.0) is computed once over the whole revealed clip prefix and mapped back to
+clip-local frame indices, so the frames the model sees match the reference's
+merged-video sampling. Frames are sent as inline JPEG image parts, so the server needs
+no `--allowed-local-media-path`; pass `--sovbench-use-audio` to also attach each clip's
+16 kHz mono audio. `--sovbench-reference-mode` selects the
+dialogue accumulation: `sample_level_multi_turn` (default, whole session) or
+`group_level_multi_turn` (history resets at each new group while earlier media stays
+available).
+
+Data setup (once):
+
+```bash
+# Annotations (pinned to StreamOV repository commit 3decd08a):
+curl -L -o streamov_bench.jsonl \
+  https://raw.githubusercontent.com/PatrickXM/StreamOV/3decd08ac36e4e9f1e5c918a4dd28d9a2cd63455/streamov_bench/streamov_bench.jsonl
+# Media (~3 GB tar):
+curl -L -o benchvideos.tar \
+  "https://huggingface.co/datasets/PatrickyMing/StreamOV/resolve/main/benchvideos.tar"
+tar xf benchvideos.tar
+```
+
+Run a small, reproducible session subset against a served MiniCPM-o 4.5 (the JSONL
+order is fixed, so `--num-prompts 2` always selects the same two sessions):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --dataset-name sovbench-o \
+  --sovbench-jsonl /path/to/streamov_bench.jsonl \
+  --sovbench-video-dir /path/to/benchvideos \
+  --model openbmb/MiniCPM-o-4_5 \
+  --num-prompts 2 \
+  --max-concurrency 1 \
+  --save-result \
+  --sovbench-save-eval-items
+```
+
+`--num-prompts N` selects the first N sessions of the JSONL (`0` = all); sessions are
+never oversampled because a duplicate would double-count its turns in the accuracy.
+`--sovbench-max-frames` caps the accumulated image parts per turn when a session's
+replay would not fit the model's image budget, at the cost of replay fidelity.
+
+The result JSON carries `sovbench_o_accuracy` (exact-match over parseable predictions,
+matching the reference scorer; unparsable answers are excluded from the denominator),
+`sovbench_o_total` / `sovbench_o_valid`, and the `sovbench_o_by_turn_type` /
+`sovbench_o_by_group_size` / `sovbench_o_by_session_length` breakdowns. Set
+`SOVBENCH_O_SAVE_EVAL_ITEMS=1` (or pass `--sovbench-save-eval-items`) to also emit the
+per-turn prediction rows under `sovbench_o_eval_items` for independent rescoring.
 
 ### Multi-Modal Benchmark
 

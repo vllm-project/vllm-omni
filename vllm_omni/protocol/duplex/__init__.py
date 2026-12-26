@@ -59,6 +59,7 @@ from vllm_omni.protocol.realtime.audio import (
     CONVERTIBLE_INPUT_FORMATS,
     MAX_INPUT_SAMPLE_RATE_HZ,
     MIN_INPUT_SAMPLE_RATE_HZ,
+    PCM16OutputStream,
     base64_decoded_size,
     convert_input_audio_to_pcm_f32,
     convert_input_audio_with_rate,
@@ -111,12 +112,14 @@ from vllm_omni.protocol.realtime.session import (
     json_safe_realtime_payload,
     realtime_max_output_tokens,
     realtime_overlap_fields,
+    resolve_g711_switch,
 )
 
 __all__ = [
     "CONVERTIBLE_INPUT_FORMATS",
     "MAX_INPUT_SAMPLE_RATE_HZ",
     "MIN_INPUT_SAMPLE_RATE_HZ",
+    "PCM16OutputStream",
     "REALTIME_ERROR_TYPES_BY_CODE",
     "REALTIME_INPUT_AUDIO_FORMATS",
     "REALTIME_INPUT_HINT_KEYS",
@@ -152,6 +155,7 @@ __all__ = [
     "realtime_output_format",
     "realtime_overlap_fields",
     "resample_pcm16_mono",
+    "resolve_g711_switch",
     "text_chars_for_audio_ms_from_marks",
     "truncate_realtime_item_content",
     "validate_conversation_item_audio_formats",

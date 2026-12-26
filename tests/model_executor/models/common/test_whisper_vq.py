@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Block causality and padded-frame pooling used by Kimi's audio tokenizer."""
+"""Block causality and padded-frame pooling used by the shared Whisper VQ tokenizer."""
 
 import pytest
 import torch

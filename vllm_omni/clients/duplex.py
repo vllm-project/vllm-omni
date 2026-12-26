@@ -205,12 +205,12 @@ class DuplexSessionClosedError(DuplexClientError):
 # ---------------------------------------------------------------------------
 # Configuration
 
-_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4}
+_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4, "g711_ulaw": 1, "g711_alaw": 1}
 
 
 @dataclass(frozen=True)
 class AudioFormat:
-    """One PCM wire format: encoding name plus sample rate."""
+    """One wire audio format: encoding name plus sample rate."""
 
     encoding: str
     sample_rate_hz: int

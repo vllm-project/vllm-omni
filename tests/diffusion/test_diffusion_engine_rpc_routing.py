@@ -20,6 +20,7 @@ engine's busy-loop thread:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import queue
 import threading
 import time
@@ -787,6 +788,83 @@ async def test_cancelled_future_does_not_kill_busy_loop():
         assert engine.worker_thread.is_alive()
     finally:
         _stop_engine(engine)
+
+
+class _CancelledAtDeliveryFuture:
+    def cancelled(self) -> bool:
+        return False
+
+    def done(self) -> bool:
+        return False
+
+    def set_result(self, result: Any) -> None:
+        raise concurrent.futures.InvalidStateError("cancelled at delivery")
+
+    def set_exception(self, exc: BaseException) -> None:
+        raise concurrent.futures.InvalidStateError("cancelled at delivery")
+
+
+def _rpc_delivery_engine(rpc):
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._cv = threading.Condition()
+    engine.executor = SimpleNamespace(collective_rpc=rpc)
+    return engine
+
+
+def test_rpc_reply_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_rpc_error_delivery_ignores_future_cancelled_after_done_check():
+    def fail(**kwargs):
+        raise RuntimeError("boom")
+
+    engine = _rpc_delivery_engine(fail)
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_rpc_timeout_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=time.monotonic() - 1,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_expired_interaction_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+        interaction_state=SimpleNamespace(is_finished=lambda: True),
+    )
+    engine._run_rpc_task(task)
 
 
 @pytest.mark.asyncio

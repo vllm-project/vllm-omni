@@ -49,6 +49,7 @@ class _FakeKVTransferManager:
     _resolve_sender_info = OmniKVTransferManager._resolve_sender_info
 
     def __init__(self, connector, recv_stages=("0", "1"), send_stages=("0", "1")):
+        self.config = SimpleNamespace(connector_config=None)
         self.connector = connector
         self.recv_stages = recv_stages
         self.send_stages = send_stages
