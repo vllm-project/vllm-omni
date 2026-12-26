@@ -45,11 +45,14 @@ Pass these options through `--additional-config`:
 | `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
-| `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
+| `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32, with or without tile graphs. |
 | `npu_vae_encoder_precision` | `fp32` | Encoder graph autocast: `fp16` or `bf16`; `fp32` retains the native encoder. |
 | `npu_vae_encoder_batch` | `1` | Encode tiles in batches of 1, 2, 4, 8 or 16; batching requires reduced encoder precision. |
 
 `--enforce-eager` or disabling graph decode disables these VAE graph paths.
+Decoder tile batching is not one of them: it changes which tiles share a decoder
+call, not how that call is submitted, so `npu_vae_tile_batch` above one also
+applies to native execution. Multiple decoder streams still need capture.
 Decoder batching and multiple decoder streams cannot be enabled together.
 `npu_vae_tile_streams=4` selects single-tile multi-stream decoding. Explicitly requesting both a batch
 greater than one and multiple streams is an error. Explicitly requesting a larger FP32 encoder batch
@@ -82,6 +85,55 @@ To opt into the approximate batch32 decoder and FP16 batch8 encoder:
 The earlier batch32/FP16 performance observations apply to this explicit profile,
 not the current single-tile/FP32 defaults. Broader quality and memory acceptance
 is required before promoting the approximate profile to a default.
+
+### Decoder batching at 4096x4096 on Atlas A3
+
+The released canvas splits into tiles of 256 pixels with a 64-pixel minimum
+overlap, so a 4096x4096 image decodes 441 tiles. The observations below come
+from one Atlas A3 module (one 910C, two dies), text-to-image at that canvas,
+BF16 throughout, tiles spread over both dies, native execution. They were
+collected by applying the same concatenate, decode and split batching to an
+earlier build, because the native path described here did not exist on it, so
+read them as a measurement of the technique on this decoder and canvas rather
+than of this file.
+
+In one profiled pair, the decode stage took 5.77 s per request single-tile and
+0.663 s at a batch of 32, within a request latency of 27.52 s and 21.33 s. The
+denoising stage, which batching does not touch, still moved by about 1.1 s
+between those two runs, so treat roughly a second as this host's run-to-run
+noise and the decode stage as the attributable part. Peak memory by torch
+accounting did not move: the denoising transformer sets it and the batched
+decoder stays under that mark. That accounting covers torch-allocated memory,
+not workspaces a kernel may take outside the allocator.
+
+The knob saturates early. A later comparison on the same host could not
+separate a batch of 8 from a batch of 32: 22.409 s and 22.751 s per request,
+against 27.572 s single-tile, with the 0.34 s between the two batched arms
+inside the run-to-run spread noted above. That is the shape to expect when 441
+small decoder calls are dominated by launch overhead, since one batch is enough
+to amortize it and a wider one has nothing left to amortize. Prefer the
+smallest batch that reaches the plateau: it holds a quarter of the intermediate
+tensor per call compared with 32, for the same latency.
+
+A batch of one reproduces single-tile decoding exactly. Over two images the
+batched and the single-tile run agreed on every RGB byte and wrote identical
+PNG files, which is the contract this path is meant to keep: batching changes
+the decoder's batch dimension only, leaving tile size, overlap and the per-tile
+layer stack untouched.
+
+Larger batches are not bit-identical. The wider projection accumulates in a
+different order in BF16, so the assembled image differs slightly from the
+single-tile result: over the 50.3 million components of an image the largest
+difference was 6/255, with means of 0.17 and 0.14 for the two images. Where
+that difference sits matters more than its size. On both images the overlap
+blending bands differed less than the tile interiors, 0.157 against 0.185 and
+0.132 against 0.151, which is what a change in accumulation order looks like;
+a tile-accounting or blending fault would concentrate the difference on the
+seams instead.
+
+Treat a batch above one as an approximate profile and validate final images
+per deployment; a result measured on one device, parallelism or batch size
+does not carry over to another.
 
 To restore the previous native VAE, resident AdaLN weights and caller-controlled
 PyTorch determinism, append:
