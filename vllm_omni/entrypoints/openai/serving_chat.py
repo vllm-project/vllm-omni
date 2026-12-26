@@ -465,6 +465,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
         CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
+        A Talker bridge that takes partial source outputs gets every delta.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
