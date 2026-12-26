@@ -8,7 +8,8 @@ vLLM-Omni is a Python library that supports the following GPU variants. The libr
 - Python: 3.12
 
 !!! note
-    vLLM-Omni is currently not natively supported on Windows.
+    vLLM-Omni is currently not natively supported on Windows. For NVIDIA GPUs
+    on Windows, see the [WSL2 installation guide](wsl2.md).
 
 === "NVIDIA CUDA"
 
