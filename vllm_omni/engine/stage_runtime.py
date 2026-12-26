@@ -721,27 +721,37 @@ class StageRuntime:
         """Stop launching replicas that have not started yet (e.g. after an init timeout)."""
         self._init_cancelled.set()
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
+        """Release the stage clients and private MPS servers.
+
+        Returns whether all of them were released. That is ``False`` if a client
+        raised, or if an inline diffusion client returned early because its
+        worker thread was still busy.
+        """
         self._init_cancelled.set()
         if self.sharing is not None:
             # The orchestrator must finish async, consumer-first teardown.
             # In particular, never bypass an unconfirmed consumer exit here.
             if not self.sharing.termination_complete:
                 logger.error("Sharing teardown incomplete; retaining stage processes")
-                return
+                return False
             self._close_mps_servers()
-            return
+            return not self._mps_servers
+        released = not any(pool.shutdown_failed for pool in self.stage_pools)
         for pool in self.stage_pools:
             for client in pool.clients:
                 if client is not None and hasattr(client, "shutdown"):
                     try:
                         client.shutdown()
+                        released = released and not client.shutdown_deferred
                     except Exception:
+                        released = False
                         logger.warning("[StageRuntime] client shutdown failed", exc_info=True)
         if self._stage_init_executor is not None:
             self._stage_init_executor.shutdown(wait=True, cancel_futures=True)
             self._stage_init_executor = None
         self._close_mps_servers()
+        return released and not self._mps_servers
 
     def create_membership_controller(self) -> Any | None:
         """Return a distributed membership controller, if this runtime needs one."""
@@ -1820,9 +1830,11 @@ class DistStageRuntime(StageRuntime):
         super()._cleanup_after_initialize_failure()
         self._cleanup_distributed_infra()
 
-    def shutdown(self) -> None:
-        super().shutdown()
+    def shutdown(self) -> bool:
+        """Release local stages, then the control plane, whose errors are only logged."""
+        stages_released = super().shutdown()
         self._cleanup_distributed_infra()
+        return stages_released
 
     def _cleanup_distributed_infra(self) -> None:
         if self._omni_master_server is not None:

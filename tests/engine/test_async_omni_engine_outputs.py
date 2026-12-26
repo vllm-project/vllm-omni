@@ -9,7 +9,7 @@ subsequent attempts to collect output raise RuntimeError.
 
 import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +23,8 @@ from vllm_omni.engine.messages import (
     OutputMessage,
 )
 from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
+from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_runtime import DistStageRuntime, StageRuntime
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -113,7 +115,7 @@ def test_fatal_error_message_surfaces_through_try_get_output(mocker: MockerFixtu
 
 
 def test_output_remains_on_shared_output_path(mocker: MockerFixture):
-    raw_queue = queue.Queue()
+    raw_queue: queue.Queue[OutputMessage] = queue.Queue()
     raw_queue.put_nowait(
         OutputMessage(
             request_id="shared-path-request",
@@ -142,7 +144,7 @@ def test_collective_rpc_preserves_request_queue_backpressure(mocker: MockerFixtu
     request_q = SignallingQueue()
     request_q.put("queue-is-full")
     request_q.put_attempted.clear()
-    rpc_q = queue.Queue()
+    rpc_q: queue.Queue[CollectiveRPCResultMessage] = queue.Queue()
     engine = object.__new__(AsyncOmniEngine)
     engine.request_queue = SimpleNamespace(sync_q=request_q)
     engine.rpc_output_queue = SimpleNamespace(sync_q=rpc_q)
@@ -250,6 +252,89 @@ def test_shutdown_defers_runtime_release_until_live_orchestrator_stops(mocker: M
         assert engine.orchestrator_thread.join_timeouts[-1] is None
     finally:
         orchestrator_stopped.set()
+
+
+def _make_engine_for_shutdown(mocker: MockerFixture, *, orchestrator_alive: list[bool]) -> AsyncOmniEngine:
+    engine = object.__new__(AsyncOmniEngine)
+    engine._shutdown_called = False
+    engine._weak_finalizer = None
+    engine.request_queue = mocker.MagicMock()
+    engine.output_queue = mocker.MagicMock()
+    engine.rpc_output_queue = mocker.MagicMock()
+    engine._correlated_rpc_client = mocker.MagicMock()
+    engine.orchestrator_thread = mocker.MagicMock()
+    engine.orchestrator_thread.is_alive.side_effect = orchestrator_alive
+    engine._runtime = mocker.MagicMock()
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("orchestrator_alive", "runtime_shutdown", "expected"),
+    [
+        ([True, False], {"return_value": True}, "clean"),
+        ([True, False], {"return_value": False}, "failed"),
+        ([True, False], {"side_effect": RuntimeError("boom")}, "failed"),
+        ([True, True, True], {"return_value": True}, "deferred"),
+    ],
+)
+def test_shutdown_records_cleanup_outcome(mocker: MockerFixture, orchestrator_alive, runtime_shutdown, expected):
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=orchestrator_alive)
+    engine._runtime.shutdown.configure_mock(**runtime_shutdown)
+
+    engine.shutdown()
+
+    assert engine.shutdown_outcome == expected
+
+
+def test_shutdown_after_orchestrator_crash_is_not_clean(mocker: MockerFixture):
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[False, False])
+    engine._output_sink = None
+    engine.tracer_provider = None
+    engine._runtime.sharing = None
+    mocker.patch.object(engine, "_initialize_stages", side_effect=RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        engine._bootstrap_orchestrator(1, Future())
+
+    engine.shutdown()
+
+    engine._runtime.shutdown.assert_called_once_with()
+    assert engine.shutdown_outcome == "failed"
+
+
+@pytest.mark.parametrize("runtime_cls", [StageRuntime, DistStageRuntime])
+@pytest.mark.parametrize(
+    ("client_shutdown", "shutdown_deferred", "mps_error", "expected"),
+    [
+        pytest.param([None, None], False, None, "clean", id="released"),
+        pytest.param([RuntimeError("boom"), None], False, None, "failed", id="only-orchestrator-attempt-raises"),
+        pytest.param([None, RuntimeError("boom")], False, None, "failed", id="only-runtime-attempt-raises"),
+        pytest.param([None, None], True, None, "failed", id="inline-worker-still-busy"),
+        pytest.param([None, None], False, RuntimeError("boom"), "failed", id="mps-server-not-closed"),
+    ],
+)
+def test_shutdown_outcome_covers_stage_resources(
+    mocker: MockerFixture, runtime_cls, client_shutdown, shutdown_deferred, mps_error, expected
+):
+    client = mocker.MagicMock(shutdown_deferred=shutdown_deferred)
+    client.shutdown.side_effect = client_shutdown
+    pool = StagePool(0, client)
+    runtime = object.__new__(runtime_cls)
+    runtime._init_cancelled = threading.Event()
+    runtime._init_condition = threading.Condition()
+    runtime._stage_init_executor = None
+    runtime._mps_servers = {"GPU-0": mocker.MagicMock(close=mocker.MagicMock(side_effect=mps_error))}
+    runtime._omni_master_server = None
+    coordinator = runtime._coordinator_runtime = mocker.MagicMock()
+    runtime.stage_pools = [pool]
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[True, False])
+    engine._runtime = runtime
+
+    pool.shutdown_replica(0)
+    engine.shutdown()
+
+    assert client.shutdown.call_count == 2
+    assert coordinator.close.called is (runtime_cls is DistStageRuntime)
+    assert engine.shutdown_outcome == expected
 
 
 def test_weak_shutdown_is_bounded_when_request_queue_is_full(mocker: MockerFixture):

@@ -14,7 +14,7 @@ import uuid
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import janus
 from vllm import envs as vllm_envs
@@ -77,6 +77,7 @@ _STARTUP_POLL_INTERVAL_S = 1.0
 _REQUEST_QUEUE_MAXSIZE = 256
 # Output messages one serving-loop wakeup takes before yielding the event loop.
 _OUTPUT_DRAIN_MAX_BATCH = 256
+ShutdownOutcome = Literal["clean", "deferred", "failed"]
 _ConfigResolutionResult = OmniConfigResolution | tuple[str | None, list[Any], str | None]
 
 
@@ -383,6 +384,8 @@ class OmniEngineBase:
         self._output_sink = OutputQueueSink(self.output_queue.sync_q)
         self.rpc_output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
         self._shutdown_called = False
+        self.shutdown_outcome: ShutdownOutcome | None = None
+        self._orchestrator_crashed = False
         self._weak_finalizer: weakref.finalize | None = None
         self._correlated_rpc_client: CorrelatedRpcClient | None = None
         self._running_counter = OmniRequestCounter()
@@ -574,6 +577,7 @@ class OmniEngineBase:
         try:
             loop.run_until_complete(_run_orchestrator())
         except Exception as e:
+            self._orchestrator_crashed = True
             if not startup_future.done():
                 wrapped = RuntimeError(f"Orchestrator initialization failed: {e}")
                 wrapped.__cause__ = e
@@ -1010,7 +1014,13 @@ class OmniEngineBase:
         return bool(self.orchestrator_thread.is_alive())
 
     def shutdown(self) -> None:
-        """Send shutdown message and wait for the Orchestrator thread to exit."""
+        """Send shutdown message and wait for the Orchestrator thread to exit.
+
+        ``shutdown_outcome`` then tells how the stage cleanup ended: ``clean``,
+        ``deferred`` if the orchestrator outlived its join timeout and a daemon
+        thread took over, or ``failed`` if the orchestrator crashed or a stage
+        was not released. How the stage processes exited is not checked here.
+        """
         if getattr(self, "_shutdown_called", False):
             return
         self._shutdown_called = True
@@ -1068,10 +1078,18 @@ class OmniEngineBase:
             except Exception:
                 pass
 
+        if not orchestrator_stopped:
+            self.shutdown_outcome = "deferred"
+        elif getattr(self, "_orchestrator_crashed", False):
+            self.shutdown_outcome = "failed"
+        else:
+            self.shutdown_outcome = "clean"
         if hasattr(self, "_runtime") and self._runtime is not None and orchestrator_stopped:
             try:
-                self._runtime.shutdown()
+                if not self._runtime.shutdown():
+                    self.shutdown_outcome = "failed"
             except Exception:
+                self.shutdown_outcome = "failed"
                 logger.exception("[OmniEngine] Failed to shutdown StageRuntime")
         elif hasattr(self, "_runtime") and self._runtime is not None:
             logger.warning("[OmniEngine] Deferring StageRuntime shutdown until the Orchestrator exits")
