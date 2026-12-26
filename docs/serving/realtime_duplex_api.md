@@ -530,9 +530,23 @@ A server-wide `--attention-backend` override also affects the Talker, so it is
 a different experiment. Check each stage's startup log for the actual backend
 and graph mode.
 
+Use the same base profile for both runs. The example inherits the duplex
+profile. For turn mode, keep the absolute directory in `base_config` and
+replace only the filename with `minicpmo_4_5_turn.yaml`. Relative paths
+resolve from the directory containing the overlay. Keep overrides in the overlay.
+Editing `minicpmo_4_5.yaml` directly can affect both modes.
+On CUDA, the turn profile enables stage-0 prefix caching by default and
+the duplex profile disables it. Their n-gram lookaheads also differ.
+Keep the resolved prefix caching and speculative decoding settings fixed
+when switching attention backends.
+
 For a quality comparison, keep the source and model revisions, reference audio,
 input audio/video, frame rate, pacing, window settings and sampling parameters
-the same. Compare several matched seeds and repeat sessions after a fresh server
+the same. Match the hardware, runtime versions, and each stage's CUDA graph
+or eager mode. Hold the client concurrency and, for duplex sessions,
+`duplex_session.max_sessions` fixed. Keep stage-0 `max_num_batched_tokens`
+fixed as well. Changing the token budget alone can change the reply.
+Compare several matched seeds and repeat sessions after a fresh server
 start. Evaluate replies against the scene and question timestamps: a later
 answer can describe a scene that changed while the model was responding.
 
