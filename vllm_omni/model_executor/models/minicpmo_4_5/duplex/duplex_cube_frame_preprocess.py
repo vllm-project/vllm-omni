@@ -3,10 +3,7 @@
 
 """Guarded Stage 0 route for exact fused Ascend camera preprocessing."""
 
-import binascii
-import ctypes
 from dataclasses import dataclass
-from io import BytesIO
 from time import perf_counter
 from typing import Any
 
@@ -14,7 +11,6 @@ import numpy as np
 import torch
 from PIL import Image
 from vllm.logger import init_logger
-from vllm.multimodal.image import open_image
 
 logger = init_logger(__name__)
 GEOMETRIES = {
@@ -41,17 +37,6 @@ class CubeFramePreprocessor:
         self._disabled = set()
         self._qualified = set()
         self._kernels = {}
-        self._jpeg_decoder = None
-        self._jpeg_qualified: set[tuple[int, int]] = set()
-        self._jpeg_disabled: set[tuple[int, int]] = set()
-        try:
-            library = ctypes.CDLL("libvllm_omni_duplex_jpeg.so")
-            decoder = library.decode_duplex_jpeg_rgb
-            decoder.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p] + [ctypes.c_size_t] * 3
-            decoder.restype = ctypes.c_int
-            self._jpeg_decoder = decoder
-        except (AttributeError, OSError):
-            logger.warning("MiniCPM-o direct JPEG library unavailable; using Pillow")
 
     def warmup(self, device: str) -> None:
         if torch.device(device).type != "npu":
@@ -81,39 +66,6 @@ class CubeFramePreprocessor:
             )
             == target
         )
-
-    def stage_encoded(self, frames) -> list[PreparedCubeFrame] | None:
-        decoder = self._jpeg_decoder
-        if decoder is None or len(frames) != 1:
-            return None
-        encoded = frames[0]
-        if not isinstance(encoded, str) or not encoded:
-            return None
-        try:
-            raw = binascii.a2b_base64(encoded, strict_mode=True)
-            if not raw.startswith(b"\xff\xd8"):
-                return None
-            with open_image(BytesIO(raw)) as image:
-                if image.format != "JPEG" or not self._eligible(image, 1) or image.getexif().get(274, 1) != 1:
-                    return None
-                width, height = image.size
-                shape = width, height
-                if shape in self._jpeg_disabled:
-                    return None
-                pixels = torch.empty((height, width, 3), dtype=torch.uint8, pin_memory=True)
-                rgb = pixels.numpy()
-                if not decoder(raw, len(raw), rgb.ctypes.data, rgb.nbytes, width, height):
-                    return None
-                if shape not in self._jpeg_qualified:
-                    if not np.array_equal(rgb, np.asarray(image)):
-                        self._jpeg_disabled.add(shape)
-                        logger.warning("MiniCPM-o direct JPEG differs from Pillow at geometry %s", shape)
-                        return None
-                    self._jpeg_qualified.add(shape)
-        except (OSError, ValueError, RuntimeError, TypeError, SyntaxError):
-            return None
-        logger.info_once("[duplex-cube-frame] decoded RGB directly into a pinned host buffer")
-        return [PreparedCubeFrame(pixels, shape)]
 
     def stage(self, frame: Image.Image, max_slices: int) -> PreparedCubeFrame | None:
         if not self._eligible(frame, max_slices):

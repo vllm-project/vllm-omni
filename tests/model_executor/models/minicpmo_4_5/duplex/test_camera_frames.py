@@ -43,18 +43,7 @@ def test_invalid_jpeg_falls_back_only_during_prefetch():
         Runtime._decode_video_frames_payload({"video_frames": list(frames)})
 
 
-def test_inline_and_prefetch_use_the_same_decoder(mocker):
-    runtime = object.__new__(Runtime)
-    runtime._prefetched_vision = {}
-    runtime._cube = mocker.Mock()
-    frames = [_frame("RGB", "JPEG")]
-    prepared = runtime._cube.stage_encoded.return_value
-    assert runtime.frame_kwargs({}, {"video_frames": frames})["prepared_frames"] is prepared
-    assert runtime._prepare_vision_payload(tuple(frames)) is prepared
-    assert runtime._cube.stage_encoded.call_args_list == [mocker.call(tuple(frames))] * 2
-
-
-def test_direct_frame_preserves_checkpoint_precision(mocker):
+def test_cube_frame_preserves_checkpoint_precision(mocker):
     import torch
 
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_cube_frame_preprocess import (

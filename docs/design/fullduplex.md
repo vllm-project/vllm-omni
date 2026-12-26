@@ -2376,16 +2376,7 @@ attention graphs. On fallback the encoder materializes only committed history.
 For common camera sizes the NPU performs bicubic resize and BF16 patch packing.
 The first output per geometry is checked against the CPU path. The 24 by 43
 patch layout can also replay the vision encoder and resampler together.
-Pillow remains available without an extra library. To enable direct decode into
-pinned memory for compatible JPEG frames, install libjpeg-turbo development
-headers and build the optional helper from the repository root before serving:
-
-```bash
-mkdir -p build
-cc -O3 -fPIC -shared vllm_omni/model_executor/models/minicpmo_4_5/duplex/jpeg_rgb.c \
-  -ljpeg -o build/libvllm_omni_duplex_jpeg.so
-export LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}"
-```
+Camera frames use Pillow for decoding. RGB JPEG frames reuse the decoded image.
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
 buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
