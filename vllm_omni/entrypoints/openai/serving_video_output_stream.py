@@ -46,6 +46,7 @@ import numpy as np
 import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
+from pydantic import TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
@@ -53,7 +54,12 @@ from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
-from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
+from vllm_omni.entrypoints.openai.protocol.videos import (
+    ImageReference,
+    UrlImageReference,
+    VideoGenerationRequest,
+    VideoParams,
+)
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -64,6 +70,7 @@ from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
+    _decode_base64_image,
     _resolve_audio_sample_rate,
     create_streaming_video_encoder,
     decode_input_reference,
@@ -89,6 +96,7 @@ _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
+_IMAGE_REFERENCE_ADAPTER: TypeAdapter[ImageReference] = TypeAdapter(ImageReference)
 
 
 class _SessionProgress:
@@ -527,7 +535,7 @@ class OmniStreamingVideoOutputHandler:
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
-            self._validate_local_media(request.extra_params)
+            await asyncio.to_thread(self._validate_local_media, request.extra_params)
         except ValueError as e:
             await self._send_error(websocket, f"Invalid session.start: {e}")
             return None
@@ -552,8 +560,14 @@ class OmniStreamingVideoOutputHandler:
     def _public_start_config(request: VideoGenerationRequest) -> dict[str, Any]:
         config = request.model_dump(exclude_none=True)
         extra_params = config.get("extra_params")
-        if isinstance(extra_params, dict) and "audio_base64" in extra_params:
-            extra_params = {key: value for key, value in extra_params.items() if key != "audio_base64"}
+        if isinstance(extra_params, dict) and any(
+            key in extra_params for key in ("audio_base64", "reference_image_references")
+        ):
+            extra_params = {
+                key: value
+                for key, value in extra_params.items()
+                if key not in {"audio_base64", "reference_image_references"}
+            }
             if extra_params:
                 config["extra_params"] = extra_params
             else:
@@ -566,10 +580,69 @@ class OmniStreamingVideoOutputHandler:
         for field in ("image_path", "audio_path", "video_path"):
             if value := extra_params.get(field):
                 extra_params[field] = self._resolve_local_media_path(value)
-        if references := extra_params.get("reference_image_paths"):
+        if (references := extra_params.get("reference_image_paths")) is not None:
             if not isinstance(references, list):
                 raise ValueError("reference_image_paths must be a list of local media paths.")
             extra_params["reference_image_paths"] = [self._resolve_local_media_path(path) for path in references]
+        if (timeline := extra_params.get("reference_timeline")) is not None:
+            extra_params["reference_timeline"] = self._validate_reference_timeline(timeline)
+
+    def _validate_reference_timeline(self, timeline: object) -> list[dict[str, object]]:
+        from vllm_omni.diffusion.interaction.types import parse_reference_timeline
+
+        if not isinstance(timeline, (str, list)):
+            raise ValueError("reference_timeline must be a list or local JSON file path.")
+        changes = parse_reference_timeline(
+            timeline,
+            resolve_path=self._resolve_local_media_path,
+            max_file_bytes=_MAX_CONTROL_MESSAGE_SIZE,
+            max_references=self._max_reference_interaction_images(),
+        )
+        return [{"start": change.start, "images": list(change.images)} for change in changes]
+
+    @staticmethod
+    def _allows_large_control_message(msg: dict[str, Any]) -> bool:
+        if msg.get("type") != "session.interaction":
+            return False
+        interaction = msg.get("interaction")
+        if not isinstance(interaction, dict):
+            return False
+        event = interaction.get("event")
+        if not isinstance(event, dict):
+            return False
+        mm = event.get("multi_modal_data")
+        if not isinstance(mm, dict):
+            return False
+        ref = mm.get("reference")
+        if not isinstance(ref, dict):
+            return False
+        image_refs = ref.get("image_references")
+        return isinstance(image_refs, list) and bool(image_refs)
+
+    @classmethod
+    def _within_control_message_budget(cls, raw: str, msg: dict[str, Any]) -> bool:
+        raw_bytes = len(raw.encode("utf-8"))
+        if raw_bytes <= _MAX_CONTROL_MESSAGE_SIZE:
+            return True
+        if raw_bytes > _MAX_START_MESSAGE_SIZE or not cls._allows_large_control_message(msg):
+            return False
+        interaction = dict(msg["interaction"])
+        event = dict(interaction["event"])
+        mm = dict(event["multi_modal_data"])
+        ref = dict(mm["reference"])
+        image_refs = ref["image_references"]
+        ref["image_references"] = []
+        mm["reference"] = ref
+        event["multi_modal_data"] = mm
+        interaction["event"] = event
+        control_msg = {**msg, "interaction": interaction}
+        control_bytes = len(json.dumps(control_msg, ensure_ascii=False).encode("utf-8"))
+        media_bytes = len(json.dumps(image_refs, ensure_ascii=False).encode("utf-8"))
+        return (
+            control_bytes <= _MAX_CONTROL_MESSAGE_SIZE
+            and media_bytes <= _MAX_START_MESSAGE_SIZE
+            and raw_bytes - media_bytes <= _MAX_CONTROL_MESSAGE_SIZE
+        )
 
     def _resolve_local_media_path(self, value: object) -> str:
         root = self._local_media_root
@@ -679,7 +752,7 @@ class OmniStreamingVideoOutputHandler:
                 if raw is None:
                     continue
 
-                if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
+                if len(raw.encode("utf-8")) > _MAX_START_MESSAGE_SIZE:
                     await self._send_error(
                         websocket, "control message too large", send_lock=send_lock, response_queue=response_queue
                     )
@@ -689,16 +762,29 @@ class OmniStreamingVideoOutputHandler:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     await self._send_error(
-                        websocket, "Invalid JSON message", send_lock=send_lock, response_queue=response_queue
+                        websocket,
+                        "control message too large"
+                        if len(raw.encode("utf-8")) > _MAX_CONTROL_MESSAGE_SIZE
+                        else "Invalid JSON message",
+                        send_lock=send_lock,
+                        response_queue=response_queue,
                     )
                     continue
 
                 if not isinstance(msg, dict):
                     await self._send_error(
                         websocket,
-                        "WebSocket messages must be JSON objects",
+                        "control message too large"
+                        if len(raw.encode("utf-8")) > _MAX_CONTROL_MESSAGE_SIZE
+                        else "WebSocket messages must be JSON objects",
                         send_lock=send_lock,
                         response_queue=response_queue,
+                    )
+                    continue
+
+                if not self._within_control_message_budget(raw, msg):
+                    await self._send_error(
+                        websocket, "control message too large", send_lock=send_lock, response_queue=response_queue
                     )
                     continue
 
@@ -984,6 +1070,7 @@ class OmniStreamingVideoOutputHandler:
                 response_queue=response_queue,
             )
             return
+        normalized_mm: dict[str, Any] | None = None
         if has_mm:
             assert isinstance(multi_modal_data, dict)
             for modality, payload in multi_modal_data.items():
@@ -995,6 +1082,16 @@ class OmniStreamingVideoOutputHandler:
                         response_queue=response_queue,
                     )
                     return
+            try:
+                normalized_mm = await self._normalize_interaction_multi_modal_data(multi_modal_data)
+            except (ValueError, InvalidInputReferenceError) as exc:
+                await self._send_error(
+                    websocket,
+                    f"Invalid session.interaction: {exc}",
+                    send_lock=send_lock,
+                    response_queue=response_queue,
+                )
+                return
 
         if "negative_prompt" in event and event["negative_prompt"] is not None:
             await self._send_error(
@@ -1008,8 +1105,8 @@ class OmniStreamingVideoOutputHandler:
         normalized_event: dict[str, Any] = {}
         if has_prompt:
             normalized_event["prompt"] = prompt
-        if has_mm:
-            normalized_event["multi_modal_data"] = multi_modal_data
+        if normalized_mm is not None:
+            normalized_event["multi_modal_data"] = normalized_mm
         # Preserve other event fields that OmniInteractionEvent may carry.
         for key, value in event.items():
             if key not in normalized_event and key not in ("prompt", "multi_modal_data"):
@@ -1324,6 +1421,15 @@ class OmniStreamingVideoOutputHandler:
                     )
             gen_params.extra_args.update(request.extra_params)
             gen_params.extra_args.pop("latent_cache_key", None)
+            if (raw_refs := gen_params.extra_args.pop("reference_image_references", None)) is not None:
+                try:
+                    ref_images = await self._decode_reference_image_list(
+                        raw_refs,
+                        max_images=self._max_reference_interaction_images(),
+                    )
+                except InvalidInputReferenceError as exc:
+                    raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+                prompt.setdefault("multi_modal_data", {})["reference_images"] = ref_images
 
         self._apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp
@@ -1354,6 +1460,92 @@ class OmniStreamingVideoOutputHandler:
             if metadata.supports_multimodal_inputs and metadata.max_multimodal_image_inputs
         ]
         return max(limits, default=1)
+
+    def _max_reference_interaction_images(self) -> int | None:
+        from vllm_omni.diffusion.interaction.registry import STRUCTURED_HANDLER_REGISTRY
+        from vllm_omni.entrypoints.openai.serving_video import _stage_diffusion_model_class_name
+
+        engine_client = getattr(self, "_engine_client", None)
+        get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
+        od_config = get_od_config() if callable(get_od_config) else getattr(engine_client, "od_config", None)
+        raw_names = [getattr(od_config, "model_class_name", None)]
+        raw_names.extend(
+            _stage_diffusion_model_class_name(stage) for stage in getattr(self, "_stage_configs", None) or ()
+        )
+        limits = [
+            handler_cls.max_images
+            for name in raw_names
+            if isinstance(name, str) and name
+            for handler_cls in (STRUCTURED_HANDLER_REGISTRY.get(name, {}).get("reference"),)
+            if handler_cls is not None and handler_cls.max_images is not None
+        ]
+        return min(limits) if limits else None
+
+    async def _normalize_interaction_multi_modal_data(self, multi_modal_data: dict[str, Any]) -> dict[str, Any]:
+        normalized = dict(multi_modal_data)
+        if "reference" in normalized:
+            ref_payload = normalized["reference"]
+            if not isinstance(ref_payload, dict):
+                raise ValueError("multi_modal_data['reference'] must be a JSON object.")
+            allowed_keys = {"reference_image_paths", "image_references"}
+            unknown = set(ref_payload.keys()) - allowed_keys
+            if unknown:
+                raise ValueError(
+                    f"multi_modal_data['reference'] contains unsupported keys: {', '.join(sorted(unknown))}"
+                )
+            has_paths = ref_payload.get("reference_image_paths") is not None
+            has_refs = ref_payload.get("image_references") is not None
+            if has_paths == has_refs:
+                raise ValueError(
+                    "multi_modal_data['reference'] requires exactly one of reference_image_paths or image_references"
+                )
+            max_images = self._max_reference_interaction_images()
+            if has_paths:
+                raw_paths = ref_payload["reference_image_paths"]
+                if not isinstance(raw_paths, list):
+                    raise ValueError("reference_image_paths must be a list of local media paths.")
+                if max_images is not None and len(raw_paths) > max_images:
+                    raise ValueError(f"reference_image_paths supports at most {max_images} images.")
+                normalized["reference"] = {
+                    "reference_image_paths": [self._resolve_local_media_path(path) for path in raw_paths]
+                }
+            else:
+                images = await self._decode_reference_image_list(
+                    ref_payload["image_references"],
+                    max_images=max_images,
+                )
+                normalized["reference"] = {"images": images}
+        return normalized
+
+    @staticmethod
+    async def _decode_reference_image_list(
+        raw_refs: object,
+        *,
+        max_images: int | None = None,
+    ) -> list[Image.Image]:
+        if not isinstance(raw_refs, list):
+            raise InvalidInputReferenceError("image_references must be a list of image references.")
+        if max_images is not None and len(raw_refs) > max_images:
+            raise InvalidInputReferenceError(f"image_references supports at most {max_images} images.")
+        images: list[Image.Image] = []
+        for item in raw_refs:
+            try:
+                ref = _IMAGE_REFERENCE_ADAPTER.validate_python(item)
+            except ValidationError as exc:
+                raise InvalidInputReferenceError(f"Invalid image reference: {exc}") from exc
+            if not isinstance(ref, UrlImageReference):
+                raise InvalidInputReferenceError("image_references entries must use inline data:image/... URLs.")
+            raw_url = ref.image_url.strip()
+            header, sep, b64_payload = raw_url.partition(",")
+            if not sep or not header.lower().startswith("data:image/"):
+                raise InvalidInputReferenceError("image_references entries must use inline data:image/... URLs.")
+            media_data = await asyncio.to_thread(
+                _decode_base64_image,
+                b64_payload,
+                source="image_reference.image_url",
+            )
+            images.append(media_data)
+        return images
 
     @staticmethod
     async def _decode_image_reference(

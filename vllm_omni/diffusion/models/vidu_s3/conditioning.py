@@ -18,6 +18,8 @@ Contents
 
 from __future__ import annotations
 
+import hashlib
+import io
 import itertools
 import json
 import math
@@ -162,6 +164,29 @@ def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int
     raise ValueError("Could not determine Editing source dimensions")
 
 
+def open_local_image(
+    path: str | Path,
+    label: str = "image",
+    *,
+    expected_digest: str | None = None,
+) -> Image.Image:
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ValueError(f"{label} requires a readable local image: {file_path}")
+    try:
+        raw_bytes = file_path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{label} requires a readable local image: {file_path}") from exc
+    if expected_digest is not None and hashlib.sha256(raw_bytes).hexdigest() != expected_digest:
+        raise ValueError(f"{label} changed on disk before encoding: {file_path}")
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            return ImageOps.exif_transpose(img).copy()
+    except OSError as exc:
+        raise ValueError(f"{label} requires a readable local image: {file_path}") from exc
+
+
 def image_size(path: str | Path, label: str = "image") -> tuple[int, int]:
     path = Path(path)
     if not path.is_file():
@@ -193,6 +218,17 @@ def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]
     return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
 
 
+def avatar_reference_size(side: float, width: int, height: int) -> tuple[int, int]:
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Avatar reference dimensions must be positive, got {width}x{height}")
+    scale = math.sqrt((side * side) / float(width * height))
+    out_width = max(1, round(width * scale / 16)) * 16
+    out_height = max(1, round(height * scale / 16)) * 16
+    if out_width * out_height > 2 * side * side:
+        raise ValueError(f"Avatar reference image aspect ratio ({width}x{height}) cannot fit the Backbone grid")
+    return out_width, out_height
+
+
 def load_image(
     path: str | Path | Image.Image,
     size: tuple[int, int] | None = None,
@@ -212,6 +248,19 @@ def load_image(
 def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
     rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_avatar_reference(
+    image: str | Path | Image.Image,
+    size: tuple[int, int],
+    *,
+    expected_digest: str | None = None,
+) -> torch.Tensor:
+    if isinstance(image, Image.Image):
+        reference = ImageOps.exif_transpose(image)
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
+    reference = open_local_image(image, "Avatar reference", expected_digest=expected_digest)
+    return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:

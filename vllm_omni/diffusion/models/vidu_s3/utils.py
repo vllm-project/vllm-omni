@@ -21,8 +21,9 @@ import functools
 import gc
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -31,6 +32,7 @@ import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
 
+from vllm_omni.diffusion.interaction.types import ReferenceTimelineChange, parse_reference_timeline
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
@@ -299,11 +301,32 @@ class ViduS3EditingRefinerRequest:
 # ===========================================================================
 
 
+MAX_AVATAR_REFERENCES = 3
+AvatarReferenceChange = ReferenceTimelineChange
+
+
 @dataclass(frozen=True)
 class PromptSegment:
     start: float
     end: float
     prompt: str
+
+
+def parse_avatar_reference_timeline(
+    timeline: str | Path | Sequence[object],
+    *,
+    duration: float | None = None,
+    resolve_path: Callable[[object], str] | None = None,
+    max_file_bytes: int | None = None,
+    max_references: int | None = MAX_AVATAR_REFERENCES,
+) -> list[AvatarReferenceChange]:
+    return parse_reference_timeline(
+        timeline,
+        duration=duration,
+        resolve_path=resolve_path,
+        max_file_bytes=max_file_bytes,
+        max_references=max_references,
+    )
 
 
 def parse_prompt_timeline(

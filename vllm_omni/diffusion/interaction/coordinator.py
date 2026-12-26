@@ -109,23 +109,34 @@ class InteractionCoordinator:
         received_at = synchronized_monotonic_time(received_at)
 
         handlers = [(self.get_handler(modality), payload) for modality, payload in parts]
-        for handler, payload in handlers:
-            handler.validate_payload(
-                state,
-                event_id=event_id,
-                payload=payload,
-                transition_chunks=transition_chunks,
+        prepared_parts = [
+            (
+                handler,
+                payload,
+                handler.prepare_payload(
+                    state,
+                    event_id=event_id,
+                    payload=payload,
+                    transition_chunks=transition_chunks,
+                ),
             )
-        for (modality, payload), (handler, _) in zip(parts, handlers, strict=True):
-            del handler
-            self.enqueue(
-                state,
-                modality=modality,
-                event_id=event_id,
-                received_at=received_at,
-                payload=payload,
-                transition_chunks=transition_chunks,
-            )
+            for handler, payload in handlers
+        ]
+        snapshots = [(handler, handler.snapshot_state(state)) for handler, _, _ in prepared_parts]
+        try:
+            for handler, payload, prepared in prepared_parts:
+                handler.enqueue_prepared(
+                    state,
+                    event_id=event_id,
+                    received_at=received_at,
+                    payload=payload,
+                    transition_chunks=transition_chunks,
+                    prepared=prepared,
+                )
+        except Exception:
+            for handler, snapshot in reversed(snapshots):
+                handler.restore_state(state, snapshot)
+            raise
 
     def maybe_prepare_initial_session(
         self,

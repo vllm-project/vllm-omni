@@ -13,11 +13,12 @@
 
 | Profile | Inputs | Stream |
 | --- | --- | --- |
-| `avatar-mini` | A text prompt, one portrait, and driving audio | 24 fps video with 48 kHz AAC audio |
+| `avatar-mini` | A text prompt, one portrait, driving audio, and 0–3 optional reference images | 24 fps video with 48 kHz AAC audio |
 | `editing-mini` | A text prompt, a source video, and one or two ordered reference images | 24 fps video |
 
 The server runs one active session. Avatar accepts 25 to 1441 frames in steps
-of 12 and applies `session.interaction` prompt updates at generation window
+of 12 and applies `session.interaction` prompt and `multi_modal_data.reference`
+updates (0–3 reference images, or `[]` to clear) at generation window
 boundaries. Editing uses one prompt for the session. Each request streams
 fragmented MP4 as its windows complete.
 
@@ -58,10 +59,12 @@ python examples/online_serving/streaming_video_generation/streaming_video_client
 ```
 
 The server accepts local media only under `--allowed-local-media-path`. Avatar
-can also use an inline `image_reference` and `extra_params.audio_base64` when
-the server is started without local media access; the full `session.start` JSON
-message is capped at 4 MiB, so longer uncompressed 48 kHz clips should use
-`audio_path` or a compressed audio container.
+can also use an inline `image_reference`, `extra_params.audio_base64`, and
+optional `extra_params.reference_image_paths`,
+`extra_params.reference_image_references`, or `extra_params.reference_timeline`
+(0–3 reference images); the full `session.start` JSON message is capped at
+4 MiB, so longer uncompressed 48 kHz clips should use `audio_path` or a
+compressed audio container.
 
 ## Editing Mini
 
