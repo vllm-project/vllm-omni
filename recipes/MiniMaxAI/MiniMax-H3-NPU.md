@@ -36,14 +36,15 @@ running dilated convolutions, set
 decode, set the same key in the FL2VA decoder stage's `additional_config`.
 Use JSON booleans or integers `0`/`1`; strings such as `"false"` are invalid.
 The patch runs on **every eligible decode**. It targets cold convolution cost;
-a faster first complete response has not been demonstrated.
+first-response gains vary across independent service starts.
 
 Use native BF16 FL2VA (including T2VA) with default VAE construction, no
 `transformer_checkpoint`, LoRA, ControlNet or quantized DiT. The full pipeline
 also requires local text and VAE encoders (`model_loaded`), no FastH3 or
 distilled base schedule. The standalone decoder loads no DiT or encoders and
-requires an unquantized decoder stage. `minimax_h3_vae_build_fp32` disables the
-optimization. File-backed offload requires CUDA and cannot activate this NPU path.
+requires an unquantized decoder stage. Offline audio VAE checkpoints and
+`minimax_h3_vae_build_fp32` disable the optimization. File-backed offload
+requires CUDA and cannot activate this NPU path.
 
 The [32 kHz checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/12253298adb81e36757eabebb81d2ba1c0cc70cc/FL2VA/audio_vae/dac_audio_vae.py#L175-L191)
 uses seven BigVGAN stages with three `AMPBlock1` kernels (3, 7, 11) each.
@@ -213,6 +214,28 @@ vllm serve "${MODEL}" \
 
 Notes:
 
+- When offloading the local text encoder, set
+  `--additional-config '{"encoder_weight_transfer":true}'` (default: `false`)
+  to reuse bounded NPU allocator cache. Model-level offload keeps immutable
+  CPU weights so unloading the encoder avoids a device-to-host copy.
+  Layerwise offload applies the cache to non-block weights and leaves block
+  hooks unchanged. Distributed layerwise offload already shares this cache.
+  The flag has no effect on resident encoder weights.
+- The NPU pipeline broadcasts hidden states directly from the device with
+  either flag setting. Setting `encoder_weight_transfer` to `false` disables
+  the weight optimization only. When comparing the two settings, time the
+  full request so both measurements include encoder offload. Keep the prompt,
+  seed, parallelism and offload mode fixed, and disable prompt embedding
+  caching to ensure every request runs the encoder.
+- With model-level offload, each encoder rank prepares its CPU weights once
+  during offload setup, after the initial DiT offload when selected. Budget
+  host RAM for one copy of that rank's encoder weights throughout the
+  pipeline lifetime, including while the encoder is on the NPU. With CPU
+  pinning enabled, this storage uses page-locked RAM. If pinning is unavailable
+  or pinned memory runs out, the encoder uses pageable CPU weights and
+  blocking transfers for unpinned weights. Allow extra headroom
+  for temporary copies during initialization. The required size depends on
+  the checkpoint, dtype and text encoder TP degree.
 - The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
   over the gloo CPU group (issue #10645). Automatic NPU-side socket port
   allocation (`HCCL_NPU_SOCKET_PORT_RANGE=auto`) was observed to make the

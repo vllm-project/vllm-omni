@@ -227,6 +227,30 @@ def test_pipeline_npu_audio_gate(monkeypatch):
             assert not model._supports_npu_audio_decode(None), name
 
 
+@pytest.mark.parametrize("mode", ["native_mx", "dequantize"])
+def test_offline_audio_checkpoint_skips_residue_install(monkeypatch, vae, mode):
+    from vllm_omni.diffusion.models.minimax_h3 import native_mx
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    remote = nn.Module()
+    remote.model = nn.Module()
+    remote.model.decoder = vae.model.decoder
+    monkeypatch.setattr(remote, "to", lambda **kw: remote)
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _: vae.config_dict | {"sample_rate": 32000})
+    monkeypatch.setattr(vae_module, "_load_offline_audio_vae", lambda *_: remote)
+    monkeypatch.setattr(native_mx, "install_native_mx_vae", lambda *_: None)
+    monkeypatch.setattr(audio_npu, "_supported_device", lambda _: True)
+    model = vae_module.MiniMaxH3AudioVAE(
+        "unused",
+        device=SimpleNamespace(type="npu", index=0),
+        offline_checkpoint=SimpleNamespace(execution_mode=mode),
+        allow_npu_fast_ops=True,
+        additional_config={audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: True},
+    )
+    assert model.model is remote.model
+    assert not any("_conv_forward" in vars(m) for m in model.model.decoder.modules())
+
+
 @pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
 def test_decoder_stage_installs_only_on_opt_in(monkeypatch, vae, case):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder

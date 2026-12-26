@@ -763,7 +763,9 @@ length because input is paced in real time.
 
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
-| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
+| `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output. Pooled TTFT mixes Thinker-first-text and protocol-first-text; compare `duplex_response_thinker_ttft_ms` / `duplex_response_fallback_ttft_ms` when both origins are present |
+| `duplex_response_thinker_ttft_ms` | server: request accepted by the engine | first non-empty Thinker text, before protocol emission (MiniCPM-o 4.5 stamps this once per producer turn) |
+| `duplex_response_fallback_ttft_ms` | server: request accepted by the engine | first non-empty protocol text packet |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
@@ -812,6 +814,15 @@ With no measurable replies the percentiles are `null`.
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
+
+For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
+audio and vision dispatch intervals of prefetched embeddings used by the turn.
+Queueing and embedding transfer add no separate spans. Work that overlaps a
+scheduled step counts once. Earlier builds that omitted this work can report a
+lower busy RTF and a higher stall ratio for the same execution. When launching
+an external encoder separately, use the same revision as the Thinker so both
+processes support timed requests.
+
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 
