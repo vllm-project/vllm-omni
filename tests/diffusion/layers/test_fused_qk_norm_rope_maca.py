@@ -36,7 +36,10 @@ def test_half_split_qk_rope_dispatch(monkeypatch, platform, compiling, interleav
         ops,
         "current_platform",
         SimpleNamespace(
-            device_name=platform, is_cuda=lambda: platform == "cuda", is_rocm=lambda: platform in ("rocm", "rdna4")
+            device_name=platform,
+            is_cuda=lambda: platform == "cuda",
+            is_rocm=lambda: platform in ("rocm", "rdna4"),
+            is_xpu=lambda: False,
         ),
     )
     monkeypatch.setattr(ops, "current_omni_platform", SimpleNamespace(is_npu=lambda: False))
