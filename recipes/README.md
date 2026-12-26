@@ -57,6 +57,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
+| [`Skywork/Matrix-Game-4.0.md`](./Skywork/Matrix-Game-4.0.md) | Experimental Castle, Egypt and Racing geometry-to-video with serial chunk requests | Single CUDA GPU; measured on 1x RTX PRO 5000 72GB |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |

@@ -41,6 +41,7 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
 
 
 _DIFFUSION_MODELS = {
+    "MatrixGame4Pipeline": ("matrix_game4", "pipeline_matrix_game4", "MatrixGame4Pipeline"),
     # arch:(mod_folder, mod_relname, cls_name)
     "ViduS3Pipeline": ("vidu_s3", "pipeline_vidu_s3", "ViduS3Pipeline"),
     "HyNomasPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
@@ -980,6 +981,7 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
 }
 
 _DIFFUSION_PRE_PROCESS_FUNCS = {
+    "MatrixGame4Pipeline": "get_matrix_game4_pre_process_func",
     "MOSSImagePipeline": "get_mossimage_pre_process_func",
     "SeedVR2Pipeline": "get_seedvr2_pre_process_func",
     # arch: pre_process_func
