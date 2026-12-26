@@ -4,6 +4,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.platforms.interface import DeviceCapability
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.ring import fused_merge, ring_utils
@@ -22,6 +23,45 @@ def _reference(out, lse, block_out, block_lse):
     merged_lse = torch.logaddexp(lse, block_lse)
     merged_out = out.double() * (lse - merged_lse).exp() + block_out.double() * (block_lse - merged_lse).exp()
     return merged_out.float(), merged_lse.float()
+
+
+@pytest.fixture
+def fresh_sm80_cache():
+    fused_merge._is_sm80.cache_clear()
+    yield
+    fused_merge._is_sm80.cache_clear()
+
+
+@pytest.fixture
+def launched_warps(monkeypatch):
+    warps: list[int] = []
+    kernel = fused_merge._ring_merge_kernel
+
+    class CaptureLaunch:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                warps.append(kwargs["num_warps"])
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused_merge, "_ring_merge_kernel", CaptureLaunch())
+    return warps
+
+
+@pytest.mark.cpu
+def test_ring_merge_capability_cache_is_per_device(monkeypatch, fresh_sm80_cache):
+    queried_devices = []
+
+    def get_device_capability(device_index):
+        queried_devices.append(device_index)
+        return DeviceCapability(8, device_index)
+
+    monkeypatch.setattr(fused_merge.current_omni_platform, "get_device_capability", get_device_capability)
+    for _ in range(2):
+        assert fused_merge._is_sm80(0)
+        assert not fused_merge._is_sm80(1)
+    assert queried_devices == [0, 1]
 
 
 def _assert_close(actual, expected):
@@ -80,6 +120,60 @@ def test_ring_merge_layouts_and_input_preservation(dtype, layout, shape):
     fused = try_fused_ring_merge(out, lse, block_out, normalized.unsqueeze(-1))
     assert fused is not None
     _assert_close(fused, expected)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@requires_cuda
+@pytest.mark.parametrize(
+    "rows,head_dim,capability,warps,queries",
+    [
+        (16_383, 128, (8, 0), 4, 0),
+        (16_384, 128, (8, 0), 1, 1),
+        (16_384, 127, (8, 0), 4, 0),
+        (16_384, 128, (8, 9), 4, 1),
+        (16_384, 128, None, 4, 1),
+    ],
+)
+@torch.inference_mode()
+def test_ring_merge_warp_selection(
+    monkeypatch, fresh_sm80_cache, launched_warps, rows, head_dim, capability, warps, queries
+):
+    out = torch.zeros((1, rows, 1, head_dim), device="cuda")
+    lse = torch.zeros((1, rows, 1, 1), device=out.device)
+    queried_devices: list[int] = []
+
+    def get_device_capability(device_index: int) -> DeviceCapability | None:
+        queried_devices.append(device_index)
+        return DeviceCapability(*capability) if capability is not None else None
+
+    monkeypatch.setattr(fused_merge.current_omni_platform, "get_device_capability", get_device_capability)
+    for _ in range(2):
+        assert try_fused_ring_merge(out, lse, out, lse) is not None
+    assert launched_warps == [warps, warps]
+    assert queried_devices == [out.device.index] * queries
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@torch.inference_mode()
+def test_ring_merge_one_warp_numerics(monkeypatch, fresh_sm80_cache, launched_warps, dtype):
+    torch.manual_seed(43)
+    batch, seq_len, heads, dim = 2, 1025, 9, 128
+    out = torch.randn(batch, heads, seq_len, dim, device="cuda").transpose(1, 2)
+    block_out = torch.randn(batch, seq_len, heads, 2 * dim, device="cuda", dtype=dtype)[..., ::2]
+    lse = torch.randn(batch, heads, seq_len, device="cuda").transpose(1, 2).unsqueeze(-1)
+    block_lse = torch.full((batch, heads, seq_len + 3), torch.nan, device="cuda")
+    block_lse[:, :, :seq_len].normal_()
+    expected = _reference(out, lse, block_out, block_lse[:, :, :seq_len].transpose(1, 2).unsqueeze(-1))
+    monkeypatch.setattr(fused_merge.current_omni_platform, "get_device_capability", lambda _: DeviceCapability(8, 0))
+    actual = try_fused_ring_merge(out, lse, block_out, block_lse[:, :, :seq_len].transpose(1, 2).unsqueeze(-1))
+    assert actual is not None
+    _assert_close(actual, expected)
+    _assert_close(update_out_and_lse(out, lse, block_out, block_lse, lse_layout="bhs", use_fused_merge=True), expected)
+    assert launched_warps == [1, 1]
 
 
 @pytest.mark.nvidia_only

@@ -76,6 +76,11 @@ omni = Omni(
 )
 ```
 
+The fused Ring merge used by the native FlashAttention 2 and 3 paths uses one warp per
+tile on NVIDIA SM80 devices for head dimension 128 and at least 16,384 rank-local rows
+(`batch × local query length × local head count`). The launch was tuned on an A100 80 GB
+PCIe. The fused merge uses four warps per tile outside this envelope.
+
 **Hybrid Ulysses + Ring** (for larger scale):
 
 ```python
