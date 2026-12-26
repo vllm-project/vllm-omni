@@ -448,6 +448,13 @@ class SophonV2Session:
                 }
             )
             reply.call_sent()
+            # The call closes its response now, whatever the speaker is doing (it may be holding a clause for the
+            # thought): a client that waits for response.done before it answers the call is not kept waiting.
+            try:
+                await reply.split_after_calls()
+            except Exception as error:  # noqa: BLE001
+                # The talker failed while the response played out: the reply's own loop reports it.
+                logger.debug("%s: closing the response of %s: %r", self.session_id, call_id, error)
             try:
                 return await asyncio.wait_for(asyncio.shield(future), reply_options.tool_wait)
             except asyncio.TimeoutError:
