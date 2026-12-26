@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for SeqAllToAll4D, SeqAllToAll5D, and RingComm communication primitives.
 
-CPU tests use gloo on CPU tensors (no GPU). Nightly parity tests run the same
-checks on real multi-GPU NCCL/RCCL collectives.
+CPU L1 tests use gloo on CPU tensors (no GPU) with a minimal single
+configuration: one 2-rank spawn per primitive, without synchronize. Nightly
+parity tests run the extended matrix (world sizes 2 and 4, fp16/bf16, both
+sync modes) on real multi-GPU NCCL/RCCL collectives.
 """
 
 from __future__ import annotations
@@ -336,18 +338,15 @@ def _require_gpus(world_size: int) -> None:
 @pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.cpu
-@pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("use_sync", [False, True])
-def test_4d_identity(world_size: int, use_sync: bool):
-    _require_heads_divisible(8, world_size)
+def test_4d_identity():
     _spawn_4d_identity(
-        world_size=world_size,
+        world_size=2,
         dtype=torch.float32,
         batch_size=2,
         seq_len_per_rank=8,
         num_heads=8,
         head_size=32,
-        use_sync=use_sync,
+        use_sync=False,
         device_kind="cpu",
         master_port=get_open_port(),
     )
@@ -356,18 +355,15 @@ def test_4d_identity(world_size: int, use_sync: bool):
 @pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.cpu
-@pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("use_sync", [False, True])
-def test_5d_identity(world_size: int, use_sync: bool):
-    _require_heads_divisible(8, world_size)
+def test_5d_identity():
     _spawn_5d_identity(
-        world_size=world_size,
+        world_size=2,
         dtype=torch.float32,
         batch_size=2,
         seq_len_per_rank=8,
         num_heads=8,
         head_size=32,
-        use_sync=use_sync,
+        use_sync=False,
         device_kind="cpu",
         master_port=get_open_port(),
     )
@@ -376,10 +372,9 @@ def test_5d_identity(world_size: int, use_sync: bool):
 @pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.cpu
-@pytest.mark.parametrize("world_size", [2, 4])
-def test_ring_p2p(world_size: int):
+def test_ring_p2p():
     _spawn_ring_p2p(
-        world_size=world_size,
+        world_size=2,
         dtype=torch.float32,
         batch_size=2,
         num_heads=8,
