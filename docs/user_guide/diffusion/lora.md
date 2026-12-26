@@ -306,6 +306,8 @@ adapter uses the same partitioning.
 
 For Qwen-Image and Wan pipelines, the distill backend calls `pipeline.load_lora_weights(...)` during worker initialization.
 
+For Diffusers-format Wan adapters, each layer's scalar `.alpha` scales its weight update by `alpha / rank`. Layers without `.alpha` use a scale of 1.
+
 | Pipeline | Supported distilled LoRA repo | Notes |
 | ---------- | -------------------------------- | ------- |
 | `QwenImagePipeline` | `lightx2v/Qwen-Image-2512-Lightning` | Used with Qwen-Image-2512 Lightning-style few-step inference. |
