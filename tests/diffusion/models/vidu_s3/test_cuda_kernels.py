@@ -599,3 +599,106 @@ def test_gelu_w4a8_linear_matches_eager_with_nan_smooth_tail(k: int, n: int, dty
 
     empty = layer.forward_gelu(x[:0])
     assert empty.shape == (0, n) and empty.dtype == dtype
+
+
+@torch.inference_mode()
+def test_editing_backbone_cuda_graph_replay_and_grid_growth():
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import (
+        DenseBlock,
+        FinalLayer,
+        ViduS3DenseBackbone,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, RMSNorm
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3EditingBackboneRequest
+
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, channels, text_dim = 256, 4, 16, 32
+
+    def _build(seed: int) -> ViduS3DenseBackbone:
+        gen = torch.Generator().manual_seed(seed)
+        backbone = object.__new__(ViduS3DenseBackbone)
+        torch.nn.Module.__init__(backbone)
+        backbone.device = device
+        backbone.dtype = dtype
+        backbone.task = "editing"
+        backbone.cp_group = None
+        backbone.num_heads = heads
+        backbone.timesteps = (0.0, 0.75, 1.0)
+        backbone.sink_chunks = 1
+        backbone.window_chunks = 2
+        backbone.avatar_graph = None
+        backbone.avatar_cond_graph = None
+        backbone.editing_graph = None
+        backbone._active_editing_prepared_kv = None
+        backbone.patch_embed = torch.nn.Sequential(
+            torch.nn.Linear(channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype)
+        )
+        backbone.c_embed = CaptionEmbedding(text_dim, hidden, 32, dtype=dtype, buffer_dtype=dtype)
+        blocks = [
+            DenseBlock(hidden, heads, 512, avatar=False, last=idx == 1, quantized=False, dtype=dtype)
+            for idx in range(2)
+        ]
+        final_layer = FinalLayer(hidden, channels, dtype=dtype)
+        backbone.vidu_blocks = torch.nn.ModuleList(blocks)
+        backbone.final_layer = final_layer
+        _fill(backbone, gen)
+        embs = tuple(torch.randn(1, hidden, generator=gen, dtype=dtype) for _ in backbone.timesteps)
+        for blk in backbone.vidu_blocks:
+            blk.precompute_adaln(embs)
+        backbone.final_layer.precompute_adaln(embs)
+        backbone.to(device).eval()
+        backbone.reset()
+        return backbone
+
+    eager = _build(37)
+    graphed = _build(37)
+    graphed.enable_editing_graph()
+
+    inp_gen = torch.Generator().manual_seed(53)
+    prompt = torch.randn((1, 6, text_dim), generator=inp_gen, dtype=dtype)
+    refs_small = (
+        torch.randn((1, channels, 1, 2, 2), generator=inp_gen, dtype=dtype),
+        torch.randn((1, channels, 1, 2, 2), generator=inp_gen, dtype=dtype),
+    )
+    source_small = torch.randn((1, channels, 6, 2, 2), generator=inp_gen, dtype=dtype)
+
+    for chunk in range(6):
+        req = ViduS3EditingBackboneRequest(
+            source_latent=source_small,
+            reference_latents=refs_small if chunk == 0 else (),
+            seed=11,
+            mode="prefill" if chunk == 0 else "decode",
+            prompt=prompt if chunk == 0 else None,
+        )
+        e_out = eager.infer_editing(req)
+        g_out = graphed.infer_editing(req)
+        assert torch.allclose(g_out, e_out, atol=1e-2, rtol=1e-2)
+
+    assert graphed.editing_graph is not None
+    assert graphed.editing_graph.enabled is True
+    assert graphed.editing_graph.eager_calls == 0
+    assert graphed.editing_graph.captures == 6
+    assert graphed.editing_graph.replays == 10
+
+    refs_large = (
+        torch.randn((1, channels, 1, 4, 4), generator=inp_gen, dtype=dtype),
+        torch.randn((1, channels, 1, 4, 4), generator=inp_gen, dtype=dtype),
+    )
+    source_large = torch.randn((1, channels, 5, 4, 4), generator=inp_gen, dtype=dtype)
+
+    for chunk in range(5):
+        req = ViduS3EditingBackboneRequest(
+            source_latent=source_large,
+            reference_latents=refs_large if chunk == 0 else (),
+            seed=19,
+            mode="prefill" if chunk == 0 else "decode",
+            prompt=prompt if chunk == 0 else None,
+        )
+        e_out = eager.infer_editing(req)
+        g_out = graphed.infer_editing(req)
+        assert torch.allclose(g_out, e_out, atol=1e-2, rtol=1e-2)
+
+    assert graphed.editing_graph.enabled is True
+    assert graphed.editing_graph.eager_calls == 0
+    assert graphed.editing_graph.captures == 6
+    assert graphed.editing_graph.replays == 8

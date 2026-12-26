@@ -4183,3 +4183,514 @@ def test_backbone_blocks_precompute_adaln(monkeypatch, avatar):
             assert block.a_modulation.shape == (4, 64)
         else:
             assert not hasattr(block, "a_modulation")
+
+
+def test_editing_attention_static_kv_matches_dynamic(tmp_path, monkeypatch):
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention.selector import _cached_get_backend_cls
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import (
+        KV,
+        DenseAttention,
+        EditingConditions,
+        EditingPositions,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.platforms import current_omni_platform
+
+    def _cpu_apply_rotary(
+        x,
+        phases,
+        *,
+        norm_weight=None,
+        apply_norm=False,
+        add_bias=None,
+        out=None,
+        output_dtype=None,
+        low_precision=False,
+        **_kwargs,
+    ):
+        del low_precision
+        if apply_norm or norm_weight is not None:
+            w = None if norm_weight is None else norm_weight.float()
+            x = torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), w, eps=1e-6).to(x.dtype)
+        scale = phases.cos[..., :1].to(x.dtype)
+        if scale.shape[0] == 1:
+            scale = scale.expand(x.shape[0], 1)
+        res = (x * scale.unsqueeze(1)).to(output_dtype or x.dtype)
+        if add_bias is not None:
+            res = res + add_bias.to(res.dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    monkeypatch.setenv("DIFFUSION_ATTENTION_BACKEND", "TORCH_SDPA")
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.dense_backbone.apply_rotary",
+        _cpu_apply_rotary,
+    )
+    _cached_get_backend_cls.cache_clear()
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
+    try:
+        with set_current_diffusion_config(od_config):
+            attn = DenseAttention(
+                64,
+                4,
+                avatar=False,
+                last=False,
+                quantized=False,
+                dtype=torch.bfloat16,
+            )
+    finally:
+        _cached_get_backend_cls.cache_clear()
+
+    gen = torch.Generator().manual_seed(17)
+    curr_len = 4
+    ref_len = 6
+    cap_len = 5
+    target_step2 = torch.randn((curr_len, 64), generator=gen, dtype=torch.bfloat16)
+    target_step1 = torch.randn((curr_len, 64), generator=gen, dtype=torch.bfloat16)
+    source = torch.randn((curr_len, 64), generator=gen, dtype=torch.bfloat16)
+    conditions = EditingConditions(
+        reference=KV(
+            torch.randn((ref_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((ref_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+        ),
+        caption=KV(
+            torch.randn((cap_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((cap_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+        ),
+    )
+    history = [
+        KV(
+            torch.randn((curr_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((curr_len, 4, 16), generator=gen, dtype=torch.bfloat16),
+        )
+        for _ in range(3)
+    ]
+    video_rope = RotaryPhases(torch.full((curr_len, 8), 0.75), torch.zeros(curr_len, 8), (4, 6, 6))
+    window_rope = RotaryPhases(torch.full((2 * curr_len, 8), 0.5), torch.zeros(2 * curr_len, 8), (4, 6, 6))
+    source_seg = RotaryPhases(torch.full((1, 8), 1.25), torch.zeros(1, 8), (16,))
+    pos = EditingPositions(video_rope, window_rope, source_seg, sink_chunks=1)
+
+    dyn_t2, dyn_s2, _, dyn_src_kv = attn.forward_editing(
+        target_step2, source, conditions, history, pos, cache_sink=False, source_kv=None
+    )
+    dyn_t1, dyn_s1, dyn_kv1, _ = attn.forward_editing(
+        target_step1, None, conditions, history, pos, cache_sink=False, source_kv=dyn_src_kv
+    )
+    assert dyn_s1 is None
+
+    total = 3 * curr_len + ref_len + cap_len + 2 * curr_len
+    key_buf = torch.empty((total, 4, 16), dtype=torch.bfloat16)
+    val_buf = torch.empty((total, 4, 16), dtype=torch.bfloat16)
+    prepared = attn.prepare_editing_static_kv(conditions, history, pos, curr_len, buffers=(key_buf, val_buf))
+
+    stat_t2, stat_s2, stat_kv2, stat_src2 = attn.forward_editing(
+        target_step2,
+        source,
+        None,
+        None,
+        None,
+        cache_sink=False,
+        prepared_kv=prepared,
+        video_rope=video_rope,
+        source_segment=source_seg,
+        write=False,
+    )
+    assert stat_kv2 is None and stat_src2 is None
+    assert torch.allclose(stat_t2, dyn_t2, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(stat_s2, dyn_s2, atol=1e-2, rtol=1e-2)
+
+    stat_t1, stat_s1, stat_kv1, _ = attn.forward_editing(
+        target_step1,
+        None,
+        None,
+        None,
+        None,
+        cache_sink=False,
+        prepared_kv=prepared,
+        video_rope=video_rope,
+        source_segment=None,
+        write=True,
+    )
+    assert stat_s1 is None and stat_kv1 is not None
+    assert torch.allclose(stat_t1, dyn_t1, atol=1e-2, rtol=1e-2)
+    assert torch.equal(stat_kv1.key, dyn_kv1.key)
+    assert torch.equal(stat_kv1.value, dyn_kv1.value)
+
+    _, _, dyn_sink_kv, _ = attn.forward_editing(
+        target_step1, None, conditions, history, pos, cache_sink=True, source_kv=dyn_src_kv
+    )
+    _, _, stat_sink_kv, _ = attn.forward_editing(
+        target_step1,
+        None,
+        None,
+        None,
+        None,
+        cache_sink=True,
+        prepared_kv=prepared,
+        video_rope=video_rope,
+        source_segment=None,
+        write=True,
+    )
+    assert stat_sink_kv is not None
+    assert torch.equal(stat_sink_kv.key, dyn_sink_kv.key)
+    assert torch.equal(stat_sink_kv.value, dyn_sink_kv.value)
+    assert stat_sink_kv.key.untyped_storage().data_ptr() != key_buf.untyped_storage().data_ptr()
+
+
+def test_editing_backbone_multi_chunk_graph_parity_and_buffer_growth(tmp_path, monkeypatch):
+    import torch.nn as nn
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention.selector import _cached_get_backend_cls
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import (
+        DenseBlock,
+        FinalLayer,
+        ViduS3DenseBackbone,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, RMSNorm
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3EditingBackboneRequest
+    from vllm_omni.platforms import current_omni_platform
+
+    def _cpu_video_rotary(grids, start, head_dim, device, **_kwargs):
+        total = sum(f * h * w for f, h, w in grids)
+        vals = torch.linspace(0.5, 1.0, max(total, 1), device=device)[:total] + 0.01 * start
+        cos = vals[:, None].expand(total, head_dim // 2).contiguous()
+        sin = torch.zeros_like(cos)
+        return RotaryPhases(cos, sin, (head_dim // 4, head_dim // 4, head_dim // 2))
+
+    def _cpu_temporal_rotary(start, length, head_dim, device, dtype=torch.float32, **_kwargs):
+        cos = torch.full((length, head_dim // 2), 0.9 + 0.05 * start, device=device, dtype=dtype)
+        sin = torch.zeros_like(cos)
+        return RotaryPhases(cos, sin, (head_dim,))
+
+    def _cpu_apply_rotary(
+        x,
+        phases,
+        *,
+        norm_weight=None,
+        apply_norm=False,
+        add_bias=None,
+        out=None,
+        output_dtype=None,
+        low_precision=False,
+        **_kwargs,
+    ):
+        del low_precision
+        if apply_norm or norm_weight is not None:
+            w = None if norm_weight is None else norm_weight.float()
+            x = torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), w, eps=1e-6).to(x.dtype)
+        scale = phases.cos[..., :1].to(x.dtype)
+        if scale.shape[0] == 1:
+            scale = scale.expand(x.shape[0], 1)
+        res = (x * scale.unsqueeze(1)).to(output_dtype or x.dtype)
+        if add_bias is not None:
+            res = res + add_bias.to(res.dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    monkeypatch.setenv("DIFFUSION_ATTENTION_BACKEND", "TORCH_SDPA")
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
+    )
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.dense_backbone.video_rotary", _cpu_video_rotary)
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.dense_backbone.temporal_rotary", _cpu_temporal_rotary)
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.dense_backbone.apply_rotary", _cpu_apply_rotary)
+
+    channels, hidden, heads, ffn, text_dim, cap_len = 8, 64, 4, 128, 16, 4
+
+    def _build_editing_backbone(seed: int) -> ViduS3DenseBackbone:
+        torch.manual_seed(seed)
+        _cached_get_backend_cls.cache_clear()
+        od_config = OmniDiffusionConfig(
+            model=str(tmp_path),
+            diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+        )
+        bb = object.__new__(ViduS3DenseBackbone)
+        nn.Module.__init__(bb)
+        bb.task = "editing"
+        bb.gemm_backend = "bf16"
+        bb.device = torch.device("cpu")
+        bb.dtype = torch.bfloat16
+        bb.timesteps = (0.0, 0.75, 1.0)
+        bb.sink_chunks = 1
+        bb.window_chunks = 3
+        bb.num_heads = heads
+        bb.cp_group = None
+        bb.avatar_graph = None
+        bb.avatar_cond_graph = None
+        bb.editing_graph = None
+        with set_current_diffusion_config(od_config):
+            bb.patch_embed = nn.Sequential(
+                nn.Linear(channels, hidden, dtype=torch.bfloat16),
+                RMSNorm(hidden, dtype=torch.bfloat16),
+            )
+            bb.c_embed = CaptionEmbedding(text_dim, hidden, cap_len, dtype=torch.bfloat16, buffer_dtype=torch.bfloat16)
+            bb.vidu_blocks = nn.ModuleList(
+                DenseBlock(hidden, heads, ffn, avatar=False, last=i == 1, quantized=False, dtype=torch.bfloat16)
+                for i in range(2)
+            )
+            bb.final_layer = FinalLayer(hidden, channels, dtype=torch.bfloat16)
+        _cached_get_backend_cls.cache_clear()
+        embs = tuple(torch.randn(1, hidden, dtype=torch.bfloat16) for _ in bb.timesteps)
+        for blk in bb.vidu_blocks:
+            blk.precompute_adaln(embs)
+        bb.final_layer.precompute_adaln(embs)
+        bb.eval().requires_grad_(False)
+        bb.reset()
+        return bb
+
+    eager_bb = _build_editing_backbone(123)
+    graph_bb = _build_editing_backbone(123)
+
+    graph_calls: list[dict] = []
+    clear_calls: list[str] = []
+
+    class _SpyEditingGraph:
+        def __init__(self, fn):
+            self.fn = fn
+            self.enabled = False
+
+        def __call__(self, *, variant=None, keep_alive=(), **kwargs):
+            graph_calls.append(
+                {
+                    "step": kwargs["step"],
+                    "has_source": kwargs["source"] is not None,
+                    "write": kwargs["write"],
+                    "variant": variant,
+                    "keep_alive_len": len(keep_alive),
+                }
+            )
+            return self.fn(**kwargs)
+
+        def clear(self):
+            clear_calls.append("clear")
+
+    graph_bb.editing_graph = _SpyEditingGraph(graph_bb._editing_step_graphed)
+
+    gen = torch.Generator().manual_seed(99)
+    prompt = torch.randn((1, 3, text_dim), generator=gen, dtype=torch.bfloat16)
+    refs = (
+        torch.randn((1, channels, 1, 2, 2), generator=gen, dtype=torch.bfloat16),
+        torch.randn((1, channels, 1, 2, 2), generator=gen, dtype=torch.bfloat16),
+    )
+    source_video = torch.randn((1, channels, 6, 2, 2), generator=gen, dtype=torch.bfloat16)
+
+    for chunk in range(6):
+        req = ViduS3EditingBackboneRequest(
+            source_latent=source_video,
+            reference_latents=refs if chunk == 0 else (),
+            seed=42,
+            mode="prefill" if chunk == 0 else "decode",
+            prompt=prompt if chunk == 0 else None,
+        )
+        out_eager = eager_bb.infer_editing(req)
+        out_graph = graph_bb.infer_editing(req)
+        assert torch.allclose(out_graph, out_eager, atol=2e-2, rtol=2e-2), f"chunk {chunk} mismatch"
+
+    assert len(graph_calls) == 10
+    for idx in range(5):
+        step2, step1 = graph_calls[2 * idx], graph_calls[2 * idx + 1]
+        assert step2["step"] == 2 and step2["has_source"] is True and step2["write"] is False
+        assert step1["step"] == 1 and step1["has_source"] is False and step1["write"] is True
+        assert step2["variant"] == step1["variant"]
+    assert graph_calls[6]["variant"] == graph_calls[8]["variant"]
+    assert clear_calls == []
+
+    big_source = torch.randn((1, channels, 2, 4, 4), generator=gen, dtype=torch.bfloat16)
+    big_refs = (torch.randn((1, channels, 1, 4, 4), generator=gen, dtype=torch.bfloat16),)
+    graph_bb.infer_editing(
+        ViduS3EditingBackboneRequest(
+            source_latent=big_source,
+            reference_latents=big_refs,
+            seed=7,
+            mode="prefill",
+            prompt=prompt,
+        )
+    )
+    assert clear_calls == ["clear"]
+
+
+def test_editing_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
+
+    root = _make_model_index(tmp_path, variants=("avatar-mini", "editing-mini", "editing-pro"))
+    with pytest.raises(ValueError, match="editing_cuda_graph"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="editing",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "editing-mini", "editing_cuda_graph": "yes"},
+            )
+        )
+
+    with pytest.raises(ValueError, match="editing-mini"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="avatar",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "avatar-mini", "editing_cuda_graph": True},
+            )
+        )
+
+    with pytest.raises(ValueError, match="editing-mini"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="editing",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+                model_config={"model_variant": "editing-pro", "editing_cuda_graph": True},
+            )
+        )
+
+    with pytest.raises(ValueError, match="cpu_offload"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="editing",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={
+                    "model_variant": "editing-mini",
+                    "stage_residency": "cpu_offload",
+                    "editing_cuda_graph": True,
+                },
+            )
+        )
+
+    pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={
+                "model_variant": "editing-mini",
+                "stage_residency": "resident",
+                "editing_cuda_graph": True,
+            },
+        )
+    )
+    events: list[str] = []
+
+    class _FakeBackbone:
+        def __init__(self, **_kwargs):
+            events.append("init")
+
+        def enable_editing_graph(self):
+            events.append("editing_graph")
+
+    @dataclass
+    class _FakeSpGroup:
+        world_size: int = 1
+        device_group: object = None
+
+    fake_group = _FakeSpGroup()
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.get_sp_group",
+        lambda: fake_group,
+    )
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", _FakeBackbone)
+    pipe.load_backbone()
+    assert events == ["init", "editing_graph"]
+
+    auto_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            step_execution=True,
+            streaming_output=True,
+            engine_backend=pipeline_vidu_s3.AR_ENGINE,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={
+                "model_variant": "editing-mini",
+                "stage_residency": "auto",
+                "editing_cuda_graph": True,
+            },
+        )
+    )
+    monkeypatch.setattr(auto_pipe, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.current_omni_platform.get_device_memory",
+        lambda device: (0, 32 * 1024**3),
+    )
+    loaded_any = []
+    monkeypatch.setattr(auto_pipe, "load_vae", lambda: loaded_any.append("vae"))
+    with pytest.raises(ValueError, match="cpu_offload"):
+        auto_pipe.load_weights([])
+    assert loaded_any == []
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.resolve_checkpoint",
+        lambda path, sub: (
+            {"num_attention_heads": 24, "hidden_size": 3072, "num_layers": 30, "caption_length": 256},
+            path,
+        ),
+    )
+    pipe_off = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={"model_variant": "editing-mini", "editing_cuda_graph": False},
+        )
+    )
+    spec_off = pipe_off.ar_diffusion_kv_cache_spec()
+    spec_on = pipe.ar_diffusion_kv_cache_spec()
+    delta = spec_on.model_owned_state_bytes_per_session - spec_off.model_owned_state_bytes_per_session
+    assert delta > pipeline_vidu_s3.EDITING_GRAPH_POOL_BYTES
+
+    seen_extra: list[int] = []
+
+    def _check_fit(_checkpoint, _device, _vae, *, extra_working_bytes: int = 0) -> bool:
+        seen_extra.append(extra_working_bytes)
+        return True
+
+    pipe.device = torch.device("cuda", 0)
+    monkeypatch.setattr(pipe, "wan_vae_path", lambda: root / "vae.pth")
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", _check_fit)
+    assert pipe.agree_on_residency(fake_group) is True
+    assert seen_extra == [pipeline_vidu_s3.EDITING_GRAPH_POOL_BYTES]
