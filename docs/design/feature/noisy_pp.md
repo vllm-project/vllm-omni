@@ -85,8 +85,11 @@ producer's other local blocks.
 CausVidWan accepts Self-Forcing / Latest-KV only. Pair schedule with topology: Self-Forcing →
 `S=1` layer PP only (`deploy/causvid_wan_self_forcing.yaml`); Latest-KV →
 vertical `S=D+1` (`deploy/causvid_wan_latest_kv.yaml`). Clean is an ordering
-property, independent of the history window (Self-Forcing and Latest-KV always,
-Same-Step runs it for chunk 0 only).
+property independent of the history window. Self-Forcing and Latest-KV run a
+clean step after each chunk by default. CausVid skips the final Self-Forcing
+clean step for a fresh, explicitly closing single-rank request with an active
+video stream. Earlier chunks and open sessions still produce clean history.
+Same-Step uses a first-chunk clean sink.
 
 Acceptance for #102: reproducible basic function + recorded config. No FPS /
 speedup SLA. DreamZero / LingBot paged-session defaults must not regress.

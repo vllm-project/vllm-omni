@@ -4,8 +4,9 @@
 
 No torch. ``D`` = noisy denoise steps. Schedule/KV unit is cell ``(chunk, step,
 block)``; the clean step at step ``D`` is an ordering property, independent of
-``H`` (Self-Forcing and Latest-KV always run it; Same-Step runs a
-first-chunk-only clean sink). Weight
+``H``. Self-Forcing can omit the final clean step on a fresh, explicitly
+closing single-rank stream. Latest-KV runs it for every chunk. Same-Step
+runs a first-chunk-only clean sink. Weight
 split: PP layer-groups ``G``, each coarse ``(c, s)`` expands to local blocks;
 ``world = S·G``.
 
@@ -91,6 +92,7 @@ class CellSchedule:
     chunk_base: int = 0
     #: Whether a one-chunk Same-Step request must publish chunk 0's clean sink for a persistent session.
     same_step_session: bool = False
+    omit_terminal_clean: bool = False
 
     @property
     def same_step_has_sink(self) -> bool:
@@ -110,6 +112,14 @@ class CellSchedule:
             raise ValueError(f"kv_history_chunks must be non-negative, got {self.kv_history_chunks}")
         if self.chunk_base < 0:
             raise ValueError(f"chunk_base must be non-negative, got {self.chunk_base}")
+        if self.omit_terminal_clean and (
+            self.ordering is not Ordering.SELF_FORCING
+            or self.step_replicas != 1
+            or self.layer_groups != 1
+            or self.chunk_base != 0
+            or self.same_step_session
+        ):
+            raise ValueError("Terminal clean omission requires a single-rank, closed, fresh Self-Forcing request")
         d = self.num_denoise_steps
         d_plus_1 = d + 1
         if self.step_replicas not in (1, d, d_plus_1):
@@ -296,7 +306,11 @@ def _s1_jobs(schedule: CellSchedule) -> list[tuple[int, int]]:
     steps = schedule.num_denoise_steps if schedule.ordering is Ordering.SAME_STEP else schedule.num_schedule_steps
     chunks = schedule.chunks
     if schedule.ordering is Ordering.SELF_FORCING:
-        return [(chunk, step) for chunk in range(chunks) for step in range(steps)]
+        jobs = [(chunk, step) for chunk in range(chunks) for step in range(steps)]
+        if schedule.omit_terminal_clean:
+            assert jobs[-1] == (chunks - 1, schedule.num_denoise_steps)
+            jobs.pop()
+        return jobs
     if _is_diagonal(schedule.ordering):
         world = schedule.layer_groups
         return [

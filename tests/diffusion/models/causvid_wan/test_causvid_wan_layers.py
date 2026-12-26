@@ -37,6 +37,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def _bare_pipeline(*, step_replicas: int = 1, history: int = 1, layer_groups: int = 1) -> CausVidWanPipeline:
     """``__new__`` stub with the fields ``_plan_for`` reads."""
     pipeline = CausVidWanPipeline.__new__(CausVidWanPipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline.step_replicas = step_replicas
     pipeline.layer_groups = layer_groups
     pipeline.max_history_chunks = history
@@ -463,7 +464,6 @@ def test_cell_schedule_s1_steps_independent_of_history():
 @pytest.mark.parametrize("shape", [(1, 16, 1, 4, 8), (1, 16, 1, 8, 16)])
 def test_pipeline_rejects_token_count_change_before_admission(shape):
     pipeline = _bare_pipeline()
-    torch.nn.Module.__init__(pipeline)
     transformer = StageWanTransformer.__new__(StageWanTransformer)
     torch.nn.Module.__init__(transformer)
     transformer.patch_size = (1, 2, 2)
@@ -540,7 +540,7 @@ def test_latent_adapter_g_gt1_packs_hidden_and_advances_on_last_only():
 
 
 def test_pipeline_forward_passes_members_map_once(monkeypatch):
-    pipeline = CausVidWanPipeline.__new__(CausVidWanPipeline)
+    pipeline = _bare_pipeline()
     pipeline._chunk_ctx = SimpleNamespace()
     calls: list[dict] = []
     tags: dict[str, int] = {}
@@ -581,7 +581,7 @@ def test_pipeline_forward_passes_members_map_once(monkeypatch):
 
 @pytest.mark.parametrize("failure_stage", ["admit", "compute", "output"])
 def test_pipeline_forward_cancels_stream_jobs_on_failure(monkeypatch, failure_stage):
-    pipeline = CausVidWanPipeline.__new__(CausVidWanPipeline)
+    pipeline = _bare_pipeline()
     pipeline._chunk_ctx = SimpleNamespace()
     cancelled: list[str] = []
 
@@ -613,7 +613,7 @@ def test_conditioning_cache_reuses_blocks_and_invalidates_member_order(monkeypat
     """Exercise real StageWanTransformer caching, not the WanCell test double."""
     tf = StageWanTransformer.__new__(StageWanTransformer)
     torch.nn.Module.__init__(tf)
-    calls = []
+    calls: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     condition = partial(_recording_condition, calls)
 
@@ -684,8 +684,10 @@ def test_noisy_lifecycle_agrees_with_the_shared_binding_for_reset_and_close():
     """Reset/close ticks must also reach the model layer unchanged."""
     from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 
-    for tick_kwargs in ({"reset": True}, {"close_session": True}):
-        req = _tick_request(session_id="s", chunk_index=5, **tick_kwargs)
+    for req in (
+        _tick_request(session_id="s", chunk_index=5, reset=True),
+        _tick_request(session_id="s", chunk_index=5, close_session=True),
+    ):
         kv_id, persist, reset, close = CausVidWanPipeline._noisy_request_lifecycle(req)
         binding = kv_request_binding(req)
 
