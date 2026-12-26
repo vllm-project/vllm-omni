@@ -43,7 +43,7 @@ decode 9 frames in the opening chunk and 12 in each subsequent chunk.
 
 The default `model_config={"abot_vae": "wan"}` uses the complete Wan2.2
 decoder. Select `"taew2_2"` explicitly to use `taew2_2.pth` in the checkpoint
-directory. Both retain the original Wan image encoder and the same normalized
+directory. The optional Iris FantasyDecoder is described below. All three backends retain the original Wan image encoder and the same normalized
 48-channel, 16x spatial, 4x temporal latent contract. The tiny decoder is an
 approximation, not a quality-equivalent replacement or a quantized Wan VAE.
 
@@ -74,12 +74,83 @@ Actions must all be known at request start. For mid-rollout control, send
 camera updates over `WS /v1/realtime/video` instead (below); a request uses
 one or the other.
 
-Both decoders own their temporal feature cache per session, following the
+All three decoders own their temporal feature cache per session, following the
 shared AR-Diffusion streaming decoder contract used by LingBot-World. Reset,
 close, and fail-closed cleanup release that cache along with the session's KV.
 The full decoder's persistent feature budget is separate from paged attention
 KV; admission reserves both. Temporary decoder activations and model weights
 are not included in the per-session persistent-state figure.
+
+## Iris FantasyDecoder
+
+The built-in `fantasydecoder` backend accepts the same normalized Wan2.2
+latents as the DiT produces. The Wan encoder still handles the input image.
+Put the released weights at `FantasyDecoder/model.pt` inside either the
+`ABot-World-0-5B-LF` or `ABot-World-0-5-5B-Iris` checkpoint directory and pass
+`--model-config '{"abot_vae":"fantasydecoder"}'` to use the built-in decoder
+without importing the external `abot_world` package.
+
+From the Omni source root, install the local package in the project's CUDA
+environment and download the released FantasyDecoder and Wan checkpoints.
+
+```bash
+uv pip install -e .
+export IRIS=/path/to/iris-decoder-weights
+hf download acvlab/ABot-World-0-5-5B-Iris FantasyDecoder/model.pt Wan2.2_VAE.pth \
+  --revision d2a58150d2362d36bbbe30093a6120e688707280 --local-dir "$IRIS"
+```
+
+### Replay saved latents
+
+Save one clip's normalized latent stream as a floating-point PyTorch tensor of
+shape `[1,48,T,H,W]` in `iris-latents.pt`. Concatenate the generator outputs in
+time order and include the opening image latent exactly once. The released
+checkpoint uses groups of three latents with noncausal attention within a
+group. By default, replay matches live Iris serving arrivals (`[4, 3, ...]` when
+`(T - 1) % 3 == 0`): for seven saved latents, arrivals of **4, 3** decode
+internally as groups **3, 1, 3**, yielding **13, 12** RGB frames. Pass
+`--aligned-groups` (or `--arrivals 3,3,1`) to replay checkpoint-aligned groups
+instead.
+
+```bash
+python -m benchmarks.diffusion.abot_fantasydecoder \
+  --latents iris-latents.pt --fantasy-checkpoint "$IRIS/FantasyDecoder/model.pt" \
+  --wan-checkpoint "$IRIS/Wan2.2_VAE.pth" --dtype bfloat16 --repeats 3 \
+  --output iris-decoder.json
+```
+
+Both decoders replay the same GPU-resident latents across the same arrival
+boundaries. Each pass starts a fresh cache. FantasyDecoder casts normalized
+latents to `--dtype` directly. The full Wan decoder retains the captured latent
+dtype while applying the Wan channel standard deviation and mean once, then
+casts to `--dtype`, matching `ABotWorldCausalPipeline._decode_realtime_chunk`.
+
+The JSON records input hashes, `latent_dtype`, `arrival_sizes`, internal
+`latent_groups`, per-arrival output frame counts and session cache bytes,
+FantasyDecoder's declared cache budget, and peak allocated and reserved device
+memory including resident weights and inputs. Warm decode FPS divides the RGB
+frame count by the median synchronized rollout time. Timing excludes warmup,
+model loading, host transfers, generation and video encoding. Per-frame MAE,
+maximum absolute error, MSE and PSNR use float RGB in [-1,1] and a PSNR peak
+of 2. Boundary entries compare the RGB change from the preceding frame to
+the first frame of each new arrival, using a peak of 4. Frame indices start at
+zero, and exact matches have PSNR `"inf"`. The Wan comparison measures decoder disagreement on this
+clip. Ground-truth reconstruction quality and end-to-end serving FPS require
+separate measurements.
+
+### Optional upstream comparison
+
+To capture latents with the Iris generator or add upstream pixels and timings
+to the replay, make the pinned ABot-World checkout available in that shell:
+
+```bash
+git clone https://github.com/amap-cvlab/ABot-World.git ../ABot-World
+git -C ../ABot-World checkout --detach d4a4f2d7ed1a67f914f35558d0f98ed2de39e21c
+export PYTHONPATH="$PWD:$PWD/../ABot-World${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Add `--upstream` to the replay command above to compare the native decoder
+against upstream cached `decode_to_pixel` with identical latent groups.
 
 ## Realtime serving
 
@@ -424,7 +495,7 @@ by the existing Buildkite `tests/diffusion -m 'core_model and cpu'` sweep.
 ## Current limitations
 
 - Only the `ABot-World-0-5B-LF` and `ABot-World-0-5-5B-Iris` causal student
-  checkpoints are supported; the Iris-BiT teacher and FantasyDecoder are not.
+  checkpoints are supported; the Iris-BiT teacher is not.
 - Mid-generation prompt, skill and text-action updates need an Iris
   checkpoint; ABot-World-0 takes camera keys only.
 - AR-Diffusion stages require one replica.
