@@ -36,6 +36,7 @@ from vllm_omni.platforms import current_omni_platform
 from .chunked_decode import decode_h3_chunks
 from .offline_quantization import OfflineComponentCheckpoint, load_offline_vae_weights
 from .ops import install_h3_vae_encoder_fusion, install_h3_vae_optimizations
+from .ops.vae import group_norm_silu
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
@@ -588,6 +589,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if encoder is not None and not self._encoder_fastpath:
             if not _encoder_fusion_enabled():
                 logger.info("MiniMax-H3 VAE encoder fusion disabled by %s", _VAE_ENCODER_FUSION_ENV)
+            elif device.type == "npu":
+                group_norm_silu.install_npu_group_norm_silu(self.remote.model, device=device)
             elif install_h3_vae_encoder_fusion(encoder, device=device):
                 logger.info("MiniMax-H3 VAE encoder fusion installed on %s", device)
             else:
@@ -1214,6 +1217,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 with (
                     _minimax_h3_keyframe_encode_context(parameter.device),
                     self._fast_encode_options(parameter.device),
+                    group_norm_silu.image_encode_context(),
                 ):
                     latent = self.model.encode_images(
                         image,
@@ -1398,7 +1402,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     frames = [prepared]
                 elif isinstance(frames, torch.Tensor):
                     frames = frames.cpu().numpy()
-                with self._fast_encode_options(parameter.device):
+                with self._fast_encode_options(parameter.device), group_norm_silu.video_encode_context():
                     latent = self.model.encode_videos(
                         frames,
                         use_fp16_latent=True,
