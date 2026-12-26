@@ -17,7 +17,7 @@ import torch
 from tests.helpers.distributed import configure_cpu_collective_worker, start_collective_workers
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import get_open_port
-from vllm_omni.diffusion.distributed.comm import RingComm, SeqAllToAll4D, SeqAllToAll5D
+from vllm_omni.diffusion.distributed.comm import RingComm, SeqAllToAll4D, SeqAllToAll5D, all_to_all_4D
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_distributed_env,
     get_sp_group,
@@ -701,3 +701,249 @@ def test_packed_qkv_layout_and_strategy_gpu(world_size: int) -> None:
         nprocs=world_size,
         device_kind="cuda",
     )
+
+
+def _make_reverse_all_to_all_inputs(
+    world_size: int,
+    batch_size: int,
+    shard_seqlen: int,
+    shard_heads: int,
+    head_size: int,
+    layout: Literal["contiguous", "offset", "strided", "transposed"],
+    dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    seqlen = world_size * shard_seqlen
+    shape = (batch_size, seqlen, shard_heads, head_size)
+    numel = batch_size * seqlen * shard_heads * head_size
+    inputs: list[torch.Tensor] = []
+    for rank in range(world_size):
+        values = (torch.arange(numel, dtype=torch.int32).reshape(shape) % 53 + rank * 64).to(dtype)
+        if layout == "contiguous":
+            inputs.append(values.contiguous())
+        elif layout == "offset":
+            padded = torch.empty((numel + 16,), dtype=dtype)
+            view = padded[7 : 7 + numel].reshape(shape)
+            view.copy_(values)
+            inputs.append(view)
+        elif layout == "strided":
+            strided_base = torch.empty((batch_size, seqlen * 2, shard_heads, head_size), dtype=dtype)
+            strided_view = strided_base[:, ::2]
+            strided_view.copy_(values)
+            inputs.append(strided_view)
+        else:
+            transposed_base = torch.empty((batch_size, shard_heads, seqlen, head_size), dtype=dtype)
+            transposed_view = transposed_base.transpose(1, 2)
+            transposed_view.copy_(values)
+            inputs.append(transposed_view)
+    return inputs
+
+
+def _reverse_all_to_all_reference(rank_inputs: list[torch.Tensor], rank: int) -> torch.Tensor:
+    world_size = len(rank_inputs)
+    shard_seqlen = rank_inputs[0].shape[1] // world_size
+    start = rank * shard_seqlen
+    end = start + shard_seqlen
+    return torch.cat([tensor[:, start:end] for tensor in rank_inputs], dim=2).contiguous()
+
+
+def _simulate_reverse_all_to_all(
+    rank_inputs: list[torch.Tensor],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    owned: bool,
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None], list[tuple[int, bool] | None]]:
+    world_size = len(rank_inputs)
+    captured_sends: list[torch.Tensor | None] = [None] * world_size
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: world_size)
+
+    for rank, tensor in enumerate(rank_inputs):
+
+        def _capture(output: torch.Tensor, send: torch.Tensor, group=None, _rank: int = rank) -> None:
+            assert send.is_contiguous()
+            captured_sends[_rank] = send.clone()
+            output.zero_()
+
+        monkeypatch.setattr(torch.distributed, "all_to_all_single", _capture)
+        if owned:
+            probe_dst = torch.empty(
+                (1, tensor.shape[1] // world_size, tensor.shape[2] * world_size, tensor.shape[3]),
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+            all_to_all_4D(tensor, 1, 2, group="sim", _output_destination=probe_dst)
+        else:
+            all_to_all_4D(tensor, 1, 2, group="sim")
+
+    outputs: list[torch.Tensor] = []
+    destinations: list[torch.Tensor | None] = []
+    send_meta: list[tuple[int, bool] | None] = [None] * world_size
+
+    for rank, tensor in enumerate(rank_inputs):
+
+        def _exchange(output: torch.Tensor, send: torch.Tensor, group=None, _rank: int = rank) -> None:
+            expected_send = captured_sends[_rank]
+            assert expected_send is not None
+            assert torch.equal(send, expected_send)
+            send_meta[_rank] = (send.data_ptr(), send.is_contiguous())
+            sends = [item for item in captured_sends if item is not None]
+            assert len(sends) == world_size
+            output.copy_(torch.stack([item[_rank] for item in sends], dim=0))
+
+        monkeypatch.setattr(torch.distributed, "all_to_all_single", _exchange)
+        if owned:
+            dst = torch.empty(
+                (1, tensor.shape[1] // world_size, tensor.shape[2] * world_size, tensor.shape[3]),
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+            destinations.append(dst)
+            outputs.append(all_to_all_4D(tensor, 1, 2, group="sim", _output_destination=dst))
+        else:
+            destinations.append(None)
+            outputs.append(all_to_all_4D(tensor, 1, 2, group="sim"))
+
+    return outputs, destinations, send_meta
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+@pytest.mark.parametrize("world_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("layout", ["contiguous", "offset", "strided", "transposed"])
+def test_reverse_all_to_all_4d_bit_exact_and_zero_precopy_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    batch_size: int,
+    layout: Literal["contiguous", "offset", "strided", "transposed"],
+) -> None:
+    rank_inputs = _make_reverse_all_to_all_inputs(
+        world_size=world_size,
+        batch_size=batch_size,
+        shard_seqlen=3,
+        shard_heads=2,
+        head_size=4,
+        layout=layout,
+        dtype=torch.bfloat16,
+    )
+    saved_inputs = [tensor.clone() for tensor in rank_inputs]
+    outputs, _, send_meta = _simulate_reverse_all_to_all(rank_inputs, monkeypatch, owned=False)
+
+    for rank, (output, rank_input, saved, meta) in enumerate(zip(outputs, rank_inputs, saved_inputs, send_meta)):
+        expected = _reverse_all_to_all_reference(saved_inputs, rank)
+        assert rank_input.is_contiguous() is (layout in ("contiguous", "offset"))
+        assert output.is_contiguous()
+        assert torch.equal(output, expected)
+        assert output.data_ptr() != rank_input.data_ptr()
+        assert output.untyped_storage().data_ptr() != rank_input.untyped_storage().data_ptr()
+        assert torch.equal(rank_input, saved)
+        output.add_(1)
+        assert not torch.equal(output, expected)
+        assert torch.equal(rank_input, saved)
+        if world_size == 1:
+            assert meta is None
+        else:
+            assert meta is not None
+            sent_ptr, sent_contiguous = meta
+            assert sent_contiguous
+            if batch_size == 1 and layout in ("contiguous", "offset"):
+                assert sent_ptr == rank_input.data_ptr()
+            elif batch_size == 1:
+                assert sent_ptr != rank_input.data_ptr()
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+@pytest.mark.parametrize("world_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("layout", ["contiguous", "offset", "strided", "transposed"])
+def test_owned_reverse_all_to_all_bit_exact_and_zero_precopy_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    layout: Literal["contiguous", "offset", "strided", "transposed"],
+) -> None:
+    rank_inputs = _make_reverse_all_to_all_inputs(
+        world_size=world_size,
+        batch_size=1,
+        shard_seqlen=3,
+        shard_heads=2,
+        head_size=4,
+        layout=layout,
+        dtype=torch.float32,
+    )
+    saved_inputs = [tensor.clone() for tensor in rank_inputs]
+    outputs, destinations, send_meta = _simulate_reverse_all_to_all(rank_inputs, monkeypatch, owned=True)
+
+    for rank, (output, dst, rank_input, saved, meta) in enumerate(
+        zip(outputs, destinations, rank_inputs, saved_inputs, send_meta)
+    ):
+        expected = _reverse_all_to_all_reference(saved_inputs, rank)
+        assert rank_input.is_contiguous() is (layout in ("contiguous", "offset"))
+        assert output is dst
+        assert output.is_contiguous()
+        assert torch.equal(output, expected)
+        assert output.data_ptr() != rank_input.data_ptr()
+        assert output.untyped_storage().data_ptr() != rank_input.untyped_storage().data_ptr()
+        assert torch.equal(rank_input, saved)
+        output.add_(1)
+        assert not torch.equal(output, expected)
+        assert torch.equal(rank_input, saved)
+        if world_size == 1:
+            assert meta is None
+        else:
+            assert meta is not None
+            sent_ptr, sent_contiguous = meta
+            assert sent_contiguous
+            if layout in ("contiguous", "offset"):
+                assert sent_ptr == rank_input.data_ptr()
+            else:
+                assert sent_ptr != rank_input.data_ptr()
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.cpu
+@pytest.mark.parametrize("layout", ["contiguous", "offset", "strided", "transposed"])
+@pytest.mark.parametrize("shard_shape", [(1, 1, 4), (3, 2, 4)])
+def test_reverse_all_to_all_4d_world_size_one_independent_storage_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    layout: Literal["contiguous", "offset", "strided", "transposed"],
+    shard_shape: tuple[int, int, int],
+) -> None:
+    shard_seqlen, shard_heads, head_size = shard_shape
+    x = _make_reverse_all_to_all_inputs(
+        world_size=1,
+        batch_size=1,
+        shard_seqlen=shard_seqlen,
+        shard_heads=shard_heads,
+        head_size=head_size,
+        layout=layout,
+        dtype=torch.bfloat16,
+    )[0]
+    original = x.clone()
+
+    def _fail_collective(*args, **kwargs) -> None:
+        raise AssertionError("all_to_all_single must not be called when world_size == 1")
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", _fail_collective)
+
+    out = all_to_all_4D(x, 1, 2, group="sim")
+    assert out.is_contiguous()
+    assert torch.equal(out, original)
+    assert out.data_ptr() != x.data_ptr()
+    assert out.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    out.add_(1)
+    assert not torch.equal(out, original)
+    assert torch.equal(x, original)
+
+    dst = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    owned_out = all_to_all_4D(x, 1, 2, group="sim", _output_destination=dst)
+    assert owned_out is dst
+    assert owned_out.is_contiguous()
+    assert torch.equal(owned_out, original)
+    assert owned_out.data_ptr() != x.data_ptr()
+    assert owned_out.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    owned_out.add_(1)
+    assert not torch.equal(owned_out, original)
+    assert torch.equal(x, original)

@@ -310,14 +310,7 @@ def reverse_exchange_oracle(destination_rank):
         torch.arange(8 * tokens * heads * width, dtype=torch.int32).reshape(1, 8 * tokens, heads, width) + rank * 10000
         for rank in range(8)
     ]
-    sends = [
-        source.reshape(1, 8, tokens, heads, width)
-        .transpose(0, 3)
-        .transpose(0, 1)
-        .contiguous()
-        .reshape(8, heads, tokens, 1, width)
-        for source in sources
-    ]
+    sends = [source.contiguous().reshape(8, tokens, heads, width) for source in sources]
 
     class Dist:
         def __init__(self):
