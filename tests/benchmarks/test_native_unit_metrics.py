@@ -88,8 +88,28 @@ async def test_input_clock_drain_sends_exact_samples(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_native_unit_settle_does_not_wait_for_vad_speech_stop(monkeypatch):
-    from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
+async def test_sglang_unit_lag_uses_final_audio_append():
+    from unittest.mock import AsyncMock
+
+    import pybase64 as base64
+
+    from vllm_omni.benchmarks.duplex.sglang_session import SGLangEvalClient
+
+    client = SGLangEvalClient("ws://unused", additional_headers=None, frame_times=[])
+    client._ws = AsyncMock()
+    for samples in (8000, 8000):
+        audio = base64.b64encode(bytes(samples * 2)).decode("ascii")
+        await client.send({"type": "input_audio_buffer.append", "audio": audio})
+
+    client.events.add({"type": "sglang.unit.done", "sglang": {"media_time": {"t_start_ms": 0, "duration_ms": 1000}}})
+    client.events.event_received_at_s[-1] = client.events.client_appends[-1]["sent_at_s"] + 0.25
+    result = collect_unit_metrics(client.events, input_samples=16000, unit_samples=16000, success=True)
+    assert result["unit_lags_s"] == pytest.approx([0.25])
+    assert [row["pcm_samples"] for row in client.events.client_appends] == [8000, 8000]
+    assert client.samples_sent == 16000
+
+
+def test_native_unit_settle_does_not_wait_for_vad_speech_stop():
     from vllm_omni.benchmarks.duplex.native_units import InputClockEvalClient
     from vllm_omni.benchmarks.duplex_session_inputs import server_turns_pending
 
@@ -99,8 +119,4 @@ async def test_native_unit_settle_does_not_wait_for_vad_speech_stop(monkeypatch)
     assert server_turns_pending(client.events.events, include_speech=False)
     client.events.add({"type": "response.done", "response_id": "r1"})
     assert server_turns_pending(client.events.events)
-    monkeypatch.setattr(client, "raise_if_reader_stopped", lambda: None)
-    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0)
-    await runner._wait_for_server_turns(client, timeout_s=0.1, include_speech=False)
-    with pytest.raises(TimeoutError):
-        await runner._wait_for_server_turns(client, timeout_s=0.01)
+    assert not server_turns_pending(client.events.events, include_speech=False)

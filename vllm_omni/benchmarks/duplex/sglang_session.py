@@ -109,9 +109,7 @@ class SGLangEvalClient(RealtimeDuplexClient):
             }
         )
         self.sequence += 1
-        # The shared streamer already encoded the PCM. Count its bytes without decoding it a second time.
-        pcm_bytes = len(audio) // 4 * 3 - (len(audio) - len(audio.rstrip("=")))
-        self.samples_sent += pcm_bytes // PCM16_BYTES_PER_SAMPLE
+        self.samples_sent += self.events.client_appends[-1]["pcm_samples"]
 
     async def finish_input(self, *, timeout_s):
         event_id = uuid4().hex

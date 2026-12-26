@@ -212,9 +212,14 @@ class RealtimeDuplexClient:
         if event.get("type") != "input_audio_buffer.append":
             return
         event_id = event.get("event_id")
+        sent_at_s = time.monotonic()
+        # Count PCM16 samples without decoding the streamer's base64 payload again.
+        audio = event.get("audio", "")
+        pcm_bytes = len(audio) // 4 * 3 - (len(audio) - len(audio.rstrip("="))) if isinstance(audio, str) else 0
         self.events.note_client_append(
             {
-                "sent_at_s": time.monotonic(),
+                "sent_at_s": sent_at_s,
+                "pcm_samples": pcm_bytes // PCM16_BYTES_PER_SAMPLE,
                 "event_id": event_id if isinstance(event_id, str) else "",
             }
         )
