@@ -340,7 +340,9 @@ the codec vocabulary mask for both sampling and prompt logprobs.
 
 The PDL predictor requires NVIDIA Hopper or newer. A predictor with capacity
 above 64 retains the cuBLAS weights and selects that path for batches above
-64. These optimizations do not change reference/speaker encoder precision or
+64. On GPUs where a bucket's config exceeds the per-block shared-memory limit
+(for example sm120, 101,376 B), the predictor keeps only the buckets that
+launch and uses the cuBLAS path above the last kept bucket. These optimizations do not change reference/speaker encoder precision or
 the default attention backend. Reference encoding uses the main BF16 path;
 backend-specific throughput measurements should use explicit overrides.
 
