@@ -495,3 +495,88 @@ def test_ascend_capture_failure_is_not_retried_as_ordinary_audio(mocker):
     )
     with pytest.raises(NPUGraphCaptureError):
         runtime._stage_audio_embeddings_batch([request])
+
+
+@pytest.mark.cpu
+def test_stage0_paged_whisper_wraps_all_sessions(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperHistory
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    thinker = _thinker()
+    pool = PagedWhisperHistory(thinker.apm)
+    graph = SimpleNamespace(history=pool, run=lambda hidden, lengths, batch: hidden)
+
+    def encode(chunks):
+        return streaming_audio_encoder.encode_streaming_audio_batch(
+            thinker.apm,
+            thinker.audio_projection_layer,
+            thinker.audio_avg_pooler,
+            chunks,
+            pool_step=POOL,
+            paged_graph=graph,
+        )
+
+    runtime._batched_audio_encoder_fn = encode
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=None)
+    states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(16)]
+    feature = {"audio_features": torch.zeros(1, N_MELS, 22), "audio_feature_lens": torch.tensor([22])}
+
+    def steps(state, audio, *, seq):
+        output = yield _MiniCPMO45AudioEncodeRequest(feature, state)
+        return {"success": output is not None}
+
+    runtime._stage_prefill_steps = steps
+    for state in states:
+        cache = pool.new_session()
+        cache.length = pool.max_positions - 10
+        state.audio_past_key_values = cache
+    runtime.stage_prefill_batch([(state, None, {"seq": 1}) for state in states])
+    single.assert_not_called()
+    assert all(state.staged_prefill[1]["success"] for state in states)
+    assert runtime._batched_audio_encoder_fn is encode
+    active = [state.audio_past_key_values for state in states]
+    assert len({cache.slot for cache in active}) == 16
+    assert all(cache.length == 10 for cache in active)
+    assert len(pool._live) == 16
+
+
+@pytest.mark.cpu
+def test_finished_request_releases_paged_history_and_ingress():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import IngressFbankPrefetch
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperHistory
+
+    pool = PagedWhisperHistory(_thinker().apm, slots=1)
+    old = pool.new_session()
+    runtime = stage0_vision_runtime()
+    runtime.sessions = {"s": _MiniCPMO45Stage0SessionState(session_id="s", audio_past_key_values=old)}
+    runtime._ingress = IngressFbankPrefetch()
+    runtime._ingress.snapshots.update({"s": object(), "other": object()})
+    model = SimpleNamespace(
+        model=None, _minicpmo45_duplex_request_sessions={"r": "s"}, _minicpmo45_duplex_data_plane_helper=runtime
+    )
+    MiniCPMO45OmniForConditionalGeneration.on_requests_finished(model, ["r"])
+    assert list(runtime._ingress.snapshots) == ["other"]
+    replacement = pool.new_session()
+    assert replacement.slot == old.slot
+    with pytest.raises(ValueError, match="stale"):
+        old.to_legacy_cache()
+
+
+@pytest.mark.cpu
+def test_paged_pool_pressure_only_falls_back_for_affected_group(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperPoolFullError
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    batch = runtime._batched_audio_encoder_fn = mocker.Mock(
+        side_effect=[PagedWhisperPoolFullError(), ([torch.tensor(3)], [object()])]
+    )
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=torch.tensor(1))
+    feature = {"audio_features": torch.zeros(1, N_MELS, 22), "audio_feature_lens": torch.tensor([22])}
+    requests = [
+        _MiniCPMO45AudioEncodeRequest(feature, _MiniCPMO45Stage0SessionState(session_id=str(i))) for i in range(3)
+    ]
+    assert runtime._stage_audio_embeddings_batch(requests) == [1, 1, 3]
+    assert single.call_count == 2
+    assert runtime._batched_audio_encoder_fn is batch

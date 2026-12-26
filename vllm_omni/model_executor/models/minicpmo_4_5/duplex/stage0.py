@@ -1974,6 +1974,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> list[torch.Tensor | None]:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
+        from ..minicpmo_whisper_paged import PagedWhisperPoolFullError, PagedWhisperSession
+
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
         batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
@@ -2014,12 +2016,18 @@ class MiniCPMO45Stage0DuplexRuntime:
                 except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
                     if not native_cache or isinstance(exc, NPUGraphCaptureError):
                         raise
-                    self._batched_audio_encoder_fn = encoder = None
+                    if not isinstance(exc, PagedWhisperPoolFullError):
+                        self._batched_audio_encoder_fn = encoder = None
                     logger.warning("MiniCPM-o paged Whisper batch failed; encoding per session", exc_info=True)
                 else:
                     for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
                         assert request.state is not None
+                        # Keep the old pages for retry until the replacement has committed.
+                        # The batch still holds every chunk while later pairs wrap.
+                        previous = request.state.audio_past_key_values
                         request.state.audio_past_key_values = cache
+                        if isinstance(previous, PagedWhisperSession) and previous is not cache:
+                            previous.pool.release(previous)
                         results[index] = embed
                     continue
             for index, request, _ in group:

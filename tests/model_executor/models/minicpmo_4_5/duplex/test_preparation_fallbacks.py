@@ -376,3 +376,17 @@ def test_bf16_reload_retires_vision_and_whisper_graphs():
     finalize(model)
     assert MiniCPMO45Stage0DuplexRuntime._batched_audio_encoder(helper) is None
     assert thinker._fixed_grid_runner is vision._encoder_graph is vision._grouped_vision_weights is None
+
+
+def test_w8a8_warns_when_placement_is_ineligible(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
+
+    warn = mocker.patch.object(omni.logger, "warning_once")
+    config = SimpleNamespace(additional_config={"enable_prefill_w8a8": False})
+    model = SimpleNamespace(_colocated_npu_duplex=False, vllm_config=config, model_stage="llm")
+    omni.MiniCPMO45OmniForConditionalGeneration.process_weights_after_loading(model)
+    warn.assert_not_called()
+    config.additional_config["enable_prefill_w8a8"] = True
+    omni.MiniCPMO45OmniForConditionalGeneration.process_weights_after_loading(model)
+    warn.assert_called_once()
+    assert "enable_prefill_w8a8" in warn.call_args.args[0]

@@ -1447,7 +1447,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 if session_key is not None:
                     finished_sessions.add(session_key)
                     if isinstance(sessions, dict):
-                        sessions.pop(session_key, None)
+                        state = sessions.pop(session_key, None)
+                        cache = getattr(state, "audio_past_key_values", None)
+                        if cache is not None:
+                            from .minicpmo_whisper_paged import PagedWhisperSession
+
+                            if isinstance(cache, PagedWhisperSession):
+                                cache.pool.release(cache)
+                    if (ingress := getattr(helper, "_ingress", None)) is not None:
+                        ingress.release(session_key)
                 if forget_handed is not None and (stage0_session := duplex_stage0_session_id(request_id)) is not None:
                     forget_handed(stage0_session, request_id)
         producer = getattr(self, "_action_capture_producer", None)
@@ -2608,6 +2616,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     def process_weights_after_loading(self) -> None:
         if not self._colocated_npu_duplex:
+            if (
+                self.model_stage == "llm"
+                and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
+            ):
+                logger.warning_once("Ignoring enable_prefill_w8a8 because colocated NPU duplex is inactive.")
             return
         if getattr(self, "_duplex_weights_loaded", False):
             if self.thinker.vpm is not None:

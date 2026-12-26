@@ -427,6 +427,7 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             graph = graphs[capacity] = TalkerFusedGraph(runner, talker, live, capacity=capacity)
         except ValueError:
             runner._talker_fused_disabled = True
+            graphs.clear()
             logger.exception("[talker-fused-decode] graph setup declined")
             return baseline()
     if graph.qualified is False and not native:
@@ -456,6 +457,7 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             shadow_kv = [cache.index_select(0, slots) for cache in graph.kv]
     except (RuntimeError, TypeError, AttributeError):
         runner._talker_fused_disabled = True
+        graphs.clear()
         logger.exception("[talker-fused-decode] capture or replay failed")
         if saved is not None:
             graph.restore_kv(saved)

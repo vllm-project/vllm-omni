@@ -33,6 +33,8 @@ class PagedWhisperSession(StreamingAudioKVCache):
     def to_legacy_cache(self):
         """Copy only committed positions before the pool can reuse this slot."""
         pool = self.pool
+        if pool._live.get(self.slot) is not self:
+            raise ValueError("stale paged Whisper slot")
         pool.bind_stream()
         dense = StreamingAudioKVCache(self.num_layers, self.embed_dim, self.num_heads, self.max_positions)
         if self.length:

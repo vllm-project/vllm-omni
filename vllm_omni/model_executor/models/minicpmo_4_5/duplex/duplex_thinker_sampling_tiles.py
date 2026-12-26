@@ -57,7 +57,7 @@ def count_cutoff_ties(logits, cutoff):
     rows, vocab = logits.shape
     tiles = triton.cdiv(vocab, TILE)
     counts = torch.empty((rows, tiles), device=logits.device, dtype=torch.int32)
-    _count_cutoff_ties[(rows, tiles)](logits, cutoff.contiguous(), counts, vocab, tiles, TILE)
+    _count_cutoff_ties[(rows, tiles)](logits.contiguous(), cutoff.contiguous(), counts, vocab, tiles, TILE)
     return counts.sum(dim=-1, keepdim=True), counts
 
 
@@ -66,12 +66,12 @@ def select_cutoff_tie(logits, cutoff, counts, ordinals, selected_slot, fallback_
     tiles = counts.shape[1]
     out = torch.empty((rows,), device=logits.device, dtype=torch.long)
     _select_cutoff_tie[(rows,)](
-        logits,
+        logits.contiguous(),
         cutoff.contiguous(),
-        counts,
-        ordinals,
-        selected_slot,
-        fallback_token,
+        counts.contiguous(),
+        ordinals.contiguous(),
+        selected_slot.contiguous(),
+        fallback_token.contiguous(),
         out,
         vocab,
         tiles,
@@ -113,6 +113,7 @@ def _stable_order_candidates(
 
 
 def stable_order_candidates(values, indices):
+    values, indices = values.contiguous(), indices.contiguous()
     rows, top_k = values.shape
     sorted_values = torch.empty_like(values)
     sorted_indices = torch.empty_like(indices)

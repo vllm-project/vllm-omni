@@ -622,3 +622,26 @@ def test_prefill_reload_keeps_graph_addresses_and_original_forward(monkeypatch):
     assert layer._minicpmo_w8a8_gate_up is packed and layer._minicpmo_w8a8_weight_scale is scale
     torch.testing.assert_close(packed, layer.weight)
     torch.testing.assert_close(scale, layer.weight.sum(1))
+
+
+@pytest.mark.parametrize("setup_failure", [True, False])
+def test_disabled_fused_decode_releases_cached_graphs(monkeypatch, setup_failure):
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        model=object(),
+        _talker_fused_graphs={256: object()},
+        _run_kstep_frames=Mock(return_value="reference"),
+    )
+    live = SimpleNamespace(info={"native_duplex": True}, metadata={"layer": object()})
+    monkeypatch.setattr(talker_fused_decode, "prepare_step", lambda *args: live)
+    graph = Mock(layer_names=("layer",), native_failed=False, native_checks=0)
+    graph.run.side_effect = RuntimeError("capture failed")
+    factory = Mock(return_value=graph, side_effect=ValueError("setup failed") if setup_failure else None)
+    monkeypatch.setattr(talker_fused_decode, "TalkerFusedGraph", factory)
+    batch = SimpleNamespace(seq_lens_np=np.array([64]))
+    assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
+    assert runner._talker_fused_disabled
+    assert not runner._talker_fused_graphs
+    if not setup_failure:
+        graph.restore_kv.assert_called_once_with(graph.snapshot_kv.return_value)

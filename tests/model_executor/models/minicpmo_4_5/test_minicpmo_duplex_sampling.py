@@ -355,3 +355,41 @@ def test_duplex_sampling_skips_kernel_import_without_triton(monkeypatch, mocker)
     )
     MiniCPMO45OmniForConditionalGeneration._capture_duplex_thinker_sampling_graph(model)
     assert "_duplex_thinker_sampling_graph" not in vars(model)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_tiled_cutoff_parity(dtype):
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON:
+        pytest.skip("Triton unavailable")
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_thinker_sampling_tiles import (
+        count_cutoff_ties,
+        select_cutoff_tie,
+        stable_order_candidates,
+    )
+
+    # Include a partial third tile, ties across tile boundaries and a NaN above the cutoff.
+    logits = torch.zeros(3, 2051, dtype=dtype, device=DEVICE_TYPE)
+    logits[0, :3] = 1
+    logits[2, 0] = float("nan")
+    logits = logits.repeat_interleave(2, dim=1)[:, ::2]
+    values, indices = logits.topk(20)
+    values = values.repeat_interleave(2, dim=1)[:, ::2]
+    indices = indices.repeat_interleave(2, dim=1)[:, ::2]
+    cutoff = values[:, -1:]
+    perm = indices.argsort(dim=-1)
+    masked = values.masked_fill(values <= cutoff, -torch.inf)
+    expected, order = masked.gather(1, perm).sort(dim=-1, descending=True, stable=True)
+    actual, ids = stable_order_candidates(values, indices)
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+    assert torch.equal(ids, indices.gather(1, perm).gather(1, order))
+    count, tiles = count_cutoff_ties(logits, cutoff)
+    tied = logits == cutoff
+    assert torch.equal(count, tied.sum(1, keepdim=True))
+    params = torch.tensor([[1023, 19, 7], [2050, 19, 8], [0, 2, 9]], device=DEVICE_TYPE)
+    ordinal, slot, fallback = params.unbind(1)
+    token = select_cutoff_tie(logits, cutoff, tiles, ordinal, slot, fallback, 19)
+    ref = (tied & (tied.cumsum(1) == ordinal[:, None] + 1)).int().argmax(1)
+    assert torch.equal(token, torch.where(slot == 19, ref, fallback))
