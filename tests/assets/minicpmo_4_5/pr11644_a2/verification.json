@@ -1,0 +1,110 @@
+{
+  "candidate": "f7afa3edafc086833191f91f287f76a124ce18d2",
+  "hardware": {
+    "server": "Huawei Atlas 800T A2",
+    "device": "Ascend 910B3",
+    "memory_gib": 64,
+    "driver": "25.5.1"
+  },
+  "software": {
+    "cann": "9.3.0",
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "vllm_ascend": "19c063b5471f90e158e163d27c2e0cc54af1700e",
+    "acl_wrapper": "95e7e63a2f263febbad585421fc99c5f0003ebad"
+  },
+  "model": "MiniCPM-o 4.5",
+  "checkpoint_config_revision": "fb09628e98b1f55d8d5b863e0eccfcdd11bff499",
+  "input": "Say hello and introduce yourself in one sentence.",
+  "settings": {
+    "temperature": 0,
+    "max_tokens": 64,
+    "modalities": [
+      "text",
+      "audio"
+    ],
+    "session_mode": "turn",
+    "stage1_kstep": false,
+    "devices": 1
+  },
+  "responses": [
+    {
+      "id": "chatcmpl-bb2ea150ef5f985f",
+      "text": "Hello, I am a large-scale language model developed to assist with various tasks and answer questions.",
+      "finish_reason": "stop",
+      "audio_metadata": {
+        "format": "wav",
+        "sample_rate_hz": 24000,
+        "frame_count": 142080,
+        "channels": 1
+      },
+      "audio_file": "output0.wav",
+      "audio_sha256": "472d51300e2342232a6430fa0f2ee79b2bda4e2be8546f7f36f158f38cdf90c4"
+    },
+    {
+      "id": "chatcmpl-afa60b52dc2cdcd7",
+      "text": "Hello, I am a large-scale language model developed to assist with various tasks and answer questions.",
+      "finish_reason": "stop",
+      "audio_metadata": {
+        "format": "wav",
+        "sample_rate_hz": 24000,
+        "frame_count": 142080,
+        "channels": 1
+      },
+      "audio_file": "output1.wav",
+      "audio_sha256": "7651cf6d04b2e48aaa3ed62c5a2dc3cf03faf0254d0776fe1cc2d8a491ba0e60"
+    }
+  ],
+  "stage_terminal_trace": [
+    "CODEX_STAGE_FINISH chatcmpl-bb2ea150ef5f985f-b7d900e3 0",
+    "CODEX_STAGE_FINISH chatcmpl-bb2ea150ef5f985f-b7d900e3 1",
+    "CODEX_STAGE_FINISH chatcmpl-bb2ea150ef5f985f-b7d900e3 2",
+    "CODEX_STAGE_FINISH chatcmpl-afa60b52dc2cdcd7-8a60dfc7 0",
+    "CODEX_STAGE_FINISH chatcmpl-afa60b52dc2cdcd7-8a60dfc7 1",
+    "CODEX_STAGE_FINISH chatcmpl-afa60b52dc2cdcd7-8a60dfc7 2"
+  ],
+  "real_npu_probe": [
+    "DEVICE Ascend910B3 SOC Ascend910B3 CAPACITY None",
+    "CAPTURE_OK python_calls 1 capture_output [0.0, 0.0, 0.0, 0.0]",
+    "FIRST_REPLAY [1.0, 2.0, 3.0, 4.0]",
+    "REPLAY_OK python_calls 1 output [9.0, 9.0, 9.0, 9.0]",
+    "TALKER_KSTEP_EAGER_OK python_calls 2 entries 0",
+    "ALL_PASS"
+  ],
+  "limits": [
+    "Stage 1 K-step was disabled for model serving.",
+    "Non-static stock ACL capture/replay was verified with a separate constructed real-NPU probe.",
+    "No quality or performance equivalence is claimed."
+  ],
+  "reproduction_manifest": "https://github.com/YujianGuo/vllm-omni/blob/220197f907b931d43886175e98c3fd2ee7e7668b/artifacts/pr11644-a2-20261215/README.md",
+  "request": {
+    "model": "/data/models/MiniCPM-o-4_5",
+    "modalities": [
+      "text",
+      "audio"
+    ],
+    "chat_template_kwargs": {
+      "use_tts_template": true
+    },
+    "temperature": 0,
+    "max_tokens": 64,
+    "seed": "not specified; server default",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Say hello and introduce yourself in one sentence."
+          }
+        ]
+      }
+    ]
+  },
+  "deployment": {
+    "config_yaml": "base_config: /src/vllm_omni/deploy/minicpmo_4_5.yaml\nplatforms:\n  npu:\n    stages:\n    - devices: '0'\n      gpu_memory_utilization: 0.62\n      max_model_len: 16384\n      max_num_seqs: 2\n      stage_id: 0\n    - devices: '0'\n      gpu_memory_utilization: 0.22\n      max_num_seqs: 2\n      speculative_config: null\n      stage_id: 1\n    - devices: '0'\n      gpu_memory_utilization: 0.14\n      max_num_seqs: 2\n      stage_id: 2\nsession_mode: turn",
+    "launch": "PYTHONPATH=/tmp/omni-test-site:/src:$PYTHONPATH HF_HUB_OFFLINE=1 VLLM_BATCH_INVARIANT=1 python -m vllm_omni.entrypoints.cli.main serve /data/models/MiniCPM-o-4_5 --omni --init-timeout 1800 --stage-init-timeout 900 --deploy-config /tmp/turn.yaml --trust-remote-code --host 127.0.0.1 --port 18080",
+    "note": "Logging-only orchestrator instrumentation for the stage trace; see reproduction_manifest."
+  }
+}
