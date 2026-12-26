@@ -8,7 +8,7 @@ import importlib
 import json
 import logging
 import warnings
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -4192,15 +4192,21 @@ class TestPlatformOverrides:
         config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
         assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
 
-    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
+    @pytest.mark.parametrize("stage_id", [0, 1])
+    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self, stage_id):
         miso = resolve_pipeline_config("miso_tts")
+        stages = list(miso.stages)
+        stages[stage_id] = replace(stages[stage_id], supports_native_mrv2_data_plane=False)
+        unsupported = replace(miso, stages=tuple(stages))
         non_streaming = DeployConfig(async_chunk=False)
-        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
-            merge_pipeline_deploy(miso, non_streaming)
-        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
-            VllmOmniConfig.from_pipeline_config(miso, user_deploy_config=non_streaming)
+        error = f"stage {stage_id} .*non-streaming worker connector transport requires"
+        with pytest.raises(ValueError, match=error):
+            merge_pipeline_deploy(unsupported, non_streaming)
+        with pytest.raises(ValueError, match=error):
+            VllmOmniConfig.from_pipeline_config(unsupported, user_deploy_config=non_streaming)
 
-        # Single-stage pipelines without downstream consumers remain valid without native data plane.
+    def test_single_stage_without_native_data_plane_is_allowed(self):
+        non_streaming = DeployConfig(async_chunk=False)
         thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
         stages = merge_pipeline_deploy(thinker_only, non_streaming)
         assert len(stages) == 1
