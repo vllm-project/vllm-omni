@@ -206,6 +206,13 @@ VLLM_OMNI_TARGET_DEVICE=npu pip install -e . --no-build-isolation \
 - FP16 compute: 752 TFLOPS per card (376 TFLOPS per die)
 - Number of dies: 1, 2, 4 or 8 (a card has 2 dies; 8 dies = 4 cards)
 - Interconnect: HCCL over the node fabric
+- Host memory: with any offload profile the runner loads the pipeline with
+  the host as the load device, so the text encoder (about 51.5 GB in BF16 in
+  total across its TP ranks on one host) is filled in host memory before it
+  moves to the NPUs, even when it stays resident (issue #12213). Plan host
+  memory above that, plus the pinned host copies of the offloaded DiT blocks.
+  On v0.34.0 in a 32 GiB container, the 2-die profile (text encoder TP2
+  resident, DiT offloaded) was killed while loading the text encoder.
 
 ### Atlas 800I A2
 
