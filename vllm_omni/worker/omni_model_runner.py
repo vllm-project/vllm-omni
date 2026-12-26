@@ -1067,6 +1067,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Encoder-decoder models: disable compilation when encoder inputs
         # are scheduled (dynamic cross-attention cache updates).
         skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+        decode_guard = getattr(self.model_state, "can_replay_decode", None)
+        if decode_guard is not None and not dummy_run and not getattr(self, "_exclude_full_graph", True):
+            skip_compiled = (
+                skip_compiled or uniform_tok_count != 1 or not decode_guard(batch_req_state, self.req_states)
+            )
         batch_desc, dp_sync = self._dispatch_batch_descriptor(
             num_reqs=num_reqs,
             num_toks=num_toks,
@@ -1252,6 +1257,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         draft_aux_hidden_states = None
         # --- Model forward ---
         if batch_desc.cg_mode == CUDAGraphMode.FULL and kstep_frames <= 1:
+            if not dummy_run and (stage_feedback := getattr(self.model_state, "stage_decode_feedback", None)):
+                stage_feedback(input_batch)
             # FULL graph replay.  Preprocess already wrote to the static
             # inputs_embeds buffer above.
             assert self.cudagraph_manager is not None
