@@ -870,13 +870,14 @@ With no measurable replies the percentiles are `null`.
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
-`duplex_response_ttfp_ms` and `duplex_client_ttfp_ms` start at the last append before the first output or
-`response.created`, and so do the standard `audio TTFP` rows, which pool the server key per session or per response
-(`--duplex-metric-aggregation response`), and an `audio_ttfp` goodput objective, which uses its per-session mean.
-When the first audio comes more than one input period after the append that made the model speak, the appends that
-arrive in between move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units
-reads 0.3 s). That happens when the server falls behind, and also at low load when the speaking step yields too few
-codec frames for audio and the next unit's step emits the first piece.
+`duplex_response_ttfp_ms` starts at the last append the server accepted before the reply's first output; for
+MiniCPM-o 4.5 the start stops moving at the turn's first Thinker text. The standard `audio TTFP` rows pool that key per
+session or per response (`--duplex-metric-aggregation response`), and an `audio_ttfp` goodput objective uses its
+per-session mean. `duplex_client_ttfp_ms` starts at the last append sent before `response.created`.
+An append that arrives after the one that made the model speak can move these starts forward, and the reply then reads
+short by whole input periods (a 2.3 s reply on 1 s units reads 0.3 s). The MiniCPM-o server key does that when appends
+queue before stage 0. The client key also does it at low load, when the speaking step yields too few codec frames for
+audio and the next unit's step emits the first piece.
 `duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the first one in the
 response's model turn whose stage-0 output carried speech to the next stage. `session.stats` records it per turn as
 `speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin implements
