@@ -50,9 +50,10 @@ stages:
 - The fast path is installed once per VAE instance when the pipeline is
   initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
   its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU
-  offline Mini (disable with `model_config={"enable_vae_fast_path": False}` or
-  `--vae-fast-path off --vae-encode-fast-path off`), while multi-GPU Mini, Pro,
-  and realtime (stepwise) execution stay opt-in via
+  Mini in both offline and realtime (stepwise) execution (disable with
+  `model_config={"enable_vae_fast_path": False}` or
+  `--vae-fast-path off --vae-encode-fast-path off`), while multi-GPU Mini and
+  Pro stay opt-in via
   `model_config={"enable_vae_fast_path": True}` (once enabled, `vae_fast_path`
   and `vae_encode_fast_path` still select the decoder/encoder levels).
   Installation rebinds the forwards of the loaded decoder modules; parameter

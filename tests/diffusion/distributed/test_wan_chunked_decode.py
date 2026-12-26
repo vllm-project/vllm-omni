@@ -348,3 +348,65 @@ def test_partial_vae_group_decode_falls_back_to_tile_parallel(monkeypatch, mode,
     else:
         vae.distributed_executor.execute.assert_not_called()
         temporal.assert_called_once_with(z, return_dict=False)
+
+
+@pytest.mark.parametrize("patch_size", [None, 2])
+@pytest.mark.parametrize("return_dict", [False, True])
+@torch.no_grad()
+def test_decode_temporal_keep_cache_uses_fast_path_and_matches_reference(vae, monkeypatch, patch_size, return_dict):
+    from vllm_omni.diffusion.distributed.autoencoders import autoencoder_kl_wan as wan_mod
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import decode_frames, install_wan_vae_fastpath
+
+    if patch_size is not None:
+        vae = OmniAutoencoderKLWan.from_config(vae.config, patch_size=patch_size, out_channels=12).eval()
+    z = torch.randn(1, 2, 5, 2, 2)
+    expected = AutoencoderKLWan._decode(vae, z).sample
+
+    report = install_wan_vae_fastpath(vae, level="lossless")
+    assert report.installed
+
+    calls: list[tuple[bool, bool, int]] = []
+
+    def spy_decode_frames(model, latents, *, keep_cache: bool = False, first_chunk: bool = True):
+        calls.append((keep_cache, first_chunk, latents.shape[2]))
+        return decode_frames(model, latents, keep_cache=keep_cache, first_chunk=first_chunk)
+
+    monkeypatch.setattr(wan_mod, "decode_frames", spy_decode_frames)
+
+    for _ in range(2):
+        vae.clear_cache()
+        windows = []
+        for idx, span in enumerate((slice(0, 2), slice(2, 4), slice(4, 5))):
+            out = vae._decode_temporal(
+                z[:, :, span],
+                keep_cache=True,
+                first_chunk=(idx == 0),
+                return_dict=return_dict,
+            )
+            sample = out.sample if return_dict else out[0]
+            windows.append(sample)
+            assert any(entry is not None for entry in vae._feat_map)
+        assert [w.shape[2] for w in windows] == [3, 4, 2]
+        assert torch.equal(torch.cat(windows, dim=2), expected)
+
+    assert calls == [(True, True, 2), (True, False, 2), (True, False, 1)] * 2
+
+
+@pytest.mark.parametrize("keep_cache", [False, True])
+@torch.no_grad()
+def test_decode_frames_error_preserves_or_clears_cache_by_mode(vae, monkeypatch, keep_cache):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import decode_frames
+
+    vae.clear_cache()
+    _ = vae._decode_temporal(torch.randn(1, 2, 1, 2, 2), keep_cache=True, first_chunk=True, return_dict=False)
+    assert any(entry is not None for entry in vae._feat_map)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("decoder boom")
+
+    monkeypatch.setattr(vae.decoder, "forward", boom)
+    with pytest.raises(RuntimeError, match="decoder boom"):
+        decode_frames(vae, torch.randn(1, 2, 1, 2, 2), keep_cache=keep_cache, first_chunk=False)
+
+    has_cached = any(entry is not None for entry in vae._feat_map)
+    assert has_cached is keep_cache
