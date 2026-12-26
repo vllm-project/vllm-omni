@@ -79,13 +79,13 @@ def encode_image_base64(image: PIL.Image.Image, *, output_compression: int | Non
     """Encode a generated image as a base64 PNG for a Chat response."""
     compress_level = _png_compress_level(output_compression) if output_compression is not None else None
     if compress_level == 0 and image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
-        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
+        return base64.b64encode_as_string(encode_png_uncompressed(image))
 
     # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
     save_kwargs = {} if compress_level is None else {"compress_level": compress_level}
     with io.BytesIO() as buffer:
         image.save(buffer, format="PNG", **save_kwargs)
-        return base64.b64encode(buffer.getbuffer()).decode("utf-8")
+        return base64.b64encode_as_string(buffer.getbuffer())
 
 
 def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.Image.Image:
@@ -130,7 +130,7 @@ def encode_image_base64_with_compression(
     image: PIL.Image.Image, format: str = "png", output_compression: int = 100
 ) -> str:
     """Encode a PIL image as base64 with the requested format and compression."""
-    return base64.b64encode(encode_image_with_compression(image, format, output_compression)).decode("utf-8")
+    return base64.b64encode_as_string(encode_image_with_compression(image, format, output_compression))
 
 
 # PIL mode -> (PNG color type, channels) for 8-bit images.
@@ -202,38 +202,30 @@ def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> mem
     return output
 
 
-def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
-    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
-
-    Every scanline uses filter type None and the zlib stream holds stored
-    deflate blocks, so this decodes to exactly the pixels of ``image``. The
-    common single-IDAT RGB output is written directly into its final buffer.
-    """
-    color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
-    width, height = image.size
-    if image.mode == "RGB" and width and height:
-        scanline_bytes = height * (1 + width * channels)
-        blocks = -(-scanline_bytes // _STORED_BLOCK)
-        stream_size = 2 + scanline_bytes + 5 * blocks + 4
-        if stream_size <= _IDAT_CHUNK:
-            return _encode_rgb_png_single_idat(image, stream_size)
-    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
-    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
+def _build_filter0_scanlines(image: PIL.Image.Image, height: int, row_bytes: int) -> np.ndarray:
+    """Prefix filter-0 bytes onto raw image rows in a flat uint8 buffer."""
+    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, row_bytes)
+    raw = np.empty((height, 1 + row_bytes), dtype=np.uint8)
 
     def fill_rows(start: int, stop: int) -> None:
         raw[start:stop, 0] = 0
         raw[start:stop, 1:] = pixels[start:stop]
 
     _parallel_ranges(fill_rows, height)
-    raw = raw.reshape(-1)
+    return raw.reshape(-1)
+
+
+def _build_stored_zlib_stream(raw: np.ndarray) -> np.ndarray:
+    """Wrap filter-0 scanline bytes in stored DEFLATE blocks with zlib framing."""
     size = raw.size
     blocks = max(1, -(-size // _STORED_BLOCK))
     lengths = np.full(blocks, _STORED_BLOCK, dtype=np.int64)
     lengths[-1] = size - _STORED_BLOCK * (blocks - 1)
     headers = np.zeros((blocks, 5), dtype=np.uint8)
-    headers[-1, 0] = 1  # BFINAL
+    headers[-1, 0] = 1
     headers[:, 1], headers[:, 2] = lengths & 0xFF, lengths >> 8
     headers[:, 3], headers[:, 4] = ~lengths & 0xFF, (~lengths >> 8) & 0xFF
+    del lengths
     stream = np.empty(2 + size + 5 * blocks + 4, dtype=np.uint8)
     stream[:2] = (0x78, 0x01)
     body = stream[2:-4]
@@ -252,19 +244,18 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     tail[:5] = headers[-1]
     tail[5:] = raw[full * _STORED_BLOCK :]
     stream[-4:] = np.frombuffer(struct.pack(">I", zlib.adler32(raw)), dtype=np.uint8)
+    return stream
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
-    end = _png_chunk(b"IEND", b"")
-    chunks = -(-stream.size // _IDAT_CHUNK)
-    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
-    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
-    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
+
+def _write_idat_chunks(stream: np.ndarray, output: np.ndarray, head_len: int) -> None:
+    """Frame stored zlib bytes into fixed-size PNG IDAT chunks in parallel."""
+    stream_size = stream.size
+    chunks = -(-stream_size // _IDAT_CHUNK)
     idat_crc = zlib.crc32(b"IDAT")
 
     def write_chunk(index: int) -> None:
-        start, stop = index * _IDAT_CHUNK, min(stream.size, (index + 1) * _IDAT_CHUNK)
-        offset = len(head) + index * (_IDAT_CHUNK + 12)
+        start, stop = index * _IDAT_CHUNK, min(stream_size, (index + 1) * _IDAT_CHUNK)
+        offset = head_len + index * (_IDAT_CHUNK + 12)
         payload = stream[start:stop]
         crc = zlib.crc32(memoryview(payload), idat_crc) & 0xFFFFFFFF
         output[offset : offset + 8] = np.frombuffer(struct.pack(">I", stop - start) + b"IDAT", dtype=np.uint8)
@@ -274,6 +265,36 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
         )
 
     list(_png_pool().map(write_chunk, range(chunks)))
+
+
+def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
+    """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
+
+    Every scanline uses filter type None and the zlib stream holds stored
+    deflate blocks, so this decodes to exactly the pixels of ``image``. The
+    common single-IDAT RGB output is written directly into its final buffer.
+    """
+    color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
+    width, height = image.size
+    if image.mode == "RGB" and width and height:
+        scanline_bytes = height * (1 + width * channels)
+        blocks = -(-scanline_bytes // _STORED_BLOCK)
+        stream_size = 2 + scanline_bytes + 5 * blocks + 4
+        if stream_size <= _IDAT_CHUNK:
+            return _encode_rgb_png_single_idat(image, stream_size)
+    raw = _build_filter0_scanlines(image, height, width * channels)
+    stream = _build_stored_zlib_stream(raw)
+    del raw
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+    chunks = -(-stream.size // _IDAT_CHUNK)
+    output = np.empty(len(head) + stream.size + 12 * chunks + len(end), dtype=np.uint8)
+    output[: len(head)] = np.frombuffer(head, dtype=np.uint8)
+    output[output.size - len(end) :] = np.frombuffer(end, dtype=np.uint8)
+    _write_idat_chunks(stream, output, len(head))
+    del stream
     return output.data.cast("B")
 
 
