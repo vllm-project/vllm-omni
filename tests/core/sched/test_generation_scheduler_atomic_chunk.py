@@ -721,6 +721,70 @@ def test_full_payload_code2wav_prompts_are_not_split_to_fill_batch_budget():
     assert next_output.num_scheduled_tokens == {second.request_id: prompt_tokens}
 
 
+@pytest.mark.parametrize("enable_chunked_prefill", [False, True])
+def test_oversized_full_payload_does_not_block_exact_fit(mocker, enable_chunked_prefill):
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(enable_chunked_prefill=enable_chunked_prefill, receives_chunks=False)
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=2, async_chunk=False)
+    oversized = _make_request("oversized", 1)
+    healthy = _make_request("healthy", BUDGET)
+    for request in (oversized, healthy):
+        sched.requests[request.request_id] = request
+        sched.waiting.add_request(request)
+
+    # The runner reports the actual payload length after the placeholder was admitted.
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        stage_recv_req_ids={"oversized", "healthy"},
+        request_metadata={"oversized": SchedulingMetadataUpdate(prompt_token_ids=(0,) * OVERSIZED_TOKENS)},
+    )
+    mocker.patch(
+        "vllm_omni.core.sched.omni_generation_scheduler.VLLMScheduler.schedule",
+        side_effect=AssertionError("Oversized full payload reached the base scheduler"),
+    )
+
+    output = sched.schedule()
+
+    assert output.num_scheduled_tokens == {"healthy": BUDGET}
+    assert oversized.status == RequestStatus.FINISHED_ERROR
+    assert "oversized" not in sched.requests
+    assert "oversized" not in sched.input_coordinator.finished_requests
+    [(client, error)] = sched._pending_chunk_error_outputs
+    assert client == oversized.client_index
+    assert error.request_id == "oversized"
+    assert error.finish_reason == FinishReason.ERROR
+    assert "full payload" in error.stop_reason
+    assert str(OVERSIZED_TOKENS) in error.stop_reason
+
+
+def test_oversized_full_payload_waits_for_receipt_then_emits_one_error(mocker):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_omni.outputs import OmniConnectorOutput
+
+    sched = _make_scheduler(receives_chunks=False)
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=2, async_chunk=False)
+    request = _make_request("pending", OVERSIZED_TOKENS)
+    sched.requests[request.request_id] = request
+    sched.waiting.add_request(request)
+    # The non-streaming fallback still runs on empty steps.
+    mocker.patch(
+        "vllm_omni.core.sched.omni_generation_scheduler.VLLMScheduler.schedule",
+        side_effect=lambda *_: SchedulerOutput.make_empty(),
+    )
+    waiting = sched.schedule()
+    assert [handle.request_id for handle in waiting.pending_input_registrations] == ["pending"]
+    assert not sched._pending_chunk_error_outputs
+
+    sched._latest_omni_connector_output = OmniConnectorOutput(stage_recv_req_ids={"pending"})
+    result = sched.update_from_output(sched.schedule(), _make_runner_output())
+    [error] = result[0].outputs
+    assert error.request_id == "pending"
+    assert error.finish_reason == FinishReason.ERROR
+    again = sched.update_from_output(sched.schedule(), _make_runner_output())
+    assert not again.get(0) or not again[0].outputs
+
+
 def test_stage_zero_bookkeeping_coordinator_does_not_make_plain_prompt_atomic():
     sched = _make_scheduler(
         budget=128,
