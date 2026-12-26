@@ -12,6 +12,7 @@ import wave
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, get_args
 
+import aiohttp
 import numpy as np
 import pybase64 as base64
 from fastapi import WebSocket, WebSocketDisconnect
@@ -34,13 +35,17 @@ from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
 from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
+from vllm import envs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMClientError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY
+from vllm.multimodal.media.base import MediaWithBytes
+from vllm.renderers.chat_utils.item_tracker import MediaRequestBudgets
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 if TYPE_CHECKING:
@@ -58,6 +63,7 @@ from vllm_omni.engine.duplex.turn_detection import (
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.realtime.session import (
+    MAX_HISTORY_BYTES,
     ActiveResponse,
     AudioFullDuplexSessionState,
     HistoryLimitError,
@@ -142,6 +148,10 @@ AUTO_TRUNCATION_TARGET_RATIO = 0.5
 
 # OpenAI's error code for a cancel when no matching response is in progress.
 RESPONSE_CANCEL_NOT_ACTIVE = "response_cancel_not_active"
+
+
+def _image_data_url(data: bytes) -> str:
+    return "data:;base64," + base64.b64encode(data).decode("ascii")
 
 
 def _is_prompt_limit_error(exc: VLLMValidationError) -> bool:
@@ -2083,13 +2093,59 @@ class OpenAIFullDuplexConnection:
         try:
             self._validate_input_item(item)
             s = self.session
-            pos = s.insert_item(item, event.previous_item_id)
+            image_urls = await self._snapshot_http_images(item, event.previous_item_id)
+            pos = s.insert_item(item, event.previous_item_id, image_urls=image_urls)
         except ValueError as e:
             await self._send_error(str(e), "invalid_request_error", event_id=event.event_id)
             return
         prev_id = s.items[pos - 1].id if pos > 0 else None
 
         await self._send_conversation_item_added_and_done(item, prev_id)
+
+    async def _snapshot_http_images(self, item: types.ConversationItem, previous_item_id: str | None) -> dict[str, str]:
+        """Resolve HTTP images once per item and reuse the accepted bytes across turns."""
+        if not isinstance(item, types.RealtimeConversationItemUserMessage):
+            return {}
+
+        snapshots: dict[str, str] = {}
+        remaining = MAX_HISTORY_BYTES
+        connector = None
+        for index, part in enumerate(item.content):
+            if part.type != "input_image" or not part.image_url:
+                continue
+            url = part.image_url
+            if not url[:8].lower().startswith(("http://", "https://")):
+                continue
+            if connector is None:
+                self.session.item_insert_position(item.id, previous_item_id)
+                config = self.engine.model_config
+                budgets = MediaRequestBudgets()
+                try:
+                    connector = await asyncio.to_thread(
+                        MEDIA_CONNECTOR_REGISTRY.load,
+                        envs.VLLM_MEDIA_CONNECTOR,
+                        media_io_kwargs=getattr(config.multimodal_config, "media_io_kwargs", None),
+                        allowed_local_media_path=config.allowed_local_media_path,
+                        allowed_media_domains=config.allowed_media_domains,
+                        decoded_budget=budgets.decoded,
+                        download_budget=budgets.download,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError("Failed to initialize the media connector") from exc
+
+            try:
+                image = await connector.fetch_image_async(snapshots.get(url, url))
+            except (ValueError, VLLMClientError, NotImplementedError) as exc:
+                raise ValueError(f"Cannot load input_image at item.content[{index}]") from exc
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                raise RuntimeError(f"Failed to fetch input_image at item.content[{index}]") from None
+
+            if url not in snapshots and isinstance(image, MediaWithBytes):
+                remaining -= len("data:;base64,") + 4 * ((len(image.original_bytes) + 2) // 3)
+                if remaining < 0:
+                    raise HistoryLimitError(f"Conversation history exceeds the {MAX_HISTORY_BYTES} byte limit")
+                snapshots[url] = await asyncio.to_thread(_image_data_url, image.original_bytes)
+        return snapshots
 
     def _validate_input_item(self, item: types.ConversationItem) -> None:
         if isinstance(item, types.RealtimeConversationItemUserMessage):
@@ -2392,6 +2448,9 @@ class OpenAIFullDuplexConnection:
             role = getattr(item, "role", None)
             if role == "user":
                 content: list[ChatCompletionContentPartParam] = []
+                snapshots = s.item_image_urls.get(item.id, {}) if item.id is not None else {}
+                if snapshots and s.find_item(item.id) is not item:
+                    snapshots = {}
                 for part in item.content:
                     if part.type == "input_audio" and part.audio:
                         audio_bytes = self._decode_pcm16(part.audio, MAX_INPUT_AUDIO_BUFFER_BYTES)
@@ -2407,7 +2466,7 @@ class OpenAIFullDuplexConnection:
                     elif part.type == "input_text" and part.text:
                         content.append(ChatCompletionContentPartTextParam(type="text", text=part.text))
                     elif part.type == "input_image" and part.image_url:
-                        image_url = ImageURL(url=part.image_url)
+                        image_url = ImageURL(url=snapshots.get(part.image_url, part.image_url))
                         if part.detail is not None:
                             image_url["detail"] = part.detail
                         content.append(ChatCompletionContentPartImageParam(type="image_url", image_url=image_url))

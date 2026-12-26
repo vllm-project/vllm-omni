@@ -187,9 +187,22 @@ reduction is required.
 
 Use `conversation.item.create` to add `input_text` or `input_image` content to
 the conversation history. Images do not start a response; send `response.create`
-after adding the item. The `input_image.image_url` value is passed through the
-model's chat multimodal renderer, which validates and materializes supported
-image URLs. Image understanding requires a model with image input support.
+after adding the item. Image understanding requires a model with image input
+support. The model's chat renderer still processes images for each response.
+
+For HTTP and HTTPS images, `conversation.item.create` waits for the server to
+load the image under the configured media policy, including retries. Slow
+links can delay later events on that connection. A failed load rejects the
+whole item and leaves earlier turns usable. Invalid images return an
+`invalid_request_error`. A temporary upstream failure can return a
+`server_error`. Both refer to the original event.
+
+With the default connector, later turns use the image bytes accepted at
+creation, even if the link expires. Events still show the original URL.
+Encoded snapshots count toward the 64 MiB session history limit and are
+released when their item is deleted or replaced. To display a changed
+image, send a new item. Custom connectors that return no original bytes
+may fetch the URL again during rendering.
 
 ## Availability and Limitations
 
