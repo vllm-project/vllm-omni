@@ -31,6 +31,7 @@ from .kernels.gemm import (
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
+    from .pro_offload import OfflineStageCache
 
 
 def precompute_adaln(
@@ -40,6 +41,7 @@ def precompute_adaln(
     timesteps: Sequence[float],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    stage_cache: OfflineStageCache | None = None,
 ) -> torch.device:
     """Precompute per-timestep AdaLN buffers on NPU (or CPU elsewhere)."""
     block_list = tuple(blocks)
@@ -55,8 +57,11 @@ def precompute_adaln(
         embeddings = tuple(
             timestep_embed(torch.tensor([time], dtype=dtype, device=precompute_device)) for time in timesteps
         )
-        for block in block_list:
-            block.precompute_adaln(embeddings)
+        if stage_cache is not None:
+            stage_cache.precompute(block_list, embeddings)
+        else:
+            for block in block_list:
+                block.precompute_adaln(embeddings)
     return precompute_device
 
 
