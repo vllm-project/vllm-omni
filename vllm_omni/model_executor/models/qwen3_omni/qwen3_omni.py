@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
@@ -61,6 +62,7 @@ from vllm_omni.model_executor.models.qwen3_omni.quantization import (
 )
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     PP_CAPTURE_PREFIX,
+    Qwen3OmniMoeAudioEncoder,
     Qwen3OmniMoeThinkerDummyInputsBuilder,
     Qwen3OmniMoeThinkerForConditionalGeneration,
     Qwen3OmniMoeThinkerMultiModalProcessor,
@@ -144,7 +146,7 @@ TALKER_CODEC_THINK_EOS_ID = 4205  # Think mode end
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 logger = init_logger(__name__)
@@ -239,7 +241,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def create_omni_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> OmniModelState:
-        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+        from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
         if current_omni_platform.is_npu() and self.model_stage in ("thinker", "talker"):
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
@@ -478,7 +480,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 ("hidden_states", "trailing_text"),
                 ("embed", "tts_pad_projected"),
                 # talker MTP codec codes must stay on GPU to avoid a per-step D2H
-                # sync stall; build_mm_cpu handles the eventual D2H at payload time.
+                # sync stall; async output copies handle the eventual D2H at payload time.
                 ("codes", "audio"),
                 # The growing thinker-embed cache is read and extended every
                 # decode step; on CPU it cost a blocking D2H per request per step.
@@ -2122,7 +2124,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         return None
 
     def capture_auxiliary_graphs(self) -> None:
-        """Capture the Talker's first-frame graphs or the deferred Code2Wav graphs.
+        """Warm the Thinker's audio encoder or capture Talker and Code2Wav graphs.
 
         The worker calls this once ``load_model`` has returned, before the stage
         serves. vLLM's ``load_model`` limits the caching allocator to
@@ -2135,10 +2137,25 @@ class Qwen3OmniMoeForConditionalGeneration(
             if not self.vllm_config.model_config.enforce_eager:
                 decoder.capture(self.vllm_config.scheduler_config.max_num_seqs)
             return
+        if self.model_stage == "thinker":
+            if current_omni_platform.is_npu():
+                self._warm_up_audio_encoder()
+            return
         self._code2wav_warmup_done = True
         if self._code2wav_capture_pending:
             self._code2wav_capture_pending = False
             self._capture_code2wav_graphs()
+
+    def _warm_up_audio_encoder(self) -> None:
+        config = self.vllm_config.additional_config
+        if not isinstance(config, Mapping) or config.get("npu_audio_warmup") is not True:
+            return
+        tower = getattr(self.thinker, "audio_tower", None)
+        if isinstance(tower, Qwen3OmniMoeAudioEncoder):
+            started = time.monotonic()
+            tower.warm_up()
+            current_omni_platform.synchronize()
+            logger.info("Qwen3-Omni NPU audio warmup took %.2f s", time.monotonic() - started)
 
     def _capture_code2wav_graphs(self) -> None:
         """Capture the Code2Wav graphs, or fall back to eager outside NPU."""

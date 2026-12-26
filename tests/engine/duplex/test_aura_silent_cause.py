@@ -273,7 +273,8 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
     channel._ctx.plugin.function_call_releases_turn = lambda model_result: False
     captured: dict[str, object] = {}
 
-    async def _expose(function_call, *, response_id=None, model_turn_id=None):
+    async def _expose(function_call, *, response_id=None, model_turn_id=None, request_id=None):
+        captured["request_id"] = request_id
         captured["response_id"] = response_id
         captured["call_id"] = function_call["call_id"]
         captured["model_turn_id"] = model_turn_id
@@ -286,6 +287,7 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
             "aura_tool_call_ends_turn": False,
         },
     )
+    assert captured["request_id"] == request_id
     assert captured["response_id"] == response_id
     assert captured["call_id"] == "call_spoken"
     assert captured["model_turn_id"] is None

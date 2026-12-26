@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Contract tests for the weight-stack data types and protocols (RFC 9536 01-1)."""
+"""Contract tests for the weight management data types and protocols (RFC 9536 01-1)."""
 
 from __future__ import annotations
 
@@ -334,7 +334,6 @@ def test_startup_context_fields_and_frozen():
         memory_pools=_FakeMemoryPools(),
         policy=None,
         compile_enabled=False,
-        faults=None,
     )
     assert [field.name for field in dataclasses.fields(StartupContext)] == [
         "od_config",
@@ -348,7 +347,6 @@ def test_startup_context_fields_and_frozen():
         "memory_pools",
         "policy",
         "compile_enabled",
-        "faults",
     ]
     with pytest.raises(dataclasses.FrozenInstanceError):
         context.rank = 1

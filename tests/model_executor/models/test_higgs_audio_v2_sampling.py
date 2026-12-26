@@ -16,8 +16,8 @@ from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_v2_talker import
 )
 from vllm_omni.model_executor.models.higgs_audio_v2.model_state import HiggsAudioV2ModelState
 from vllm_omni.model_executor.models.higgs_audio_v2.pipeline import HIGGS_AUDIO_V2_PIPELINE
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -32,9 +32,9 @@ class _RoutingTestFinalNorm(torch.nn.Module):
         return hidden_states + residual
 
 
-@pytest.mark.parametrize("token_ids", [[4, 4], [9, 4], [3, 4], [1, 1]])
+@pytest.mark.parametrize("token_ids", [[4, 4], [9, 4], [3, 4], [1, 1], [4, 1, 9, 3, 4]])
 @torch.inference_mode()
-def test_uniform_audio_routing_avoids_layer_indexing_without_rerouting_text(token_ids):
+def test_reuse_routing_indices_across_layers(token_ids):
     """Pure audio skips boolean indexing; BOS and mixed spans keep their experts."""
     model = object.__new__(HiggsAudioV2TalkerForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -59,16 +59,20 @@ def test_uniform_audio_routing_avoids_layer_indexing_without_rerouting_text(toke
     positions = torch.arange(len(token_ids))
     embeddings = torch.arange(len(token_ids) * 4, dtype=torch.float32).reshape(-1, 4)
     mask = model.audio_token_mask(input_ids)
-    expected = embeddings
-    residual = None
+    expected = embeddings.clone()
     for layer in model.layers:
-        expected, residual = layer(positions, expected, residual, audio_token_mask=mask)
-    expected = model.norm(expected, residual)
+        for selected, pre, post, mlp in (
+            (~mask, layer.input_layernorm, layer.post_attention_layernorm, layer.mlp),
+            (mask, layer.audio_input_layernorm, layer.audio_post_attention_layernorm, layer.audio_mlp),
+        ):
+            rows = expected[selected]
+            rows = rows + pre(rows)
+            expected[selected] = rows + mlp(post(rows))
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         actual = model(input_ids, positions, inputs_embeds=embeddings)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    if all(token in (4, 9) for token in token_ids):
-        assert not any(event.key == "aten::nonzero" for event in profile.key_averages())
+    nonzero_calls = sum(event.count for event in profile.key_averages() if event.key == "aten::nonzero")
+    assert nonzero_calls <= (0 if mask.all() else 2)
 
 
 @dataclass
@@ -363,3 +367,33 @@ def test_higgs_audio_v2_stream_token_config_round_trip():
     assert (restored.audio_stream_bos_id, restored.audio_stream_eos_id) == (1024, 1025)
     boundary = HiggsAudioV2Config(codebook_size=8, audio_stream_bos_id=0, audio_stream_eos_id=7)
     assert (boundary.audio_stream_bos_id, boundary.audio_stream_eos_id) == (0, 7)
+
+
+def test_device_bias_tracks_request_order_and_reuse():
+    model = _model()
+    model.config = _Config()
+    model._audio_state = {
+        "end": {"device_delay": torch.tensor([1, 0], dtype=torch.int32)},
+        "live": {"device_delay": torch.tensor([1, 1], dtype=torch.int32)},
+    }
+    keys = ["text", "live", "end", "new"]
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0] = logits[0]
+    expected[1, 4] = logits[1, 4]
+    expected[2, 5] = logits[2, 5]
+    expected[3, 4] = logits[3, 4]
+    model._bias_device_audio(logits, torch.tensor([2, 4, 4, 3]), keys)
+    torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+    assert model._last_first_audio_after_bos.tolist() == [False, False, False, True]
+    model.on_requests_finished(["end", "absent"])
+    assert model._device_delays(["end", "live"], logits.device).tolist() == [[0, -1], [1, 1]]
+
+
+def test_dense_publication_preserves_multirow_boundaries():
+    model = _model()
+    model._all_rows_have_codes = True
+    model._last_audio_codes = torch.arange(6).reshape(3, 2)
+    batch = _CodesBatch(num_reqs=3, cu_num_logits_np=np.array([0, 2, 2, 3]))
+    rows = model._current_codes_by_request(batch)["codes"]["audio"]
+    assert [r.tolist() for r in rows] == [[[0, 1], [2, 3]], [], [[4, 5]]]
