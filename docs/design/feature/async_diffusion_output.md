@@ -126,6 +126,8 @@ the previous video; the engine must not force that storage to be released.
 
 When `execute_model_batch` returns a `COMPUTE_DONE` with a single `async_output_id` for the entire batch, the executor splits it into per-request `async_output_id`s (format `{batch_id}/{request_id}`) via `_batch_split_map`. When `OUTPUT_READY` arrives, the pump extracts per-request results from the batch output and resolves each request's output future independently. If `OUTPUT_READY` arrives before `execute_batch` registers the split map, `execute_batch` directly adopts the early output.
 
+If `execute_batch` registers the split map while the pump unpacks shared memory, the pump checks for it again under `_futures_lock` before caching the batch. It then delivers per-request results outside that critical section.
+
 ### Reliability, Lifecycle & Timeout Behavior
 
 1. **Drain Before Memory Release (`drain_async_outputs` / `_ASYNC_OUTPUT_DRAIN_TIMEOUT_S`)**:

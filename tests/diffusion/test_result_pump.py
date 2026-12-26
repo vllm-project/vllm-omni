@@ -376,6 +376,38 @@ class TestBatchSplitDelivery:
         assert executor._batch_split_map == {}
         assert executor._completed_outputs == {}
 
+    @pytest.mark.parametrize("unpack_error", [None, "failed to unpack batch"])
+    def test_split_map_registered_during_unpack(self, unpack_error):
+        executor = _make_executor()
+        executor.od_config.parallel_config.data_parallel_size = 1
+        executor.od_config.enable_distributed_layerwise_offload = False
+        executor._ensure_open = lambda: None
+        executor.collective_rpc = MagicMock(
+            return_value=AsyncDiffusionOutput(kind=AsyncOutputKind.COMPUTE_DONE, async_output_id="batch")
+        )
+        outputs = {rid: DiffusionOutput(output=rid) for rid in ("r0", "r1")}
+        ready = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY, async_output_id="batch", output=_FakeBatchOutput(outputs)
+        )
+
+        def register_batch_during_unpack(_):
+            executor.execute_batch(_make_scheduler_output(list(outputs)))
+            if unpack_error:
+                raise RuntimeError(unpack_error)
+
+        executor_module.unpack_diffusion_output_shm.side_effect = register_batch_during_unpack
+        first = executor.wait_output_ready("batch/r0")
+        _feed_one_msg_to_pump(executor, ready)
+        executor_module.unpack_diffusion_output_shm.assert_called_once_with(ready.output)
+        for rid, future in (("r0", first), ("r1", executor.wait_output_ready("batch/r1"))):
+            assert future.done(), f"request {rid} never resolved"
+            if unpack_error:
+                assert future.result().error == unpack_error
+            else:
+                assert future.result() is outputs[rid]
+        assert executor._batch_split_map == {}
+        assert executor._completed_outputs == {}
+
     def test_engine_waiter_before_output_is_resolved(self):
         """Consumers already blocked in wait_output_ready must be woken."""
         executor = _make_executor()
