@@ -1238,6 +1238,23 @@ class QwenImageTransformerBlock(nn.Module):
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         return scale.unsqueeze(1), shift.unsqueeze(1), gate.unsqueeze(1)
 
+    def _apply_image_norm1(self, hidden_states, img_mod1, modulate_index):
+        if modulate_index is None:
+            scale, shift, gate = self._modulate(img_mod1)
+        elif not self.reference_precision and can_use_qwen_select01_triton(hidden_states):
+            modulated, gate = fused_layernorm_select01(
+                hidden_states,
+                img_mod1,
+                modulate_index,
+                self.img_norm1.eps,
+                self.img_norm1.layernorm.weight,
+                self.img_norm1.layernorm.bias,
+            )
+            return modulated, gate, True
+        else:
+            scale, shift, gate = select01_modulation_native(img_mod1, modulate_index)
+        return self.img_norm1(hidden_states, scale, shift), gate, False
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1268,24 +1285,7 @@ class QwenImageTransformerBlock(nn.Module):
         txt_mod1, txt_mod2 = txt_mod_params.chunk(2, dim=-1)  # Each [B, 3*dim]
 
         # Process image stream - norm1 + modulation
-        use_fused_select01 = (
-            not self.reference_precision and modulate_index is not None and can_use_qwen_select01_triton(hidden_states)
-        )
-        if use_fused_select01:
-            img_modulated, img_gate1 = fused_layernorm_select01(
-                hidden_states,
-                img_mod1,
-                modulate_index,
-                self.img_norm1.eps,
-                self.img_norm1.layernorm.weight,
-                self.img_norm1.layernorm.bias,
-            )
-        elif modulate_index is not None:
-            img_scale1, img_shift1, img_gate1 = select01_modulation_native(img_mod1, modulate_index)
-            img_modulated = self.img_norm1(hidden_states, img_scale1, img_shift1)
-        else:
-            img_scale1, img_shift1, img_gate1 = self._modulate(img_mod1)
-            img_modulated = self.img_norm1(hidden_states, img_scale1, img_shift1)
+        img_modulated, img_gate1, use_fused_select01 = self._apply_image_norm1(hidden_states, img_mod1, modulate_index)
 
         # Process text stream - norm1 + modulation
         txt_scale1, txt_shift1, txt_gate1 = self._modulate(txt_mod1)
