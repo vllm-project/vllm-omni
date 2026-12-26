@@ -44,16 +44,21 @@ from vllm_omni.engine.messages import (
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
-from vllm_omni.entrypoints.client_request_state import ClientRequestState
+from vllm_omni.entrypoints.client_request_state import ClientRequestState, PolicyVersionBinding
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import (
     OmniClientError,
+    PolicyRolloutSpecError,
     WeightUpdateConflictError,
     WeightUpdateUnavailableError,
     client_error_metadata,
 )
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
+from vllm_omni.inputs.data import (
+    OmniDiffusionSamplingParams,
+    OmniSamplingParams,
+    disable_watermarking,
+)
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -383,6 +388,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         submitted: asyncio.Future[None] | None = None,
         entry_stage_id: int = 0,
         watermarking: bool | None = None,
+        policy_version: PolicyVersionBinding | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Generate outputs for the given prompt(s) asynchronously.
 
@@ -444,6 +450,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         try:
             await self._wait_for_admission(admit=not streaming_input)
             admitting = not streaming_input
+            if policy_version is not None:
+                if streaming_input:
+                    raise ValueError("Policy version binding requires a non-streaming batch")
+                policy_version.actual = await self.get_weight_version()
+                if policy_version.expected is not None and policy_version.expected != policy_version.actual:
+                    raise WeightUpdateConflictError("Policy version mismatch")
 
             logger.debug(f"[AsyncOmni] generate() called for request {external_request_id}")
             # Backstop: the admission gate above waits out sleeping tags, so
@@ -1115,6 +1127,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             )
 
         return results
+
+    async def get_policy_rollout_spec(self) -> dict | None:
+        """Require all diffusion replicas to agree on the checkpoint contract."""
+        _, stages = self._split_stage_ids_by_type()
+        results = await self._engine_core_rpc("get_policy_rollout_spec", stage_ids=stages)
+        specs = [spec for stage in results for spec in (stage if isinstance(stage, list) else [stage])]
+        if not specs or not all(spec == specs[0] for spec in specs):
+            raise PolicyRolloutSpecError("Diffusion replicas did not return a consistent policy rollout spec")
+        return specs[0]
 
     async def _engine_core_rpc(
         self,

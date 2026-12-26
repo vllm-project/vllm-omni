@@ -1213,6 +1213,13 @@ class DiffusionWorker:
         undo = getattr(self.model_runner, "undo_last_segment", None)
         return {"frame_start": undo(session_id, expected_chunk_index) if callable(undo) else None}
 
+    def get_policy_rollout_spec(self) -> dict | None:
+        """Read the policy input contract from the loaded checkpoint."""
+        assert self.model_runner is not None, "Model runner not initialized"
+        pipeline = self.model_runner.pipeline
+        describe = getattr(pipeline, "policy_rollout_spec", None)
+        return describe() if describe is not None else None
+
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
         if self.weight_transfer_engine is None:

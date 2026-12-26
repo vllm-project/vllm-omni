@@ -36,6 +36,7 @@ from transformers.models.gemma.modeling_gemma import apply_rotary_pos_emb
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.models.pi.common import attention, backbone, checkpoint, flow_matching, inference_dtype
+from vllm_omni.diffusion.utils.flow_matching import flow_sde_step
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,11 @@ class Pi05AdaRMSNorm(nn.Module):
         return normed.to(dtype), gate.to(dtype)
 
 
+def _cast_vision_embeddings(module, args, output):
+    # SigLIP adds patch and position embeddings in FP32 before the BF16 encoder.
+    return output.bfloat16()
+
+
 def _gated_residual(residual: torch.Tensor, out: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
     if gate is None:
         return residual + out
@@ -156,6 +162,7 @@ def _compute_layer_suffix_only(
     position_ids,
     gemma_expert,
     adarms_cond,
+    gated_residual,
 ):
     """Run one action-expert layer on the suffix with AdaRMS conditioning.
 
@@ -194,12 +201,12 @@ def _compute_layer_suffix_only(
     att = att.transpose(1, 2).reshape(q.shape[0], -1, q.shape[1] * layer.self_attn.head_dim)
 
     att = inference_dtype.match_module_input_dtype(att, layer.self_attn.o_proj)
-    hidden_states = _gated_residual(residual, layer.self_attn.o_proj(att), gate)
+    hidden_states = gated_residual(residual, layer.self_attn.o_proj(att), gate)
 
     residual = hidden_states
     x, gate = layer.post_attention_layernorm(hidden_states, adarms_cond)
     x = inference_dtype.match_module_input_dtype(x, layer.mlp.up_proj)
-    return _gated_residual(residual, layer.mlp(x), gate)
+    return gated_residual(residual, layer.mlp(x), gate)
 
 
 class PaliGemmaWithActionExpertPi05(nn.Module):
@@ -219,6 +226,7 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
         super().__init__()
         self.paligemma, self.gemma_expert = backbone.build_backbones(vlm_config, action_expert_config)
 
+        self.openpi_bf16 = False
         self.adarms_cond_dim = action_expert_config.width
         self._install_adarms_norms(action_expert_config)
 
@@ -283,6 +291,8 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
                 position_ids,
                 gemma_expert=self.gemma_expert,
                 adarms_cond=adarms_cond,
+                # Match RLinf's fused residual: avoid rounding the product before the addition.
+                gated_residual=torch.addcmul if self.openpi_bf16 else _gated_residual,
             )
         hidden_states, _ = expert_lm.norm(hidden_states, adarms_cond)
         return [None, hidden_states], None
@@ -339,6 +349,18 @@ class Pi05ForActionPrediction(nn.Module):
         # π0-only continuous-state path.
         self.time_mlp_in = nn.Linear(self.expert_width, self.expert_width)
         self.time_mlp_out = nn.Linear(self.expert_width, self.expert_width)
+
+    def enable_openpi_bf16(self) -> None:
+        """Adapt the LeRobot mixed layout to RLinf's OpenPI vision and expert numerics."""
+        inner = self.paligemma_with_expert
+        inner.openpi_bf16 = True
+        model = inner.paligemma.model
+        tower = model.vision_tower
+        vision = getattr(tower, "vision_model", tower)
+        vision.embeddings.register_forward_hook(_cast_vision_embeddings)
+        vision.encoder.bfloat16()
+        vision.post_layernorm.bfloat16()
+        model.multi_modal_projector.bfloat16()
 
     # ── Timestep + suffix embedding ──────────────────────────────────
     def embed_timestep(self, timestep: torch.Tensor) -> torch.Tensor:
@@ -432,27 +454,16 @@ class Pi05ForActionPrediction(nn.Module):
         return self.action_out_proj(suffix_out)
 
     # ── Full action generation ───────────────────────────────────────
-    @torch.no_grad()
-    def sample_actions(
+    def _prepare_prefix_and_noise(
         self,
         images: list[torch.Tensor],
         image_masks: list[torch.Tensor],
         lang_tokens: torch.Tensor,
         lang_masks: torch.Tensor,
+        *,
         noise: torch.Tensor | None = None,
-        num_steps: int | None = None,
         generator: torch.Generator | list[torch.Generator] | None = None,
-    ) -> torch.Tensor:
-        """Generate an action chunk via iterative flow-matching denoising.
-
-        Convention: ``t=1`` is noise, ``t=0`` is the target — opposite of the
-        published π0 paper but matching both OpenPI and LeRobot.
-
-        Takes no ``state``: π0.5's state rides inside ``lang_tokens``.
-        """
-        if num_steps is None:
-            num_steps = self.num_inference_steps
-
+    ) -> tuple[torch.Tensor, torch.Tensor, list[backbone.PrefixKV]]:
         bsize = lang_tokens.shape[0]
         device = lang_tokens.device
         if noise is None:
@@ -464,17 +475,10 @@ class Pi05ForActionPrediction(nn.Module):
                     [torch.randn(noise_shape, dtype=torch.float32, device=device, generator=item) for item in generator]
                 )
             else:
-                noise = torch.randn(
-                    bsize,
-                    *noise_shape,
-                    dtype=torch.float32,
-                    device=device,
-                    generator=generator,
-                )
+                noise = torch.randn(bsize, *noise_shape, dtype=torch.float32, device=device, generator=generator)
+        else:
+            noise = noise.to(device=device, dtype=torch.float32)
 
-        # 1. Compose the ordered camera and language prefix. The deployed
-        # π0.5 layout always retains max_cameras slots; missing cameras occupy
-        # their slot with a false image mask. State is already in lang_tokens.
         prefix_embs, prefix_pad_masks, prefix_att_masks = backbone.embed_multimodal_prefix(
             images,
             image_masks,
@@ -482,12 +486,11 @@ class Pi05ForActionPrediction(nn.Module):
             lang_masks,
             paligemma=self.paligemma_with_expert.paligemma,
             expected_num_views=int(self.config.max_cameras),
+            openpi_bf16=self.paligemma_with_expert.openpi_bf16,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
-
-        # 2. Forward prefix through PaliGemma LM, producing a list[(k, v)] cache.
         _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
             position_ids=prefix_position_ids,
@@ -495,9 +498,27 @@ class Pi05ForActionPrediction(nn.Module):
             inputs_embeds=[prefix_embs, None],
             use_cache=True,
         )
+        return noise, prefix_pad_masks, past_key_values
 
-        # 3. Euler-integrated denoising from t=1 down to t=0.
-        x_t = noise
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        images: list[torch.Tensor],
+        image_masks: list[torch.Tensor],
+        lang_tokens: torch.Tensor,
+        lang_masks: torch.Tensor,
+        noise: torch.Tensor | None = None,
+        num_steps: int | None = None,
+        generator: torch.Generator | list[torch.Generator] | None = None,
+    ) -> torch.Tensor:
+        """Generate an action chunk via iterative flow-matching Euler denoising (t=1 -> 0)."""
+        if num_steps is None:
+            num_steps = self.num_inference_steps
+        bsize = lang_tokens.shape[0]
+        device = lang_tokens.device
+        x_t, prefix_pad_masks, past_key_values = self._prepare_prefix_and_noise(
+            images, image_masks, lang_tokens, lang_masks, noise=noise, generator=generator
+        )
         for t, dt in flow_matching.make_euler_schedule(num_steps):
             time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
             v_t = self.denoise_step(
@@ -509,12 +530,97 @@ class Pi05ForActionPrediction(nn.Module):
             x_t = flow_matching.euler_step(x_t, v_t, dt)
         return x_t
 
+    @torch.no_grad()
+    def sample_actions_with_trace(
+        self,
+        images: list[torch.Tensor],
+        image_masks: list[torch.Tensor],
+        lang_tokens: torch.Tensor,
+        lang_masks: torch.Tensor,
+        *,
+        noise: torch.Tensor | None = None,
+        num_steps: int | None = None,
+        sigmas: torch.Tensor | None = None,
+        step_noises: torch.Tensor | None = None,
+        generator: torch.Generator | list[torch.Generator] | None = None,
+        return_trace: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Run flow-ODE / flow-SDE denoising, optionally recording states and log probabilities."""
+        if num_steps is None:
+            num_steps = self.num_inference_steps
+        bsize = lang_tokens.shape[0]
+        device = lang_tokens.device
+        x_t, prefix_pad_masks, past_key_values = self._prepare_prefix_and_noise(
+            images, image_masks, lang_tokens, lang_masks, noise=noise, generator=generator
+        )
+
+        if sigmas is None:
+            sigmas_t = torch.zeros((bsize, num_steps), dtype=torch.float32, device=device)
+        else:
+            sigmas_t = sigmas.to(device=device, dtype=torch.float32)
+            if sigmas_t.ndim == 1:
+                sigmas_t = sigmas_t.unsqueeze(0).expand(bsize, -1)
+
+        timesteps = torch.cat(
+            [
+                torch.linspace(1.0, 1.0 / num_steps, num_steps, device="cpu", dtype=torch.float32),
+                torch.zeros(1, device="cpu", dtype=torch.float32),
+            ]
+        )
+        chains = [x_t] if return_trace else []
+        logprobs: list[torch.Tensor] = []
+
+        for idx in range(num_steps):
+            t_val = float(timesteps[idx].item())
+            t_next = float(timesteps[idx + 1].item())
+            time_tensor = torch.full((bsize,), t_val, dtype=torch.float32, device=device)
+            v_t = self.denoise_step(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=x_t,
+                timestep=time_tensor,
+            ).to(torch.float32)
+
+            x0_pred = x_t - v_t * t_val
+            x1_pred = x_t + v_t * (1.0 - t_val)
+            if step_noises is not None:
+                step_eps = step_noises[idx].to(device=device, dtype=torch.float32)
+            elif isinstance(generator, list):
+                step_eps = torch.stack(
+                    [
+                        torch.randn(
+                            (self.action_horizon, self.action_dim), dtype=torch.float32, device=device, generator=g
+                        )
+                        for g in generator
+                    ]
+                )
+            else:
+                step_eps = torch.randn(x_t.shape, dtype=torch.float32, device=device, generator=generator)
+
+            x_t, lp = flow_sde_step(
+                x0_pred,
+                x1_pred,
+                sigmas_t[:, idx, None, None],
+                step_eps,
+                t=t_val,
+                t_next=t_next,
+                return_logprob=return_trace,
+            )
+            if lp is not None:
+                logprobs.append(lp)
+                chains.append(x_t)
+
+        if not return_trace:
+            return x_t, None, None
+        return x_t, torch.stack(chains, dim=1).contiguous(), torch.stack(logprobs, dim=1).contiguous()
+
     # ── Weight loading ───────────────────────────────────────────────
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
         *,
         strict: bool = True,
+        allowed_keys: set[str] | None = None,
     ):
         """Load and audit a LeRobot π0.5 safetensors checkpoint.
 
@@ -532,9 +638,8 @@ class Pi05ForActionPrediction(nn.Module):
         The action-expert norms are AdaRMS here, so they expose ``dense.weight``
         / ``dense.bias`` and no plain ``weight``. A checkpoint that carries a
         plain expert-norm ``weight`` is a π0-shaped checkpoint; that too is
-        rejected rather than skipped. ``strict=False`` exists only for focused
-        remapping unit tests that intentionally provide a partial state dict;
-        the serving path always uses the strict default.
+        rejected rather than skipped. ``strict=False`` permits missing parameters
+        for streamed chunks, but never permits an incompatible input key.
         """
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
@@ -564,8 +669,19 @@ class Pi05ForActionPrediction(nn.Module):
                 pi0_shaped.append(mapped)
                 continue
 
+            if allowed_keys is not None and mapped not in allowed_keys:
+                skipped.append(mapped)
+                continue
             if mapped in params_dict:
                 param = params_dict[mapped]
+                # OpenPI casts the entire inner model to BF16, then restores
+                # norms and vision embeddings to FP32. Do this for WTE chunks too.
+                if (
+                    mapped.startswith("paligemma_with_expert.")
+                    and param.dtype == torch.float32
+                    and self.paligemma_with_expert.openpi_bf16
+                ):
+                    loaded_weight = loaded_weight.bfloat16()
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded += 1
@@ -602,14 +718,12 @@ class Pi05ForActionPrediction(nn.Module):
             )
         if skipped:
             parts.append(f"{len(skipped)} checkpoint key(s) had no model target (first 5: {skipped[:5]})")
-        if missing_params:
+        if strict and missing_params:
             parts.append(f"{len(missing_params)} model param(s) received no weight (first 5: {missing_params[:5]})")
 
-        if parts and strict:
-            raise RuntimeError("Incomplete or incompatible π0.5 checkpoint: " + "; ".join(parts))
         if parts:
-            logger.debug("π0.5 partial test load: %d tensors loaded — %s.", loaded, "; ".join(parts))
-        else:
+            raise RuntimeError("Incomplete or incompatible π0.5 checkpoint: " + "; ".join(parts))
+        if strict:
             logger.info("π0.5 load_weights: %d tensors loaded, 0 skipped, 0 missing.", loaded)
         return filled_params
 

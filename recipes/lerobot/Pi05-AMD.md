@@ -17,8 +17,8 @@ and protocol are the same as in the [CUDA recipe](./Pi05.md); this file covers
 what is specific to ROCm and the MI325X evidence. MI300X shares the `gfx942`
 code path; the runs below were not repeated on it.
 
-ROCm runs the same eager PyTorch path as CUDA. `float32` runs with the stock
-`vllm_omni/deploy/pi05.yaml`, and `bfloat16` only changes its `dtype` key. No
+ROCm runs the same eager PyTorch path as CUDA. `bfloat16` runs with the stock
+`vllm_omni/deploy/pi05.yaml`, and `float32` only changes its `dtype` key. No
 ROCm-specific setting is required.
 
 ## Supported model contract
@@ -79,15 +79,15 @@ vllm serve lerobot/pi05_base \
   --enforce-eager --disable-log-stats
 ```
 
-To serve in bfloat16, write a copy of the deploy config with its top-level
-`dtype` set to `bfloat16` and pass the copy, so the tracked file stays
+To serve in float32, write a copy of the deploy config with its top-level
+`dtype` set to `float32` and pass the copy, so the tracked file stays
 unchanged:
 
 ```bash
-sed 's/^dtype: float32$/dtype: bfloat16/' vllm_omni/deploy/pi05.yaml > pi05_bf16.yaml
+sed 's/^dtype: bfloat16$/dtype: float32/' vllm_omni/deploy/pi05.yaml > pi05_fp32.yaml
 ```
 
-Then serve with `--deploy-config pi05_bf16.yaml`. The
+Then serve with `--deploy-config pi05_fp32.yaml`. The
 observation format, camera keys and `sampling_params` are described in the
 [CUDA recipe](./Pi05.md#verification).
 

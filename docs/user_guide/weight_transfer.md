@@ -222,6 +222,58 @@ Run the graph-storage check on a supported CUDA/ROCm device:
 pytest tests/diffusion/lora/test_merged_lora_graph.py -m core_model
 ```
 
+## Policy rollout
+
+`vllm_omni/deploy/pi05.yaml` defaults to mixed BF16. For RLinf OpenPI checkpoints without
+`config.json`, the vision encoder and action expert use BF16, while action projections,
+denoising states and transition log probabilities remain FP32. Set the top-level
+`dtype: float32` for full-precision inference.
+
+On a server running π0.5, check `GET /v1/rl/capabilities` for `raw_batch` (multiple raw observations), `train_trace`,
+`weight_reload`, and the current `weight_version`. Pass the version expected
+by the trainer to `POST /v1/realtime/batch_step`. This JSON example uses
+synthetic, preprocessed inputs for a three-camera checkpoint:
+
+```python
+import numpy as np
+import requests
+
+url = "http://localhost:8000"
+caps = requests.get(f"{url}/v1/rl/capabilities").json()
+assert caps["train_trace"]
+response = requests.post(f"{url}/v1/realtime/batch_step", json={
+    "expected_policy_version": caps["weight_version"],
+    "item_ids": ["left", "right"],
+    "batched_response": True,
+    "return_trajectory_latents": True,
+    "num_inference_steps": 5,
+    "preprocessed_inputs": {
+        "images": [np.zeros((2, 3, 224, 224)).tolist() for _ in range(3)],
+        "image_masks": [[True, True], [True, True], [False, False]],
+        "lang_tokens": [[1, 2], [1, 2]],
+        "lang_masks": [[True, True], [True, True]],
+        "sigmas": [0, 0, 0.3, 0, 0],
+    },
+})
+response.raise_for_status()
+batch = response.json()
+assert batch["actual_policy_version"] == caps["weight_version"]
+```
+
+Rows follow `item_ids` order. For batch size B, S steps, action horizon H and
+action dimension D, the batched shapes are:
+
+- `sigmas`: [S] or [B, S]. Optional `step_noises` requires `sigmas` and is step-first: [S, B, H, D].
+- `chains`: [B, S+1, H, D], from initial noise to `model_actions`.
+- `transition_logprobs`: [B, S, H, D]. Deterministic steps (zero sigma) use `0` as a placeholder.
+
+With preprocessed inputs, `actions` is also in model space. For raw π0.5 `items` with `robot_obs`, `actions` includes
+postprocessing. Use `application/msgpack` for binary tensor transport.
+
+A stale version returns HTTP 409. If a failed update leaves the engine in
+`requires_recovery`, inference returns HTTP 503. Recreate the engine with
+known weights before resuming rollouts.
+
 ## Limitations
 
 - Pause generation while updating weights. Resume only after every selected stage finishes successfully.

@@ -95,6 +95,12 @@ class Pi05ImageProcessor:
     def _to_tensor(self, image: Any) -> torch.Tensor:
         if isinstance(image, Image.Image):
             return pil_image_to_tensor(image)
+        if isinstance(image, list):
+            image = np.asarray(image)
+            if image.dtype.kind in "iu":
+                if (image < 0).any() or (image > 255).any():
+                    raise ValueError("Integer image pixels must be in [0, 255].")
+                image = image.astype(np.uint8)
         if isinstance(image, np.ndarray):
             if image.ndim != 3 or image.shape[-1] != 3:
                 raise ValueError(f"Expected an HWC ndarray with 3 channels, got shape {image.shape}.")

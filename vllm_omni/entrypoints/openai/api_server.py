@@ -257,7 +257,7 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
 )
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic import router as positronic_router
-from vllm_omni.entrypoints.serve import weight_transfer_api
+from vllm_omni.entrypoints.serve import policy_batch_api, weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
 from vllm_omni.entrypoints.serve.profile.utils import (
@@ -495,6 +495,8 @@ async def omni_run_server_worker(
             from vllm_omni.diffusion.models.seedvr2.long_video import register_routes
 
             register_routes(app, args.port)
+
+        await policy_batch_api.register_routes(app, engine_client, od_config)
 
         # OMNI: Mount the weight-transfer admin routes only when the feature
         # is enabled via weight_transfer_config (mirrors upstream vLLM, which
