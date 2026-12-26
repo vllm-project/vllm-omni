@@ -138,8 +138,6 @@
         "baseline": {
           "A3": {
             "request_throughput": 15.898,
-            "audio_throughput": 70.3874,
-            "mean_e2el_ms": 4080.9011,
             "mean_audio_ttfp_ms": 2182.9001,
             "mean_audio_rtf": 0.9549
           }

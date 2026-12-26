@@ -58,8 +58,7 @@
         "baseline": {
           "H100": {
             "request_throughput": 0.0095,
-            "mean_e2el_ms": 105238.0921,
-            "mean_peak_memory_mb": 35374.6
+            "mean_e2el_ms": 105238.0921
           }
         }
       }
@@ -128,8 +127,7 @@
         "baseline": {
           "A3": {
             "request_throughput": 0.0033,
-            "mean_e2el_ms": 300299.0453,
-            "mean_peak_memory_mb": 58102
+            "mean_e2el_ms": 300299.0453
           }
         }
       }

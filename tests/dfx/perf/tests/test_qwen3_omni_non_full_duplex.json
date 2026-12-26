@@ -537,11 +537,7 @@
         "baseline": {
           "A3": {
             "request_throughput": 0.5014,
-            "audio_throughput": 1.6782,
-            "mean_e2el_ms": 1994.4752,
             "mean_ttft_ms": 110.8445,
-            "mean_tpot_ms": 24.5471,
-            "mean_itl_ms": 24.5696,
             "mean_audio_ttfp_ms": 178.8691,
             "mean_audio_rtf": 0.6021
           }
@@ -611,11 +607,7 @@
         "baseline": {
           "A3": {
             "request_throughput": 4.0622,
-            "audio_throughput": 14.1946,
-            "mean_e2el_ms": 3844.3706,
             "mean_ttft_ms": 162.0069,
-            "mean_tpot_ms": 36.3893,
-            "mean_itl_ms": 36.2468,
             "mean_audio_ttfp_ms": 359.8593,
             "mean_audio_rtf": 1.1201
           }
@@ -689,11 +681,7 @@
         "baseline": {
           "A3": {
             "request_throughput": 5.221,
-            "audio_throughput": 19.0778,
-            "mean_e2el_ms": 6047.0355,
             "mean_ttft_ms": 176.5119,
-            "mean_tpot_ms": 52.7158,
-            "mean_itl_ms": 52.3557,
             "mean_audio_ttfp_ms": 483.7958,
             "mean_audio_rtf": 1.6751
           }
@@ -763,11 +751,7 @@
         "baseline": {
           "A3": {
             "request_throughput": 5.829,
-            "audio_throughput": 21.3072,
-            "mean_e2el_ms": 10842.9153,
             "mean_ttft_ms": 245.3182,
-            "mean_tpot_ms": 86.7325,
-            "mean_itl_ms": 86.7303,
             "mean_audio_ttfp_ms": 807.0819,
             "mean_audio_rtf": 2.998
           }
