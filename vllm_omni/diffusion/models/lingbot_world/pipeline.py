@@ -456,6 +456,7 @@ def _preprocess_lingbot_request(
     request: OmniDiffusionRequest,
     *,
     configured_action_root: str | None,
+    action_root_from_env: bool,
     stepwise: bool,
 ) -> OmniDiffusionRequest:
     """Materialize request-local files once before dispatching GPU workers."""
@@ -517,7 +518,12 @@ def _preprocess_lingbot_request(
             if not configured_action_root:
                 raise ValueError(
                     "sampling_params.extra_args.action_path requires a trusted action root configured by "
-                    f"model_config.lingbot_action_root or {_ACTION_ROOT_ENV}."
+                    "model_config.lingbot_action_root."
+                )
+            if action_root_from_env:
+                logger.warning_once(
+                    "VLLM_OMNI_LINGBOT_ACTION_ROOT is deprecated and will be removed in a future release. "
+                    "Set model_config.lingbot_action_root instead."
                 )
             action_directory = resolve_trusted_action_directory(
                 action_path,
@@ -549,11 +555,17 @@ def get_lingbot_world_pre_process_func(
 ) -> Callable[[OmniDiffusionRequest], OmniDiffusionRequest]:
     """Resolve the trusted action root once, then bind the request helper."""
     model_config = getattr(od_config, "model_config", None) or {}
-    configured_action_root = model_config.get("lingbot_action_root") or os.environ.get(_ACTION_ROOT_ENV)
+    configured_action_root = model_config.get("lingbot_action_root")
+    action_root_from_env = False
+    if not configured_action_root and os.environ.get(_ACTION_ROOT_ENV):
+        # Deprecated fallback: warn on the first request that resolves an action_path through it.
+        configured_action_root = os.environ[_ACTION_ROOT_ENV]
+        action_root_from_env = True
     stepwise = bool(getattr(od_config, "step_execution", False) or getattr(od_config, "streaming_output", False))
     return partial(
         _preprocess_lingbot_request,
         configured_action_root=configured_action_root,
+        action_root_from_env=action_root_from_env,
         stepwise=stepwise,
     )
 
