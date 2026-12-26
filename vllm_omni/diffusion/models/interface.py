@@ -213,6 +213,10 @@ class SupportsSamplingStep(Protocol):
 def supports_step_execution(pipeline: object) -> bool:
     """Return whether the pipeline implements either supported step protocol."""
 
+    # Runtime protocols check attribute presence, so subclasses inheriting
+    # step methods need an explicit way to opt out.
+    if getattr(pipeline, "supports_step_execution", None) is False:
+        return False
     return isinstance(pipeline, SupportsStepExecution) or (
         isinstance(pipeline, SupportsSamplingStep) and pipeline.denoise_step_updates_state
     )

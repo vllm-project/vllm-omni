@@ -536,7 +536,9 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         from transformers import AutoTokenizer
 
         tok_name = getattr(vllm_config.model_config, "tokenizer", None) or vllm_config.model_config.model
-        _tok = AutoTokenizer.from_pretrained(tok_name, trust_remote_code=True)
+        _tok = AutoTokenizer.from_pretrained(
+            tok_name, revision=vllm_config.model_config.tokenizer_revision, trust_remote_code=True
+        )
         for t in ["<|vision_start|>", "<|vision_end|>"]:
             if t not in _tok.get_vocab():
                 _tok.add_tokens([t])

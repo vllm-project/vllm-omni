@@ -160,9 +160,27 @@ def test_checkpoint_root(tmp_path, monkeypatch, mocker, source, preprocessor):
     assert base.call_args.kwargs["tokenizer"] is tokenizer.return_value
     assert config.model == model and list(root.iterdir()) == before
     if source == "remote":
-        download.assert_called_once_with(model, "pinned", ["*"])
+        download.assert_called_once_with(model, cache_dir=None, allow_patterns=["*"], revision="pinned")
     else:
         download.assert_not_called()
+
+
+def test_streaming_keeps_sensenova_request_execution():
+    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+    from vllm_omni.diffusion.models.interface import supports_step_execution
+
+    assert supports_step_execution(BagelPipeline)
+    assert not supports_step_execution(SenseNovaVisionPipeline)
+    assert not supports_step_execution(_pipeline())
+    config = SimpleNamespace(model_class_name="SenseNovaVisionPipeline", streaming_output=True, step_execution=False)
+    engine = object.__new__(DiffusionEngine)
+    assert engine._resolve_execution_mode(config) == DiffusionExecutionMode.REQUEST_BATCH
+    assert not config.step_execution
+
+
+def test_explicit_step_execution_rejected_before_loading():
+    with pytest.raises(ValueError, match="step_execution=False"):
+        SenseNovaVisionPipeline(od_config=SimpleNamespace(step_execution=True))
 
 
 def _contexts() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], tuple[int, int]]:

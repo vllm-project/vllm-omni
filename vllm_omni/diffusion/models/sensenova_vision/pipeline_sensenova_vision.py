@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from copy import copy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import PIL.Image
@@ -129,6 +129,10 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     for the tokenizer).
     """
 
+    # BAGEL's step hooks bypass forward(), including per-mode defaults,
+    # multi-view reconstruction and the mixed caption/image output.
+    supports_step_execution: ClassVar[bool] = False
+
     # SenseNovaVision checkpoint overrides applied on top of BAGEL.
     _sensenova_vision_max_latent_size = 64
     _sensenova_vision_vit_max_num_patch_per_side = 70
@@ -137,13 +141,18 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     _sensenova_vision_vit_transform = (980, 224, 14)
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
+        if getattr(od_config, "step_execution", False):
+            raise ValueError("SenseNovaVisionPipeline requires request execution. Set step_execution=False.")
+
         # Resolve the checkpoint root exactly like the BAGEL core (local dir,
         # otherwise HF snapshot).
         model = od_config.model
         if os.path.exists(model):
             model_path = model
         else:
-            model_path = download_weights_from_hf_specific(model, od_config.revision, ["*"])
+            model_path = download_weights_from_hf_specific(
+                model, cache_dir=None, allow_patterns=["*"], revision=od_config.revision
+            )
 
         # Share one resolved snapshot with the inherited config and weight loaders.
         model_path = os.path.abspath(model_path)

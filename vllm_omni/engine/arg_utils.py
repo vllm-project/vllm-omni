@@ -585,7 +585,7 @@ class OmniEngineArgs(EngineArgs):
         try:
             from transformers import PretrainedConfig
 
-            config_dict, _ = PretrainedConfig.get_config_dict(self.model)
+            config_dict, _ = PretrainedConfig.get_config_dict(self.model, revision=self.revision)
             if config_dict.get("model_type"):
                 return  # config.json already has model_type, no patching needed
         except Exception:

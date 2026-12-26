@@ -34,6 +34,16 @@ def test_explicit_metadata_fallback_is_sensenova_only(tmp_path):
 
 
 def test_prepare_ar_config_uses_selected_snapshot(tmp_path, mocker):
+    from transformers import PretrainedConfig
+
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+
+    args = object.__new__(OmniEngineArgs)
+    args.model = "org/model"
+    args.model_arch = "OmniSenseNovaVisionForConditionalGeneration"
+    args.revision = "v2"
+    root = mocker.patch.object(PretrainedConfig, "get_config_dict", return_value=({}, {}))
+    mocker.patch("vllm_omni.engine.arg_utils.tempfile.mkdtemp", return_value=str(tmp_path))
     load = mocker.patch(
         "vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision.get_hf_file_to_dict",
         side_effect=[{"hidden_size": 64}, {"patch_size": 14}],
@@ -41,19 +51,17 @@ def test_prepare_ar_config_uses_selected_snapshot(tmp_path, mocker):
     register = mocker.patch(
         "vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision.register_vllm_sensenova_vision_tokenizer"
     )
-    patched = tmp_path / "patched"
-    patched.mkdir()
-    config = patched / "config.json"
-    config.write_text('{"model_type": "bagel"}')
+    args._patch_empty_hf_config("bagel")
+    prepare_sensenova_vision_config(args.model, args._temp_config_dir, args.revision)
 
-    prepare_sensenova_vision_config("org/model", str(patched), revision="v2")
-
+    root.assert_called_once_with("org/model", revision="v2")
     assert load.call_args_list == [
         mocker.call("llm_config.json", "org/model", revision="v2"),
         mocker.call("vit_config.json", "org/model", revision="v2"),
     ]
-    assert json.loads(config.read_text()) == {
+    assert json.loads((tmp_path / "config.json").read_text()) == {
         "model_type": "bagel",
+        "architectures": [args.model_arch],
         "llm_config": {"hidden_size": 64},
         "vit_config": {"patch_size": 14},
     }
