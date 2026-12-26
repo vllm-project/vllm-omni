@@ -270,7 +270,7 @@ def test_chunk_delivered_while_pipeline_forward_is_blocked() -> None:
         delivered.set()
 
     executor.register_chunk_ready_handler(deliver)
-    messages = queue.Queue()
+    messages: queue.Queue[AsyncDiffusionOutput] = queue.Queue()
 
     def receive(timeout=None):
         try:
@@ -415,6 +415,9 @@ def test_finalization_does_not_pop_reused_request_output_state() -> None:
 def test_engine_registers_chunk_handler_only_for_request_streaming(monkeypatch, streaming, step_execution):
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.step_execution = step_execution
+    engine.execution_mode = (
+        DiffusionExecutionMode.STEP_BATCH if step_execution else DiffusionExecutionMode.REQUEST_BATCH
+    )
     executor = MagicMock()
     executor_class = MagicMock(return_value=executor)
     monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.DiffusionExecutor.get_class", lambda _: executor_class)
