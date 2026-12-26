@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import importlib
 import multiprocessing as mp
 import os
 import queue
@@ -457,9 +458,55 @@ def _flashinfer_tune_signature(request: Any) -> str:
 
 
 def _get_mem_allocator_instance() -> Any:
+    if current_omni_platform.device_type == "npu":
+        from vllm_ascend.device_allocator.camem import CaMemAllocator
+
+        return CaMemAllocator.get_instance()
+
     from vllm.device_allocator import get_mem_allocator_instance
 
     return get_mem_allocator_instance()
+
+
+@contextmanager
+def _use_diffusion_memory_pool(allocator: Any, tag: str):
+    """Keep framework cache-release helpers out of an active NPU pool."""
+    if current_omni_platform.device_type != "npu":
+        with allocator.use_memory_pool(tag=tag):
+            yield
+        return
+
+    targets: list[tuple[Any, Any, Any]] = []
+    for module_name in ("diffusers.models.modeling_utils", "diffusers.utils.torch_utils"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        original = getattr(module, "empty_device_cache", None)
+        if not callable(original):
+            continue
+
+        def empty_device_cache(device_type: str | None = None, _original: Any = original):
+            if device_type is None:
+                return
+            try:
+                is_npu = torch.device(device_type).type == "npu"
+            except (RuntimeError, TypeError, ValueError):
+                return _original(device_type)
+            if is_npu:
+                return
+            return _original(device_type)
+
+        targets.append((module, original, empty_device_cache))
+
+    for module, _original, wrapper in targets:
+        module.empty_device_cache = wrapper
+    try:
+        with allocator.use_memory_pool(tag=tag):
+            yield
+    finally:
+        for module, original, _wrapper in targets:
+            module.empty_device_cache = original
 
 
 def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmConfig) -> Any:
@@ -1905,7 +1952,7 @@ class DiffusionWorker:
         if allocator is None:
             return nullcontext()
         logger.info(f"[Worker {self.rank}] Activating Diffusion CuMem pool for tag: {tag}")
-        return allocator.use_memory_pool(tag=tag)
+        return _use_diffusion_memory_pool(allocator, tag)
 
     def _shutdown_services(self, owns_parallel: bool) -> Exception | None:
         lora_error = None
