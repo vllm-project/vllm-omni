@@ -342,6 +342,42 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
     assert cache.manager.block_pool.get_num_free_blocks() == free
 
 
+def test_runner_retries_failed_segment_cleanup(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    cache = make_cache()
+    owner = make_state(cache)
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._sessions = {"session": owner}
+    runner._pending_cleanup = {}
+    runner._ar_diffusion_capability = None
+    runner.noisy_kv_cache = None
+    pool = cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    state = owner.segmented("main")
+    first, second = append(state, (3, 5))
+    release = cache.release_history
+    blocked = state._allocations[first].adapter
+
+    def refuse(adapter):
+        if adapter is blocked:
+            raise RuntimeError("release refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    with pytest.raises(RuntimeError, match="release refused"):
+        state.retain((second,))
+    runner._release_session("session", reset_model=False, reason="failure", suppress_errors=True)
+    assert tuple(state._allocations) == (first,)
+    assert "session" not in runner._sessions
+    with pytest.raises(RuntimeError, match="pending KV cleanup"):
+        runner._get_or_create_session("session")
+    monkeypatch.setattr(cache, "release_history", release)
+    runner.close_session("session")
+    assert not runner._pending_cleanup
+    assert pool.get_num_free_blocks() == free
+
+
 @pytest.mark.parametrize("operation", ["close", "reset"])
 def test_session_lifecycle_releases_pending_and_committed(operation):
     cache = make_cache()
