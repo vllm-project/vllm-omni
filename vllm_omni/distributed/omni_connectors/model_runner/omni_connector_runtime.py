@@ -399,6 +399,10 @@ class _OmniConnectorRuntimeMixin:
             if isinstance(state, dict):
                 state.pop(key, None)
 
+    def _has_active_external_req_id(self, ext_id: str) -> bool:
+        """Return True when another live internal request still maps to *ext_id*."""
+        return ext_id in self._request_ids_mapping.values()
+
     def cleanup_finished_request(self, req_id: str) -> None:
         """Clean up per-request state after a request is fully finished.
 
@@ -434,7 +438,7 @@ class _OmniConnectorRuntimeMixin:
         self._drop_full_payload_token_end(req_id)
         ext_id = self._request_ids_mapping.pop(req_id, None)
         keys_to_clean: list[str] = [req_id]
-        if ext_id is not None and ext_id != req_id:
+        if ext_id is not None and ext_id != req_id and not self._has_active_external_req_id(ext_id):
             keys_to_clean.append(ext_id)
 
         with self._lock:
