@@ -83,7 +83,10 @@ def v2(runner, mocker):
     def load(parent):
         from vllm.v1.worker.gpu import model_runner as upstream
 
-        parent.model_state = upstream.init_model_state(None, model, result.encoder_cache, runner.device)
+        if omni_model_runner._UPSTREAM_HAS_MODEL_STATE_HOOK:
+            parent.model_state = parent._init_model_state()
+        else:
+            parent.model_state = upstream.init_model_state(None, model, result.encoder_cache, runner.device)
 
     mocker.patch.object(GPUModelRunner, "load_model", load)
     result.load_model()
