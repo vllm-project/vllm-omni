@@ -130,6 +130,17 @@ def test_tap_while_moving_pulses_only_the_first_frame(updates) -> None:
     assert actions == [_f("w", "w", "w"), _f("wj", "w", "w"), _f("w", "w", "w")]
 
 
+@pytest.mark.parametrize("remaining", ["wj", "wi"])
+def test_partial_release_preserves_overlapping_turn_taps(remaining: str) -> None:
+    actions, _ = _run([[_hold("w")], [_hold("wj", "wij", remaining, "w")], []])
+    assert actions[1:] == [_f("wij", "w", "w"), _f("w", "w", "w")]
+
+
+def test_separate_opposite_turns_do_not_combine() -> None:
+    actions, _ = _run([[_hold("w")], [_hold("wj", "w", "wl", "w")]])
+    assert actions[1] == _f("wl", "w", "w")
+
+
 def test_turn_tapped_while_adding_a_movement_key() -> None:
     actions, _ = _run([[_hold("w")], [_hold("wj", "wdj", "wd")], []])
     assert actions[1:] == [_f("wdj", "wd", "wd"), _f("wd", "wd", "wd")]
