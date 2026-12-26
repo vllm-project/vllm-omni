@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import gc
 import os
 
 import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import current_stream, set_random_seed
 from vllm.v1.utils import report_usage_stats
@@ -130,7 +130,7 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             set_random_seed(self.model_config.seed)
 
             # Now take memory snapshot after NCCL is initialized
-            gc.collect()
+            freeze_gc_heap()
             torch.accelerator.empty_cache()
 
             # take current memory snapshot

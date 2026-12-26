@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
 import time
 
 from vllm.logger import init_logger
 from vllm.tracing import instrument
+from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.v1.worker.gpu_worker import CompilationTimes
 from vllm.v1.worker.xpu_worker import XPUWorker
 
@@ -30,4 +32,8 @@ class XPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase, XPUWorker):
         start = time.perf_counter()
         self.model_runner.profile_run()
         self._capture_auxiliary_graphs()
-        return CompilationTimes(language_model=time.perf_counter() - start, encoder=0.0)
+        elapsed = time.perf_counter() - start
+        gc.unfreeze()
+        freeze_gc_heap()
+        maybe_attach_gc_debug_callback()
+        return CompilationTimes(language_model=elapsed, encoder=0.0)

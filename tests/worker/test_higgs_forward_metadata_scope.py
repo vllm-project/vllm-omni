@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
 from types import SimpleNamespace
 
 import pytest
@@ -34,10 +35,13 @@ def test_auxiliary_capture_finishes_before_worker_readiness(monkeypatch, generat
     worker.use_v2_model_runner = generation
     model = SimpleNamespace(capture_auxiliary_graphs=capture) if enabled else SimpleNamespace()
     worker.model_runner = SimpleNamespace(model=model, profile_run=lambda: events.append("warmup"))
-    if fail:
-        with pytest.raises(RuntimeError, match="auxiliary capture failed"):
+    try:
+        if fail:
+            with pytest.raises(RuntimeError, match="auxiliary capture failed"):
+                worker.compile_or_warm_up_model()
+        else:
             worker.compile_or_warm_up_model()
-    else:
-        worker.compile_or_warm_up_model()
-        events.append("ready")
+            events.append("ready")
+    finally:
+        gc.unfreeze()
     assert events == ["warmup"] + (["capture"] if enabled else []) + ([] if fail else ["ready"])
