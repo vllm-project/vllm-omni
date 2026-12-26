@@ -1,0 +1,21 @@
+[graph_r1] Capturing CUDA graphs (PIECEWISE):   0%|          | 0/4 [00:00<?, ?it/s]
+[graph_r1] Capturing CUDA graphs (PIECEWISE):  75%|███████▌  | 3/4 [00:00<00:00, 26.69it/s]
+[graph_r1] Capturing CUDA graphs (PIECEWISE): 100%|██████████| 4/4 [00:00<00:00, 27.41it/s]
+[graph_r1] Capturing CUDA graphs (FULL):   0%|          | 0/3 [00:00<?, ?it/s]
+[graph_r1] Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:00<00:00, 33.92it/s]
+[graph_r1] reProc_stage0_replica0 pid=598843)[0;0m [32mINFO[0m [90m12-21 14:29:24[0m [90m[model_runner.py:1247][0m Graph capturing finished in 2 secs, took 0.04 GiB
+[graph_r1] capture-event lines after startup: 0
+[graph_r2] Capturing CUDA graphs (PIECEWISE):   0%|          | 0/4 [00:00<?, ?it/s]
+[graph_r2] Capturing CUDA graphs (PIECEWISE):  75%|███████▌  | 3/4 [00:00<00:00, 29.78it/s]
+[graph_r2] Capturing CUDA graphs (PIECEWISE): 100%|██████████| 4/4 [00:00<00:00, 30.41it/s]
+[graph_r2] Capturing CUDA graphs (FULL):   0%|          | 0/3 [00:00<?, ?it/s]
+[graph_r2] Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:00<00:00, 38.20it/s]
+[graph_r2] reProc_stage0_replica0 pid=636325)[0;0m [32mINFO[0m [90m12-21 14:47:05[0m [90m[model_runner.py:1247][0m Graph capturing finished in 1 secs, took 0.04 GiB
+[graph_r2] capture-event lines after startup: 0
+[graph_r3] Capturing CUDA graphs (PIECEWISE):   0%|          | 0/4 [00:00<?, ?it/s]
+[graph_r3] Capturing CUDA graphs (PIECEWISE):  75%|███████▌  | 3/4 [00:00<00:00, 27.36it/s]
+[graph_r3] Capturing CUDA graphs (PIECEWISE): 100%|██████████| 4/4 [00:00<00:00, 27.59it/s]
+[graph_r3] Capturing CUDA graphs (FULL):   0%|          | 0/3 [00:00<?, ?it/s]
+[graph_r3] Capturing CUDA graphs (FULL): 100%|██████████| 3/3 [00:00<00:00, 32.58it/s]
+[graph_r3] reProc_stage0_replica0 pid=660600)[0;0m [32mINFO[0m [90m12-21 14:58:28[0m [90m[model_runner.py:1247][0m Graph capturing finished in 2 secs, took 0.04 GiB
+[graph_r3] capture-event lines after startup: 0
