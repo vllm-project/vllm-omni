@@ -22,6 +22,7 @@ from vllm_omni.engine.duplex.events import (
     DuplexRawEvent,
     ErrorEvent,
     InputCommitted,
+    InputUnitDone,
     ItemAdded,
     ItemCreated,
     ItemDone,
@@ -83,6 +84,10 @@ _SESSION_ID_ON_WIRE = {
 }
 #: Classes whose wire object carries ``epoch`` by contract.
 _EPOCH_ON_WIRE = {Listen, TurnEvent, OverlapDecision}
+#: Required fields of classes that cannot be built without arguments.
+_REQUIRED_FIELDS: dict[type[DuplexEvent], dict[str, object]] = {
+    InputUnitDone: {"audio_end_us": 0, "decision": "listen"},
+}
 
 
 def _public_event_classes() -> list[type[DuplexEvent]]:
@@ -97,7 +102,7 @@ def _public_event_classes() -> list[type[DuplexEvent]]:
 
 @pytest.mark.parametrize("event_cls", _public_event_classes(), ids=lambda cls: cls.__name__)
 def test_to_realtime_renders_wire_type_event_id_and_documented_fields(event_cls: type[DuplexEvent]):
-    event = event_cls(session_id="duplex-hidden", epoch=7)
+    event = event_cls(session_id="duplex-hidden", epoch=7, **_REQUIRED_FIELDS.get(event_cls, {}))
 
     wire = event.to_realtime()
 
@@ -236,7 +241,7 @@ def test_session_closed_and_expired_are_the_only_terminal_events():
         "session_id": "sid",
         "reason": "idle_timeout",
     }
-    non_terminal = [cls for cls in _public_event_classes() if cls().is_terminal]
+    non_terminal = [cls for cls in _public_event_classes() if cls(**_REQUIRED_FIELDS.get(cls, {})).is_terminal]
     assert non_terminal == [SessionClosed, SessionExpired]
 
 
