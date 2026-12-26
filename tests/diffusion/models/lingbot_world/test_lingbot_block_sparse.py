@@ -94,6 +94,12 @@ def test_per_head_per_row_topk_and_partial_query():
     assert mask.tolist() == [[[[1, 1, 0, 0, 1], [1, 0, 0, 1, 1]], [[1, 0, 0, 1, 1], [1, 1, 0, 0, 1]]]]
 
 
+@pytest.mark.parametrize("plan", [(0, 1, 1), (1, 0, 1)])
+def test_sparse_plan_requires_both_protected_ends(plan):
+    with pytest.raises(ValueError, match="Invalid protected columns"):
+        build_protected_block_map(torch.zeros(1, 128, 1, 1), torch.zeros(1, 384, 1, 1), *plan, block_size=128)
+
+
 def test_protected_ends_can_cover_the_entire_window():
     q = torch.zeros(1, 65, 2, 4)
     k = torch.zeros(1, 257, 2, 4)

@@ -315,17 +315,17 @@ def test_npu_host_lengths_preserve_gather_without_device_readback(monkeypatch, b
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("use_host_lengths", [True, False])
 @pytest.mark.parametrize(
-    "lengths,error",
+    "q_len,kv_len,error",
     [
-        ((2, 5), "matching singleton"),
-        ((3, 0), "matching singleton"),
-        ((3, 13), "matching singleton"),
-        ((3, 9), "too short"),
-        (None, "within the table capacity"),
+        (2, 5, "matching singleton"),
+        (3, 0, "within the table capacity"),
+        (3, 13, "within the table capacity"),
+        (3, 9, "too short"),
     ],
 )
-def test_npu_rejects_invalid_gather_metadata(monkeypatch, lengths, error):
+def test_npu_rejects_invalid_gather_metadata(monkeypatch, use_host_lengths, q_len, kv_len, error):
     monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
     with pytest.raises(ValueError, match=error):
         ar_diffusion_paged_attention(
@@ -333,17 +333,47 @@ def test_npu_rejects_invalid_gather_metadata(monkeypatch, lengths, error):
             torch.zeros(3, 4, N_HEADS, HEAD_DIM),
             torch.zeros(3, 4, N_HEADS, HEAD_DIM),
             block_table=torch.tensor([[0, 1]]),
-            query_start_loc=torch.tensor([0, 3]),
-            seq_lens=torch.tensor([13 if lengths is None else lengths[1]]),
+            query_start_loc=torch.tensor([0, q_len]),
+            seq_lens=torch.tensor([kv_len]),
             max_query_len=3,
             max_seq_len=12,
             softmax_scale=HEAD_DIM**-0.5,
-            npu_lengths=lengths,
+            npu_lengths=(q_len, kv_len) if use_host_lengths else None,
         )
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("bsa", [(), (1, 1, 0), (1, 1, 2)])
+@pytest.mark.parametrize("host_lengths", [None, (3, 5)])
+@pytest.mark.parametrize(
+    "starts,lengths,rows,batch",
+    [
+        ([0, 3], [], 1, 1),
+        ([0, 1, 3], [5, 5], 2, 1),
+        ([0, 1, 3], [5], 1, 1),
+        ([0, 3], [5], 2, 1),
+        ([0, 3], [5], 1, 2),
+    ],
+)
+def test_npu_rejects_non_singleton_gather(monkeypatch, host_lengths, starts, lengths, rows, batch):
+    monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
+    pool = torch.zeros(3, 4, N_HEADS, HEAD_DIM)
+    with pytest.raises(ValueError, match="singleton"):
+        ar_diffusion_paged_attention(
+            _MockNPUQuery(torch.zeros(batch, 3, N_HEADS, HEAD_DIM)),
+            pool,
+            pool,
+            block_table=torch.zeros(rows, 3, dtype=torch.long),
+            query_start_loc=torch.tensor(starts),
+            seq_lens=torch.tensor(lengths, dtype=torch.int32),
+            max_query_len=3,
+            max_seq_len=12,
+            softmax_scale=HEAD_DIM**-0.5,
+            npu_lengths=host_lengths,
+        )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("bsa", [(), (0, 0, 0), (1, 1, 0), (1, 1, 2), (0, 1, 1)])
 def test_npu_host_lengths_custom_op_preserves_mutation_and_valid_lengths(monkeypatch, bsa):
     query = torch.randn(3, N_HEADS, HEAD_DIM)
     keys, values = torch.randn_like(query), torch.randn_like(query)
@@ -355,7 +385,7 @@ def test_npu_host_lengths_custom_op_preserves_mutation_and_valid_lengths(monkeyp
 
     def attention(q, kc, vc, **kwargs):
         seen.append(kwargs["npu_lengths"])
-        assert kwargs["npu_bsa"] == (bsa or None)
+        assert kwargs["npu_bsa"] == (bsa if any(bsa) else None)
         # Return independent storage, as required by the custom-op contract.
         return q + kc.flatten(0, 1)[slots] + vc.flatten(0, 1)[slots]
 

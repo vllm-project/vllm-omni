@@ -1145,8 +1145,8 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("Causal frame-window sizes must be positive, except sink_size which may be zero.")
         if local_attn_size != -1 and local_attn_size <= 0:
             raise ValueError("local_attn_size must be -1 or a positive frame count.")
-        cache_window_frames = local_attn_size if local_attn_size != -1 else sliding_window_num_frames
-        if cache_window_frames < sink_size + num_frames_per_block:
+        self._cache_window_frames = local_attn_size if local_attn_size != -1 else sliding_window_num_frames
+        if self._cache_window_frames < sink_size + num_frames_per_block:
             raise ValueError("The causal cache window must fit all sink frames and one complete current block.")
         if qk_norm != "rms_norm_across_heads":
             raise ValueError(
@@ -1352,10 +1352,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("latent height/width must align with the configured LingBot patch size.")
         post_patch_height = latent_height // patch_height
         post_patch_width = latent_width // patch_width
-        window_frames = (
-            self.config.local_attn_size if self.config.local_attn_size != -1 else self.config.sliding_window_num_frames
-        )
-        max_tokens = int(window_frames * post_patch_height * post_patch_width)
+        max_tokens = int(self._cache_window_frames * post_patch_height * post_patch_width)
         num_local_heads = self.blocks[0].self_attn.num_sp_heads
         memory_config = getattr(self, "worldkv_config", None)
         if memory_config is not None:
@@ -1712,7 +1709,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                         tokens_per_frame=tokens_per_frame,
                         current_start=current_start,
                         sink_tokens=sink_tokens,
-                        window_frames=self.config.sliding_window_num_frames,
+                        window_frames=self._cache_window_frames,
                         keep_ratio=self.bsa_keep_ratio,
                     )
                     cache.self_attention = [

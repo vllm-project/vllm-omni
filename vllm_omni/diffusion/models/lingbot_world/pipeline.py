@@ -729,9 +729,8 @@ class LingBotWorldCausalDMDPipeline(
                 or share_first_block
                 or worldkv_value is not None
                 or self._lingbot_leased_post_attention
-                or self._lingbot_pixel_output_mode != "native"
             ):
-                raise ValueError("LingBot NPU BSA requires clean, unshared paged KV and native output without leases.")
+                raise ValueError("LingBot NPU BSA requires clean, unshared paged KV without leases or WorldKV.")
             resolve_block_sparse_provider("mindiesd", "bf16", self.device, dtype, 128, BLOCK_SIZE)
             logger.info("LingBot NPU BSA enabled with requested keep ratio %s/%s", *bsa_ratio)
         model = od_config.model
