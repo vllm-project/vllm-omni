@@ -19,6 +19,24 @@ Both topologies support all four modalities: `text2img`, `img2img`, `img2text`, 
 
 > **Note**: These examples work with the default configuration on an **NVIDIA A100 (80GB)**. We also tested on dual **NVIDIA RTX 5000 Ada (32GB each)**. For dual-GPU setups, modify the deploy YAML to distribute stages across devices.
 
+## Ordered reference images (single-stage)
+
+For one image edit, send up to four ordered `image_url` parts (base64 image data URLs)
+followed by a text instruction in the same user message to `/v1/chat/completions`.
+For example, ask the model to keep the shape from image 1 and apply the texture
+from image 2. All references condition the same output. Set the output size
+explicitly or let the first reference determine the default canvas.
+
+For offline inference, pass a list of PIL images in one prompt:
+
+```python
+prompt = {
+    "prompt": "Keep the shape from image 1 and apply the texture from image 2.",
+    "multi_modal_data": {"image": [shape_image, texture_image]},
+    "modalities": ["image"],
+}
+```
+
 ## Launch the Server
 
 ### Two-Stage (Default)

@@ -23,6 +23,7 @@ See ``images/README.md`` (utils vs helpers, no overlap).
 
 import io
 import json
+from collections.abc import Sequence
 from http import HTTPStatus
 from numbers import Integral
 from typing import Any
@@ -65,6 +66,10 @@ def _get_max_edit_input_images(raw_request: Request, engine_client: Any) -> int 
 
     if not supports_multimodal_inputs:
         return 1
+    if getattr(od_config, "model_class_name", None) == "BagelPipeline":
+        stages = getattr(raw_request.app.state, "stage_configs", None) or getattr(engine_client, "stage_configs", None)
+        if stages and len(stages) > 1:
+            return 1
 
     max_input_images = getattr(od_config, "max_multimodal_image_inputs", None)
     if max_input_images is None:
@@ -189,7 +194,7 @@ def _generated_size_str(images: list[Any], fallback: str | None) -> str | None:
 
 
 async def _load_input_images(
-    inputs: list[str],
+    inputs: Sequence[str | UploadFile],
     *,
     normalize_rgb: bool = True,
 ) -> list[Image.Image]:
@@ -230,7 +235,7 @@ async def _load_input_images(
                 raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
 
         # 3. UploadFile
-        elif hasattr(inp, "file"):
+        elif not isinstance(inp, str) and hasattr(inp, "file"):
             try:
                 img_data = await inp.read()
                 img = open_image(io.BytesIO(img_data))

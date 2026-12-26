@@ -3205,3 +3205,25 @@ def test_image_routes_inherit_engine_defaults(test_client: TestClient, route: st
         assert params.extra_args["flow_shift"] == 5.0
         params.extra_args["flow_shift"] = 9.0
     assert defaults.extra_args == {"flow_shift": 5.0}
+
+
+def test_two_stage_bagel_rejects_multiple_images_before_loading(async_omni_test_client, monkeypatch):
+    import vllm_omni.entrypoints.openai.api_server as api_server_module
+
+    engine = async_omni_test_client.app.state.engine_client
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(
+        model_class_name="BagelPipeline", supports_multimodal_inputs=True, max_multimodal_image_inputs=4
+    )
+
+    def fail_load(*args, **kwargs):
+        pytest.fail("The Thinker's single-image limit must be checked before loading")
+
+    monkeypatch.setattr(api_server_module, "_load_input_images", fail_load)
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16))) for _ in range(2)],
+        data={"prompt": "edit"},
+    )
+    assert response.status_code == 400
+    assert "single image" in response.json()["detail"]
+    assert engine.captured_prompt is None

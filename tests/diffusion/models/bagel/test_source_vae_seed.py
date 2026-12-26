@@ -133,3 +133,41 @@ def test_tiled_vae_seed_is_independent_of_tile_execution_order(monkeypatch):
 
     assert torch.equal(first, repeat)
     assert not torch.equal(first[0], first[1])
+
+
+@pytest.mark.parametrize("seed", [0, 42, (1 << 64) - 1])
+def test_ordered_reference_latents_are_reproducible(source_pipeline, encode_source_image, monkeypatch, seed):
+    single = encode_source_image(seed)
+    latents = []
+
+    def record_vae(vae, cache, **kwargs):
+        with pytest.raises(_SourceLatentReadyError) as exc:
+            Bagel.forward_cache_update_vae(source_pipeline.bagel, vae, cache, **kwargs)
+        latents.append(exc.value.latent)
+        return cache
+
+    def encode(count, request_seed):
+        latents.clear()
+        images = [Image.new("RGB", (64, 64))] * count
+        prompt = {"prompt": "edit", "multi_modal_data": {"image": images}}
+        sampling = OmniDiffusionSamplingParams(height=64, width=64, seed=request_seed)
+        with pytest.raises(StopIteration):
+            source_pipeline._forward_single(prompt, sampling)
+        assert len(latents) == count
+        return torch.stack(latents)
+
+    monkeypatch.setattr(source_pipeline.bagel, "forward_cache_update_vae", record_vae)
+    monkeypatch.setattr(source_pipeline.bagel, "forward_cache_update_vit", lambda cache, **kw: cache)
+    monkeypatch.setattr(source_pipeline.bagel, "prepare_prompts", Mock(side_effect=StopIteration))
+    source_pipeline.tokenizer = Mock()
+    with torch.random.fork_rng(devices=[]):
+        first = encode(4, seed)
+        assert torch.equal(first[0], single)
+        assert len(first.unique(dim=0)) == 4
+        torch.randn(32)
+        state = torch.random.get_rng_state()
+        assert torch.equal(first, encode(4, seed))
+        assert torch.equal(first[:2], encode(2, seed))
+        assert not torch.equal(first, encode(4, 7))
+        assert torch.equal(state, torch.random.get_rng_state())
+        assert not torch.equal(encode(2, None), encode(2, None))

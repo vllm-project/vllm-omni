@@ -30,6 +30,7 @@ from vllm.renderers.chat_utils import (
     make_tool_call_id,
 )
 
+from vllm_omni.diffusion.model_metadata import BAGEL_MAX_INPUT_IMAGES, get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -3867,6 +3868,52 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             frame.load()
             return frame
 
+    @staticmethod
+    def _bagel_reference_limit(engine: Any) -> int | None:
+        config = resolve_diffusion_od_config(None, engine)
+        if getattr(config, "model_class_name", None) != "BagelPipeline" and config is not get_diffusion_model_metadata(
+            "BagelPipeline"
+        ):
+            return None
+        limit = getattr(config, "max_multimodal_image_inputs", None)
+        return limit if type(limit) is int and limit > 0 else BAGEL_MAX_INPUT_IMAGES
+
+    def _decode_diffusion_references(
+        self, references: Sequence[str | Image.Image], bagel_limit: int | None
+    ) -> list[Image.Image] | ErrorResponse:
+        if bagel_limit is not None and len(references) > bagel_limit:
+            return self._create_error_response(
+                f"Expected at most {bagel_limit} reference images, got {len(references)}.", status_code=400
+            )
+        images = []
+        for index, reference in enumerate(references, start=1):
+            if isinstance(reference, Image.Image):
+                images.append(self._snapshot_edit_reference(reference))
+                continue
+            try:
+                images.append(open_image(BytesIO(base64.b64decode(reference))))
+            except Exception as e:
+                if bagel_limit is not None:
+                    return self._create_error_response(f"Could not decode reference image {index}.", status_code=400)
+                logger.warning("Failed to decode reference image: %s", e)
+        return images
+
+    def _attach_diffusion_images(
+        self, prompt: OmniTextPrompt, images: list[Image.Image], config: Any
+    ) -> ErrorResponse | None:
+        if not images:
+            return None
+        if len(images) > 1 and config is not None:
+            if not getattr(config, "supports_multimodal_inputs", False):
+                return self._create_error_response(
+                    "Multiple input images are not supported by the current diffusion model. "
+                    "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
+                    "and send multiple images in the user message content.",
+                    status_code=400,
+                )
+        prompt["multi_modal_data"] = {"image": images[0] if len(images) == 1 else images}
+        return None
+
     def _prepare_diffusion_image_request(
         self,
         *,
@@ -3888,16 +3935,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         negative_prompt = extra_body.get("negative_prompt")
         lora_body = extra_body.get("lora")
 
-        pil_images: list[Image.Image] = []
-        for reference in reference_images:
-            if isinstance(reference, Image.Image):
-                pil_images.append(self._snapshot_edit_reference(reference))
-                continue
-            try:
-                img_bytes = base64.b64decode(reference)
-                pil_images.append(open_image(BytesIO(img_bytes)))
-            except Exception as e:
-                logger.warning("Failed to decode reference image: %s", e)
+        bagel_limit = self._bagel_reference_limit(engine) if reference_images else None
+        pil_images = self._decode_diffusion_references(reference_images, bagel_limit)
+        if isinstance(pil_images, ErrorResponse):
+            return pil_images
 
         stage_configs = getattr(engine, "stage_configs", None) or []
         if len(stage_configs) > 1:
@@ -3939,23 +3980,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         if negative_prompt is not None:
             gen_prompt["negative_prompt"] = negative_prompt
-        if pil_images:
-            if len(pil_images) == 1:
-                gen_prompt["multi_modal_data"] = {"image": pil_images[0]}
-            else:
-                od_config = getattr(engine, "od_config", None)
-                supports_multimodal_inputs = getattr(od_config, "supports_multimodal_inputs", False)
-                if od_config is None:
-                    supports_multimodal_inputs = True
-                if supports_multimodal_inputs:
-                    gen_prompt["multi_modal_data"] = {"image": pil_images}
-                else:
-                    return self._create_error_response(
-                        "Multiple input images are not supported by the current diffusion model. "
-                        "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
-                        "and send multiple images in the user message content.",
-                        status_code=400,
-                    )
+        error = self._attach_diffusion_images(gen_prompt, pil_images, getattr(engine, "od_config", None))
+        if error is not None:
+            return error
 
         return engine, gen_prompt, gen_params, pil_images
 
@@ -4232,8 +4259,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     messages.append({"role": getattr(msg, "role", "user"), "content": getattr(msg, "content", "")})
 
             # Extract prompt and multimodal inputs from messages
+            bagel_limit = self._bagel_reference_limit(self._diffusion_engine)
             prompt, reference_images, reference_videos, reference_audios = self._extract_diffusion_prompt_and_media(
-                messages
+                messages, preserve_image_positions=bagel_limit is not None
             )
 
             # Reference: text_to_image.py and text_to_video.py for supported parameters
@@ -4283,13 +4311,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.debug("Diffusion chat request %s: prompt=%r", request_id, text)
 
             # Decode reference images if provided
-            pil_images: list[Image.Image] = []
-            for img_b64 in reference_images:
-                try:
-                    img_bytes = base64.b64decode(img_b64)
-                    pil_images.append(open_image(BytesIO(img_bytes)))
-                except Exception as e:
-                    logger.warning("Failed to decode reference image: %s", e)
+            pil_images = self._decode_diffusion_references(reference_images, bagel_limit)
+            if isinstance(pil_images, ErrorResponse):
+                return pil_images
 
             # Build generation kwargs
             gen_prompt: OmniTextPrompt = OmniTextPrompt(
@@ -4361,26 +4385,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 gen_prompt["modalities"] = ["text"]
 
             # Add reference image if provided (from messages content)
-            if pil_images:
-                if len(pil_images) == 1:
-                    gen_prompt["multi_modal_data"] = {}
-                    gen_prompt["multi_modal_data"]["image"] = pil_images[0]
-                else:
-                    od_config = getattr(self._diffusion_engine, "od_config", None)
-                    supports_multimodal_inputs = getattr(od_config, "supports_multimodal_inputs", False)
-                    if od_config is None:
-                        # TODO: entry is asyncOmni. We hack the od config here.
-                        supports_multimodal_inputs = True
-                    if supports_multimodal_inputs:
-                        gen_prompt["multi_modal_data"] = {}
-                        gen_prompt["multi_modal_data"]["image"] = pil_images
-                    else:
-                        return self._create_error_response(
-                            "Multiple input images are not supported by the current diffusion model. "
-                            "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
-                            "and send multiple images in the user message content.",
-                            status_code=400,
-                        )
+            error = self._attach_diffusion_images(
+                gen_prompt, pil_images, getattr(self._diffusion_engine, "od_config", None)
+            )
+            if error is not None:
+                return error
 
             result = None
             async for output in diffusion_engine.generate(
@@ -4665,11 +4674,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _extract_diffusion_prompt_and_media(
         self,
         messages: list[dict[str, Any]],
+        *,
+        preserve_image_positions: bool = False,
     ) -> tuple[str, list[str], list[str], list[str]]:
         """Extract text prompt and multimodal inputs from chat messages.
 
         Args:
             messages: List of chat messages
+            preserve_image_positions: Keep invalid slots for indexed errors during decoding.
 
         Returns:
             Tuple of (prompt_text, list_of_base64_images, list_of_video_urls, list_of_audio_urls)
@@ -4706,12 +4718,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         # Handle {"type": "image_url", "image_url": {"url": "..."}}
                         elif item.get("type") == "image_url":
                             url = item.get("image_url", {}).get("url", "")
-                            if url.startswith("data:image"):
-                                try:
-                                    _, b64_data = url.split(",", 1)
-                                    images.append(b64_data)
-                                except ValueError:
-                                    logger.warning("Invalid data URL format")
+                            if url.startswith("data:image") and "," in url:
+                                images.append(url.partition(",")[2])
+                            elif preserve_image_positions:
+                                images.append("")
                         elif item.get("type") == "video_url":
                             url = item.get("video_url", {}).get("url", "")
                             if isinstance(url, str) and url:
