@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +10,7 @@ import torch
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.parallel import factory, ulysses
 from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
 
@@ -94,11 +94,14 @@ def test_grouped_qkv_bypass_packing_and_preserve_rank_order(monkeypatch, degree)
     layer.vdn = None
     layer.q_norm = layer.k_norm = SimpleNamespace(weight=torch.ones(dim), variance_epsilon=1e-5)
     layer.qkv_proj = Mock(return_value=(torch.cat(tuple(dense[:, rank]), dim=1).flatten(1), None))
-    eagle = Mock(return_value=sends)
-    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    def split(qkv, q_weight, k_weight, rope_table, eps, *, num_heads, num_kv_heads, head_dim, num_head_partitions=1):
+        assert (num_heads, num_kv_heads, head_dim) == (heads, heads, dim)
+        assert num_head_partitions == degree
+        return (*sends, None, None)
+
+    monkeypatch.setattr(blocks, "fused_qkv_split_norm_rope", split)
     q, k, v, _, _ = layer._project_qkv(torch.empty(tokens, heads * dim), torch.ones(tokens, dim))
-    assert eagle.call_args.kwargs["num_head_partitions"] == degree
-    assert eagle.call_args.kwargs["output_bnsd"] is False
     layer.attention._get_active_parallel_strategy.assert_not_called()
     pending = iter(zip(sends, expected, strict=True))
 
