@@ -186,6 +186,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
     # forward returns backbone tensors; make_omni_output packages audio afterward.
     mrv2_forward_returns_tensor = True
+    _mimi_pinned_ring: PinnedStagingRing | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -363,7 +364,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._mrv2_silence_ban_mask: torch.Tensor | None = None
         # MRV2's per-row sampled-frame counts while mrv2_sampling_context is open.
         self._mrv2_num_output_tokens: torch.Tensor | None = None
-        self._mimi_pinned_ring: PinnedStagingRing | None = None
 
         # Keys that should stay on GPU in model_intermediate_buffer to avoid
         # CPU-to-GPU round-trips on every decode step.
@@ -1626,12 +1626,15 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         if device.type != "cuda" or not current_platform.is_cuda():
             return
 
-        if self._mimi_pinned_ring is None:
-            self._mimi_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=8 * 24000 * 15)
-        if self._prompt_builder._spk_pinned_ring is None:
-            self._prompt_builder._spk_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=8 * 24000 * 15)
-        if self._prompt_builder._text_ids_pinned_ring is None:
-            self._prompt_builder._text_ids_pinned_ring = PinnedStagingRing(dtype=torch.long, initial_elems=4096)
+        if torch.cuda.is_available():
+            if self._mimi_pinned_ring is None:
+                self._mimi_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=8 * 24000 * 15)
+            if self._prompt_builder._spk_pinned_ring is None:
+                self._prompt_builder._spk_pinned_ring = PinnedStagingRing(
+                    dtype=torch.float32, initial_elems=8 * 24000 * 15
+                )
+            if self._prompt_builder._text_ids_pinned_ring is None:
+                self._prompt_builder._text_ids_pinned_ring = PinnedStagingRing(dtype=torch.long, initial_elems=4096)
 
         try:
             from .mimi_encoder_graph import CUDAMimiEncoderGraphRunner

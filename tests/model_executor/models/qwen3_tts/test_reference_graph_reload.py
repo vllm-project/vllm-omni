@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import LoadConfig
@@ -16,7 +17,12 @@ from tests.model_executor.models.qwen3_tts.test_mimi_encoder_graph import tiny_m
 from tests.model_executor.models.qwen3_tts.test_time_major_decoder import _make_decoder
 from vllm_omni.model_executor.models.qwen3_tts import first_frame_decoder, mimi_encoder_graph, speaker_encoder_graph
 from vllm_omni.model_executor.models.qwen3_tts import qwen3_tts_talker as talker
-from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
+from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
+    NORMALIZED_REF_AUDIO_KEY,
+    PRECOMPUTED_TEXT_IDS_KEY,
+    REF_AUDIO_CACHE_KEY,
+    Qwen3TTSPromptEmbedsBuilder,
+)
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 from vllm_omni.platforms.npu.layers.mimi_encoder_graph import NPUMimiEncoderGraphRunner
 
@@ -84,6 +90,48 @@ def weights():
 def load_checkpoint(model, tensors):
     model.load_weights(tensors)
     finalize_model_weights(model)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("cuda_available", [False, True])
+def test_reload_preallocates_staging_only_once_on_cuda(
+    model: talker.Qwen3TTSTalkerForConditionalGeneration, monkeypatch: pytest.MonkeyPatch, cuda_available: bool
+) -> None:
+    allocate = Mock()
+    monkeypatch.setattr(talker, "PinnedStagingRing", allocate)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    load_checkpoint(model, weights())
+    load_checkpoint(model, weights())
+    assert allocate.call_count == (3 if cuda_available else 0)
+    model.mimi_graph_runner.capture.assert_called_once_with()
+    model._prompt_builder.speaker_graph_runner.capture.assert_called_once_with()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("sample_rate", [None, 24000, 16000])
+def test_batched_speaker_embeddings_follow_serial_sample_rate(
+    model: talker.Qwen3TTSTalkerForConditionalGeneration, sample_rate: int | None
+) -> None:
+    if sample_rate is None:
+        del model.config.speaker_encoder_config
+    elif sample_rate != 24000:
+        model.config.speaker_encoder_config.sample_rate = sample_rate
+    sr = sample_rate or 24000
+    builder = model._prompt_builder
+    builder._speaker_encoder = torch.nn.Flatten()
+    builder._encode_ref_audio_batch_fn.return_value = [
+        torch.ones(1, 2, dtype=torch.long),
+        torch.zeros(1, 2, dtype=torch.long),
+    ]
+    wavs = [np.zeros(2048, dtype=np.float32), np.linspace(-1, 1, 3072, dtype=np.float32)]
+    requests = [
+        {"task_type": ["Base"], "ref_audio": [(wav, sr)], PRECOMPUTED_TEXT_IDS_KEY: torch.tensor([1])} for wav in wavs
+    ]
+    builder.preprocess_infos_batch(req_infos=requests, device=torch.device("cpu"))
+    for request, wav in zip(requests, wavs, strict=True):
+        assert request[NORMALIZED_REF_AUDIO_KEY][1] == sr
+        cached = builder.get_ref_audio_artifacts(request[REF_AUDIO_CACHE_KEY])
+        assert torch.equal(cached["ref_spk_embedding"], builder.extract_speaker_embedding(wav, sr))
 
 
 @pytest.mark.cpu

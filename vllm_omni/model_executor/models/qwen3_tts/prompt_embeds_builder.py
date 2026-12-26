@@ -313,6 +313,8 @@ def coerce_token_ids(value: object, *, device: torch.device) -> torch.Tensor | N
 # win_size -> hann_window tensors avoid rebuilding them on every request.
 # ---------------------------------------------------------------------------
 
+MEL_FRAME_BUCKET_SIZE = 128  # About 1.4 s at 24 kHz with a 256-sample hop.
+
 
 def _dynamic_range_compression(x: torch.Tensor, c: float = 1, clip_val: float = 1e-5) -> torch.Tensor:
     return torch.log(torch.clamp(x, min=clip_val) * c)
@@ -358,9 +360,7 @@ class PinnedStagingRing:
 
     def copy_to_device(self, idx: int, staged: torch.Tensor, device: torch.device) -> torch.Tensor:
         out = staged.to(device=device, non_blocking=True)
-        ev = torch.cuda.Event()
-        ev.record()
-        self._events[idx] = ev
+        self._events[idx] = torch.cuda.current_stream(device).record_event()
         return out
 
 
@@ -374,23 +374,6 @@ def _cached_mel_filter_bank_on_device(
 @lru_cache(maxsize=16)
 def _cached_hann_window_on_device(device_str: str, win_size: int) -> torch.Tensor:
     return _cached_hann_window(win_size).to(device=torch.device(device_str))
-
-
-@lru_cache(maxsize=16)
-def _cached_dft_matrix_on_device(device_str: str, n_fft: int, win_size: int) -> torch.Tensor:
-    """Cached real+imag windowed DFT projection ``[2 * (n_fft // 2 + 1), n_fft]``.
-
-    Avoids ``torch.stft`` -> ``cufftPlanMany`` stream syncs on every unique
-    reference waveform length on CUDA.
-    """
-    dev = torch.device(device_str)
-    win = _cached_hann_window_on_device(device_str, win_size).to(dtype=torch.float32)
-    k = torch.arange(n_fft // 2 + 1, device=dev, dtype=torch.float32)[:, None]
-    n = torch.arange(n_fft, device=dev, dtype=torch.float32)[None, :]
-    ang = (-2.0 * torch.pi / float(n_fft)) * (k * n)
-    dft_re = torch.cos(ang) * win[None, :]
-    dft_im = torch.sin(ang) * win[None, :]
-    return torch.cat((dft_re, dft_im), dim=0).contiguous()
 
 
 def mel_spectrogram(
@@ -414,30 +397,34 @@ def mel_spectrogram(
         mel_basis = mel_basis.to(device)
     padding = (n_fft - hop_size) // 2
     y = torch.nn.functional.pad(y.unsqueeze(1), (padding, padding), mode="reflect").squeeze(1)
-    if device.type == "cuda" and not center and win_size == n_fft and hann_window is None:
-        dft_w = _cached_dft_matrix_on_device(str(device), n_fft, win_size)
-        n_bins = n_fft // 2 + 1
-        dft_out = torch.nn.functional.linear(y.unfold(-1, n_fft, hop_size), dft_w)
-        re, im = dft_out[..., :n_bins], dft_out[..., n_bins:]
-        spec = torch.sqrt(re * re + im * im + 1e-9).transpose(1, 2)
+    # cuFFT plans depend on the frame count. Bucket after reflection so
+    # different clip lengths reuse plans without changing any valid frame.
+    if device.type == "cuda" and not center and win_size == n_fft and hann_window is None and y.size(-1) >= n_fft:
+        frames = 1 + (y.size(-1) - n_fft) // hop_size
+        pad_frames = -frames % MEL_FRAME_BUCKET_SIZE
     else:
-        if hann_window is None:
-            hann_window = _cached_hann_window_on_device(str(device), win_size)
-        elif hann_window.device != device:
-            hann_window = hann_window.to(device)
-        spec = torch.stft(
-            y,
-            n_fft,
-            hop_length=hop_size,
-            win_length=win_size,
-            window=hann_window,
-            center=center,
-            pad_mode="reflect",
-            normalized=False,
-            onesided=True,
-            return_complex=True,
-        )
-        spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
+        pad_frames = 0
+    if pad_frames:
+        y = torch.nn.functional.pad(y, (0, pad_frames * hop_size))
+    if hann_window is None:
+        hann_window = _cached_hann_window_on_device(str(device), win_size)
+    elif hann_window.device != device:
+        hann_window = hann_window.to(device)
+    spec = torch.stft(
+        y,
+        n_fft,
+        hop_length=hop_size,
+        win_length=win_size,
+        window=hann_window,
+        center=center,
+        pad_mode="reflect",
+        normalized=False,
+        onesided=True,
+        return_complex=True,
+    )
+    if pad_frames:
+        spec = spec[..., :-pad_frames]
+    spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
     mel_spec = torch.matmul(mel_basis, spec)
     return _dynamic_range_compression(mel_spec)
 
@@ -1089,6 +1076,11 @@ class Qwen3TTSPromptEmbedsBuilder:
     # such devices set this flag to compute the mel spectrogram on CPU.
     _mel_spectrogram_on_cpu: bool = False
 
+    @property
+    def speaker_sample_rate(self) -> int:
+        speaker_config = getattr(self._config, "speaker_encoder_config", None)
+        return int(getattr(speaker_config, "sample_rate", 24000))
+
     def extract_speaker_embedding(self, wav: np.ndarray, sr: int) -> torch.Tensor:
         # vLLM workers do not automatically move arbitrary torch.nn.Modules to
         # CUDA. Ensure the speaker encoder is on the same device/dtype as the
@@ -1102,7 +1094,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         except StopIteration:
             pass
         # Resample to 24kHz for speaker encoder.
-        target_sr = int(getattr(self._config.speaker_encoder_config, "sample_rate", 24000))
+        target_sr = self.speaker_sample_rate
         if sr != target_sr:
             resampler = self._get_resampler(int(sr), target_sr)
             wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
@@ -1145,7 +1137,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         spk_param = next(self._speaker_encoder.parameters(), None)
         if spk_param is not None and (spk_param.device != dev or spk_param.dtype != dtype):
             self._speaker_encoder.to(device=dev, dtype=dtype)
-        target_sr = int(self._config.speaker_encoder_config.sample_rate)
+        target_sr = self.speaker_sample_rate
         if sr != target_sr:
             resampler = self._get_resampler(int(sr), target_sr)
             wavs = [resampler.resample(w.astype(np.float32), orig_sr=int(sr)) for w in wavs]
@@ -1347,7 +1339,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                     info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = cached_ref_code
                     continue
             if self._speaker_encoder is not None:
-                target_sr = int(self._config.speaker_encoder_config.sample_rate)
+                target_sr = self.speaker_sample_rate
                 if int(sr) != target_sr:
                     wav = self._get_resampler(int(sr), target_sr).resample(wav.astype(np.float32), orig_sr=int(sr))
                     sr = target_sr
@@ -1505,20 +1497,16 @@ class Qwen3TTSPromptEmbedsBuilder:
                         * self._stacked_residual_vocab
                     ).unsqueeze(0)
                     stacked = self._stacked_residual_embed_weight
+        codec_embed = [self._codec_embed(ref_code[:, :1])]
         if stacked is not None and stacked.device == ref_code.device:
-            cb0 = self._codec_embed(ref_code[:, 0])
             res_ids = ref_code[:, 1:num_groups] + self._stacked_residual_offsets
-            res_sum = torch.nn.functional.embedding(res_ids, stacked).sum(dim=1)
-            codec_embed_sum = (cb0 + res_sum).unsqueeze(0)
+            codec_embed.append(torch.nn.functional.embedding(res_ids, stacked))
         else:
             residual_embeds = self._residual_code_embeddings()
-            codec_embed: list[torch.Tensor] = []
-            for i in range(num_groups):
-                if i == 0:
-                    codec_embed.append(self._codec_embed(ref_code[:, :1]))
-                else:
-                    codec_embed.append(residual_embeds[i - 1](ref_code[:, i : i + 1]))
-            codec_embed_sum = torch.cat(codec_embed, dim=1).sum(1).unsqueeze(0)  # [1,T,H]
+            for i in range(1, num_groups):
+                codec_embed.append(residual_embeds[i - 1](ref_code[:, i : i + 1]))
+        # Reduce all codebooks together to avoid rounding a BF16 residual subtotal.
+        codec_embed_sum = torch.cat(codec_embed, dim=1).sum(1).unsqueeze(0)
         codec_embed_sum = torch.cat(
             [
                 self._codec_embed(self._long_tensor([self._talker_config.codec_bos_id], codec_embed_sum.device)),
