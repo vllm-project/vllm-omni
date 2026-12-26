@@ -1854,6 +1854,27 @@ def test_mooncake_retry_after_failed_pull_releases_once(mooncake_plane, pull_for
     free.assert_called_once_with(0, 4)
 
 
+@pytest.mark.parametrize("cleanup_first", ["ttl", "explicit"])
+def test_mooncake_cleanup_before_request_release(mooncake_plane, mocker, cleanup_first):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert connector._unread_chunks
+
+    if cleanup_first == "ttl":
+        clock = mocker.patch.object(mooncake, "_time_mod")
+        clock.monotonic.return_value = time.monotonic() + connector.buffer_ttl_seconds + 1
+        connector._cleanup_stale_buffers()
+    else:
+        connector.cleanup("a_0_0", "0", "1")
+
+    assert not connector._unread_chunks
+    assert not connector._local_buffers
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_called_once()
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
 def test_mooncake_release_and_ttl_reclaim_once(mooncake_plane):
     plane, connector = mooncake_plane
     assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
