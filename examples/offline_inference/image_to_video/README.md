@@ -207,6 +207,22 @@ python image_to_video.py \
   --output i2v_wan_ti2v.mp4
 ```
 
+#### Reuse timestep projections with Indexed AdaLN
+
+For Wan2.2-TI2V-5B image-to-video generation with `expand_timesteps`, Indexed AdaLN reuses the timestep projections for the conditioning frame and the remaining frames. The boolean `wan_ti2v_indexed_adaln` defaults to `false`. Text-only generation is unchanged.
+
+Copy `vllm_omni/deploy/wan2_2_ti2v.yaml` to `wan-ti2v.yaml`. Merge the following settings into the existing stage 0, keeping its other fields. Add `--deploy-config wan-ti2v.yaml` to the command above.
+
+```yaml
+stages:
+  - stage_id: 0
+    engine_extras:
+      additional_config:
+        wan_ti2v_indexed_adaln: true
+```
+
+The on/off comparison used one Ascend A3 NPU with BF16, 1280×704 resolution, 121 frames, 50 steps, guidance scale 4.0 and seed 42. Performance and numerical parity on GPUs and multiple NPUs remain unverified.
+
 ### HunyuanVideo-1.5 I2V (480p)
 
 ```bash
@@ -365,8 +381,6 @@ Key arguments:
 - `--use-hsdp`: Enable Hybrid Sharded Data Parallel to shard model weights across GPUs.
 - `--hsdp-shard-size`: Number of GPUs to shard model weights across within each replica group. -1 (default) auto-calculates as world_size / replicate_size.
 - `--hsdp-replicate-size`: Number of replica groups for HSDP. Each replica holds a full sharded copy. Default 1 means pure sharding (no replication).
-
-
 
 > ℹ️ If you encounter OOM errors, try using `--vae-use-slicing` and `--vae-use-tiling` to reduce memory usage.
 

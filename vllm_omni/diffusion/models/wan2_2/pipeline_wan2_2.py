@@ -67,6 +67,7 @@ from vllm_omni.diffusion.models.wan2_2.conditioning import (
     wan_first_frame_mask,
 )
 from vllm_omni.diffusion.models.wan2_2.scheduling_wan_euler import WanEulerScheduler
+from vllm_omni.diffusion.models.wan2_2.ti2v_modulation import ti2v_indexed_adaln_enabled
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention, WanTransformer3DModel
 from vllm_omni.diffusion.offloader import OffloadPlan
 from vllm_omni.diffusion.postprocess import interpolate_video_tensor
@@ -472,6 +473,7 @@ class Wan22Pipeline(
     ):
         super().__init__()
         self.od_config = od_config
+        self.ti2v_indexed_adaln = ti2v_indexed_adaln_enabled(od_config)
 
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
@@ -732,6 +734,10 @@ class Wan22Pipeline(
         # Checks a bound attention schedule against the actual sequence (3 steps for DMD) and returns its
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
+        ti2v_kwargs = {}
+        if self.expand_timesteps and latent_condition is not None and getattr(self, "ti2v_indexed_adaln", False):
+            ti2v_kwargs["ti2v_indexed_adaln"] = True
+            logger.info("Wan TI2V indexed AdaLN enabled, using two representative timesteps per sample.")
         sigma_scheduled = is_forward_context_available() and bool(get_forward_context().attention_sigma_schedule)
         with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
@@ -795,6 +801,7 @@ class Wan22Pipeline(
 
                 do_true_cfg = current_guidance_scale > 1.0 and negative_prompt_embeds is not None
                 positive_kwargs = {
+                    **ti2v_kwargs,
                     "hidden_states": latent_model_input,
                     "timestep": timestep,
                     "encoder_hidden_states": prompt_embeds,
@@ -804,6 +811,7 @@ class Wan22Pipeline(
                 }
                 if do_true_cfg:
                     negative_kwargs = {
+                        **ti2v_kwargs,
                         "hidden_states": latent_model_input,
                         "timestep": timestep,
                         "encoder_hidden_states": negative_prompt_embeds,
