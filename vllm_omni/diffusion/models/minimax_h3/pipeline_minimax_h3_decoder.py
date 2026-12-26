@@ -27,6 +27,7 @@ from .pipeline_minimax_h3 import (
     MiniMaxH3Pipeline,
     _MiniMaxH3EncodedOutput,
     _prepare_minimax_h3_video_output,
+    _trim_minimax_h3_output_frames,
     get_minimax_h3_post_process_func,
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_minimax_h3_vae_build_fp32
@@ -169,6 +170,7 @@ class MiniMaxH3DecoderPipeline(
                         batch_frames=payload["preencode_batch_frames"],
                         frame_counts=frame_counts,
                         trim=payload.get("trim"),
+                        requested_num_frames=payload.get("requested_num_frames"),
                     )
                 )
                 audios.append(None)
@@ -177,6 +179,9 @@ class MiniMaxH3DecoderPipeline(
                 if payload.get("trim") is not None:
                     # A continuation's hidden overlap was decoded only as causal context.
                     video, audio = trim_decoded_overlap(video, audio, **payload["trim"])
+                video, audio = _trim_minimax_h3_output_frames(
+                    video, audio, requested_num_frames=payload.get("requested_num_frames")
+                )
                 video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
                 videos.append(video)
                 audios.append(audio)
