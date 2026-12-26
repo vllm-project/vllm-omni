@@ -75,6 +75,7 @@ from vllm_omni.inputs.data import (
     OmniInteractionPrompt,
     OmniTextPrompt,
 )
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import CONTINUE_FROM, CONTINUE_INTO
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionPayloadValue
 
@@ -1250,7 +1251,13 @@ class OmniStreamingVideoOutputHandler:
         self,
         request: VideoGenerationRequest,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
-        """Build text-only diffusion inputs for the streaming endpoint."""
+        """Build text-only diffusion inputs for the streaming endpoint.
+
+        Raises:
+            HTTPException: 400 for references this model cannot take or decode, an invalid ``lora``, or when
+                ``extra_params`` is not an object or sets ``preencode_mp4``, ``continue_from`` or
+                ``continue_into``, none of which streaming sessions support.
+        """
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
         if request.negative_prompt is not None:
             prompt["negative_prompt"] = request.negative_prompt
@@ -1306,6 +1313,15 @@ class OmniStreamingVideoOutputHandler:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="preencode_mp4 is not supported for streaming video sessions.",
                 )
+            for key in (CONTINUE_FROM, CONTINUE_INTO):
+                if request.extra_params.get(key) is not None:
+                    raise HTTPException(
+                        status_code=HTTPStatus.BAD_REQUEST.value,
+                        detail=(
+                            f"{key} is not supported for streaming video sessions; "
+                            "use POST /v1/videos or POST /v1/videos/sync."
+                        ),
+                    )
             gen_params.extra_args.update(request.extra_params)
             gen_params.extra_args.pop("latent_cache_key", None)
 

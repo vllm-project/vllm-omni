@@ -238,10 +238,12 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VideoRequestResources,
     _cleanup_video,
     _delete_latent_source,
+    _hold_continue_into_source,
     _latent_source_sweep,
     _lidar_storage_key,
     _parse_video_form,
     _persist_uploaded_reference,
+    _release_continue_into_source,
     _run_video_generation_job,
     _status_code_for_video_failure,
     _video_expiry,
@@ -3521,6 +3523,7 @@ async def create_video(
         continue_from = await validate_latent_continuation_source(handler, request)
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
+        _hold_continue_into_source(ref.id, request)
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(
             _run_video_generation_job(
@@ -3537,6 +3540,8 @@ async def create_video(
         )
         # A task cancelled before its first step never enters its finally block.
         task.add_done_callback(lambda _: resources.cleanup())
+        video_id = ref.id
+        task.add_done_callback(lambda _: _release_continue_into_source(video_id))
         await VIDEO_TASKS.upsert(ref.id, task)
     except BaseException:
         if task is not None:
@@ -3546,6 +3551,7 @@ async def create_video(
         resources.cleanup()
         if ref is not None:
             await VIDEO_STORE.pop(ref.id)
+            _release_continue_into_source(ref.id)
         raise
     return ref
 
