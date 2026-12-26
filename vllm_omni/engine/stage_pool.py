@@ -1298,6 +1298,7 @@ class StagePool:
         request_timestamp: float,
         replica_id: int,
         sampling_params: Any | None = None,
+        entry_stage_id: int = 0,
     ) -> StageRequestMetrics:
         """Build stage metrics for outputs produced on one replica."""
         if submit_perf is not None:
@@ -1336,7 +1337,7 @@ class StagePool:
             else count_tokens_from_outputs(request_outputs)
         )
         num_tokens_in = 0
-        if self.stage_id == 0:
+        if self.stage_id == entry_stage_id:
             for ro in request_outputs:
                 ptids = getattr(ro, "prompt_token_ids", None)
                 if ptids is not None:

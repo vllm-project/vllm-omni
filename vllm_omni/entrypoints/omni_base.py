@@ -736,8 +736,7 @@ class OmniBase(PDDisaggregationMixin):
                 _prompt_tok = 0
                 _gen_tok = 0
                 for evt in metrics.stage_events.get(rid_key, [])[stage_event_cursor:]:
-                    if evt.stage_id == 0:
-                        _prompt_tok += int(evt.num_tokens_in)
+                    _prompt_tok += int(evt.num_tokens_in)
                     _gen_tok += int(evt.num_tokens_out)
                 self.prom_metrics.observe_tokens(_prompt_tok, _gen_tok)
 
