@@ -6,9 +6,11 @@ import asyncio
 import torch
 from fastapi import Request
 from fastapi.responses import Response
+from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing as OpenAIServing
 from vllm.logger import init_logger
 from vllm.utils import random_uuid
+from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -61,10 +63,12 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
             logger.error("Error with model %s", error_check_ret)
             return error_check_ret
 
+        request_id = f"audiogen-{random_uuid()}"
+        if raw_request is not None:
+            raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
+
         if self.engine_client.errored:
             raise self.engine_client.dead_error
-
-        request_id = f"audiogen-{random_uuid()}"
 
         try:
             default_sr = 44100  # Default sample rate for Stable Audio
@@ -191,6 +195,9 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
 
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
+        except (EngineGenerateError, EngineDeadError):
+            # Preserve engine lifecycle handling and stage metadata at the HTTP boundary.
+            raise
         except ValueError as e:
             return self.create_error_response(e)
         except Exception as e:
