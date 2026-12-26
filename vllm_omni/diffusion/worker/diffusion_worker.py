@@ -275,12 +275,12 @@ def _force_cutlass_fp8_linear_kernel(quant_config: object | None) -> Iterator[No
         from vllm.platforms import current_platform
 
         if current_platform.is_cuda() and current_platform.has_device_capability(89):
-            from vllm.model_executor.kernels.linear import CutlassFP8ScaledMMLinearKernel
+            from vllm.model_executor.kernels.linear.fp8 import CutlassFp8LinearKernel
 
             original_init_fp8_linear_kernel = vllm_modelopt.init_fp8_linear_kernel
 
             def init_fp8_linear_kernel_with_cutlass(*args: Any, **kwargs: Any) -> Any:
-                kwargs.setdefault("force_kernel", CutlassFP8ScaledMMLinearKernel)
+                kwargs.setdefault("force_kernel", CutlassFp8LinearKernel)
                 return original_init_fp8_linear_kernel(*args, **kwargs)
 
             vllm_modelopt.init_fp8_linear_kernel = init_fp8_linear_kernel_with_cutlass

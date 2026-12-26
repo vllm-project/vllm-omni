@@ -85,6 +85,7 @@ from vllm.logger import configure_logging_from_args, init_logger
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tasks import POOLING_TASKS
 from vllm.tool_parsers import ToolParserManager
 from vllm.utils import random_uuid
@@ -952,6 +953,11 @@ async def _init_duplex_chat(
         return None
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
+    _apply_renderer_chat_template_config(
+        engine_client,
+        _build_chat_template_config(args, resolved_chat_template),
+        trust_request_mm_kwargs=getattr(args, "trust_request_mm_kwargs", False),
+    )
     _init_chat_services(
         engine_client, state, args, request_logger, resolved_chat_template, enable_chat=True, enable_batch=False
     )
@@ -975,6 +981,59 @@ async def _resolve_chat_template(engine_client: EngineClient, args: Namespace) -
     return resolved_chat_template
 
 
+def _build_chat_template_config(args: Namespace, resolved_chat_template: str | None) -> ChatTemplateConfig:
+    """Startup chat-template settings.
+
+    Upstream moved these off the serving constructors and onto the renderer's
+    ``ChatTemplateConfig`` (``BaseRenderer.set_chat_template_config``).
+    """
+    return ChatTemplateConfig(
+        chat_template=resolved_chat_template,
+        chat_template_content_format=args.chat_template_content_format,
+        trust_request_chat_template=args.trust_request_chat_template,
+        default_chat_template_kwargs=resolve_default_chat_template_kwargs(args),
+        reasoning_effort_map=getattr(args, "reasoning_effort_map", None),
+    )
+
+
+def _apply_renderer_chat_template_config(
+    engine_client: EngineClient,
+    chat_template_config: ChatTemplateConfig,
+    *,
+    trust_request_mm_kwargs: bool = False,
+) -> None:
+    """Publish the startup chat-template settings and MM policy on omni's renderers.
+
+    The frontend renderer owns the defaults upstream applies; omni also renders
+    through a per-stage renderer when a request enters at a later stage, so the
+    same settings are applied to those as well.
+    """
+    renderers: list[object] = []
+    frontend_renderer = getattr(engine_client, "renderer", None)
+    if frontend_renderer is not None:
+        renderers.append(frontend_renderer)
+    get_stage_renderer = getattr(engine_client, "get_stage_renderer", None)
+    if callable(get_stage_renderer):
+        num_stages = int(getattr(engine_client, "num_stages", 0) or 0)
+        for stage_id in range(num_stages):
+            try:
+                stage_renderer = get_stage_renderer(stage_id)
+            except (KeyError, IndexError, AttributeError):
+                logger.debug("Could not resolve renderer for stage %s", stage_id, exc_info=True)
+                continue
+            if stage_renderer is not None and not any(stage_renderer is known for known in renderers):
+                renderers.append(stage_renderer)
+
+    mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=trust_request_mm_kwargs)
+    for renderer in renderers:
+        set_chat_template_config = getattr(renderer, "set_chat_template_config", None)
+        if callable(set_chat_template_config):
+            set_chat_template_config(chat_template_config)
+        set_mm_request_policy = getattr(renderer, "set_mm_request_policy", None)
+        if callable(set_mm_request_policy):
+            set_mm_request_policy(mm_request_policy)
+
+
 def _init_chat_services(
     engine_client: EngineClient,
     state: State,
@@ -992,44 +1051,39 @@ def _init_chat_services(
         getattr(args, "fingerprint_mode", "full"),
         getattr(args, "fingerprint_value", None),
     )
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
     # Pin CLI fields. getattr keeps test namespaces that predate these flags
     # on the same disabled defaults the upstream constructors use.
-    trust_request_mm_kwargs = getattr(args, "trust_request_mm_kwargs", False)
     tool_strict_level = getattr(args, "tool_strict_level", None)
-    reasoning_effort_map = getattr(args, "reasoning_effort_map", None)
     reasoning_parser = args.structured_outputs_config.reasoning_parser
+    # Upstream moved the startup chat-template settings onto the renderer's
+    # ChatTemplateConfig (applied in init_app_state), so the renderers and the
+    # serving constructors no longer take them.
     renderer_kwargs = dict(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=args.tool_call_parser,
         tool_strict_level=tool_strict_level,
         reasoning_parser=reasoning_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        reasoning_effort_map=reasoning_effort_map,
         log_error_stack=args.log_error_stack,
     )
     state.online_renderer = OnlineRenderer(
         **renderer_kwargs,
-        trust_request_mm_kwargs=trust_request_mm_kwargs,
+        enable_prompt_token_ids=getattr(args, "enable_prompt_token_ids", False),
     )
-    state.online_derenderer = OnlineDerenderer(**renderer_kwargs)
+    state.online_derenderer = OnlineDerenderer(
+        **renderer_kwargs,
+        response_role=args.response_role,
+        return_tokens_as_token_ids=args.return_tokens_as_token_ids,
+    )
     chat_kwargs = dict(
         engine_client=engine_client,
         models=state.openai_serving_models,
         response_role=args.response_role,
         online_renderer=state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
@@ -1250,13 +1304,15 @@ async def omni_init_app_state(
     state.vllm_config = vllm_config
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
-    default_chat_template_kwargs = resolve_default_chat_template_kwargs(args)
     tool_strict_level = getattr(args, "tool_strict_level", None)
 
-    chat_template_config = ChatTemplateConfig(
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        trust_request_chat_template=args.trust_request_chat_template,
+    # Upstream moved the startup chat-template settings off the serving
+    # constructors and onto the renderer (``set_chat_template_config``), and
+    # the MM request policy onto ``set_mm_request_policy``.
+    chat_template_config = _build_chat_template_config(args, resolved_chat_template)
+    _apply_renderer_chat_template_config(
+        engine_client,
+        chat_template_config,
         trust_request_mm_kwargs=getattr(args, "trust_request_mm_kwargs", False),
     )
 
@@ -1342,8 +1398,6 @@ async def omni_init_app_state(
             state.openai_serving_models,
             state.online_renderer,
             request_logger=request_logger,
-            chat_template=resolved_chat_template,
-            chat_template_content_format=args.chat_template_content_format,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
@@ -1354,7 +1408,6 @@ async def omni_init_app_state(
             enable_force_include_usage=args.enable_force_include_usage,
             enable_per_request_metrics=getattr(args, "enable_per_request_metrics", False),
             enable_log_outputs=args.enable_log_outputs,
-            default_chat_template_kwargs=default_chat_template_kwargs,
         )
         if "generate" in supported_tasks
         else None
@@ -1423,10 +1476,7 @@ async def omni_init_app_state(
         state.openai_serving_models,
         state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
+        max_tokenize_tokens=getattr(args, "max_tokenize_tokens", None),
     )
     from vllm_omni.entrypoints.openai.hy_simulmt_realtime import is_hy_simulmt_model
 
@@ -1457,8 +1507,6 @@ async def omni_init_app_state(
             args.response_role,
             online_renderer=state.online_renderer,
             request_logger=request_logger,
-            chat_template=resolved_chat_template,
-            chat_template_content_format=args.chat_template_content_format,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
@@ -1468,8 +1516,8 @@ async def omni_init_app_state(
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=getattr(args, "enable_log_outputs", False),
             enable_log_deltas=getattr(args, "enable_log_deltas", True),
-            default_chat_template_kwargs=default_chat_template_kwargs,
             disabled_thinking_effort=getattr(args, "anthropic_disabled_thinking_effort", "auto"),
+            max_tokenize_tokens=getattr(args, "max_tokenize_tokens", None),
         )
         if "generate" in supported_tasks
         else None

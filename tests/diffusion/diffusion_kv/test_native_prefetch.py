@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -43,6 +44,56 @@ def _output(*, submit=(), required=(), retire=(), metadata=None):
 
 def _completed(*ids, invalid=()):
     return KVConnectorOutput(finished_recving=set(ids), invalid_block_ids=set(invalid))
+
+
+def _native_kv_cache_config():
+    """A rank-local paged Diffusion KV config, as the backend installs it.
+
+    The pinned ``ActiveKVConnector`` takes it explicitly instead of reading it
+    back off the runner, and hands it to the KV checksum worker.
+    """
+    spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
+    return KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
+    )
+
+
+@dataclass(frozen=True)
+class _NativeParallelConfig:
+    pipeline_parallel_size: int = 1
+
+
+@dataclass(frozen=True)
+class _NativeVllmConfig:
+    kv_transfer_config: KVTransferConfig
+    model_config: object = None
+    parallel_config: _NativeParallelConfig = field(default_factory=_NativeParallelConfig)
+
+
+@dataclass(frozen=True)
+class _FakeOdConfig:
+    kv_transfer_config: KVTransferConfig
+
+
+@dataclass
+class _FakeDiffusionKVBackend:
+    initialize_kv_cache: object
+    kv_cache_config: KVCacheConfig
+    kv_caches_by_layer: dict[str, torch.Tensor]
+
+
+def _native_vllm_config() -> _NativeVllmConfig:
+    """The config fields the pinned ActiveKVConnector reads on construction."""
+    return _NativeVllmConfig(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeConnector",
+            kv_role="kv_consumer",
+            engine_id="prefetch-test",
+            kv_connector_extra_config={"mooncake_protocol": "tcp"},
+        ),
+    )
 
 
 def test_prefetch_survives_post_forward_and_is_not_submitted_twice():
@@ -572,6 +623,8 @@ def test_real_active_connector_starts_required_load_before_polling(prefetch, mon
     from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load
 
     connector = Mock(spec=KVConnectorBase_V1)
+    # A connector without polling reports its completions from post_forward.
+    connector.supports_transfer_polling = False
     connector.get_block_ids_with_load_errors.return_value = set()
     # Exercise upstream's compatibility adapter instead of returning an
     # unconstrained Mock from the v0.30 get_transfer_results API.
@@ -580,7 +633,12 @@ def test_real_active_connector_starts_required_load_before_polling(prefetch, mon
     context = object()
     monkeypatch.setattr(native_kv_connector, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(native_kv_connector, "get_forward_context", lambda: context)
-    active = native_kv_connector.ActiveKVConnector(Mock(), {})
+    kv_caches = {"layer0": torch.zeros(1)}
+    active = native_kv_connector.ActiveKVConnector(
+        _native_vllm_config(), _native_kv_cache_config(), kv_caches, Mock(spec=torch.Stream)
+    )
+    assert not active._polls
+    connector.register_kv_caches.assert_called_once_with(kv_caches)
 
     completions: Iterator[tuple[set[str], set[str]]] = iter([(set(), {"A0"}), (set(), set())])
 
@@ -616,12 +674,12 @@ def test_polling_active_connector_held_completions_are_drained(monkeypatch):
     monkeypatch.setattr(native_kv_connector, "get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(native_kv_connector, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(native_kv_connector, "get_forward_context", lambda: object())
-    vllm_config = SimpleNamespace(
-        kv_transfer_config=None,
-        model_config=None,
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    active = native_kv_connector.ActiveKVConnector(
+        _native_vllm_config(),
+        _native_kv_cache_config(),
+        {"layer0": torch.zeros(1)},
+        Mock(spec=torch.Stream),
     )
-    active = native_kv_connector.ActiveKVConnector(vllm_config, {})
     assert active._polls
 
     # Results in arrival order; the taker may add polls of its own, so any
@@ -673,3 +731,83 @@ def test_polling_active_connector_held_completions_are_drained(monkeypatch):
     output.kv_required_request_ids = None
     with pytest.raises(RuntimeError, match="failed to receive.*D0"):
         wait_for_kv_load(active, output, 5)
+
+
+def test_model_runner_builds_the_native_connector_from_its_installed_cache(monkeypatch, mocker):
+    """The runner must pass the backend's own config, pages and copy stream."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.v1.worker.gpu import async_utils as native_async_utils
+    from vllm.v1.worker.gpu import kv_connector as native_kv_connector
+
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    connector = Mock(spec=KVConnectorBase_V1)
+    connector.supports_transfer_polling = False
+    monkeypatch.setattr(native_kv_connector, "get_kv_transfer_group", lambda: connector)
+    # No accelerator in a CPU test: record the device the stream is built for.
+    stream = Mock(spec=torch.Stream)
+    stream_devices: list[torch.device] = []
+
+    def _new_d2h_stream(device: torch.device) -> Mock:
+        stream_devices.append(device)
+        return stream
+
+    monkeypatch.setattr(native_async_utils, "new_d2h_stream", _new_d2h_stream)
+
+    engine_kv_cache_config = _native_kv_cache_config()
+    backend_kv_cache_config = _native_kv_cache_config()
+    assert engine_kv_cache_config is not backend_kv_cache_config
+    kv_caches = {"layer0": torch.zeros(1)}
+    installed: list[KVCacheConfig] = []
+    runner = object.__new__(DiffusionModelRunner)
+    runner.vllm_config = _native_vllm_config()
+    runner.device = torch.device("cpu")
+    runner.od_config = _FakeOdConfig(kv_transfer_config=runner.vllm_config.kv_transfer_config)
+    runner._kv_connector = None
+    runner._kv_output_copy_stream = None
+    runner.diffusion_kv_backend = _FakeDiffusionKVBackend(
+        initialize_kv_cache=installed.append,
+        kv_cache_config=backend_kv_cache_config,
+        kv_caches_by_layer=kv_caches,
+    )
+    checksum_worker = mocker.spy(native_kv_connector, "create_kv_checksum_worker")
+
+    DiffusionModelRunner.set_kv_cache_config(runner, engine_kv_cache_config)
+
+    # The Engine config goes into the backend; the backend's own config comes
+    # back out and is what the runner publishes and forwards.
+    assert len(installed) == 1
+    assert installed[0] is engine_kv_cache_config
+    assert runner.kv_cache_config is backend_kv_cache_config
+    active = runner._kv_connector
+    assert isinstance(active, native_kv_connector.ActiveKVConnector)
+    assert active.kv_connector is connector
+    # The backend owns the pages; the connector registers exactly those.
+    connector.register_kv_caches.assert_called_once_with(kv_caches)
+    assert active._output_copy_stream is stream
+    assert stream_devices == [torch.device("cpu")]
+    assert checksum_worker.call_count == 1
+    assert checksum_worker.call_args.args[1] is backend_kv_cache_config
+
+    # Reinstalling the cache rebuilds the connector on the same copy stream.
+    DiffusionModelRunner.set_kv_cache_config(runner, engine_kv_cache_config)
+    rebuilt = runner._kv_connector
+    assert isinstance(rebuilt, native_kv_connector.ActiveKVConnector)
+    assert rebuilt is not active
+    assert rebuilt._output_copy_stream is stream
+    assert stream_devices == [torch.device("cpu")]
+    assert checksum_worker.call_count == 2
+    assert checksum_worker.call_args.args[1] is backend_kv_cache_config
+
+
+def test_validate_kv_transfer_config_rejects_enable_kv_checksum():
+    from vllm_omni.diffusion.diffusion_kv.kv_connector import _validate_kv_transfer_config
+
+    cfg = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        engine_id="prefetch-test",
+        enable_kv_checksum=True,
+    )
+    with pytest.raises(ValueError, match="enable_kv_checksum"):
+        _validate_kv_transfer_config(cfg)

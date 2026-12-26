@@ -3,14 +3,14 @@
 
 # Copyright 2026 OpenMOSS and the vLLM-Omni team. All rights reserved.
 #
-# Licensed under the Apache License, Version 2.0 (the "License").
+# Licensed under the Apache License, Version 2.0 (the "License");
 """MOSS-TTS Stage-0 talker: Qwen3 backbone + (n_vq+1) parallel AR heads."""
 
 from __future__ import annotations
 
 import copy
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -38,9 +38,6 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.first_audio_sender import supports_in_process_first_audio
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -242,7 +239,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Return text-head logits with delay-pattern constraints applied.
 
@@ -913,7 +910,7 @@ class MossTTSRealtimeTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 
@@ -1448,7 +1445,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         """Synthesise a one-hot text logit row per request.
 

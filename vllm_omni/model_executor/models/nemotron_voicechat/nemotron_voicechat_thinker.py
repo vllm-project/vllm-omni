@@ -46,7 +46,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -69,9 +69,6 @@ from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker.omni_sampler import OmniSampler
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -291,7 +288,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig) -> tuple[torch.dtype, torch.dtype]:
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
@@ -315,7 +312,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
 
     @classmethod
     def get_mamba_state_copy_func(cls):
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_copy_func()
 
@@ -457,7 +454,9 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             inputs_embeds=inputs_embeds,
         )
 
-    def compute_logits(self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: Any = None) -> torch.Tensor:
+    def compute_logits(
+        self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: object = None
+    ) -> torch.Tensor:
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
         # These are the selected sampling rows, not the padded forward output.
@@ -586,7 +585,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def prepare_duplex_sampling(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
         rows: tuple[DuplexSamplingRow, ...],
     ) -> None:
         del logits, sampling_metadata
@@ -595,7 +594,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
     ) -> SamplerOutput | None:
         del sampling_metadata
         rows = self._duplex_sampling_rows
