@@ -390,3 +390,63 @@ def test_w8a8_warns_when_placement_is_ineligible(mocker):
     omni.MiniCPMO45OmniForConditionalGeneration.process_weights_after_loading(model)
     warn.assert_called_once()
     assert "enable_prefill_w8a8" in warn.call_args.args[0]
+
+
+@pytest.mark.parametrize("hit", [1, 2, 17])
+@torch.inference_mode()
+def test_fixed_grid_mismatch_retries_current_and_next_frame_with_stock_encoder(monkeypatch, hit):
+    import sys
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration as Thinker,
+    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        SiglipVisionConfig,
+        SiglipVisionTransformer,
+    )
+
+    config = SiglipVisionConfig(
+        hidden_size=8, intermediate_size=16, num_hidden_layers=1, num_attention_heads=2, image_size=28, patch_size=14
+    )
+    vision = SiglipVisionTransformer(config).eval()
+    model = SimpleNamespace(
+        vpm=vision,
+        _colocated_npu_duplex=True,
+        training=False,
+        vision_packed_encode=False,
+        config=SimpleNamespace(vision_batch_size=1),
+        resampler_max_frames=0,
+        resampler=lambda hidden, sizes: hidden,
+    )
+    model._fixed_grid_vision = lambda data: Thinker._fixed_grid_vision(model, data)
+    model._disable_grouped_vision = lambda: Thinker._disable_grouped_vision(model)
+    # Simulate NPU eligibility and graph outputs, but run the ordinary SigLIP path on CPU.
+    pixels = torch.zeros(3, 14, 14448)
+    image = SimpleNamespace(
+        device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=pixels.shape, unsqueeze=pixels.unsqueeze
+    )
+    data = {"pixel_values": [image], "tgt_sizes": torch.tensor([[24, 43]])}
+    model._vision_reference = lambda data: Thinker._vision_reference(model, {**data, "pixel_values": [pixels]})
+    stock = model._vision_reference(data)
+    grouped = vision._encoder_graph = Mock(return_value=stock + 1)
+    vision._grouped_vision_weights = object()
+    runner = Mock(stats={"hits": hit})
+    runner.run.return_value = (stock + 2,)
+    if hit == 1:
+        monkeypatch.setattr("vllm_omni.platforms.npu.graph_tools.NPUExactGraphRunner", Mock(return_value=runner))
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_omni.platforms.npu.models.minicpmo_grouped_vision",
+            SimpleNamespace(fixed_grid_body=Mock()),
+        )
+        monkeypatch.setattr(vision.embeddings, "layout_position_ids", lambda *_: torch.zeros(1032, dtype=torch.long))
+    else:
+        model._fixed_grid_runner = runner, Mock()
+
+    current = Thinker.get_vision_hidden_states(model, data)
+    following = Thinker.get_vision_hidden_states(model, data)
+    assert runner.run.call_count == (2 if hit == 1 else 1)
+    grouped.assert_called_once()
+    assert model._fixed_grid_runner is vision._encoder_graph is vision._grouped_vision_weights is None
+    assert torch.equal(current, stock)
+    assert torch.equal(following, stock)

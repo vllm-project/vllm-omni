@@ -3778,9 +3778,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             runner.run("visual", (patches,), (), compute)
             runner.freeze()
             test = runner.run("visual", (patches,), (), compute)[0]
+            # The reference may itself use grouped projections. On disagreement,
+            # let get_vision_hidden_states retire both paths and retry this frame.
             same = torch.equal(test, reference)
-            self._fixed_grid_runner = (runner, compute) if same and runner.stats["hits"] else None
             logger.info("MiniCPM-o fixed-grid pixel-to-resampler qualified=%s stats=%s", same, runner.stats)
+            if not same:
+                raise ValueError("MiniCPM-o fixed-grid qualification mismatch")
+            self._fixed_grid_runner = (runner, compute) if runner.stats["hits"] else None
             return reference
         if self._fixed_grid_runner is None:
             return self._vision_reference(data)
@@ -3791,9 +3795,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         if hits <= 17:
             reference = self._vision_reference(data)
             if not torch.equal(result, reference):
-                self._fixed_grid_runner = None
-                logger.warning("MiniCPM-o fixed-grid qualification mismatch")
-                return reference
+                raise ValueError("MiniCPM-o fixed-grid qualification mismatch")
         return result
 
     def _vision_reference(self, data: MiniCPMVImagePixelInputs) -> torch.Tensor:
