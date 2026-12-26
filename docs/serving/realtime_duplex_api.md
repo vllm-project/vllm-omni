@@ -957,6 +957,10 @@ two events the call is *pending*, and it settles exactly once:
 | `timed_out` | the deadline passed (only when `tool_result_timeout_s` is set) |
 | `cancelled` | the session's epoch advanced (an effective barge-in or `input.cancel`), or the client sent `function_call.cancel` |
 
+`output_index` on a call's events is its position in that response's final
+`output`: `0` when the call has its own response, otherwise `1` and up in
+publication order, after the assistant message at `0`.
+
 Admission is authoritative per session, and it is about the *call*, not about
 conversation history: only a call this session exposed can be answered, and only
 while it is still pending. A result for an unknown `call_id`, for a call the
