@@ -456,11 +456,11 @@ class MingFlashOmniThinkerMultiModalProcessor(BaseMultiModalProcessor[MingFlashO
         if "audio_feats" in hf_inputs:
             config["audio_feats"] = MultiModalFieldConfig.batched("audio")
         if "audio_feats_lengths" in hf_inputs:
-            config["audio_feats_lengths"] = MultiModalFieldConfig.batched("audio")
+            config["audio_feats_lengths"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
         if "encoder_feats_lengths" in hf_inputs:
-            config["encoder_feats_lengths"] = MultiModalFieldConfig.batched("audio")
+            config["encoder_feats_lengths"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
         if "placeholder_audio_loc_lens" in hf_inputs:
-            config["placeholder_audio_loc_lens"] = MultiModalFieldConfig.batched("audio")
+            config["placeholder_audio_loc_lens"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
 
         return config
 

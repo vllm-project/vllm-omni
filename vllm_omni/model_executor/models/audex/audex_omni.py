@@ -54,6 +54,7 @@ from vllm_omni.model_executor.models.audex.audex_omni_processing import (
     AudexMultiModalProcessor,
     AudexProcessingInfo,
 )
+from vllm_omni.model_executor.models.audex.audio_encoder_cudagraph import AudexAudioEncoderCudaGraphMixin
 
 
 class AudexProjector(nn.Module):
@@ -121,6 +122,7 @@ class AudexAudioFeatureInputs(TensorSchema):
     dummy_inputs=AudexDummyInputsBuilder,
 )
 class NemotronDenseAudexForConditionalGeneration(
+    AudexAudioEncoderCudaGraphMixin,
     nn.Module,
     SupportsMultiModal,
     SupportsPP,
@@ -141,7 +143,9 @@ class NemotronDenseAudexForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
+        self.vllm_config = vllm_config
         self.config = config
+        self.multimodal_config = vllm_config.model_config.multimodal_config
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
@@ -165,6 +169,7 @@ class NemotronDenseAudexForConditionalGeneration(
             ).to(llm_dtype)
 
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        self._enable_audio_encoder_cudagraph()
 
     def get_language_model(self) -> nn.Module:
         return self.language_model

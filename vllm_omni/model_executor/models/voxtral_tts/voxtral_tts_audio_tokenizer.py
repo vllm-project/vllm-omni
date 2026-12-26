@@ -522,6 +522,8 @@ class Attention(nn.Module):
                 eps=args.qk_norm_eps,
             )
 
+        self.use_flash_attn = HAS_FLASH_ATTN and current_omni_platform.has_flash_attn_package()
+
     def _native_attention(
         self,
         xq: torch.Tensor,
@@ -583,7 +585,7 @@ class Attention(nn.Module):
         xk = xk.view(bsz, seqlen, self.n_local_kv_heads, self.args.head_dim)
         xv = xv.view(bsz, seqlen, self.n_local_kv_heads, self.args.head_dim)
 
-        if HAS_FLASH_ATTN:
+        if self.use_flash_attn:
             # alibi_slopes already fp32 — avoid per-call cast.
             output = flash_attn_func(
                 xq,

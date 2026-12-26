@@ -330,6 +330,9 @@ class _MossTTSAdapterBase(ARTTSAdapter):
         from vllm_omni.platforms import current_omni_platform
 
         platform = current_omni_platform
+        api_device = platform.get_api_process_torch_device()
+        if api_device.type == "cpu":
+            return api_device
         devices_str = self._codec_stage_devices()
         first = devices_str.split(",")[0].strip() if devices_str is not None else ""
         if first == "cpu":
@@ -347,7 +350,7 @@ class _MossTTSAdapterBase(ARTTSAdapter):
                 device_count,
             )
             return torch.device("cpu")
-        return platform.get_torch_device(index)
+        return platform.get_api_process_torch_device(index)
 
     def _resolve_realtime_ref_encoder_device(self) -> "torch.device":
         """Resolve the Realtime codec device, allowing only the CI CPU fallback."""

@@ -14,8 +14,11 @@ any clip up to the largest bucket.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
+
+from vllm_omni.platforms import current_omni_platform
 
 # Bucket sizes in latent groups (80 ms each): 0.64 s to 30.72 s of audio.
 DEFAULT_BUCKET_GROUPS = (8, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384)
@@ -47,24 +50,45 @@ class PaddedBucketGraphs:
         self.in_unit = int(in_unit)
         self.out_dim = out_dim
         self.bucket_groups = sorted(int(groups) for groups in bucket_groups)
-        self._graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self._graphs: dict[int, tuple[Any, torch.Tensor, torch.Tensor]] = {}
 
     @torch.inference_mode()
     def capture(self, pool=None) -> None:
-        pool = torch.cuda.graph_pool_handle() if pool is None else pool
+        is_cuda = self.template.device.type == "cuda"
+        if is_cuda and pool is None:
+            pool = torch.cuda.graph_pool_handle()
         # Largest first, so smaller graphs reuse the shared pool's blocks.
-        for groups in reversed(self.bucket_groups):
+        ordered_groups = reversed(self.bucket_groups) if is_cuda else self.bucket_groups
+        for groups in ordered_groups:
             shape = list(self.template.shape)
             shape[self.in_dim] = groups * self.in_unit
             static_input = self.template.new_zeros(shape)
-            warmup = torch.cuda.Stream()
-            warmup.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(warmup):
-                self.fn(static_input)
-            torch.cuda.current_stream().wait_stream(warmup)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            if is_cuda:
+                warmup = torch.cuda.Stream()
+                warmup.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(warmup):
+                    self.fn(static_input)
+                torch.cuda.current_stream().wait_stream(warmup)
+                graph: Any = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    static_output = self.fn(static_input)
+            else:
                 static_output = self.fn(static_input)
+                if self.template.device.type != "cpu":
+                    current_omni_platform.synchronize()
+                captured: list[torch.Tensor] = []
+
+                def _run(
+                    inp: torch.Tensor = static_input,
+                    out_holder: list[torch.Tensor] = captured,
+                ) -> None:
+                    out_holder.append(self.fn(inp))
+
+                graph = current_omni_platform.capture_graph(_run)
+                if graph is None:
+                    return
+                if captured:
+                    static_output = captured[-1]
             self._graphs[groups] = (graph, static_input, static_output)
 
     def __call__(self, value: torch.Tensor) -> torch.Tensor | None:
@@ -87,7 +111,7 @@ class PaddedBucketGraphs:
         graph, static_input, static_output = self._graphs[bucket]
         static_input.narrow(self.in_dim, 0, length).copy_(value)
         static_input.narrow(self.in_dim, length, static_input.shape[self.in_dim] - length).zero_()
-        graph.replay()
+        current_omni_platform.replay_graph(graph, lambda: static_output.copy_(self.fn(static_input)))
         # The caller consumes this view before the next replay.
         return static_output.narrow(self.out_dim, 0, groups)
 

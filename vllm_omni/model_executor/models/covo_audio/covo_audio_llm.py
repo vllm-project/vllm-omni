@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2026 Tencent.
 from collections.abc import Iterable
 
@@ -8,6 +11,8 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 from vllm.sequence import IntermediateTensors
+
+from vllm_omni.model_executor.models.covo_audio.audio_encoder_cudagraph import CovoAudioEncoderCudaGraphMixin
 
 
 class DownsampleLayer(nn.Module):
@@ -76,11 +81,19 @@ class AudioAdapter(nn.Module):
         return x
 
 
-class CovoAudioLLMForConditionalGeneration(nn.Module, SupportsPP, SupportsMultiModal):
+class CovoAudioLLMForConditionalGeneration(
+    CovoAudioEncoderCudaGraphMixin,
+    nn.Module,
+    SupportsPP,
+    SupportsMultiModal,
+):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
         config = vllm_config.model_config.hf_config
+        self.vllm_config = vllm_config
+        self.config = config
+        self.multimodal_config = vllm_config.model_config.multimodal_config
         self.llm = init_vllm_registered_model(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "llm"),
@@ -91,6 +104,7 @@ class CovoAudioLLMForConditionalGeneration(nn.Module, SupportsPP, SupportsMultiM
             config.whisper_feats_dim, config.llm_config.hidden_size, config.adapter_downsample
         )
         self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+        self._enable_audio_encoder_cudagraph()
 
     def get_language_model(self) -> torch.nn.Module:
         return self.llm
