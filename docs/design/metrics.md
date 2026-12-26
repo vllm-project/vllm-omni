@@ -179,11 +179,19 @@ The overhead with the flag on is small enough that an A/B benchmark on Qwen3-Omn
 
 Upstream vLLM's `Scheduler.make_stats()` runs on every AR generation step, returning a SchedulerStats object for the orchestrator. Under vLLM's architecture, this is fine. But since vLLM-Omni requires that the object be serialized and transferred over ZMQ, receiving a SchedulerStats object on every step can introduce unacceptable overhead to the system.
 
-`OmniSchedulerMixin.make_stats()` (in `vllm_omni/core/sched/omni_scheduler_mixin.py`) throttles stats emission to at most once per second **per scheduler** — i.e. per `(stage, replica)` since each replica owns its own scheduler instance. Between intervals it returns `None`, which the engine core skips serializing. This keeps gauges fresh enough for Prometheus scrapes (typically 15-30s intervals) while eliminating the per-step serialization overhead.
+`OmniSchedulerMixin.make_stats()` (in `vllm_omni/core/sched/omni_scheduler_mixin.py`) normally emits stats at most once per second **per scheduler** — i.e. per `(stage, replica)` since each replica owns its own scheduler instance. On throttled steps it returns `None`, which the engine core skips serializing. This keeps gauges fresh enough for Prometheus scrapes (typically 15-30s intervals) while eliminating the per-step serialization overhead.
+
+Each scheduler accumulates speculative decoding counts across skipped
+reports, including the per-position counts. The next report includes those
+deltas once. If a step has pending counts and `get_num_unfinished_requests()`
+returns zero, the scheduler sends a full report even inside the interval.
+This includes streams parked in `WAITING_FOR_STREAMING_REQ`. Frequent short
+bursts can therefore produce more than one report per second. These extra
+reports do not postpone the next regular report.
 
 The orchestrator side does not add its own throttle on top. Scheduler gauges are
 recorded when `raw_outputs.scheduler_stats is not None` (i.e. this replica's
-scheduler passed its own 1 Hz gate), while output-batch request/token metrics
+scheduler passed its own reporting gate), while output-batch request/token metrics
 are recorded from `IterationStats` whenever a non-empty output batch is
 processed. A previous global `_last_stats_ts` on the orchestrator was removed
 because it starved every replica other than the first to emit within each
