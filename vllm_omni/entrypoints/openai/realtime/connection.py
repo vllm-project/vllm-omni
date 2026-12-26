@@ -34,13 +34,17 @@ from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
 from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
+from vllm import envs
+from vllm.connections import MediaRequestDownloadBudget
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
-from vllm.exceptions import VLLMValidationError
+from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
+from vllm.exceptions import VLLMClientError, VLLMError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaDecodedBudget
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 if TYPE_CHECKING:
@@ -2082,6 +2086,7 @@ class OpenAIFullDuplexConnection:
 
         try:
             self._validate_input_item(item)
+            await self._validate_inline_images(item)
             s = self.session
             pos = s.insert_item(item, event.previous_item_id)
         except ValueError as e:
@@ -2102,6 +2107,41 @@ class OpenAIFullDuplexConnection:
             for part in item.content:
                 if part.type == "output_audio" and part.audio:
                     raise ValueError("Client-provided assistant audio is not supported")
+
+    async def _validate_inline_images(self, item: types.ConversationItem) -> None:
+        """Raise ``ValueError`` if a data URL image in ``item`` cannot be decoded."""
+        if not isinstance(item, types.RealtimeConversationItemUserMessage):
+            return
+        image_urls = [
+            part.image_url
+            for part in item.content
+            if part.type == "input_image" and part.image_url and part.image_url[:5].lower() == "data:"
+        ]
+        if not image_urls:
+            return
+        model_config = self.engine.model_config
+        mm_config = model_config.multimodal_config
+        try:
+            connector = MEDIA_CONNECTOR_REGISTRY.load(
+                envs.VLLM_MEDIA_CONNECTOR,
+                media_io_kwargs=mm_config.media_io_kwargs if mm_config else None,
+                allowed_local_media_path=model_config.allowed_local_media_path,
+                allowed_media_domains=model_config.allowed_media_domains,
+                decoded_budget=MediaDecodedBudget(),
+                download_budget=MediaRequestDownloadBudget(),
+            )
+        except ValueError as exc:
+            raise RuntimeError("Failed to load the media connector") from exc
+        try:
+            for image_url in image_urls:
+                await connector.fetch_image_async(image_url)
+        except (ValueError, NotImplementedError, VLLMClientError) as exc:
+            raise ValueError(f"Invalid input_image: {sanitize_message(str(exc))}") from exc
+        except (ImportError, MemoryError, OSError, RuntimeError, VLLMError):
+            raise
+        except Exception as exc:
+            logger.warning("Failed to decode input_image", exc_info=True)
+            raise ValueError("Invalid input_image: the image could not be decoded") from exc
 
     # ------------------------------------------------------------------ #
     #  conversation.item.delete                                           #
