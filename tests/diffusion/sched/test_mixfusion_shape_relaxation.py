@@ -140,9 +140,10 @@ def test_mixfusion_batch_key_preserves_attention_schedule(monkeypatch, scheduler
         (RequestScheduler, _PlainPipeline, PER_PROMPT, MIXFUSION, (1024, 768, 1024)),
     ],
 )
-def test_batch_key_shape(monkeypatch, scheduler_cls, pipeline_cls, prompt, overrides, expected):
+@pytest.mark.parametrize("num_frames", [None, 1])
+def test_batch_key_shape(monkeypatch, scheduler_cls, pipeline_cls, prompt, overrides, expected, num_frames):
     scheduler = _initialized_scheduler(scheduler_cls, monkeypatch, pipeline_cls)
-    request = _request(prompt, **overrides)
+    request = _request(prompt, num_frames=num_frames, **overrides)
     if overrides == MIXFUSION and pipeline_cls is _MixfusionCapablePipeline and expected == (None, None, None):
         request.mixfusion_info = MixFusionRequestInfo(1, 3072, 256, 128)
     key = scheduler._build_sampling_params_key(request)
@@ -152,7 +153,7 @@ def test_batch_key_shape(monkeypatch, scheduler_cls, pipeline_cls, prompt, overr
     else:
         assert (key.height, key.width, key.resolution) == expected
         # Only resolution is relaxed; other shape fields keep splitting.
-        assert key.num_frames is None
+        assert key.num_frames == num_frames
 
 
 @pytest.mark.parametrize(

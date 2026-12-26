@@ -1315,16 +1315,8 @@ def test_video_generation_bridges_request_fields(generation_request, expected_nu
 
     assert engine.captured_sampling_params_list is not None
     sampling = engine.captured_sampling_params_list[0]
-    # Top-level ``seconds`` bridges into extra_args["duration"]; num_frames is
-    # passed through (or derived as seconds x fps when omitted). An omitted
-    # num_frames stays None so video pipelines apply their own default, while an
-    # explicit 1-frame request is preserved. No private provenance channel is
-    # injected.
     assert "_vllm_request_context" not in sampling.extra_args
-    if expected_num_frames is None:
-        assert sampling.num_frames is None
-    else:
-        assert sampling.num_frames == expected_num_frames
+    assert sampling.num_frames == expected_num_frames
     if expected_duration is None:
         assert "duration" not in sampling.extra_args
     else:
@@ -1552,8 +1544,6 @@ def test_kandinsky6_serving_defers_checkpoint_defaults_and_preserves_explicit_va
     assert engine.captured_sampling_params_list is not None
     sampling = engine.captured_sampling_params_list[0]
     assert (sampling.width, sampling.height) == (None, None)
-    # An omitted frame count stays unset so Kandinsky6TI2VAPipeline resolves
-    # it to the checkpoint's video length in _resolve_generation_settings().
     assert sampling.num_frames is None
     assert sampling.num_inference_steps is None
     assert sampling.fps == 24.0

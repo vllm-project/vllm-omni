@@ -319,7 +319,7 @@ class _SamplingParams:
         *,
         height: int | None = 16,
         width: int | None = 16,
-        num_frames: int = 9,
+        num_frames: int | None = 9,
         num_inference_steps: int | None = 4,
         num_outputs_per_prompt: int = 1,
         seed: int | None = 17,
@@ -1569,6 +1569,7 @@ def test_action_path_requires_a_trusted_root_for_every_request() -> None:
         (_request(sampling=_SamplingParams(height=15)), "height.*divisible"),
         (_request(sampling=_SamplingParams(width=15)), "width.*divisible"),
         (_request(sampling=_SamplingParams(height=None, width=16)), "height and width.*both"),
+        (_request(sampling=_SamplingParams(num_frames=1)), "num_frames.*three-frame"),
         (_request(sampling=_SamplingParams(num_frames=13)), "num_frames.*three-frame"),
     ],
 )
@@ -1577,6 +1578,12 @@ def test_request_validation_rejects_unsupported_contracts(request_batch, message
 
     with pytest.raises(ValueError, match=message):
         _pipeline(module)._parse_request(request_batch)
+
+
+def test_unset_frame_count_uses_complete_latent_blocks() -> None:
+    pipeline = _pipeline(_load_pipeline_module())
+    parsed = pipeline._parse_request(_request(sampling=_SamplingParams(num_frames=None)))
+    assert parsed.num_frames == 81
 
 
 def test_request_validation_accepts_frames_beyond_previous_limit() -> None:

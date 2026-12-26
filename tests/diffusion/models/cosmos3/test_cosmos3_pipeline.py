@@ -4543,6 +4543,40 @@ class TestForwardRouting:
         }
         assert "common" not in output.output["metadata"]
 
+    @pytest.mark.parametrize(
+        ("action_args", "frame_args", "expected_frames", "expected_actions"),
+        [
+            pytest.param({}, {}, 17, 16, id="default-chunk"),
+            pytest.param({"action_chunk_size": 1}, {}, 2, 1, id="omitted-frames"),
+            pytest.param({"action_chunk_size": 1}, {"num_frames": 1}, 1, 1, id="explicit-one-frame"),
+        ],
+    )
+    def test_forward_action_frame_count(
+        self, make_cosmos3_pipeline, action_args, frame_args, expected_frames, expected_actions
+    ) -> None:
+        pipeline = make_cosmos3_pipeline()
+        captured = self._install_forward_stubs(pipeline)
+        pipeline.transformer = StubCosmos3Transformer(latent_channel_size=2, action_gen=True, action_dim=4)
+        request = OmniDiffusionRequest(
+            request_id="action",
+            prompt={
+                "prompt": "Pick the block.",
+                "modalities": ["video"],
+                "additional_information": {"preprocessed_image": torch.zeros(1, 3, 16, 16)},
+            },
+            sampling_params=OmniDiffusionSamplingParams(
+                height=16,
+                width=16,
+                extra_args={"action_mode": "policy", "raw_action_dim": 2, "domain_id": 7, **action_args},
+                **frame_args,
+            ),
+        )
+
+        output = pipeline.forward(DiffusionRequestBatch(requests=[request]))
+
+        assert captured["format"]["num_frames"] == expected_frames
+        assert output.output["payload"]["actions"].shape[1] == expected_actions
+
     def test_forward_dispatches_robolab_policy_flow(
         self,
         make_cosmos3_pipeline,
