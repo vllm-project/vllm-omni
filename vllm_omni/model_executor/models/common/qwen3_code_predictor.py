@@ -343,6 +343,7 @@ class CodePredictorAttention(nn.Module):
         v_cache: torch.Tensor,
         write_positions: torch.Tensor,
         key_mask: torch.Tensor,
+        step_pos: int | None = None,
     ) -> torch.Tensor:
         """Attend only the new positions, reusing earlier positions' keys and values.
 
@@ -354,16 +355,106 @@ class CodePredictorAttention(nn.Module):
         """
         bsz, seq_len, _ = hidden_states.shape
         qkv = self.qkv_proj(hidden_states)
+        use_direct_npu_gqa = current_omni_platform.is_npu() and not self.use_npu_native_gqa
+        if (
+            use_direct_npu_gqa
+            and HAS_TRITON
+            and seq_len == 1
+            and step_pos is not None
+            and self.num_queries_per_kv == 2
+            and qkv.dtype in (torch.bfloat16, torch.float16)
+            and qkv.is_contiguous()
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+        ):
+            from vllm_omni.platforms.npu.layers.predictor_rope_cache import (
+                fused_qknorm_rope_kv_gqa_s1,
+            )
+
+            q_w = getattr(self, "_q_norm_scaled_w", None)
+            if q_w is None or q_w.device != qkv.device or q_w.dtype != qkv.dtype:
+                q_w = (self.q_norm.weight.float() * float(self.scaling)).to(device=qkv.device, dtype=qkv.dtype)
+                self._q_norm_scaled_w = q_w
+            cos, sin = position_embeddings
+            cos_1d = cos if cos.ndim == 1 else cos[0, 0]
+            sin_1d = sin if sin.ndim == 1 else sin[0, 0]
+            attn_out = fused_qknorm_rope_kv_gqa_s1(
+                qkv,
+                q_w,
+                self.k_norm.weight,
+                cos_1d,
+                sin_1d,
+                k_cache,
+                v_cache,
+                step_pos,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self._q_size,
+                self._kv_size,
+            )
+            return self.o_proj(attn_out)
+
+        if (
+            use_direct_npu_gqa
+            and HAS_TRITON
+            and seq_len == 2
+            and step_pos is None
+            and self.num_queries_per_kv == 2
+            and qkv.dtype in (torch.bfloat16, torch.float16)
+            and qkv.is_contiguous()
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+        ):
+            from vllm_omni.platforms.npu.layers.predictor_rope_cache import (
+                fused_qknorm_rope_kv_gqa_s2,
+            )
+
+            q_w = getattr(self, "_q_norm_scaled_w", None)
+            if q_w is None or q_w.device != qkv.device or q_w.dtype != qkv.dtype:
+                q_w = (self.q_norm.weight.float() * float(self.scaling)).to(device=qkv.device, dtype=qkv.dtype)
+                self._q_norm_scaled_w = q_w
+            cos, sin = position_embeddings
+            cos_2d = cos[0] if cos.ndim == 3 else cos
+            sin_2d = sin[0] if sin.ndim == 3 else sin
+            attn_out = fused_qknorm_rope_kv_gqa_s2(
+                qkv,
+                q_w,
+                self.k_norm.weight,
+                cos_2d,
+                sin_2d,
+                k_cache,
+                v_cache,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self._q_size,
+                self._kv_size,
+            )
+            return self.o_proj(attn_out)
+
         q_raw, k_raw, v_raw = self._split_qkv(qkv)
-        q = self.q_norm(q_raw.view(bsz, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
+        if use_direct_npu_gqa:
+            q_w = getattr(self, "_q_norm_scaled_w", None)
+            if q_w is None or q_w.device != q_raw.device or q_w.dtype != q_raw.dtype:
+                q_w = (self.q_norm.weight.float() * float(self.scaling)).to(device=q_raw.device, dtype=q_raw.dtype)
+                self._q_norm_scaled_w = q_w
+            q = torch_npu.npu_rms_norm(
+                q_raw.view(bsz, seq_len, self.num_heads, self.head_dim),
+                q_w,
+                self.q_norm.variance_epsilon,
+            )[0].transpose(1, 2)
+        else:
+            q = self.q_norm(q_raw.view(bsz, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
         k = self.k_norm(k_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim)).transpose(1, 2)
         v = v_raw.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         cos, sin = position_embeddings
         if current_omni_platform.is_npu() and HAS_TRITON and q.dtype in (torch.bfloat16, torch.float16):
-            from vllm_omni.platforms.npu.layers.predictor_rope_cache import rope_cache
+            from vllm_omni.platforms.npu.layers.predictor_rope_cache import rope_cache, short_kv_gqa
 
             q = rope_cache(q, k, v, cos, sin, write_positions, k_cache, v_cache)
+            if use_direct_npu_gqa:
+                attn_out = short_kv_gqa(q, k_cache, v_cache, write_positions)
+                return self.o_proj(attn_out)
         else:
             cos = cos.unsqueeze(1)
             sin = sin.unsqueeze(1)
@@ -385,22 +476,20 @@ class CodePredictorAttention(nn.Module):
                 sparse_mode=0,
             )[0]
         elif current_omni_platform.is_npu():
-            k_full, v_full = k_cache, v_cache
-            if self.is_gqa:
-                k_full = k_full.repeat_interleave(self.num_queries_per_kv, dim=1)
-                v_full = v_full.repeat_interleave(self.num_queries_per_kv, dim=1)
-            attn_out = torch_npu.npu_fusion_attention(
-                q.contiguous(),
-                k_full.contiguous(),
-                v_full.contiguous(),
-                self.num_heads,
-                "BNSD",
-                atten_mask=(~key_mask).contiguous(),
-                scale=float(self.scaling),
-                keep_prob=1.0,
-                sparse_mode=0,
-                sync=True,
-            )[0]
+            # Short-KV direct GQA matmul (capacity <= 16): scaling is pre-folded into
+            # _q_norm_scaled_w to avoid 75 scalar-mul kernels per frame.
+            q_g = q.reshape(bsz, self.num_kv_heads, self.num_queries_per_kv * seq_len, self.head_dim)
+            scores = torch.matmul(q_g, k_cache.transpose(-1, -2))
+            scores = scores.reshape(bsz, self.num_kv_heads, self.num_queries_per_kv, seq_len, -1)
+            if key_mask.dtype == torch.bool:
+                scores = scores.masked_fill(~key_mask.unsqueeze(2), torch.finfo(scores.dtype).min)
+            else:
+                scores = scores + key_mask
+            probs = torch.softmax(scores, dim=-1)
+            attn_out = torch.matmul(
+                probs.reshape(bsz, self.num_kv_heads, self.num_queries_per_kv * seq_len, -1),
+                v_cache,
+            ).reshape(bsz, self.num_heads, seq_len, self.head_dim)
         elif getattr(self, "use_short_kv_attention", False):
             from .short_kv_attention import short_kv_attention
 
@@ -495,7 +584,37 @@ class CodePredictorDecoderLayer(nn.Module):
         v_cache: torch.Tensor,
         write_positions: torch.Tensor,
         key_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        residual: torch.Tensor | None = None,
+        step_pos: int | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if current_omni_platform.is_npu():
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, _, residual = torch_npu.npu_add_rms_norm(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                )
+            hidden_states = self.self_attn.forward_cached(
+                hidden_states,
+                position_embeddings,
+                k_cache,
+                v_cache,
+                write_positions,
+                key_mask,
+                step_pos=step_pos,
+            )
+            hidden_states, _, residual = torch_npu.npu_add_rms_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+            hidden_states = self.mlp(hidden_states)
+            return hidden_states, residual
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn.forward_cached(
@@ -585,6 +704,8 @@ class CodePredictorBaseModel(nn.Module):
         kv_caches: Sequence[tuple[torch.Tensor, torch.Tensor]],
         write_positions: torch.Tensor,
         key_mask: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        step_pos: int | None = None,
     ) -> torch.Tensor:
         """``forward`` for the new positions only (``position_ids`` ``[B, n]``), reusing earlier K/V."""
         input_dtype = inputs_embeds.dtype
@@ -593,12 +714,34 @@ class CodePredictorBaseModel(nn.Module):
             inputs_embeds = inputs_embeds.float()
         hidden_states = inputs_embeds
         with torch.amp.autocast(inputs_embeds.device.type, enabled=use_fp32, dtype=torch.float32):
-            position_embeddings = self.rotary_emb(hidden_states, position_ids)
-            for layer, (k_cache, v_cache) in zip(self.layers, kv_caches):
-                hidden_states = layer.forward_cached(
-                    hidden_states, position_embeddings, k_cache, v_cache, write_positions, key_mask
+            if position_embeddings is None:
+                position_embeddings = self.rotary_emb(hidden_states, position_ids)
+            if current_omni_platform.is_npu():
+                residual: torch.Tensor | None = None
+                for layer, (k_cache, v_cache) in zip(self.layers, kv_caches):
+                    hidden_states, residual = layer.forward_cached(
+                        hidden_states,
+                        position_embeddings,
+                        k_cache,
+                        v_cache,
+                        write_positions,
+                        key_mask,
+                        residual=residual,
+                        step_pos=step_pos,
+                    )
+                assert residual is not None
+                hidden_states, _, _ = torch_npu.npu_add_rms_norm(
+                    hidden_states,
+                    residual,
+                    self.norm.weight,
+                    self.norm.variance_epsilon,
                 )
-            hidden_states = self.norm(hidden_states)
+            else:
+                for layer, (k_cache, v_cache) in zip(self.layers, kv_caches):
+                    hidden_states = layer.forward_cached(
+                        hidden_states, position_embeddings, k_cache, v_cache, write_positions, key_mask
+                    )
+                hidden_states = self.norm(hidden_states)
         return hidden_states.to(input_dtype)
 
     # Mapping from HF checkpoint shard name to the (fused parameter,
