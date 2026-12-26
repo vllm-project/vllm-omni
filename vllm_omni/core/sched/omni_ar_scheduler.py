@@ -46,7 +46,7 @@ from vllm_omni.core.sched.utils import (
     streaming_update_replaces_prompt as _streaming_update_replaces_prompt,
 )
 from vllm_omni.core.sched.window_policy import SchedulerWindowPolicy
-from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
+from vllm_omni.distributed.omni_connectors.utils.config import get_stage_connector_role, stage_sends_async_output
 from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED, AdditionalInformationPayload, OmniEngineCoreOutput
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
@@ -73,8 +73,11 @@ def _should_emit_engine_output(
     *,
     stopped: bool,
     has_control: bool,
+    collect_stats: bool = False,
 ) -> bool:
     if stopped or has_control:
+        return True
+    if collect_stats and get_stage_connector_role(model_config) == "receiver":
         return True
     return not (
         bool(getattr(model_config, "async_chunk", False))
@@ -1743,7 +1746,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
-        # The per-request emit policy only varies with stop/control state: look the config up once.
         emit_every_step: bool | None = None
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         # Plain decode rows (one sampled token, nothing but the token and the
@@ -1883,12 +1885,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request.resumable = False
                 generated_token_ids = []
                 sampling_validation_failed = True
+            mm_output = mm_outputs[req_index] if mm_outputs else None
             pre_updated = None
             if (
                 fast_decode
                 and generated_token_ids
                 and not output_is_stale
-                and not (self._hold_payloadless_outputs and not (mm_outputs and mm_outputs[req_index]))
+                and not (self._hold_payloadless_outputs and not mm_output)
                 and not request.has_encoder_inputs
                 and not request.use_structured_output
                 and request.sampling_params is not None
@@ -1904,20 +1907,23 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
                     if emit_every_step is None:
                         emit_every_step = _should_emit_engine_output(
-                            self.vllm_config.model_config, stopped=False, has_control=False
+                            self.vllm_config.model_config,
+                            stopped=False,
+                            has_control=False,
+                            collect_stats=self.collect_stats,
                         )
                     capture_output = capture_outputs[req_index] if capture_outputs else None
                     capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
                     # A step that sampled a capture unit is emitted even when the
                     # model otherwise withholds per-step outputs: the ledger ingests
                     # per delivery and a dropped step is a lost unit.
-                    if emit_every_step or capture_output is not None or capture_expected:
+                    if emit_every_step or mm_output or capture_output is not None or capture_expected:
                         OmniSchedulerMixin._append_request_output(
                             self,
                             outputs,
                             request,
                             new_token_ids=new_token_ids,
-                            multimodal_output=mm_outputs[req_index] if mm_outputs else None,
+                            multimodal_output=mm_output,
                             action_capture_payload=capture_output,
                             action_capture_expected=capture_expected,
                             stop_reason=request.stop_reason,
@@ -2038,7 +2044,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             finished = False
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
-            mm_output = mm_outputs[req_index] if mm_outputs else None
             capture_output = capture_outputs[req_index] if capture_outputs else None
             capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
             inter_stage_output = inter_stage_outputs[req_index] if inter_stage_outputs else None
@@ -2209,6 +2214,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
+            has_logprobs = (
+                new_logprobs is not None or prompt_logprobs_tensors is not None or prompt_token_id_logprobs is not None
+            )
             has_stage_output = (
                 bool(new_token_ids)
                 or mm_output is not None
@@ -2226,9 +2234,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and capture_output is None
                 and not capture_expected
                 and prefill_stats is None
-                and new_logprobs is None
-                and prompt_logprobs_tensors is None
-                and prompt_token_id_logprobs is None
+                and not has_logprobs
                 and kv_transfer_params is None
                 and request.num_nans_in_logits == 0
                 and self._hold_payloadless_outputs
@@ -2242,7 +2248,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 has_stage_output = False
             if has_stage_output and emit_every_step is None and not stopped and kv_transfer_params is None:
                 emit_every_step = _should_emit_engine_output(
-                    self.vllm_config.model_config, stopped=False, has_control=False
+                    self.vllm_config.model_config, stopped=False, has_control=False, collect_stats=self.collect_stats
                 )
             if has_stage_output and (
                 stopped
@@ -2250,6 +2256,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 or emit_every_step
                 or capture_output is not None
                 or capture_expected
+                or mm_output
+                or has_logprobs
             ):
                 OmniSchedulerMixin._append_request_output(
                     self,
