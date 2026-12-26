@@ -3868,7 +3868,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         stage_configs = getattr(engine, "stage_configs", None) or []
         if len(stage_configs) > 1:
             # Multi-stage requests merge explicit fields into each stage's own defaults.
-            gen_params = OmniDiffusionSamplingParams()
+            # Passing quality to the constructor runs __post_init__, so an unsupported
+            # value is rejected here, before any stage runs.
+            gen_params = OmniDiffusionSamplingParams(quality=extra_body.get("quality"))
         else:
             gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine))
         self._set_if_supported(
