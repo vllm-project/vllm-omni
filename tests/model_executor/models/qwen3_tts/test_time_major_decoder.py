@@ -14,7 +14,7 @@ from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _make_decoder() -> Qwen3TTSTokenizerV2Decoder:
+def _make_decoder(upsample_rates=(8, 5, 4, 3)) -> Qwen3TTSTokenizerV2Decoder:
     config = Qwen3TTSTokenizerV2DecoderConfig(
         codebook_size=32,
         hidden_size=16,
@@ -26,7 +26,7 @@ def _make_decoder() -> Qwen3TTSTokenizerV2Decoder:
         num_hidden_layers=1,
         num_quantizers=2,
         decoder_dim=32,
-        upsample_rates=(8, 5, 4, 3),
+        upsample_rates=upsample_rates,
         upsampling_ratios=(2, 2),
         sliding_window=72,
     )
@@ -37,6 +37,8 @@ def _make_decoder() -> Qwen3TTSTokenizerV2Decoder:
             # Non-trivial SnakeBeta and ConvNeXt scales so every term matters.
             if name.endswith(("alpha", "beta")):
                 param.uniform_(-0.5, 0.5)
+            elif name.endswith("embedding_sum"):
+                param.normal_()
             elif name.endswith("gamma"):
                 param.uniform_(0.5, 1.0)
     decoder.precompute_snake_caches()
@@ -99,3 +101,63 @@ def test_first_conv_trim_preserves_requested_waveform() -> None:
     trimmed = decoder._conv_decode(hidden, keep=keep)
     assert samples <= trimmed.shape[-1] < 73 * int(decoder.total_upsample)
     torch.testing.assert_close(trimmed[..., -samples:], expected, rtol=1e-5, atol=1e-5)
+
+
+def _record_mm_rows(monkeypatch):
+    rows = []
+    mm = torch.mm
+
+    def record(x, weight):
+        rows.append(x.shape[0])
+        return mm(x, weight)
+
+    monkeypatch.setattr(torch, "mm", record)
+    return rows
+
+
+@pytest.mark.parametrize(
+    ("prefix", "frames", "rates", "history"),
+    [
+        (7, 1, (8, 5, 4, 3), 7),
+        (72, 1, (8, 5, 4, 3), 12),
+        (72, 4, (8, 5, 4, 3), 12),
+        (72, 1, (4, 4, 4, 4), 72),
+    ],
+)
+@torch.inference_mode()
+def test_icl_time_major_suffix_history(prefix, frames, rates, history, monkeypatch):
+    decoder = _make_decoder(upsample_rates=rates)
+    decoder.enable_time_major_conv()
+    total_frames = prefix + frames
+    codes = torch.randint(0, 32, (2, 2, total_frames))
+    full_cache: dict = {}
+    tail_cache: dict = {}
+    mm_rows = _record_mm_rows(monkeypatch)
+    projection_rows = []
+    for _, block in decoder.upsample:
+        for proj in (block.pwconv1, block.pwconv2):
+            proj.register_forward_pre_hook(lambda _, args: projection_rows.append(args[0].shape[1]))
+    stack = decoder._time_major_stack
+    conv_rows = []
+    conv_in = stack.conv_in
+
+    def record_conv(x):
+        conv_rows.append(x.shape[1])
+        return conv_in(x)
+
+    monkeypatch.setattr(stack, "conv_in", record_conv)
+    full = decoder._decode_icl_first_chunk(codes, full_cache, prefix)
+    baseline = mm_rows.copy()
+    mm_rows.clear()
+    tail = decoder._decode_icl_first_chunk(codes, tail_cache, prefix, suffix_only=True)
+    assert len(baseline) == len(decoder.upsample) + len(rates)
+    assert mm_rows == baseline
+    assert projection_rows == [scale * total_frames for scale in (2, 2, 4, 4)] * 2
+    assert conv_rows == [4 * total_frames, 4 * (history + frames)]
+    assert full.shape[-1] == total_frames * decoder.total_upsample
+    samples = frames * decoder.total_upsample
+    expected = full[..., -samples:]
+    scale = expected.abs().max()
+    torch.testing.assert_close(tail / scale, expected / scale, rtol=1e-4, atol=1e-5)
+    for key in ("ref_hidden", "ref_conv", "suffix_quantized", "suffix_conv", "prefix_hidden"):
+        assert torch.equal(tail_cache[key], full_cache[key])

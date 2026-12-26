@@ -60,8 +60,11 @@ class _Transposed:
             raise ValueError(f"unsupported transposed conv trim: left={left} right={right} kernel-stride={pad}")
         self.left_trim = left
 
-    def __call__(self, x2d: torch.Tensor, bsz: int, t: int) -> torch.Tensor:
-        z = torch.mm(x2d, self.weight).view(bsz, t, self.kernel_size, self.out_channels)
+    def __call__(self, x2d: torch.Tensor, bsz: int, t: int, full_t: int | None = None) -> torch.Tensor:
+        """Keep the original GEMM row count to avoid shape-dependent BF16 rounding."""
+        if full_t is not None and full_t > t:
+            x2d = torch.nn.functional.pad(x2d, (0, 0, 0, bsz * (full_t - t)))
+        z = torch.mm(x2d, self.weight)[: bsz * t].view(bsz, t, self.kernel_size, self.out_channels)
         out = transposed_overlap_add(z, self.stride, self.bias)
         return out[:, self.left_trim :].contiguous() if self.left_trim else out
 
@@ -90,10 +93,11 @@ class TimeMajorConvStack:
         h = block.pwconv2(block.act(block.pwconv1(block.norm(h.to(x.dtype)))))
         return x + block.gamma * h
 
-    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+    def __call__(self, hidden: torch.Tensor, *, conv_frames: int | None = None) -> torch.Tensor:
         """``hidden`` ``[B, T, latent]`` -> unclamped waveform ``[B, 1, samples]``.
 
-        ``samples`` is ``T * upsample``, less the left trims of the transposed convs.
+        Crop to ``conv_frames`` only after both ConvNeXt projections to preserve BF16 rounding.
+        The default decodes all frames.
         """
         bsz = hidden.shape[0]
 
@@ -103,10 +107,14 @@ class TimeMajorConvStack:
         for trans, block in self.upsample:
             t = hidden.shape[1]
             hidden = self._convnext(trans(hidden.reshape(bsz * t, -1), bsz, t), block)
+        full_t = hidden.shape[1]
+        if conv_frames is not None:
+            hidden = hidden[:, -conv_frames:]
         hidden = self.conv_in(hidden)
         for block_snake, trans, residuals in self.blocks:
             t = hidden.shape[1]
-            hidden = trans(snake_im2col(hidden, 1, snake=block_snake), bsz, t)
+            hidden = trans(snake_im2col(hidden, 1, snake=block_snake), bsz, t, full_t)
+            full_t = full_t * trans.stride - trans.left_trim
             for act1, conv1, act2, conv2 in residuals:
                 hidden = conv2(snake(conv1(snake(hidden, act1)), act2), residual=hidden)
         wav = self.conv_out(snake(hidden, self.snake_out))
