@@ -409,7 +409,10 @@ MiniCPM-o's turn-mode Thinker opts into this output cache. Its `latent`,
 the same forward and must be restored together before the llm2tts bridge
 selects the reply's hidden rows. CUDA turn profiles enable this on MRv2. With a stage-0 `speculative_config` the MRv2 Thinker does not opt
 in and reuses native KV only, since `llm2tts` takes the reply rows from the
-row ledger. MiniCPM-o duplex keeps prefix caching disabled because its mutable
+row ledger. A native hit restores no Thinker rows, so for a request that
+feeds the Talker the scheduler caps the hit at the token after the last
+`<|tts_bos|>`: assistant text a template puts after it is prefilled again.
+MiniCPM-o duplex keeps prefix caching disabled because its mutable
 KV window cannot share cached blocks; the Talker does not opt into output
 replay.
 
