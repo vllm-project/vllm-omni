@@ -113,8 +113,40 @@ Specify to save benchmark results to a json file
   requests abort the measurement when this option is enabled.
 
 - `--save-detailed`
-"When saving the results, whether to include per request "
-        "information such as response, error, ttfs, tpots, etc."
+  Include per-request information, such as responses, errors, and latency metrics, when saving results with `--save-result`.
+
+  For `daily-omni`, `openai-chat-omni`, `/v1/videos`, and the image backends
+  (`openai-image-edits-omni`, `/v1/images/generations`, `/v1/images/edits`), this
+  also requests server-side stage snapshots by setting
+  `extra_body.return_stage_metrics=true` unless explicitly overridden. This is
+  not a local-JSON-only option: snapshots can increase response/SSE payload size
+  and measurement overhead. Stage 0 timings can also supply token intervals
+  when client-side intervals are unavailable. Keep the same options in
+  performance comparisons. Image backends already request these metrics
+  without `--save-detailed`; unsupported backends are unchanged.
+
+  Benchmark results keep two distinct, request-aligned fields:
+
+    - `request_stage_metrics`: the existing compact stage-diagnostics snapshots
+    containing bounded workload, stage-latency, transfer, scheduler/vLLM-phase,
+    preemption, orchestrator-dispatch, and pipeline-timing fields when available
+    (`num_tokens_out`, `finish_reason`, `audio_frames`, `audio_duration_s`,
+    `stage_gen_time_ms`, `rx_transfer_bytes`, `rx_decode_time_ms`,
+    `rx_in_flight_time_ms`, `scheduler_queue_wait_ms`, `vllm_queued_ms`,
+    `vllm_prefill_ms`, `vllm_decode_ms`, `vllm_num_preemptions`,
+    `orchestrator_dispatch_wait_ms`, `orchestrator_dispatch_wait_max_ms`,
+    `orchestrator_dispatch_batches`, `pipeline_timings`, and
+    `orchestrator_snapshot`). This field does not depend on `--save-detailed`,
+    omits per-token timing arrays, uses `null` for missing snapshots, and is
+    omitted when no compact snapshots are available.
+    - `stage_metrics`: full returned stage snapshots, including any per-token
+    timing arrays, only with `--save-detailed`. Missing snapshots use `{}`.
+    This field supplements rather than replaces `request_stage_metrics`.
+
+  Both arrays follow the formal input request order, retain entries for failed
+  requests, and exclude warmup requests. Saving snapshots does not create
+  metrics that the server did not return. An explicit
+  `extra_body.return_stage_metrics=false` is preserved.
 
 - `--result-dir`
  "Specify directory to save benchmark json results."

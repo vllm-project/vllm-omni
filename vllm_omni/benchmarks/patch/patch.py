@@ -168,11 +168,20 @@ logger = init_logger(__name__)
 _AUDIO_CONTINUITY_THRESHOLD_ENV = "VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S"
 RETURN_STAGE_METRICS_FIELD = "return_stage_metrics"
 CAPTURE_AUDIO_STREAM_DETAILS: ContextVar[bool] = ContextVar("capture_audio_stream_details", default=False)
+SAVE_DETAILED_STAGE_METRICS: ContextVar[bool] = ContextVar("save_detailed_stage_metrics", default=False)
 _IMAGE_STAGE_METRICS_BACKENDS = frozenset(
     {
         "/v1/images/generations",
         "/v1/images/edits",
         "openai-image-edits-omni",
+    }
+)
+_STAGE_METRICS_BACKENDS = frozenset(
+    {
+        "daily-omni",
+        "openai-chat-omni",
+        "/v1/videos",
+        *_IMAGE_STAGE_METRICS_BACKENDS,
     }
 )
 _PRINT_STAGE = False
@@ -195,6 +204,8 @@ def should_request_stage_metrics(args: Any) -> bool:
         return True
 
     backend = getattr(args, "backend", None)
+    if getattr(args, "save_detailed", False) and backend in _STAGE_METRICS_BACKENDS:
+        return True
     if backend in _IMAGE_STAGE_METRICS_BACKENDS:
         return True
 
@@ -1344,6 +1355,20 @@ class MixRequestFuncOutput(RequestFuncOutput):
     finish_reason: str | None = None
     #: Assembled audio container bytes captured when ``request_func_input.capture_output_audio`` is set.
     output_audio_bytes: bytes | None = None
+
+
+def _request_stage_metrics(outputs: Iterable[object]) -> list[dict[str, dict[str, object]]]:
+    """Return one stage snapshot per request while preserving alignment."""
+    return [dict(getattr(output, "stage_metrics", None) or {}) for output in outputs]
+
+
+def _add_detailed_stage_metrics(
+    result: dict[str, object],
+    outputs: Iterable[object],
+) -> None:
+    """Attach request-scoped stage snapshots only to detailed results."""
+    if SAVE_DETAILED_STAGE_METRICS.get():
+        result["stage_metrics"] = _request_stage_metrics(outputs)
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -5330,6 +5355,8 @@ async def benchmark(
     ]
     if any(request_stage_metrics):
         result["request_stage_metrics"] = request_stage_metrics
+
+    _add_detailed_stage_metrics(result, outputs)
 
     # Client audio completion is independent of server stage snapshots and
     # trailing usage/EOF. Keep request order and explicit holes for unavailable
