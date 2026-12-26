@@ -111,7 +111,7 @@ class OmniDiffusionRequest:
 
         # Set do_classifier_free_guidance based on guidance scale and negative prompt
         if self.sampling_params.guidance_scale > 1.0 and (
-            not isinstance(self.prompt, str) and self.prompt.get("negative_prompt")
+            isinstance(self.prompt, dict) and self.prompt.get("negative_prompt")
         ):
             self.sampling_params.do_classifier_free_guidance = True
 
