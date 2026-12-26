@@ -429,11 +429,6 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         ep_group: Magi2ParallelGroup | None = None,
     ) -> None:
         super().__init__(config, ep_group=ep_group)
-        # Copy-packed W13 fallback, used only when the owned bank below is
-        # absent (direct layer construction, host-loaded weights, foreign
-        # ``.data`` rebinding).  Non-persistent; built lazily on first use.
-        self.register_buffer("_bf16_packed_w13", None, persistent=False)
-        self._bf16_packed_w13_key: tuple | None = None
         self._bf16_route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         # Owned fused W13 bank.  It stays a plain attribute rather than a
         # buffer: gate/up are views into it, and a buffer would be migrated on
@@ -444,9 +439,6 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._owns_fused_layout = False
 
     def _apply(self, fn, recurse: bool = True):
-        # Do not migrate an extra full-size derived weight bank on .to().
-        self._bf16_packed_w13 = None
-        self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
         # Detach the bank while the parameters move, then re-attach it and let
         # ``_get_owned_w13`` decide: it survives a move that leaves the aliases
@@ -469,26 +461,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         owned = self._get_owned_w13()
         if owned is not None:
             return owned
-        # In-place loading increments _version; mmap/.data replacement may
-        # not. Include object/storage identity and handle inference tensors,
-        # which intentionally do not expose a version counter.
-        key = tuple(
-            (id(weight), weight.data_ptr(), None if weight.is_inference() else weight._version)
-            for weight in (self.W_gate, self.W_up)
-        )
-        packed = self._bf16_packed_w13
-        if (
-            packed is None
-            or self._bf16_packed_w13_key != key
-            or packed.device != self.W_gate.device
-            or packed.dtype != self.W_gate.dtype
-        ):
-            # [E, I, 2, D] -> [E, 2I, D]: adjacent rows are gate/up pairs.
-            with torch.no_grad():
-                packed = _pack_bf16_w13(self.W_gate, self.W_up)
-            self._bf16_packed_w13 = packed
-            self._bf16_packed_w13_key = key
-        return packed
+        with torch.no_grad():
+            return _pack_bf16_w13(self.W_gate, self.W_up)
 
     def _rebind_w13_to_owned_bank(self) -> None:
         """Rebind gate/up into one interleaved packed bank.
@@ -560,9 +534,6 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     def prepare_bf16_weights(self) -> None:
         """Materialize derived BF16 weights outside the inference hot path."""
 
-        # Reload may mutate inference tensors without a version counter.
-        self._bf16_packed_w13 = None
-        self._bf16_packed_w13_key = None
         # Owning the bank *is* the materialization: it already holds the fused
         # layout the grouped GEMM reads, so it replaces the copying pack as well
         # as the separate gate and up banks.

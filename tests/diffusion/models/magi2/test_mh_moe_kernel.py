@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tests.diffusion.models.magi2.test_moe_kernel_contract import scatter_case
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.magi2.layers.cuda import fused_moe_kernels as kernels
 
@@ -41,6 +42,20 @@ def test_released_expert_shape_matches_torch(monkeypatch, tokens, deterministic)
     # reference kernel retains FP32 accumulators through the activation.
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(repeated, expected, atol=2e-2, rtol=2e-2)
+
+
+@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI325"}, num_cards=1)
+def test_deterministic_scatter_is_capturable_and_exact():
+    """The scatter must not read expert lengths back to the host, or FULL capture of a deterministic MoE fails."""
+
+    args, expected = scatter_case("cuda")
+    eager = kernels._deterministic_scatter(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernels._deterministic_scatter(*args)
+    graph.replay()
+    torch.testing.assert_close(eager.cpu(), expected)
+    torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
 @hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI325"}, num_cards=1)
