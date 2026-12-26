@@ -700,86 +700,67 @@ async def test_audio_only_filtered_text_output_does_not_suppress_fallback():
 
 
 @pytest.mark.asyncio
-async def test_audio_only_multi_choice_propagates_finish_reason_and_usage():
-    """Audio-only requests with n > 1 apply Thinker finish_reason to all choices and report usage."""
+@pytest.mark.parametrize("thinker_reasons", [("stop", "length"), ("length", "stop")])
+@pytest.mark.parametrize("mode", ["full", "stream", "stream_fallback"])
+async def test_audio_only_multi_choice_keeps_audio_reasons_and_request_usage(
+    thinker_reasons: tuple[str, str], mode: str
+):
+    """StagePool retains only the last non-null reason, which cannot identify the truncated choice."""
     serving = build_serving_chat()
     del serving._create_audio_choice
-
     metrics = _build_stage_metrics_snapshot(
         prompt_tokens=30,
         thinker_tokens=32,
-        thinker_finish_reason="length",
+        thinker_finish_reason=thinker_reasons[-1],
         collect_stage_metrics=False,
     )
+    stream = mode != "full"
+    modalities = ["text", "audio"] if mode == "stream_fallback" else ["audio"]
+    request = make_request(modalities=modalities, n=2, stream=stream, include_usage=stream)
+    request_id = "req-n2"
 
-    full_req = make_request(modalities=["audio"], n=2, stream=False)
+    async def results():
+        first, second = [_make_audio_omni_output(request_id=request_id, index=i, metrics=metrics) for i in range(2)]
+        if stream:
+            yield first
+            yield second
+        else:
+            first.outputs.extend(second.outputs)
+            yield first
 
-    async def full_results():
-        out = _make_audio_omni_output(request_id="req-n2-full", finish_reason="stop", finished=True, index=0)
-        second = CompletionOutput(
-            index=1,
-            text="",
-            token_ids=[],
-            cumulative_logprob=0.0,
-            logprobs=None,
-            finish_reason="stop",
-            stop_reason=None,
-        )
-        second.multimodal_output = {"audio": torch.ones(240)}
-        out.outputs.append(second)
-        out.metrics = metrics
-        yield out
-
-    full_resp = await serving.chat_completion_full_generator(
-        full_req,
-        full_results(),
-        "req-n2-full",
-        "test-model",
-        [],
-        MagicMock(),
-        RequestResponseMetadata(request_id="req-n2-full"),
-    )
-    assert isinstance(full_resp, OmniChatCompletionResponse)
-    assert [(choice.index, choice.finish_reason) for choice in full_resp.choices] == [(0, "length"), (1, "length")]
-    assert full_resp.usage.prompt_tokens == 30
-    assert full_resp.usage.completion_tokens == 32
-    assert full_resp.usage.total_tokens == 62
-
-    stream_req = make_request(modalities=["audio"], n=2, stream=True, include_usage=True)
-
-    async def stream_results():
-        for index in (0, 1):
-            yield _make_audio_omni_output(
-                request_id="req-n2-stream",
-                finish_reason="stop",
-                finished=True,
-                index=index,
-                metrics=metrics,
+    metadata = RequestResponseMetadata(request_id=request_id)
+    if stream:
+        lines = await collect_stream(
+            serving.chat_completion_stream_generator(
+                request=request,
+                result_generator=results(),
+                request_id=request_id,
+                model_name="test-model",
+                conversation=[],
+                tokenizer=MagicMock(),
+                request_metadata=metadata,
             )
-
-    lines = await collect_stream(
-        serving.chat_completion_stream_generator(
-            request=stream_req,
-            result_generator=stream_results(),
-            request_id="req-n2-stream",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=RequestResponseMetadata(request_id="req-n2-stream"),
         )
-    )
-    chunks = parse_sse_chunks(lines)
-    reasons = [
-        (choice["index"], choice["finish_reason"])
-        for chunk in chunks
-        for choice in chunk.get("choices", [])
-        if choice.get("finish_reason") is not None
-    ]
-    assert reasons == [(0, "length"), (1, "length")]
-    usage_chunk = next(chunk for chunk in chunks if chunk.get("choices") == [] and chunk.get("usage"))
-    assert usage_chunk["usage"]["prompt_tokens"] == 30
-    assert usage_chunk["usage"]["completion_tokens"] == 32
-    assert usage_chunk["usage"]["total_tokens"] == 62
+        chunks = parse_sse_chunks(lines)
+        reasons = [
+            (choice["index"], choice["finish_reason"])
+            for chunk in chunks
+            for choice in chunk.get("choices", [])
+            if choice.get("finish_reason") is not None
+        ]
+        usage = next(chunk["usage"] for chunk in chunks if chunk.get("choices") == [] and chunk.get("usage"))
+    else:
+        response = await serving.chat_completion_full_generator(
+            request, results(), request_id, "test-model", [], MagicMock(), metadata
+        )
+        assert isinstance(response, OmniChatCompletionResponse)
+        reasons = [(choice.index, choice.finish_reason) for choice in response.choices]
+        usage = response.usage.model_dump()
+
+    assert reasons == [(0, "stop"), (1, "stop")]
+    assert usage["prompt_tokens"] == 30
+    assert usage["completion_tokens"] == 32
+    assert usage["total_tokens"] == 62
 
 
 def test_resolve_audio_fallback_finish_reason_preserves_non_stop_current_reason():

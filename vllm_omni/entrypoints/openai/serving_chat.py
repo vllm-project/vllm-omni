@@ -734,13 +734,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             fallback_entry = stage_metrics.get(0)
         return fallback_entry if isinstance(fallback_entry, Mapping) else None
 
-    def _extract_thinker_stage_fallback(self, metrics: object) -> tuple[int | None, int | None, str | None]:
-        """Extract thinker (prompt_tokens, completion_tokens, finish_reason) from stage_metrics."""
+    def _extract_thinker_stage_fallback(
+        self, metrics: object, *, num_choices: int | None
+    ) -> tuple[int | None, int | None, str | None]:
+        """Return request-wide Thinker usage and a finish reason only for a single choice."""
         entry = self._select_thinker_stage_metrics(metrics)
         if entry is None:
             return None, None, None
         prompt_tokens = self._non_negative_int(entry.get(_metric_defs.NUM_TOKENS_IN))
         completion_tokens = self._non_negative_int(entry.get(_metric_defs.NUM_TOKENS_OUT))
+        if num_choices not in (None, 1):
+            return prompt_tokens, completion_tokens, None
         raw_finish_reason = entry.get("finish_reason")
         finish_reason = raw_finish_reason if isinstance(raw_finish_reason, str) and raw_finish_reason else None
         return prompt_tokens, completion_tokens, finish_reason
@@ -1964,7 +1968,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     last_metrics = omni_res.metrics
                     if not saw_text_output:
                         prompt_tokens, completion_tokens, finish_reason = self._extract_thinker_stage_fallback(
-                            omni_res.metrics
+                            omni_res.metrics, num_choices=num_choices
                         )
                         if prompt_tokens is not None:
                             stage_prompt_tokens = prompt_tokens
@@ -2998,7 +3002,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 response_metrics = dict(omni_outputs.metrics)
                 if not saw_text_output:
                     prompt_tokens, completion_tokens, finish_reason = self._extract_thinker_stage_fallback(
-                        omni_outputs.metrics
+                        omni_outputs.metrics, num_choices=request.n
                     )
                     if prompt_tokens is not None:
                         stage_prompt_tokens = prompt_tokens
