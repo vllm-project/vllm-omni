@@ -142,9 +142,11 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 
 --8<-- "docs/generated/argparse_omni/omni_serve.inc.md"
 
-Async video jobs use process-local metadata and task handles. With multiple API
-workers, creating, listing, retrieving, downloading, and deleting these jobs
-returns HTTP 409. This restriction is independent of the current diffusion
-stage launch restriction: supporting multi-worker diffusion also requires a
-shared job lifecycle. Missing frontend topology state returns HTTP 503 for
-operations that require process-local state protection.
+Async video jobs use shared storage records and per-job owner/cancel control
+records, so creating, listing, retrieving, downloading, and deleting them no
+longer return HTTP 409 when `api_server_count > 1`: any API worker can serve
+these routes, cancellation is forwarded to the owning worker, and destructive
+TTL/orphan maintenance runs only on the lease-elected maintenance leader.
+Launching diffusion models with `--api-server-count > 1` is still governed by
+the diffusion stage launch restriction. Missing frontend topology state returns
+HTTP 503 for operations that require process-local state protection.
