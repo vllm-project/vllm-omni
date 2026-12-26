@@ -13,6 +13,7 @@ from PIL import Image
 
 from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64_with_compression,
+    encode_image_with_compression,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -95,6 +96,42 @@ def test_compressed_png_still_uses_pil(image):
     encoded = encode_image_base64_with_compression(image, format="png", output_compression=50)
     with io.BytesIO(base64.b64decode(encoded)) as buffer:
         assert Image.open(buffer).tobytes() == image.tobytes()
+
+
+def test_encode_image_with_compression_preserves_png_ancillary_info():
+    from vllm_omni.entrypoints.openai.image_api_utils import encode_png_uncompressed
+
+    img = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img.info["icc_profile"] = b"test-icc-profile"
+    img.info["transparency"] = (10, 20, 30)
+
+    raw_bytes = bytes(encode_image_with_compression(img, format="png", output_compression=100))
+    with Image.open(io.BytesIO(raw_bytes)) as decoded:
+        assert decoded.tobytes() == img.tobytes()
+        assert decoded.info.get("icc_profile") == b"test-icc-profile"
+        assert decoded.info.get("transparency") == (10, 20, 30)
+
+    b64_bytes = base64.b64decode(encode_image_base64_with_compression(img, format="png", output_compression=100))
+    with Image.open(io.BytesIO(b64_bytes)) as decoded:
+        assert decoded.info.get("icc_profile") == b"test-icc-profile"
+        assert decoded.info.get("transparency") == (10, 20, 30)
+
+    # Images without ancillary metadata still use the uncompressed PNG fast path.
+    plain = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    fast = encode_image_with_compression(plain, format="PNG", output_compression=100)
+    assert isinstance(fast, memoryview)
+    assert bytes(fast) == bytes(encode_png_uncompressed(plain))
+
+
+@pytest.mark.parametrize(
+    ("variant_fmt", "lower_fmt"),
+    [("JPG", "jpg"), ("Jpg", "jpg"), ("JPEG", "jpeg"), ("WebP", "webp"), ("PNG", "png")],
+)
+@pytest.mark.parametrize("compression", [100, 10])
+def test_encode_image_with_compression_normalizes_format_case(image, variant_fmt, lower_fmt, compression):
+    expected = bytes(encode_image_with_compression(image, format=lower_fmt, output_compression=compression))
+    actual = bytes(encode_image_with_compression(image, format=variant_fmt, output_compression=compression))
+    assert actual == expected
 
 
 def _encode_uncompressed_png() -> None:
