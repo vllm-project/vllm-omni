@@ -18,6 +18,7 @@ from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_fram
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import CONTINUE_FROM, CONTINUE_INTO
 from vllm_omni.platforms import current_omni_platform
 
 from ..minimax_h3 import pipeline_minimax_h3 as h3
@@ -197,9 +198,19 @@ class RegenerateH3Pipeline(h3.MiniMaxH3Pipeline):
                 self.video_vae.decode_with_chunks(refined, on_chunk=joiner)
 
     def _prepare_request_inputs(self, raw_prompt, sampling):
+        """Prepare ``raw_prompt``'s ``source_video`` as one Ref2VA refinement and return its denoise context.
+
+        Raises:
+            OmniClientError: ``sampling.extra_args`` sets ``continue_from``, ``continue_into``,
+                ``continuation_prompts``, ``latent_cache_key`` or ``keep_steps``; the prompt is not one
+                ``source_video`` with a scene prompt; or the request leaves IC's released Ref2VA refinement
+                contract: the Ref2VA task, ``output_size`` instead of ``latent_upscale``, 124 frames at 24 fps,
+                and the released sampler (no LoRA override, CFG 1, its own steps, sigmas, ``flow_shift``,
+                ``sampler`` and refine pass).
+        """
         sampling = copy.copy(sampling)
         extra = dict(sampling.extra_args or {})
-        for key in ("continue_from", "continuation_prompts", "latent_cache_key", "keep_steps"):
+        for key in (CONTINUE_FROM, CONTINUE_INTO, "continuation_prompts", "latent_cache_key", "keep_steps"):
             if extra.get(key) is not None:
                 raise OmniClientError(f"IC does not support {key}")
         if extra.get("task", "ref2va") != "ref2va":
