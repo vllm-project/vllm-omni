@@ -48,6 +48,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     format_qwen_history,
     ordered_tool_turns,
+    place_tool_turns,
     splice_tool_turns,
     tool_turns,
 )
@@ -616,12 +617,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
-        if source_id is not None and self._history_runtime.uses_budgeted_renderer:
-            sources = updated.get("qwen_call_sources")
-            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
         copied[call_id] = history_len
         kept, expired = _split_call_anchors(copied, history_len=history_len, window=self._tool_anchor_window)
         updated["qwen_call_anchors"] = kept
+        if source_id is not None:
+            sources = updated.get("qwen_call_sources")
+            merged = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
+            updated["qwen_call_sources"] = {key: value for key, value in merged.items() if key in kept}
         _remember_expired(updated, expired)
         return updated
 
@@ -1345,9 +1347,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             *tool_turns(runtime_config, "qwen_tool_turns_inflight"),
             *tool_turns(session_config, "qwen_tool_turns"),
         ]
+        placed = place_tool_turns(folded, session_config.get("conversation_source_ids", ()))
         history = list(history)
         earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
-        inflight = [turn for turn in folded if earliest is None or cast(int, turn["history_len"]) > earliest]
+        inflight = [turn for turn in placed if earliest is None or cast(int, turn["history_len"]) > earliest]
         history = splice_tool_turns(history, inflight)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]

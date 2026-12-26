@@ -33,6 +33,7 @@ from vllm_omni.engine.duplex.commands import (
     Commit,
     CreateItem,
     CreateResponse,
+    DeleteItem,
     UpdateSession,
 )
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
@@ -1856,6 +1857,99 @@ async def test_pending_tool_result_reaches_the_prompt_after_an_intervening_turn(
             {"role": "assistant", "content": "intervening reply"},
         ]
         assert not any(event.type == "error" for event in h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_policy", [None, "recent"])
+@pytest.mark.parametrize("asked", ["while_answering", "after_call", "after_delete"])
+@pytest.mark.parametrize("result_first", [False, True])
+@pytest.mark.parametrize("deleted", [None, "old", "paris"])
+async def test_deleting_an_item_never_moves_a_tool_exchange_to_another_question(
+    deleted, result_first, asked, history_policy
+):
+    h = await open_qwen(
+        modalities=["text"],
+        extra_body={"function_call_interrupt_policy": "keep"},
+        history_policy=history_policy,
+    )
+
+    async def user(item_id):
+        content = [{"type": "input_text", "text": item_id}]
+        item = {"id": item_id, "type": "message", "role": "user", "content": content}
+        await h.run(CreateItem(item=normalize_conversation_item(item)))
+
+    async def return_result():
+        item = {"type": "function_call_output", "call_id": call_id, "output": "18C"}
+        await h.run(CreateItem(item=normalize_conversation_item(item)))
+
+    try:
+        await user("old")
+        await user("paris")
+        await h.run(CreateResponse())
+        request_id = h.port.submissions[-1].context.request_id
+        if asked == "while_answering":
+            await user("tokyo")
+        call = '<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>'
+        await h.deliver_and_settle(tts_output(request_id, samples=0, text=call, finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(request_id, samples=0, finished=True), stage_id=2)
+        (published,) = [event for event in h.events if event.type == "response.function_call_arguments.done"]
+        call_id = published.call_id
+        if asked == "after_call":
+            await user("tokyo")
+        if result_first:
+            await return_result()
+        if deleted:
+            await h.run(DeleteItem(item_id=deleted))
+        if asked == "after_delete":
+            await user("tokyo")
+        if not result_first:
+            await return_result()
+        await h.run(CreateResponse())
+        prompt = ast.literal_eval(h.port.submissions[-1].prompt["prompt"])
+        order: list[str] = []
+        for message in prompt:
+            if message["role"] == "user":
+                order.extend(part["text"] for part in message["content"])
+            else:
+                order.append("call" if message.get("tool_calls") else message["content"])
+        expected = ["old", "paris", "call", "18C", "tokyo"]
+        if deleted:
+            expected.remove(deleted)
+        if deleted == "paris":
+            expected.remove("call")
+            expected.remove("18C")
+        assert order == expected
+        assert not any(event.type == "error" for event in h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_policy", [None, "recent"])
+@pytest.mark.parametrize("deleted, kept", [("camera", False), ("paris", True)])
+async def test_last_submitted_message_owns_the_tool_exchange(deleted, kept, history_policy):
+    h = await open_qwen(modalities=["text"], history_policy=history_policy)
+    try:
+        content = [{"type": "input_text", "text": "Paris?"}]
+        question = {"id": "paris", "type": "message", "role": "user", "content": content}
+        await h.run(CreateItem(item=normalize_conversation_item(question)))
+        await h.run(CreateItem(item=image_item()))
+        await h.run(CreateResponse())
+        request_id = h.port.submissions[-1].context.request_id
+        call = '<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>'
+        await h.deliver_and_settle(tts_output(request_id, samples=0, text=call, finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(request_id, samples=0, finished=True), stage_id=2)
+        (published,) = [event for event in h.events if event.type == "response.function_call_arguments.done"]
+        await h.run(DeleteItem(item_id=deleted))
+        result = {"type": "function_call_output", "call_id": published.call_id, "output": "18C"}
+        await h.run(CreateItem(item=normalize_conversation_item(result)))
+        await h.run(CreateResponse())
+        assert len(h.port.submissions) == (2 if kept else 1)
+        assert ("18C" in h.port.submissions[-1].prompt["prompt"]) is kept
+        errors = [event.code for event in h.events if event.type == "error"]
+        assert errors == ([] if kept else ["response_create_without_input"])
     finally:
         await h.manager.shutdown()
 

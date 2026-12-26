@@ -65,6 +65,22 @@ def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
     return sorted(turns, key=lambda turn: turn["history_len"])
 
 
+def place_tool_turns(turns: Sequence[dict], source_ids: Sequence[int]) -> list[dict]:
+    """Move each exchange to its live source's position, dropping deleted sources.
+
+    Only an exchange without a source keeps its recorded position.
+    """
+    positions = {source: i for i, source in enumerate(source_ids, 1)}
+    placed = []
+    for turn in turns:
+        source = turn["exchange"].source_id
+        if source is None:
+            placed.append(turn)
+        elif source in positions:
+            placed.append(dict(turn, history_len=positions[source]))
+    return placed
+
+
 def splice_tool_turns(messages: Sequence[dict], waiting: Sequence[dict], *, earliest: int = 0) -> list[dict]:
     """Insert a sorted batch after any tool results already committed to history."""
     pending = deque(ordered_tool_turns(waiting))
