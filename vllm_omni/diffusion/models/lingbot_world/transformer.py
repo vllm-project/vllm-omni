@@ -573,7 +573,7 @@ class LingBotSelfAttention(nn.Module):
                 block_count = key_cache.shape[0]
                 block_table = torch.arange(
                     block_count,
-                    dtype=torch.int32,
+                    dtype=torch.long if query.device.type == "npu" else torch.int32,
                     device=query.device,
                 ).unsqueeze(0)
                 query_start_loc = torch.tensor(
@@ -1087,6 +1087,7 @@ class CameraModulationCache:
 class CausalLingBotWorldTransformer3DModel(nn.Module):
     """Checkpoint-compatible causal LingBot World video transformer."""
 
+    bsa_keep_ratio: tuple[int, int] | None = None
     _repeated_blocks = ["LingBotAttentionBlock"]
     packed_modules_mapping = {"qkv": ["q", "k", "v"]}
     _layerwise_offload_blocks_attrs = ["blocks"]
@@ -1140,8 +1141,8 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("Causal frame-window sizes must be positive, except sink_size which may be zero.")
         if local_attn_size != -1 and local_attn_size <= 0:
             raise ValueError("local_attn_size must be -1 or a positive frame count.")
-        cache_window_frames = local_attn_size if local_attn_size != -1 else sliding_window_num_frames
-        if cache_window_frames < sink_size + num_frames_per_block:
+        self._cache_window_frames = local_attn_size if local_attn_size != -1 else sliding_window_num_frames
+        if self._cache_window_frames < sink_size + num_frames_per_block:
             raise ValueError("The causal cache window must fit all sink frames and one complete current block.")
         if qk_norm != "rms_norm_across_heads":
             raise ValueError(
@@ -1349,10 +1350,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("latent height/width must align with the configured LingBot patch size.")
         post_patch_height = latent_height // patch_height
         post_patch_width = latent_width // patch_width
-        window_frames = (
-            self.config.local_attn_size if self.config.local_attn_size != -1 else self.config.sliding_window_num_frames
-        )
-        max_tokens = int(window_frames * post_patch_height * post_patch_width)
+        max_tokens = int(self._cache_window_frames * post_patch_height * post_patch_width)
         num_local_heads = self.blocks[0].self_attn.num_sp_heads
         memory_config = getattr(self, "worldkv_config", None)
         if memory_config is not None:
@@ -1594,6 +1592,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
     ) -> torch.Tensor:
+        """Predict flow for a latent chunk conditioned on timestep, text and camera inputs.
+
+        The chunk start and cache determine the visible window. A sparse
+        plan replaces only the per-layer read view, including on cache updates.
+        Invalid geometry raises ValueError and incompatible cache state raises RuntimeError.
+        """
         if (
             torch.compiler.is_compiling()
             and camera_modulation_cache is not None
@@ -1693,7 +1697,23 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 # prepare() already owns these exact valid lengths on the CPU.
                 # Keep them forward-local: max_seq_len includes padded capacity.
                 lengths = (int(forward_context.query_len), int(forward_context.kv_len))
-                cache.self_attention = [entry._replace(npu_lengths=lengths) for entry in cache.self_attention]
+                if self.bsa_keep_ratio is None:
+                    cache.self_attention = [entry._replace(npu_lengths=lengths) for entry in cache.self_attention]
+                else:
+                    from vllm_omni.diffusion.models.lingbot_world.block_sparse import prepare_bsa
+
+                    table, plan = prepare_bsa(
+                        forward_context,
+                        tokens_per_frame=tokens_per_frame,
+                        current_start=current_start,
+                        sink_tokens=sink_tokens,
+                        window_frames=self._cache_window_frames,
+                        keep_ratio=self.bsa_keep_ratio,
+                    )
+                    cache.self_attention = [
+                        entry._replace(npu_lengths=lengths, block_table=table, npu_bsa=plan)
+                        for entry in cache.self_attention
+                    ]
         sp_size = self.blocks[0].self_attn.ulysses_world_size
         global_tokens = patched_frames * tokens_per_frame
         hidden_dim = hidden_states.shape[-1]

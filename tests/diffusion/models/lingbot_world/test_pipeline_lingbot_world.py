@@ -10,6 +10,7 @@ import weakref
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -604,6 +605,22 @@ def test_session_admission_budgets_camera_modulation_per_rank(sp_size: int) -> N
     pipeline.transformer.config.num_layers = 1
     one_layer = pipeline.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
     assert forty_layers - one_layer == 2 * 39 * (4680 // sp_size) * 5120 * 2
+
+
+@pytest.mark.parametrize("bsa,extended", [(False, False), (True, False), (False, True), (True, True)])
+def test_chunk_divisibility_precheck_is_limited_to_opt_in_paths(bsa, extended):
+    pipeline = _pipeline(_load_pipeline_module())
+    pipeline._ar_height, pipeline._ar_width = 480, 816
+    pipeline.od_config.parallel_config.ulysses_degree = 8
+    if extended:
+        pipeline._ar_max_pixel_area = 1280 * 768
+    if bsa:
+        pipeline.transformer.bsa_keep_ratio = (1, 2)
+    if bsa or extended:
+        with pytest.raises(ValueError, match="divisible by the Ulysses degree"):
+            pipeline.ar_diffusion_kv_cache_spec()
+    else:
+        assert pipeline.ar_diffusion_kv_cache_spec().tokens_per_frame == 30 * 51
 
 
 def test_camera_history_budget_and_release() -> None:
@@ -3357,3 +3374,72 @@ def test_ar_text_projection_activates_offloaded_transformer(monkeypatch, fail):
     count = len(events)
     pipeline._ar_text_caches(embeds, condition_revision="prompt")
     assert len(events) == count  # Cache hit must not reload transformer weights.
+
+
+@pytest.mark.parametrize(
+    "settings,message",
+    [
+        ({"lingbot_bsa_keep_ratio": 0.5}, "Ascend A5"),
+        ({"lingbot_max_pixel_area": 768 * 1280}, "Ascend A5"),
+        ({"lingbot_max_pixel_area": True}, "positive integer"),
+        ({"lingbot_bsa_keep_ratio": 0}, "keep_ratio"),
+    ],
+)
+def test_npu_options_reject_unsupported_config_before_loading(settings, message):
+    with pytest.raises(ValueError, match=message):
+        _pipeline(lingbot_pipeline, od_config=_od_config(model_config=settings))
+    assert not lingbot_pipeline._loader_state.prefetch_calls
+
+
+@pytest.mark.parametrize("mode", ["root_float", "root_uint8_allgather", "root_uint8_p2p"])
+@pytest.mark.parametrize("sharded", [True, False])
+def test_bsa_leaves_pixel_policy_to_streaming_decoder(monkeypatch, mode, sharded):
+    from vllm_omni.diffusion.attention.ops import block_sparse
+    from vllm_omni.platforms import npu
+
+    device = Mock(spec=torch.device, type="npu")
+    monkeypatch.setattr(lingbot_pipeline, "get_local_device", lambda: device)
+    monkeypatch.setattr(npu, "is_a5", lambda device: True)
+    monkeypatch.setattr(block_sparse, "resolve_block_sparse_provider", lambda *args: "mindiesd")
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 1)
+    _record_shard_install(monkeypatch, lingbot_pipeline, world_size=8)
+    config = _ulysses_config(8)
+    config.dtype = torch.bfloat16
+    config.step_execution = True
+    config.model_config.update(
+        lingbot_bsa_keep_ratio=0.5,
+        lingbot_npu_pixel_output_mode=mode,
+        lingbot_vae_spatial_sharding=sharded,
+    )
+    pipeline = _pipeline(lingbot_pipeline, od_config=config)
+    assert pipeline.transformer.bsa_keep_ratio == (1, 2)
+    pipeline.vae._vllm_omni_wan_spatial_shard_installed = sharded
+    monkeypatch.setattr(pipeline, "_vae_latent_stats", lambda latents: (0, 1))
+    monkeypatch.setattr(pipeline, "_streaming_decoder", lambda: object())
+    decode = Mock(return_value=torch.zeros(1, 3, 1, 16, 16))
+    monkeypatch.setattr(pipeline, "_streaming_decode_chunk", decode)
+    pixels = _capture_pixel_conversion(monkeypatch)
+
+    class NPULatents(torch.Tensor):
+        @property
+        def device(self):
+            return device
+
+    latents = torch.zeros(1, 16, 1, 2, 2).as_subclass(NPULatents)
+    output = pipeline._decode_chunk_to_pixels(latents, session_id="test")
+    if sharded:
+        assert decode.call_args.kwargs["pixel_policy"].mode == mode
+        assert output is None and not pixels
+    else:
+        assert "pixel_policy" not in decode.call_args.kwargs
+        assert output == "frames-1"
+
+
+def test_high_resolution_is_opt_in_for_stepwise_only():
+    pipeline = _pipeline(lingbot_pipeline, od_config=_od_config(model_config={"lingbot_bsa_keep_ratio": 1.0}))
+    assert pipeline.transformer.bsa_keep_ratio is None
+    request = _RequestBatch(_prompt(), _SamplingParams(height=768, width=1280, num_frames=9))
+    with pytest.raises(ValueError, match="pixel area"):
+        pipeline._parse_request(request)
+    parsed = pipeline._parse_request(request, max_pixel_area=768 * 1280)
+    assert (parsed.height, parsed.width) == (768, 1280)

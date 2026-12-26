@@ -201,6 +201,16 @@ provider consumes tile64 or tile128 directly; selecting it does not change
 the model's top-k policy. Startup checks and execution use the same provider
 resolution path.
 
+On Ascend A5, LingBot-World v2 explicitly opts into the low-level
+`mindiesd` provider through `block_sparse_attn_bshd` in paged attention.
+Generic `AttentionSpec` and registry selection for `method="block_sparse"`
+remain CUDA-only. The provider accepts one BF16 sequence with 128-token
+tiles and head dimension 128. It converts BSHD to TND by removing the
+singleton batch axis, passes separate Q and KV lengths and a contiguous
+four-dimensional int8 mask, and restores the batch axis on output.
+See [LingBot sparse self-attention](realtime_ar_diffusion.md#lingbot-a5-sparse-self-attention)
+for the paged read layout.
+
 Qwen-Image-2.1 publishes a zero-based denoising index in
 `ForwardContext.denoise_step_idx` before running the transformer. Both CFG
 branches see the same index. In step execution, Qwen defers new first-step

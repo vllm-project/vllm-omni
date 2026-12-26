@@ -307,12 +307,28 @@ for constraints and dependencies.
 
 On NPU, LingBot passes the singleton forward's valid query and KV lengths
 from the CPU-owned forward context into paged attention after preparation.
-Direct replay uses the visible tensor shapes. The NPU custom op declares
-the KV pools as mutable inputs.
+The host builds one int64 page table for all layers. Its capacity stays
+fixed, but NPU attention gathers only the first
+`ceil(kv_len / page_size)` pages of the read table and truncates the final
+page to the valid token count. Direct replay uses the visible tensor shapes.
+The NPU custom op declares the KV pools as mutable inputs.
 
 LingBot preserves the input residual dtype after self-attention, camera
 modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
 the cross-attention LayerNorm in both eager and leased execution.
+
+### LingBot A5 sparse self-attention
+
+Dense attention is the default. When the model opts into sparse attention,
+warmup and plans that retain all blocks still use the dense path.
+
+The model may reorder whole pages in a forward-local read table shared by
+K and V. The last page stays last because it may be partially written.
+Physical write slots, the manager-owned page table, eviction, absolute
+RoPE positions, DMD publication, Ulysses exchanges and the session
+lifecycle remain unchanged. See the
+[LingBot recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-ascend-a5-block-sparse-attention)
+for configuration, block selection and measurements.
 
 ## Non-goals
 
