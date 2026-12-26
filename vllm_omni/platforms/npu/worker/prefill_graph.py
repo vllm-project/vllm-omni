@@ -17,7 +17,6 @@ from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticSha
 logger = init_logger(__name__)
 THINKER_PREFILL_LENGTHS = range(128, 161)
 PREFIX_PAGE = 128
-CACHED_QUERY_LENGTHS = range(2, 33)
 TALKER_MAX_PREFILL_TOKENS = 64
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 
@@ -47,10 +46,6 @@ class PrefillGraph:
         self.slot_groups = {}
         self.layer_slot_group = {}
         self.kv = []
-        self.block_table = None
-        first = next(iter(metadata.values()), None)
-        if thinker and first is not None and getattr(first, "attn_state", None) == AscendAttentionState.ChunkedPrefill:
-            self.block_table = torch.empty_like(first.block_tables)
         self.metadata = {}
         groups_by_address = {}
         self.padding_rows = None
@@ -75,9 +70,6 @@ class PrefillGraph:
             self.layer_slot_group[name] = group_name
             static = copy(layer_metadata)
             static.slot_mapping = self.slot_groups[group_name]
-            if self.block_table is not None:
-                static.block_tables = self.block_table
-                static.qfa_metadata_cache = {}
             if not thinker:
                 static.talker_prefill_exact = True
                 static.static_shape_prefill_bucket = size
@@ -141,11 +133,6 @@ class PrefillGraph:
 
     def bind(self, embeds, positions, input_ids, metadata):
         size = embeds.shape[0]
-        if self.block_table is not None:
-            table = next(iter(metadata.values())).block_tables
-            if table.shape != self.block_table.shape or table.dtype != self.block_table.dtype:
-                raise ValueError("Cached prefill block table layout changed")
-            self.block_table.copy_(table)
         if self.input_ids is not None:
             self.input_ids.copy_(input_ids)
         if self.padding_rows is None:
@@ -223,39 +210,6 @@ def _supports_prefill_graph(metadata, size):
     )
 
 
-def _supports_cached_query(metadata, size):
-    """Only replay the same host-side lengths and attention path used during capture."""
-    first = next(iter(metadata.values()))
-    table = getattr(first, "block_tables", None)
-    if table is None or table.ndim != 2 or table.shape[0] != 1 or table.shape[1] < 2:
-        return False
-    if table.dtype != torch.int32 or getattr(first, "attn_mask", None) is None:
-        return False
-    decode = size <= 16
-    for m in metadata.values():
-        if (
-            getattr(m, "attn_state", None) != AscendAttentionState.ChunkedPrefill
-            or not m.causal
-            or m.attn_mask is not first.attn_mask
-            or m.actual_seq_lengths_q != [size]
-            or m.num_actual_tokens != size
-            or getattr(m, "max_query_len", None) != size
-            or getattr(m, "seq_lens_list", None) != [PREFIX_PAGE + size]
-            or (m.num_prefills, m.num_decodes, m.num_decode_tokens)
-            != (int(not decode), int(decode), size if decode else 0)
-            or m.slot_mapping.shape != (size,)
-            or not m.slot_mapping.is_contiguous()
-            or getattr(m, "block_tables", None) is None
-            or m.block_tables.data_ptr() != table.data_ptr()
-            or m.block_tables.shape != table.shape
-            or m.block_tables.device != m.slot_mapping.device
-            or getattr(m, "uses_pcp_sharded_layout", False)
-            or getattr(m, "diffusion_causal", None) is not None
-        ):
-            return False
-    return True
-
-
 def _thinker_layers(runner):
     names = getattr(runner, "_thinker_prefill_target_attention", None)
     if names is None:
@@ -270,18 +224,7 @@ def _thinker_layers(runner):
 def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     size = batch.num_tokens
     bucket = None if thinker else talker_prefill_bucket(size)
-    cached = thinker and size in CACHED_QUERY_LENGTHS
-    # A failed cached size stays on the ordinary path until the graph state resets.
-    if cached and getattr(runner, "_exact_prefill_graphs", None) is not None:
-        failed = getattr(runner, "_exact_prefill_failed", None)
-        if isinstance(failed, set) and size in failed:
-            return None
-    # Startup qualification requires one rank. Lazy cached capture must not let
-    # ranks diverge on a rank-local memory check before any collective runs.
-    if cached and not runner._thinker_prefill_single_rank():
-        return None
-    supported = (cached or size in THINKER_PREFILL_LENGTHS) if thinker else bucket is not None
-    if batch.num_reqs != 1 or not supported:
+    if batch.num_reqs != 1 or (size not in THINKER_PREFILL_LENGTHS if thinker else bucket is None):
         return None
     if bucket is not None and bucket in getattr(runner, "_disabled_prefill_buckets", ()):
         return None
@@ -308,8 +251,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
         if not target_layers or not target_layers.issubset(metadata):
             return None
         metadata = {name: layer for name, layer in metadata.items() if name in target_layers}
-    supports = _supports_cached_query if cached else _supports_prefill_graph
-    if batch.num_tokens_after_padding != size or not supports(metadata, size):
+    if batch.num_tokens_after_padding != size or not _supports_prefill_graph(metadata, size):
         return None
     infos = model_inputs["model_intermediate_buffer"]
     if len(infos) != 1 or not isinstance(infos[0], dict) or infos[0].get("native_duplex"):
@@ -320,16 +262,8 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     return _replay(runner, model_inputs, metadata, size, thinker, bucket)
 
 
-def _failed_cached_sizes(runner):
-    failed = getattr(runner, "_exact_prefill_failed", None)
-    if not isinstance(failed, set):
-        failed = runner._exact_prefill_failed = set()
-    return failed
-
-
 def _replay(runner, model_inputs, metadata, size, thinker, bucket):
     context = get_forward_context()
-    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     if embeds is None or embeds.dtype != torch.bfloat16 or positions is None or positions.shape != (size,):
         return None
@@ -354,7 +288,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
         graphs = runner._exact_prefill_graphs = {}
         runner._exact_prefill_passed = set()
         runner._disabled_prefill_buckets = set()
-        runner._exact_prefill_failed = set()
+    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     try:
         graph_size = size if bucket is None else bucket
         graph = graphs.get(graph_size)
@@ -381,11 +315,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
             graph.bind(embeds, positions, input_ids, metadata)
         graph.graph.replay()
     except (RuntimeError, ValueError, TypeError, AttributeError):
-        if thinker and size in CACHED_QUERY_LENGTHS:
-            graphs.pop(size, None)
-            runner._exact_prefill_passed.discard(size)
-            _failed_cached_sizes(runner).add(size)
-        elif bucket is None:
+        if bucket is None:
             runner._exact_prefill_disabled = True
         else:
             runner._disabled_prefill_buckets.add(bucket)
@@ -428,10 +358,7 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
     if hidden_match and kv_match:
         runner._exact_prefill_passed.add(size)
     else:
-        if thinker and size in CACHED_QUERY_LENGTHS:
-            graphs.pop(size, None)
-            _failed_cached_sizes(runner).add(size)
-        elif bucket is None:
+        if bucket is None:
             runner._exact_prefill_disabled = True
         else:
             runner._disabled_prefill_buckets.add(bucket)
@@ -528,7 +455,6 @@ def capture_thinker_prefills(runner):
                 runner._exact_prefill_disabled = True
                 getattr(runner, "_exact_prefill_graphs", {}).clear()
                 getattr(runner, "_exact_prefill_passed", set()).clear()
-                getattr(runner, "_exact_prefill_failed", set()).clear()
                 logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
                 return
             if size not in getattr(runner, "_exact_prefill_passed", ()):

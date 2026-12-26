@@ -5,7 +5,6 @@
 import random
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -26,7 +25,6 @@ from vllm_omni.platforms.npu.models import (
 from vllm_omni.platforms.npu.models import (
     minicpmo_talker_fused_decode as talker_fused_decode,
 )
-from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 from vllm_omni.platforms.npu.worker import prefill_graph
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
@@ -78,50 +76,6 @@ def test_prefill_rejects_flash_attention_v3_metadata():
     assert not prefill_graph._supports_prefill_graph({"layer": metadata}, 128)
 
 
-@pytest.mark.parametrize("size", [2, 16, 17, 32])
-def test_thinker_cached_prefill_requires_exact_prefix_and_shared_table(size):
-    decode = size <= 16
-    meta = SimpleNamespace(
-        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
-        num_actual_tokens=size,
-        actual_seq_lengths_q=[size],
-        max_query_len=size,
-        seq_lens_list=[128 + size],
-        num_prefills=int(not decode),
-        num_decodes=int(decode),
-        num_decode_tokens=size if decode else 0,
-        causal=True,
-        attn_mask=object(),
-        block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
-        slot_mapping=torch.arange(size),
-    )
-    layers = {"a": meta, "b": meta}
-    assert prefill_graph._supports_cached_query(layers, size)
-    layers["b"] = SimpleNamespace(**{**vars(meta), "block_tables": meta.block_tables.clone()})
-    assert not prefill_graph._supports_cached_query(layers, size)
-    meta.seq_lens_list = [size]
-    assert not prefill_graph._supports_cached_query({"a": meta}, size)
-
-
-def test_thinker_rebinds_page_table_and_slots():
-    graph = object.__new__(prefill_graph.PrefillGraph)
-    graph.input_ids = None
-    graph.padding_rows = None
-    graph.embeds = torch.empty(2, 4)
-    graph.positions = torch.empty(2)
-    graph.block_table = torch.tensor([[1, 2]], dtype=torch.int32)
-    graph.layer_slot_group = {"layer": "layer"}
-    graph.slot_groups = {"layer": torch.tensor([256, 257])}
-    meta = SimpleNamespace(
-        block_tables=torch.tensor([[4, 8]], dtype=torch.int32), slot_mapping=torch.tensor([1024, 1025])
-    )
-    ptr = graph.block_table.data_ptr()
-    graph.bind(torch.ones(2, 4), torch.arange(2), None, {"layer": meta})
-    assert graph.block_table.data_ptr() == ptr
-    assert torch.equal(graph.block_table, meta.block_tables)
-    assert torch.equal(graph.slot_groups["layer"], meta.slot_mapping)
-
-
 def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
     cache = torch.zeros(4, 128, 1, 1)
     impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
@@ -161,253 +115,7 @@ def test_thinker_init_captures_only_fresh_shapes(monkeypatch):
     monkeypatch.setattr(prefill_graph, "_capture_shape", record)
     prefill_graph.capture_thinker_prefills(runner)
     assert captured == list(prefill_graph.THINKER_PREFILL_LENGTHS)
-    assert not set(captured) & set(prefill_graph.CACHED_QUERY_LENGTHS)
-
-
-def test_thinker_cached_shape_captures_on_demand(monkeypatch):
-    size = 8
-    mask = object()
-    table = torch.tensor([[1, 2]], dtype=torch.int32)
-    meta = SimpleNamespace(
-        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
-        num_actual_tokens=size,
-        actual_seq_lengths_q=[size],
-        max_query_len=size,
-        seq_lens_list=[prefill_graph.PREFIX_PAGE + size],
-        num_prefills=0,
-        num_decodes=1,
-        num_decode_tokens=size,
-        causal=True,
-        attn_mask=mask,
-        block_tables=table,
-        slot_mapping=torch.arange(size),
-    )
-    runner = Mock(
-        lora_config=None,
-        use_aux_hidden_state_outputs=False,
-        _thinker_prefill_target_attention={"layer"},
-        _exact_prefill_passed=set(),
-        _exact_prefill_disabled=False,
-        _thinker_prefill_single_rank=lambda: True,
-    )
-    batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
-    inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{}]}
-    monkeypatch.setattr(
-        prefill_graph,
-        "get_forward_context",
-        lambda: Mock(attn_metadata={"layer": meta}, slot_mapping={"layer": meta.slot_mapping}),
-    )
-    replay = Mock(return_value="replayed")
-    monkeypatch.setattr(prefill_graph, "_replay", replay)
-    descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
-    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) == "replayed"
-    assert replay.call_args.args[3] == size
-
-
-@pytest.mark.parametrize(
-    ("world_size", "data_parallel_size", "expected"),
-    [(1, 1, True), (2, 1, False), (1, 2, False)],
-)
-def test_thinker_prefill_single_rank_requires_one_rank(world_size, data_parallel_size, expected):
-    runner = object.__new__(MiniCPMONPUARModelRunner)
-    runner.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(world_size=world_size, data_parallel_size=data_parallel_size)
-    )
-    assert runner._thinker_prefill_single_rank() is expected
-
-
-@pytest.mark.parametrize("free_bytes", [5 * 1024**3, 8 * 1024**3])
-def test_thinker_cached_capture_falls_back_for_every_tp_rank(monkeypatch, free_bytes):
-    size = 8
-    mask = object()
-    meta = SimpleNamespace(
-        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
-        num_actual_tokens=size,
-        actual_seq_lengths_q=[size],
-        max_query_len=size,
-        seq_lens_list=[prefill_graph.PREFIX_PAGE + size],
-        num_prefills=0,
-        num_decodes=1,
-        num_decode_tokens=size,
-        causal=True,
-        attn_mask=mask,
-        block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
-        slot_mapping=torch.arange(size),
-    )
-    runners = []
-    for _ in range(2):
-        runner = Mock(
-            lora_config=None,
-            use_aux_hidden_state_outputs=False,
-            _thinker_prefill_target_attention={"layer"},
-            _exact_prefill_passed=set(),
-            _exact_prefill_disabled=False,
-        )
-        runner.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=2, data_parallel_size=1))
-        runner._thinker_prefill_single_rank = lambda runner=runner: (
-            MiniCPMONPUARModelRunner._thinker_prefill_single_rank(runner)
-        )
-        runners.append(runner)
-    batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
-    inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{}]}
-    monkeypatch.setattr(
-        prefill_graph,
-        "get_forward_context",
-        lambda: Mock(attn_metadata={"layer": meta}, slot_mapping={"layer": meta.slot_mapping}),
-    )
-    replay = Mock(return_value="replayed")
-    monkeypatch.setattr(prefill_graph, "_replay", replay)
-    memory = Mock(return_value=(free_bytes, 16 * 1024**3))
-    monkeypatch.setattr(torch.npu, "mem_get_info", memory)
-    descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
-    for runner in runners:
-        assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) is None
-    replay.assert_not_called()
-    memory.assert_not_called()
-
-
-@pytest.mark.parametrize("failure", ["capture_error", "hidden", "kv"])
-def test_failed_thinker_cached_length_falls_back_until_graph_state_resets(monkeypatch, failure):
-    first_size, other_size = 8, 9
-    mask = object()
-    table = torch.tensor([[1, 2]], dtype=torch.int32)
-    meta = SimpleNamespace(
-        attn_state=prefill_graph.AscendAttentionState.ChunkedPrefill,
-        num_actual_tokens=first_size,
-        actual_seq_lengths_q=[first_size],
-        max_query_len=first_size,
-        seq_lens_list=[prefill_graph.PREFIX_PAGE + first_size],
-        num_prefills=0,
-        num_decodes=1,
-        num_decode_tokens=first_size,
-        causal=True,
-        attn_mask=mask,
-        block_tables=table,
-        slot_mapping=torch.arange(first_size),
-    )
-    current: dict[str, Any] = {"cache": None}
-
-    def configure(size):
-        meta.num_actual_tokens = size
-        meta.actual_seq_lengths_q = [size]
-        meta.max_query_len = size
-        meta.seq_lens_list = [prefill_graph.PREFIX_PAGE + size]
-        meta.num_decodes = 1
-        meta.num_prefills = 0
-        meta.num_decode_tokens = size
-        meta.slot_mapping = torch.arange(size)
-        current["cache"] = torch.zeros(size, 4, dtype=torch.bfloat16)
-        output = torch.ones(size, 4, dtype=torch.bfloat16)
-        inputs = {
-            "model_intermediate_buffer": [{}],
-            "inputs_embeds": output,
-            "positions": torch.arange(size),
-            "input_ids": torch.arange(size),
-        }
-        batch = Mock(num_reqs=1, has_prefill=True, is_dummy=False, num_tokens=size, num_tokens_after_padding=size)
-        return inputs, batch, output
-
-    def reference(**kwargs):
-        current["cache"].fill_(1)
-        return kwargs["inputs_embeds"]
-
-    model = Mock(side_effect=reference)
-    runner = Mock(
-        spec=[
-            "model",
-            "lora_config",
-            "use_aux_hidden_state_outputs",
-            "vllm_config",
-            "_thinker_prefill_target_attention",
-        ],
-        model=model,
-        lora_config=None,
-        use_aux_hidden_state_outputs=False,
-        _thinker_prefill_target_attention={"layer"},
-        _thinker_prefill_single_rank=lambda: True,
-    )
-    runner.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
-    runner._exact_prefill_passed = set()
-    runner._exact_prefill_disabled = False
-
-    attempts = []
-
-    class Graph:
-        skip_compiled = False
-
-        def __init__(self, runner_arg, model_arg, embeds, positions, input_ids, layers_metadata, layers, **kwargs):
-            size = embeds.shape[0]
-            attempts.append(size)
-            if failure == "capture_error" and size == first_size:
-                raise RuntimeError("capture failed")
-            self.hidden = torch.ones(size, 4, dtype=embeds.dtype)
-            if failure == "hidden" and size == first_size:
-                self.hidden = self.hidden + 1
-            cache = current["cache"]
-            self.kv = [("layer", cache)]
-            self.metadata = dict(layers_metadata)
-            self.graph = Mock()
-            self.graph.replay.side_effect = lambda cache=cache, size=size: cache.fill_(
-                2 if failure == "kv" and size == first_size else 1
-            )
-            self.replays = 0
-
-        def bind(self, *args):
-            pass
-
-    monkeypatch.setattr(prefill_graph, "PrefillGraph", Graph)
-    monkeypatch.setattr(torch.npu, "Stream", lambda: None)
-    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (8 * 1024**3, 16 * 1024**3))
-    monkeypatch.setattr(
-        prefill_graph,
-        "get_forward_context",
-        lambda: Mock(slot_mapping={"layer": meta.slot_mapping}, attn_metadata={"layer": meta}, skip_compiled=False),
-    )
-    descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
-
-    inputs, batch, output = configure(first_size)
-    results = [prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) for _ in range(3)]
-    assert attempts == [first_size]
-    if failure == "capture_error":
-        assert results == [None, None, None]
-        assert model.call_count == 0
-    else:
-        assert results == [output, None, None]
-        assert model.call_count == 1
-    assert not runner._exact_prefill_graphs
-    assert not runner._exact_prefill_passed
-    assert runner._exact_prefill_failed == {first_size}
-
-    other_inputs, other_batch, other_output = configure(other_size)
-    assert prefill_graph.run_prefill(runner, other_inputs, other_batch, descriptor, thinker=True) is other_output
-    assert attempts == [first_size, other_size]
-    assert runner._exact_prefill_passed == {other_size}
-    assert runner._exact_prefill_failed == {first_size}
-
-    inputs, batch, output = configure(first_size)
-    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) is None
-    assert attempts == [first_size, other_size]
-
-    runner._exact_prefill_graphs = None
-    first_after_reset = prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True)
-    assert first_after_reset is (None if failure == "capture_error" else output)
-    assert attempts == [first_size, other_size, first_size]
-    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, thinker=True) is None
-    assert attempts == [first_size, other_size, first_size]
-    assert runner._exact_prefill_failed == {first_size}
-
-
-def test_failed_cached_replay_releases_graph(monkeypatch):
-    graph = Mock(skip_compiled=False, metadata={})
-    graph.bind.side_effect = ValueError("layout changed")
-    runner = Mock(_exact_prefill_graphs={8: graph}, _exact_prefill_passed={8})
-    monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: Mock(skip_compiled=False))
-    inputs = dict(
-        inputs_embeds=torch.zeros(8, 4, dtype=torch.bfloat16), positions=torch.arange(8), input_ids=torch.ones(8)
-    )
-    assert prefill_graph._replay(runner, inputs, {}, 8, True, None) is None
-    assert not runner._exact_prefill_graphs
-    assert not runner._exact_prefill_passed
+    assert not set(captured) & set(range(2, 33))
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
@@ -450,7 +158,6 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length,
         model_state=Mock(attn_metadata={"layer": metadata}),
         _thinker_prefill_target_attention={"layer"},
     )
-    runner._thinker_prefill_single_rank = lambda: True
     batch = Mock(
         num_reqs=1,
         has_prefill=True,
@@ -468,7 +175,9 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length,
         def __init__(self, *args, **kwargs):
             bucket = kwargs["bucket"]
             captures.append(bucket)
-            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (1 if mismatch == "hidden" else 0)
+            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (
+                1 if mismatch == "hidden" or len(captures) > 1 else 0
+            )
             self.kv = [("layer", cache)]
             self.metadata = {"layer": metadata}
             self.graph = Mock()
@@ -522,6 +231,16 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length,
             replay = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
             assert torch.equal(replay, output)
             assert replay.data_ptr() != runner._exact_prefill_graphs[bucket].hidden.data_ptr()
+            assert model.call_count == 2
+        else:
+            runner._exact_prefill_graphs = None
+            third = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
+            assert third is output
+            assert captures == [bucket, bucket]
+            assert model.call_count == 2
+            assert runner._exact_prefill_disabled
+            assert not runner._exact_prefill_passed
+            assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is None
             assert model.call_count == 2
 
 
