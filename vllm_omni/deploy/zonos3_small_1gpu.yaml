@@ -1,0 +1,24 @@
+base_config: zonos3_small.yaml
+
+connectors:
+  connector_of_shared_memory:
+    extra:
+      codec_chunk_ramp: "2,6"
+      codec_chunk_frames: 24
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    quantization: int8_per_channel_weight_only
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.92
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      max_cudagraph_capture_size: 4096
+      cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+
+  - stage_id: 1
+    devices: "0"
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.06

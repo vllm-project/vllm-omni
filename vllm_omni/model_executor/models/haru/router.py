@@ -70,7 +70,10 @@ if _HAS_TRITON:
         if USE_PDL:
             tl.extra.cuda.gdc_wait()
         logits = tl.load(logits_ptr + m * stride_lm + offs, mask=mask, other=-float("inf")).to(tl.float32)
-        scores = tl.where(mask, logits + bias, -float("inf"))
+        raw_scores = logits + bias
+        scores = tl.where(
+            mask, tl.where(raw_scores > -3.4028234663852886e38, raw_scores, -3.4028234663852886e38), -float("inf")
+        )
 
         neg_inf = -float("inf")
         k_offs = tl.arange(0, BLOCK_K)
@@ -166,6 +169,11 @@ class BiasedLogitsTopKRouter(BaseRouter):
         )
         # Avoid registering mlp as a submodule (would create an nn.Module cycle).
         self.__dict__["_mlp_ref"] = mlp
+
+    @property
+    def supports_monolithic_kernels(self) -> bool:
+        # Selection uses biased logits but mixture weights use unbiased logits.
+        return False
 
     @property
     def routing_method_type(self) -> RoutingMethodType:

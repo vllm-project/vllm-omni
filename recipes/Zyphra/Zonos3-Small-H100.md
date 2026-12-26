@@ -1,8 +1,9 @@
 # ZONOS3-Small
 
 Use the [ZONOS3-Small Docker image](https://hub.docker.com/r/vllm/vllm-omni/tags?name=zonos3-small)
-for the model pipeline and both H100 deployment files. The commands below
-run inside that image.
+or [install vLLM-Omni from source](../../docs/getting_started/installation/gpu.md#build-wheel-from-source).
+For a source install, skip the Docker step and run the serving commands
+from the repository root.
 
 ## Summary
 
@@ -65,11 +66,12 @@ docker run --rm -it --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -w /app/vllm-omni vllm/vllm-omni:zonos3-small bash
 ```
 
-Inside the container, choose one of the two profiles below. The server
-resolves `Zyphra/ZAC-1-hf` automatically. For a local copy, mount the codec
-directory into the container and set `ZONOS3_CODEC_PATH` to the mounted
-path. Raw waveform inputs require the w2v-BERT teacher
-(`teacher.safetensors`) and ZAC-1 encoder (`codec_encoder.safetensors`).
+Choose one of the two profiles below. The server resolves `Zyphra/ZAC-1-hf`
+automatically. For a local copy, set `ZONOS3_CODEC_PATH` to the codec
+directory. In Docker, mount that directory and use its container path.
+Checkpoints with `wave_encoder.safetensors` use it for context audio.
+Audio continuation and checkpoints without a wave encoder require
+`teacher.safetensors` and `codec_encoder.safetensors` for waveform inputs.
 
 ### One H100 with INT8 expert weights
 
@@ -204,5 +206,5 @@ audio and timing logs with the results.
 | --- | --- |
 | [Streaming speech](../../docs/serving/speech_api.md) | PCM or WAV via the two-stage [async chunk](../../docs/design/feature/async_chunk.md) pipeline and `SharedMemoryConnector` |
 | CUDA graphs | `FULL_AND_PIECEWISE` for Stage 0 and per-batch and frame-count graphs for the Stage 1 ZAC-1 decoder |
-| [Quantization](../../docs/user_guide/quantization/int8.md) | `int8_per_channel_weight_only` on one H100 with SM90 CuTe-DSL skinny GEMM and W8A16 MoE |
+| [Quantization](../../docs/user_guide/quantization/int8.md) | `int8_per_channel_weight_only` for W8A16 MoE on one H100 |
 | Tensor parallelism | TP=2 for the BF16 language model on two H100s |

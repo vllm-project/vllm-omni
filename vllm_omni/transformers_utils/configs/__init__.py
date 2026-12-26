@@ -51,6 +51,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "SenseNovaU1MoELLMConfig": "vllm_omni.transformers_utils.configs.sensenova_u1",
     "ChatterboxConfig": "vllm_omni.transformers_utils.configs.chatterbox",
     "MagentaRealtime3Config": "vllm_omni.transformers_utils.configs.magenta_realtime_3",
+    "Zonos3SmallConfig": "vllm_omni.transformers_utils.configs.zonos3_small",
 }
 
 __all__ = [
@@ -94,6 +95,7 @@ __all__ = [
     "SenseNovaU1MoELLMConfig",
     "ChatterboxConfig",
     "MagentaRealtime3Config",
+    "Zonos3SmallConfig",
 ]
 
 
@@ -146,6 +148,7 @@ from vllm_omni.transformers_utils.configs import vibevoice as _vibevoice  # noqa
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import yue2 as _yue2  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import zonos3_small as _zonos3_small  # noqa: F401, E402
 
 for _model_type in ("lfm3_audio", "lfm3_omni"):
     _CONFIG_REGISTRY.pop(_model_type, None)

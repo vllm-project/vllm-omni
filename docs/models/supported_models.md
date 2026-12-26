@@ -173,6 +173,7 @@ th {
 | `HiDreamO1ImagePipeline` | HiDream-O1-Image | `HiDream-ai/HiDream-O1-Image` | ✅︎ | | | | — |
 | `AnimaPipeline` | Anima | `circlestone-labs/Anima` | ✅︎ | ✅︎ | | ✅︎ | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/circlestone-labs/Anima.md) |
 | `PhononTalkerForConditionalGeneration` | Phonon 31M EN (B=1, TP=1) | `gradium/phonon-31m-en` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Gradium/Phonon-31M-EN-RTX3090.md) |
+| `Zonos3SmallForConditionalGeneration` | ZONOS3-Small (61B hybrid GDN + Latent MoE + Block AttnRes, 44.1 kHz ZAC-1) | `Zyphra/ZONOS3-Small` | ✅︎ | | | | [Published](https://recipes.vllm.ai/Zyphra/ZONOS3-Small) |
 
 FLUX.3 supports multiple outputs for one prompt via `num_outputs_per_prompt`.
 With a supplied seed, outputs use consecutive seeds (`seed`, `seed + 1`, ...),
