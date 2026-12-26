@@ -17,14 +17,17 @@ from types import SimpleNamespace
 
 import janus
 import pytest
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.messages import ShutdownRequestMessage
 from vllm_omni.engine.orchestrator import (
+    Orchestrator,
     _event_driven_orch_enabled,
 )
+from vllm_omni.engine.stage_pool import StagePool
 
 from .test_orchestrator import (
     FakeOutputProcessor,
@@ -166,6 +169,309 @@ async def test_replica_attached_at_runtime_is_read_without_waiting_for_reconcile
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
     assert pool.membership_listener is None
+
+
+# ---------------------------------------------------------------------------
+# Event-driven replica failover / stale EngineDeadError isolation
+# ---------------------------------------------------------------------------
+
+
+class _FailoverLLMPool:
+    """Minimal LLM StagePool stand-in for deterministic event-driven failover tests."""
+
+    is_current_client = StagePool.is_current_client
+
+    def __init__(self, clients: list) -> None:
+        self.stage_type = "llm"
+        self.clients: list = list(clients)
+        self.collect_stage_metrics = False
+        self.membership_listener = None
+        self._reader_done_events: dict[int, asyncio.Event] = {}
+        self._hooked_tasks: set[int] = set()
+
+    @property
+    def num_replicas(self) -> int:
+        return len(self.clients)
+
+    def live_replica_ids(self) -> list[int]:
+        return [i for i, c in enumerate(self.clients) if c is not None]
+
+    def available_replica_ids(self) -> list[int]:
+        return self.live_replica_ids()
+
+    def _done_event_for(self, client) -> asyncio.Event:
+        key = id(client)
+        event = self._reader_done_events.get(key)
+        if event is None:
+            event = asyncio.Event()
+            self._reader_done_events[key] = event
+        return event
+
+    async def wait_reader_done(self, client, *, timeout: float = 2.0) -> None:
+        await asyncio.wait_for(self._done_event_for(client).wait(), timeout=timeout)
+
+    async def read_llm_raw_output(self, client):
+        task = asyncio.current_task()
+        if task is not None:
+            task_id = id(task)
+            if task_id not in self._hooked_tasks:
+                self._hooked_tasks.add(task_id)
+                done_event = self._done_event_for(client)
+                task.add_done_callback(lambda _t, ev=done_event: ev.set())
+        return await client.get_output_async()
+
+    def notify_membership_changed(self) -> None:
+        if self.membership_listener is not None:
+            self.membership_listener()
+
+    def swap_client(self, replica_id: int, new_client, *, notify: bool = True) -> None:
+        self.clients[replica_id] = new_client
+        if notify:
+            self.notify_membership_changed()
+
+
+class _FailoverClient:
+    def __init__(self, name: str, actions: list) -> None:
+        self.name = name
+        self._actions = list(actions)
+        self.read_calls = 0
+
+    async def get_output_async(self):
+        self.read_calls += 1
+        if not self._actions:
+            await asyncio.Event().wait()
+            return None
+        action = self._actions.pop(0)
+        return await action() if callable(action) else action
+
+
+def _build_failover_orchestrator(pool: _FailoverLLMPool, monkeypatch: pytest.MonkeyPatch):
+    """Construct a real Orchestrator with only dead-replica and output-processing seams hooked."""
+    orch = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[pool],
+        stage_metadata=[],
+        collect_stage_metrics=False,
+    )
+    evicted: list[tuple[int, int, str | None]] = []
+    routed: list[tuple[int, int, object]] = []
+
+    async def _handle_dead(stage_id: int, replica_id: int, exc: BaseException) -> None:
+        evicted.append((stage_id, replica_id, getattr(pool.clients[replica_id], "name", None)))
+        pool.clients[replica_id] = None
+
+    async def _proc(stage_id: int, replica_id: int, raw_outputs, raw_terminal_request_ids):
+        routed.append((stage_id, replica_id, raw_outputs))
+        return []
+
+    monkeypatch.setattr(orch, "_handle_dead_replica", _handle_dead)
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+    return orch, evicted, routed
+
+
+def test_stage_pool_is_current_client() -> None:
+    """StagePool.is_current_client verifies bounds, liveness, and client identity."""
+    c1 = object()
+    c2 = object()
+    pool = StagePool.__new__(StagePool)
+    pool.clients = [c1, None]
+
+    assert pool.is_current_client(0, c1) is True
+    assert pool.is_current_client(0, c2) is False
+    assert pool.is_current_client(0, None) is True
+    assert pool.is_current_client(1, None) is False
+    assert pool.is_current_client(1, c1) is False
+    assert pool.is_current_client(-1, c1) is False
+    assert pool.is_current_client(2, c1) is False
+
+    pool.clients[0] = c2
+    assert pool.is_current_client(0, c1) is False
+    assert pool.is_current_client(0, c2) is True
+
+
+@pytest.mark.asyncio
+async def test_stale_engine_dead_error_does_not_evict_replacement_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale EngineDeadError dequeued after client swap must not evict the replacement."""
+    dispatcher_paused = asyncio.Event()
+    resume_dispatcher = asyncio.Event()
+    c1_fail_gate = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    async def c1_fail():
+        await c1_fail_gate.wait()
+        raise EngineDeadError("stale-client-1")
+
+    c1 = _FailoverClient("client_1", ["INIT_FROM_C1", c1_fail])
+    c2 = _FailoverClient("client_2", ["OUT_FROM_CLIENT2"])
+    pool = _FailoverLLMPool([c1])
+    orch, evicted, routed = _build_failover_orchestrator(pool, monkeypatch)
+
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "INIT_FROM_C1":
+            dispatcher_paused.set()
+            await asyncio.wait_for(resume_dispatcher.wait(), timeout=2.0)
+        elif raw_outputs == "OUT_FROM_CLIENT2":
+            c2_routed.set()
+        return res
+
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(dispatcher_paused.wait(), timeout=2.0)
+        c1_fail_gate.set()
+        await pool.wait_reader_done(c1)
+        # Swap without waking reconcile first so the dispatcher dequeues the
+        # stale EngineDeadError while client_2 already occupies slot 0.
+        pool.swap_client(0, c2, notify=False)
+        resume_dispatcher.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "INIT_FROM_C1"), (0, 0, "OUT_FROM_CLIENT2")]
+
+
+@pytest.mark.asyncio
+async def test_dead_reader_before_swap_does_not_strand_replacement_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reconcile waking after an old reader exited must still spawn a reader for the new client."""
+    dispatcher_paused = asyncio.Event()
+    resume_dispatcher = asyncio.Event()
+    c1_fail_gate = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    async def c1_die():
+        await c1_fail_gate.wait()
+        raise EngineDeadError("dead-before-swap")
+
+    c1 = _FailoverClient("client_1", ["FIRST_FROM_C1", c1_die])
+    c2 = _FailoverClient("client_2", ["OUT_FROM_CLIENT2"])
+    pool = _FailoverLLMPool([c1])
+    orch, evicted, routed = _build_failover_orchestrator(pool, monkeypatch)
+
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "FIRST_FROM_C1":
+            dispatcher_paused.set()
+            await asyncio.wait_for(resume_dispatcher.wait(), timeout=2.0)
+        elif raw_outputs == "OUT_FROM_CLIENT2":
+            c2_routed.set()
+        return res
+
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(dispatcher_paused.wait(), timeout=2.0)
+        c1_fail_gate.set()
+        await pool.wait_reader_done(c1)
+        # Swap and fire membership_listener while reader_1 is already done().
+        pool.swap_client(0, c2, notify=True)
+        resume_dispatcher.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "FIRST_FROM_C1"), (0, 0, "OUT_FROM_CLIENT2")]
+
+
+@pytest.mark.asyncio
+async def test_unreplaced_dead_client_is_evicted_once_without_respawn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A genuine EngineDeadError on an unreplaced client evicts it once without respawn."""
+    evicted_event = asyncio.Event()
+    probe_gate = asyncio.Event()
+    probe_routed = asyncio.Event()
+
+    async def c1_die():
+        raise EngineDeadError("real-death")
+
+    async def probe_out():
+        await probe_gate.wait()
+        return "PROBE_OK"
+
+    c1 = _FailoverClient("client_1", [c1_die])
+    c_probe = _FailoverClient("client_probe", [probe_out])
+    pool = _FailoverLLMPool([c1, c_probe])
+    orch, evicted, routed = _build_failover_orchestrator(pool, monkeypatch)
+
+    orig_handle_dead = orch._handle_dead_replica
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _handle_dead(stage_id, replica_id, exc):
+        await orig_handle_dead(stage_id, replica_id, exc)
+        evicted_event.set()
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "PROBE_OK":
+            probe_routed.set()
+        return res
+
+    monkeypatch.setattr(orch, "_handle_dead_replica", _handle_dead)
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(evicted_event.wait(), timeout=2.0)
+        # Force another reconcile + dispatch turn via a healthy sibling replica.
+        pool.notify_membership_changed()
+        probe_gate.set()
+        await asyncio.wait_for(probe_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == [(0, 0, "client_1")]
+    assert pool.clients[0] is None
+    assert c1.read_calls == 1
+    assert routed == [(0, 1, "PROBE_OK")]
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_engine_dead_error_does_not_evict_replacement_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EngineDeadError raised while processing a stale client's output must not evict its replacement."""
+    c2_routed = asyncio.Event()
+    c1 = _FailoverClient("client_1", ["STALE_OUTPUT"])
+    c2 = _FailoverClient("client_2", ["GOOD_OUTPUT"])
+    pool = _FailoverLLMPool([c1])
+    orch, evicted, routed = _build_failover_orchestrator(pool, monkeypatch)
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        if raw_outputs == "STALE_OUTPUT":
+            pool.swap_client(0, c2)
+            raise EngineDeadError("stale-processing-error")
+        routed.append((stage_id, replica_id, raw_outputs))
+        if raw_outputs == "GOOD_OUTPUT":
+            c2_routed.set()
+        return []
+
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "GOOD_OUTPUT")]
 
 
 # ---------------------------------------------------------------------------
