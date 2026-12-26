@@ -150,10 +150,23 @@ def test_nemotron_leaves_a_cancelled_request_alone():
     assert nemotron().runtime_config_for_abandoned_tool_call(CONFIG, NEMOTRON_RUNTIME, cancelled, history_len=0) is None
 
 
-def test_nemotron_full_queue_skips_the_notice_instead_of_closing_the_session():
-    current = {**NEMOTRON_RUNTIME, "nvc_function_response_batches": [{"generation": 0, "token_ids": [1]}] * 8}
+def test_nemotron_full_queue_skips_the_notice_but_retires_the_settled_call():
+    ack = {"generation": 1, "call_id": "call_a", "name": "get_weather", "tokens": [1, 2]}
+    queued = [{"generation": 0, "token_ids": [1]}] * 8
+    current = {
+        **NEMOTRON_RUNTIME,
+        "nvc_outstanding_tool_calls": ["call_a"],
+        "nvc_tool_ack_batches": [ack],
+        "nvc_tool_ack_batch": ack,
+        "nvc_function_response_batches": queued,
+    }
     timeout = abandonment(ToolCallAbandonReason.TIMEOUT)
-    assert nemotron().runtime_config_for_abandoned_tool_call(CONFIG, current, timeout, history_len=0) is None
+    updated = nemotron().runtime_config_for_abandoned_tool_call(CONFIG, current, timeout, history_len=0)
+    assert updated is not None
+    assert updated["nvc_outstanding_tool_calls"] == []
+    assert updated["nvc_tool_ack_batches"] == []
+    assert "nvc_tool_ack_batch" not in updated
+    assert updated["nvc_function_response_batches"] == queued
 
 
 def test_nemotron_capabilities_describe_a_native_flow():
