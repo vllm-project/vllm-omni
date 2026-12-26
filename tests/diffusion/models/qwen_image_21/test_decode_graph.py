@@ -14,7 +14,10 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.models.qwen_image_21 import decode_graph
-from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
+from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
+    QwenImage21Pipeline,
+    _quantize_decoded_image,
+)
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
@@ -429,6 +432,9 @@ def test_pil_output_is_on_cpu_before_next_decode_capture():
     pipe.transformer = SimpleNamespace(enable_cuda_graph_decode=True)
     latents = torch.arange(24, device="cuda", dtype=torch.float32).reshape(2, 4, 3)
     expected = latents.transpose(1, 2).reshape(2, 3, 2, 2)
+
+    # PIL output is quantized to (B, H, W, C) uint8 on the device before it moves.
+    expected = _quantize_decoded_image(expected)
 
     image = pipe._decode_latents(latents, height=2, width=2).output
     torch.testing.assert_close(image, expected.cpu())

@@ -161,9 +161,11 @@ def test_preprocess_preserves_reference_images(preprocess, monkeypatch, num_imag
     assert processed.batch_compatibility_key == ("qwen_image_21", ((64, 64),) * num_images)
     for color, prompt_image, vae_image in zip(colors, info["prompt_image"], info["vae_images"]):
         assert prompt_image.getpixel((0, 0)) == color
+        # uint8 pixels; the pipeline normalizes them on the device.
         assert vae_image.shape == (1, 4, 1, 64, 64)
-        torch.testing.assert_close(vae_image[0, :3, 0, 0, 0], torch.tensor(color) / 127.5 - 1)
-        assert vae_image[0, 3, 0, 0, 0] == 1
+        assert vae_image.dtype == torch.uint8
+        assert vae_image[0, :3, 0, 0, 0].tolist() == list(color)
+        assert vae_image[0, 3, 0, 0, 0] == 255
 
 
 def test_preprocess_rejects_eleven_images_before_loading(preprocess, monkeypatch):
