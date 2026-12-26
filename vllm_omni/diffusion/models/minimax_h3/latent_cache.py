@@ -11,6 +11,16 @@ Everything else in that request -- references, timeline guides, latent edits,
 driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
+A request naming a key in ``extra_args["continue_into"]``, with or without
+``continue_from``, ends on that clip's hidden head: its last
+``continue_overlap_frames`` frames are guided, held and finally replaced by the
+clip's first latents, so that clip still continues it.
+
+:class:`LatentClipCache` holds the :class:`CachedClip` entries;
+:func:`plan_latent_continuation` returns the :class:`LatentContinuation` around
+the :class:`LatentPrefix`, and :func:`plan_latent_suffix` the
+:class:`LatentSuffix`, that a request samples against.
+
 Every DiT rank runs the same forward on identical inputs, so each rank stores
 an identical copy and nothing is broadcast.
 """
@@ -38,7 +48,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
-from .continuation import LatentPrefix, _audio_t, _video_t
+from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
 
 logger = init_logger(__name__)
 
@@ -238,6 +248,64 @@ def plan_latent_continuation(
         overlap_frames=overlap,
     )
     return LatentContinuation(prefix=prefix, num_frames=num_frames)
+
+
+def plan_latent_suffix(
+    clip: CachedClip,
+    request: ContinuationRequest,
+    *,
+    start_frame: int,
+    num_frames: int,
+    head_frames: int,
+    latent_h: int,
+    latent_w: int,
+) -> LatentSuffix:
+    """Take the next clip's hidden overlap as the tail a ``continue_into`` window must end with.
+
+    The window spans global frames ``[start_frame, start_frame + num_frames)``
+    and starts with ``head_frames`` hidden frames (0 for a chain's first clip).
+    Returns the first ``request.overlap_frames`` frames of ``clip``'s latents.
+
+    Raises:
+        OmniClientError: no new frames between the two overlaps, the window minus
+            the overlap is not a multiple of 3 frames, or ``clip`` has another
+            canvas or overlap or does not start where the window's last overlap
+            starts.
+    """
+    overlap = request.overlap_frames
+    tail_start = start_frame + num_frames - overlap
+    if num_frames - overlap <= head_frames:
+        raise OmniClientError(
+            f"MiniMax H3 continue_into needs new frames between the overlaps: a {num_frames}-frame window "
+            f"with {head_frames} hidden and {overlap} trailing overlap frames"
+        )
+    if (num_frames - overlap) % 3:
+        raise OmniClientError(
+            "MiniMax H3 continue_into needs window frames minus continue_overlap_frames divisible by 3 "
+            f"to stay on the 40 Hz audio grid, got {num_frames} - {overlap}"
+        )
+    if tuple(clip.video.shape[-2:]) != (latent_h, latent_w):
+        raise OmniClientError(
+            "MiniMax H3 continue_into requires the same canvas as the next video: "
+            f"next latent {tuple(clip.video.shape[-2:])}, request latent {(latent_h, latent_w)}"
+        )
+    if clip.start_frame != tail_start:
+        raise OmniClientError(
+            f"MiniMax H3 continue_into video {request.source!r} starts at global frame {clip.start_frame}, but "
+            f"the last {overlap} frames of this window start at {tail_start}; request the length and "
+            "continue_overlap_frames of the clip it replaces"
+        )
+    if clip.overlap_frames != overlap:
+        raise OmniClientError(
+            f"MiniMax H3 continue_into video {request.source!r} was generated with continue_overlap_frames "
+            f"{clip.overlap_frames}, not {overlap}; request the length and continue_overlap_frames of the clip it "
+            "replaces"
+        )
+    return LatentSuffix(
+        video=clip.video[:, :, : _video_t(overlap)],
+        audio=clip.audio[..., : _audio_t(tail_start + overlap) - _audio_t(tail_start)],
+        overlap_frames=overlap,
+    )
 
 
 def trim_decoded_overlap(

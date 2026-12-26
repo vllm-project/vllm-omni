@@ -282,7 +282,7 @@ async def test_deleted_tool_source_cannot_start_a_followup(prior_answer):
 async def test_pending_tool_result_survives_camera_compression(monkeypatch):
     h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
     try:
-        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192)
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=8)
         owner.max_images = 32
         h.runner.plugin.supports_auxiliary_requests = True
         await append_camera(h, 0)

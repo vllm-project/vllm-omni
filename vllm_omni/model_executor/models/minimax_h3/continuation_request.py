@@ -8,6 +8,10 @@ overlap is hidden: every frame-addressed input of the request -- timeline
 guides, FL2VA keyframes, latent-edit masks and media, driving audio -- refers
 to the returned clip, whose frame 0 is the first new frame. These helpers map
 those output coordinates onto the window the model samples.
+
+A request naming ``extra_args["continue_into"]`` regenerates the clip that
+video continued and ends with its hidden overlap. Both ids take the same
+``continue_overlap_frames`` and resolve through ``resolve_continuation_request``.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import regex as re
 from vllm_omni.errors import OmniClientError
 
 CONTINUE_FROM = "continue_from"
+CONTINUE_INTO = "continue_into"
 CONTINUE_OVERLAP_FRAMES = "continue_overlap_frames"
 DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
@@ -54,12 +59,18 @@ class LatentCacheRetention:
     orphan_age: float
 
 
-def resolve_continuation_request(extra: Mapping[str, Any]) -> ContinuationRequest | None:
-    source = extra.get(CONTINUE_FROM)
+def resolve_continuation_request(extra: Mapping[str, Any], key: str = CONTINUE_FROM) -> ContinuationRequest | None:
+    """The ``extra[key]`` id (``continue_from`` or ``continue_into``) and overlap, or ``None`` without one.
+
+    Raises:
+        OmniClientError: the id is not a non-empty string, or
+            ``continue_overlap_frames`` is off the 17n+5 grid.
+    """
+    source = extra.get(key)
     if source is None:
         return None
     if not isinstance(source, str) or not source:
-        raise OmniClientError("MiniMax H3 continue_from must be a non-empty video id")
+        raise OmniClientError(f"MiniMax H3 {key} must be a non-empty video id")
     overlap = extra.get(CONTINUE_OVERLAP_FRAMES, DEFAULT_CONTINUE_OVERLAP_FRAMES)
     if isinstance(overlap, bool) or not isinstance(overlap, int) or overlap < 5 or overlap % 17 != 5:
         raise OmniClientError("MiniMax H3 continue_overlap_frames must be an integer on the 17n+5 frame grid")

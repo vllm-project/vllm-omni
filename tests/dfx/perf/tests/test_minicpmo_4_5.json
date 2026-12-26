@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_4_5_cuda_turn_seed_tts",
-    "description": "CUDA nightly Turn serving with async_chunk, Thinker prefix caching and Ngram. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
+    "description": "CUDA nightly Turn serving with async_chunk, Thinker prefix caching and Ngram. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio.",
     "mark": [
       {
         "hardware_marks": {
@@ -41,7 +41,15 @@
         },
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "name": "turn-seed-tts-c1",
-        "num_warmups": 4
+        "num_warmups": 4,
+        "baseline": {
+          "H100": {
+            "request_throughput": 4.6347,
+            "mean_ttft_ms": 31.4521,
+            "mean_audio_ttfp_ms": 107.0491,
+            "mean_audio_rtf": 0.0531
+          }
+        }
       },
       {
         "dataset_name": "seed-tts",
@@ -63,7 +71,27 @@
           }
         },
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
-        "name": "turn-seed-tts-c16-c32"
+        "name": "turn-seed-tts-c16-c32",
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              24.5465,
+              35.1324
+            ],
+            "mean_ttft_ms": [
+              63.25,
+              103.3175
+            ],
+            "mean_audio_ttfp_ms": [
+              416.8239,
+              489.7433
+            ],
+            "mean_audio_rtf": [
+              0.1679,
+              0.2145
+            ]
+          }
+        }
       },
       {
         "dataset_name": "seed-tts",
@@ -89,7 +117,15 @@
           }
         },
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
-        "name": "turn-seed-tts-c64"
+        "name": "turn-seed-tts-c64",
+        "baseline": {
+          "H100": {
+            "request_throughput": 45.999,
+            "mean_ttft_ms": 173.0807,
+            "mean_audio_ttfp_ms": 723.107,
+            "mean_audio_rtf": 0.3249
+          }
+        }
       }
     ]
   },
@@ -275,8 +311,8 @@
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
-            "mean_audio_rtf": 0.7832,
-            "mean_audio_ttfp_ms": 2260.61992
+            "mean_audio_rtf": 0.7481,
+            "mean_audio_ttfp_ms": 2201.4824
           }
         }
       }
