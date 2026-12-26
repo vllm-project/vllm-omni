@@ -35,6 +35,22 @@ Defined in `vllm_omni/metrics/prometheus.py`. Track request lifecycle across the
 | -------- | ------ | -------- | ------------- |
 | `vllm_omni:e2e_request_latency_s` | Histogram | `model_name` | Pipeline-global end-to-end request latency in seconds |
 
+### Monitoring an intermediate async-chunk stage
+
+A non-final stage that sends data over a connector normally emits engine outputs only at a stop or a control event.
+To measure its individual decode steps, enable the following option on that stage in your deployment YAML.
+For example, on Qwen3-TTS the talker is stage 0. Add the option to the existing stage entry:
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      emit_every_step: true
+```
+
+With statistics enabled, the frontend can observe the first token and subsequent token intervals for that stage.
+Each reported step adds an engine-to-frontend message. Leave the option disabled if per-step measurements are unnecessary.
+
 ## Audio Modality Metrics (`vllm_omni:`)
 
 Emitted at request finalize, except for `audio_ttfp_s` (the first audio packet/frame from streaming Chat or Speech APIs) and `audio_underrun_s` / `audio_continuity_ok_total` (Chat or Speech streaming finalize, after the chunk stream is exhausted). Non-streaming Speech latency is represented by `e2e_request_latency_s`, not TTFP. All audio metrics carry `{model_name, stage, replica}` plus the listed extra label.
