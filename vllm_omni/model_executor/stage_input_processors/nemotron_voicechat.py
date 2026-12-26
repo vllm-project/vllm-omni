@@ -19,7 +19,7 @@ so the streaming producer must delta it before feeding code2wav's causal cache.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -165,6 +165,29 @@ def thinker2talker_token_only(
     return inputs
 
 
+def resolve_speaker_prefill(
+    _thinker: Any, spec: dict[str, Any], local_stages: Sequence[Any], _edge_spec: Any
+) -> dict[str, Any]:
+    """Size the first native duplex update from the resolved Talker stage."""
+    extra = spec.get("extra") or {}
+    if not extra.get("native_talker"):
+        return spec
+
+    def field(obj: Any, name: str) -> Any:
+        return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+    talker = next((stage for stage in local_stages if field(stage, "stage_id") == 1), None)
+    model = field(talker, "model_config") or field(talker, "engine_args")
+    overrides = field(model, "hf_overrides") or {}
+    length = overrides.get("talker_init_len")
+    prewarm = overrides.get("async_chunk_prewarm_prompt_len")
+    if length is None or prewarm is None:
+        length = 1
+    elif int(length) <= 0 or int(prewarm) != int(length):
+        raise ValueError("Nemotron talker_init_len must be positive and match async_chunk_prewarm_prompt_len")
+    return {**spec, "extra": {**extra, "talker_init_len": length}}
+
+
 def thinker2talker_async_chunk(
     transfer_manager: Any,
     multimodal_output: Any = None,
@@ -220,6 +243,15 @@ def thinker2talker_async_chunk(
     if reported_pad is not None:
         pad_id = int(reported_pad)
     timeline = [pad_id] * logical_prompt_len + generated
+    # Keep raw token IDs intact for cumulative request-prefix comparisons.
+    boundaries: tuple[tuple[int, int], ...] = ()
+    if is_duplex:
+        boundaries = state.get("nvc_ack_boundaries", ()) if isinstance(state, dict) else ()
+        eos = _info_get(multimodal_output, "nvc_ack_talker_eos")
+        if eos is not None and int(eos) >= 0 and len(generated) == len(previous) + 1 and generated[-1] == pad_id:
+            boundaries = (*boundaries, (len(generated), int(eos)))
+        for position, token in boundaries:
+            timeline[position] = token
 
     # The NATIVE talker (connector extra ``native_talker: true``, matching the
     # stage's hf_overrides.use_native_talker) maps engine positions 1:1 onto
@@ -249,6 +281,7 @@ def thinker2talker_async_chunk(
         return None
     transfer_manager.request_payload[request_id] = {
         "nvc_timeline_len": len(timeline),
+        "nvc_ack_boundaries": boundaries,
         "nvc_duplex_text_tokens": generated if is_duplex else (),
     }
 
@@ -271,6 +304,8 @@ def thinker2talker_async_chunk(
         # of logical_prompt_len for the first chunk. Under the duplex drip
         # above this is exactly 1 per chunk.
         new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
+        if is_duplex and last_len < 0:
+            new_positions = int(cfg.get("talker_init_len", 1))
 
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),

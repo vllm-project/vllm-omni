@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -330,7 +331,7 @@ def test_sanitize_tts_model_cfg_disables_pretrained_loads(monkeypatch) -> None:
         sanitize_tts_model_cfg,
     )
 
-    original: dict = {
+    original: dict[str, Any] = {
         "pretrained_lm_name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
         "pretrained_codec_model": "/some/external/codec.ckpt",
         "tts_config": {
@@ -757,3 +758,62 @@ def test_talker_sync_mode_drains_whole_timeline_in_one_wake() -> None:
     assert session["step"] == 5  # t advanced 1 -> T in one wake
     assert update["codes"]["audio"].shape == (4, 31)
     assert float(embeds[0, 0]) == 1.0  # stop flag on the same wake
+
+
+@pytest.mark.parametrize("length", [37, 19])
+def test_duplex_native_speaker_prefill_precedes_single_frame_updates(length: int) -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        resolve_speaker_prefill,
+        thinker2talker_async_chunk,
+    )
+
+    tm = _fake_transfer_manager()
+    spec: dict[str, Any] = {"extra": {"native_talker": True}}
+    stage: Any
+    overrides = {"talker_init_len": length, "async_chunk_prewarm_prompt_len": length}
+    if length == 37:
+        stage = {"stage_id": 1, "engine_args": {"hf_overrides": overrides}}
+    else:
+        spec["extra"]["talker_init_len"] = 51
+        stage = SimpleNamespace(stage_id=1, model_config=SimpleNamespace(hf_overrides=overrides))
+    tm.connector.config = resolve_speaker_prefill(None, spec, [stage], None)
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    for token, positions in [(7, length), (8, 1), (9, 1)]:
+        req.output_token_ids.append(token)
+        payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[token])
+        assert payload.meta.next_stage_prompt_len == positions
+        assert payload.ids.all == [_PAD, *req.output_token_ids]
+
+    overrides["async_chunk_prewarm_prompt_len"] = length + 1
+    with pytest.raises(ValueError, match="async_chunk_prewarm_prompt_len"):
+        resolve_speaker_prefill(None, spec, [stage], None)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_unverified_speaker_prefill_uses_one_position(local: bool) -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        resolve_speaker_prefill,
+        thinker2talker_async_chunk,
+    )
+
+    stage = {"stage_id": 1, "engine_args": {"hf_overrides": {"talker_init_len": 19}}}
+    spec = {"extra": {"native_talker": True}}
+    tm = _fake_transfer_manager()
+    tm.connector.config = resolve_speaker_prefill(None, spec, [stage] if local else [], None)
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    req.output_token_ids.append(7)
+    payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[7])
+    assert payload.meta.next_stage_prompt_len == 1
+
+
+def test_ack_end_only_changes_talker_boundary() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import thinker2talker_async_chunk
+
+    tm = _fake_transfer_manager()
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    for token, eos, expected in [(7, None, [7]), (_PAD, 2, [7, 2]), (_PAD, None, [7, 2, _PAD])]:
+        req.output_token_ids.append(token)
+        mm = {} if eos is None else {"nvc_ack_talker_eos": torch.tensor([eos])}
+        payload = thinker2talker_async_chunk(tm, mm, req, new_token_ids=[token])
+        assert payload.ids.all == [_PAD, *expected]
+    assert req.output_token_ids == [7, _PAD, _PAD]

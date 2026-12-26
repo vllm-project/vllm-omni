@@ -58,6 +58,7 @@ NEMOTRON_VOICECHAT_PIPELINE = PipelineConfig(
             # ``async_chunk: true`` in the deploy yaml, the timeline instead
             # streams incrementally over the connector (cumulative ids.all per
             # thinker step) so the talker starts before the thinker finishes.
+            first_frame_connector_spec_func=f"{_PROC}.resolve_speaker_prefill",
             async_chunk_process_next_stage_input_func=f"{_PROC}.thinker2talker_async_chunk",
             sampling_constraints={"detokenize": True},
         ),

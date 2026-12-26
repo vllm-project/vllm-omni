@@ -197,6 +197,7 @@ class SilenceContinuationScheduler(Protocol):
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
         fast_path: bool = False,
+        ack_revision: int | None = None,
     ) -> bool: ...
 
 
@@ -1196,6 +1197,7 @@ class ModelChannel:
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
         fast_path = self._note_fast_path(item)
+        ack_path = self._note_ack_path(item)
         engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
@@ -1241,6 +1243,18 @@ class ModelChannel:
                 ),
                 name="duplex-fast-path",
             )
+        if ack_path:
+            turn_id = item.context.model_turn_id
+            if turn_id is None:
+                turn_id = item.context.identity.fence.turn_id
+            self._ctx.services.spawn(
+                self._continue_ack_path(
+                    request_id=item.request_id,
+                    expected_epoch=expected_epoch,
+                    model_turn_id=turn_id,
+                ),
+                name="duplex-ack-path",
+            )
         return None
 
     async def finish_input_transcription(
@@ -1280,6 +1294,7 @@ class ModelChannel:
             return None, False
         close_reason: str | None = None
         emitted_response = False
+        published_request_ids: set[str] = set()
         request_id, _ = duplex_data_plane_request_info(result) if isinstance(result, dict) else (None, None)
         if self._ctx.plugin.data_plane.is_terminal(request_id):
             return None, False
@@ -1335,11 +1350,19 @@ class ModelChannel:
                 model_result,
                 expected_epoch=expected_epoch,
                 stage_turn_id=model_turn_id,
+                published_request_ids=published_request_ids,
             )
             emitted_response = emitted_response or did_emit
             close_reason = close_reason or close_reason_for_result
             if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
                 return None, emitted_response
+        bootstrap_request_id = session.active_request_id
+        if bootstrap_request_id is not None and bootstrap_request_id in published_request_ids:
+            self._bootstrap_ack_path(
+                request_id=bootstrap_request_id,
+                expected_epoch=expected_epoch,
+                model_turn_id=model_turn_id,
+            )
         pending = self._deferred_text_listen
         if pending is not None and session.active_response_id is None and not self._ctx.run.interruption_pending:
             self._deferred_text_listen = None
@@ -1361,6 +1384,7 @@ class ModelChannel:
         # stop replacing the client's.
         self._ctx.run.fast_path_active = False
         self._ctx.run.fast_path_dropped_frames = 0
+        self._ctx.run.ack_path_active = False
         self._out.emit_error(
             str(model_result.get("error_code")),
             str(model_result.get("error") or "Duplex native data-plane error"),
@@ -1491,8 +1515,7 @@ class ModelChannel:
         auto_response = self._out.auto_responds()
         close_reason: str | None = None
         emitted_response = False
-        if self._ctx.run.fast_path_active:
-            # On the fast path the model owns the next frame: this pad
+        if self._ctx.run.fast_path_active or self._ctx.run.ack_path_active:
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
@@ -1674,7 +1697,10 @@ class ModelChannel:
             session.clear_request()
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
         await self._expose_function_call(
-            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+            function_call,
+            response_id=response_id,
+            model_turn_id=model_turn_id,
+            request_id=data_plane_request_id,
         )
         if response_id is not None:
             self._out.emit(
@@ -1697,6 +1723,12 @@ class ModelChannel:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
 
+    def _note_function_call_decision(self) -> None:
+        session = self._ctx.session
+        runtime = self._ctx.plugin.note_function_call_decision(session.runtime_config)
+        if runtime is not None:
+            session.replace_runtime_config(runtime)
+
     async def _expose_function_call(
         self,
         function_call: Mapping[str, object],
@@ -1713,6 +1745,7 @@ class ModelChannel:
         call inside that response; without it the call gets its own response.
         """
         session = self._ctx.session
+        self._note_function_call_decision()
         call_id, name = function_call.get("call_id"), function_call.get("name")
         if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
             self._out.emit_error("invalid_function_call", _MISSING_CALL_ID)
@@ -1751,6 +1784,7 @@ class ModelChannel:
                 call_id=call_id,
                 history_len=history_len,
                 source_id=source_id,
+                name=name,
             )
         except Exception:
             # The call is already in the ledger and the client has not seen it.
@@ -1833,6 +1867,7 @@ class ModelChannel:
         expected_epoch: int | None = None,
         replaying_listen: bool = False,
         stage_turn_id: int | None = None,
+        published_request_ids: set[str] | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1855,6 +1890,22 @@ class ModelChannel:
         )
         if isinstance(data_plane_request_id, str) and not active_request_matches and not draining:
             return close_reason, emitted_response
+        if model_result.get("function_call_rejected") is True:
+            model_result = dict(model_result)
+            model_result.pop("function_call_rejected", None)
+            self._note_function_call_decision()
+            run = self._ctx.run
+            if (
+                isinstance(model_result.get("error_code"), str)
+                and data_plane_request_id is not None
+                and data_plane_request_id == session.active_request_id
+                and run.ack_path_active
+                and run.ack_path_config_revision == run.ack_config_revision
+            ):
+                self._out.emit_error(
+                    str(model_result["error_code"]), str(model_result.get("error") or "Invalid tool call")
+                )
+                return close_reason, True
         if isinstance(model_result.get("error_code"), str):
             self._fail_response_from_model_error(model_result)
             if model_result.get("end_of_turn") is True and not session.capabilities.supports_core_resumable_request:
@@ -1880,6 +1931,8 @@ class ModelChannel:
             return close_reason, True
         if isinstance(function_call, dict):
             request_id = data_plane_request_id if isinstance(data_plane_request_id, str) else None
+            if published_request_ids is not None and request_id is not None:
+                published_request_ids.add(request_id)
             if (
                 not session.capabilities.supports_core_resumable_request
                 and self._ctx.plugin.function_call_releases_turn(model_result)
@@ -2571,6 +2624,117 @@ class ModelChannel:
         self._ctx.run.fast_path_active = active
         self._ctx.run.fast_path_config_generation = self._ctx.session.config_generation if active else None
         return active
+
+    def _note_ack_path(self, item: StageOutput) -> bool:
+        """Track whether an ACK clip needs another paced silence frame.
+
+        ACK playback is model-owned but must not drop real microphone input.
+        It therefore uses the ordinary paced continuation scheduler, with a
+        plugin-owned step budget, rather than the immediate tool-call fast path.
+        """
+        if item.stage_id != 0 or not item.context.segment_finished:
+            return False
+        finished = bool(getattr(item.output, "finished", False))
+        active = not finished and bool(
+            self._ctx.plugin.ack_path_active(item.request_id, self._fast_path_output_metadata(item))
+        )
+        session = self._ctx.session
+        turn_id = item.context.model_turn_id
+        if turn_id is None:
+            turn_id = item.context.identity.fence.turn_id
+        active = (
+            active
+            and self._silence_continuation_enabled()
+            and session.active_request_id == item.request_id
+            and (session.active_response_id is not None or (self._out.auto_responds() and session.turn_id == turn_id))
+        )
+        self._ctx.run.ack_path_active = active
+        self._ctx.run.ack_path_config_revision = self._ctx.run.ack_config_revision if active else None
+        return active
+
+    def _bootstrap_ack_path(
+        self,
+        *,
+        request_id: str,
+        expected_epoch: int | None,
+        model_turn_id: int | None,
+    ) -> None:
+        session = self._ctx.session
+        has_pending_ack = getattr(self._ctx.plugin, "has_pending_tool_ack", None)
+        pending = callable(has_pending_ack) and bool(has_pending_ack(session.runtime_config))
+        if (
+            session.state == DuplexSessionState.CLOSED
+            or self._ctx.run.closing
+            or (expected_epoch is not None and session.epoch != expected_epoch)
+            or not pending
+            or session.active_request_id != request_id
+            or not self._silence_continuation_enabled()
+            or self._ctx.run.ack_path_active
+        ):
+            return
+        self._ctx.run.ack_path_active = True
+        self._ctx.run.ack_path_config_revision = self._ctx.run.ack_config_revision
+        turn_id = model_turn_id if model_turn_id is not None else session.turn_id
+        self._ctx.services.spawn(
+            self._continue_ack_path(
+                request_id=request_id,
+                expected_epoch=expected_epoch,
+                model_turn_id=turn_id,
+            ),
+            name="duplex-ack-path",
+        )
+
+    async def _continue_ack_path(
+        self,
+        *,
+        request_id: str,
+        expected_epoch: int | None,
+        model_turn_id: int | None,
+    ) -> None:
+        """Submit one paced silence frame so an ACK clip can continue speaking."""
+        session = self._ctx.session
+        if session.state == DuplexSessionState.CLOSED or self._ctx.run.closing:
+            return
+        if expected_epoch is not None and session.epoch != expected_epoch:
+            return
+        if session.active_request_id != request_id or not self._ctx.run.ack_path_active:
+            return
+        if self._ctx.run.ack_path_config_revision != self._ctx.run.ack_config_revision:
+            self._ctx.run.ack_path_active = False
+            return
+        response_id = session.active_response_id
+        if response_id is not None:
+            owner_id = f"response:{response_id}"
+            payload_turn_id = (
+                session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id
+            )
+            response_owned = True
+        elif self._out.auto_responds() and model_turn_id is not None and session.turn_id == model_turn_id:
+            owner_id = f"model-turn:{model_turn_id}"
+            payload_turn_id = model_turn_id
+            response_owned = False
+        else:
+            return
+        payload = self.silence_unit_payload()
+        payload["duplex_turn_id"] = payload_turn_id
+        try:
+            scheduled = await self._schedule_silence_continuation(
+                payload,
+                request_id=request_id,
+                owner_id=owner_id,
+                response_id=response_id,
+                response_owned=response_owned,
+                expected_epoch=expected_epoch,
+                ack_revision=self._ctx.run.ack_config_revision,
+                expected_model_turn_id=model_turn_id,
+            )
+            if not scheduled:
+                self._ctx.run.ack_path_active = False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._ctx.run.ack_path_active = False
+            logger.exception("Failed to schedule a paced ACK continuation for request %s", request_id)
 
     async def _continue_fast_path(
         self,

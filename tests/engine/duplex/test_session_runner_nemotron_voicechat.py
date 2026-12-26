@@ -18,6 +18,7 @@ harness in ``test_session_runner.py`` does, and everything below the stage port
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -39,6 +40,10 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from tests.engine.duplex.test_tool_call_ledger import FakeTimerScheduler
+from tests.model_executor.models.nemotron_voicechat.duplex.test_function_sampling import (
+    sample_frame,
+    sampler_shell,
+)
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import DuplexSessionConfig, DuplexSessionState
@@ -320,8 +325,9 @@ async def prepare(h: Harness) -> str:
     return call_id
 
 
-def decode_a_different_call(h: Harness) -> None:
+def decode_a_different_call(h: NemotronHarness) -> None:
     """Make the next function call differ, so it is not a repeat of the last."""
+    assert h.tokenizer is not None
     h.tokenizer.decode = lambda ids, **kwargs: '[{"name":"lookup","arguments":{"x":2}}]'
 
 
@@ -331,6 +337,58 @@ def generation(h: Harness) -> int:
 
 def batches(h: Harness) -> list:
     return list(h.session.runtime_config.get("nvc_function_response_batches") or [])
+
+
+@pytest.mark.asyncio
+async def test_stray_eotc_does_not_arm_the_publication_fence(monkeypatch):
+    async with open_nemotron_harness(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+
+        events = await deliver(h, nvc_function_token=[21])
+
+        assert not [event for event in events if event.type == "response.function_call_arguments.done"]
+        assert error_codes(events) == []
+        assert h.session.runtime_config.get("nvc_function_publication_generation", 0) == 0
+
+        model = sampler_shell()
+        session = model._sessions["one"]
+        text, functions = sample_frame(model, [21])
+        assert text == [17]
+        assert functions == [21]
+        assert session.get("nvc_awaiting_publication", False) is False
+        text, functions = sample_frame(model, [7])
+        assert text == [17]
+        assert functions == [7]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_call_releases_the_publication_fence(monkeypatch):
+    async with open_nemotron_harness(monkeypatch) as h:
+        await h.run(append_audio(samples=1280))
+        assert h.tokenizer is not None
+        h.tokenizer.decode = lambda _ids, **_kwargs: "not-json"
+
+        events: list = []
+        for token_id in (20, 7, 21):
+            events.extend(await deliver(h, nvc_function_token=[token_id]))
+
+        assert not [event for event in events if event.type == "response.function_call_arguments.done"]
+        assert error_codes(events) == ["nemotron_function_call_parse_error"]
+        runtime = dict(h.session.runtime_config)
+        assert runtime["nvc_function_publication_generation"] == 1
+
+        model = sampler_shell()
+        session = model._sessions["one"]
+        for token_id in (20, 7, 21):
+            text, functions = sample_frame(model, [token_id])
+        assert session["nvc_awaiting_publication"] is True
+
+        Thinker._sync_tool_ack(session, runtime)
+        assert session["nvc_awaiting_publication"] is False
+
+        text, functions = sample_frame(model, [7])
+        assert text == [17]
+        assert functions == [7]
 
 
 @pytest.mark.asyncio
@@ -582,8 +640,8 @@ async def test_a_failed_retirement_ends_the_session_instead_of_leaking_the_batch
     await answer(h, call_id)
     assert len(batches(h)) == 1
 
-    def explode(config, current):
-        del config, current
+    def explode(config, current, *, pending_call_ids=None):
+        del config, current, pending_call_ids
         raise RuntimeError("the plugin cannot prove its queue is clean")
 
     h.runner.plugin.retire_pending_function_output = explode
@@ -734,7 +792,7 @@ def test_the_runtime_engine_refuses_a_malformed_floor_instead_of_reopening_gener
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
     with pytest.raises(plugin_module.NemotronVoiceChatClientRuntimeConfigError, match="nonnegative integer"):
         plugin.retire_pending_function_output(
-            None,
+            DuplexSessionConfig(model="nemotron"),
             {
                 "nvc_function_response_generation": 1,
                 "nvc_function_response_batches": [],
@@ -753,7 +811,7 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     """
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
     retired = plugin.retire_pending_function_output(
-        None,
+        DuplexSessionConfig(model="nemotron"),
         {
             "nvc_function_response_generation": 1,
             "nvc_function_response_batches": [],
@@ -768,7 +826,7 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     # Already represented: the runtime holds this state, so nothing is written.
     assert (
         plugin.retire_pending_function_output(
-            None,
+            DuplexSessionConfig(model="nemotron"),
             {
                 "nvc_function_response_generation": 1,
                 "nvc_function_response_batches": [],
@@ -822,14 +880,20 @@ TIMEOUT_S = 5.0
 
 
 @asynccontextmanager
-async def open_timed_harness(monkeypatch, *, timeout_s: float = TIMEOUT_S):
+async def open_timed_harness(
+    monkeypatch,
+    *,
+    timeout_s: float = TIMEOUT_S,
+    extra_body: dict[str, object] | None = None,
+):
     clock = FakeClock(100.0)
     scheduler = FakeTimerScheduler()
+    body = {"tool_result_timeout_s": timeout_s, **(extra_body or {})}
     async with open_nemotron_harness(
         monkeypatch,
         clock=clock,
         scheduler=scheduler,
-        extra_body={"tool_result_timeout_s": timeout_s},
+        extra_body=body,
     ) as h:
         assert h.clock is clock and h.scheduler is scheduler
         yield h
@@ -1021,6 +1085,108 @@ async def test_an_accepted_result_reaches_the_next_model_turn_after_the_call_bec
 # --------------------------------------------------------------------------- #
 # Fast path: decode tool-call tokens back to back                             #
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pads", [0, 1, 64])
+async def test_short_result_after_ack_close_drives_decode_without_microphone(harness, pads):
+    h = harness
+    await h.run(append_audio(samples=1280))
+    assert h.runner.session.active_response_id is None
+    before = len(h.port.submissions)
+    await deliver(h, **last_result_payload(pads))
+    assert len(h.port.submissions) == before + 1
+
+
+def last_result_payload(pads: int) -> dict[str, int]:
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    session.update(
+        nvc_tool_ack_queues={"call": [12] * pads},
+        nvc_tool_ack_order=["call"],
+        nvc_speaking_call="call",
+        nvc_speaking_pad=12,
+    )
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [20]}],
+    }
+    Thinker._sync_tool_ack(session, runtime)
+    assert session.get("nvc_result_pacing_budget", 0) == min(pads, 24)
+    Thinker._sync_forced_function_response(session, runtime)
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    output = thinker.make_omni_output(
+        hidden, model_intermediate_buffer=[{"request_id": "one"}], request_token_spans=[(0, 1)]
+    )
+    key = "nvc_ack_continuation" if pads else "nvc_function_fast_path"
+    flag = int(output.multimodal_outputs[key][0])
+    assert flag == (1 if pads else 2)
+    return {key: flag}
+
+
+def thinker_ack_client_payload(*, remaining: int) -> dict[str, object]:
+    """Build a real Thinker ACK payload and split it the way MRv2 does."""
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    session.update(
+        nvc_tool_ack_queues={"call": [101] * remaining},
+        nvc_tool_ack_order=["call"],
+    )
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    assert int(envelope.multimodal_outputs["nvc_function_token"]) == 12
+    if remaining > 1:
+        assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+    else:
+        assert "nvc_ack_continuation" not in envelope.multimodal_outputs
+
+    return _single_frame_client_payload(envelope.multimodal_outputs)
+
+
+def _single_frame_client_payload(outputs: dict) -> dict[str, object]:
+    _, clients = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+        outputs,
+        query_start_loc_np=np.array([0, 1]),
+        num_scheduled_tokens=np.array([1]),
+        num_reqs=1,
+        total_tokens=1,
+        req_ids=["one"],
+        engine_output_type="latent",
+        client_output_keys=_client_multimodal_output_keys(Thinker),
+    )
+    assert clients and clients[0] is not None
+    return clients[0]
+
+
+def thinker_ack_client_payload_from_runtime(runtime_config: dict[str, object], *, forced: bool) -> dict[str, object]:
+    """Build a real Thinker ACK payload from the session's runtime config."""
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    Thinker._sync_tool_ack(session, runtime_config)
+    if forced:
+        Thinker._sync_forced_function_response(session, runtime_config)
+
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    envelope = thinker.make_omni_output(
+        hidden,
+        model_intermediate_buffer=[{"request_id": "one"}],
+        request_token_spans=[(0, 1)],
+    )
+    if forced:
+        assert int(envelope.multimodal_outputs["nvc_function_fast_path"][0]) == 2
+        assert "nvc_ack_continuation" not in envelope.multimodal_outputs
+    else:
+        assert "nvc_function_fast_path" not in envelope.multimodal_outputs
+        assert int(envelope.multimodal_outputs["nvc_ack_continuation"][0]) == 1
+
+    return _single_frame_client_payload(envelope.multimodal_outputs)
 
 
 def submitted_payloads(h: Harness) -> list[dict]:
@@ -1226,6 +1392,253 @@ async def test_audio_decoded_alongside_a_fast_step_is_not_delivered(harness):
     assert "response.output_audio.delta" in types(events)
 
 
+def record_ack_deadlines(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    return paced
+
+
+@pytest.mark.asyncio
+async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        await open_speaking_response(h)
+        call_id = await prepare(h)
+        before = len(h.port.submissions)
+
+        client_payload = thinker_ack_client_payload(remaining=2)
+        assert "nvc_ack_continuation" in client_payload
+        events = await deliver(h, token_id=0, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        client_payload = thinker_ack_client_payload(remaining=2)
+        events = await deliver(h, token_id=101, **client_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+        assert h.runner.run.ack_path_active is True
+
+        result = await answer(h, call_id)
+        assert error_codes(result) == []
+        assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+        client_payload = thinker_ack_client_payload(remaining=1)
+        assert "nvc_ack_continuation" not in client_payload
+        events = await deliver(h, token_id=12, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is False
+
+
+@pytest.mark.asyncio
+async def test_publication_bootstraps_ack_playback_without_prior_speech(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        before = len(h.port.submissions)
+
+        call_id, _ = await expose_function_call(h)
+        await h.settle()
+
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        runtime = dict(h.session.runtime_config)
+        client_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        events = await deliver(h, token_id=101, **client_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+
+        result = await answer(h, call_id)
+        assert error_codes(result) == []
+        assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_publication_bootstraps_one_ack_frame_for_calls_in_one_toolcall(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    tools = [
+        {"type": "function", "name": "lookup_a", "ack_messages": ["One moment."]},
+        {"type": "function", "name": "lookup_b", "ack_messages": ["One second."]},
+    ]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        before = len(h.port.submissions)
+        real_decode = h.tokenizer.decode
+
+        def two_calls(ids, **kwargs):
+            if list(ids) == [7]:
+                return json.dumps(
+                    [
+                        {"name": "lookup_a", "arguments": {"x": 1}},
+                        {"name": "lookup_b", "arguments": {"x": 2}},
+                    ]
+                )
+            return real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = two_calls
+        call_a, events = await expose_function_call(h)
+        await h.settle()
+
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_ids = [event.call_id for event in done_calls]
+        assert call_a in call_ids and len(call_ids) == 2
+        call_b = call_ids[1]
+        assert call_a != call_b
+        origins = [h.runner.tool_calls.record(call_id).origin for call_id in call_ids]
+        assert [(origin.name, origin.arguments) for origin in origins] == [
+            ("lookup_a", '{"x":1}'),
+            ("lookup_b", '{"x":2}'),
+        ]
+        assert set(h.session.runtime_config["nvc_outstanding_tool_calls"]) == {call_a, call_b}
+        assert len(h.session.runtime_config["nvc_tool_ack_batches"]) == 2
+
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        payload = submitted_payloads(h)[-1]
+        assert payload.get("fast_path") is not True
+        assert not any(decode_pcm_f32le(payload))
+
+        runtime = dict(h.session.runtime_config)
+        client_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **client_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+
+        h.tokenizer.decode = real_decode
+
+        def first_ack(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = first_ack
+        events = await deliver(h, token_id=101, **client_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+
+        result_a = await answer(h, call_a)
+        result_b = await answer(h, call_b)
+        assert error_codes(result_a) == []
+        assert error_codes(result_b) == []
+
+
+@pytest.mark.asyncio
+async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    monkeypatch.setattr(plugin_module, "_ACK_PATH_MAX_STEPS", 2)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        await open_speaking_response(h)
+        call_a = await prepare(h)
+
+        updated = h.runner.plugin.note_published_function_call(
+            h.session.runtime_config,
+            call_id="call_b",
+            history_len=len(h.session.history),
+            name="lookup",
+        )
+        assert updated is not None
+        h.session.replace_runtime_config(updated)
+        assert set(h.session.runtime_config["nvc_outstanding_tool_calls"]) == {call_a, "call_b"}
+
+        result = await answer(h, call_a)
+        assert error_codes(result) == []
+        runtime = dict(h.session.runtime_config)
+        assert "call_b" in runtime["nvc_outstanding_tool_calls"]
+        assert runtime["nvc_tool_ack_batches"]
+
+        forced_payload = thinker_ack_client_payload_from_runtime(runtime, forced=True)
+        assert "nvc_ack_continuation" not in forced_payload
+        for _ in range(3):
+            events = await deliver(h, token_id=12, **forced_payload)
+            assert error_codes(events) == []
+            assert h.runner.run.fast_path_active is True
+            assert h.runner.run.ack_path_active is False
+        assert h.runner.plugin.data_plane._requests[h.stage0_request_id()].ack_path_steps == 0
+
+        runtime = dict(h.session.runtime_config)
+        ack_payload = thinker_ack_client_payload_from_runtime(runtime, forced=False)
+        before = len(h.port.submissions)
+        events = await deliver(h, token_id=0, **ack_payload)
+        assert error_codes(events) == []
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+
+        real_decode = h.tokenizer.decode
+
+        def decode(ids, **kwargs):
+            return "One moment." if list(ids) == [101] else real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode
+        events = await deliver(h, token_id=101, **ack_payload)
+        assert error_codes(events) == []
+        text = "".join(
+            str(value)
+            for event in events
+            for value in (getattr(event, "delta", None), getattr(event, "text", None))
+            if isinstance(value, str)
+        )
+        assert "One moment." in text
+        assert paced
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra_body", [{"silence_continuation": False}, {"clock": "input"}])
 async def test_disallowed_fast_continuation_keeps_real_client_frames(monkeypatch, extra_body):
@@ -1284,39 +1697,76 @@ async def test_refused_fast_append_keeps_client_paced_decoding(harness, monkeypa
     assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
 
 
+_ACK_UPDATES = [
+    None,  # disable, then re-enable
+    {"silence_continuation_max_lead_units": 3},
+    {"silence_continuation": True},
+    {"silence_continuation": True, "silence_continuation_max_lead_units": 3},
+]
+
+
+async def _update_continuation(h, update):
+    if update is None:
+        for enabled in (False, True):
+            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+    else:
+        await h.run(commands.UpdateSession(patch={"extra_body": update}))
+
+
 @pytest.mark.asyncio
-async def test_queued_fast_append_is_invalidated_even_if_continuation_is_reenabled(harness, monkeypatch):
+@pytest.mark.parametrize(("paced_ack", "update"), [(False, None), *((True, patch) for patch in _ACK_UPDATES)])
+async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch, paced_ack, update):
     h = harness
     await h.run(append_audio(samples=1280))
     entered, release = asyncio.Event(), asyncio.Event()
     start_append = h.runner._start_append
 
-    async def pause_fast_append(payload, **kwargs):
-        if payload.get("fast_path"):
+    async def pause_append(payload, **kwargs):
+        if paced_ack or payload.get("fast_path"):
             entered.set()
             await release.wait()
         return await start_append(payload, **kwargs)
 
-    monkeypatch.setattr(h.runner, "_start_append", pause_fast_append)
+    monkeypatch.setattr(h.runner, "_start_append", pause_append)
     # Hold the synthetic append after planning but before its wire-order task
     # starts, so both real session updates can run through the owner mailbox.
-    delivery = asyncio.create_task(deliver_decoded_frame(h, fast_path=True))
+    delivery = asyncio.create_task(
+        deliver(h, **last_result_payload(1)) if paced_ack else deliver_decoded_frame(h, fast_path=True)
+    )
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
-        for enabled in (False, True):
-            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+        await _update_continuation(h, update)
         release.set()
         await delivery
         await h.settle()
-        assert len(h.port.submissions) == 1
+        assert len(h.port.submissions) == 1 + int(update is not None)
         client_frame = append_audio(samples=1280, value=0.25)
         await h.run(client_frame)
-        assert len(h.port.submissions) == 2
+        assert len(h.port.submissions) == 2 + int(update is not None)
         assert submitted_payloads(h)[-1].get("fast_path") is not True
         assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
     finally:
         release.set()
         await asyncio.gather(delivery, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update", _ACK_UPDATES)
+async def test_deferred_ack_rechecks_revision_on_playback_resume(harness, monkeypatch, update):
+    h = harness
+    await h.run(append_audio(samples=1280))
+    blocked = True
+    monkeypatch.setattr(h.runner.model, "silence_continuation_playback_backpressured", lambda: blocked)
+    await deliver(h, **last_result_payload(1))
+    assert len(h.port.submissions) == 1
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.ack_revision is not None
+    await _update_continuation(h, update)
+    blocked = False
+    await h.runner._rearm_deferred_silence()
+    await h.settle()
+    assert len(h.port.submissions) == (1 if update is None else 2)
+    assert h.runner._deferred_silence is None
 
 
 @pytest.mark.asyncio
@@ -1350,3 +1800,76 @@ async def test_delayed_fast_audio_preserves_response_completion_and_prior_speech
         state = h.runner.plugin.data_plane._requests[h.stage0_request_id()]
         assert state.audio_frames == state.text_frames
         assert state.pending_speech_end_frames == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_second_span_keeps_one_ack_continuation(monkeypatch, rejected):
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", lambda **kw: (0.0, 0.0))
+    tools = [{"type": "function", "name": name, "ack_messages": ["One moment."]} for name in ("first", "second")]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        decode = h.tokenizer.decode
+        names = iter(("first", None if rejected else "second"))
+
+        def decode_call(ids, **kwargs):
+            if list(ids) == [7]:
+                name = next(names)
+                return "not-json" if name is None else json.dumps([{"name": name, "arguments": {}}])
+            return decode(ids, **kwargs)
+
+        h.tokenizer.decode = decode_call
+        await expose_function_call(h)
+        for token in (20, 7):
+            await deliver(h, nvc_function_token=[token], nvc_function_fast_path=[1])
+        before = len(h.port.submissions)
+        events = await deliver(h, nvc_function_token=[21], nvc_ack_continuation=[1])
+        assert error_codes(events) == (["nemotron_function_call_parse_error"] if rejected else [])
+        assert len(h.session.runtime_config["nvc_outstanding_tool_calls"]) == (1 if rejected else 2)
+        assert len(h.port.submissions) == before + 1
+        assert not submitted_payloads(h)[-1].get("fast_path")
+
+
+@pytest.mark.asyncio
+async def test_abandoning_one_call_preserves_paced_ack_for_the_other(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_timed_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        real_decode = h.tokenizer.decode
+
+        def two_calls(ids, **kwargs):
+            if list(ids) == [7]:
+                return json.dumps(
+                    [
+                        {"name": "lookup", "arguments": {"x": 1}},
+                        {"name": "lookup", "arguments": {"x": 2}},
+                    ]
+                )
+            return real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = two_calls
+        call_a, events = await expose_function_call(h)
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_b = done_calls[1].call_id
+        assert call_a != call_b
+        assert h.runner.run.ack_path_active is True
+
+        h.clock.advance(TIMEOUT_S)
+        h.scheduler.timers[0][2]()
+        expired = await h.settle()
+        assert error_codes(expired) == ["tool_result_timeout"]
+        assert h.runner.tool_calls.record(call_a).state is ToolCallState.TIMED_OUT
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
+        assert h.runner.run.ack_path_active is True
+
+        before = len(h.port.submissions)
+        await h.runner.model._continue_ack_path(
+            request_id=h.stage0_request_id(),
+            expected_epoch=h.session.epoch,
+            model_turn_id=h.session.turn_id,
+        )
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+        assert paced

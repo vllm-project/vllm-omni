@@ -451,8 +451,10 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
-        del config
+        del config, pending_call_ids
         pending = current.get(SAGE_PENDING_TOOL_RESULTS_KEY)
         if not isinstance(pending, list) or not pending:
             return None

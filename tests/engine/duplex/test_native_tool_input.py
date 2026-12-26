@@ -515,7 +515,9 @@ async def test_abandonment_is_applied_before_microphone_can_resume(monkeypatch, 
 
         def recover(config, current, abandonment, *, history_len=None):
             applied.append(abandonment)
-            return h.runner.plugin._queue_function_response(current, "Tool unavailable") if replacement else None
+            return (
+                h.runner.plugin._queue_function_response(current, "Tool unavailable", call_id) if replacement else None
+            )
 
         monkeypatch.setattr(h.runner.plugin, "runtime_config_for_abandoned_tool_call", recover)
         h.runner.tool_input.inflight = False
