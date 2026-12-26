@@ -210,6 +210,38 @@ def test_pipeline_loads_native_adapter_without_distilled_schedule(
     assert pipeline._native_lora_specs == {}
 
 
+@pytest.mark.parametrize("manifest", [b"{not json", b"\xff\xfe", b'{"model": "other"}'])
+def test_pipeline_loads_a_native_adapter_next_to_an_unrelated_manifest(tmp_path, transformer, manifest):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.pika import read_startup_pika_spec
+    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+
+    save_file(
+        {
+            "blocks.0.attn.out_proj.lora_A.weight": torch.ones(32, 4),
+            "blocks.0.attn.out_proj.lora_B.weight": torch.ones(4, 32),
+        },
+        tmp_path / "adapter.safetensors",
+    )
+    (tmp_path / "manifest.json").write_bytes(manifest)
+    assert read_startup_pika_spec(str(tmp_path)) is None
+    config = OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline", lora_path=str(tmp_path), step_execution=True)
+    assert get_diffusion_pre_process_func(config) is None
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.partition = "ref2va"
+    pipeline.od_config = SimpleNamespace(enable_distributed_layerwise_offload=False)
+    pipeline.transformer = transformer
+    pipeline._turbo_lora_specs = {}
+    pipeline._native_lora_specs = {}
+    model, _ = pipeline._load_diffusion_lora_adapter(
+        lora_request=LoRARequest("native_adapter", 42, str(tmp_path)), lora_path=tmp_path, dtype=torch.float32
+    )
+    assert model.rank == 32
+    assert pipeline._turbo_lora_specs == {} and pipeline._native_lora_specs == {}
+
+
 @pytest.mark.parametrize("as_directory", [False, True])
 def test_pipeline_pins_a_pika_turbo_adapter_by_its_filename(tmp_path, transformer, as_directory):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline

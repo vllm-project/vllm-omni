@@ -275,6 +275,16 @@ def test_prepare_reference_videos_splits_workers_and_matches_transcode(sources, 
     assert _ffmpeg_children() == []
 
 
+def test_tiered_reference_videos_decode_at_the_source_size(sources, tmp_path):
+    tier = (480, 832 * 480)
+    prepared = reference_video.prepare_reference_videos(
+        [sources["s30_audio"]], target_frame_count=FRAMES, workdir=str(tmp_path), frame_workers=2, tier=tier
+    )
+    item = prepared[0]
+    assert item["resize"] == (item["width"], item["height"]) == reference_video._reference_video_shape(384, 256, tier)
+    assert tuple(item.pop("frames").result().shape[1:]) == (256, 384, 3)
+
+
 def test_prepare_reference_videos_validates_every_video_before_decoding(monkeypatch, tmp_path, frame_jobs):
     durations = {"a.mp4": 10.0, "b.mp4": 5.02}
     monkeypatch.setattr(reference_video, "_probe_video", lambda path: {**META, "duration": durations[path]})
