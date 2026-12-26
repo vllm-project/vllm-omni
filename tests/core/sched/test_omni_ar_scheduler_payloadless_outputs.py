@@ -79,9 +79,8 @@ def _step(
     return list(outputs[request.client_index].outputs) if request.client_index in outputs else []
 
 
-@pytest.mark.parametrize("fast_decode", [False, True])
-@pytest.mark.parametrize("collect_stats", [False, True])
-def test_async_middle_stage_preserves_step_metrics(mocker, audio_scheduler, fast_decode, collect_stats) -> None:
+@pytest.fixture
+def middle_stage(audio_scheduler):
     request, sched = audio_scheduler
     config = sched.vllm_config.model_config
     config.async_chunk = True
@@ -89,6 +88,28 @@ def test_async_middle_stage_preserves_step_metrics(mocker, audio_scheduler, fast
     config.stage_connector_config = {"extra": {"role": "receiver"}}
     config.custom_process_next_stage_input_func = "pipeline.send_chunk"
     sched._hold_payloadless_outputs = _holds_payloadless_outputs(config)
+    return request, sched
+
+
+@pytest.mark.parametrize("fast_decode", [False, True])
+def test_async_middle_stage_preserves_client_payload(mocker, middle_stage, fast_decode) -> None:
+    request, sched = middle_stage
+    sched.collect_stats = False
+    step = partial(_step, mocker, sched, request, fast_decode=fast_decode)
+    hidden = torch.arange(12).reshape(3, 4)
+    (first,) = step(1, {"teacher_hidden_states": hidden})
+    assert first.multimodal_output["teacher_hidden_states"] is hidden
+    assert first.prefill_stats is not None
+    assert step(2, {}) == []
+    (last,) = step(3, None, stop=True)
+    assert last.finish_reason is FinishReason.STOP
+    assert last.num_generation_tokens == 3
+
+
+@pytest.mark.parametrize("fast_decode", [False, True])
+@pytest.mark.parametrize("collect_stats", [False, True])
+def test_async_middle_stage_preserves_step_metrics(mocker, middle_stage, fast_decode, collect_stats) -> None:
+    request, sched = middle_stage
     sched.collect_stats = collect_stats
     stats = IterationStats()
     request_stats = RequestStateStats(arrival_time=100.0)

@@ -331,8 +331,11 @@ def test_invalid_sampling_finishes_only_the_affected_scheduler_request(failure, 
         np.testing.assert_array_equal(output_by_id["good"].new_logprobs.logprob_token_ids[:, 0], [8])
 
 
+@pytest.mark.parametrize(("role", "stage_id"), [("receiver", 1), ("sender", 0), (None, 1)])
 @pytest.mark.parametrize("kind", ["prompt", "fixed", "sampled"])
-def test_async_middle_stage_emits_only_rows_with_logprobs_when_stats_disabled(kind: str) -> None:
+def test_async_producer_emits_only_rows_with_logprobs_when_stats_disabled(
+    kind: str, role: str | None, stage_id: int
+) -> None:
     scored, plain = _Request("scored"), _Request("plain")
     scored.sampling_params.num_logprobs = 1 if kind == "sampled" else None
     plain.sampling_params.num_logprobs = None
@@ -340,7 +343,8 @@ def test_async_middle_stage_emits_only_rows_with_logprobs_when_stats_disabled(ki
     config = scheduler.vllm_config.model_config
     config.async_chunk = True
     config.final_output = False
-    config.stage_connector_config = {"extra": {"role": "receiver"}}
+    config.stage_id = stage_id
+    config.stage_connector_config = {"extra": {"role": role}} if role else {}
     config.custom_process_next_stage_input_func = "pipeline.send_chunk"
     _bind_request_lifecycle(scheduler, update_request=lambda req, tokens: (tokens, False))
     scheduler_output = SimpleNamespace(
