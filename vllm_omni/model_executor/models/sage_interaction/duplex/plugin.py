@@ -14,11 +14,13 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
     DuplexOutputAction,
+    DuplexOutputContext,
     DuplexOutputDecision,
     ToolCallAbandonReason,
 )
 from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
 from vllm_omni.engine.duplex.plugin import (
+    DuplexUnitDecision,
     EncodeAudio,
 )
 from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
@@ -602,6 +604,24 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
             segment_output_metadata=segment_output_metadata,
             output=output,
             streaming_context=streaming_context,
+        )
+
+    def unit_decision(
+        self,
+        *,
+        stage_id: int,
+        decision: DuplexOutputDecision | None,
+        output: object = None,
+        context: DuplexOutputContext | None = None,
+        runtime_config: Mapping[str, object] | None = None,
+    ) -> DuplexUnitDecision | None:
+        """Label a unit that made a delegate call ``"delegate"``; one with a blank query stays a listen."""
+        if decision is not None:
+            metadata = decision.metadata
+            if metadata.get("duplex_native_decision") == "delegate" and metadata.get("model_listen") is not True:
+                return DuplexUnitDecision(label="delegate", ends_unit=True)
+        return super().unit_decision(
+            stage_id=stage_id, decision=decision, output=output, context=context, runtime_config=runtime_config
         )
 
     def _decode_delegate_tokens(self, token_ids: list[int], *, completion: object | None) -> str:
