@@ -7381,6 +7381,54 @@ class TestTTSAsyncOffloading:
         decoded = np.frombuffer(b"".join(chunks), dtype=np.int16)
         assert np.all(np.diff(decoded.astype(np.int32)) >= 0)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("middle_len", "empty_sr"),
+        [
+            pytest.param(0, True, id="empty-chunk"),
+            pytest.param(2, False, id="shorter-nonempty-snapshot"),
+        ],
+    )
+    async def test_cumulative_audio_preserves_emitted_samples_on_sparse_or_short_chunk(
+        self,
+        qwen3_tts_server,
+        middle_len,
+        empty_sr,
+    ):
+        audio = torch.linspace(-0.8, 0.8, 8, dtype=torch.float32)
+
+        async def cumulative_generator():
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={"audio": audio[:4], "sr": 24000},
+            )
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={
+                    "audio": audio[:middle_len],
+                    "sr": torch.empty(0, dtype=torch.int64) if empty_sr else 24000,
+                },
+            )
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={"audio": audio[:8], "sr": 24000},
+            )
+
+        chunks = [
+            chunk
+            async for chunk in qwen3_tts_server._generate_pcm_chunks(
+                cumulative_generator(), "req-cumulative-sparse", cumulative_audio=True
+            )
+        ]
+        assert len(chunks) == 2
+        pcm = b"".join(chunks)
+        assert len(pcm) == 8 * 2
+        decoded = np.frombuffer(pcm, dtype=np.int16)
+        assert np.all(np.diff(decoded.astype(np.int32)) > 0)
+
     def test_prepare_speech_generation_treats_sse_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
         """stream_format=sse should request delta-style multimodal outputs."""
         qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
