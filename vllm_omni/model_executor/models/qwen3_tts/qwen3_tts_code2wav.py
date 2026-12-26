@@ -23,6 +23,7 @@ from vllm_omni.data_entry_keys import FIRST_AUDIO_REQUIRED_KEY
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
 from vllm_omni.outputs import StagePostWarmupMemoryStats
+from vllm_omni.platforms import current_omni_platform
 
 from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
@@ -905,13 +906,10 @@ class Qwen3TTSCode2Wav(nn.Module):
             self._async_chunk
             and device.type == "cuda"
             and getattr(self.vllm_config.model_config, "enforce_eager", False)
+            and current_omni_platform.is_rocm()
         ):
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_rocm():
-                # ROCm disables decoder graphs. Its eager path still needs the
-                # same startup shape initialization to avoid first-request stalls.
-                self._warmup_eager_decoder(device)
+            # ROCm disables decoder graphs. Warm up eager shapes to avoid first-request stalls.
+            self._warmup_eager_decoder(device)
         if (
             not decode_streaming
             and self.decoder_cudagraph_modes
@@ -1095,7 +1093,13 @@ class Qwen3TTSCode2Wav(nn.Module):
             return sorted(pairs)
 
         if isinstance(extra_cfg, dict):
-            decode_streaming = _get_bool_config("decode_streaming", False)
+            streaming_available = self._async_chunk and device.type == "cuda" and current_omni_platform.is_cuda()
+            if extra_cfg.get("decode_streaming") == "auto":
+                decode_streaming = streaming_available
+            else:
+                decode_streaming = _get_bool_config("decode_streaming", False)
+                if decode_streaming and not streaming_available:
+                    raise ValueError("Qwen3-TTS decode_streaming requires async_chunk and a CUDA Code2Wav stage")
             codec_chunk_frames = int(extra_cfg.get("codec_chunk_frames") or 0)
             codec_left_context_frames = int(extra_cfg.get("codec_left_context_frames") or 0)
             initial_codec_chunk_frames = int(extra_cfg.get("initial_codec_chunk_frames") or 1)
@@ -1138,13 +1142,6 @@ class Qwen3TTSCode2Wav(nn.Module):
             decode_enable_tf32 = False
             decode_cudnn_benchmark = False
             decode_time_major_conv = False
-
-        if decode_streaming:
-            from vllm_omni.platforms import current_omni_platform
-
-            if not self._async_chunk or device.type != "cuda" or not current_omni_platform.is_cuda():
-                raise ValueError("Qwen3-TTS decode_streaming requires async_chunk and a CUDA Code2Wav stage")
-            # The streaming backend supplies graphs for both xvec and ICL.
 
         if decode_enable_tf32 and device.type == "cuda":
             # PyTorch exposes TF32 controls as process-wide CUDA backend

@@ -9,12 +9,15 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.data_entry_keys import to_dict
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import PRECOMPUTED_TEXT_IDS_KEY
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import (
     Qwen3TTSCode2Wav,
 )
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_async_chunk
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -758,9 +761,43 @@ def test_eager_warmup_preserves_uncapped_batching_startup():
     assert model.decoder.batched_decode_calls == []
 
 
+@pytest.mark.parametrize(
+    ("async_chunk", "override", "streaming"),
+    [(True, None, True), (False, None, False), (True, False, False)],
+)
+def test_cuda_default_decoder_follows_async_chunk(
+    monkeypatch: pytest.MonkeyPatch, async_chunk: bool, override: bool | None, streaming: bool
+) -> None:
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_tts.yaml")), platform="cuda")
+    connector = deploy.connectors["connector_of_shared_memory"]
+    if override is not None:
+        connector["extra"]["decode_streaming"] = override
+    model = _make_model(
+        async_chunk=async_chunk,
+        device=torch.device("cuda"),
+        stage_connector_config=connector,
+    )
+    model.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=4)
+    with patch("vllm_omni.model_executor.models.qwen3_tts.streaming_code2wav.StreamingCode2Wav") as codec:
+        _load_weights_noop(model)
+        model.capture_auxiliary_graphs()
+    assert codec.called is streaming
+
+
+def test_explicit_streaming_requires_async_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    model = _make_model(
+        async_chunk=False,
+        device=torch.device("cuda"),
+        stage_connector_config={"extra": {"decode_streaming": True}},
+    )
+    with pytest.raises(ValueError, match="decode_streaming requires async_chunk"):
+        _load_weights_noop(model)
+
+
 def test_streaming_codec_is_built_by_the_warmup_hook(monkeypatch):
     from vllm_omni.model_executor.models.qwen3_tts import streaming_code2wav
-    from vllm_omni.platforms import current_omni_platform
 
     built = []
     monkeypatch.setattr(streaming_code2wav, "StreamingCode2Wav", lambda decoder, **kwargs: built.append(kwargs))

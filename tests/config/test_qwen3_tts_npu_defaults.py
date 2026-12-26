@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Resolve NPU optimization defaults and preserve explicit option precedence."""
+"""Resolve Qwen3-TTS platform defaults and preserve explicit option precedence."""
 
 from types import SimpleNamespace
 
@@ -26,7 +26,7 @@ PREDICTOR_OPTIONS = tuple(PREDICTOR_DEFAULTS)
 
 
 @pytest.mark.parametrize("platform", ["npu", "cuda", "rocm", "xpu", "musa"])
-def test_resolved_optimization_defaults_are_npu_only(monkeypatch, platform):
+def test_resolved_optimization_defaults_by_platform(monkeypatch, platform):
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
     deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_tts.yaml")), platform=platform)
     if platform == "npu":
@@ -54,6 +54,8 @@ def test_resolved_optimization_defaults_are_npu_only(monkeypatch, platform):
 
     connector_extra = connector.get("extra", {})
     if platform != "cuda":
+        assert not deploy.cuda_mps
+        assert connector_extra["decode_streaming"] is False
         assert set(PREDICTOR_OPTIONS).isdisjoint(connector_extra)
     assert "npu_incremental_codec" not in connector_extra
     for stage in deploy.stages:
@@ -117,7 +119,7 @@ def test_qwen3_tts_cuda_two_stage_defaults():
     deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_tts.yaml")), platform="cuda")
     assert deploy.cuda_mps is True
     connector_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert connector_extra["decode_streaming"] is True
+    assert connector_extra["decode_streaming"] == "auto"
     assert connector_extra["ref_code_context_frames"] == 16
     assert connector_extra["codec_chunk_frames"] == 25
     assert connector_extra["codec_chunk_ramp"] == [1, 1, 2, 4, 8, 16, 25]
