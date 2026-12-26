@@ -7,11 +7,16 @@ import math
 
 import torch
 
+from vllm_omni.platforms import current_omni_platform
+
 
 # SeaCache paper: "Spectral-Evolution-Aware Cache for Accelerating Diffusion Models"
 # https://arxiv.org/abs/2602.18993
 def apply_sea_filter(hidden_states: torch.Tensor, sigma: float, power_exp: float = 3.0) -> torch.Tensor:
     """Apply the separable SEA Wiener filter over ``(T, H, W)``."""
+    if current_omni_platform.is_xpu():
+        # torch.fft runs on the CPU on XPU (device-to-host copy, host FFT, copy back).
+        return _apply_sea_filter_matmul(hidden_states, sigma, power_exp)
     original_dtype = hidden_states.dtype
     hidden_states = hidden_states.contiguous().float()
     dimensions = (0, 1, 2)
@@ -37,6 +42,36 @@ def apply_sea_filter(hidden_states: torch.Tensor, sigma: float, power_exp: float
     assert gain is not None
     gain = gain / gain.mean()
     return torch.fft.ifftn(spectrum * gain, dim=dimensions).real.to(original_dtype)
+
+
+def _axis_filter_matrix(n: int, sigma: float, power_exp: float, device: torch.device) -> torch.Tensor:
+    """The 1-D SEA gain along one axis as a real ``n x n`` matrix.
+
+    The gain is real and symmetric in frequency, so filtering one axis is a
+    multiplication with a real circulant matrix.
+    """
+    frequencies = torch.fft.fftfreq(n, device=device, dtype=torch.float32)
+    clean_power = 1.0 / (frequencies.abs().pow(power_exp) + 1e-16)
+    signal_scale, noise_scale = 1.0 - sigma, sigma
+    gain = signal_scale * clean_power / (signal_scale**2 * clean_power + noise_scale**2 + 1e-16)
+    gain = gain / gain.mean()
+    k = torch.arange(n, device=device, dtype=torch.float32)
+    # Inverse DFT of the gain: row[m] = 1/n * sum_k gain[k] * cos(2 pi k m / n).
+    row = (gain[None, :] * torch.cos(2.0 * math.pi * torch.outer(k, k) / n)).sum(dim=1) / n
+    return row[(k[:, None] - k[None, :]).remainder(n).long()]
+
+
+def _apply_sea_filter_matmul(hidden_states: torch.Tensor, sigma: float, power_exp: float) -> torch.Tensor:
+    """The SEA filter as one small real matmul per axis, without torch.fft."""
+    original_dtype = hidden_states.dtype
+    hidden_states = hidden_states.float()
+    sigma = max(1e-6, min(1.0 - 1e-6, float(sigma)))
+    t, h, w = hidden_states.shape[:3]
+    device = hidden_states.device
+    out = torch.einsum("ta,ahwc->thwc", _axis_filter_matrix(t, sigma, power_exp, device), hidden_states)
+    out = torch.einsum("hb,tbwc->thwc", _axis_filter_matrix(h, sigma, power_exp, device), out)
+    out = torch.einsum("wd,thdc->thwc", _axis_filter_matrix(w, sigma, power_exp, device), out)
+    return out.to(original_dtype)
 
 
 def relative_l1_distance(current: torch.Tensor, previous: torch.Tensor, eps: float = 1e-16) -> float:
