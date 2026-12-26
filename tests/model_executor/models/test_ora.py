@@ -129,6 +129,14 @@ def test_decoder_bounds_motion_and_gripper():
         decoder(torch.tensor([[0, 0, 0, 0, 4096]]))
 
 
+def test_decoder_rejects_malformed_token_ids():
+    decoder = OraActionDecoder(**DECODER_KWARGS).eval()
+    with pytest.raises(ValueError, match="shape"):
+        decoder(torch.tensor([[7], [9]]))
+    with pytest.raises(ValueError, match="integers"):
+        decoder(torch.tensor([[0.0, 1.5, 2.0, 3.0, 4.0]]))
+
+
 def test_state_text_bins_quantile_range(checkpoint_dir):
     io = OraPolicyIO(checkpoint_dir)
     state = np.full(20, 1.0, dtype=np.float32)

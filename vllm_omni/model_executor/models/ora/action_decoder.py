@@ -131,6 +131,10 @@ class OraActionDecoder(nn.Module):
 
     def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Map ``(batch, num_tokens)`` codebook ids in ``[0, codebook_size)`` to ``(batch, chunk_length, 20)``."""
+        if token_ids.dim() != 2 or token_ids.shape[1] != self.num_tokens:
+            raise ValueError(f"action token ids must have shape (batch, {self.num_tokens}), got {token_ids.shape}")
+        if token_ids.is_floating_point() or token_ids.is_complex() or token_ids.dtype == torch.bool:
+            raise ValueError(f"action token ids must be integers, got {token_ids.dtype}")
         if bool(((token_ids < 0) | (token_ids >= self.codebook_size)).any()):
             raise ValueError(f"action token ids must lie in [0, {self.codebook_size})")
         prediction = self.decoder(self.quantizer(token_ids))
