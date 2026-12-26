@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 import queue
@@ -17,7 +17,7 @@ import zmq
 
 from ..utils.logging import get_connector_logger
 from ..utils.memory_pool import BufferAllocator, ManagedBuffer
-from ..utils.serialization import OmniSerializer
+from ..utils.serialization import OmniSerde, OmniSerializer
 from .base import OmniConnectorBase
 
 logger = get_connector_logger(__name__)
@@ -120,6 +120,8 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         self._put_lock = threading.Lock()
         self._req_local = threading.local()
         self._worker_local = threading.local()
+        self._serde = OmniSerde()
+        self._encode_buffer = bytearray()
         self._last_ttl_check: float = _time_mod.monotonic()
         self._sender_endpoints: dict[int, tuple[str, int]] = {}
         self._in_flight_buffers: set[str] = set()
@@ -398,10 +400,12 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         # races in the alloc -> copy -> store-metadata flow at the Mooncake
         # C++ engine level.
         with self._put_lock:
+            if self._closed:
+                raise RuntimeError("Cannot put data: MooncakeTransferEngineConnector is closed")
             return self._put_impl(put_key, data)
 
     def _put_impl(self, put_key: str, data: Any) -> tuple[bool, int, dict[str, Any] | None]:
-        """Internal put implementation, called under _put_lock."""
+        """Copy into the pool under _put_lock, which also protects the encode buffer."""
         try:
             src_addr = 0
             size = 0
@@ -413,7 +417,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             # would leave a zombie entry in _local_buffers that the receiver
             # side can never consume (get() returns None for data_size==0).
             if isinstance(data, bytes) and len(data) == 0:
-                logger.warning(f"Rejecting put for {put_key}: empty bytes payload")
+                logger.warning(f"Rejecting put for {put_key}: empty byte payload")
                 return False, 0, None
             if isinstance(data, torch.Tensor) and data.nbytes == 0:
                 logger.warning(f"Rejecting put for {put_key}: zero-size tensor")
@@ -423,7 +427,20 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             # This avoids the previous recursive put() pattern and keeps
             # _local_buffers writes atomic (single write, no override needed).
             if not isinstance(data, (ManagedBuffer, torch.Tensor, bytes)):
-                data = OmniSerializer.serialize(data)
+                try:
+                    size = self._serde.serialize_into(data, self._encode_buffer)
+                except Exception:
+                    # The encoder can grow the buffer before rejecting a later field.
+                    self._encode_buffer = bytearray()
+                    raise
+                pool_size = self.allocator.total_size
+                # Pool allocations round up to the allocator's alignment.
+                usable_pool_size = pool_size - pool_size % self.allocator.alignment
+                if size > usable_pool_size:
+                    self._encode_buffer = bytearray()
+                    logger.error(f"Pool too small to put data size {size}")
+                    return False, 0, None
+                data = memoryview(self._encode_buffer)[:size]
                 is_fast_path = False  # Receiver must deserialize
 
             if isinstance(data, ManagedBuffer):
@@ -443,7 +460,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
 
             # Use 'if' (not 'elif') so the ManagedBuffer fallback above can
             # convert to Tensor and flow into this branch seamlessly.
-            if isinstance(data, (torch.Tensor, bytes)):
+            if isinstance(data, (torch.Tensor, bytes, memoryview)):
                 # Copy Path
                 # 1. Determine size
                 if isinstance(data, torch.Tensor):
@@ -451,7 +468,6 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                     tensor_data = data
                 else:
                     size = len(data)
-                    # Convert bytes to tensor for copy
                     tensor_data = torch.frombuffer(data, dtype=torch.uint8)
 
                 # 2. Alloc from pool
@@ -579,7 +595,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "source_port": port,
@@ -706,7 +722,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         rdma_ms = (_t3 - _t2) * 1000
         if resp != TRANS_DONE:
             self._metrics["errors"] += 1
-            logger.error(f"RDMA Get failed: received {resp} instead of TRANS_DONE")
+            logger.error("RDMA Get failed: received %r instead of TRANS_DONE", resp)
             recv_buffer.release()
             return None
 
@@ -928,7 +944,11 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         # setting _closed, __del__ → close() would hit AttributeError.
         if getattr(self, "_closed", True):
             return
-        self._closed = True
+        with self._put_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._encode_buffer = bytearray()
 
         logger.info("Closing MooncakeTransferEngineConnector...")
 
@@ -1016,6 +1036,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 logger.warning(f"TTL expired ({self.buffer_ttl_seconds}s): cleaned up stale buffer for {k}")
 
     def _zmq_listener_loop(self):
+        assert self._sender_executor is not None
         socket = self.zmq_ctx.socket(zmq.ROUTER)
         try:
             socket.bind(f"tcp://{self.host}:{self.zmq_port}")
@@ -1108,7 +1129,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 return
 
             # Normal RDMA transfer request
-            meta = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
+            meta: MooncakeAgentMetadata = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(meta.request_id)
@@ -1153,7 +1174,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload):
         """Handle metadata query request."""
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)
