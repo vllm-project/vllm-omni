@@ -40,6 +40,7 @@ from .system_prompt import get_system_prompt
 
 HUNYUAN_AR_PROMPT_TOKEN_IDS_KEY = "ar_prompt_token_ids"
 HUNYUAN_AR_GENERATED_TOKEN_IDS_KEY = "ar_generated_token_ids"
+HUNYUAN_AR_GENERATED_LOGPROBS_KEY = "ar_generated_logprobs"
 
 # HunyuanImage-3.0-Instruct special token ids from tokenizer.json.
 # Keep offline AR prompt/stop-token behavior independent of runtime
