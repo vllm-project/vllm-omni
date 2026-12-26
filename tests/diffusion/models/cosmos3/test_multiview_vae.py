@@ -1,19 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Owner placement and failures, and the single-rank VAE path against the original serial code."""
+"""Owner placement and failures, the single-rank VAE path against the original serial code, and VAE staging."""
 
 import os
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import ClassVar
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
+from tests.diffusion.offloader.helpers import _SingleBlockModel, patch_offload_runtime
+from vllm_omni.diffusion.distributed.autoencoders import autoencoder_kl_wan
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+from vllm_omni.diffusion.models.cosmos3 import lidar_vae
+from vllm_omni.diffusion.models.cosmos3.lidar_vae import Cosmos3LidarDecoder, Cosmos3LidarEncoder, _LidarComponent
 from vllm_omni.diffusion.models.cosmos3.multiview_vae import stream_media_to_uint8_cthw
 from vllm_omni.diffusion.models.cosmos3.transfer import media_to_uint8_cthw
 from vllm_omni.diffusion.models.cosmos3.vae_owner import OwnerScheduler, VaeTask, _place
+from vllm_omni.diffusion.offloader import layerwise_backend, module_residency
+from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+from vllm_omni.diffusion.offloader.component_utils import validate_on_demand_component
+from vllm_omni.diffusion.offloader.layerwise_backend import LayerWiseOffloadBackend
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
+from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
 from vllm_omni.model_extras.cosmos3_lidar import load_lidar_frames
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -292,3 +306,388 @@ def test_single_rank_decode_matches_original() -> None:
         [camera], num_views=2, num_frames=NUM_FRAMES, height=HEIGHT, width=WIDTH, return_lidar=False
     )
     assert torch.equal(video, expected) and lidar is None
+
+
+class _StagedModule(nn.Module):
+    """A weighted module that records its residency transitions and whether each use found it loaded."""
+
+    def __init__(
+        self,
+        name: str,
+        events: list[str],
+        config: dict | None = None,
+        transform: Callable[[torch.Tensor], torch.Tensor] = torch.Tensor.clone,
+    ) -> None:
+        """Hold one weight and one buffer; ``transform`` is applied to the input first."""
+        super().__init__()
+        self.name = name
+        self.events = events
+        self.config = config
+        self.transform = transform
+        self._stager: PinnedModuleStager | None = None
+        self.weight = nn.Parameter(torch.rand(1) + 0.5, requires_grad=False)
+        self.register_buffer("offset", torch.rand(1))
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """The dtype the pipeline reads from its camera VAE."""
+        return torch.bfloat16
+
+    def load_to_device(self) -> None:
+        """Record the load, then stage as the Cosmos3 VAE modules do."""
+        self.events.append(f"load {self.name}")
+        if self._stager is not None:
+            self._stager.load()
+
+    def offload_to_cpu(self) -> None:
+        """Record the offload, then stage as the Cosmos3 VAE modules do."""
+        self.events.append(f"offload {self.name}")
+        if self._stager is None:
+            self._stager = PinnedModuleStager(self, torch.device("cpu"), pin_memory=False)
+        self._stager.offload()
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        """Record whether the weights are usable, then apply them."""
+        self.events.append(f"run {self.name} loaded={self._stager is None or self._stager.loaded}")
+        return self.transform(value) * self.weight + self.offset
+
+
+@pytest.fixture
+def host_staging(monkeypatch) -> None:
+    """Let ``PinnedModuleStager`` stage between two host copies on a machine without an accelerator."""
+    patch_offload_runtime(monkeypatch, module_residency.current_omni_platform, synchronize=True)
+    patch_offload_runtime(monkeypatch, layerwise_backend.current_omni_platform)
+
+
+class _TinyLidarComponent(_LidarComponent):
+    """The LiDAR component base class around one layer, without a checkpoint."""
+
+    def __init__(self) -> None:
+        """Hold one layer and one buffer."""
+        super().__init__()
+        self.layer = nn.Linear(2, 2)
+        self.register_buffer("latent_mean", torch.rand(1))
+
+
+def _tiny_wan_vae() -> DistributedAutoencoderKLWan:
+    """A randomly initialized camera VAE of the smallest supported size."""
+    return DistributedAutoencoderKLWan(
+        base_dim=8,
+        decoder_base_dim=8,
+        z_dim=4,
+        dim_mult=[1, 1],
+        num_res_blocks=1,
+        temperal_downsample=[False],
+    ).eval()
+
+
+@pytest.mark.parametrize("build", [_tiny_wan_vae, _TinyLidarComponent])
+@pytest.mark.parametrize("pin", [True, False])
+def test_vae_module_staging_round_trip_keeps_weights(host_staging, monkeypatch, build, pin) -> None:
+    """The camera VAE and the LiDAR components stage on the first offload, pinned as set, and reload the same weights."""
+    requested: list[bool] = []
+
+    def host_stager(module: nn.Module, device: torch.device, *, pin_memory: bool) -> PinnedModuleStager:
+        """Record the requested pinning and stage without it."""
+        requested.append(pin_memory)
+        return PinnedModuleStager(module, device, pin_memory=False)
+
+    for owner in (autoencoder_kl_wan, lidar_vae):
+        monkeypatch.setattr(owner, "PinnedModuleStager", host_stager)
+        monkeypatch.setattr(owner, "get_local_device", lambda: torch.device("cpu"))
+    module = build()
+    module.pin_staged_memory = pin
+    expected = {name: value.clone() for name, value in module.state_dict().items()}
+
+    module.load_to_device()
+    assert module._stager is None
+
+    module.offload_to_cpu()
+    stager = module._stager
+    assert stager is not None and not stager.loaded
+    for _ in range(2):
+        module.load_to_device()
+        assert stager.loaded
+        actual = module.state_dict()
+        assert actual.keys() == expected.keys()
+        assert all(torch.equal(actual[name], value) for name, value in expected.items())
+        module.offload_to_cpu()
+        assert module._stager is stager and not stager.loaded
+    assert requested == [pin]
+
+
+def _weighted_pipeline(events: list[str]):
+    """The single-rank pipeline with weighted VAE modules in place of the weightless fakes."""
+    pipeline = _single_rank_pipeline()
+    nn.Module.__init__(pipeline)
+    vae = _StagedModule("vae", events)
+    lidar_encoder = _StagedModule("lidar_encoder", events, _LidarEncoder.config, _LidarEncoder())
+    lidar_decoder = _StagedModule("lidar_decoder", events, _LidarDecoder.config, _LidarDecoder())
+    encode, decode = pipeline._encode_video_tensor, pipeline._decode_latents
+    pipeline._encode_video_tensor = lambda pixels: vae(encode(pixels))
+    pipeline._decode_latents = lambda latents: vae(decode(latents).float()).bfloat16()
+    pipeline.vae, pipeline.lidar_encoder, pipeline.lidar_decoder = vae, lidar_encoder, lidar_decoder
+    return pipeline
+
+
+def _run_request(pipeline, tmp_path) -> list[torch.Tensor]:
+    """Encode two cameras with LiDAR control and condition, then decode two cameras and the LiDAR."""
+    iio = pytest.importorskip("imageio.v3")
+    from safetensors.torch import save_file
+
+    views = [
+        {"camera_key": f"camera_{index}", "control_path": _write_video(iio, tmp_path / f"{index}.mp4", seed=index)}
+        for index in range(2)
+    ]
+    lidar_path = tmp_path / "lidar.safetensors"
+    save_file({"frames": torch.rand(3, 4, 128, 1800, generator=torch.Generator().manual_seed(1))}, str(lidar_path))
+    encoded = pipeline._encode_inputs(
+        views=views,
+        height=HEIGHT,
+        width=WIDTH,
+        num_frames=NUM_FRAMES,
+        frame_rate=30.0,
+        vision_views=[],
+        keep_first=False,
+        require_complete=False,
+        encode_control=True,
+        lidar_request={"control_path": str(lidar_path), "condition_path": str(lidar_path)},
+    )
+    generator = torch.Generator().manual_seed(0)
+    camera = torch.randn(1, 3, 2 * LATENT_FRAMES, 4, 6, generator=generator)
+    lidar_latents = torch.randn(1, 2, 3, 8, 100, generator=generator)
+    decoded = pipeline._decode_outputs(
+        [camera, lidar_latents], num_views=2, num_frames=NUM_FRAMES, height=HEIGHT, width=WIDTH, return_lidar=True
+    )
+    return [encoded[1], encoded[2], encoded[3], *decoded]
+
+
+def test_staged_request_matches_resident_and_loads_each_module_once(host_staging, tmp_path) -> None:
+    """Staged modules give the resident outputs, repeatedly, with one load per module and phase."""
+    torch.manual_seed(0)
+    resident_events: list[str] = []
+    resident = _weighted_pipeline(resident_events)
+    expected = _run_request(resident, tmp_path)
+    assert all(event.startswith("run ") for event in resident_events)
+    assert not any(module._stager for module in (resident.vae, resident.lidar_encoder, resident.lidar_decoder))
+
+    torch.manual_seed(0)
+    events: list[str] = []
+    staged = _weighted_pipeline(events)
+    modules = (staged.vae, staged.lidar_encoder, staged.lidar_decoder)
+    for module in modules:
+        module.offload_to_cpu()
+    del events[:]
+
+    for _ in range(2):
+        actual = _run_request(staged, tmp_path)
+        assert all(torch.equal(left, right) for left, right in zip(actual, expected, strict=True))
+        assert events == [
+            "load vae",
+            "run vae loaded=True",
+            "run vae loaded=True",
+            "load lidar_encoder",
+            "run lidar_encoder loaded=True",
+            "run lidar_encoder loaded=True",
+            "offload vae",
+            "offload lidar_encoder",
+            "load vae",
+            "run vae loaded=True",
+            "run vae loaded=True",
+            "load lidar_decoder",
+            "run lidar_decoder loaded=True",
+            "offload vae",
+            "offload lidar_decoder",
+        ]
+        assert not any(module._stager.loaded for module in modules)
+        del events[:]
+
+
+def test_failed_task_releases_the_staged_module(host_staging, monkeypatch) -> None:
+    """A task failure still offloads the module its task loaded."""
+    events: list[str] = []
+    module = _StagedModule("vae", events)
+    module.offload_to_cpu()
+    del events[:]
+
+    def fail(_unused: object) -> torch.Tensor:
+        """Fail after the window loaded the module."""
+        raise FileNotFoundError("control.mp4")
+
+    from vllm_omni.diffusion.models.cosmos3 import multiview_vae
+
+    monkeypatch.setattr(
+        multiview_vae,
+        "stream_media_to_uint8_cthw",
+        lambda *args, **kwargs: torch.zeros((3, NUM_FRAMES, HEIGHT, WIDTH), dtype=torch.uint8),
+    )
+    pipeline = _weighted_pipeline(events)
+    pipeline.vae = module
+    pipeline._encode_video_tensor = fail
+    with pytest.raises(FileNotFoundError):
+        pipeline._encode_inputs(
+            views=[{"camera_key": "camera_0", "control_path": "control.mp4"}],
+            height=HEIGHT,
+            width=WIDTH,
+            num_frames=NUM_FRAMES,
+            frame_rate=30.0,
+            vision_views=[],
+            keep_first=False,
+            require_complete=False,
+            encode_control=True,
+            lidar_request=None,
+        )
+    assert events == ["load vae", "offload vae"]
+    assert module._stager is not None and not module._stager.loaded
+
+
+def test_module_with_separated_tasks_loads_once(host_staging) -> None:
+    """A module whose tasks are separated by another module's task is loaded once and released at the end."""
+    events: list[str] = []
+    pipeline = _weighted_pipeline([])
+    pipeline.vae, pipeline.lidar_encoder = _StagedModule("vae", events), _StagedModule("lidar_encoder", events)
+    for module in (pipeline.vae, pipeline.lidar_encoder):
+        module.offload_to_cpu()
+    del events[:]
+
+    tasks = [
+        VaeTask(
+            key,
+            1.0,
+            (1,),
+            torch.float32,
+            run=pipeline._on_demand(name, lambda _, module=getattr(pipeline, name): module(torch.ones(1))),
+        )
+        for key, name in (("a", "lidar_encoder"), ("b", "vae"), ("c", "lidar_encoder"))
+    ]
+    try:
+        OwnerScheduler(torch.device("cpu")).run_on_all(tasks)
+    finally:
+        pipeline._release_vae_modules()
+    assert events == [
+        "load lidar_encoder",
+        "run lidar_encoder loaded=True",
+        "load vae",
+        "run vae loaded=True",
+        "run lidar_encoder loaded=True",
+        "offload lidar_encoder",
+        "offload vae",
+    ]
+
+
+def test_failed_offload_still_releases_the_other_modules(host_staging, monkeypatch) -> None:
+    """When one module's offload fails, the modules loaded with it are still offloaded and the failure is raised."""
+    events: list[str] = []
+    pipeline = _weighted_pipeline([])
+    pipeline.vae, pipeline.lidar_encoder = _StagedModule("vae", events), _StagedModule("lidar_encoder", events)
+    for module in (pipeline.vae, pipeline.lidar_encoder):
+        module.offload_to_cpu()
+    del events[:]
+
+    def fail() -> None:
+        """Fail the way a device error during the stage-boundary synchronize would."""
+        events.append("offload vae failed")
+        raise RuntimeError("device error")
+
+    for name in ("vae", "lidar_encoder"):
+        pipeline._on_demand(name, lambda _, module=getattr(pipeline, name): module(torch.ones(1)))(None)
+    monkeypatch.setattr(pipeline.vae, "offload_to_cpu", fail)
+    with pytest.raises(RuntimeError, match="device error"):
+        pipeline._release_vae_modules()
+    assert events[-2:] == ["offload vae failed", "offload lidar_encoder"]
+    assert pipeline._loaded_vae_modules == ()
+    stager = pipeline.lidar_encoder._stager
+    assert stager is not None and not stager.loaded
+
+
+def test_rank_without_a_module_task_never_loads_it(host_staging, monkeypatch) -> None:
+    """On a two-rank grid, rank 0 loads only the module of the task it owns."""
+    scheduler, broadcasts = _grid_rank0(monkeypatch, peer_message=None)
+    events: list[str] = []
+    mine, theirs = _StagedModule("mine", events), _StagedModule("theirs", events)
+    for module in (mine, theirs):
+        module.offload_to_cpu()
+    del events[:]
+
+    pipeline = _weighted_pipeline([])
+    pipeline.vae, pipeline.lidar_encoder = mine, theirs
+    tasks = [
+        VaeTask("a", 2.0, (1,), torch.float32, run=pipeline._on_demand("vae", lambda _: mine(torch.ones(1)))),
+        VaeTask(
+            "b", 1.0, (1,), torch.float32, run=pipeline._on_demand("lidar_encoder", lambda _: theirs(torch.ones(1)))
+        ),
+    ]
+    try:
+        scheduler.run_on_all(tasks)
+    finally:
+        pipeline._release_vae_modules()
+    assert broadcasts == [0, 1]
+    assert events == ["load mine", "run mine loaded=True", "offload mine"]
+
+
+class _MultiviewTopology(nn.Module):
+    """The offload topology that ``Cosmos3MultiviewPipeline`` declares for a joint LiDAR deployment."""
+
+    _dit_modules: ClassVar[list[str]] = ["transformer"]
+    _encoder_modules: ClassVar[list[str]] = ["lidar_encoder"]
+    _vae_modules: ClassVar[list[str]] = ["vae", "lidar_decoder"]
+    _resident_modules: ClassVar[list[str]] = []
+
+    def __init__(self, events: list[str]) -> None:
+        """Build the declared components around the pipeline's own offload plan."""
+        super().__init__()
+        from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
+
+        self._offload_plan = Cosmos3MultiviewPipeline._offload_plan
+        self.transformer = _SingleBlockModel()
+        self.vae = _StagedModule("vae", events)
+        self.lidar_encoder = _StagedModule("lidar_encoder", events)
+        self.lidar_decoder = _StagedModule("lidar_decoder", events)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "components", "staged"),
+    [
+        (OffloadStrategy.LAYER_WISE, None, True),
+        (OffloadStrategy.DISTRIBUTED_LAYER_WISE, None, True),
+        (OffloadStrategy.SUBMODULE, None, True),
+        (OffloadStrategy.LAYER_WISE, frozenset({"dit"}), False),
+        (OffloadStrategy.MODEL_LEVEL, None, False),
+        (OffloadStrategy.NONE, None, False),
+    ],
+)
+def test_offload_plan_stages_vae_modules_with_legacy_layerwise_offload(strategy, components, staged) -> None:
+    """Only the layerwise strategies without a component selector resolve the VAE modules on-demand."""
+    for module_class in (DistributedAutoencoderKLWan, Cosmos3LidarEncoder, Cosmos3LidarDecoder):
+        validate_on_demand_component(module_class, module_class.__name__)
+
+    config = OffloadConfig(strategy=strategy, pin_cpu_memory=False, components=components, dlo_use_allgather=False)
+    resolved = resolve_offload_plan(_MultiviewTopology([]), config)
+    assert {component.path: component.on_demand for component in resolved.encoders + resolved.vaes} == {
+        "lidar_encoder": staged,
+        "vae": staged,
+        "lidar_decoder": staged,
+    }
+
+
+def test_layerwise_backend_stages_declared_vae_modules(host_staging) -> None:
+    """Enabling the layerwise backend stages each module once and keeps its outputs exact."""
+    events: list[str] = []
+    pipeline = _MultiviewTopology(events)
+    modules = (pipeline.vae, pipeline.lidar_encoder, pipeline.lidar_decoder)
+    expected = [module(torch.ones(2)) for module in modules]
+    del events[:]
+
+    backend = LayerWiseOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.LAYER_WISE, pin_cpu_memory=False), torch.device("cpu")
+    )
+    backend.enable(pipeline)
+    try:
+        assert sorted(events) == ["offload lidar_decoder", "offload lidar_encoder", "offload vae"]
+        assert all(module._stager is not None and not module._stager.loaded for module in modules)
+        for module, value in zip(modules, expected, strict=True):
+            module.load_to_device()
+            assert torch.equal(module(torch.ones(2)), value)
+            module.offload_to_cpu()
+    finally:
+        backend.disable()

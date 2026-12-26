@@ -43,8 +43,10 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from torch.nn.modules.utils import _pair
 from typing_extensions import Self
 
+from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.layers.rope import apply_rotary_emb_torch
 from vllm_omni.diffusion.models.cosmos3.norm import VAERMSNorm
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 
 if TYPE_CHECKING:
     from vllm.config.load import LoadConfig
@@ -1624,6 +1626,19 @@ class _LidarComponent(nn.Module):
     _unused_prefixes: tuple[str, ...]
     _component_name: str
     weights_sources: list[DiffusersPipelineLoader.ComponentSource]
+    _stager: PinnedModuleStager | None = None
+    pin_staged_memory: bool = True
+
+    def load_to_device(self) -> None:
+        """Copy the staged weights to the device; a resident module is unchanged."""
+        if self._stager is not None:
+            self._stager.load()
+
+    def offload_to_cpu(self) -> None:
+        """Rebind the weights to their host copy, taken on the first call and pinned if ``pin_staged_memory``."""
+        if self._stager is None:
+            self._stager = PinnedModuleStager(self, get_local_device(), pin_memory=self.pin_staged_memory)
+        self._stager.offload()
 
     @classmethod
     def from_pretrained(
