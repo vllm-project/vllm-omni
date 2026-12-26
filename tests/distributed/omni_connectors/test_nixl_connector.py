@@ -10,6 +10,7 @@ the payload normalisation rather than any actual RDMA transfer.
 
 import ctypes
 import sys
+import threading
 import time
 import types
 from typing import Any
@@ -1198,6 +1199,171 @@ def test_partial_group_registration_failure_rolls_back(producer, monkeypatch):
     assert producer._agent.registered == []
     assert producer._registered_descs == []
     assert "req-partial" not in producer._pending
+
+
+@pytest.mark.parametrize("group_count", [1, 2])
+def test_agent_metadata_failure_rolls_back_registrations(producer, monkeypatch, group_count):
+    monkeypatch.setattr(
+        producer,
+        "_resolve_memory_type",
+        lambda tensor: "DRAM" if group_count == 1 or tensor.dtype == torch.uint8 else "VRAM",
+    )
+    registered = []
+    deregistered = []
+    original_deregister = producer._agent.deregister_memory
+
+    def fail_metadata():
+        registered.extend(producer._agent.registered)
+        raise RuntimeError("agent metadata failed")
+
+    def deregister(descs):
+        deregistered.append(descs)
+        original_deregister(descs)
+
+    monkeypatch.setattr(producer._agent, "get_agent_metadata", fail_metadata)
+    monkeypatch.setattr(producer._agent, "deregister_memory", deregister)
+
+    assert producer.put("0", "1", "req-metadata-failure", [torch.ones(2, dtype=torch.uint8), torch.ones(4)]) == (
+        False,
+        0,
+        None,
+    )
+    assert len(registered) == group_count
+    assert deregistered == registered
+    assert producer._agent.registered == []
+    assert producer._registered_descs == []
+    assert producer._pending == {}
+    assert producer._published == {}
+    producer.cleanup("req-metadata-failure")
+    producer.close()
+    assert deregistered == registered
+
+
+@pytest.mark.parametrize("deferred_close", [False, True])
+@pytest.mark.usefixtures("reliable_claim_queries")
+def test_put_racing_with_close_rolls_back_without_publishing(producer, consumer, monkeypatch, deferred_close):
+    """A put() that finishes registration before close() must not publish after close starts."""
+    monkeypatch.setattr(
+        producer,
+        "_resolve_memory_type",
+        lambda tensor: "DRAM" if tensor.dtype == torch.uint8 else "VRAM",
+    )
+    registered = []
+    deregistered = []
+    original_register = producer._agent.register_memory
+    original_deregister = producer._agent.deregister_memory
+    original_get_metadata = producer._agent.get_agent_metadata
+
+    def register(descs, backends=None):
+        original_register(descs, backends=backends)
+        registered.append(descs)
+
+    def deregister(descs):
+        deregistered.append(descs)
+        original_deregister(descs)
+
+    monkeypatch.setattr(producer._agent, "register_memory", register)
+    monkeypatch.setattr(producer._agent, "deregister_memory", deregister)
+
+    claimed = None
+    if deferred_close:
+        _, _, claimed_meta = producer.put("0", "1", "claimed", torch.ones(1, dtype=torch.uint8))
+        claimed = consumer._resolve_metadata("claimed", claimed_meta)
+    else:
+        assert producer.put("0", "1", "req-close-race", torch.zeros(2, dtype=torch.uint8))[0]
+    assert len(registered) == 1
+
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def paused_metadata():
+        entered.set()
+        assert resume.wait(timeout=5.0)
+        return original_get_metadata()
+
+    monkeypatch.setattr(producer._agent, "get_agent_metadata", paused_metadata)
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            producer.put("0", "1", "req-close-race", [torch.ones(2, dtype=torch.uint8), torch.ones(4)])
+        )
+    )
+    worker.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        assert len(registered) == 3
+        producer.close()
+        if deferred_close:
+            assert producer._closing and not producer._closed
+        else:
+            assert producer._closed
+    finally:
+        resume.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert results == [(False, 0, None)]
+    assert "req-close-race" not in producer._pending
+    assert "req-close-race" not in producer._published
+    if deferred_close:
+        assert deregistered == registered[1:]
+        assert producer._agent.registered == [registered[0]]
+        assert producer._registered_descs == [registered[0]]
+        assert claimed is not None
+        assert consumer._notify_transfer_done("claimed", claimed)
+        assert producer._close_thread is not None
+        producer._close_thread.join(timeout=2.0)
+        assert not producer._close_thread.is_alive()
+
+    assert producer._closed
+    assert producer._pending == {}
+    assert producer._published == {}
+    assert producer._agent.registered == []
+    assert producer._registered_descs == []
+    assert len(deregistered) == len(registered) == 3
+    assert set(deregistered) == set(registered)
+    producer.close()
+    assert len(deregistered) == 3
+
+
+def test_put_then_close_deregisters_once(producer, monkeypatch):
+    """Control case: ordinary put() followed by close() deregisters each group exactly once."""
+    monkeypatch.setattr(
+        producer,
+        "_resolve_memory_type",
+        lambda tensor: "DRAM" if tensor.dtype == torch.uint8 else "VRAM",
+    )
+    registered = []
+    deregistered = []
+    original_register = producer._agent.register_memory
+    original_deregister = producer._agent.deregister_memory
+
+    def register(descs, backends=None):
+        original_register(descs, backends=backends)
+        registered.append(descs)
+
+    def deregister(descs):
+        deregistered.append(descs)
+        original_deregister(descs)
+
+    monkeypatch.setattr(producer._agent, "register_memory", register)
+    monkeypatch.setattr(producer._agent, "deregister_memory", deregister)
+
+    success, _, metadata = producer.put("0", "1", "req-normal", [torch.ones(2, dtype=torch.uint8), torch.ones(4)])
+    assert success and metadata is not None
+    assert len(registered) == 2
+    assert deregistered == []
+
+    producer.close()
+    assert producer._closed
+    assert producer._pending == {}
+    assert producer._published == {}
+    assert producer._agent.registered == []
+    assert producer._registered_descs == []
+    assert len(deregistered) == 2
+    assert set(deregistered) == set(registered)
+    producer.close()
+    assert len(deregistered) == 2
 
 
 def test_reusing_put_key_releases_previous_registration(producer):
