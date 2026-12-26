@@ -157,6 +157,7 @@ def _model() -> Qwen3OmniMoeForConditionalGeneration:
     model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
     nn.Module.__init__(model)
     model.talker = _Talker()
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
     model.config = SimpleNamespace(
         im_start_token_id=IM_START,
         system_token_id=SYSTEM,
