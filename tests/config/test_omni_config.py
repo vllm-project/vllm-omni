@@ -842,7 +842,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     resolved = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
 
     assert resolved.scheduler_window_policy == (
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.gap_rebuild.MiniCPMO45GapWindowPolicy"
     )
     assert all(config.stage_by_id(i).model_config.scheduler_window_policy is None for i in (1, 2))
 

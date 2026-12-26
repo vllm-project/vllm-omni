@@ -1609,6 +1609,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
 
+        if self._window_policy is not None:
+            self._trim_requests_for_pages()
         window_ops = (
             self._window_policy.on_schedule(self.requests, scheduler_output) if self._window_policy is not None else []
         )
@@ -1646,6 +1648,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             scheduler_output,
             finished_requests_needing_kv_transfer=finished_reqs,
         )
+        if getattr(self, "_idle_step", None) is scheduler_output:
+            self._idle_step: SchedulerOutput | None = omni_output
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
@@ -1662,6 +1666,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         prompt_token_id_logprobs_dict = getattr(model_runner_output, "prompt_token_id_logprobs_dict", {})
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        idle_step = getattr(self, "_idle_step", None)
+        if idle_step is not None and (num_scheduled_tokens or scheduler_output is idle_step):
+            self._idle_step = None
         pooler_outputs = model_runner_output.pooler_output
         mm_outputs = getattr(model_runner_output, "multimodal_outputs", None)
         capture_outputs = getattr(model_runner_output, "action_capture_payloads", None)
@@ -1749,6 +1756,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
+        just_parked: list[Request] = []
         # The per-request emit policy only varies with stop/control state: look the config up once.
         emit_every_step: bool | None = None
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
@@ -1889,6 +1897,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request.resumable = False
                 generated_token_ids = []
                 sampling_validation_failed = True
+            elif getattr(request, "_omni_window_rebuild", False) is True:
+                if native_resumable_output:
+                    self._pending_chunk_commits.append(OmniChunkCommit(req_id, [], discard=True))
+                if not output_is_stale and self._finish_window_rebuild(request):
+                    stopped_running_reqs.add(request)
+                continue
             pre_updated = None
             if (
                 fast_decode
@@ -2197,6 +2211,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         request.num_output_placeholder_steps = 0
                     request.spec_token_ids = []
                     request._output_token_ids.clear()
+                    just_parked.append(request)
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                 if status_before_stop == RequestStatus.RUNNING:
@@ -2303,6 +2318,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             stopped_running_reqs,
             stopped_preempted_reqs,
         )
+        for request in just_parked:
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                self._apply_deferred_trim(request)
 
         # Complete any 2-tick hybrid checkpoint pause_and_park drains once
         # their in-flight step finishes, and immediately apply deferred restores.
@@ -3103,6 +3121,73 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # upstream update_from_output path that normally does so.
                 self._enqueue_waiting_request(request)
         return finished
+
+    def _apply_deferred_trim(self, request: Request) -> None:
+        """Apply a trim that the window policy put off, and recompute the rows it keeps.
+
+        A parked request's last token stays uncomputed, as it is after any segment: the next input feeds it. Without
+        that row its rebuild is a prefill that never completes, so no step samples from it.
+        """
+        parked = request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        apply_trim = getattr(self._window_policy, "apply_deferred_trim", None)
+        if apply_trim is None or (parked and request.num_computed_tokens != request.num_tokens - 1):
+            return
+        if (cut := apply_trim(request)) is None:
+            return
+        start, rows = cut
+        self._release_replaced_streaming_prompt_cache(request)
+        del request._all_token_ids[start : start + rows]
+        request.prompt_token_ids = [*request.prompt_token_ids[:start], *request.prompt_token_ids[start + rows :]]
+        request.num_prompt_tokens -= rows
+        request.block_hashes.clear()
+        request.update_block_hashes()
+        request.num_computed_tokens = 0
+        if parked:
+            request._omni_window_rebuild = True
+            self._resume_parked_session(request)
+
+    def _trim_requests_for_pages(self) -> None:
+        """When a queued request lacks KV pages, apply every trim that was put off for a queued one.
+
+        The request in front can block one behind it that holds a whole untrimmed window, and parked sessions keep
+        their pages too, so nothing might free enough of them before a client sends more input.
+        """
+        queued = [
+            request
+            for queue in (self.waiting, self.kv_holding_waiting)
+            for request in queue
+            if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+        ]
+        if not queued:
+            return
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        if any(self._request_remaining_blocks(request) > free for request in queued):
+            for request in queued:
+                self._apply_deferred_trim(request)
+
+    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+        if getattr(request, "_omni_window_rebuild", False) is True:
+            return max(0, min(num_new_tokens, request.num_tokens - 1 - num_computed_tokens))
+        return super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+
+    def _finish_window_rebuild(self, request: Request) -> bool:
+        """Park a rebuilt request again, or give it the input that arrived meanwhile. False while rows are missing.
+
+        The rebuild belongs to no answer, so its events are dropped. Its prefill never completes, so it leaves
+        ``_inflight_prefills`` here. ``_handle_stopped_request`` replaces the finished status set for it.
+        """
+        if request.num_in_flight_tokens > 0 or request.num_computed_tokens != request.num_tokens - 1:
+            return False
+        request._omni_window_rebuild = False
+        request.take_events()
+        self._inflight_prefills.discard(request)
+        request.status = RequestStatus.FINISHED_ABORTED
+        if self._handle_stopped_request(request):
+            request.resumable = False
+            if self._native_data_plane:
+                self._pending_data_plane_terminal_req_ids.add(request.request_id)
+            self._free_request(request)
+        return True
 
     def _finish_overflowed_streaming_session(self, request: Request) -> None:
         """Take a terminal session back out of admission.

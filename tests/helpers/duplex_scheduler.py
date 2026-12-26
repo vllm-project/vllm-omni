@@ -43,6 +43,7 @@ def make_engine_duplex_scheduler(
     max_model_len: int = DUPLEX_MAX_MODEL_LEN,
     sliding_window: int = DUPLEX_MAX_MODEL_LEN,
     max_num_seqs: int = DUPLEX_MAX_NUM_SEQS,
+    scheduler_cls: type[OmniARScheduler] = OmniARScheduler,
 ) -> OmniARScheduler:
     """A Stage-0 duplex scheduler built from real vLLM configs with a real KV
     cache manager, so admission, chunked prefill, the resumable stop and the
@@ -94,7 +95,7 @@ def make_engine_duplex_scheduler(
             )
         ],
     )
-    return OmniARScheduler(
+    return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),

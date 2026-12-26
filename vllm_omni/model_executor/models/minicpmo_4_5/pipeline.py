@@ -34,9 +34,7 @@ _STAGE_DEPLOY_CONFIG_KEY_ALIASES = {
     1: {"minicpmo_talker_replica_route": "replica_routing_policy"},
     2: {"minicpmo_vocoder_replica_route": "replica_routing_policy"},
 }
-_SCHEDULER_WINDOW_POLICY = (
-    "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
-)
+_SCHEDULER_WINDOW_POLICY = "vllm_omni.model_executor.models.minicpmo_4_5.duplex.gap_rebuild.MiniCPMO45GapWindowPolicy"
 MINICPMO45_REFERENCE_AUDIO_KEY = "_minicpmo45_reference_audio"
 _CODEC_EOS_TOKEN_ID = 6561  # tts_config.num_audio_tokens - 1
 

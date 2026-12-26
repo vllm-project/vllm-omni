@@ -1531,7 +1531,26 @@ for queue updates and the final validity check before delivery.
   can still roll back. In-place compaction ends at a unit the worker has already
   closed. A header sharing a KV page with the first unit, eviction of the
   unit currently being finalized, and placement of a carried window all use
-  prompt replacement. A barge-in after the audio has drained can still remove
+  prompt replacement. A basic-window replacement recomputes every retained row,
+  so it runs in the pause after an answer: the unit that crosses the high
+  watermark is answered with the untrimmed context, and once the session is
+  parked the scheduler drops the same units and recomputes the rest without
+  sampling. That one answer therefore sees a context slightly above the high
+  watermark, and holds pages for it instead of for the trimmed window (at the
+  default marks about 2,000 tokens more), and input that arrives during the
+  recomputation waits for it. The trim runs before the answer, as other
+  replacements do, when the next unit was already queued as the last answer
+  ended, when a preemption makes this unit recompute the window anyway, and when
+  the untrimmed context and a full answer (`max_tokens`) would not fit in
+  `max_model_len`. It always runs before the answer with prefix caching or a KV
+  connector, without replay of the window, and for windows with preserved or
+  archived tool results, unit audio markers or dual spans. When a queued
+  request lacks KV pages, every trim put off for a queued request is applied at
+  once, and the pages serve the next step. Session stats
+  count the recomputation for no unit.
+  `pipeline.py` selects this policy; `window_kv.MiniCPMO45SchedulerWindowPolicy`
+  is the one that always trims before the answer.
+  A barge-in after the audio has drained can still remove
   silent synthetic units belonging to the completed response.
   If a context window already folded an
   unheard unit into its previous-text prefix, the scheduler replaces the

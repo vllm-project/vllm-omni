@@ -116,6 +116,18 @@ def test_steps_without_an_output_are_held_and_coalesced_until_the_next_output() 
     assert stage_work_rows(outputs["r"].stage_work) == [(0, 1, 0, 25), (0, 2, 40, 10)]
 
 
+def test_a_window_rebuild_counts_for_no_chunk() -> None:
+    clock, requests = _Clock(), {"r": _request("r", [0, 1])}
+    recorder = DuplexStageWorkRecorder(clock)
+    _step(recorder, clock, requests, begin=0, end=10, emit=("r",))
+    requests["r"]._omni_window_rebuild = True
+    _step(recorder, clock, requests, begin=20, end=30, emit=())
+    requests["r"]._omni_window_rebuild = False
+    set_request_perf_chunk(requests["r"], (0, 2))
+    emitted = _step(recorder, clock, requests, begin=40, end=50, emit=("r",))
+    assert emitted["r"].stage_work == [[0, 2, 40, 10]]
+
+
 def test_async_scheduling_attributes_each_update_to_the_step_it_scheduled() -> None:
     clock = _Clock()
     recorder = DuplexStageWorkRecorder(clock=clock)
