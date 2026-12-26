@@ -252,8 +252,10 @@ class PackedDiT:
             # full-context batches are padded to recurring buckets.
             options["triton.cudagraphs"] = True
             self.graph_buckets = True
+        # Compiling the bound method would keep this estimator and its graph cache
+        # alive until cyclic GC. Pass the estimator at each call instead.
         self.compiled_full_forward = torch.compile(
-            self.forward_full,
+            type(self).forward_full,
             backend="inductor",
             dynamic=True,
             fullgraph=True,
@@ -796,7 +798,16 @@ def solve_flow_euler_packed(
     conditional rows and their unconditional twins share one DiT call."""
     if estimator.graph_runner is not None and modulation_key is not None:
         solved = estimator.graph_runner.run(
-            noise, time_span, mu, spks, cond, rows, cfg_rate=cfg_rate, streaming=streaming, key=modulation_key
+            estimator,
+            noise,
+            time_span,
+            mu,
+            spks,
+            cond,
+            rows,
+            cfg_rate=cfg_rate,
+            streaming=streaming,
+            key=modulation_key,
         )
         if solved is not None:
             return solved
@@ -811,18 +822,24 @@ def solve_flow_euler_packed(
     spks_cfg = torch.cat((spks, torch.zeros_like(spks)), dim=0)
     spks_cfg = spks_cfg[twin_rows.row_ids].unsqueeze(0)
     flow_time = torch.zeros(1, device=noise.device, dtype=spks.dtype)
-    forward = estimator.compiled_full_forward
-    if forward is None:
-        raise ValueError("Packed Flow requires a compiled packed path")
-    modulations = None if modulation_key is None else estimator.step_modulations(time_span, modulation_key)
     x = euler_steps(
-        forward, noise, time_span, mu_cfg, spks_cfg, cond_cfg, flow_time, twin_rows, attention, modulations, cfg_rate
+        estimator,
+        noise,
+        time_span,
+        mu_cfg,
+        spks_cfg,
+        cond_cfg,
+        flow_time,
+        twin_rows,
+        attention,
+        modulation_key,
+        cfg_rate,
     )
     return x[:, :real_total].float()
 
 
 def euler_steps(
-    forward,
+    estimator: PackedDiT,
     noise: torch.Tensor,
     time_span: torch.Tensor,
     mu_cfg: torch.Tensor,
@@ -831,15 +848,20 @@ def euler_steps(
     flow_time: torch.Tensor,
     twin_rows: PackedRows,
     attention: RaggedRowAttention,
-    modulations: tuple[list[torch.Tensor], list[torch.Tensor]] | None,
+    modulation_key: tuple | None,
     cfg_rate: float,
 ) -> torch.Tensor:
+    forward = estimator.compiled_full_forward
+    if forward is None:
+        raise ValueError("Packed Flow requires a compiled packed path")
+    modulations = None if modulation_key is None else estimator.step_modulations(time_span, modulation_key)
     total = noise.shape[1]
     x = noise
     t, dt = time_span[0], time_span[1] - time_span[0]
     for step in range(1, len(time_span)):
         flow_time[:] = t
         vector_field = forward(
+            estimator,
             torch.cat((x, x), dim=1),
             mu_cfg,
             spks_cfg,
@@ -936,7 +958,10 @@ class FlowGraphRunner:
     """
 
     def __init__(self, estimator: PackedDiT) -> None:
-        self.estimator = estimator
+        # The estimator owns this runner. Keep only the layout parameters here.
+        self.backend = estimator.backend
+        self.dtype = estimator.dtype
+        self.chunk_size = estimator.dit.static_chunk_size
         self.graphs: dict[tuple, _FlowGraph] = {}
         self.pool = None
         attn = estimator.dit.transformer_blocks[0].attn
@@ -949,7 +974,7 @@ class FlowGraphRunner:
         if slots is None or padded_total > _FLOW_GRAPH_MAX_TOTAL:
             return None
         twin = (tuple(lengths) + (0,) * (slots - n) + (padded_total - total,)) * 2
-        chunk = self.estimator.dit.static_chunk_size if streaming else None
+        chunk = self.chunk_size if streaming else None
         seg_rows, seg_ends, offsets = row_segments(twin, chunk)
         segments = len(seg_ends)
         if streaming:
@@ -965,15 +990,15 @@ class FlowGraphRunner:
         device, dtype = noise.device, noise.dtype
         channels = noise.shape[-1]
         rows = 2 * (slots + 1)
-        backend = self.estimator.backend
+        backend = self.backend
         page_table = slot_frames = flashinfer = None
         if backend == "flashinfer":
-            chunk = self.estimator.dit.static_chunk_size
+            chunk = self.chunk_size
             flashinfer = FlashInferRowPlan(
                 device,
                 heads=self.heads,
                 head_dim=self.head_dim,
-                dtype=self.estimator.dtype,
+                dtype=self.dtype,
                 chunked=streaming,
                 graph_capacity=(segments, paged_index_capacity(padded_total, chunk) if streaming else 0),
             )
@@ -1024,7 +1049,7 @@ class FlowGraphRunner:
                 ends,
                 state.row_ids,
                 state.positions,
-                page_size=PAGE_SIZE[self.estimator.backend],
+                page_size=PAGE_SIZE[self.backend],
                 columns=state.page_table.shape[1],
                 slots=state.slot_frames.shape[0],
             )
@@ -1039,20 +1064,19 @@ class FlowGraphRunner:
         state.spks[: spks.shape[0]].copy_(spks)
         state.time_span.copy_(time_span)
 
-    def _solve(self, state: _FlowGraph, cfg_rate: float, key: tuple) -> torch.Tensor:
-        estimator = self.estimator
+    def _solve(self, estimator: PackedDiT, state: _FlowGraph, cfg_rate: float, key: tuple) -> torch.Tensor:
         rows = PackedRows(
             lengths=(), starts_host=state.table, row_ids=state.row_ids, positions=state.positions, frames=state.frames
         )
         # Streaming queries cover one training chunk even when the KV prefix
         # and packed graph allocation contain thousands of frames.
-        max_seqlen_q = estimator.dit.static_chunk_size if key[0] else rows.width
+        max_seqlen_q = self.chunk_size if key[0] else rows.width
         if state.flashinfer is not None:
             activate(state.flashinfer)
         attention = RaggedRowAttention(
             heads=self.heads,
             head_dim=self.head_dim,
-            backend=estimator.backend,
+            backend=self.backend,
             max_seqlen_q=max_seqlen_q,
             cache_seqlens=state.cache_seqlens,
             cu_seqlens_q=state.cu_seqlens_q,
@@ -1064,9 +1088,8 @@ class FlowGraphRunner:
         cond_cfg = torch.cat((state.cond, torch.zeros_like(state.cond)), dim=1)
         spks_cfg = torch.cat((state.spks, torch.zeros_like(state.spks)), dim=0)[state.row_ids].unsqueeze(0)
         flow_time = torch.zeros(1, device=state.noise.device, dtype=state.spks.dtype)
-        modulations = estimator.step_modulations(state.time_span, key[4])
         return euler_steps(
-            estimator.compiled_full_forward,
+            estimator,
             state.noise,
             state.time_span,
             mu_cfg,
@@ -1075,12 +1098,13 @@ class FlowGraphRunner:
             flow_time,
             rows,
             attention,
-            modulations,
+            key[4],
             cfg_rate,
         )
 
     def run(
         self,
+        estimator: PackedDiT,
         noise: torch.Tensor,
         time_span: torch.Tensor,
         mu: torch.Tensor,
@@ -1108,10 +1132,10 @@ class FlowGraphRunner:
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                self._solve(state, cfg_rate, graph_key)
+                self._solve(estimator, state, cfg_rate, graph_key)
             torch.cuda.current_stream().wait_stream(stream)
             with torch.cuda.graph(state.graph, pool=self.pool):
-                state.output = self._solve(state, cfg_rate, graph_key)
+                state.output = self._solve(estimator, state, cfg_rate, graph_key)
             if self.pool is None:
                 self.pool = state.graph.pool()
             self.graphs[graph_key] = state
