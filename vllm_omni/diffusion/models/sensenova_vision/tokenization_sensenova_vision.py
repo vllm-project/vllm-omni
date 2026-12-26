@@ -59,7 +59,7 @@ import unicodedata
 from functools import lru_cache
 
 import regex as re
-from transformers import AddedToken
+from transformers import AddedToken, AutoTokenizer, PretrainedConfig
 from transformers.tokenization_python import PythonBackend
 from transformers.utils import logging
 
@@ -83,7 +83,7 @@ PRETOKENIZE_REGEX = (
 
 
 @lru_cache
-def bytes_to_unicode():
+def bytes_to_unicode() -> dict[int, str]:
     """UTF-8 byte <-> unicode mapping used by the GPT2-style byte-level BPE."""
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
@@ -93,8 +93,7 @@ def bytes_to_unicode():
             bs.append(b)
             cs.append(2**8 + n)
             n += 1
-    cs = [chr(n) for n in cs]
-    return dict(zip(bs, cs))
+    return dict(zip(bs, map(chr, cs)))
 
 
 def get_pairs(word):
@@ -219,8 +218,8 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
         (``_update_total_vocab_size``), i.e. 151643 base + 2033 added =
         153676.  But the checkpoint's id space is *sparse*: the 2033 added
         tokens occupy ids 149632-151664, which overlap the base vocab range
-        only in numbering, not in content — there is an 11-id hole at
-        149632-151642 (base vocab ends at 151642).  Counting keys therefore
+        only in numbering, not in content — the base vocab ends at
+        151642. Counting keys therefore
         over-reports the true ``max_id + 1`` = 151665 and would make
         ``BagelPipeline.__init__`` inflate ``llm_config.vocab_size`` past the
         152064 checkpoint rows.
@@ -247,13 +246,13 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
     # --------------------------------------------------------------- tokenize ----
     def _tokenize(self, text):
         """Tokenize a string (byte-level BPE, mirroring GPT2/Qwen2)."""
-        bpe_tokens = []
+        bpe_tokens: list[str] = []
         for token in re.findall(self.pat, text):
             token = "".join(self.byte_encoder[b] for b in token.encode("utf-8"))
-            bpe_tokens.extend(bpe_token for bpe_token in self.bpe(token).split(" "))
+            bpe_tokens.extend(self.bpe(token).split(" "))
         return bpe_tokens
 
-    def bpe(self, token):
+    def bpe(self, token: str) -> str:
         if token in self.cache:
             return self.cache[token]
         word = tuple(token)
@@ -265,7 +264,7 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
             if bigram not in self.bpe_ranks:
                 break
             first, second = bigram
-            new_word = []
+            new_word: list[str] = []
             i = 0
             while i < len(word):
                 try:
@@ -282,15 +281,13 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
                 else:
                     new_word.append(word[i])
                     i += 1
-            new_word = tuple(new_word)
-            word = new_word
+            word = tuple(new_word)
             if len(word) == 1:
                 break
-            else:
-                pairs = get_pairs(word)
-        word = " ".join(word)
-        self.cache[token] = word
-        return word
+            pairs = get_pairs(word)
+        result = " ".join(word)
+        self.cache[token] = result
+        return result
 
     def prepare_for_tokenization(self, text, **kwargs):
         text = unicodedata.normalize("NFC", text)
@@ -310,38 +307,13 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
         return vocab_file, merge_file
 
 
-_registered = False
+class _SenseNovaVisionTokenizerConfig(PretrainedConfig):
+    """Keep tokenizer registration separate from the shared BAGEL and Qwen2 mappings."""
+
+    model_type = "sensenova_vision"
 
 
+@lru_cache(maxsize=1)
 def register_vllm_sensenova_vision_tokenizer() -> None:
-    """Make ``AutoTokenizer`` resolve our class in-process (no remote-code file).
-
-    ``AutoTokenizer.from_pretrained`` resolves ``tokenizer_class`` through
-    ``tokenizer_class_from_name`` (transformers 5.x
-    ``tokenization_auto.py``), which consults the ``REGISTERED_TOKENIZER_CLASSES``
-    dict *before* any filesystem/dynamic-module lookup.  Registering our class
-    there means the BAGEL core's ``AutoTokenizer.from_pretrained(
-    model_path, trust_remote_code=True)`` instantiates
-    ``VLLMSenseNovaVisionTokenizer`` entirely in-process — with no
-    ``tokenization_sensenova_vision.py`` file copied into the checkpoint / patch
-    directory and no ``auto_map`` in ``tokenizer_config.json``.
-
-    We intentionally avoid ``AutoTokenizer.register`` (the public API): it also
-    registers into the ``TOKENIZER_MAPPING`` keyed by a config class, and
-    ``Qwen2Config`` is already mapped to the stock Qwen2 tokenizer, so that path
-    raises ``ValueError: already used by a Transformers model``.  Writing
-    directly into ``REGISTERED_TOKENIZER_CLASSES`` (the same table
-    ``tokenizer_class_from_name`` reads at line 477) is the minimal, version-safe
-    hook; the table is a plain module-level dict, so the write is idempotent.
-
-    Must be called before the ``AutoTokenizer.from_pretrained`` that loads the
-    checkpoint tokenizer (``SenseNovaVisionPipeline.__init__`` does this before
-    delegating to the BAGEL core).
-    """
-    global _registered
-    if _registered:
-        return
-    from transformers.models.auto.tokenization_auto import REGISTERED_TOKENIZER_CLASSES
-
-    REGISTERED_TOKENIZER_CLASSES[VLLMSenseNovaVisionTokenizer.__name__] = VLLMSenseNovaVisionTokenizer
-    _registered = True
+    """Resolve the checkpoint's named tokenizer in AutoTokenizer without remote code."""
+    AutoTokenizer.register(_SenseNovaVisionTokenizerConfig, tokenizer_class=VLLMSenseNovaVisionTokenizer)

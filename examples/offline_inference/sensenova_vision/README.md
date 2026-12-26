@@ -162,14 +162,17 @@ the intermediate caption text; both are saved.
 
 The example builds the two-stage engine with the default deploy config
 `vllm_omni/deploy/sensenova_vision.yaml` (Thinker + DiT sharing GPU 0). To use a
-custom topology or device layout, pass `--deploy-config /path/to/config.yaml`.
+single stage without KV transfer, pass
+`--deploy-config vllm_omni/deploy/sensenova_vision_single_stage.yaml`.
+Both deployments require `step_execution: false`. The pipeline applies task
+defaults and assembles captions and multi-view outputs in `forward()`.
 
 `mixed` and `think-*` use the same deployment as plain image tasks. Set
 `--max-text-tokens` (alias `--max-think-tokens`) to limit caption, thinking or
 understanding output. For `text2img`, `img2img`, `img2dense` and `recon3d`,
 the example sets stage 0 `max_tokens=1` so diffusion uses the prompt alone.
 
-By default image outputs are 8-bit ONGs. For offline evaluation of
+By default, the example saves images as 8-bit PNG files. For offline evaluation of
 `img2dense` / `recon3d` you can opt into the raw VAE tensors (the official
 `inferencer.decode_image(..., output_raw_tensor=True)` float output) with
 `--output-type raw_tensor`: the pipeline returns raw float32 HxWx3 arrays,

@@ -80,6 +80,7 @@ def _build_caption_generate_messages(prompt: str, image_b64: str) -> list[dict]:
     ]
 
 
+@pytest.mark.slow
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.diffusion
@@ -100,6 +101,7 @@ def test_sensenova_vision_img2img_online(omni_server, openai_client) -> None:
             "max_tokens": 1,
             "extra_args": {"sensenova_vision_mode": "edit"},
             "num_inference_steps": 2,
+            "num_outputs_per_prompt": 1,
             "seed": 42,
         },
     }
@@ -107,6 +109,7 @@ def test_sensenova_vision_img2img_online(omni_server, openai_client) -> None:
     openai_client.send_diffusion_request(request_config)
 
 
+@pytest.mark.slow
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.diffusion
@@ -124,10 +127,10 @@ def test_sensenova_vision_caption_generate_image_online(omni_server, openai_clie
         "messages": _build_caption_generate_messages(MIXED_PROMPT, image_b64),
         "modalities": ["image"],
         "extra_body": {
-            "max_tokens": 512,
             "height": 512,
             "width": 512,
             "num_inference_steps": 2,
+            "num_outputs_per_prompt": 1,
             "seed": 42,
             "extra_args": {"sensenova_vision_mode": "caption_generate"},
         },

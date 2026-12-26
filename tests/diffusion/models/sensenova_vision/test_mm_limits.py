@@ -16,9 +16,7 @@ Covers four things:
 4. ``embed_multimodal`` returns N embeddings for batched N-item inputs on
    both the ``image`` and ``img2img`` keys.
 
-All tests are CPU-only.  The tokenizer comes from the locally cached
-SenseNova-Vision-7B-MoT checkpoint with ``local_files_only=True``; no model
-weights are loaded.
+These CPU tests use a synthetic tokenizer and require no model download.
 
 Worst-case token budget (stage 0, ``deploy/sensenova_vision.yaml`` has
 ``max_num_batched_tokens: 32768``)::
@@ -40,8 +38,6 @@ profiling remains bounded.
 
 from __future__ import annotations
 
-import glob
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -50,9 +46,7 @@ from PIL import Image
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.parse import MultiModalDataItems
 
-from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
-    VLLMSenseNovaVisionTokenizer,
-)
+from tests.helpers.sensenova_vision import make_sensenova_tokenizer
 from vllm_omni.model_executor.models.bagel import bagel as bagel_module
 from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import (
     OmniSenseNovaVisionForConditionalGeneration,
@@ -178,33 +172,9 @@ LATENT_DOWNSAMPLE = 16  # vae downsample 8 * latent_patch_size 2
 MAX_LATENT_SIZE = 64
 
 
-def _cached_checkpoint() -> str | None:
-    """The checkpoint root if cached locally (same lookup as the tokenizer tests)."""
-    env_path = os.environ.get("SENSENOVA_VISION_MODEL_PATH")
-    if env_path and os.path.isdir(env_path):
-        return env_path
-    snapshot = os.path.expanduser("~/.cache/huggingface/hub/models--sensenova--SenseNova-Vision-7B-MoT/snapshots/*")
-    matches = sorted(glob.glob(snapshot))
-    return matches[-1] if matches else None
-
-
 @pytest.fixture(scope="module")
-def checkpoint() -> str:
-    snap = _cached_checkpoint()
-    if snap is None:
-        pytest.skip("SenseNova-Vision-7B-MoT not cached and SENSENOVA_VISION_MODEL_PATH is unset")
-    assert snap is not None
-    return snap
-
-
-@pytest.fixture(scope="module")
-def tokenizer(checkpoint: str) -> VLLMSenseNovaVisionTokenizer:
-    """The tokenizer exactly as ``SenseNovaVisionPipeline.__init__`` builds it."""
-    return VLLMSenseNovaVisionTokenizer.from_pretrained(
-        checkpoint,
-        local_files_only=True,
-        trust_remote_code=True,
-    )
+def tokenizer(tmp_path_factory):
+    return make_sensenova_tokenizer(tmp_path_factory.mktemp("sensenova"))
 
 
 @pytest.fixture(scope="module")
@@ -231,12 +201,12 @@ class _StubCtx(SimpleNamespace):
 
 
 @pytest.fixture()
-def info_ctx(tokenizer, hf_config, checkpoint):
+def info_ctx(tokenizer, hf_config):
     return _StubCtx(
         tokenizer=tokenizer,
         hf_config=hf_config,
         model_config=SimpleNamespace(
-            model=checkpoint,
+            model=tokenizer.name_or_path,
             get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=False),
         ),
     )

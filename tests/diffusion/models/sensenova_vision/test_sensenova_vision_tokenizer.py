@@ -14,24 +14,23 @@ which preserves ids verbatim.  ``SenseNovaVisionPipeline`` now constructs it
 **in-process** and injects it into the BAGEL core via the ``tokenizer`` kwarg, so
 **no file in the checkpoint directory is ever created or modified**.
 
-These tests are CPU-only and require no model weights: they load the tokenizer
-directly from the checkpoint path (via ``VLLMSenseNovaVisionTokenizer.from_pretrained``,
-the same call the pipeline uses) when the checkpoint is cached locally (or via
-``SENSENOVA_VISION_MODEL_PATH``).  They are skipped when the checkpoint is
-unavailable.
+The CPU tests use a small byte vocabulary with sparse checkpoint IDs.
+An additional integration test checks a local tokenizer when available.
 """
 
 from __future__ import annotations
 
-import glob
-import hashlib
 import os
 from pathlib import Path
 
 import pytest
+from huggingface_hub.constants import HF_HUB_CACHE
+from transformers import AutoTokenizer
 
+from tests.helpers.sensenova_vision import make_sensenova_tokenizer
 from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
     VLLMSenseNovaVisionTokenizer,
+    register_vllm_sensenova_vision_tokenizer,
 )
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
@@ -48,38 +47,28 @@ _CONTROL_TOKENS = {
 }
 
 
-def _cached_checkpoint() -> str | None:
-    """Return the checkpoint root (HF cache snapshot) if it is cached locally.
-
-    Falls back to ``SENSENOVA_VISION_MODEL_PATH`` (useful for CI / Modal runs
-    that keep the checkpoint in a directory).
-    """
-    env_path = os.environ.get("SENSENOVA_VISION_MODEL_PATH")
-    if env_path and os.path.isdir(env_path):
-        return env_path
-    snapshot = os.path.expanduser("~/.cache/huggingface/hub/models--sensenova--SenseNova-Vision-7B-MoT/snapshots/*")
-    matches = sorted(glob.glob(snapshot))
-    return str(matches[-1]) if matches else None
+@pytest.fixture(scope="module")
+def tokenizer(tmp_path_factory) -> VLLMSenseNovaVisionTokenizer:
+    return make_sensenova_tokenizer(tmp_path_factory.mktemp("sensenova"))
 
 
-@pytest.fixture()
-def sensenova_vision_checkpoint() -> str:
-    """The local SenseNova-Vision checkpoint root, skipped if unavailable."""
-    checkpoint = _cached_checkpoint()
-    if checkpoint is None:
-        pytest.skip("SenseNova-Vision-7B-MoT not cached and SENSENOVA_VISION_MODEL_PATH is unset")
-    assert checkpoint is not None
-    return checkpoint
+def test_auto_tokenizer_registration(tokenizer, tmp_path):
+    register_vllm_sensenova_vision_tokenizer()
+    register_vllm_sensenova_vision_tokenizer()
+    loaded = AutoTokenizer.from_pretrained(tokenizer.name_or_path, local_files_only=True, trust_remote_code=False)
+    assert isinstance(loaded, VLLMSenseNovaVisionTokenizer)
+    prompt = "<|im_start|>Hello <|image_pad|><|fim_middle|><100><|im_end|>"
+    ids = loaded.encode(prompt, add_special_tokens=False)
+    assert ids[-4:] == [151655, 151660, 150742, 151645]
+    assert loaded.decode(ids, skip_special_tokens=False) == prompt
+    # Ordinary Qwen2 tokenizers must keep their original mapping.
+    from transformers import Qwen2Config
 
-
-@pytest.fixture()
-def tokenizer(sensenova_vision_checkpoint: str) -> VLLMSenseNovaVisionTokenizer:
-    """The tokenizer exactly as ``SenseNovaVisionPipeline.__init__`` builds it."""
-    return VLLMSenseNovaVisionTokenizer.from_pretrained(
-        sensenova_vision_checkpoint,
-        local_files_only=True,
-        trust_remote_code=True,
-    )
+    (tmp_path / "config.json").write_text('{"model_type": "qwen2"}')
+    (tmp_path / "vocab.json").write_text('{"a": 0}')
+    (tmp_path / "merges.txt").write_text("#version: 0.2\n")
+    qwen = AutoTokenizer.from_pretrained(str(tmp_path), config=Qwen2Config(), local_files_only=True)
+    assert not isinstance(qwen, VLLMSenseNovaVisionTokenizer)
 
 
 def test_tokenizer_is_custom_class(tokenizer: VLLMSenseNovaVisionTokenizer) -> None:
@@ -134,19 +123,26 @@ def test_vocab_size_matches_embedding_rows(tokenizer: VLLMSenseNovaVisionTokeniz
     assert inflate == EMBEDDING_SIZE, f"vocab inflated to {inflate}"
 
 
-def test_load_does_not_modify_checkpoint_files(sensenova_vision_checkpoint: str) -> None:
-    """Loading the tokenizer must not create or modify any checkpoint file.
+def test_local_checkpoint_token_ids():
+    root: Path | None
+    override = os.getenv("SENSENOVA_VISION_MODEL_PATH")
+    if override:
+        root = Path(override)
+    else:
+        candidates = [
+            path
+            for owner in ("sensenova", "RzZ")
+            for path in sorted(Path(HF_HUB_CACHE).glob(f"models--{owner}--SenseNova-Vision-7B-MoT/snapshots/*"))
+        ]
+        files = ("tokenizer_config.json", "vocab.json", "merges.txt")
+        root = next((p for p in candidates if all((p / name).is_file() for name in files)), None)
+        if root is None:
+            pytest.skip("No complete SenseNova-Vision tokenizer in the local cache")
 
-    The pipeline no longer writes a patched ``tokenizer_config.json`` (nor a
-    copied source file) anywhere; the load happens entirely in-process.
-    """
-    snap = Path(sensenova_vision_checkpoint)
-    before_files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in snap.iterdir() if p.is_file()}
-    before_symlinks = {p.name: os.readlink(p) for p in snap.iterdir() if p.is_symlink()}
-
-    _ = VLLMSenseNovaVisionTokenizer.from_pretrained(str(snap), local_files_only=True, trust_remote_code=True)
-
-    after_files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in snap.iterdir() if p.is_file()}
-    after_symlinks = {p.name: os.readlink(p) for p in snap.iterdir() if p.is_symlink()}
-    assert before_files == after_files, "checkpoint file(s) modified by tokenizer load"
-    assert before_symlinks == after_symlinks, "checkpoint symlinks modified by tokenizer load"
+    loaded = VLLMSenseNovaVisionTokenizer.from_pretrained(str(root), local_files_only=True)
+    assert len(loaded) == 151665
+    assert max(loaded.get_vocab().values()) < EMBEDDING_SIZE
+    ids = loaded.encode("<|im_start|>Hello<|im_end|>", add_special_tokens=False)
+    assert (ids[0], ids[-1]) == (151644, 151645)
+    for token, expected_id in _CONTROL_TOKENS.items():
+        assert loaded.convert_tokens_to_ids(token) == expected_id

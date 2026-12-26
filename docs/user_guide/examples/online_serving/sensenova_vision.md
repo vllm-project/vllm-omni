@@ -10,11 +10,12 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 
 SenseNova-Vision-7B-MoT is a Mixture-of-Transformers (MoT) model supporting
 image generation, image understanding, dense perception, and 3D reconstruction
-from a single unified pipeline. It is served with a two-stage topology:
+from a single unified pipeline. Choose a deployment based on where text generation runs.
 
 | Topology | Stages | Description |
 | :------- | :----- | :---------- |
 | **Two-stage** (default) | Stage 0 (Thinker, AR) + Stage 1 (DiT, Diffusion) | Thinker handles text/understanding via the vLLM AR engine; DiT handles image generation. KV cache is transferred between stages. |
+| **Single-stage** | Stage 0 (DiT) | One worker handles text and images using `sensenova_vision_single_stage.yaml`. |
 
 The modality matrix includes `text2text`, `img2text` (captioning, dense
 detection, dense OCR), `text2img` (generate), `img2img` (edit), `img2dense`
@@ -24,7 +25,7 @@ reconstruction (`recon3d`), and the `caption_generate` segmentation-image mode.
 ## Launch the Server
 
 ```bash
-vllm serve sensenova/SenseNova-Vision-7B-MoT --omni --port 8092 \
+vllm serve RzZ/SenseNova-Vision-7B-MoT --omni --port 8092 \
     --deploy-config vllm_omni/deploy/sensenova_vision.yaml
 ```
 
@@ -36,6 +37,9 @@ bash examples/online_serving/sensenova_vision/run_server.sh
 
 See [`sensenova_vision.yaml`](https://github.com/vllm-project/vllm-omni/tree/main/vllm_omni/deploy/sensenova_vision.yaml) for the default two-stage deploy configuration.
 
+Keep `step_execution: false` for both deployments. Streaming returns a
+single final result.
+
 ## Send Requests
 
 ```bash
@@ -45,7 +49,8 @@ cd examples/online_serving/sensenova_vision
 The default deployment handles both plain and caption-conditioned images.
 For direct chat requests, set `max_tokens: 1` for plain generation, editing,
 and dense prediction. For `mixed`, set `extra_args.sensenova_vision_mode` to
-`caption_generate` and omit `max_tokens` or set a caption budget such as 512.
+`caption_generate` and omit `max_tokens` to keep the two-stage deployment's
+8192-token budget. Smaller limits can truncate captions and omit instances.
 The client supplies the prompt markers and token limits automatically.
 
 ### Text to Image (text2img)

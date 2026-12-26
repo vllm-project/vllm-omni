@@ -476,6 +476,30 @@ def _config() -> SimpleNamespace:
     return SimpleNamespace(model_class_name="SenseNovaVisionPipeline")
 
 
+def test_long_caption_survives_ar_bridge_and_offline_formatting(monkeypatch):
+    from examples.offline_inference.sensenova_vision.end2end import _extract_text
+
+    monkeypatch.setattr(output_formatter, "supports_audio_output", lambda _: False)
+    caption = " ".join(f"object {i} <{i}>" for i in range(600)) + " final object."
+    request = _request()
+    params = request.sampling_params
+    prompt = {"mode": "caption_generate"}
+    bridge_think_text_to_image(_source_outputs(caption), prompt=prompt, sampling_params=params)
+    pipeline = _pipeline()
+    batch = SimpleNamespace(prompts=[prompt], requests=[request], sampling_params=params)
+    pipeline._apply_mode_defaults(batch)
+    assert params.extra_args["max_think_tokens"] == 8192
+    output = pipeline._merge_mixed_task_text(batch, build_sensenova_vision_diffusion_output(image=_image()))
+    [result] = format_diffusion_outputs(
+        request=request,
+        od_config=_config(),
+        diffusion_output=output,
+        output_data=output.output,
+        postprocess_output=normalize_diffusion_postprocess_output(output.output),
+    )
+    assert _extract_text(result) == caption
+
+
 def test_mixed_payload_formats_to_image_with_caption_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -39,6 +39,19 @@ This recipe documents the CUDA layout used by the in-repo SenseNovaVision deploy
 config. The default two-stage config shares one 80 GB GPU; for more headroom,
 move the diffusion stage to a second GPU in a custom deploy config.
 
+## Execution modes
+
+Both deployments use request execution (`step_execution: false`). Streaming
+returns the final result once the request finishes. For a single-stage run,
+pass `--deploy-config vllm_omni/deploy/sensenova_vision_single_stage.yaml`
+to the offline example. This keeps text and image generation in one
+diffusion worker and avoids inter-stage KV transfer.
+
+The example scripts default to `RzZ/SenseNova-Vision-7B-MoT`. To select a
+local checkpoint, use `--model` offline or set `MODEL` for `run_server.sh`.
+Keep the tokenizer files from the same revision as the weights. Checkpoint
+directories can be read-only.
+
 ## GPU
 
 ### 1x A100 80GB
@@ -172,7 +185,7 @@ python examples/offline_inference/sensenova_vision/end2end.py \
 Outputs are written to `--output` with deterministic names (`text2img_0.png`,
 `img2text_0.txt`, `img2dense_0_depth.npy`, `recon3d_0_view0.npy`, ...).
 
-By default image outputs are 8-bit ONGs. Offline evaluation of dense/recon3d
+By default, the example saves images as 8-bit PNG files. Offline evaluation of dense/recon3d
 can opt into the raw VAE tensors (the official
 `inferencer.decode_image(..., output_raw_tensor=True)` float output) with
 `--output-type raw_tensor`: the pipeline then returns raw float32 HxWx3
@@ -220,7 +233,7 @@ bash examples/online_serving/sensenova_vision/run_server.sh
 Equivalently, run `vllm serve` directly:
 
 ```bash
-vllm serve sensenova/SenseNova-Vision-7B-MoT \
+vllm serve RzZ/SenseNova-Vision-7B-MoT \
   --omni \
   --port 8092 \
   --deploy-config vllm_omni/deploy/sensenova_vision.yaml
@@ -351,7 +364,7 @@ stages:
 Then start serving with that config:
 
 ```bash
-vllm serve sensenova/SenseNova-Vision-7B-MoT \
+vllm serve RzZ/SenseNova-Vision-7B-MoT \
   --omni \
   --port 8092 \
   --deploy-config /path/to/custom_sensenova_vision_2gpu.yaml

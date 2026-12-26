@@ -14,15 +14,11 @@ and feeding each formatted prompt through the registered AR multimodal
 processor leaves zero unmatched placeholders (vLLM raises ``RuntimeError`` on a
 mm item with no placeholder at request time).
 
-All tests are CPU-only; the tokenizer comes from the locally cached
-SenseNova-Vision-7B-MoT checkpoint with ``local_files_only=True``. No model
-weights are loaded.
+These CPU tests use a synthetic tokenizer and require no model download.
 """
 
 from __future__ import annotations
 
-import glob
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +26,7 @@ from PIL import Image
 from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 
+from tests.helpers.sensenova_vision import make_sensenova_tokenizer
 from vllm_omni.model_executor.models.bagel.bagel import Img2ImgProcessorItems
 from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
 from vllm_omni.model_executor.stage_input_processors.bagel import (
@@ -45,30 +42,9 @@ _FIM_MIDDLE = "<|fim_middle|>"
 _IMAGE_PAD = "<|image_pad|>"
 
 
-def _cached_checkpoint() -> str | None:
-    """The checkpoint root if cached locally (same lookup as the tokenizer tests)."""
-    env_path = os.environ.get("SENSENOVA_VISION_MODEL_PATH")
-    if env_path and os.path.isdir(env_path):
-        return env_path
-    snapshot = os.path.expanduser("~/.cache/huggingface/hub/models--sensenova--SenseNova-Vision-7B-MoT/snapshots/*")
-    matches = sorted(glob.glob(snapshot))
-    return matches[-1] if matches else None
-
-
 @pytest.fixture(scope="module")
-def tokenizer():
-    snap = _cached_checkpoint()
-    if snap is None:
-        pytest.skip("SenseNova-Vision-7B-MoT not cached and SENSENOVA_VISION_MODEL_PATH is unset")
-    from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
-        VLLMSenseNovaVisionTokenizer,
-    )
-
-    return VLLMSenseNovaVisionTokenizer.from_pretrained(
-        snap,
-        local_files_only=True,
-        trust_remote_code=True,
-    )
+def tokenizer(tmp_path_factory):
+    return make_sensenova_tokenizer(tmp_path_factory.mktemp("sensenova"))
 
 
 @pytest.fixture(scope="module")
@@ -96,13 +72,11 @@ class _StubCtx(SimpleNamespace):
 
 @pytest.fixture()
 def info_ctx(tokenizer, hf_config):
-    checkpoint = _cached_checkpoint()
-    assert checkpoint is not None
     return _StubCtx(
         tokenizer=tokenizer,
         hf_config=hf_config,
         model_config=SimpleNamespace(
-            model=checkpoint,
+            model=tokenizer.name_or_path,
             get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=False),
         ),
     )

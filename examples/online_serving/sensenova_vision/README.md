@@ -12,7 +12,7 @@ dense perception, multi-view camera pose, recon3d, and the
 ```bash
 bash examples/online_serving/sensenova_vision/run_server.sh
 # or, with overrides
-MODEL=sensenova/SenseNova-Vision-7B-MoT \
+MODEL=RzZ/SenseNova-Vision-7B-MoT \
 DEPLOY_CONFIG=vllm_omni/deploy/sensenova_vision.yaml \
 PORT=8092 \
     bash examples/online_serving/sensenova_vision/run_server.sh
@@ -21,7 +21,7 @@ PORT=8092 \
 Equivalently, run `vllm serve` directly:
 
 ```bash
-vllm serve sensenova/SenseNova-Vision-7B-MoT \
+vllm serve RzZ/SenseNova-Vision-7B-MoT \
     --omni \
     --port 8092 \
     --deploy-config vllm_omni/deploy/sensenova_vision.yaml
@@ -30,6 +30,9 @@ vllm serve sensenova/SenseNova-Vision-7B-MoT \
 The two-stage deploy config (Thinker + DiT sharing GPU 0) defaults to
 `vllm_omni/deploy/sensenova_vision.yaml`; point `DEPLOY_CONFIG` at a custom YAML to
 change the topology or device layout.
+
+Keep `step_execution: false` for both deployments. Streaming returns a
+single final result.
 
 ## Send Requests
 
@@ -40,7 +43,8 @@ cd examples/online_serving/sensenova_vision
 The default deployment handles both plain and caption-conditioned images.
 For direct chat requests, set `max_tokens: 1` for plain generation, editing,
 and dense prediction. For `mixed`, set `extra_args.sensenova_vision_mode` to
-`caption_generate` and omit `max_tokens` or set a caption budget such as 512.
+`caption_generate` and omit `max_tokens` to keep the two-stage deployment's
+8192-token budget. Smaller limits can truncate captions and omit instances.
 The client supplies the prompt markers and token limits automatically.
 
 ### Text to Image (text2img)
