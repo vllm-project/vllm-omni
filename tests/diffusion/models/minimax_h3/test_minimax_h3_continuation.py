@@ -107,13 +107,29 @@ def test_latent_guide_shares_target_clock_and_remains_condition_only(temporal_of
         ({"long_video_mode": "bad"}, False),
         ({"long_video_mode": "continuation"}, True),
         ({"long_video_mode": "continuation", "continuation_overlap_frames": 23}, False),
+        ({"long_video_mode": "continuation", "continuation_window_frames": 999}, False),
         ({"long_video_mode": "continuation", "continuation_window_frames": True}, False),
+        ({"long_video_mode": "continuation", "continuation_overlap_frames": True}, False),
+        ({"long_video_mode": "continuation", "continuation_window_frames": 277.0}, False),
+        ({"long_video_mode": "continuation", "continuation_overlap_frames": "22"}, False),
         ({"long_video_mode": "continuation", "continuation_overlap_frames": 277}, False),
+        ({"long_video_mode": "continuation", "continuation_overlap_frames": 294}, False),
+        ({"long_video_mode": "continuation", "continuation_window_frames": 90}, False),
+        ({"long_video_mode": "continuation", "continuation_window_frames": 362}, False),
     ],
 )
 def test_invalid_continuation_options(extra, step):
     with pytest.raises(OmniClientError):
         resolve_continuation(extra, task="ref2va", step_execution=step)
+
+
+def test_step_execution_rejection_precedes_grid_validation():
+    with pytest.raises(OmniClientError, match="requires request execution"):
+        resolve_continuation(
+            {"long_video_mode": "continuation", "continuation_overlap_frames": 23},
+            task="ref2va",
+            step_execution=True,
+        )
 
 
 def test_global_offset_moves_temporal_references_but_not_images_or_padding():

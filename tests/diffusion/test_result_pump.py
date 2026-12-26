@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
 import vllm_omni.diffusion.executor.multiproc_executor as executor_module
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
@@ -136,7 +137,7 @@ class TestWaitOutputReady:
     def test_returns_cached_future_when_already_completed(self):
         executor = _make_executor()
         output = DiffusionOutput(output="cached_data")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(output)
         with executor._futures_lock:
             executor._completed_outputs["abc123"] = fut
@@ -207,7 +208,7 @@ class TestResultPumpDispatch:
     def test_compute_done_routes_to_rpc_future(self):
         executor = _make_executor()
         rpc_id = "42"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures[rpc_id] = fut
 
@@ -226,7 +227,7 @@ class TestResultPumpDispatch:
         executor = _make_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="final")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -243,7 +244,7 @@ class TestResultPumpDispatch:
     def test_output_ready_with_error_routes_to_future_as_exception(self):
         executor = _make_executor()
         async_output_id = "abc123"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -410,8 +411,8 @@ class TestShutdownCleansUpFutures:
     def test_shutdown_sets_exception_on_pending_futures(self):
         executor = _make_executor()
 
-        rpc_fut = concurrent.futures.Future()
-        output_fut = concurrent.futures.Future()
+        rpc_fut: concurrent.futures.Future = concurrent.futures.Future()
+        output_fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures["1"] = rpc_fut
             executor._output_futures["abc"] = output_fut
@@ -480,7 +481,7 @@ class TestResultPumpCancelledFutureRace:
     def test_batch_split_racing_cancel_does_not_crash_pump(self):
         executor = _make_executor()
         cancelled_fut = _racy_cancelled_future()
-        healthy_fut = concurrent.futures.Future()
+        healthy_fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures["batch-1/r-aborted"] = cancelled_fut
             executor._output_futures["batch-1/r-healthy"] = healthy_fut
@@ -576,7 +577,7 @@ class TestDropOutput:
 
     def test_drops_already_cached_output(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="leaked"))
         with executor._futures_lock:
             executor._completed_outputs["aid-1"] = fut
@@ -677,7 +678,7 @@ class TestDropOutput:
     def test_drop_after_cached_then_late_wait_fails_fast(self):
         """Result already cached → drop_output → late wait must not hang."""
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-cd"] = fut
@@ -939,7 +940,7 @@ class TestShutdownClearsCompletedOutputs:
 
     def test_shutdown_clears_completed_outputs(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-4"] = fut
@@ -947,6 +948,121 @@ class TestShutdownClearsCompletedOutputs:
         executor.shutdown()
 
         assert executor._completed_outputs == {}
+
+
+class TestRpcErrorKeepsClientStatus:
+    """Worker-side ``OmniClientError`` must survive the result queue as a 4xx.
+
+    Before this fix the worker flattened the exception to ``str(e)`` and the
+    pump rebuilt a bare ``RuntimeError``, so the API answered HTTP 500 for a
+    request validation failure (observed with MiniMax-H3 continuation options).
+    """
+
+    def test_rpc_error_envelope_carries_metadata(self):
+        from vllm_omni.errors import OmniClientError
+
+        msg = AsyncDiffusionOutput.rpc_error("7", OmniClientError("bad overlap", status_code=422, error_type="X"))
+
+        assert msg.kind == AsyncOutputKind.RPC_RESULT
+        assert msg.rpc_id == "7"
+        assert msg.error == "bad overlap"
+        assert msg.error_status_code == 422
+        assert msg.error_type == "X"
+
+    def test_rpc_error_envelope_without_metadata_for_generic_exception(self):
+        msg = AsyncDiffusionOutput.rpc_error("7", RuntimeError("cuda failed"))
+
+        assert msg.error == "cuda failed"
+        assert msg.error_status_code is None
+        assert msg.error_type is None
+
+    def test_pump_restores_client_error_from_rpc_result(self):
+        from vllm_omni.errors import OmniClientError
+
+        executor = _make_executor()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        with executor._futures_lock:
+            executor._rpc_futures["1"] = fut
+
+        msg = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.RPC_RESULT,
+            rpc_id="1",
+            error="MiniMax H3 continuation overlap must be an integer on the 17n+5 frame grid",
+            error_status_code=400,
+            error_type="BadRequestError",
+        )
+        _feed_one_msg_to_pump(executor, msg)
+
+        assert fut.done()
+        with pytest.raises(OmniClientError, match="17n\\+5 frame grid") as excinfo:
+            fut.result(timeout=1.0)
+        assert excinfo.value.status_code == 400
+        assert excinfo.value.error_type == "BadRequestError"
+
+    def test_pump_keeps_runtime_error_without_metadata(self):
+        executor = _make_executor()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        with executor._futures_lock:
+            executor._rpc_futures["1"] = fut
+
+        _feed_one_msg_to_pump(
+            executor,
+            AsyncDiffusionOutput(kind=AsyncOutputKind.RPC_RESULT, rpc_id="1", error="worker crashed"),
+        )
+
+        assert fut.done()
+        with pytest.raises(RuntimeError, match="worker crashed") as excinfo:
+            fut.result(timeout=1.0)
+        assert type(excinfo.value) is RuntimeError
+
+    def test_client_error_status_survives_message_queue(self):
+        """The status is serialized through the production queue, not a mocked one."""
+        worker_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+        executor = _make_executor()
+        executor._result_mq = MessageQueue.create_from_handle(worker_mq.export_handle(), 0)
+        futures: dict[str, concurrent.futures.Future] = {rpc_id: concurrent.futures.Future() for rpc_id in ("1", "2")}
+        executor._rpc_futures.update(futures)
+        pump = threading.Thread(target=executor._result_pump, daemon=True)
+        pump.start()
+        try:
+            client_error = OmniClientError("bad overlap", status_code=422, error_type="X")
+            worker_mq.enqueue(AsyncDiffusionOutput.rpc_error("1", client_error))
+            worker_mq.enqueue(AsyncDiffusionOutput.rpc_error("2", RuntimeError("worker crashed")))
+
+            with pytest.raises(OmniClientError, match="bad overlap") as excinfo:
+                futures["1"].result(timeout=10.0)
+            assert excinfo.value.status_code == 422
+            assert excinfo.value.error_type == "X"
+            with pytest.raises(RuntimeError, match="worker crashed") as excinfo:
+                futures["2"].result(timeout=10.0)
+            assert type(excinfo.value) is RuntimeError
+        finally:
+            executor._pump_stop.set()
+            pump.join(timeout=5.0)
+            worker_mq.shutdown()
+
+    def test_execute_request_preserves_client_error_metadata(self):
+        from vllm_omni.errors import OmniClientError
+
+        executor = _make_executor()
+        executor._ensure_open = lambda: None
+
+        def failing_collective_rpc(*args, **kwargs):
+            raise OmniClientError("rejected", status_code=422, error_type="UnprocessableEntity")
+
+        executor.collective_rpc = failing_collective_rpc
+        req = SimpleNamespace(request_id="r0")
+        scheduler_output = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(request_id="r0", req=req, diffusion_kv_metadata=None)],
+            kv_prefetch_job=None,
+        )
+
+        batch = executor.execute_request(scheduler_output)
+
+        (runner_output,) = batch.runner_outputs
+        assert runner_output.result.error == "rejected"
+        assert runner_output.result.error_status_code == 422
+        assert runner_output.result.error_type == "UnprocessableEntity"
 
 
 @pytest.mark.parametrize("status_code,error_type", [(400, "BadRequestError"), (422, "ScheduleError"), (None, None)])
