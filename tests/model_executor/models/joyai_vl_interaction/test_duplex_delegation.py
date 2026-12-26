@@ -54,9 +54,10 @@ def _delegation_calls(events: list[dict[str, object]]) -> list[dict[str, object]
     return [call for event in events if isinstance(call := event.get("joyai_function_call"), dict)]
 
 
-def accepted(*, call_id: str = "call_1", output: str = "It is smoking.", runtime=None):
+def accepted(*, call_id: str = "call_1", output: str = "It is smoking.", question: str | None = None, runtime=None):
     runtime = runtime if runtime is not None else {}
-    arguments = delegation.delegation_arguments(delegate_action())
+    action = delegate_action() if question is None else ParsedAction(Action.DELEGATE, delegated_question=question)
+    arguments = delegation.delegation_arguments(action)
     return delegation.accept_result(
         runtime,
         {"call_id": call_id, "name": delegation.DELEGATION_TOOL_NAME, "arguments": arguments, "output": output},
@@ -275,6 +276,91 @@ def test_rendered_block_keeps_the_newest_result_whole():
     assert "It is smoking." not in block
     # The trimmed result is not in the text, so it must not be booked as shown.
     assert rendered == ["call_2"]
+
+
+def _committed_reply(runtime, *, chunk: str):
+    """Render one prompt in ``chunk`` and settle its stored reply, as the plugin does."""
+    block, rendered = delegation.render_result_blocks(delegation.unanswered_results(runtime, chunk=chunk))
+    records = delegation.reconcile_delegation_runtime(runtime, displayed=rendered, chunk=chunk)
+    runtime = {**runtime, "joyai_delegation_results": records}
+    expired = delegation.expired_results(runtime, chunk=chunk)
+    settled = delegation.settle_response(runtime, committed=True, chunk=chunk, expired=expired)
+    return block, rendered, settled
+
+
+def test_answer_cut_away_entirely_is_carried_by_the_next_chunk():
+    """The next chunk is checked because the same chunk would also allow a plain reuse."""
+    answer = "The oldest answer."
+    runtime = accepted(call_id="old", question="q" * 200, output=answer)
+    for call_id in ("mid", "new"):
+        runtime = accepted(call_id=call_id, question="Is it hot?", output="x" * 1940, runtime=runtime)
+    _, first_rendered, runtime = _committed_reply(runtime, chunk="c0")
+    block, rendered, _ = _committed_reply(runtime, chunk="c1")
+    assert answer in block
+    assert rendered == ["old"]
+    assert first_rendered == ["mid", "new"]
+
+
+def test_oversized_question_leaves_room_for_its_full_answer():
+    answer = "a" * delegation.DELEGATION_RESULT_LIMIT
+    runtime = accepted(question="q" * (delegation.DELEGATION_RESULT_WINDOW_CHARS + 1000), output=answer)
+    block, rendered, _ = _committed_reply(runtime, chunk="c0")
+    assert "Question: qqq" in block
+    assert block.endswith(f" ...\nAnswer: {answer}")
+    assert rendered == ["call_1"]
+
+
+def test_oversized_question_does_not_block_older_results():
+    answer = "The long-asked answer."
+    runtime = accepted(call_id="old", output="The old answer.")
+    runtime = accepted(
+        call_id="long",
+        question="q" * (delegation.DELEGATION_RESULT_WINDOW_CHARS + 1000),
+        output=answer,
+        runtime=runtime,
+    )
+    runtime = accepted(call_id="new", output="x" * 1940, runtime=runtime)
+    block, rendered, runtime = _committed_reply(runtime, chunk="c0")
+    assert "The old answer." in block
+    assert rendered == ["old", "new"]
+    block, rendered, _ = _committed_reply(runtime, chunk="c1")
+    assert answer in block
+    assert rendered == ["long"]
+
+
+def test_answer_cut_to_a_sliver_stays_pending():
+    """A cut answer is booked from a tenth of its length, and never below the minimum."""
+    header = len("Question: Is the pot overheated?\nAnswer: ")
+    for length, needed in ((2000, 200), (500, delegation.MIN_SHOWN_ANSWER_CHARS)):
+        results = delegation.unanswered_results(accepted(output="x" * length))
+        newer = delegation.DelegationResult(call_id="new", question="q", output="y" * 1900)
+        used = len(f"Question: {newer.question}\nAnswer: {newer.output}")
+        for shown, expected in ((needed - 1, ["new"]), (needed, ["call_1", "new"])):
+            _, rendered = delegation.render_result_blocks([*results, newer], window_chars=used + header + shown)
+            assert rendered == expected
+
+
+def test_short_answer_is_never_cut():
+    runtime = accepted(output="It is smoking.")
+    newer = delegation.DelegationResult(call_id="new", question="q", output="y" * 1900)
+    used = len(f"Question: {newer.question}\nAnswer: {newer.output}")
+    window = used + len("Question: Is the pot overheated?\nAnswer: It is")
+    block, rendered = delegation.render_result_blocks(
+        [*delegation.unanswered_results(runtime), newer], window_chars=window
+    )
+    assert "It is" not in block
+    assert rendered == ["new"]
+
+
+def test_partly_cut_answer_is_shown_and_booked():
+    runtime = accepted(call_id="old", output="The oldest answer. " + "y" * 1900)
+    for call_id in ("mid", "new"):
+        runtime = accepted(call_id=call_id, output="x" * 1500, runtime=runtime)
+    block, rendered, runtime = _committed_reply(runtime, chunk="c0")
+    assert "The oldest answer." in block
+    assert "y" * 1900 not in block
+    assert rendered == ["old", "mid", "new"]
+    assert delegation.unanswered_results(runtime, chunk="c1") == []
 
 
 def test_rendered_block_is_empty_without_results():
