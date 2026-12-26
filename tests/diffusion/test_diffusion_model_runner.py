@@ -1312,6 +1312,93 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch, su
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_execute_stepwise_empty_cache_before_final_handoff(monkeypatch):
+    """Release the streaming request only on its terminal step."""
+    output = DiffusionOutput(output="final")
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner.pipeline = _ChunkStepPipeline([output])
+    runner.od_config.streaming_output = True
+    runner.od_config.step_execution = True
+    runner.od_config.stage_id = 1
+    runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+
+    calls = []
+    platform = _fake_platform_for_peak_memory()
+    platform.is_available = lambda: False
+    platform.empty_cache = lambda: calls.append("release")
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", platform)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(runner, "_maybe_send_stage_payload", lambda _reqs, _outputs: calls.append("send"))
+
+    request = OmniDiffusionRequest(
+        prompt="a prompt",
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2),
+        request_id="req",
+    )
+    scheduler_output = DiffusionSchedulerOutput(
+        step_id=0,
+        finished_req_ids=set(),
+        scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_running_reqs=1,
+        num_waiting_reqs=0,
+    )
+    DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    assert calls == []
+
+    scheduler_output.step_id = 1
+    scheduler_output.scheduled_new_reqs = []
+    scheduler_output.scheduled_cached_reqs = CachedRequestData(request_ids=[request.request_id])
+    DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    assert calls == ["release", "send"]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_stepwise_cache_failure_preserves_both_completed_requests(monkeypatch):
+    """Keep both terminal outputs when the optional release fails twice in one step."""
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner.pipeline = _FinalOnlyStepPipeline()
+    runner.od_config.step_execution = True
+    runner.od_config.stage_id = 1
+    runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+    calls = []
+
+    def release():
+        calls.append("release")
+        raise RuntimeError("allocator unavailable")
+
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    platform = _fake_platform_for_peak_memory()
+    platform.is_available = lambda: False
+    platform.empty_cache = release
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", platform)
+    monkeypatch.setattr(runner, "_maybe_send_stage_payload", lambda reqs, outputs: calls.append(reqs[0].request_id))
+    requests = [
+        OmniDiffusionRequest(
+            prompt="test", sampling_params=OmniDiffusionSamplingParams(num_inference_steps=1), request_id=rid
+        )
+        for rid in ("a", "b")
+    ]
+    sched = DiffusionSchedulerOutput(
+        step_id=0,
+        finished_req_ids=set(),
+        scheduled_new_reqs=[NewRequestData(request_id=req.request_id, req=req) for req in requests],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_running_reqs=2,
+        num_waiting_reqs=0,
+    )
+
+    results = DiffusionModelRunner.execute_stepwise(runner, sched)
+    assert calls == ["release", "a", "release", "b"]
+    for req in requests:
+        output = results.get_request_output(req.request_id)
+        assert output.finished and output.result.error is None
+        assert torch.equal(output.result.output, torch.ones(1, 1))
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_execute_stepwise_prepares_typed_media(monkeypatch):
     runner = _make_runner(cache_backend=None, cache_backend_name=None)
     runner.pipeline = _ChunkStepPipeline([DiffusionOutput(media=_raw_video_media())])
@@ -1751,6 +1838,89 @@ def test_execute_model_batch_uses_runner_output_helper(monkeypatch):
 
     assert [runner_output.result.output for runner_output in result.runner_outputs] == ["a", "b"]
     assert helper_calls == [(["req-0", "req-1"], ["a", "b"])]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("enabled", "aborted", "raises"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+)
+def test_execute_model_empty_cache_before_stage_end(monkeypatch, enabled, aborted, raises):
+    """Check output preparation, optional cache release and handoff in order."""
+    calls = []
+    warning = Mock()
+    monkeypatch.setattr(model_runner_module.logger, "warning", warning)
+
+    def release():
+        calls.append("release")
+        if raises:
+            raise RuntimeError("allocator unavailable")
+
+    platform = _fake_platform_for_peak_memory()
+    platform.empty_cache = release
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", platform)
+    output = DiffusionOutput(
+        output={"payload": torch.ones(1)},
+        to_cpu=True,
+        aborted=aborted,
+    )
+    runner = _make_batch_runner(_BatchPipeline(outputs=[output]))
+    runner.od_config.stage_id = 1
+    if enabled:
+        runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+
+    prepare = runner._prepare_output_for_transport
+
+    def prepare_output(*args):
+        prepared = prepare(*args)
+        calls.append("prepared")
+        return prepared
+
+    def send_stage_payload(_, outputs):
+        assert len(outputs) == 1 and outputs[0] is output
+        assert outputs[0].output["payload"].device.type == "cpu"
+        calls.append("send")
+
+    monkeypatch.setattr(runner, "_prepare_output_for_transport", prepare_output)
+    monkeypatch.setattr(runner, "_maybe_send_stage_payload", send_stage_payload)
+    DiffusionModelRunner.execute_model_batch(runner, _make_scheduler_output(num_reqs=1), runner.od_config)
+
+    assert calls == (["prepared", "release", "send"] if enabled and not aborted else ["prepared", "send"])
+    if raises:
+        warning.assert_called_once()
+        assert "allocator unavailable" in str(warning.call_args)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("completed_count", [0, 2])
+def test_stage_end_cache_release_requires_successful_real_output(monkeypatch, completed_count):
+    """Ignore dummy, failed and aborted results and release at most once per batch."""
+    from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
+
+    empty_cache = Mock()
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "empty_cache", empty_cache)
+    runner = _make_batch_runner(_BatchPipeline(outputs=[]))
+    runner.od_config.stage_id = 1
+    runner.od_config.additional_config = {"empty_cache_before_stage_end": True}
+    reqs = [
+        OmniDiffusionRequest(prompt="test", sampling_params=OmniDiffusionSamplingParams(seed=1), request_id=request_id)
+        for request_id in (DUMMY_DIFFUSION_REQUEST_ID, "failed", "aborted", "completed-0", "completed-1")
+    ]
+    outputs = [
+        DiffusionOutput(),
+        DiffusionOutput(error="generation failed"),
+        DiffusionOutput(aborted=True),
+        DiffusionOutput(),
+        DiffusionOutput(),
+    ]
+    size = 3 + completed_count
+
+    runner._maybe_empty_cache_before_stage_end(reqs[:size], outputs[:size])
+
+    assert empty_cache.call_count == int(completed_count > 0)
 
 
 @pytest.mark.core_model
