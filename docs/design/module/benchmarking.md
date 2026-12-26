@@ -225,6 +225,15 @@ identifies these distinct boundaries; realtime results also record target and
 mux FPS. The values are not interchangeable across scopes. Existing baseline
 keys, numeric thresholds and legacy raw-result projections retain their meaning.
 
+The LingBot DFX performance cases use the default Boardwalk image. During
+workload preparation, `ImageAsset` downloads the JPEG into the local vLLM
+asset cache on a cache miss. The client encodes it once and reuses the same
+data URL for warmup and measured sessions. Image download and encoding
+finish before timing starts. TTFC still runs from completion of the
+`session.start` send to receipt of the first media chunk, including server
+image decoding. Result metadata records the source URL in `workload_image`
+and the delivery method in `workload_image_transport`.
+
 LingBot performance is configured through `tests/dfx/perf` and its ordinary
 recorded JSON hardware baselines. Candidate runs do not restart a live reference
 or derive a calibration/CV limit. Each workload has a distinct excluded

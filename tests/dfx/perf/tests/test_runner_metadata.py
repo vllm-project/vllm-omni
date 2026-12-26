@@ -2181,13 +2181,25 @@ def _realtime_video_perf_record():
     }
 
 
-def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
-    from pathlib import Path
+def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(
+    monkeypatch, mocker, pytestconfig, tmp_path
+):
+    from vllm.assets.image import ImageAsset
 
     from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark as runner
-    from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
+    from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        bind_realtime_video,
+        build_serve_args,
+        get_realtime_video_samples,
+        make_realtime_video_warmup,
+    )
 
+    asset = ImageAsset("2560px-Gfp-wisconsin-madison-the-nature-boardwalk")
+    image = tmp_path / f"{asset.name}.jpg"
+    image.write_bytes(b"foo")
+    get_path = mocker.patch.object(ImageAsset, "get_path", autospec=True, return_value=image)
     expected = [
         ("cuda", "H100", 2, "bf16_sp2"),
         ("npu", "A2", 4, "a2_sp4"),
@@ -2208,11 +2220,18 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert args.realtime_video_num_chunks == 40 and args.realtime_video_warmup_num_chunks == 8
         assert args.realtime_video_warmup_chunks == 6 and args.ready_check_timeout_sec == 0
         assert (args.realtime_video_width, args.realtime_video_height, args.realtime_video_seed) == (832, 480, 42)
-        assert args.realtime_video_image == (
-            "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/"
-            "2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg"
-        )
-        assert f"workload_image={args.realtime_video_image}" in args.metadata
+        get_path.reset_mock()
+        samples = get_realtime_video_samples(args)
+        assert len(samples) == args.num_prompts
+        request = MixRequestFuncInput(prompt="", api_url=args.endpoint, prompt_len=0, output_len=0, model=args.model)
+        warmup = make_realtime_video_warmup(bind_realtime_video(samples[0], request))
+        for sample in [warmup.video_sample, *samples]:
+            payload = sample.workload.session_start_payload(args.model)
+            assert payload["image_reference"] == {"image_url": "data:image/jpeg;base64,Zm9v"}
+        get_path.assert_called_once_with(asset, "jpg")
+        source = f"https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/{image.name}"
+        assert f"workload_image={source}" in args.metadata
+        assert "workload_image_transport=data_url" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
         assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
