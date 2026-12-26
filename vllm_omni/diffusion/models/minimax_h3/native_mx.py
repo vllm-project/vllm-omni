@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.quantization.npu_int import NativeIntLinear
 from vllm_omni.quantization.npu_mx import NativeMXLinear, NativeMXLinearMethod
 
 from .offline_quantization import MX4_SCHEMES, MX8_SCHEME
@@ -42,11 +43,11 @@ def _native_mx_causal_attention(self: nn.Module, x: torch.Tensor) -> torch.Tenso
     return self.proj(x)
 
 
-def _install_native_mx_audio_attention(model: nn.Module) -> None:
+def _install_native_audio_attention(model: nn.Module) -> None:
     """Bind instance-local forward on patched audio attention modules without mutating globals."""
     for module in model.modules():
         qkv = getattr(module, "qkv", None)
-        if not isinstance(qkv, NativeMXLinear):
+        if not isinstance(qkv, (NativeMXLinear, NativeIntLinear)):
             continue
         if qkv.bias is not None or not all(
             hasattr(module, a)
@@ -79,13 +80,15 @@ def install_native_mx_vae(model: nn.Module, checkpoint: OfflineComponentCheckpoi
             raise ValueError(f"{path}: {exc}") from exc
         count += 1
     if count:
-        _install_native_mx_audio_attention(model)
+        _install_native_audio_attention(model)
     logger.info("Installed H3 native MX VAE mode=%s matrices=%d", checkpoint.execution_mode, count)
     return count
 
 
 class H3NativeMXConfig(QuantizationConfig):
     """Delivery-driven model-local MX config; no global quantization override."""
+
+    _method_cls: type[LinearMethodBase] = NativeMXLinearMethod
 
     def __init__(self, targets: dict[str, int]) -> None:
         super().__init__()
@@ -107,23 +110,27 @@ class H3NativeMXConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict) -> H3NativeMXConfig:
-        raise ValueError("H3 native MX is selected through offline_quantization.execution_mode")
+        raise ValueError(f"{cls.__name__} is selected through offline_quantization.execution_mode")
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> LinearMethodBase | None:
         if not isinstance(layer, LinearBase):
             return None
         bits = self.targets.get(prefix.removeprefix("transformer."))
-        return NativeMXLinearMethod(bits) if bits else UnquantizedLinearMethod()
+        return self._method_cls(bits) if bits else UnquantizedLinearMethod()  # type: ignore[call-arg]
 
     def validate_model_targets(self, model: nn.Module) -> None:
         installed = {
             n: m.quant_method.bits
             for n, m in model.named_modules()
-            if isinstance(getattr(m, "quant_method", None), NativeMXLinearMethod)
+            if isinstance(getattr(m, "quant_method", None), self._method_cls)
         }
         if installed != self.targets:
-            diff = {k: (self.targets.get(k), installed.get(k)) for k in self.targets | installed}
-            raise ValueError(f"native MX target mismatch: { {k: v for k, v in diff.items() if v[0] != v[1]} }")
+            diff = {k: p for k in self.targets | installed if (p := (self.targets.get(k), installed.get(k)))[0] != p[1]}
+            raise ValueError(f"{self.get_name()} target mismatch: {diff}")
+
+    @classmethod
+    def _scheme_bits(cls, scheme: str) -> int | None:
+        return _target_bits(scheme)
 
     @classmethod
     def from_checkpoint(cls, checkpoint: OfflineComponentCheckpoint) -> H3NativeMXConfig:
@@ -137,17 +144,17 @@ class H3NativeMXConfig(QuantizationConfig):
             module = name.removesuffix(".weight")
             if diffusers_weights:
                 if (target := _resolve_native_target(module)) is None:
-                    raise ValueError(f"unsupported native MX H3 projection: {module}")
+                    raise ValueError(f"unsupported {cls.__name__} H3 projection: {module}")
                 module = target[0]
             scheme = checkpoint.description.get(name, "FLOAT")
-            if scheme != "FLOAT" and _target_bits(scheme) is None:
+            if scheme != "FLOAT" and cls._scheme_bits(scheme) is None:
                 raise ValueError(f"{cls.__name__} incompatible delivery format: {scheme}")
             schemes.setdefault(module, set()).add(scheme)
         targets = {}
         for name, values in schemes.items():
             if len(values) != 1:
-                raise ValueError(f"native MX fused projections must share one delivery scheme: {name}")
-            if (bits := _target_bits(next(iter(values)))) is not None:
+                raise ValueError(f"{cls.__name__} fused projections must share one delivery scheme: {name}")
+            if (bits := cls._scheme_bits(next(iter(values)))) is not None:
                 targets[name] = bits
-        logger.info("H3 native MX mode=%s target_modules=%d", checkpoint.execution_mode, len(targets))
+        logger.info("%s mode=%s target_modules=%d", cls.__name__, checkpoint.execution_mode, len(targets))
         return cls(targets)
