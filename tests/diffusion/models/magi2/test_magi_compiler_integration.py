@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import patch
@@ -531,24 +532,7 @@ def test_bound_attention_traces_without_magi_compiler() -> None:
 
 
 @pytest.mark.cpu
-def test_conditioning_invalidates_peer_graphs_only_when_staging() -> None:
-    pipe = object.__new__(Magi2Pipeline)
-    nn.Module.__init__(pipe)
-    pipe._is_output_rank = False
-    pipe._transformer_is_layerwise_offloaded = False
-    pipe.transformer = _tiny_magi_model()
-    pipe.transformer.block._magi2_graph_manager = manager = object()
-    pipe._text_encoder_tp = 2
-    with pipe._conditioning_memory_window():
-        assert pipe.transformer.block._magi2_graph_manager is manager
-    pipe._text_encoder_tp = 1
-    with patch.object(pipe.transformer, "to") as move, pipe._conditioning_memory_window():
-        assert not hasattr(pipe.transformer.block, "_magi2_graph_manager")
-    move.assert_not_called()
-
-
-@pytest.mark.cpu
-def test_preload_cpu_guard_and_conditioning_memory_window_without_magi_compiler() -> None:
+def test_preload_cpu_guard_without_magi_compiler() -> None:
     model = _tiny_magi_model(seed=31)
     install_magi2_preload_cpu_guard(model)
 
@@ -561,27 +545,6 @@ def test_preload_cpu_guard_and_conditioning_memory_window_without_magi_compiler(
     install_magi2_preload_cpu_guard(fresh_model)
     fresh_model.to(dtype=torch.bfloat16)
     assert next(fresh_model.block.parameters()).dtype == torch.bfloat16
-
-    to_calls: list[object] = []
-
-    class _SpyTransformer(nn.Module):
-        def to(self, *args: object, **kwargs: object):
-            to_calls.append((args, kwargs))
-            return self
-
-    pipe = object.__new__(Magi2Pipeline)
-    nn.Module.__init__(pipe)
-    pipe._is_output_rank = True
-    pipe._transformer_is_layerwise_offloaded = False
-    pipe._transformer_is_hsdp = False
-    pipe._transformer_is_magi_offloaded = True
-    pipe._text_encoder_tp = 1
-    pipe.device_str = "cpu"
-    pipe.transformer = _SpyTransformer()  # type: ignore[assignment]
-
-    with pipe._conditioning_memory_window():
-        pass
-    assert to_calls == []
 
 
 @pytest.mark.cpu
@@ -1053,9 +1016,7 @@ def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.
     pipe = object.__new__(Magi2Pipeline)
     nn.Module.__init__(pipe)
     pipe.device_str = str(device)
-    pipe._is_output_rank = True
-    pipe._transformer_is_layerwise_offloaded = False
-    pipe._text_encoder_tp = 1
+    pipe._dit_needs_restore = False
     pipe.transformer = _tiny_magi_model(seed=131, params_dtype=torch.bfloat16).to(device)
     sampler = _tiny_magi_sampler(pipe.transformer)
     step = sampler.prepare_model_input(
@@ -1082,7 +1043,8 @@ def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.
 
     with torch.inference_mode():
         check_capture_and_replay()
-        with pipe._conditioning_memory_window():
+        with ExitStack() as stage:
+            pipe._stage_dit_on_cpu(stage)
             assert not hasattr(pipe.transformer.block, "_magi2_graph_manager")
             assert next(pipe.transformer.block.parameters()).device.type == "cpu"
         check_capture_and_replay()
