@@ -150,6 +150,27 @@ Content-Type: application/json
 | `true_cfg_scale` | float | model defaults | True CFG scale (model-specific parameter, may be ignored if not supported) |
 | `seed` | integer | null | Random seed for reproducibility |
 
+#### FLUX.2 Klein and FLUX.3 samplers
+
+Set `"sampler"` in `extra_args` to select the sampler. Supported values are
+`euler` (default), `res_multistep`, `heun`, and `dpmpp_2m`. Omitting `sampler`
+or selecting `euler` keeps the Flow Matching Euler update over the model's
+sigma schedule. `res_multistep` and `dpmpp_2m` use one model evaluation per
+step; `heun` evaluates the model again at the Euler proposal, so an N-step
+schedule ending at zero uses `2N - 1` evaluations. Disable cache acceleration
+when using Heun. The FLUX.3 flow-map (sd) variant accepts only `euler`, and
+FLUX.2 Klein rejects schedulers configured with `stochastic_sampling`.
+
+```bash
+curl -X POST http://localhost:8000/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "a fox sitting in a sunlit forest",
+    "num_inference_steps": 20,
+    "extra_args": {"sampler": "dpmpp_2m"}
+  }' | jq -r '.data[0].b64_json' | base64 -d > fox.png
+```
+
 ### Response Format
 
 ```json
