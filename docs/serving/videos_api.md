@@ -624,8 +624,8 @@ second=$(curl -s http://localhost:8091/v1/videos \
   positions at zero, as for a standalone clip, while the hidden overlap, its
   guide and the cached chain timeline stay the same. The offset moves the
   target, every audio row, video references, latent guides and frame-indexed
-  guides together, so the two clocks differ only in the target's RoPE distance
-  to the text and to static image references. `POST /v1/videos` and
+  guides together, so the two clocks differ only in the RoPE distance between
+  those rows and the text and static image references. `POST /v1/videos` and
   `POST /v1/videos/sync` refuse any other value with 400. `window` cannot be
   combined with `long_video_mode=continuation`, the Ref2VA default with
   `long_video=true`: `POST /v1/videos/sync` returns 400 for it, and a

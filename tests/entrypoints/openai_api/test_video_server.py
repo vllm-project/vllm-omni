@@ -5381,6 +5381,18 @@ def test_a_valid_continuation_clock_renews_its_sources(test_client, mocker: Mock
     assert all(time.time() - (latents / f"{job}.done").stat().st_mtime < 5 for job in sources)
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_an_invalid_continuation_clock_is_refused_without_latent_sources(
+    test_client, mocker: MockerFixture, tmp_path, endpoint
+):
+    _mock_encode_video_bytes(mocker)
+    _serve_latent_directory(test_client.app.state.openai_serving_video._engine_client, tmp_path)
+    data = {"prompt": "A lighthouse at dusk.", "extra_params": json.dumps({"continuation_clock": "chain"})}
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 400
+    assert "MiniMax H3 continuation_clock must be one of global, window" in response.text
+
+
 def test_a_continue_into_source_is_held_from_acceptance_until_the_job_ends(
     test_client, mocker: MockerFixture, monkeypatch, tmp_path
 ):
