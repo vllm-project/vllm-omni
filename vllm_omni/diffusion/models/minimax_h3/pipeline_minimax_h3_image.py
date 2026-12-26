@@ -31,6 +31,7 @@ import os
 import weakref
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import cached_property
 from itertools import groupby
@@ -70,6 +71,7 @@ from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
 )
 from vllm_omni.platforms import current_omni_platform
 
+from .comfy_image import install, remaining
 from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
@@ -343,6 +345,7 @@ class MiniMaxH3ImagePipeline(
 ):
     """MiniMax-H3-Image t2i / edit (one image per request)."""
 
+    comfy_image: bool = False
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -422,7 +425,19 @@ class MiniMaxH3ImagePipeline(
         from vllm_omni.quantization import resolve_component_quant_config
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
-        self._transformer_quantized = transformer_quant_config is not None
+        self.comfy_image = release.get("comfy_image", False)
+        if type(self.comfy_image) is not bool:
+            raise ValueError("_minimax_h3.comfy_image must be a boolean")
+        if self.comfy_image:
+            if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()) or parallel.world_size != 1:
+                raise ValueError("Comfy H3 Image requires one CUDA or Ascend device")
+            if od_config.quantization_config or offload_enabled(od_config) or od_config.enable_sleep_mode:
+                raise ValueError(
+                    "Comfy H3 Image uses mapped projections and requires default quantization and offload settings"
+                )
+            if od_config.dtype != torch.bfloat16 or self.num_steps != 6:
+                raise ValueError("Comfy H3 Image requires BF16 compute and the six-step PDD schedule")
+        self._transformer_quantized = self.comfy_image or transformer_quant_config is not None
         npu = self.device.type == "npu"
         attention_cls = MiniMaxH3Attention
         if npu:
@@ -432,9 +447,13 @@ class MiniMaxH3ImagePipeline(
                 from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
                 attention_cls = MiniMaxH3ImageNPUAttention
-        self.transformer = MiniMaxH3DiTModel(
-            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
-        )
+        with torch.device("cpu") if self.comfy_image else nullcontext():
+            self.transformer = MiniMaxH3DiTModel(
+                od_config,
+                quant_config=transformer_quant_config,
+                attention_cls=attention_cls,
+                comfy_image=self.comfy_image,
+            )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         can_reuse_text = (
@@ -550,7 +569,7 @@ class MiniMaxH3ImagePipeline(
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
-            text_model_init_device=torch.device("cpu") if offloads_text else None,
+            text_model_init_device=torch.device("cpu") if offloads_text or self.comfy_image else None,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
@@ -571,6 +590,9 @@ class MiniMaxH3ImagePipeline(
                     fall_back_to_pt=False,
                 )
             )
+        if self.comfy_image:
+            install(self.transformer, self.text_encoder, root, self.device, self.num_steps)
+            self.weights_sources = []
         cudnn_sdp = additional.get("text_encoder_cudnn_sdp", True)
         if type(cudnn_sdp) is not bool:
             raise ValueError(f"text_encoder_cudnn_sdp must be a bool, got {cudnn_sdp!r}")
@@ -680,6 +702,13 @@ class MiniMaxH3ImagePipeline(
         set_torch_threads_for_runtime()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.comfy_image:
+            weights = (
+                (f"{component}.{name}", tensor)
+                for component in ("transformer", "text_encoder")
+                for name, tensor in remaining(self.model_root, component, self.num_steps)
+            )
+
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
             if component not in ("transformer", "text_encoder"):

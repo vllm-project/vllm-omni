@@ -422,6 +422,7 @@ def test_ordinary_load_finalizes_post_load_weights_once(monkeypatch):
     class _OrdinaryPipeline(torch.nn.Module):
         def __init__(self):
             super().__init__()
+            self.comfy_image = False
             self.weights_sources = ()
             self.vae = torch.nn.Module()
             self.post_load_calls = 0
