@@ -2442,7 +2442,14 @@ def _build_model_config(
         kwargs["recompute_preemption"] = topology.recompute_preemption
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
-    kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.update(
+        resolve_stage_runner_args(
+            deploy,
+            topology,
+            stage_deploy,
+            has_downstream_stages=bool(kwargs["has_downstream_stages"]),
+        )
+    )
     kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
     kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
@@ -2833,6 +2840,11 @@ class VllmOmniConfig:
             )
             for topology in pipeline_cfg.stages
         )
+        if pipeline_cfg.model_type == "minimax_h3_disaggregated_decode":
+            from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_component_offload
+
+            distribute_component_offload(stage_configs)
+
         if strategy_result is not None:
             from vllm_omni.config.composable_parallel import check_device_layout
 

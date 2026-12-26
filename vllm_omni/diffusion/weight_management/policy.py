@@ -129,6 +129,7 @@ class OffloadPolicy:
         from vllm_omni.diffusion.weight_management.interfaces import ExecutionOffloadFacts
 
         return ExecutionOffloadFacts(
+            enabled=any(s.setting is not None for s in self.selectors),
             weight_collectives=self.any_allgather(),
             text_encoder_allgather=any(
                 s.uses_allgather and (s.by == "name" or s.key == "text_encoder") for s in self.selectors
