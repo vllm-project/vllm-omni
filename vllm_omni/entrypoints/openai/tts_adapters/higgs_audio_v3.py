@@ -181,6 +181,7 @@ class HiggsAudioV3Adapter(ARTTSAdapter):
 
     stage_keys = frozenset({"higgs_audio_v3"})
     name = "higgs_audio_v3"
+    reports_length_truncation = True
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate higgs_audio_v3 request parameters."""
