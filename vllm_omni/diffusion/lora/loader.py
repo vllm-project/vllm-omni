@@ -315,7 +315,9 @@ def _partition_diffusion_model_lora_keys(
     return legacy, rest
 
 
-def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def _apply_diffusers_lora_alpha_scaling(
+    state_dict: dict[str, torch.Tensor], *, skip_unmatched: bool = False
+) -> dict[str, torch.Tensor]:
     """Fold Diffusers-format LoRA alpha values into their B matrices."""
     scaled_state_dict = dict(state_dict)
     for alpha_key in (key for key in state_dict if key.endswith(".alpha")):
@@ -323,6 +325,8 @@ def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> 
         lora_a_key = f"{base_key}.lora_A.weight"
         lora_b_key = f"{base_key}.lora_B.weight"
         if lora_a_key not in state_dict or lora_b_key not in state_dict:
+            if skip_unmatched:
+                continue
             raise ValueError(f"LoRA alpha key {alpha_key!r} does not have matching lora_A and lora_B weights.")
 
         rank = state_dict[lora_a_key].shape[0]
@@ -645,6 +649,8 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                     raise ValueError(f"Converter for Lora weights not found for {self.__class__.__name__}")
 
                 state_dict = converter(state_dict)
+            elif any(k.endswith(".alpha") for k in state_dict):
+                state_dict = _apply_diffusers_lora_alpha_scaling(state_dict, skip_unmatched=True)
 
             state_dict = _remap_state_dict_keys(
                 state_dict,
