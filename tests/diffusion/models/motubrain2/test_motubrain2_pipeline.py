@@ -124,6 +124,44 @@ def test_load_policy_selects_checkpoint(monkeypatch, tmp_path, mxfp8, files, mis
             pipeline_motubrain2._load_policy(*args)
 
 
+@pytest.mark.parametrize(
+    ("options", "env", "supported", "error"),
+    [
+        ({}, "0", False, None),
+        ({}, "1", True, None),
+        ({"encoder_offload": False}, "1", False, None),
+        ({"encoder_offload": True}, "0", True, None),
+        ({"encoder_offload": "false"}, "0", True, (ValueError, "encoder_offload must be true or false")),
+        ({"encoder_offload": True, "encoder_device": "cpu"}, "0", True, (ValueError, "requires a CUDA encoder_device")),
+        ({"encoder_device": "cpu"}, "1", True, (ValueError, "requires a CUDA encoder_device")),
+        ({"encoder_offload": True}, "0", False, (ImportError, "--encoder-offload")),
+        ({}, "1", False, (ImportError, "--encoder-offload")),
+    ],
+)
+def test_native_encoder_offload(monkeypatch, tmp_path, options, env, supported, error):
+    monkeypatch.setenv("MOTUBRAIN_ENCODER_OFFLOAD", env)
+
+    def add_policy_options(parser):
+        if supported:
+            parser.add_argument("--encoder-offload", action="store_true")
+
+    policy = SimpleNamespace(from_options=lambda args: args)
+    cli = SimpleNamespace(add_policy_options=add_policy_options)
+    monkeypatch.setitem(sys.modules, "motubrain2.inference.policy", SimpleNamespace(RawPolicy=policy))
+    monkeypatch.setitem(sys.modules, "motubrain2.inference.__main__", cli)
+    monkeypatch.setattr(pipeline_motubrain2, "_check_native_dit_cache", lambda args: None)
+    for name in ("config.json", "profile.json", "model.safetensors"):
+        (tmp_path / name).touch()
+    config = {"bundle": tmp_path, "text_encoder": "text", "wan": "wan", **options}
+    args = config, str(tmp_path), torch.device("cuda"), torch.bfloat16
+    if error:
+        with pytest.raises(error[0], match=error[1]):
+            pipeline_motubrain2._load_policy(*args)
+        return
+    loaded = pipeline_motubrain2._load_policy(*args)
+    assert loaded.encoder_offload is options.get("encoder_offload", env == "1")
+
+
 class _RecordingPolicy:
     def __init__(self, field=None):
         self.model = torch.nn.Linear(1, 1)
