@@ -45,6 +45,7 @@ class DistributedOperator:
     exec: Callable[[TileTask], torch.Tensor] | None
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
     runner: VaeTileRunner | None = None
+    tile_output_slice: tuple[slice, ...] | None = None
 
 
 def is_image_tile(tensor: torch.Tensor) -> bool:
@@ -190,6 +191,9 @@ class DistributedVaeExecutor:
             tid_coord_map = {task.tile_id: task.grid_coord for task in tiletask_list}
             local_tasks = self.local_tasks(tiletask_list)
             local_results = dispatch_tiles(local_tasks, operator.exec, getattr(operator, "runner", None))
+            output_slice = getattr(operator, "tile_output_slice", None)
+            if output_slice is not None:
+                local_results = [(tid, value[output_slice]) for tid, value in local_results]
 
         # 3. compute shape per rank
         global_padding_shape = self._compute_global_padding_shape(local_results, z.ndim, z.device)
@@ -268,7 +272,12 @@ class DistributedVaeMixin:
         return self._execute_image_tiles(z, "decode", native)
 
     def _execute_image_tiles(
-        self, tensor: torch.Tensor, operation: Literal["encode", "decode"], native: ImageForward | None
+        self,
+        tensor: torch.Tensor,
+        operation: Literal["encode", "decode"],
+        native: ImageForward | None,
+        *,
+        tile_output_slice: tuple[slice, ...] | None = None,
     ) -> torch.Tensor:
         encode = operation == "encode"
         runner = self.vae_tile_encode_runner if encode else self.vae_tile_runner
@@ -312,6 +321,7 @@ class DistributedVaeMixin:
             exec=exec_one,
             merge=getattr(self, f"{prefix}_merge"),
             runner=runner if image is not None else None,
+            tile_output_slice=tile_output_slice,
         )
         if image is not None:
             tensor = image
