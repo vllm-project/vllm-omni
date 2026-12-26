@@ -468,6 +468,29 @@ def _encode_raw_audio(
 # ===================================================================
 
 
+def _patch_cap_enabled_from_env() -> bool:
+    """Resolve ``VLLM_OMNI_SPEECH_PATCH_CAP`` with the usual truthy spellings."""
+    return os.environ.get("VLLM_OMNI_SPEECH_PATCH_CAP", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _max_audio_patches_for(text_tokens: int, cap_enabled: bool) -> int:
+    """Upstream VoxCPM2 retry_badcase clamps max_len at text_len * 6 + 10
+    patches; 0 disables the cap (attribution use)."""
+    return text_tokens * 6 + 10 if (text_tokens and cap_enabled) else 0
+
+
+def _max_audio_patches_for_target(target_token_count: int | None, cap_enabled: bool) -> int:
+    """Cap bound from the FULL target token count.
+
+    ``None`` means the full count is unavailable (chunked prefill without
+    ``text_token_ids``: the first-chunk span undercounts the target) and
+    yields 0 — a partial first-chunk span must not become the bound, or
+    legitimate audio would be truncated by default."""
+    if not target_token_count:
+        return 0
+    return _max_audio_patches_for(target_token_count, cap_enabled)
+
+
 @dataclasses.dataclass
 class _RequestState:
     request_id: str
@@ -489,6 +512,7 @@ class _RequestState:
     # Shape (n_pad_frames, feat_dim) on GPU. None before first decode.
     decode_pad: torch.Tensor | None = None
     decode_step_count: int = 0
+    max_audio_patches: int = 0
     request_start_time: float = 0.0
     prefill_completed: bool = False
     is_last_prefill_chunk: bool = False
@@ -519,7 +543,8 @@ def finish_graph_prefills(pending_requests) -> None:
     """Release prefill inputs only after the final chunk produced its patch."""
     for state, is_prefill, _, _ in pending_requests:
         if is_prefill and state.is_last_prefill_chunk:
-            state.decode_step_count = 0
+            state.decode_step_count = 1
+            # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
             state.request_start_time = time.perf_counter()
             state.prefill_completed = True
             state.prefill_embeds = None
@@ -2396,6 +2421,13 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.decode_step_count += 1
                 if state.decode_step_count >= self._max_decode_steps:
                     state.is_stopping = True
+                elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+                    logger.warning(
+                        "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
+                        state.request_id,
+                        state.decode_step_count,
+                    )
+                    state.is_stopping = True
 
         self._perf.start("unified.copy_inputs")
         model_state = getattr(self, "_mrv2_model_state", None)
@@ -3020,6 +3052,13 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if state.decode_step_count >= self._max_decode_steps:
             logger.warning("MAX_DECODE_STEPS for %s (%d), forcing stop", state.request_id, state.decode_step_count)
             state.is_stopping = True
+        elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+            logger.warning(
+                "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
+                state.request_id,
+                state.decode_step_count,
+            )
+            state.is_stopping = True
 
         h = base_lm_out.unsqueeze(0) if base_lm_out.ndim == 1 else base_lm_out
         lm_h = tts.fsq_layer(h)
@@ -3046,6 +3085,13 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             if state.decode_step_count >= self._max_decode_steps:
                 logger.warning(
                     "MAX_DECODE_STEPS for %s (%d), forcing stop",
+                    state.request_id,
+                    state.decode_step_count,
+                )
+                state.is_stopping = True
+            elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+                logger.warning(
+                    "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
                     state.request_id,
                     state.decode_step_count,
                 )
@@ -3252,7 +3298,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             pred_feat_i = pred_feats[i : i + 1]
             curr_embed_i = curr_embeds[i : i + 1]
             self._commit_decode_state(state, stop_logits_list[i], curr_embed_i, pred_feat_i)
-            state.decode_step_count = 0
+            state.decode_step_count = 1
+            # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
             state.request_start_time = time.perf_counter()
             state.prefill_completed = True
             state.prefill_masks = None
@@ -3295,7 +3342,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         self._perf.stop("prefill.feat_encoder")
 
         self._commit_decode_state(state, stop_logits, curr_embed, pred_feat)
-        state.decode_step_count = 0
+        state.decode_step_count = 1
+        # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
         state.request_start_time = time.perf_counter()
         state.prefill_completed = True
         state.prefill_embeds = None
@@ -4319,6 +4367,17 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.precomputed_is_stopping = None
                 self._discard_pending_stop_mask(state)
                 state.last_audio_patch_gpu = None
+                full_target_count = len(token_ids) if real is not None and real[0] else None
+                state.max_audio_patches = _max_audio_patches_for_target(
+                    full_target_count, _patch_cap_enabled_from_env()
+                )
+                if state.max_audio_patches == 0 and not getattr(state, "cap_unset_warned", False):
+                    state.cap_unset_warned = True
+                    logger.warning(
+                        "VoxCPM2 patch cap enabled but text_token_ids is unavailable "
+                        "for %s; renders are uncapped up to MAX_DECODE_STEPS",
+                        req_id,
+                    )
                 # SamplingParams.seed reaches vLLM's own sampler but never the
                 # CFM noise draws below, so a seeded request threads its seed
                 # into a dedicated generator here (same pattern as gepard).
