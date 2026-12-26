@@ -257,6 +257,11 @@ Downloads connect directly to a checked address. Redirect cookies stay within
 the origin that set them. For private media, use an upload where supported or a
 data URL.
 
+A data URL in `image_reference`, `video_reference` or `audio_reference` must
+name that field's media type, such as `data:image/png;base64,...` in
+`image_reference.image_url`. A data URL without the `,` separator or with
+another media type, such as `data:imagex/png`, returns HTTP 400.
+
 Remote and base64 data-URL references are bounded before decoding. Images and
 videos use vLLM's `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` limit (256 MiB by default),
 while audio uses `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` (25 MiB by default). Set

@@ -276,13 +276,56 @@ def _decode_media_bytes(
             ) from video_exc
 
 
-def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
-    if input_reference:
-        if input_reference.startswith("data:image"):
-            _, b64_data = input_reference.split(",", 1)
-        else:
-            b64_data = input_reference
+def _base64_payload(reference: str, *, media_type: str, source: str) -> str:
+    """Return the base64 payload of a reference, checking data URL headers.
 
+    Args:
+        reference: Data URL such as ``data:image/png;base64,<payload>``, or
+            raw base64, which is returned unchanged.
+        media_type: Required top-level media type, such as ``image``. A header
+            without a subtype, such as ``data:image;base64``, is accepted.
+        source: User-facing input name for error messages.
+
+    Returns:
+        The text after the first comma of a data URL, which may be empty, or
+        ``reference`` itself when it does not start with ``data:``.
+
+    Raises:
+        InvalidInputReferenceError: If a data URL has no comma separator, its
+            top-level type differs from ``media_type``, or its subtype is empty.
+    """
+    if not reference.startswith("data:"):
+        return reference
+
+    header, separator, payload = reference.partition(",")
+    if not separator:
+        raise InvalidInputReferenceError(f"Invalid {source}: malformed data URL (missing ',' separator).")
+    mime_type = header.removeprefix("data:").partition(";")[0]
+    top_level_type, slash, subtype = mime_type.partition("/")
+    if top_level_type != media_type or (slash and not subtype):
+        raise InvalidInputReferenceError(f"Invalid {source}: data URL media type must be {media_type}/*.")
+    return payload
+
+
+def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
+    """Decode an image data URL or raw base64 into an RGB image.
+
+    Args:
+        input_reference: Data URL such as ``data:image/png;base64,<payload>``,
+            or raw base64.
+        source: User-facing input name for error messages.
+
+    Returns:
+        The decoded image, converted to RGB.
+
+    Raises:
+        InvalidInputReferenceError: If the reference is empty, is a malformed
+            data URL or names another media type, or if its payload is empty,
+            is not valid base64, exceeds the image size limit, or is not an
+            image within the pixel limit.
+    """
+    if input_reference:
+        b64_data = _base64_payload(input_reference, media_type="image", source=source)
         image_bytes = decode_base64_media(b64_data, max_bytes=MAX_IMAGE_INPUT_BYTES, source=source)
         return _decode_image_bytes(image_bytes, source=source)
     raise InvalidInputReferenceError(f"Invalid {source}: image data is empty.")
@@ -325,12 +368,30 @@ def _decode_base64_video(
     keep: Literal["first", "last"] = "first",
     source_path: str | None = None,
 ) -> VideoFrames:
-    if video_reference:
-        if video_reference.startswith("data:video"):
-            _, b64_data = video_reference.split(",", 1)
-        else:
-            b64_data = video_reference
+    """Decode a video data URL or raw base64 into RGB frames.
 
+    Args:
+        video_reference: Data URL such as ``data:video/mp4;base64,<payload>``,
+            or raw base64.
+        source: User-facing input name for error messages.
+        max_frames: Most frames to keep, or ``None`` to keep every frame.
+        keep: Whether to keep the first or the last frames when
+            ``max_frames`` applies.
+        source_path: Optional path that receives the decoded bytes before
+            the frames are read. The result records it.
+
+    Returns:
+        The decoded frames with their frame rate, when known, and
+        ``source_path``.
+
+    Raises:
+        InvalidInputReferenceError: If the reference is empty, is a malformed
+            data URL or names another media type, if its payload is empty, is
+            not valid base64 or exceeds the video size limit, if ``max_frames``
+            or ``keep`` is invalid, or if the bytes are not a decodable video.
+    """
+    if video_reference:
+        b64_data = _base64_payload(video_reference, media_type="video", source=source)
         video_bytes = decode_base64_media(b64_data, max_bytes=MAX_VIDEO_INPUT_BYTES, source=source)
         if source_path is not None:
             with open(source_path, "wb") as output:
@@ -406,7 +467,7 @@ async def decode_audio_url(audio_url: str) -> str:
     audio_bytes: bytes | None = None
 
     if audio_url.startswith("data:audio"):
-        _, b64_data = audio_url.split(",", 1)
+        b64_data = _base64_payload(audio_url, media_type="audio", source="audio_reference.audio_url")
         if not b64_data:
             raise InvalidInputReferenceError("Invalid audio_reference: audio data is empty.")
         audio_bytes = decode_base64_media(

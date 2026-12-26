@@ -312,6 +312,35 @@ def test_realtime_rejects_image_reference_list_before_decoding(mocker: MockerFix
     engine.generate.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("image_url", "message"),
+    [
+        ("data:image/jpeg;base64", "malformed data URL (missing ',' separator)"),
+        ("data:imagex/jpeg;base64,{payload}", "data URL media type must be image/*"),
+    ],
+    ids=["missing-separator", "other-media-type"],
+)
+def test_realtime_rejects_malformed_image_data_url(mocker: MockerFixture, image_url, message):
+    payload = generate_synthetic_image(8, 8)["base64"]
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "test",
+                "image_reference": {"image_url": image_url.format(payload=payload)},
+            }
+        )
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert message in error["message"]
+    engine.generate.assert_not_called()
+
+
 def test_realtime_stop_during_image_preparation_skips_engine_submit(mocker: MockerFixture):
     entered = threading.Event()
     release = asyncio.Event()
