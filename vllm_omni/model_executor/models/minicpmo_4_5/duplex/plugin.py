@@ -775,7 +775,7 @@ def _apply_default_scheduler_policy(
     stage0_params: dict[str, object] = {
         "temperature": config.temperature if config.temperature is not None else 0.7,
         "top_p": config.top_p if config.top_p is not None else 0.8,
-        "top_k": config.top_k if config.top_k is not None else 20,
+        "top_k": config.top_k if config.top_k is not None else MiniCPMO45DuplexPolicy.DEFAULT_TOP_K,
         "repetition_penalty": 1.05,
     }
     stop_token_ids = _stage0_stop_token_ids(tokenizer)
@@ -1322,7 +1322,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         stage0 = deepcopy(stage0) if isinstance(stage0, dict) else {}
         stage0["temperature"] = config.temperature if config.temperature is not None else 0.7
         stage0["top_p"] = config.top_p if config.top_p is not None else 0.8
-        stage0["top_k"] = config.top_k if config.top_k is not None else 20
+        stage0["top_k"] = config.top_k if config.top_k is not None else MiniCPMO45DuplexPolicy.DEFAULT_TOP_K
         stage_sampling["0"] = stage0
         runtime_config["duplex_stage_sampling_params"] = stage_sampling
         return runtime_config

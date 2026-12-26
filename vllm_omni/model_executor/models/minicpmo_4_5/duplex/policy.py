@@ -189,6 +189,7 @@ class MiniCPMO45DuplexPolicy:
     # that fits one 448x448 tile) and the composite adds one block.
     VISION_EMBEDS_PER_FRAME = 64
     VISION_TOKENS_PER_FRAME = VISION_EMBEDS_PER_FRAME + 2  # <image> + embeds + </image>
+    DEFAULT_TOP_K = 100
     DEFAULT_MAX_NEW_SPEAK_TOKENS_PER_CHUNK = 20
     # Official streaming_generate uses this token budget as its length limit;
     # sampled terminators can close the chunk earlier.

@@ -225,9 +225,7 @@ def test_capture_off_publishes_nothing_and_computes_no_probabilities(monkeypatch
         model._commit_minicpmo45_duplex_pending_samples()
         counts[all_greedy] = (len(hits), len(softmaxes))
     assert all("probs_out" not in kwargs for kwargs in hits), "the capture side channel was requested with capture off"
-    # Every boundary decision went through the capture-off entry: the sampled
-    # path's Bernoulli computes its one parameter, the greedy decision none.
-    assert counts[False][0] >= 1 and counts[False][1] == counts[False][0]
+    assert counts[False][0] >= 1 and counts[False][1] == 0
     assert counts[True] == (counts[False][0] + 1, counts[False][1])
 
 
@@ -509,7 +507,7 @@ def test_capture_records_interrupt_reply_frame_as_forced_without_logprob() -> No
 
 
 def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> None:
-    """The listen early return replaces the policy's draw with listen and rewinds its uniform.
+    """The listen early return replaces the policy's draw with listen and rewinds its generator.
 
     The record is ``forced``/``listen_top_k_early``: the action's ``model_actions`` entry carries
     the replaced draw as ``sampled_token`` with the rewind marker ``listen_top_k_early``, and
@@ -549,7 +547,7 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
 
 def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None:
     """Stacked overrides: the mid-turn rewrite owns the reason; the action's entry keeps the draw and the early return."""
-    knobs = {"listen_top_k": 1}
+    knobs: dict[str, object] = {"listen_top_k": 1}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads={1: knobs})  # row 1's turn is open
     _enable_capture(model, payloads={1: knobs})
     logits = steps[0].clone()  # listen dominates row 1: rank 0, within 1
@@ -574,7 +572,7 @@ def test_two_early_listens_in_one_scope_keep_their_own_sampled_token() -> None:
     listening scope, each an early listen forced over a different draw (row 0 samples 18, greedy row 4
     takes 17; listen ranks second in both), drain with their own entry.
     """
-    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    knobs: dict[int, dict[str, object]] = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, states, md, steps = _setup(0, max_chars=10**6, turns_open=False, payloads=knobs)
     _enable_capture(model, payloads=knobs)
     states[4].audio_chunk_idx = 1
@@ -611,7 +609,7 @@ def test_early_return_marker_stays_on_its_action_beside_every_listen_rewrite() -
     closed turn as ``listen_top_k_early``. The scope extension carries the knobs and no marker; only the early rows'
     entries carry ``listen_top_k_early``.
     """
-    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    knobs: dict[int, dict[str, object]] = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads=knobs)
     states[0].current_turn_ended = False
     _enable_capture(model, payloads=knobs)
@@ -646,7 +644,7 @@ def test_early_return_marker_stays_on_its_action_beside_every_listen_rewrite() -
 def test_capture_boundary_logprob_is_fp32_on_bf16_logits_and_the_draw_is_unchanged() -> None:
     """BF16 logits with ``chunk_eos`` seven nats above the only other finite logit round ``p0`` to 1.0.
 
-    The draw keeps that probability, so the hit is certain either way; the record carries the fp32
+    The seeded draw hits the boundary. The record carries the fp32
     ``log p0``, neither ``0.0`` nor outside the parity tolerance. With one generator seeded as the
     capture path derives it, capture off samples the same tokens.
     """
