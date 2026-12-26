@@ -135,6 +135,21 @@ _OMNI_EXAMPLE_MODELS: dict[str, _OmniExamplesInfo] = {
         default="Qwen/Qwen2.5-Omni-7B",
         model_stage="thinker",
     ),
+    "SherryThinker": _OmniExamplesInfo(
+        default="valendra/sherryomni-1.0",
+        model_stage="thinker",
+        hf_config_name="thinker_config",
+        has_multimodal_processor=True,
+        min_transformers_version="5.22.0",
+        is_available_online=False,
+    ),
+    "SherryTalker": _OmniExamplesInfo(
+        default="valendra/sherryomni-1.0",
+        model_stage="talker",
+        hf_config_name="talker_config",
+        min_transformers_version="5.22.0",
+        is_available_online=False,
+    ),
     # ---- Qwen3-Omni MoE  ----
     "Qwen3OmniMoeForConditionalGeneration": _OmniExamplesInfo(
         default="Qwen/Qwen3-Omni-30B-A3B-Instruct",

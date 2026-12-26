@@ -20,7 +20,7 @@ import socket
 import time
 from argparse import Namespace
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -1050,6 +1050,24 @@ def _init_chat_services(
     state.online_renderer.warmup()
 
 
+class _ResponsesEngine:
+    """Keep Omni stage metrics separate from vLLM's optional RequestStateStats."""
+
+    def __init__(self, engine: EngineClient):
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    async def generate(self, *args, **kwargs):
+        async with aclosing(self._engine.generate(*args, **kwargs)) as outputs:
+            async for output in outputs:
+                if isinstance(output.metrics, dict):
+                    output = copy.copy(output)
+                    output.metrics = None
+                yield output
+
+
 class _UnsupportedAnthropicMessages:
     """Reject Anthropic Messages API calls on servers without an LLM stage.
 
@@ -1338,7 +1356,7 @@ async def omni_init_app_state(
 
     state.openai_serving_responses = (
         OpenAIServingResponses(
-            engine_client,
+            _ResponsesEngine(engine_client),
             state.openai_serving_models,
             state.online_renderer,
             request_logger=request_logger,

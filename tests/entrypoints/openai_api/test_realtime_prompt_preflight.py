@@ -1308,6 +1308,14 @@ def test_resolve_response_honors_response_level_reasoning() -> None:
     assert connection._resolve_response(response_cfg).reasoning_effort == "low"
 
 
+@pytest.mark.parametrize("parser,expected", [(None, None), (object, "low")])
+def test_sherry_audio_effort_requires_reasoning_parser(parser, expected):
+    connection, _ = _make_connection(hf_config=SimpleNamespace(model_type="sherry_omni"))
+    connection.chat_handler.parser_cls = SimpleNamespace(reasoning_parser_cls=parser)
+    cfg = types.RealtimeResponseCreateParams.model_validate({"reasoning": {"effort": "low"}})
+    assert connection._resolve_response(cfg).reasoning_effort == expected
+
+
 def test_resolve_response_drops_response_level_reasoning_for_audio() -> None:
     connection, _ = _make_connection()
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"reasoning": {"effort": "low"}})
@@ -1714,6 +1722,16 @@ def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None
 
     assert resolved.tools is not None
     assert resolved.tool_choice == "auto"
+
+
+def test_sherry_realtime_none_omits_schemas_for_spoken_result() -> None:
+    connection, _ = _make_connection(hf_config=SimpleNamespace(model_type="sherry_omni"))
+    connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
+    cfg = _function_tool_response()
+    connection.session.config.tools = cfg.tools
+    cfg.tool_choice = "none"
+    assert not connection._resolve_response(cfg).tools
+    assert connection.session.config.tools
 
 
 @pytest.mark.asyncio

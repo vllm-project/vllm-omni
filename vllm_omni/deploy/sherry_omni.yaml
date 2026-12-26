@@ -1,0 +1,40 @@
+base_config: qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    devices: "0"
+    gpu_memory_utilization: 0.765
+    max_model_len: 32768
+    max_num_seqs: 2
+    max_num_batched_tokens: 2048
+    enforce_eager: true
+    trust_remote_code: false
+    engine_extras:
+      kv_cache_memory_bytes: 1879048192
+  - stage_id: 1
+    devices: "0"
+    limit_mm_per_prompt: {audio: 0, image: 0, video: 0}
+    max_model_len: 8192
+    max_num_batched_tokens: 2048
+    gpu_memory_utilization: 0.092
+    engine_extras:
+      kv_cache_memory_bytes: 402653184
+    max_num_seqs: 2
+    enforce_eager: true
+    trust_remote_code: false
+  - stage_id: 2
+    devices: "0"
+    limit_mm_per_prompt: {audio: 0, image: 0, video: 0}
+    max_model_len: 65536
+    gpu_memory_utilization: 0.011
+    max_num_seqs: 2
+    enforce_eager: true
+    trust_remote_code: false
+
+platforms:
+  cuda:
+    cuda_mps: false
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          talker_text_projection_cache: false
+          codec_state_slots: 0

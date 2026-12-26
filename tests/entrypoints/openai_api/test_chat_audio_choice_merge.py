@@ -40,6 +40,93 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.asyncio
+async def test_responses_preserves_request_stats_and_omits_stage_metrics(mocker):
+    from vllm_omni.entrypoints.openai.api_server import _ResponsesEngine
+
+    first = make_text_omni_output()
+    first.metrics = {"stage": 1}
+    second = make_text_omni_output()
+    second.metrics = mocker.Mock(last_token_ts=12.0)
+
+    async def outputs():
+        yield first
+        yield second
+
+    engine = _ResponsesEngine(mocker.Mock(generate=outputs))
+    one, two = [result async for result in engine.generate()]
+    assert one.metrics is None and first.metrics == {"stage": 1}
+    assert two.metrics.last_token_ts == 12.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [False, True])
+async def test_sherry_full_call_has_no_audio_but_preserves_missing_audio_errors(mocker, audio_first):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.tool_parsers import ToolParserManager
+
+    serving = build_serving_chat(enable_auto_tools=True)
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    serving.parser_cls = mocker.Mock(tool_parser_cls=ToolParserManager.get_tool_parser("qwen3_xml"))
+    serving._create_audio_choice = OmniOpenAIServingChat._create_audio_choice.__get__(serving)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "¿Qué tiempo hace en Madrid?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice="auto",
+        modalities=["text", "audio"],
+    )
+
+    async def results(text, skipped):
+        answer = make_text_omni_output(text=text, finish_reason="stop")
+        audio = make_text_omni_output(text="", finish_reason="stop")
+        audio.final_output_type = "audio"
+        if skipped:
+            audio.outputs[0].multimodal_output = {"skip_generation": True}
+        for result in [audio, answer] if audio_first else [answer, audio]:
+            yield result
+
+    async def complete(text, skipped=False):
+        return await serving.chat_completion_full_generator(
+            request, results(text, skipped), "test-req", "test-model", [], mocker.MagicMock(), mocker.Mock()
+        )
+
+    call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n</tool_call>"
+    response = await complete(call, skipped=True)
+    (choice,) = response.choices
+    assert choice.finish_reason == "tool_calls" and not choice.message.audio
+    assert json.loads(choice.message.tool_calls[0].function.arguments) == {"city": "Madrid"}
+    assert isinstance(await complete(call), ErrorResponse)
+    assert isinstance(await complete("Hola"), ErrorResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_sherry_reasoning_only_length_stop(mocker, include_reasoning):
+    serving = build_serving_chat()
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    del serving._create_audio_choice
+    request = make_request(modalities=["text", "audio"], stream=False)
+    request.include_reasoning = include_reasoning
+    parser = mocker.Mock()
+    parser.extract_reasoning.return_value = ("unfinished", None)
+
+    async def results():
+        audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+        audio.final_output_type = "audio"
+        audio.outputs[0].multimodal_output = {"skip_generation": True}
+        yield audio
+        yield make_text_omni_output(text="unfinished", finish_reason="length")
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock(), reasoning_parser=parser
+    )
+    assert isinstance(response, OmniChatCompletionResponse)
+    (choice,) = response.choices
+    assert choice.finish_reason == "length"
+    assert not choice.message.audio and not choice.message.content
+    assert choice.message.reasoning == ("unfinished" if include_reasoning else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 @pytest.mark.parametrize(
     "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]
