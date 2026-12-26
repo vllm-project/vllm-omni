@@ -259,17 +259,14 @@ def resolve_omni_config(
             "or a root config.json (for example a fine-tuned or renamed copy), select its pipeline "
             "explicitly with --model-class-name <PipelineClass>."
         )
-    if model_class_name is not None:
-        normalized_overrides.setdefault("model_class_name", model_class_name)
     default_config = StageConfigFactory.create_typed_default_diffusion(
-        model, normalized_overrides, deploy_config_path=deploy_config_path
+        model,
+        normalized_overrides,
+        deploy_config_path=deploy_config_path,
+        default_model_class_name=model_class_name,
     )
 
-    return OmniConfigResolution(
-        config_path=deploy_config_path,
-        stage_configs=tuple(default_config.stage_configs),
-        pipeline_config=default_config.pipeline_config,
-    )
+    return _build_registered_resolution(default_config)
 
 
 __all__ = [
