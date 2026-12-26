@@ -1698,8 +1698,6 @@ async def test_chat_completion_preprocessing_validation_returns_bad_request(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     setattr(app.state, state_key, handler)
     init_exception_handler(app)

@@ -489,6 +489,8 @@ def wait_for_kv_load(
 
 
 def _validate_kv_transfer_config(config: KVTransferConfig) -> None:
+    if getattr(config, "enable_kv_checksum", False):
+        raise ValueError("Diffusion native kv_transfer_config does not support enable_kv_checksum=True yet")
     engine_id = config.engine_id
     if not isinstance(engine_id, str) or not engine_id.strip():
         raise ValueError("Diffusion native kv_transfer_config requires a non-empty engine_id")

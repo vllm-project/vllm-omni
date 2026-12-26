@@ -94,16 +94,7 @@ steps:
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_4
         timeout_in_minutes: 15
-        source_file_dependencies:
-          - "docker/Dockerfile.npu"
-          - "docker/Dockerfile.npu.ci"
-          - "requirements/npu.txt"
-          - "requirements/npu-test.txt"
-          - "vllm_omni/diffusion/attention/parallel/"
-          - "vllm_omni/diffusion/distributed/"
-          - "tests/diffusion/distributed/test_ulysses_symmetric_memory_npu.py"
-          - "tests/helpers/mark.py"
-          - ".buildkite/npu/test-npu-ready.yml"
+        source_file_dependencies: diffusion_ulysses_symmetric_memory_npu
         env:
           NPU_SHMEM_SYMMETRIC_SIZE: "4294967296"
         commands:
@@ -136,10 +127,11 @@ steps:
             tests/diffusion/models/minimax_h3/test_vdnh3_npu.py
             tests/diffusion/models/qwen_image_21/test_rope_device_qualification.py
             tests/diffusion/models/lingbot_video/test_lingbot_video_transformer_npu.py
+            tests/platforms/npu/quant/test_h3_native_int.py
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
-      - label: "Diffusion online MoE and Vidu S3 - A5"
+      - label: "Diffusion NPU layer tests - A5"
         key: ready-diffusion-online-moe-a5
         depends_on: image-build-a5
         mirror_hardwares: a5_npu_2
@@ -150,6 +142,7 @@ steps:
             exec pytest -s -v
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/vidu_s3/test_kernels.py
+            tests/diffusion/models/cosmos3/test_qkv_npu.py
             tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
             tests/diffusion/models/magi2/test_npu_mhc.py

@@ -1786,10 +1786,12 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 pointwise_validated = pointwise_eligible(
                     joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
                 )
-        for block in self.transformer_blocks:
-            # Every block receives the full per-layer list and selects its own layer.
-            # This is also what the cache-dit block wrapper hands to all real blocks
-            # when it collapses `transformer_blocks` into one cached unit.
+        # Hand each block its own layer's cache. Only the cache-dit wrapper, which collapses the stack into one
+        # cached unit, gets the full per-layer list and lets every real block select its layer. Under regional
+        # torch.compile a block that indexes the list reads its int `_layer_index`, so Dynamo specializes one graph
+        # per layer and hits its recompile limit (8), leaving the later blocks eager.
+        per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
+        for index, block in enumerate(self.transformer_blocks):
             joint_hidden_states = block(
                 hidden_states=joint_hidden_states,
                 modulation=modulation,
@@ -1799,7 +1801,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 sp_prefix_len=sp_prefix_len,
                 sp_decode=sp_active and is_decode,
                 sp_prefix_sharded=sp_prefix_sharded,
-                kv_cache=kv_cache,
+                kv_cache=kv_cache[index] if per_block_cache else kv_cache,
                 cache_branch=cache_branch,
                 cache_write_len=cache_write_len,
                 prepared_modulation=prepared_modulation,

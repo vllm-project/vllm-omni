@@ -28,8 +28,8 @@ def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
     )
     from vllm_omni.model_executor.models.higgs_audio_v3.spec_decode import HiggsAudioSpeculator
 
-    cache: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
-    monkeypatch.setattr(topk_topp_triton, "_TRITON_BUFFER_CACHE", cache)
+    cache: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
+    monkeypatch.setattr(topk_topp_triton, "_BUFFERS", cache)
     device = torch.device("cuda", torch.accelerator.current_device_index())
     books, vocab, max_reqs = 8, 1026, 4
     model = HiggsAudioV3TalkerForConditionalGeneration.__new__(HiggsAudioV3TalkerForConditionalGeneration)
@@ -62,12 +62,15 @@ def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
 
     small = inputs(1)
     expected = tuple(out.clone() for out in spec._replay_bonus(model, *small))
-    key = device, torch.float32, vocab
-    captured = weakref.ref(cache[key])
+    key = device, vocab
+    # Weakrefs only: a strong ref here would keep a replaced workspace alive and hide the regression.
+    captured = {name: weakref.ref(buffer) for name, buffer in cache[key].items()}
+    assert "state" in captured
     logits, _, _, metadata, noise, _ = inputs(max_reqs)
     model._sample_audio_codes(logits.flatten(0, 1), metadata, books, noise=noise.flatten(0, 1))
-    # Do not replay against a freed workspace if this regression returns.
-    assert captured() is not None and captured() is cache[key]
+    # The larger eager batch must not grow (and so replace) the graph's workspace tensors.
+    for name, buffer in captured.items():
+        assert buffer() is not None and buffer() is cache[key][name]
     for actual, reference in zip(spec._replay_bonus(model, *small), expected, strict=True):
         assert torch.equal(actual, reference)
 

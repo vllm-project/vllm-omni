@@ -96,11 +96,10 @@ def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
     states.top_k.gpu = torch.full((2,), 100, dtype=torch.int32)
     states.top_p.gpu = torch.ones(2)
     states.get_top_k_top_p.side_effect = [
-        (None, None, False),
+        (None, None),
         (
             torch.tensor([100, 2], dtype=torch.int32),
             torch.tensor([1.0, 0.9]),
-            False,
         ),
     ]
 
@@ -108,7 +107,6 @@ def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
         states,
         torch.tensor([0]),
         np.array([0]),
-        4,
         default_top_p=0.8,
         default_top_k=3,
     )
@@ -116,7 +114,6 @@ def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
         states,
         torch.tensor([0, 1]),
         np.array([0, 1]),
-        4,
         default_top_p=0.8,
         default_top_k=3,
     )
@@ -142,7 +139,6 @@ def test_glm_tts_mrv2_ras_uses_generated_history_and_official_nucleus_order(mock
     sampler.sampling_states.get_top_k_top_p.return_value = (
         torch.tensor([2], dtype=torch.int32),
         torch.tensor([0.3]),
-        None,
     )
     sampler.req_states.total_len.gpu = torch.tensor([3])
     sampler.req_states.prompt_len.gpu = torch.tensor([2])

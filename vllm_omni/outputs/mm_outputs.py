@@ -40,6 +40,7 @@ _METADATA_TENSOR_KEYS: frozenset[str] = frozenset(
         # rows. committed_token_count is not a request-wide token total.
         "meta.decode_span",
         "meta.consumed_input_span",
+        "meta.has_seed_row",
         "meta.committed_token_count",
     }
 )

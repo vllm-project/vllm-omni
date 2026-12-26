@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -53,9 +53,6 @@ from .patch_emission import (
     _resolve_runtime_int,
     _validate_ming_decode_window,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -403,7 +400,7 @@ class MingLLMModel(nn.Module):
             self._request_generators.pop(request_id, None)
             self._pending_postprocess_updates.pop(request_id, None)
 
-    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata) -> torch.Tensor | None:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: object) -> torch.Tensor | None:
         del sampling_metadata
         if self._last_text_mode:
             return (

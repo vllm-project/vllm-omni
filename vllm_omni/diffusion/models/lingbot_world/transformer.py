@@ -421,7 +421,7 @@ class LingBotSelfAttention(nn.Module):
             or qkv.weight_scale.dtype != torch.float32
             or getattr(qkv, "input_scale", None) is not None
             or type(method).__name__ != "Fp8PerTensorOnlineLinearMethod"
-            or type(kernel).__name__ != "CutlassFP8ScaledMMLinearKernel"
+            or type(kernel).__name__ != "CutlassFp8LinearKernel"
             or getattr(qkv, "requires_unquantized_input", False)
             or envs.VLLM_BATCH_INVARIANT
         ):
