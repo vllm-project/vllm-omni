@@ -49,6 +49,33 @@ def test_gqa_routing_and_prefix(cuda_selector, batch, kv_heads):
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@torch.inference_mode()
+def test_pool_kernel_keeps_offsets_exact_past_int32(cuda_selector):
+    """A token position past 2**31 elements must pool the token it names (#12295)."""
+    from vllm_omni.diffusion.attention.block_selection.subblock_topk import _fused_pool
+
+    head_dim = 2048
+    # (sequence_length - 1) * head_dim is exactly 2**31, so the last token's offset only
+    # stays positive when the kernel computes it in 64 bits.
+    sequence_length = 2**31 // head_dim + 1
+    needed = sequence_length * head_dim * 2
+    free, _ = torch.cuda.mem_get_info()
+    if free < 1.2 * needed:
+        pytest.skip(f"needs about {needed / 2**30:.1f} GiB free for the overflowing input")
+
+    x = torch.zeros(1, sequence_length, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+    x[0, sequence_length - 1, 0, :] = 2.0
+    sub = 64
+    cells = (sequence_length + sub - 1) // sub
+    out = torch.zeros(1, cells, head_dim, device="cuda", dtype=torch.bfloat16)
+
+    _fused_pool(x, cells, sub, out)
+
+    torch.testing.assert_close(out[0, 0], torch.zeros(head_dim, device="cuda", dtype=torch.bfloat16))
+    torch.testing.assert_close(out[0, -1], torch.full((head_dim,), 2.0, device="cuda", dtype=torch.bfloat16))
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("head_size", [8, 64, 96, 128, 192, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.inference_mode()
