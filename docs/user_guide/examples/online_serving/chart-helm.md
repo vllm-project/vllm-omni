@@ -104,6 +104,38 @@ helm install my-release ./chart-helm \
   --set image.command[5]=0.0.0.0
 ```
 
+### Private Container Registries and Azure Kubernetes Service
+
+On Azure Kubernetes Service, we recommend [AKS-managed GPU node pools](https://learn.microsoft.com/en-us/azure/aks/aks-managed-gpu-nodes?tabs=add-ubuntu-gpu-node-pool) (`--enable-managed-gpu=true`), which install and maintain the NVIDIA driver, Kubernetes device plugin, and DCGM metrics exporter automatically without requiring a custom `nvidia` `RuntimeClass`.
+
+To pull `vllm-omni` from a private container registry (such as Azure Container Registry, AWS Elastic Container Registry, or Google Artifact Registry) and authenticate pods with Workload Identity (for example, to stream weights from Azure Blob Storage via `--load-format runai_streamer`):
+
+```yaml
+model: "az://models/my-omni-model"
+
+image:
+  repository: "myregistry.azurecr.io/vllm/vllm-omni"
+  tag: "v0.16.0"
+  env:
+    - name: AZURE_STORAGE_ACCOUNT_NAME
+      value: "myaccount"
+
+imagePullSecrets:
+  - name: acr-pull-secret
+
+serviceAccountName: "vllm-workload-identity"
+podLabels:
+  azure.workload.identity/use: "true"
+
+omniArgs:
+  extraArgs:
+    - "--load-format"
+    - "runai_streamer"
+
+modelCache:
+  enabled: false
+```
+
 ## API Endpoints
 
 Once deployed, vLLM-Omni exposes the following OpenAI-compatible endpoints:
