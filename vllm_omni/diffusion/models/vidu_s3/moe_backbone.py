@@ -41,7 +41,7 @@ from .layers import (
 )
 from .pro_offload import OfflineStageCache
 from .pro_tp4 import gather_rows, split_experts
-from .pro_transfer import upload
+from .pro_transfer import rank_local, upload
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -839,9 +839,10 @@ class Router(nn.Module):
         self.register_buffer("expert_bias", torch.empty(experts, dtype=torch.float32))
         self.top_k = top_k
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        features = F.gelu(self.proj(x))
-        logits = F.linear(features.float(), self.gate.weight.float())
+    def forward(self, x: Tensor, *, cpu_group: dist.ProcessGroup | None = None) -> tuple[Tensor, Tensor]:
+        with rank_local(cpu_group, "MoE router projection"):
+            features = F.gelu(self.proj(x))
+            logits = F.linear(features.float(), self.gate.weight.float())
         if self.tp_group is not None:
             dist.all_reduce(logits, group=self.tp_group)
         scores = logits.sigmoid()
@@ -1049,8 +1050,12 @@ class MoEAttention(nn.Module):
             return proj(gather_sequence(video, counts, self.tp_group))
 
         with current_omni_platform.device(video.device):
-            q, scale = gemm._w4a8_quantize_rows(video.contiguous(), proj.inv_smooth)
-            q, scale, _ = gather_rows(q, scale, counts, self.tp_group)
+            q, scale, _ = gather_rows(
+                lambda: gemm._w4a8_quantize_rows(video.contiguous(), proj.inv_smooth),
+                counts,
+                self.tp_group,
+                cpu_group=get_world_group().cpu_group,
+            )
             out = video.new_empty((sum(counts), proj.weight.size(0)))
             gemm.int8_weight_product(q, scale.flatten(), proj.weight, proj.channel_scale, out)
         return out
@@ -1217,11 +1222,13 @@ class MoEAttention(nn.Module):
         audio_keys.extend((ak, ck))
         audio_values.extend((av, cv))
         out = self._attention(q[None], torch.cat(video_keys)[None], torch.cat(video_values)[None])
-        video_out = self.x_proj(heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1))
-        if start_video is not None:
-            video_out = start_video(video_out)
-        out = self._attention(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
-        audio_out = reduce_scatter_sequence(self.a_proj(out[0].flatten(1)), audio_counts, self.tp_group)
+        local_video = heads_to_sequence(out[0], video_counts, self.tp_group).flatten(1)
+        video_out = self.x_proj(local_video) if start_video is None else start_video(local_video)
+        cpu_group = get_world_group().cpu_group if start_video is not None else None
+        with rank_local(cpu_group, "Avatar audio projection"):
+            out = self._attention(aq[None], torch.cat(audio_keys)[None], torch.cat(audio_values)[None])
+            projected = self.a_proj(out[0].flatten(1))
+        audio_out = reduce_scatter_sequence(projected, audio_counts, self.tp_group)
         caption_out = None
         if self.c_proj is not None and caption_kv is None:
             out = self._attention(cq[None], ck[None], cv[None])
@@ -1427,13 +1434,16 @@ class MoEBlock(ViduS3BackboneBlock):
             and self.x_mlp.can_split(video, video_counts)
             and pos.audio.cos.shape[0] == BODY_AUDIO
         ):
+            cpu_group = get_world_group().cpu_group
             work = None
-            gathered = video.new_empty((sum(video_counts), video.size(1)))
+            gathered: Tensor
 
-            def start_video(vx: Tensor) -> Tensor:
-                nonlocal work
-                updated = video + self.norm(vx) * xg
-                local = (self.norm(updated) * xms).contiguous()
+            def start_video(local_video: Tensor) -> Tensor:
+                nonlocal work, gathered
+                with rank_local(cpu_group, "Avatar video gather preparation"):
+                    updated = video + self.norm(self.self_attention.x_proj(local_video)) * xg
+                    local = (self.norm(updated) * xms).contiguous()
+                    gathered = local.new_empty((sum(video_counts), local.size(1)))
                 work = dist.all_gather_into_tensor(gathered, local, group=self.tp_group, async_op=True)
                 return updated
 
@@ -1451,12 +1461,13 @@ class MoEBlock(ViduS3BackboneBlock):
                     reference_pending=reference_pending,
                     start_video=start_video,
                 )
-                audio = audio + self.norm(ax) * ag
-                audio_in = self.norm(audio) * ams
+                with rank_local(cpu_group, "Avatar audio preparation"):
+                    audio = audio + self.norm(ax) * ag
+                    audio_in = self.norm(audio) * ams
             finally:
                 if work is not None:
                     work.wait()
-            weights, indices = self.x_mlp.router(gathered)
+            weights, indices = self.x_mlp.router(gathered, cpu_group=cpu_group)
             audio_counts = sequence_counts(BODY_AUDIO, self.tp_group)
             out, partial = split_experts(
                 self.x_mlp.run_experts,
@@ -1464,7 +1475,7 @@ class MoEBlock(ViduS3BackboneBlock):
                 gathered,
                 weights,
                 indices,
-                cpu_group=get_world_group().cpu_group,
+                cpu_group=cpu_group,
                 audio=(audio_in, audio_counts, self.a_mlp.project),
             )
             assert partial is not None

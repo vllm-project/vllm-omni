@@ -409,8 +409,14 @@ class RefinerAttention(nn.Module):
             return proj(full).reshape(shape), audio
 
         with current_omni_platform.device(video.device):
-            q, scales = gemm._quantize_rows(video[0].contiguous(), 64)
-            q, scales, audio = gather_rows(q, scales, counts, self.cp_group, audio=audio, source=self.audio_source)
+            q, scales, audio = gather_rows(
+                lambda: gemm._quantize_rows(video[0].contiguous(), 64),
+                counts,
+                self.cp_group,
+                cpu_group=get_world_group().cpu_group,
+                audio=audio,
+                source=self.audio_source,
+            )
             width = 3 * self.local_heads * self.head_dim
             start = 0 if self.local_qkv else self.head_start * 3 * self.head_dim
             band = slice(start, start + width)
@@ -429,8 +435,12 @@ class RefinerAttention(nn.Module):
     def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
         if self._can_exchange(projection, counts):
             with current_omni_platform.device(value.device):
-                q, scales = gemm._quantize_rows(value.contiguous().view(sum(counts), -1), 64)
-                q, scales = exchange_heads(q, scales, counts[0], self.cp_group)
+                q, scales = exchange_heads(
+                    lambda: gemm._quantize_rows(value.contiguous().view(sum(counts), -1), 64),
+                    counts[0],
+                    self.cp_group,
+                    cpu_group=get_world_group().cpu_group,
+                )
                 out = value.new_empty((counts[0], self.heads * self.head_dim))
                 gemm._int8_matmul(q, scales, projection.weight, projection.weight_scale, out, autotune=True)
             return out.unsqueeze(0)

@@ -21,11 +21,11 @@ def _pack(codes: Tensor, scales: Tensor, peers: int) -> Tensor:
 
 
 def gather_rows(
-    codes: Tensor,
-    scales: Tensor,
+    quantize: Callable[[], tuple[Tensor, Tensor]],
     counts: tuple[int, ...],
     group: dist.ProcessGroup,
     *,
+    cpu_group: dist.ProcessGroup,
     audio: Tensor | None = None,
     source: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor | None]:
@@ -35,17 +35,19 @@ def gather_rows(
     channels. Pad only the wire packet when token counts differ by rank.
     Copy out the small residual so it cannot retain the full video packet.
     """
-    rows, width = codes.shape
-    groups = scales.numel() // rows
-    stride = width + 4 * groups
-    max_rows = max(counts)
-    packet = _pack(codes, scales, 1).flatten()
-    if rows < max_rows:
-        packet = F.pad(packet, (0, (max_rows - rows) * stride))
-    if source is not None and audio is not None:
-        side = audio.contiguous().view(torch.int8).flatten()
-        packet = torch.cat((packet, side if dist.get_rank(group) == source else torch.zeros_like(side)))
-    received = packet.new_empty(len(counts) * packet.numel())
+    with rank_local(cpu_group, "INT8 gather preparation"):
+        codes, scales = quantize()
+        rows, width = codes.shape
+        groups = scales.numel() // rows
+        stride = width + 4 * groups
+        max_rows = max(counts)
+        packet = _pack(codes, scales, 1).flatten()
+        if rows < max_rows:
+            packet = F.pad(packet, (0, (max_rows - rows) * stride))
+        if source is not None and audio is not None:
+            side = audio.contiguous().view(torch.int8).flatten()
+            packet = torch.cat((packet, side if dist.get_rank(group) == source else torch.zeros_like(side)))
+        received = packet.new_empty(len(counts) * packet.numel())
     dist.all_gather_into_tensor(received, packet, group=group)
     packets = received.view(len(counts), -1)
     if source is not None and audio is not None:
@@ -59,12 +61,20 @@ def gather_rows(
     return quantized.view(-1, width), scale_bytes.view(torch.float32).view(-1, groups), audio
 
 
-def exchange_heads(codes: Tensor, scales: Tensor, rows: int, group: dist.ProcessGroup) -> tuple[Tensor, Tensor]:
+def exchange_heads(
+    quantize: Callable[[], tuple[Tensor, Tensor]],
+    rows: int,
+    group: dist.ProcessGroup,
+    *,
+    cpu_group: dist.ProcessGroup,
+) -> tuple[Tensor, Tensor]:
     """[global rows, local heads] -> [local rows, all heads], grouping scales in the same order."""
-    peers = codes.shape[0] // rows
-    width = codes.shape[1]
-    send = _pack(codes, scales, peers)
-    received = torch.empty_like(send)
+    with rank_local(cpu_group, "INT8 head exchange preparation"):
+        codes, scales = quantize()
+        peers = codes.shape[0] // rows
+        width = codes.shape[1]
+        send = _pack(codes, scales, peers)
+        received = torch.empty_like(send)
     dist.all_to_all_single(received, send, group=group)
     local = received[:, : rows * width].view(peers, rows, width)
     factors = received[:, rows * width :].view(torch.float32).view(peers, rows, -1)
