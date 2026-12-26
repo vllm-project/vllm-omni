@@ -1306,6 +1306,16 @@ def test_i2v_extra_params_dimensions_preserve_input_image_geometry(test_client, 
             120,
             5.0,
         ),
+        (
+            VideoGenerationRequest(prompt="omitted frames"),
+            None,
+            None,
+        ),
+        (
+            VideoGenerationRequest(prompt="explicit one frame", num_frames=1),
+            1,
+            None,
+        ),
     ],
 )
 def test_video_generation_bridges_request_fields(generation_request, expected_num_frames, expected_duration):
@@ -1319,9 +1329,6 @@ def test_video_generation_bridges_request_fields(generation_request, expected_nu
 
     assert engine.captured_sampling_params_list is not None
     sampling = engine.captured_sampling_params_list[0]
-    # Top-level ``seconds`` bridges into extra_args["duration"]; num_frames is
-    # passed through (or derived as seconds x fps when omitted). No private
-    # provenance channel is injected.
     assert "_vllm_request_context" not in sampling.extra_args
     assert sampling.num_frames == expected_num_frames
     if expected_duration is None:
@@ -1551,9 +1558,7 @@ def test_kandinsky6_serving_defers_checkpoint_defaults_and_preserves_explicit_va
     assert engine.captured_sampling_params_list is not None
     sampling = engine.captured_sampling_params_list[0]
     assert (sampling.width, sampling.height) == (None, None)
-    # The generic image-model sentinel is resolved to the checkpoint's video
-    # length by Kandinsky6TI2VAPipeline._resolve_generation_settings().
-    assert sampling.num_frames == 1
+    assert sampling.num_frames is None
     assert sampling.num_inference_steps is None
     assert sampling.fps == 24.0
 
@@ -2698,7 +2703,7 @@ def test_seconds_defaults_fps_and_frames(test_client, mocker: MockerFixture):
 
 @pytest.mark.parametrize(
     ("fields", "expected_frames", "expected_fps"),
-    [({}, 1, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
+    [({}, None, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
 )
 def test_sim_auto_video_duration_and_encoding_fps(
     test_client, mocker: MockerFixture, fields, expected_frames, expected_fps
