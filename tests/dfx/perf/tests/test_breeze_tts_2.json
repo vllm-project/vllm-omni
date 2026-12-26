@@ -1,0 +1,76 @@
+[
+  {
+    "test_name": "test_breeze_tts_2",
+    "description": "Single-card Ascend A3 Breeze-TTS-2 voice-design C1 latency perf case (modeled after test_qwen3_tts_base_single_card_c1). With the default breeze_tts_2.yaml deployment (max_num_seqs=2) and guidance_scale=4.0 (each request occupies 2 slots), single-card benchmarking focuses on non-queued C1 latency. Uses seed-tts-text because the seed-tts dataset injects a language field that the Breeze speech adapter rejects with HTTP 400. The baseline.A3 metrics come from single-card Ascend A3 measurements and are validated via --assert-baseline with a 10% tolerance.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "tts"
+    ],
+    "server_params": {
+      "model": "BreezeBlue/Breeze-TTS-2",
+      "extra_cli_args": [
+        "--deploy-config",
+        "vllm_omni/deploy/breeze_tts_2.yaml"
+      ]
+    },
+    "benchmark_params": [
+      {
+        "name": "voice_design_latency_c1",
+        "task": "voice_design",
+        "eval_phase": "latency",
+        "dataset_name": "seed-tts-text",
+        "backend": "openai-audio-speech",
+        "endpoint": "/v1/audio/speech",
+        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
+        "num_prompts": [
+          20
+        ],
+        "max_concurrency": [
+          1
+        ],
+        "seed_tts_locale": "en",
+        "extra_body": {
+          "task_type": "VoiceDesign",
+          "instructions": "A warm, clear female voice speaking English at a moderate pace.",
+          "extra_params": {
+            "guidance_scale": 4.0
+          }
+        },
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline": {
+          "A3": {
+            "median_audio_ttfp_ms": [
+              268.4654
+            ],
+            "median_audio_rtf": [
+              2.3997
+            ],
+            "request_throughput": [
+              0.093
+            ],
+            "mean_e2el_ms": [
+              10756.7272
+            ],
+            "mean_audio_ttfp_ms": [
+              268.8597
+            ],
+            "mean_audio_rtf": [
+              2.3938
+            ],
+            "audio_throughput": [
+              0.4176
+            ]
+          }
+        }
+      }
+    ]
+  }
+]

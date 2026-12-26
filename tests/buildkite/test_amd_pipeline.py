@@ -4518,8 +4518,13 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     breeze_source = Path("tests/e2e/online_serving/test_breeze_tts_2.py").read_text(encoding="utf-8")
     assert '"input": "今天天气很好，非常适合去公园散步。"' in breeze_source
     assert '"input": "你好，欢迎使用语音合成系统。今天的天气很好。"' not in breeze_source
-    assert '"transcript_escalation_model": "large-v3"' in breeze_source
-    assert '"transcript_model":' not in breeze_source
+    assert 'TRANSCRIPT_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_MODEL", "small")' in breeze_source
+    assert (
+        'TRANSCRIPT_ESCALATION_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_ESCALATION_MODEL", "large-v3")'
+        in breeze_source
+    )
+    assert '"transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL' in breeze_source
+    assert '"transcript_model": "large-v3"' not in breeze_source
 
     indextts_source = Path("tests/e2e/online_serving/test_indextts2_expansion.py").read_text(encoding="utf-8")
     stable_indextts_prompt = '"input": "Please read this sentence clearly and naturally."'

@@ -85,11 +85,21 @@ class BreezeForConditionalGeneration(nn.Module):
         self.model.embed_tokens = nn.Identity()
         text_config = self.config.text_encoder_config
         text_config._attn_implementation = "sdpa"
+        self._enforce_eager = bool(getattr(vllm_config.model_config, "enforce_eager", False))
         self.text_encoder = T5Gemma2TextEncoder(text_config)
         self.text_encoder_proj = nn.Linear(text_config.hidden_size, self.hidden_size, bias=False)
-        self._long_text_encoder = BreezeTextEncoderCompiled(self.text_encoder, self.text_encoder_proj)
+        self._long_text_encoder = BreezeTextEncoderCompiled(
+            self.text_encoder,
+            self.text_encoder_proj,
+            vllm_config=vllm_config,
+            enforce_eager=self._enforce_eager,
+        )
         self.reference_encoder = BreezeReferenceEncoder(vllm_config)
-        self.depth_decoder = BreezeDepthDecoder(self.config.depth_decoder_config)
+        self.depth_decoder = BreezeDepthDecoder(
+            self.config.depth_decoder_config,
+            vllm_config=vllm_config,
+            enforce_eager=self._enforce_eager,
+        )
         self._first_code_sampler = BreezeFirstCodeSampler()
         self.lm_head = nn.Linear(self.hidden_size, self.config.vocab_size, bias=False, dtype=torch.float32)
         self.register_buffer(
@@ -131,7 +141,11 @@ class BreezeForConditionalGeneration(nn.Module):
             for batch in range(1, min(4, 2 * self.vllm_config.scheduler_config.max_num_seqs) + 1):
                 for size in (32, 64, 128):
                     self._text_graphs[(batch, size)] = BreezeTextEncoderGraph(
-                        self.text_encoder, self.text_encoder_proj, size, batch_size=batch
+                        self.text_encoder,
+                        self.text_encoder_proj,
+                        size,
+                        batch_size=batch,
+                        enforce_eager=self._enforce_eager,
                     )
             self.reference_encoder.warmup(min(2, self.vllm_config.scheduler_config.max_num_seqs))
             self._long_text_encoder.warmup(min(4, 2 * self.vllm_config.scheduler_config.max_num_seqs))
@@ -149,7 +163,11 @@ class BreezeForConditionalGeneration(nn.Module):
                 graph_key = (len(segment_ids), bucket)
                 if graph_key not in self._text_graphs:
                     self._text_graphs[graph_key] = BreezeTextEncoderGraph(
-                        self.text_encoder, self.text_encoder_proj, bucket, batch_size=len(segment_ids)
+                        self.text_encoder,
+                        self.text_encoder_proj,
+                        bucket,
+                        batch_size=len(segment_ids),
+                        enforce_eager=self._enforce_eager,
                     )
                 encoded = self._text_graphs[graph_key].run_batch(prompts)
         segments = dict(zip(segment_ids, encoded, strict=True))

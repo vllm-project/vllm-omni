@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Breeze design, reference conditioning and CFG through the shared speech client."""
 
+import os
+
 import pytest
 
 from tests.helpers.mark import hardware_test
@@ -10,6 +12,11 @@ from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 
 MODEL = "BreezeBlue/Breeze-TTS-2"
+# Defaults keep the CUDA/ROCm behavior (openai-whisper short names). Offline NPU
+# Nightly overrides these with cached Hugging Face IDs such as
+# ``openai/whisper-small`` and ``openai/whisper-large-v3``.
+TRANSCRIPT_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_MODEL", "small")
+TRANSCRIPT_ESCALATION_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_ESCALATION_MODEL", "large-v3")
 
 pytestmark = [
     pytest.mark.slow,
@@ -22,7 +29,7 @@ pytestmark = [
 ]
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 def test_chinese_voice_design(omni_server, online_client, run_level) -> None:
     online_client.send_audio_speech_request(
         {
@@ -31,10 +38,11 @@ def test_chinese_voice_design(omni_server, online_client, run_level) -> None:
             "instructions": "年轻女性，使用标准普通话，语速适中。",
             "extra_params": {"guidance_scale": 4.0},
             "transcript_language": "zh",
+            "transcript_model": TRANSCRIPT_MODEL,
             # Avoid the dense "语音合成系统" compound, which Breeze consistently
             # compresses to "云合成". Keep strong ASR as a fallback without
             # changing the expected text or similarity threshold.
-            "transcript_escalation_model": "large-v3",
+            "transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL,
             "response_format": "wav",
             "sample_rate": 24000,
             "min_audio_bytes": 24000,
@@ -44,7 +52,7 @@ def test_chinese_voice_design(omni_server, online_client, run_level) -> None:
     )
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 def test_english_streaming(omni_server, online_client, run_level) -> None:
     online_client.send_audio_speech_request(
         {
@@ -52,8 +60,9 @@ def test_english_streaming(omni_server, online_client, run_level) -> None:
             "input": "Hello, this is a demonstration of natural speech synthesis.",
             "instructions": "A warm, clear female voice speaking English at a moderate pace.",
             "transcript_language": "en",
+            "transcript_model": TRANSCRIPT_MODEL,
             "transcript_pcm_sample_rate": 24000,
-            "transcript_escalation_model": "large-v3",
+            "transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL,
             "response_format": "pcm",
             "sample_rate": 24000,
             "min_audio_bytes": 24000,
@@ -68,7 +77,7 @@ def test_english_streaming(omni_server, online_client, run_level) -> None:
     )
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 def test_two_concurrent_requests(omni_server, online_client, run_level) -> None:
     online_client.send_audio_speech_request(
         {
@@ -77,17 +86,18 @@ def test_two_concurrent_requests(omni_server, online_client, run_level) -> None:
             "instructions": "A clear English voice.",
             "extra_params": {"guidance_scale": 4.0},
             "transcript_language": "en",
+            "transcript_model": TRANSCRIPT_MODEL,
             "response_format": "wav",
             "sample_rate": 24000,
             "min_audio_bytes": 24000,
-            "seed": 123,
+            "seed": 124,
             "max_new_tokens": 8 if run_level == "core_model" else 250,
         },
         request_num=2,
     )
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("guidance_scale", [1.0, 4.0])
 def test_reference_cloning_and_direction(omni_server, online_client, run_level, guidance_scale) -> None:
     online_client.send_audio_speech_request(
@@ -100,6 +110,7 @@ def test_reference_cloning_and_direction(omni_server, online_client, run_level, 
             "task_type": "Base",
             "extra_params": {"guidance_scale": guidance_scale},
             "transcript_language": "en",
+            "transcript_model": TRANSCRIPT_MODEL,
             "response_format": "wav",
             "sample_rate": 24000,
             "min_audio_bytes": 24000,
