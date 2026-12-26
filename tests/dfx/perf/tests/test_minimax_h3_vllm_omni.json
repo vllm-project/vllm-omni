@@ -60,9 +60,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0312,
-            "mean_e2el_ms": 32200.1865,
-            "mean_peak_memory_mb": 45849.0159
+            "request_throughput": 0.033,
+            "mean_e2el_ms": 30327.7021,
+            "mean_peak_memory_mb": 44621.1429
           }
         }
       }
@@ -138,9 +138,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0291,
-            "mean_e2el_ms": 34412.9662,
-            "mean_peak_memory_mb": 46151.1111
+            "request_throughput": 0.0309,
+            "mean_e2el_ms": 32332.1541,
+            "mean_peak_memory_mb": 45117.8413
           }
         }
       }
@@ -216,9 +216,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0179,
-            "mean_e2el_ms": 55667.4863,
-            "mean_peak_memory_mb": 46818.8571
+            "request_throughput": 0.0191,
+            "mean_e2el_ms": 52124.4742,
+            "mean_peak_memory_mb": 46512.0635
           }
         }
       }
@@ -289,8 +289,8 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0297,
-            "mean_e2el_ms": 33687.5571,
+            "request_throughput": 0.0314,
+            "mean_e2el_ms": 31918.8855,
             "mean_peak_memory_mb": 29538.6667
           }
         }
@@ -357,9 +357,9 @@
         },
         "baseline": {
           "A3": {
-            "request_throughput": 0.0061,
-            "mean_e2el_ms": 166492.47,
-            "mean_peak_memory_mb": 19656.56
+            "request_throughput": 0.0062,
+            "mean_e2el_ms": 162153.4408,
+            "mean_peak_memory_mb": 18090.2564
           }
         }
       }
@@ -379,7 +379,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host with a 2048 MiB projection cache (validated on 910B1, uncalibrated on A3), and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host with a 2048 MiB projection cache (validated on 910B1), and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -427,6 +427,11 @@
           "seed": 1101,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "A3": {
+            "mean_e2el_ms": 257116.7673
+          }
         }
       }
     ]
@@ -502,9 +507,9 @@
         },
         "baseline": {
           "A3": {
-            "request_throughput": 0.0142,
-            "mean_e2el_ms": 69823.506,
-            "mean_peak_memory_mb": 18996.32
+            "request_throughput": 0.0149,
+            "mean_e2el_ms": 67053.8075,
+            "mean_peak_memory_mb": 17747.4615
           }
         }
       }
@@ -802,7 +807,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile; validated on 4x H200, uncalibrated on H100/B200)",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile; validated on 4x H200)",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -844,6 +849,11 @@
           "seed": 1101,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "H100": {
+            "mean_e2el_ms": 74192.8485
+          }
         }
       }
     ]

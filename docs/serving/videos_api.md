@@ -534,10 +534,10 @@ first=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
   -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' | jq -r .id)
 # ...poll until completed...
-curl -s http://localhost:8091/v1/videos \
+second=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
   -F 'num_frames=124' \
-  -F "extra_params={\"continue_from\":\"$first\"}"
+  -F "extra_params={\"continue_from\":\"$first\"}" | jq -r .id)
 ```
 
 - The tail rides as a frame-0 timeline guide. The FL2VA checkpoint (T2VA and
@@ -550,7 +550,7 @@ curl -s http://localhost:8091/v1/videos \
   prediction is replaced by the cached latents. `video` holds the video rows and
   leaves the overlap audio to the guide; `all` holds the audio rows too, except
   a last overlap audio latent that runs past the overlap's final frame, which
-  the window regenerates. It requires `continue_from` or
+  the window regenerates. It requires `continue_from`, `continue_into` or
   `long_video_mode=continuation`, cannot be combined with latent-mask editing
   or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
 - `continue_return_overlap: true` returns the hidden overlap instead of
@@ -569,6 +569,51 @@ curl -s http://localhost:8091/v1/videos \
     -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
     -F 'num_frames=124' \
     -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
+- `continue_into` regenerates one clip of a chain in place. Repeat the replaced
+  clip's request (its `continue_from`, or none for a chain's first clip, its
+  length and `continue_overlap_frames`) with `continue_into` set to the id of
+  the job that continued it. The last `continue_overlap_frames` frames of the
+  sampled window then reproduce that job's hidden overlap: its cached latents
+  ride as a second AV timeline guide at that frame, the window's video rows
+  there are held to them at every step as with `continuation_pin` (the audio
+  rows too with `continuation_pin=all`), and the clip ends with exactly those
+  latents, so the next job can be continued from the new clip unchanged. The
+  returned clip keeps those last frames. The next job must be a completed job
+  of this server on the same canvas, continued with the same
+  `continue_overlap_frames`, that starts where the window's last overlap starts
+  on the chain's timeline. FL2VA keyframes and timeline guides must end before
+  those last frames: a last-frame keyframe (`frame_indices` `[-1]` or
+  `[0, -1]`, the default for two images) or a guide whose frames or audio reach
+  them is refused.
+  The window minus the overlap must be a multiple of 3 frames and longer than
+  any hidden overlap, so that new frames separate the two overlaps (with the
+  default overlap and 4 to 15 seconds: a first clip of 124, 175, 226, 277 or
+  328 frames, or a `continue_from` clip of 102, 153, 204, 255 or 306 frames). It
+  samples one window in request execution and cannot be combined with
+  `long_video_mode=continuation`, step execution, control, `keep_steps`,
+  `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
+  `--kv-isolate`. Its tail guide has the sampling limits of a timeline guide:
+  it needs `quality=lossless` and base H3 weights or FastH3 Omni, and cache
+  acceleration and an active LoRA under startup-merge refuse it. Latent upscale
+  is accepted; as with `continue_from`, the clip is cached before the upscale.
+  With `continue_return_overlap`, the clip also starts with its hidden overlap,
+  so it returns both overlaps. Holding both ends does not make the new frames
+  continuous with the held tail: a clip regenerated with another prompt, or
+  with some few-step adapters even with the same prompt, can change abruptly
+  where the held tail starts. Once the second request above has completed, the
+  request below regenerates the first clip with another seed, and the second
+  clip stays a valid continuation of the new one. The second clip itself cannot
+  be regenerated: its window minus the overlap is 119 frames, so request
+  `num_frames=102` for a clip you may regenerate.
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
+    -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' \
+    -F 'seed=7' -F 'quality=lossless' \
+    -F "extra_params={\"continue_into\":\"$second\"}"
   ```
 
 - The returned length is the requested length rounded to whole 17-frame groups
@@ -598,22 +643,27 @@ curl -s http://localhost:8091/v1/videos \
   the job stays `failed` until a `DELETE` does. For an id the server no
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. An id is accepted as
-  `continue_from` only while both files exist, before and after a restart.
-  The API server and every DiT rank must see the same directory. When storage
-  expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files
-  go with it. The server refuses to start with `latent_cache_dir` under
-  rank-local data parallelism (`data_parallel_size > 1` with
-  `hsdp_data_parallel` or an allgather layerwise offload), where each DP rank
-  runs its own request.
+  `continue_from` or `continue_into` only while both files exist, before and
+  after a restart. The `/v1/realtime/video` WebSocket endpoint rejects
+  both, since it does not run these checks. The API server and every DiT
+  rank must see the same
+  directory. When storage expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`)
+  deletes a video, both files go with it. The server refuses to start with
+  `latent_cache_dir` under rank-local data parallelism
+  (`data_parallel_size > 1` with `hsdp_data_parallel` or an allgather
+  layerwise offload), where each DP rank runs its own request.
 - The API server bounds `latent_cache_dir` with three `--additional-config`
   keys, in seconds:
     - `latent_cache_ttl` (default `86400`): a completed clip is removed this
       long after its last use, which is its completion or the last request that
-      named it as `continue_from` (accepting such a request touches
-      `<id>.done`). An expired id is refused as `continue_from` with 400 (`...
-      is unknown, expired or has not completed.`) from its deadline on; the
-      video itself stays until `DELETE` or storage expiration. `0` or `null`
-      keeps completed clips until they are deleted.
+      named it as `continue_from` or `continue_into` (accepting such a request
+      touches `<id>.done`; a request the API server refuses because one of
+      its ids is unknown, expired or not completed touches neither). An
+      expired id is refused as `continue_from` or
+      `continue_into` with 400 (`... is unknown, expired or has not
+      completed.`) from its deadline on; the video itself stays until `DELETE`
+      or storage expiration. `0` or `null` keeps completed clips until they
+      are deleted.
     - `latent_cache_sweep_interval` (default `300`): how often the API server
       removes expired clips and orphans. It also sweeps once at startup.
     - `latent_cache_orphan_age` (default `3600`): a `.pending`, a `.pt` without
@@ -621,8 +671,8 @@ curl -s http://localhost:8091/v1/videos \
       than this is removed, such as the files of a job whose server was killed.
       Set it above the longest job, since another API server may share the
       directory. The files of a `POST /v1/videos` job this server holds as
-      queued or in progress, and the clip such a job continues from, are never
-      removed.
+      queued or in progress, and the clips such a job names as `continue_from`
+      or `continue_into`, are never removed.
 
   A sweep removes a clip's files in the order `DELETE` uses, so a file it
   cannot remove is retried by the next sweep. The server refuses to start when

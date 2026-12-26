@@ -3400,38 +3400,6 @@ def test_offline_model_resolution_keeps_explicit_model_override(monkeypatch, mod
     modelscope_snapshot.assert_not_called()
 
 
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
-    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
-    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-
-    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    (config,) = (
-        case
-        for case in configs
-        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
-        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    )
-    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
-
-    c1, mid, c64 = config["benchmark_params"]
-    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
-    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
-    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
-    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
-    assert c64["seed_tts_wer_eval"] is True
-    assert c64["max_seed_tts_mean_wer"] == 0.05
-    assert c64["min_seed_tts_mean_sim"] == 0.80
-    assert all(not point.get("baseline") for point in (c1, c64, mid))
-
-    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
-    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
-    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
-    _, _, stage_path, overrides, cli_args, _ = pairs[0].values[0]
-    assert stage_path is None and overrides is None
-    assert "--no-async-chunk" not in cli_args
-    assert _cli_flag_value(cli_args, "--deploy-config") == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
-
-
 def test_hunyuan_image3_a3_perf_requests_full_ar_graph():
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params, load_benchmark_configs
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR

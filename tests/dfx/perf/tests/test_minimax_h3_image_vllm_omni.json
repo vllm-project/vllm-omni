@@ -57,6 +57,18 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.1631,
+              0.2011
+            ],
+            "mean_e2el_ms": [
+              6586.3752,
+              62761.6576
+            ]
+          }
         }
       },
       {
@@ -91,6 +103,18 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.1526,
+              0.1817
+            ],
+            "mean_e2el_ms": [
+              7011.5161,
+              70394.708
+            ]
+          }
         }
       }
     ]
@@ -152,6 +176,18 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              1.0235,
+              1.2358
+            ],
+            "mean_e2el_ms": [
+              970.8775,
+              10096.3746
+            ]
+          }
         }
       },
       {
@@ -186,6 +222,18 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              0.6611,
+              0.7772
+            ],
+            "mean_e2el_ms": [
+              1514.494,
+              15965.9208
+            ]
+          }
         }
       }
     ]
@@ -339,6 +387,18 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.1411,
+              0.1469
+            ],
+            "mean_e2el_ms": [
+              7073.7769,
+              83492.1724
+            ]
+          }
         }
       },
       {
@@ -373,6 +433,18 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.0982,
+              0.1019
+            ],
+            "mean_e2el_ms": [
+              10167.8905,
+              120334.8007
+            ]
+          }
         }
       }
     ]
@@ -428,6 +500,18 @@
           "guidance_scale": 1,
           "seed": 42,
           "generator_device": "cpu"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.3942,
+              0.4538
+            ],
+            "mean_e2el_ms": [
+              2534.1083,
+              27085.8314
+            ]
+          }
         }
       },
       {
@@ -462,6 +546,18 @@
         },
         "random_mm_bucket_config": {
           "(1024, 1024, 1)": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.2699,
+              0.307
+            ],
+            "mean_e2el_ms": [
+              3752.8534,
+              39985.9288
+            ]
+          }
         }
       }
     ]

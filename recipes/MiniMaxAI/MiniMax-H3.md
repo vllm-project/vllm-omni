@@ -954,7 +954,7 @@ vllm serve "$MODEL" --omni --task-type fl2va --trust-remote-code \
 ```
 
 The initial control path uses resident BF16 weights and tensor parallelism.
-Keyframe conditioning, visual timeline guides, continuation (`continue_from` and long-video), sequence parallelism,
+Keyframe conditioning, visual timeline guides, continuation (`continue_from`, `continue_into` and long-video), sequence parallelism,
 approximate cache acceleration and quantized control execution require separate support; do not combine them with
 this configuration. The branch hints the task its DiT serves: an FL2VA server (`--task-type fl2va`) takes control on
 T2VA requests without references, and a Ref2VA server (`--task-type ref2va`) takes it on Ref2VA requests with their
@@ -2238,9 +2238,9 @@ reused as they are.
 | `latent_refine_max_tokens_per_rank` | `65536` | Reject larger refine layouts before denoising. Set `0` only after validating a larger deployment. |
 | `latent_upscale` | unset | A default target applied to every request, in the request's own format. A request overrides it, and `false` opts out. |
 | `latent_refine` | unset | A default refine strength applied to every request. A request overrides it, and `false` opts out. |
-| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from`. `0` disables continuation. |
-| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
-| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from`). The API server then removes it, and `continue_from` it returns 400. `0` or `null` keeps clips until `DELETE`. |
+| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from` and `continue_into`. `0` disables continuation. |
+| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` and `continue_into` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
+| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from` or `continue_into`). The API server then removes it, except while a queued or running `POST /v1/videos` job names it as `continue_from` or `continue_into`, and a request naming it as either then returns 400. `0` or `null` keeps clips until `DELETE`. |
 | `latent_cache_sweep_interval` | `300` | Seconds between the API server's sweeps of `latent_cache_dir`, which also runs once at startup. |
 | `latent_cache_orphan_age` | `3600` | Seconds after which a sweep removes files no completed clip owns (`.pending`, a lone `.pt` or `.done`, a temporary `.pt`), such as those of a server killed mid-job. Set it above the longest job; the files of this server's queued and running jobs are never removed. |
 
