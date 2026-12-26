@@ -1717,7 +1717,6 @@ def test_native_snapshot_distinguishes_fresh_samples_from_ledger_tail(plane):
 
 @pytest.fixture
 def mooncake_plane(plane, mocker, request):
-    # Keep the real allocator and publish/pull paths, without native hardware or sockets.
     engine = mocker.patch.object(mooncake, "TransferEngine").return_value
     engine.initialize.return_value = engine.register_memory.return_value = 0
     cls = mooncake.MooncakeTransferEngineConnector
@@ -1730,6 +1729,12 @@ def mooncake_plane(plane, mocker, request):
         yield plane, connector
 
 
+@pytest.fixture
+def pull_for_a() -> bytes:
+    key = mooncake.MooncakeTransferEngineConnector._make_key("a_0_0", "0", "1")
+    return msgspec.msgpack.encode(mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, key, [1], [4]))
+
+
 def test_release_reclaims_unread_mooncake_buffer_before_ttl(mooncake_plane):
     plane, connector = mooncake_plane
     data = torch.arange(128, dtype=torch.uint8)
@@ -1740,14 +1745,13 @@ def test_release_reclaims_unread_mooncake_buffer_before_ttl(mooncake_plane):
     assert connector.put("0", "1", "b_0_0", data)[0]
 
 
-def test_mooncake_release_before_late_pull(mooncake_plane):
+def test_mooncake_release_before_late_pull(mooncake_plane, pull_for_a):
     plane, connector = mooncake_plane
     assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
     assert plane.release_shm_resources(["a"]) == 1
     assert connector.put("0", "1", "b_0_0", torch.ones(1))[0]
-    meta = mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, "a_0_0@0_1", [1], [4])
     responses: Queue[tuple[bytes, bytes]] = Queue()
-    connector._handle_pull_request(responses, "", b"id", msgspec.msgpack.encode(meta))
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
     assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
     connector.engine.batch_transfer_sync_write.assert_not_called()
     assert not connector.allocator.free_blocks
@@ -1786,7 +1790,7 @@ def test_mooncake_release_matches_only_own_chunks(mooncake_plane):
 
 @pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
 @pytest.mark.parametrize("status", [0, -1, RuntimeError("write failed")])
-def test_mooncake_release_during_pull(mooncake_plane, status):
+def test_mooncake_release_during_pull(mooncake_plane, pull_for_a, status):
     plane, connector = mooncake_plane
     started, finish = threading.Event(), threading.Event()
 
@@ -1800,14 +1804,13 @@ def test_mooncake_release_during_pull(mooncake_plane, status):
     connector.engine.batch_transfer_sync_write.side_effect = write
     assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
     assert connector.put("0", "1", "a_0_1", torch.ones(1))[0]
-    meta = mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, "a_0_0@0_1", [1], [4])
     responses: Queue[tuple[bytes, bytes]] = Queue()
     with ThreadPoolExecutor(max_workers=1) as executor:
-        pull = executor.submit(connector._handle_pull_request, responses, "", b"id", msgspec.msgpack.encode(meta))
+        pull = executor.submit(connector._handle_pull_request, responses, "", b"id", pull_for_a)
         try:
             assert started.wait(timeout=5)
             duplicate: Queue[tuple[bytes, bytes]] = Queue()
-            connector._handle_pull_request(duplicate, "", b"retry", msgspec.msgpack.encode(meta))
+            connector._handle_pull_request(duplicate, "", b"retry", pull_for_a)
             assert duplicate.get_nowait()[1] == mooncake.TRANS_ERROR
             assert connector.engine.batch_transfer_sync_write.call_count == 1
             connector.cleanup("a_0_0", "0", "1")
@@ -1818,10 +1821,29 @@ def test_mooncake_release_during_pull(mooncake_plane, status):
             finish.set()
         pull.result(timeout=5)
     assert responses.get_nowait()[1] == (mooncake.TRANS_DONE if status == 0 else mooncake.TRANS_ERROR)
-    # Neither a completed pull nor a write with uncertain completion is unread.
     assert plane.release_shm_resources(["a"]) == 0
     assert connector.allocator.free_blocks == ([(0, 4096)] if status == 0 else [])
     assert "b_0_0@0_1" in connector._local_buffers
+
+
+@pytest.mark.parametrize("failure", [-1, RuntimeError("write failed")])
+def test_mooncake_retry_after_failed_pull_releases_once(mooncake_plane, pull_for_a, mocker, failure):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    connector.engine.batch_transfer_sync_write.side_effect = [failure, 0]
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_not_called()
+
+    connector._handle_pull_request(responses, "", b"retry", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_DONE
+    assert plane.release_shm_resources(["a"]) == 0
+    assert not connector._local_buffers
+    free.assert_called_once_with(0, 4)
 
 
 def test_mooncake_release_and_ttl_reclaim_once(mooncake_plane):
@@ -1837,7 +1859,7 @@ def test_mooncake_release_and_ttl_reclaim_once(mooncake_plane):
 
 
 @pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
-def test_mooncake_duplicate_put_cannot_replace_active_source(mooncake_plane):
+def test_mooncake_duplicate_put_cannot_replace_active_source(mooncake_plane, pull_for_a):
     plane, connector = mooncake_plane
     data = torch.ones(1)
     assert connector.put("0", "1", "a_0_0", data)[0]
@@ -1849,8 +1871,7 @@ def test_mooncake_duplicate_put_cannot_replace_active_source(mooncake_plane):
         return 0
 
     connector.engine.batch_transfer_sync_write.side_effect = write
-    meta = mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, "a_0_0@0_1", [1], [4])
-    connector._handle_pull_request(Queue(), "", b"id", msgspec.msgpack.encode(meta))
+    connector._handle_pull_request(Queue(), "", b"id", pull_for_a)
     assert duplicate == [False]
     assert plane.release_shm_resources(["a"]) == 0
     assert connector.allocator.free_blocks == [(0, 8192)]

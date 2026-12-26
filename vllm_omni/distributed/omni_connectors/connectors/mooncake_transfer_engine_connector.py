@@ -116,7 +116,6 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         self._listener_thread: threading.Thread | None = None
         self._listener_ready = threading.Event()
         self._local_buffers: dict[str, Any] = {}
-        # Under _local_buffers_lock, index only stage chunks that no pull has claimed.
         self._unread_chunks: dict[str, set[str]] = {}
         self._local_buffers_lock = threading.Lock()
         self._put_lock = threading.Lock()
@@ -516,7 +515,6 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 return False, 0, None
 
             with self._local_buffers_lock:
-                # Replacing an active source would free it and index its key as unread again.
                 if put_key in self._in_flight_buffers:
                     if should_release_holder:
                         holder.release()
@@ -1138,11 +1136,8 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             meta: MooncakeAgentMetadata = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
 
             with self._local_buffers_lock:
-                # Only one pull may own a publication at a time.
                 item = None if meta.request_id in self._in_flight_buffers else self._local_buffers.get(meta.request_id)
                 if item:
-                    # A failed native write is not proof that access to the source stopped.
-                    # Never put a claimed publication back into request-level reclamation.
                     self._forget_unread_locked(meta.request_id)
                     self._in_flight_buffers.add(meta.request_id)
 
@@ -1158,7 +1153,6 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
 
                 # RDMA Write
                 ret = self.engine.batch_transfer_sync_write(remote_session, src_addrs, meta.dst_addrs, src_lengths)
-
             finally:
                 with self._local_buffers_lock:
                     self._in_flight_buffers.discard(meta.request_id)
