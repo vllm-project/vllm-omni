@@ -6,7 +6,7 @@ vLLM-Omni provides an OpenAI-compatible API for text-to-speech (TTS) generation.
 - **Fish Speech S2 Pro** (`fishaudio/s2-pro`) -- Dual-AR TTS with DAC codec. Supports text-to-speech and voice cloning via reference audio. Output: 44.1 kHz.
 - **Fish Audio Drama 3** (`fishaudio/drama-3`) -- Qwen3.5 MoE backbone with a codebook tower and the Fish Speech DAC codec. Supports text-to-speech, voice cloning via reference audio, speaker tags and inline event tags. Output: 44.1 kHz.
 - **Voxtral TTS** (`mistralai/Voxtral-4B-TTS-2603`) -- AR + FlowMatching TTS with preset voices. Output: 24 kHz.
-- **CosyVoice3** (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) -- 2-stage talker + flow-matching code2wav. Voice cloning via `ref_audio` + `ref_text` (no presets). Output: 24 kHz.
+- **CosyVoice3** (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) -- 2-stage talker + flow-matching code2wav. Voice cloning via `ref_audio` with a transcript or [instructions](#cosyvoice3). Output: 24 kHz.
 - **Gepard-1.0** (`nineninesix/gepard-1.0`) -- single-stage native-AR TTS with a 22.05 kHz NanoCodec. Zero-shot default voice only.
 
 See the [Supported Models](#supported-models) section below for the full list, including OmniVoice, VoxCPM2, MOSS-TTS-Nano, and Breeze-TTS-2.
@@ -42,7 +42,6 @@ vllm serve fishaudio/drama-3 --omni --port 8091
 # Voxtral TTS
 vllm serve mistralai/Voxtral-4B-TTS-2603 --omni --port 8091
 
-# CosyVoice3 (voice cloning only — supply ref_audio + ref_text per request)
 vllm serve FunAudioLLM/Fun-CosyVoice3-0.5B-2512 \
     --omni --port 8091 --trust-remote-code
 
@@ -1158,7 +1157,20 @@ Drama 3 uses `ref_audio` and `ref_text` for voice cloning, like Fish Speech S2 P
 
 | Model | Description |
 | ------- | ------------- |
-| `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | Voice cloning from `ref_audio` + `ref_text`. No built-in voice presets — upload a voice or pass `ref_audio`/`ref_text` per request. |
+| `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | Voice cloning with a reference recording. No built-in voice presets. |
+
+Use `ref_audio` or an uploaded voice. For zero-shot cloning, provide the recording's transcript in `ref_text`.
+For instruction-controlled synthesis (instruct2), set `instructions` to a dialect, speaking rate, or style request.
+A nonblank instruction replaces the reference transcript, including one saved with an uploaded voice.
+The server adds the CosyVoice3 system prompt and delimiter. For example, send this body to `POST /v1/audio/speech` with your uploaded voice:
+
+```json
+{
+  "voice": "my-voice",
+  "input": "你好，今日天氣好好。",
+  "instructions": "请用广东话表达。"
+}
+```
 
 ### Gepard-1.0
 

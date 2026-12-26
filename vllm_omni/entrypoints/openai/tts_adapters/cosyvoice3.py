@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest
-from vllm_omni.model_executor.models.cosyvoice3.runtime import cosyvoice3_standard_sampling
+from vllm_omni.model_executor.models.cosyvoice3.runtime import INSTRUCT2_KEY, cosyvoice3_standard_sampling
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -23,7 +23,12 @@ logger = init_logger(__name__)
 # of emitting target-only speech (issue #4644). Matches the offline example and
 # upstream demo.
 _PROMPT_DELIMITER = "<|endofprompt|>"
-_PROMPT_PREFIX = f"You are a helpful assistant.{_PROMPT_DELIMITER}"
+_SYSTEM_PROMPT = "You are a helpful assistant."
+
+
+def _instruction_text(instructions: str) -> str:
+    """Accept plain instructions or the full prompt used by upstream inference_instruct2."""
+    return instructions.removeprefix(_SYSTEM_PROMPT).removesuffix(_PROMPT_DELIMITER).strip()
 
 
 @register_tts_adapter
@@ -84,10 +89,17 @@ class CosyVoice3Adapter(ARTTSAdapter):
         """Build the multimodal CosyVoice3 voice-cloning prompt."""
         server = self.ctx.server
         wav_samples, sr, _ = await server._resolve_ref_audio_array(request.ref_audio)
-        ref_text = request.ref_text or ""
-        if _PROMPT_DELIMITER not in ref_text:
-            ref_text = f"{_PROMPT_PREFIX}{ref_text}"
-        mm_kwargs: dict[str, Any] = {"prompt_text": ref_text, "sample_rate": sr}
+        instructions = (request.instructions or "").strip()
+        mm_kwargs: dict[str, Any] = {}
+        if instructions:
+            mm_kwargs["prompt_text"] = f"{_SYSTEM_PROMPT} {_instruction_text(instructions)}{_PROMPT_DELIMITER}"
+            mm_kwargs[INSTRUCT2_KEY] = True
+        else:
+            ref_text = request.ref_text or ""
+            if _PROMPT_DELIMITER not in ref_text:
+                ref_text = f"{_SYSTEM_PROMPT}{_PROMPT_DELIMITER}{ref_text}"
+            mm_kwargs["prompt_text"] = ref_text
+        mm_kwargs["sample_rate"] = sr
         if request.voice:
             voice_lower = request.voice.lower()
             if voice_lower in server.uploaded_speakers and not has_inline_ref_audio:
@@ -120,7 +132,14 @@ class CosyVoice3Adapter(ARTTSAdapter):
         if fmt_err:
             return fmt_err
 
-        if not request.ref_text or not request.ref_text.strip():
+        instructions = (request.instructions or "").strip()
+        if instructions:
+            if len(instructions) > server._max_instructions_length:
+                return f"Instructions too long (max {server._max_instructions_length} characters)"
+            text = _instruction_text(instructions)
+            if not text or _PROMPT_DELIMITER in text:
+                return "CosyVoice3 requires nonempty instructions with at most one trailing <|endofprompt|>"
+        elif not request.ref_text or not request.ref_text.strip():
             return "CosyVoice3 requires 'ref_text' (transcript of the reference audio)"
 
         return self._validate_max_new_tokens(request)
