@@ -39,6 +39,18 @@ DEFAULT_AUDIO_FORMAT: Literal["wav", "pcm", "flac", "mp3", "opus"] = "wav"
 SpeechSampleRate = Annotated[int, Field(gt=0)]
 
 
+def _finite_extra_number(value: object, message: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(number):
+        raise ValueError(message)
+    return number
+
+
 def _normalize_ref_audio_value(value):
     if value is None:
         return None
@@ -306,11 +318,16 @@ class OpenAICreateSpeechRequest(BaseModel):
                 continue
             bound = "> 0" if name == "repetition_penalty" else ">= 0"
             message = f"extra_params.{name} must be a finite number {bound}"
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            number = _finite_extra_number(value, message)
+            if number < 0 or (name == "repetition_penalty" and number == 0):
                 raise ValueError(message)
-            number = float(value)
-            if not math.isfinite(number) or number < 0 or (name == "repetition_penalty" and number == 0):
-                raise ValueError(message)
+        top_k = values.get("top_k")
+        if isinstance(values.get("top_p"), bool):
+            raise ValueError("extra_params.top_p must be a finite number in (0, 1]")
+        if isinstance(top_k, bool):
+            raise ValueError("extra_params.top_k must be an integer")
+        if isinstance(top_k, int) and not isinstance(top_k, bool) and not _INT64_MIN <= top_k <= _INT64_MAX:
+            raise ValueError("extra_params.top_k must be a signed 64-bit integer")
         # Canonicalize both public spellings before adapter validation so a
         # model that rejects sampling overrides sees top-level fields too.
         if overrides:
