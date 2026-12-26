@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import uuid
 import weakref
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
@@ -126,6 +127,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             # pre-allocated a contiguous block starting at ``omni_replica_base_id``.
             omni_replica_id = omni_replica_base_id + index
 
+            launch_id = uuid.uuid4().hex
             local_dp_ranks.append(local_index)
             self.processes.append(
                 context.Process(
@@ -139,6 +141,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
                         "dp_rank": global_index,
                         "local_dp_rank": local_index,
                         "omni_replica_id": omni_replica_id,
+                        "omni_startup_launch_id": launch_id,
                     },
                 )
             )
