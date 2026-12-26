@@ -2349,6 +2349,7 @@ async def test_cancelled_session_bounds_unresponsive_abort(mocker: MockerFixture
 async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
     from functools import partial
 
+    from vllm_omni.engine import rpc_result_router
     from vllm_omni.engine.omni_engine_base import OmniEngineBase
     from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
     from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -2358,7 +2359,16 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
         yield  # pragma: no cover
 
     handler, client, _ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video_output_stream.ABORT_TIMEOUT_S", 0.1)
+    abort_timeout = 1.0
+    submission_elapsed = 0.25
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video_output_stream.ABORT_TIMEOUT_S", abort_timeout)
+    clock = 10.0
+    mocker.patch.object(rpc_result_router, "monotonic", lambda: clock, create=True)
+
+    def submit(*_args, **_kwargs):
+        nonlocal clock
+        clock += submission_elapsed
+
     state = mocker.Mock(request_id="internal", external_request_id="external")
     client.request_states = {"internal": state}
     client.abort = partial(AsyncOmni.abort, client)
@@ -2372,6 +2382,7 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
     engine.abort_async = partial(OmniEngineBase.abort_async, engine)
     transport = object.__new__(CorrelatedRpcClient)
     transport._request_queue = mocker.Mock()
+    transport._request_queue.put.side_effect = submit
     transport._router = mocker.Mock()
     waiter = transport._router.register.return_value
     waiter.get.side_effect = queue.Empty
@@ -2379,7 +2390,9 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
 
     await handler._abort_request("external")
 
-    waiter.get.assert_called_once_with(timeout=0.1)
-    transport._router.unregister.assert_called_once()
+    waiter.get.assert_called_once_with(timeout=abort_timeout - submission_elapsed)
     message = transport._request_queue.put.call_args.args[0]
+    transport._request_queue.put.assert_called_once_with(message, timeout=abort_timeout)
     assert message.request_ids == ["internal"]
+    transport._router.register.assert_called_once_with(("abort", message.rpc_id))
+    transport._router.unregister.assert_called_once_with(("abort", message.rpc_id), waiter)

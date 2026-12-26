@@ -181,9 +181,9 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 message,
                 timeout=timeout,
                 timeout_message=f"duplex {operation} timed out for session {session_id}",
-                # Block rather than surface a raw queue.Full: the handlers below
-                # promise a typed DuplexSessionError, and a momentarily full
-                # request queue is backpressure, not a failed control op.
+                # Wait for queue capacity within the RPC deadline rather than
+                # surfacing raw queue.Full. If the deadline expires, the handler
+                # below converts it to a retryable DuplexSessionError.
                 block_on_submit=True,
             )
         except TimeoutError as exc:
