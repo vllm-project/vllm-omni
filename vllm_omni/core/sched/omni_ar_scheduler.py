@@ -3098,7 +3098,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._finish_overflowed_streaming_session(request)
             return True
         if not finished:
-            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+            if self._is_duplex_stage0() and request.status in (
+                RequestStatus.WAITING_FOR_STREAMING_REQ,
+                RequestStatus.WAITING,
+            ):
                 self.reset_preempted_req_ids.add(request.request_id)
             if request not in self.waiting:
                 # This path admits resumed sessions because Omni overrides the
