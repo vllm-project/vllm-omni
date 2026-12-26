@@ -52,7 +52,7 @@ opt_in_features: []
 variants:
   default:
     precision: bf16
-    vram_minimum_gb: 32
+    vram_minimum_gb: 48
     description: "MOSS-TTSD-v1.0 8B (MossTTSDelay, n_vq=16) — multi-speaker dialogue TTS"
 
 compatible_strategies: []
@@ -77,9 +77,10 @@ guide: |
 
   ## Prerequisites
 
-  - **Hardware**: a single CUDA GPU comparable to the 8B MOSS-TTS profile
-    (~18 GB talker + ~8 GB codec; e.g. an 80 GB H100 with headroom for long
-    dialogues).
+  - **Hardware**: a single CUDA GPU comparable to the 8B MOSS-TTS profile.
+    GPU memory on an A100 80 GB: ~44 GB at the peak, during startup. While
+    serving, ~21 GB for the talker, ~5 GB for the codec decoder and ~8 GB for
+    the API server with the reference encoder.
   - **vLLM-Omni** targeting vLLM >= 0.22.
 
   ## Installation

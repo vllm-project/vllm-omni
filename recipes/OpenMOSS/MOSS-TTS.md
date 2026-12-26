@@ -96,8 +96,11 @@ curl -X POST http://localhost:8091/v1/audio/speech \
 
 ##### Notes
 
-- Peak GPU memory: ~18 GB for the talker (8B) + ~8 GB for the codec decoder on the same device.
-  Use `gpu_memory_utilization: 0.85` in `moss_tts.yaml` (default).
+- GPU memory on an A100 80 GB: ~44 GB at the peak, during startup. While serving, ~22 GB for the
+  talker (8B), ~7 GB for the codec decoder and ~8 GB for the API server with the reference encoder.
+  The talker's share includes a 3 GiB KV cache (`kv_cache_memory_bytes` in `moss_tts.yaml`), enough
+  for its 4 requests. Raise it together with `max_num_seqs` or `max_model_len`: if the cache is too
+  small, new requests wait and running requests can fail.
 - Output: 24 kHz mono WAV.
 - The `MOSS_TTS_CODEC_PATH` environment variable overrides the codec checkpoint location.
 
@@ -141,7 +144,7 @@ curl -X POST http://localhost:8091/v1/audio/speech \
 
 ---
 
-#### 1x A10G 24GB — MOSS-SoundEffect (8B, sound effect synthesis)
+#### 1x A100 80GB — MOSS-SoundEffect (8B, sound effect synthesis)
 
 ##### Command
 
@@ -165,6 +168,7 @@ curl -X POST http://localhost:8091/v1/audio/speech \
 
 ##### Notes
 
+- GPU memory: ~44 GB at the peak, during startup, and ~34 GB while serving.
 - No `ref_audio` required or accepted for MOSS-SoundEffect.
 - Input field maps to the `ambient_sound` parameter in the upstream processor.
 - Rate: ~12.5 tokens per second; longer descriptions produce longer audio.
@@ -374,11 +378,11 @@ tokens. The codec captures every ramp length, sizes the maximum execution
 step for the largest entry, and uses the ramp's first entry for its dedicated
 first-chunk graph. Additional shapes increase startup and graph memory.
 
-Ramps are opt-in. They can reduce early playback underrun while increasing
-codec calls, first-audio latency or total generation time. The measured C128
-throughput presets retain 1→15; their published figures do not establish an
-additional benefit from enabling ramps. The processor and graph-shape tests
-run without GPU or model weights:
+Deploy configs without a `codec_chunk_ramp` use no ramp. Ramps can reduce
+early playback underrun while increasing codec calls, first-audio latency or
+total generation time. The measured C128 throughput presets retain 1→15;
+their published figures do not establish an additional benefit from enabling
+ramps. The processor and graph-shape tests run without GPU or model weights:
 
 ```bash
 CUDA_VISIBLE_DEVICES= PYTHONPATH=. python -m pytest -q \
