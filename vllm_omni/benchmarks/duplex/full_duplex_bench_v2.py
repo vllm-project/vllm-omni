@@ -11,7 +11,6 @@ import os
 import time
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
 
 import numpy as np
 import pybase64 as base64
@@ -21,11 +20,9 @@ from scipy.signal import resample_poly
 from vllm_omni.clients.duplex import audio_data_url, wait_for_condition, write_pcm16_wav
 from vllm_omni.clients.realtime import RealtimeDuplexClient, build_realtime_url
 
+from .full_duplex_bench_args import BARGE_IN_REQUEST_LIMIT, PROMPTS
 from .playout import Playout
 
-SPLITS = ("Daily", "Correction", "EntityTracking", "Safety")
-PROMPTS = "prompts_staged_200.json"
-BARGE_IN_REQUEST_LIMIT = 5
 FRAME_MS = 20
 SPEECH_POWER = (32768 * 10 ** (-40 / 20)) ** 2
 
@@ -217,30 +214,15 @@ async def _run(args: argparse.Namespace) -> None:
     (args.root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--official-dir", required=True, type=Path, help="Full-Duplex-Bench/v2 directory")
-    parser.add_argument("--root", required=True, type=Path, help="New output directory")
-    parser.add_argument("--url", required=True, help="vLLM-Omni /v1/realtime URL")
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--ref-audio", type=Path)
-    parser.add_argument("--instructions", default="Streaming Omni Conversation.")
-    parser.add_argument("--examiner-url", required=True, help="Authorized Realtime WebSocket receiving model audio")
-    parser.add_argument(
-        "--examiner-mode",
-        choices=("fast", "slow", "barge-in"),
-        default="fast",
-        help=f"barge-in allows up to {BARGE_IN_REQUEST_LIMIT} examiner requests per task, including the opening prompt",
-    )
-    parser.add_argument("--barge-in-ms", type=int, default=1000)
-    parser.add_argument("--duration", type=int, default=60)
-    parser.add_argument("--splits", nargs="+", choices=SPLITS, default=["Correction", "EntityTracking"])
-    parser.add_argument("--limit-per-split", type=int, default=1)
-    args = parser.parse_args()
+def run(args: argparse.Namespace) -> None:
     if args.duration <= 0 or args.limit_per_split <= 0 or args.barge_in_ms < 100:
-        parser.error("Use positive duration and limit, and at least 100 ms for --barge-in-ms")
+        raise ValueError("Use positive duration and limit, and at least 100 ms for --barge-in-ms")
     asyncio.run(_run(args))
 
 
 if __name__ == "__main__":
-    main()
+    from .full_duplex_bench_args import add_run_v2_args
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_run_v2_args(parser)
+    run(parser.parse_args())

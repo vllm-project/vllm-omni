@@ -17,9 +17,9 @@ from statistics import fmean
 import regex as re
 import soundfile
 
+from .full_duplex_bench_args import PROMPTS, SPLITS
 from .full_duplex_bench_eval import SILENCE_S, THRESHOLDS_MS, Segments, _distribution, _rate, _silero
 from .full_duplex_bench_quality import _transcript
-from .full_duplex_bench_v2 import PROMPTS, SPLITS
 
 
 def _turns(speech: Segments) -> Segments:
@@ -225,15 +225,7 @@ def evaluate_v2(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--official-dir", type=Path, help="Trusted Full-Duplex-Bench/v2 checkout")
-    parser.add_argument("--asr", action="store_true", help="Run upstream NeMo ASR on both channels (requires CUDA)")
-    scores = parser.add_mutually_exclusive_group()
-    scores.add_argument("--judge-model", help="Send transcripts to the official Gemini judge with this model")
-    scores.add_argument("--judge-results", type=Path, help="Reuse upstream *_processed.json files by split/task")
-    args = parser.parse_args()
+def run(args: argparse.Namespace) -> None:
     report = evaluate_v2(
         args.root,
         _silero(),
@@ -249,4 +241,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from .full_duplex_bench_args import add_evaluate_v2_args
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_evaluate_v2_args(parser)
+    run(parser.parse_args())

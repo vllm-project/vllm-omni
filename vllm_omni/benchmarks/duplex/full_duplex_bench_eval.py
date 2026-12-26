@@ -178,22 +178,9 @@ def evaluate(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--root", required=True, type=Path, help="The fdb-v1.0 or fdb-v1.5 directory written by --fdb-export-eval."
-    )
-    parser.add_argument("--official-dir", type=Path, help="Trusted Full-Duplex-Bench v1_v1.5 checkout.")
-    parser.add_argument(
-        "--asr", action="store_true", help="Run official NeMo ASR on evaluation tracks (requires CUDA)."
-    )
-    parser.add_argument(
-        "--judge-base-url", help="Opt in to sending aligned transcripts to this OpenAI-compatible endpoint."
-    )
-    parser.add_argument("--judge-model", default="gpt-4o-2024-08-06")
-    args = parser.parse_args()
+def run(args: argparse.Namespace) -> None:
     if (args.asr or args.judge_base_url) and not args.official_dir:
-        parser.error("--official-dir is required for ASR or behavior evaluation")
+        raise ValueError("--official-dir is required for ASR or behavior evaluation")
     root = args.root.resolve()
     detect = _silero()
     judge = None
@@ -225,4 +212,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    from .full_duplex_bench_args import add_evaluate_args
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_evaluate_args(parser)
+    run(parser.parse_args())

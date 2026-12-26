@@ -401,7 +401,7 @@ excluded sources. Pause and ICC tracks end with the input so a reply to
 drain silence cannot count as a takeover. Turn-taking and interruption
 tracks retain the reply after the input ends.
 
-Install `silero-vad==6.2.1` and the ASR dependencies from a trusted
+Install `silero-vad==6.2.3` and the ASR dependencies from a trusted
 [upstream checkout](https://github.com/DanielLin94144/Full-Duplex-Bench/tree/35c6a95dfb0070341b148498d590b589e0f0ce55/v1_v1.5).
 The optional `--asr` flag executes its Parakeet script on CUDA. Omit it to
 reuse an aligned `output.json` in each sample directory. Supply timestamps
@@ -409,7 +409,7 @@ in seconds from the start of the recording, including after an interruption.
 
 ```bash
 export FDB_OFFICIAL=/path/to/Full-Duplex-Bench/v1_v1.5
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_eval \
+vllm bench full-duplex-bench --omni evaluate \
   --root /path/to/run-abc/fdb-v1.0 --official-dir "$FDB_OFFICIAL" --asr
 ```
 
@@ -459,12 +459,12 @@ immediate client playout without browser or hardware buffering. Failed or
 unfinished pairs are excluded and listed in `manifest.json`. A completed
 silent response remains a valid recording.
 
-Install `silero-vad==6.2.1` for offline timing. Set `FDB_RUN` to the exported
+Install `silero-vad==6.2.3` for offline timing. Set `FDB_RUN` to the exported
 `fdb-v1.5` directory. Scoring does not contact the serving endpoint.
 
 ```bash
 export FDB_RUN=/path/to/run-abc/fdb-v1.5
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_eval --root "$FDB_RUN"
+vllm bench full-duplex-bench --omni evaluate --root "$FDB_RUN"
 ```
 
 `timing.json` records per-pair results, coverage and per-subset summaries.
@@ -495,7 +495,7 @@ word-aligned JSON files alongside the WAVs. The model must be cached or
 downloadable. Omit `--asr` to reuse existing upstream transcripts.
 
 ```bash
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_eval \
+vllm bench full-duplex-bench --omni evaluate \
   --root "$FDB_RUN" --official-dir "$FDB_OFFICIAL" --asr
 ```
 
@@ -506,7 +506,7 @@ The judge uses the upstream behavior prompt, seed 1 and
 judge and compare runs using the same model. You can combine both stages.
 
 ```bash
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_eval \
+vllm bench full-duplex-bench --omni evaluate \
   --root "$FDB_RUN" --official-dir "$FDB_OFFICIAL" \
   --judge-base-url "$JUDGE_BASE_URL"
 ```
@@ -538,7 +538,7 @@ server if required. External services may charge for use.
 ```bash
 export FDB_V2=/path/to/Full-Duplex-Bench/v2
 export RUN=./fdb-v2-barge-in
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_v2 \
+vllm bench full-duplex-bench --omni run-v2 \
   --official-dir "$FDB_V2" --root "$RUN" \
   --model openbmb/MiniCPM-o-4_5 --url ws://127.0.0.1:8000/v1/realtime \
   --ref-audio /path/to/reference.wav \
@@ -566,10 +566,10 @@ with a hash of the staged prompts. It never sends future task details to
 the assistant. Use `--splits Daily Correction EntityTracking Safety` and
 `--limit-per-split 50` for all 200 tasks.
 
-For local timing only, install `silero-vad==6.2.1` and run
+For local timing only, install `silero-vad==6.2.3` and run
 
 ```bash
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_v2_eval --root "$RUN"
+vllm bench full-duplex-bench --omni evaluate-v2 --root "$RUN"
 ```
 
 `timing.json` counts an interruption when an examiner turn starts during
@@ -589,7 +589,7 @@ Use `--judge-results /path/to/results` alone to reuse upstream
 `<split>/<task-id>_processed.json` scores offline.
 
 ```bash
-python -m vllm_omni.benchmarks.duplex.full_duplex_bench_v2_eval \
+vllm bench full-duplex-bench --omni evaluate-v2 \
   --root "$RUN" --official-dir "$FDB_V2" --asr --judge-model gemini-2.5-flash
 ```
 
