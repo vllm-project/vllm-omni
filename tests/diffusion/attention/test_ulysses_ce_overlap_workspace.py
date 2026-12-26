@@ -84,6 +84,69 @@ def test_mixed_shapes_share_one_grow_only_workspace(fake_runtime):
     assert len(ulysses_ce_overlap._RUNNERS) == 1
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("kv_heads", [2, 8])
+def test_prefix_and_different_kv_lengths_share_the_workspace(fake_runtime, monkeypatch, rank, kv_heads):
+    monkeypatch.setattr(ulysses_ce_overlap.dist, "get_rank", lambda group: rank)
+    runner = _configure((32, 16, 2))
+    first = runner.alloc
+    for kv_rows, prefix in [(9, 5), (11, 1), (4, 0), (9, 5)]:
+        runner._configure(7, 16, 128, 2, torch.bfloat16, kv_seq_local=kv_rows, kv_heads=kv_heads, prefix_len=prefix)
+        assert runner.alloc is first
+        assert runner.output.shape == (1, 7, 16, 128)
+        assert runner.out_off - runner.data_off == (7 * 16 + (prefix + 2 * kv_rows) * kv_heads) * 128 * 2
+        first.zero_()
+        for i, dst in enumerate(runner.self_inputs[:3]):
+            offset, step, reuse = runner.banks[i]
+            for j, part in enumerate(dst):
+                assert part.data_ptr() - first.data_ptr() == offset + j * step
+            assert dst.size(0) * reuse == 2
+            dst.fill_(i + 1)
+        for i, dst in enumerate(runner.self_inputs[3:]):
+            dst.fill_(i + 4)
+        for q, k, v in runner.inputs:
+            assert q.shape == (1, 14, 4, 128)
+            assert k.shape == v.shape == (1, prefix + 2 * kv_rows, max(kv_heads // 4, 1), 128)
+            assert q[:, rank * 7 : (rank + 1) * 7].eq(1).all()
+            for i, x in enumerate((k, v)):
+                assert x[:, :prefix].eq(i + 4).all()
+                own = prefix + rank * kv_rows
+                peer = prefix + (1 - rank) * kv_rows
+                assert x[:, own : own + kv_rows].eq(i + 2).all()
+                assert x[:, peer : peer + kv_rows].eq(0).all()
+        assert not runner.output.count_nonzero()
+        for i, dst in enumerate(runner.self_outputs):
+            dst.fill_(i + 1)
+            start = rank * 8 + i * 4
+            assert runner.output[:, :, start : start + 4].eq(i + 1).all()
+        assert not runner.output[:, :, (1 - rank) * 8 : (2 - rank) * 8].count_nonzero()
+
+
+@pytest.mark.parametrize("matching", [True, False])
+@pytest.mark.parametrize("kv_heads", [2, 8])
+def test_kernel_probe_uses_only_finished_input_region(fake_runtime, matching, kv_heads):
+    runner = _configure((32, 16, 2))
+    runner._configure(7, 16, 128, 2, torch.bfloat16, kv_seq_local=9, kv_heads=kv_heads, prefix_len=5)
+    runner.alloc.fill_(17)
+    calls = []
+
+    def attend(q, k, v):
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        assert k.shape == v.shape and not torch.equal(k, v)
+        calls.append((q.shape, k.shape))
+        return q if matching or q.size(2) == 8 else q + 1
+
+    state = torch.random.get_rng_state()
+    assert ulysses_ce_overlap.verify_ulysses_ce_kernel(_Group(), runner.device, attend) == matching
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert calls == [
+        ((1, 14, 8, 128), (1, 23, kv_heads // 2, 128)),
+        ((1, 14, 4, 128), (1, 23, max(kv_heads // 4, 1), 128)),
+    ]
+    assert runner.alloc[: runner.data_off].eq(17).all()
+    assert runner.alloc[runner.out_off :].eq(17).all()
+
+
 def test_grow_during_capture_preserves_workspace(fake_runtime, monkeypatch):
     _, events = fake_runtime
     runner = _configure((384, 56, 7))

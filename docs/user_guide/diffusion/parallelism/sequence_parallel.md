@@ -254,6 +254,16 @@ strict pure Ulysses without CUDA graphs. The choice and any reason for NCCL are 
 vllm serve Qwen/Qwen-Image --omni --ulysses-degree 2 --ulysses-a2a-backend copy_engine
 ```
 
+On supported CUDA systems, `--ulysses-overlap-chunks 2` can overlap dense,
+noncausal BF16 or FP16 attention with different query and KV lengths or a
+replicated KV prefix. Use batch size one and choose a chunk count that divides
+both per-rank query and KV head counts. For Qwen-Image-2.1, this covers
+cached decode with an empty joint query. Prefill with joint queries, masks,
+and active quantization (including FlashInfer FP8 V) skip this overlap path.
+Sequence-sharded prefixes require strict Ulysses with the standard exchange
+and no ring parallelism. See [CUDA copy-engine overlap](../../../design/feature/sequence_parallel.md#cuda-copy-engine-overlap)
+for the first-use equality check.
+
 On NPU, the flag retains the existing
 [NPU symmetric-memory requirements](../../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
 
