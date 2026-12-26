@@ -205,6 +205,12 @@ concurrency group (not POSIX ``SharedMemory`` names). The engine handler and
 behavior. Request streaming does not pause or resume the computation plan in
 response to output pressure.
 
+Live PCM video sessions use finite worker RPCs. The Orchestrator reserves one
+replica at session start and routes subsequent audio and close operations to
+that replica. The WebSocket handler reserves a queue slot for the end-of-input
+marker, so it can drain accepted PCM and flush the final video even when the
+audio queue is full.
+
 ## Configuration
 
 Client streaming (`streaming_output=True`):

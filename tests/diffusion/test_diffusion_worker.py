@@ -21,6 +21,18 @@ from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("num_gpus", [1, 2])
+def test_live_audio_close_is_idempotent_for_unsupported_worker(mocker: MockerFixture, num_gpus: int):
+    pipeline = mocker.Mock(spec=["run_live_audio"] if num_gpus == 2 else [])
+    worker = mocker.Mock(model_runner=mocker.Mock(pipeline=pipeline), od_config=mocker.Mock(num_gpus=num_gpus))
+
+    with pytest.raises(ValueError, match="supporting single-GPU pipeline"):
+        DiffusionWorker.video_live_audio(worker, "start", "request")
+    assert DiffusionWorker.video_live_audio(worker, "close", "request") is None
+    assert not pipeline.mock_calls
+
+
 def patch_cumem_allocator(mocker: MockerFixture):
     mock_allocator = mocker.Mock()
     mocker.patch(

@@ -59,7 +59,13 @@ def request_chunk_emitter(requests: Sequence[OmniDiffusionRequest], *, enabled: 
     adapters can emit an explicit per-member identity.
     """
     factory = _emit_factory.get()
-    emit = factory(requests[0].request_id) if enabled and factory is not None and len(requests) == 1 else None
+    emit = None
+    if enabled and factory is not None and len(requests) == 1:
+        request = requests[0]
+        prompt = getattr(request, "prompt", None)
+        info = prompt.get("additional_information") if isinstance(prompt, dict) else None
+        if not isinstance(info, dict) or not info.get("final_output_only", False):
+            emit = factory(request.request_id)
     token = bind_emit_chunk(emit)
     try:
         yield

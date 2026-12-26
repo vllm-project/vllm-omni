@@ -25,6 +25,7 @@ from pytest_mock import MockerFixture
 from tests.entrypoints.openai_api.test_video_server import FakeAsyncOmni, MockVideoResult
 from vllm_omni.diffusion.models.kyutai_aura.config import KYUTAI_AURA_1_3B
 from vllm_omni.diffusion.models.kyutai_aura.pipeline_kyutai_aura import KyutaiAuraPipeline
+from vllm_omni.diffusion.request_streaming import get_emit_chunk, request_chunk_emitter, request_chunk_transport
 from vllm_omni.entrypoints.openai.api_server import router
 from vllm_omni.entrypoints.openai.serving_video import OmniOpenAIServingVideo
 
@@ -43,6 +44,7 @@ class _AuraEngine(FakeAsyncOmni):
         self.generated = 0
 
     async def generate(self, prompt, request_id, sampling_params_list):
+        self.captured_prompt = prompt
         self.captured_sampling_params_list = sampling_params_list
         request = SimpleNamespace(prompts=[prompt], sampling_params=sampling_params_list[0])
         pipeline = cast(KyutaiAuraPipeline, SimpleNamespace(cfg=KYUTAI_AURA_1_3B))
@@ -103,6 +105,21 @@ def _post(client, *, fps=None, extra_params=None):
         data["extra_params"] = json.dumps(extra_params)
     files = {"input_reference": ("portrait.png", _portrait_png(), "image/png")}
     return client.post("/v1/videos/sync", data=data, files=files)
+
+
+def test_sync_keeps_full_output_on_a_streaming_server(aura):
+    client, engine, _ = aura
+    response = _post(client)
+    assert response.status_code == 200, response.text
+
+    # Replay the HTTP prompt at the runner boundary with an active MP transport.
+    request = SimpleNamespace(request_id="sync", prompt=engine.captured_prompt)
+    with request_chunk_transport(lambda _: lambda chunk: None):
+        with request_chunk_emitter([cast(Any, request)], enabled=True):
+            assert get_emit_chunk() is None
+        request.prompt = {"prompt": "A person speaking to the camera."}
+        with request_chunk_emitter([cast(Any, request)], enabled=True):
+            assert get_emit_chunk() is not None
 
 
 @pytest.mark.parametrize("fps", [None, 16], ids=["fps-omitted", "fps-native"])
