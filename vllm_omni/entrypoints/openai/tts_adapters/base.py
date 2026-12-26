@@ -458,6 +458,15 @@ class TTSModelAdapter(ABC):
     def validate_stream_audio(self, *, has_audio: bool) -> None:
         """Validate audio availability before recording streaming success."""
 
+    def validate_nonstreaming_audio(self, audio_tensor: Any, sample_rate: int, request: Any) -> None:
+        """Validate completed non-streaming audio before encoding.
+
+        Adapters may raise :class:`TTSGenerationError` to reject a defective
+        clip; retryable rejections are re-rendered once by the serving layer
+        when the request is unseeded and unbudgeted. Streaming responses never
+        call this hook because chunks may already have been emitted.
+        """
+
     def collect_response_metadata(self, audio_output: Mapping[str, Any], collect: dict) -> None:
         """Fold engine-side metadata from the mm payload into ``collect``.
 

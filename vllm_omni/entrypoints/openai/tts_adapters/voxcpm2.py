@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """VoxCPM2 serving adapter (AR base-LM + diffusion side-computation)."""
 
+import os
 import time
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -11,11 +12,17 @@ from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import (
+    ARTTSAdapter,
+    PreparedRequest,
+    TTSGenerationError,
+    apply_max_new_tokens,
+)
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_precomputed_speakers
 from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import (
     normalize_voxcpm2_text,
     shape_voxcpm2_edge_digits,
+    spoken_cjk_count,
 )
 from vllm_omni.utils.speaker_cache import validate_voxcpm2_profile
 
@@ -35,6 +42,12 @@ def _text_normalizer():
     except Exception:
         logger.warning("VoxCPM2 TextNormalizer unavailable, TN disabled")
         return None
+
+
+_BADCASE_MAX_S_PER_CHAR = 0.64
+_BADCASE_MARGIN_S = 0.4
+_BADCASE_MIN_S_PER_CHAR = 0.10
+_BADCASE_SILENCE_RMS = 0.004
 
 
 @register_tts_adapter
@@ -169,6 +182,45 @@ class VoxCPM2Adapter(ARTTSAdapter):
                 # tts_params, so a re-upload mints a fresh derived salt.
                 tts_params["voice_created_at"] = created_at
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type="voxcpm2")
+
+    def validate_nonstreaming_audio(
+        self, audio_tensor: Any, sample_rate: int, request: "OpenAICreateSpeechRequest"
+    ) -> None:
+        """Validate completed VoxCPM2 audio (non-streaming); raise for badcases.
+
+        Never applied to streaming responses: chunks may already have been
+        emitted, and failing the stream would trade a bad-sounding success
+        for a hard client error.
+        """
+        if os.environ.get("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return
+        audio = np.asarray(audio_tensor, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return
+        text = request.input or ""
+        cjk = spoken_cjk_count(text, _text_normalizer())
+        if cjk < 2:
+            return
+        duration_s = audio.size / float(sample_rate or 48000)
+        rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
+        s_per_char = duration_s / cjk
+        reasons: list[str] = []
+        if duration_s > cjk * _BADCASE_MAX_S_PER_CHAR + _BADCASE_MARGIN_S:
+            reasons.append(f"melodization {s_per_char:.2f}s/char > {_BADCASE_MAX_S_PER_CHAR}")
+        if cjk >= 3 and duration_s < cjk * _BADCASE_MIN_S_PER_CHAR:
+            reasons.append(f"truncation {s_per_char:.2f}s/char < {_BADCASE_MIN_S_PER_CHAR}")
+        if rms < _BADCASE_SILENCE_RMS:
+            reasons.append(f"silence rms={rms:.4f} < {_BADCASE_SILENCE_RMS}")
+        if reasons:
+            logger.warning(
+                "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); scheduling retry",
+                text,
+                "; ".join(reasons),
+            )
+            raise TTSGenerationError(
+                f"VoxCPM2 badcase detected ({'; '.join(reasons)}); retrying generation",
+                retryable=True,
+            )
 
     async def warmup(self) -> None:
         """Warm up VoxCPM2 through a synthetic serving request.
