@@ -537,6 +537,8 @@ def _attach_seed_tts_to_request_func_input(sample: SampleRequest, rfi: RequestFu
         return  # voice comes from --extra-body in config; no ref_audio to merge
     base = dict(rfi.extra_body) if rfi.extra_body else {}
     base.update(ex)
+    if sample.seed_tts_chat_ref_audio_field == "audio.ref_audio":
+        base["audio"] = {**(base.get("audio") or {}), "ref_audio": base.pop("ref_audio")}
     rfi.extra_body = base
 
 
@@ -1169,6 +1171,11 @@ def get_samples(args, tokenizer, **kwargs):
                 "Seed-TTS requires --dataset-path (HF dataset repo id or local directory) or "
                 "--hf-name for the Hub dataset id."
             )
+        chat_ref_audio_field = getattr(args, "seed_tts_chat_ref_audio_field", "ref_audio")
+        if chat_ref_audio_field == "audio.ref_audio" and (
+            args.dataset_name != "seed-tts" or args.backend != "openai-chat-omni"
+        ):
+            raise ValueError("audio.ref_audio requires seed-tts with --backend openai-chat-omni")
         reference_as_input = bool(getattr(args, "seed_tts_reference_as_input", False))
         if reference_as_input and (args.dataset_name != "seed-tts" or args.backend != "openai-realtime-chat"):
             raise ValueError("--seed-tts-reference-as-input requires seed-tts with --backend openai-realtime-chat")
@@ -1213,6 +1220,7 @@ def get_samples(args, tokenizer, **kwargs):
             no_oversample=args.no_oversample,
             turns_per_session=turns_per_session,
             reference_as_input=reference_as_input,
+            chat_ref_audio_field=chat_ref_audio_field,
         )
 
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
@@ -2215,7 +2223,24 @@ def _add_combined_video_form_references(
         return
 
     if image_refs:
-        _add_video_reference_to_form(form, image_refs[0])
+        reference = image_refs[0]
+        if extra_body.get("upload_inline_image"):
+            image_reference = _image_reference_json_value(reference)
+            image_url = image_reference.get("image_url") if isinstance(image_reference, Mapping) else None
+            if not isinstance(image_url, str):
+                raise ValueError("upload_inline_image requires a single image reference")
+            header, separator, payload = image_url.partition(",")
+            if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
+                raise ValueError("upload_inline_image requires a base64 image data URL")
+            content_type = header.removeprefix("data:").removesuffix(";base64")
+            form.add_field(
+                "input_reference",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark-reference.{content_type.split('/', 1)[1]}",
+                content_type=content_type,
+            )
+        else:
+            _add_video_reference_to_form(form, reference)
     if video_refs:
         _add_video_reference_to_form(form, video_refs[0])
 
@@ -2242,6 +2267,7 @@ def _add_video_extra_body_to_form(
         "height",
         "poll_interval_s",
         "poll_timeout_s",
+        "upload_inline_image",
         # Handled only by _add_video_reference_to_form (upload / JSON image_url / video_url).
         "image_reference",
         "video_reference",
@@ -2421,6 +2447,7 @@ async def async_request_openai_chat_omni_completions(
                         if not chunk_bytes:
                             continue
 
+                        # Events delivered in one read share an arrival time.
                         chunk_received_at = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
@@ -2683,6 +2710,9 @@ async def async_request_openai_chat_omni_completions(
                         elif audio_bytes_buffer:
                             output.output_audio_bytes = bytes(audio_bytes_buffer)
                     output.success = not streaming_error_received
+                    if output.success and "audio" in (payload.get("modalities") or []) and audio_frames == 0:
+                        output.success = False
+                        output.error = "Audio was requested but no decodable audio frames were received"
                     retryable_response = streaming_error_received and streaming_errors_retryable
                 else:
                     output.error = response.reason or ""
@@ -2928,7 +2958,11 @@ async def async_request_openai_videos_omni(
     if size is not None:
         request_body["size"] = str(size)
 
-    form = aiohttp.FormData()
+    # Text-only video bodies (MiniMax-H3 T2VA) have no file parts. Plain
+    # FormData() is then application/x-www-form-urlencoded. SGLang create_video
+    # reads these fields only when Content-Type contains multipart/form-data;
+    # otherwise it calls request.json() and treats a non-JSON body as {}.
+    form = aiohttp.FormData(default_to_multipart=True)
     form.add_field("model", str(model))
     form.add_field("prompt", str(request_func_input.prompt))
     if request_body.get("size") is not None:
@@ -4003,6 +4037,7 @@ async def _async_request_duplex_eval(
                         prepared=prepared,
                         admission=admission,
                         defer_artifacts=True,
+                        protocol=sample.protocol,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,

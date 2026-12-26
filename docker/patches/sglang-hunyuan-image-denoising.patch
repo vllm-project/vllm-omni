@@ -1,0 +1,29 @@
+diff --git a/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py b/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py
+--- a/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py
++++ b/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py
+@@ -119,7 +119,9 @@
+                 server_args, pipeline_config, model_path, vae_config_dict
+             ),
+             "tokenizer": self._load_tokenizer(server_args, model_path),
+-            "scheduler": FlowMatchEulerDiscreteScheduler(shift=flow_shift),
++            "scheduler": FlowMatchEulerDiscreteScheduler(
++                shift=flow_shift, use_uniform_sigmas=True
++            ),
+             "processor": self._load_processor(server_args, model_path, hf_config),
+             "vision_model": self._load_component(
+                 HunyuanImage3VisionModel(config_dict["vit"]),
+diff --git a/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py b/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
+--- a/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
++++ b/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
+@@ -1407,10 +1407,7 @@
+                 pred_cond, pred_uncond = pred.chunk(2)
+                 pred = pred_uncond + guidance_scale * (pred_cond - pred_uncond)
+
+-            latent_dtype = latents.dtype
+-            latents = scheduler.step(pred, t, latents, return_dict=False)[0].to(
+-                dtype=latent_dtype
+-            )
++            latents = scheduler.step(pred, t, latents, return_dict=False)[0]
+
+         # [B, C, H, W] -> [B, C, 1, H, W]
+         latents = latents.to(torch.bfloat16)

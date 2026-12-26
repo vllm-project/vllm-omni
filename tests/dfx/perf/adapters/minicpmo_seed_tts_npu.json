@@ -1,0 +1,79 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
+    "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
+    "benchmark_name": "seed-tts-c1",
+    "model": "openbmb/MiniCPM-o-4_5",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-chat-omni",
+    "endpoint": "/v1/chat/completions"
+  },
+  "test_name": "test_sglang_minicpmo_seed_tts_npu_c1",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_npu_c64.yaml"
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 2
+    },
+    "reason": "Issue 192 runs this Seed-TTS workload on 910C. A3 is the in-repo NPU resource name. The recipe uses only gpu 0. CI still schedules a3_npu_2, so the mark stays 2 cards."
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
+    "profile": "minicpm-o-direct-npu",
+    "expected": {
+      "update": {
+        "async_chunk": true,
+        "session_mode": "duplex",
+        "duplex_session.max_sessions": 64,
+        "stages": {
+          "0": {"enable_prefix_caching": false, "max_num_seqs": 64},
+          "1": {"max_num_seqs": 64},
+          "2": {"max_num_seqs": 64}
+        },
+        "platforms.cuda.stages.0.enable_prefix_caching": false,
+        "platforms.cuda.stages.2.max_num_seqs": 64
+      }
+    }
+  },
+  "extra_body_overrides": {
+    "talker_max_new_tokens": {
+      "expected": 4096,
+      "value": 3968,
+      "reason": "The Talker context is 4096 tokens and the scheduler capacity is 4095. A 4096-token generation budget plus the prompt is rejected. 3968 leaves 127 tokens for that prompt."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "minicpmo-seed-tts",
+    "configuration": "sglang-npu-one-card-official",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "This A3 comparison selects seed-tts-c1 (32 prompts, concurrency 1).",
+      "Placement follows official examples/configs/minicpm_o_npu.yaml: every stage on gpu 0, with no processes or replica_devices. Issue 192's earlier 2-card layout put Thinker on device 1 and Talker and Code2Wav replicas across devices 0 and 1. That layout is not used. MiniCPMOSpeechPipelineConfig keeps preprocessing, reference, thinker, the encoders, and decode in one process group, and SGLang-Omni rejects a process group that spans GPUs.",
+      "CI still schedules a3_npu_2. The recipe uses only gpu 0.",
+      "Issue 192 seed-tts traffic says chunk + speculation, but examples/configs/minicpm_o_npu.yaml does not set speculative_algorithm or async_chunk. This job adds neither. Prefix stays at the radix default. Talker max_running_requests is 32 and Thinker max_running_requests is 64, matching that file.",
+      "WER and SIM are off for this C1 workload.",
+      "Physical 910C card/die mapping and audio quality are not validated by this config."
+    ],
+    "speaker_source": "dataset_reference_audio",
+    "inference_devices": 1,
+    "stage2_replicas": 1
+  }
+}

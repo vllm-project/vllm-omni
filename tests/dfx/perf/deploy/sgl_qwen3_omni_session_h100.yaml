@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Not selected by the H100 Seed-TTS comparison. That job keeps the
+# openai-chat-omni client, and this Session pipeline has no compute_fn for
+# ordinary /v1/chat/completions requests.
+#
+# Qwen3-Omni as a realtime voice assistant over the Session API, on two H100s.
+# The Python pipeline config owns the stage topology; this file sets what
+# depends on the device: per-stage GPUs and memory budgets and the number of
+# concurrent sessions those budgets hold.
+#
+# GPU 0 hosts the thinker. GPU 1 hosts both encoders, the talker, and
+# Code2Wav. Keeping the image encoder off GPU 0 leaves room for the thinker
+# to copy large CUDA IPC payloads during concurrent Session warmups.
+config_cls: Qwen3OmniSessionPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+max_sessions: 8
+max_output_lead_ms: 1000000
+max_utterance_frames: 8
+
+stages:
+  image_encoder:
+    gpu: 1
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 1
+    gpu_memory_fraction: 0.02
+    comm:
+      cuda_ipc_pool_size_mb: 1536
+  thinker:
+    gpu: 0
+    # Eight warmup sessions need about 133k BF16 KV tokens at once.
+    # The comparison image drops consumed encoder inputs before the IPC transfer.
+    gpu_memory_fraction: 0.89
+    comm:
+      cuda_ipc_pool_size_mb: 1536
+    engine:
+      cuda_graph_backend_prefill: breakable
+      cuda_graph_max_bs_prefill: 2048
+  talker_ar:
+    gpu: 1
+    gpu_memory_fraction: 0.40
+  code2wav:
+    gpu: 1
+    gpu_memory_fraction: 0.02
+
+session_nodes:
+  vad:
+    stages: [vad]
+    inputs: ["input:pcm16", "input:session"]
+  qwen_omni:
+    stages: [preprocessing, image_encoder, audio_encoder, thinker, talker_ar, code2wav]
+    inputs:
+      - "dialog:qwen.unit"
+      - {kind: control, source: input, event: configure}
+      - {kind: control, source: dialog, event: configure}
+      - {kind: control, source: dialog, event: interrupt, preempt: true}
+      - {kind: control, source: dialog, event: qwen.truncate}
+  dialog:
+    stages: [dialog]
+    inputs:
+      - "input:pcm16"
+      - "input:session"
+      - "input:image_frame"
+      - "vad:session"
+      - {kind: control, source: input, event: interrupt, preempt: true}
+      # A reply publishes three controls (turn.started, reply.progress, turn.done) and the dialog
+      # starts the next reply only once it took turn.done, so with an interrupted reply leaving at
+      # most two behind, the default capacity of 16 never drops one.
+      - {source: "qwen_omni:session", feedback: true, overflow: drop_oldest}
+
+session_publish:
+  vad: [session]
+  dialog: [session]
+  qwen_omni: [pcm_f32le, session, text_delta]

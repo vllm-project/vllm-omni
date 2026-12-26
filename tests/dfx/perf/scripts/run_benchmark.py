@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from __future__ import annotations
+
 import json
 import math
 import os
@@ -12,26 +14,31 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, NamedTuple, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
 import pytest
+
+if TYPE_CHECKING:
+    from tests.helpers.runtime import OmniServer
 
 from tests.dfx.conftest import (
     BASELINE_REGRESSION_TOLERANCE,
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
+    apply_result_record_fields,
     assert_baseline_within_tolerance,
     build_result_record_fields,
+    create_paired_benchmark_pytest_params,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
     get_runtime_resource_label,
     load_benchmark_configs,
     prepare_dataset_benchmark,
+    resolve_pytest_marks,
     run_benchmark,
 )
-from tests.helpers.assertions import assert_duplex_artifact_publication
-from tests.helpers.runtime import OmniServer
+from tests.dfx.perf.scripts.sglang_omni_server import SGLANG_SERVER_TYPES, SglangOmniServer, sglang_server_entries
 
 # Optional JSON field ``mark`` is applied as pytest marks via
 # ``create_paired_omni_benchmark_pytest_params`` (e.g. ``"mark": [{"hardware_marks":
@@ -57,17 +64,31 @@ _PERF_TESTS_DIR = Path(__file__).resolve().parent.parent / "tests"
 
 CONFIG_FILE_PATH = _get_config_file_from_argv()
 if CONFIG_FILE_PATH is None:
-    BENCHMARK_CONFIGS = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
+    _all_configs = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
+    BENCHMARK_CONFIGS = [cfg for cfg in _all_configs if cfg.get("server_type", "vllm-omni") == "vllm-omni"]
     print(
-        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} case(s) from "
-        f"{_PERF_TESTS_DIR}/*.json (use -m to filter, e.g. -m tts)"
+        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} vLLM-Omni case(s) from "
+        f"{_PERF_TESTS_DIR}/*.json (skipped {len(_all_configs) - len(BENCHMARK_CONFIGS)} other backends; "
+        f"use -m to filter, e.g. -m tts; select SGLang-Omni with --test-config-file)"
     )
 else:
     BENCHMARK_CONFIGS = load_benchmark_configs(CONFIG_FILE_PATH)
 
 DEPLOY_CONFIGS_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 server_to_benchmark_mapping = create_test_parameter_mapping(BENCHMARK_CONFIGS)
-paired_benchmark_params = create_paired_omni_benchmark_pytest_params(BENCHMARK_CONFIGS, DEPLOY_CONFIGS_DIR)
+_server_types = {config.get("server_type", "vllm-omni") for config in BENCHMARK_CONFIGS}
+if len(_server_types) > 1:
+    raise ValueError(f"A benchmark config file must use one server type, got: {sorted(_server_types)}")
+SERVER_TYPE = next(iter(_server_types), "vllm-omni")
+if SERVER_TYPE in SGLANG_SERVER_TYPES:
+    _server_entries = sglang_server_entries(BENCHMARK_CONFIGS)
+    paired_benchmark_params = create_paired_benchmark_pytest_params(
+        _server_entries,
+        {name: get_benchmark_params_for_server(name, server_to_benchmark_mapping) for _, name in _server_entries},
+        {config["test_name"]: resolve_pytest_marks(config.get("mark")) for config in BENCHMARK_CONFIGS},
+    )
+else:
+    paired_benchmark_params = create_paired_omni_benchmark_pytest_params(BENCHMARK_CONFIGS, DEPLOY_CONFIGS_DIR)
 
 _omni_server_lock = threading.Lock()
 
@@ -143,6 +164,7 @@ def _resolve_judge_visible_devices(configured: object, device_env: str) -> str:
 
 @contextmanager
 def _start_judge_server(judge_params: dict[str, object]):
+    from tests.helpers.runtime import OmniServer
     from vllm_omni.platforms import current_omni_platform
 
     model = judge_params.get("model")
@@ -282,6 +304,8 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
 
 @contextmanager
 def _start_omni_server(server_param):
+    from tests.helpers.runtime import OmniServer
+
     test_name, model, stage_config_path, stage_overrides, extra_cli_args, use_omni = server_param
     extra = tuple(extra_cli_args or ())
     server_args: list[str] = _merge_omni_default_server_args(extra, use_omni=use_omni)
@@ -363,8 +387,23 @@ def omni_server_context():
             active_context.close()
 
 
+@contextmanager
+def _start_sglang_server(server_config: dict[str, Any]):
+    judge_params = _judge_server_params_for_test(server_config["test_name"])
+    with SglangOmniServer(server_config) as server:
+        if judge_params is None:
+            yield server
+        else:
+            with _start_judge_server(judge_params) as judge:
+                server.judge_base_url = f"http://{judge.host}:{judge.port}"
+                yield server
+
+
 @pytest.fixture
 def omni_server(request, omni_server_context):
+    if SERVER_TYPE in SGLANG_SERVER_TYPES:
+        key = json.dumps(request.param, sort_keys=True)
+        return omni_server_context.acquire(key, lambda: _start_sglang_server(request.param))
     return omni_server_context.acquire(request.param, lambda: _start_omni_server(request.param))
 
 
@@ -906,8 +945,43 @@ def assert_result(
 
         assert_accuracy_result(result, params, num_prompt)
     _assert_fixed_stage_workloads(result, params, num_prompt)
+    from tests.helpers.assertions import assert_duplex_artifact_publication
+
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "unit_lag_s":
+            retries = result.get("omni_duplex_eval", {}).get("duplex_retry_count")
+            assert type(retries) is int and retries == 0, (
+                "Native unit comparison requires zero retries; recovered attempts omit failed units"
+            )
+            lag = result.get(metric)
+            assert isinstance(lag, dict), "Missing unit_lag_s in benchmark result"
+            count = lag.get("count")
+            expected = result.get("units_expected")
+            missed = result.get("units_missed")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, "No native unit receipts"
+            assert isinstance(expected, int) and not isinstance(expected, bool) and expected >= count, (
+                "Invalid unit coverage"
+            )
+            assert result.get("units_completed") == count, "Inconsistent native unit count"
+            assert (
+                isinstance(missed, int) and not isinstance(missed, bool) and expected - count <= missed <= expected
+            ), "Invalid missed unit count"
+            assert _is_finite_number(lag.get("p90")) and lag["p90"] >= 0, "Invalid unit_lag_s.p90"
+            assert _is_finite_number(result.get("unit_miss_rate")) and math.isclose(
+                result["unit_miss_rate"], missed / expected
+            ), "Invalid unit_miss_rate"
+            continue
+        if metric == "real_time_factor":
+            factor = result.get(metric)
+            assert isinstance(factor, dict), "Missing real_time_factor in benchmark result"
+            count = factor.get("count")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, (
+                "real_time_factor is not comparable: no measured replies with at least two PCM packets"
+            )
+            p90 = factor.get("p90")
+            assert _is_finite_number(p90) and p90 >= 0, "Missing or invalid real_time_factor.p90"
+            continue
         count = result.get(f"num_{metric}_samples")
         assert isinstance(count, int) and not isinstance(count, bool) and count > 0, f"No measured {metric} samples"
         for stat in ("mean", "median", "p99"):
@@ -1105,6 +1179,54 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
     print(f"Benchmark parameters: {benchmark_params}")
     baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
 
+    provenance = None
+    if SERVER_TYPE in SGLANG_SERVER_TYPES and CONFIG_FILE_PATH:
+        from tests.dfx.perf.scripts.experiment_metadata import (
+            comparison_provenance,
+            configured_num_gpus,
+            resolved_workload,
+        )
+
+        provenance = comparison_provenance(
+            test_config=CONFIG_FILE_PATH,
+            server_config=omni_server.config_path,
+            server_revision=omni_server.server_revision,
+            server_type=SERVER_TYPE,
+        )
+        provenance["num_gpus"] = configured_num_gpus(_config_for_test(test_name) or {})
+        provenance["num_gpus_source"] = "test_config.hardware_marks.num_cards"
+
+    record_fields = build_result_record_fields(_config_for_test(test_name) or {}, params)
+    if record_fields.get("framework") == "sglang" and provenance is not None:
+        record_fields["framework_version"] = provenance["server_revision"]
+        if provenance.get("image_digest"):
+            record_fields["framework_image_digest"] = provenance["image_digest"]
+    if record_fields:
+        previous_transform = result_transform
+
+        def record_transform(result: dict[str, object], code: int) -> dict[str, object]:
+            if previous_transform is not None:
+                result = previous_transform(result, code)
+            return apply_result_record_fields(result, record_fields)
+
+        result_transform = record_transform
+
+    def metadata_for_sweep(
+        num_prompts: int, num_warmups: int, request_rate: float | str, max_concurrency: int | None = None
+    ) -> dict[str, object] | None:
+        if provenance is None:
+            return None
+        return {
+            **provenance,
+            "workload": resolved_workload(
+                params,
+                num_prompts=num_prompts,
+                num_warmups=num_warmups,
+                request_rate=request_rate,
+                max_concurrency=max_concurrency,
+            ),
+        }
+
     def to_list(value, default=None):
         if value is None:
             return [] if default is None else [default]
@@ -1127,7 +1249,20 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         raise ValueError("The number of prompts does not match the QPS or max_concurrency")
 
     args = ["--host", host, "--port", str(port)]
+    if revision := params.get("seed_tts_revision"):
+        from vllm_omni.transformers_utils.repo_utils import hf_api
+
+        # Pass the pinned snapshot to the client while retaining its dataset ID in provenance.
+        root = hf_api().snapshot_download(
+            repo_id=params["dataset_path"],
+            repo_type="dataset",
+            revision=revision,
+            allow_patterns=[f"{params['seed_tts_locale']}/**"],
+        )
+        args.extend(["--seed-tts-root", str(root)])
+
     exclude_keys = {
+        "seed_tts_revision",
         "dataset_source",
         "result_validation",
         "result_metadata",
@@ -1194,20 +1329,19 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         elif not isinstance(value, bool):
             args.extend([arg_name, str(value)])
 
-    record_fields: dict[str, Any] = {}
     for config in BENCHMARK_CONFIGS:
         if config.get("test_name") != test_name:
             continue
         server_params = config.get("server_params") or {}
         if server_params.get("trust_remote_code") or params.get("trust_remote_code"):
             args.append("--trust-remote-code")
-        record_fields = build_result_record_fields(config, params)
         break
 
     try:
         # QPS / request-rate sweep
         for sweep_index, (qps, num_prompt) in enumerate(zip(qps_list, num_prompt_list)):
             args = args + ["--request-rate", str(qps), "--num-prompts", str(num_prompt)]
+            num_warmups = _resolve_num_warmups(params, default=2, sweep_index=sweep_index, sweep_size=len(qps_list))
             result = run_benchmark(
                 args=args,
                 test_name=test_name,
@@ -1219,12 +1353,12 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 random_input_len=params.get("random_input_len"),
                 random_output_len=params.get("random_output_len"),
                 resource_label=resource_label,
-                num_warmups=_resolve_num_warmups(params, default=2, sweep_index=sweep_index, sweep_size=len(qps_list)),
+                num_warmups=num_warmups,
                 benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
-                record_fields=record_fields,
+                experiment_metadata=metadata_for_sweep(num_prompt, num_warmups, qps),
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
@@ -1253,6 +1387,12 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 "--request-rate",
                 "inf",
             ]
+            num_warmups = _resolve_num_warmups(
+                params,
+                default=max(2, int(concurrency)),
+                sweep_index=sweep_index,
+                sweep_size=len(max_concurrency_list),
+            )
             result = run_benchmark(
                 args=args,
                 test_name=test_name,
@@ -1264,17 +1404,12 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 random_input_len=params.get("random_input_len"),
                 random_output_len=params.get("random_output_len"),
                 resource_label=resource_label,
-                num_warmups=_resolve_num_warmups(
-                    params,
-                    default=max(2, int(concurrency)),
-                    sweep_index=sweep_index,
-                    sweep_size=len(max_concurrency_list),
-                ),
+                num_warmups=num_warmups,
                 benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
-                record_fields=record_fields,
+                experiment_metadata=metadata_for_sweep(num_prompt, num_warmups, "inf", concurrency),
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:

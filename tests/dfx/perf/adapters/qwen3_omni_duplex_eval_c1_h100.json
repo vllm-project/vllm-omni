@@ -1,0 +1,80 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json",
+    "test_name": "test_qwen3_omni_duplex_omni_duplex_eval",
+    "benchmark_name": "c1_response_stats",
+    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    "hardware": {"resource": "H100", "num_cards": 3},
+    "backend": "openai-realtime-duplex",
+    "endpoint": "/v1/realtime"
+  },
+  "test_name": "test_sglang_qwen3_omni_duplex_eval_h100_c1",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml",
+      "enable-realtime": true
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/qwen3_omni_duplex.yaml",
+    "profile": "qwen3-omni-duplex-h100",
+    "expected": {
+      "update": {
+        "async_chunk": true,
+        "stages": {
+          "0": {
+            "enable_prefix_caching": true
+          }
+        },
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true
+      },
+      "speech": {
+        "model_runner": "v2",
+        "async_chunk": true,
+        "stage_devices": ["0", "1", "1"],
+        "stage_replicas": [1, 1, 1],
+        "stage_tp": [1, 1, 1],
+        "prefix_cache": [true, false, false],
+        "codec_windows": [4, 25, 25]
+      }
+    }
+  },
+  "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "real_time_factor",
+        "duplex_busy_rtf"
+      ],
+      "value": [
+        "real_time_factor",
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms"
+      ],
+      "reason": "The Session API exposes client timing but does not publish the stage spans used for busy RTF and stall ratio."
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-omni-duplex-eval",
+    "configuration": "sglang-h100-session-c1",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "This adapter selects c1_response_stats (16 prompts). Compare Qwen real_time_factor.p90 across backends using the shared PCM arrival measurements. The SGLang Session API does not publish the stage spans used for busy RTF.",
+      "Thinker uses GPU 0, Talker and Code2Wav use GPU 1; the inherited three-card mark reserves GPU 2 for the judge. The Session config admits 8 sessions, matching the source. Both run C1 here.",
+      "The SGLang Session selects up to eight frames from the current utterance; the vLLM client keeps the latest eight session image items. These temporal windows can differ. Frame receipts count transport acceptance, not model conditioning. The 1000-second output lead budget exceeds benchmark reply lengths and avoids playback pacing in the RTF.",
+      "The source enables Thinker prefix caching and uses 4/25/25 codec windows with a ramp. The SGLang Session profile uses its codec coalescing defaults."
+    ],
+    "inference_devices": 2
+  }
+}

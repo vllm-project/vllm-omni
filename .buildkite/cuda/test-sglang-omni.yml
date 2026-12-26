@@ -1,0 +1,395 @@
+# Comparison jobs name a hardware preset from .buildkite/common/ci_mirror_hardwares.yml.
+# upload expands mirror_hardwares the same way as main, then points the preset
+# image at this pipeline's comparison tag. Do not inline agents or pod specs here.
+# The NPU image-build step keeps the Ascend BuildKit agent block from main's
+# bootstrap, because that agent is not a mirror_hardwares preset.
+env:
+  # Expanded once by the uploader after Buildkite resolves HEAD. All jobs must
+  # use that checkout and the corresponding immutable image tag.
+  BACKEND_COMPARISON_COMMIT: "${BUILDKITE_COMMIT}"
+steps:
+  - label: ":docker: Build SGLang-Omni comparison image"
+    key: image-build-sglang-omni
+    if: 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    timeout_in_minutes: 120
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+      - >-
+        python3 -c 'import importlib.util, sys;
+        sys.exit(not (importlib.util.find_spec("tomllib") or importlib.util.find_spec("tomli")))'
+        || python3 -m pip install tomli==2.4.1
+      - python3 .buildkite/cuda/scripts/build_weekly_comparison.py
+    agents:
+      queue: medium_cpu_queue_premerge
+
+  # Official SGLang 1.0.0 with diffusion. Does not install sglang-omni and does
+  # not replace the 0.5.23 SGLang-Omni comparison image above.
+  - label: ":docker: Build SGLang Diffusion comparison image"
+    key: image-build-sglang-diffusion
+    if: 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    timeout_in_minutes: 180
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+      - >-
+        docker buildx inspect vllm-omni-comparison-builder >/dev/null 2>&1 ||
+        docker buildx create --name vllm-omni-comparison-builder --driver docker-container
+      - >-
+        docker buildx build --progress=plain --file docker/Dockerfile.sglang-diffusion
+        --builder vllm-omni-comparison-builder
+        --build-arg SGLANG_IMAGE=lmsysorg/sglang:v1.0.0@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
+        --cache-from type=registry,ref=public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:manual-sglang-diffusion-build-cache
+        --cache-to type=registry,ref=public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:manual-sglang-diffusion-build-cache,mode=min,ignore-error=true
+        --push -t public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion .
+    agents:
+      queue: medium_cpu_queue_premerge
+
+  - &cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C1/C64"
+    key: perf-sglang-qwen3-omni-seed-tts
+    if: &cuda_if 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    mirror_hardwares: h100_2
+    depends_on: image-build-sglang-omni
+    timeout_in_minutes: 240
+    # Upload metrics, configuration and text diagnostics only.
+    artifact_paths: &comparison_artifacts
+      - tests/dfx/perf/results/**/*.json
+      - tests/dfx/perf/results/**/*.jsonl
+      - tests/dfx/perf/results/**/*.yaml
+      - tests/dfx/perf/results/**/*.yml
+      - tests/dfx/perf/results/**/*.log
+      - tests/dfx/perf/results/**/*.txt
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 H100 · C64"
+    key: perf-sglang-qwen3-tts-base-c64
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c64
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 1 H100 · C1"
+    key: perf-sglang-qwen3-tts-base-c1
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_h100_c1.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c1/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 1 H100 · C1/C64"
+    key: perf-sglang-minicpm-o-seed-tts
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 H100 · C1"
+    key: perf-sglang-minicpm-o-duplex-eval-c1
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C1"
+    key: perf-sglang-qwen3-omni-duplex-eval-c1
+    mirror_hardwares: h100_3
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c1/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C8"
+    key: perf-sglang-qwen3-omni-duplex-eval-c8
+    mirror_hardwares: h100_3
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c8
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c8/resolved.json --run-level full_model
+
+  # Qwen-Image-2.1-Turbo needs official SGLang Diffusion, not sglang-omni.
+  # HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA
+  # jobs are off again: https://github.com/JiusiServe/omni-reviewbot/issues/403
+  # records the Distil deploy/load-shape gap (no --stages split, AR always
+  # loads, shared YAML does not place AR and DiT on separate devices). NPU
+  # Hunyuan stays unscheduled. MiniMax H3 T2VA and LingBot-World realtime
+  # use the 4-H100 diffusion jobs below.
+  # The measured NPU serve is scheduled separately on A3 as
+  # perf-sglang-npu-minimax-h3-t2va-4 and uses image-build-sglang-diffusion-npu.
+  # MiniMax-H3-Image NPU rows stay off: issue 192 leaves
+  # that SGLang column empty. Qwen-Image-2.1-Turbo has no public SGLang NPU
+  # recipe, so no NPU job is added.
+  - &diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · Qwen-Image 2.1 Turbo T2I · 1 H100"
+    key: perf-sglang-qwen-image-21-turbo-t2i
+    if: *cuda_if
+    mirror_hardwares: h100_1
+    depends_on: image-build-sglang-diffusion
+    timeout_in_minutes: 240
+    artifact_paths: *comparison_artifacts
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json --output-dir tests/dfx/perf/results/generated/qwen-image-21-turbo-t2i
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen-image-21-turbo-t2i/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · Qwen-Image 2.1 Turbo edit · 1 H100"
+    key: perf-sglang-qwen-image-21-turbo-edit
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json --output-dir tests/dfx/perf/results/generated/qwen-image-21-turbo-edit
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen-image-21-turbo-edit/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · MiniMax-H3-Image · 1 H100 · C1/C16"
+    key: perf-sglang-minimax-h3-image-h100-1
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_image_h100_1.json --output-dir tests/dfx/perf/results/generated/minimax-h3-image-h100-1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-image-h100-1/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · MiniMax-H3-Image · 4 H100 · C1/C16"
+    key: perf-sglang-minimax-h3-image-h100-4
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_image_h100_4.json --output-dir tests/dfx/perf/results/generated/minimax-h3-image-h100-4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-image-h100-4/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · MiniMax-H3 T2VA · 4 H100 · 50 steps"
+    key: perf-sglang-minimax-h3-t2va-h100-4
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_t2va_h100_4.json --output-dir tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
+
+  # LingBot-World realtime: SGLang Diffusion's /v1/realtime_video/generate driven
+  # by the shared realtime-video client. Source case is the vLLM-Omni 4-H100 USP4
+  # clean-KV row; no baseline is asserted. No NPU row: SGLang has no Ascend
+  # LingBot-World realtime support.
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · LingBot-World realtime · 4 H100 · USP4"
+    key: perf-sglang-lingbot-world-realtime-h100-4
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/lingbot_world_realtime_h100_usp4.json --output-dir tests/dfx/perf/results/generated/lingbot-world-realtime-h100-4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/lingbot-world-realtime-h100-4/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":film_frames: SGLang Diffusion · Wan2.2 TI2V-5B · 1 H100 · C1"
+    key: perf-sglang-wan22-ti2v-5b-h100
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_5b_h100_sglang.json --run-level full_model
+
+  # Issue 192 DuplexEval: MiniCPM C1 and Qwen3-Omni C1/C8 on H100, and MiniCPM C1/C8 on A3.
+
+  # A3 SGLang-Omni comparison image for MiniCPM Seed-TTS and Qwen3-TTS.
+  # comparison_image.py still resolves sglang-omni main and that checkout's
+  # base-image-a3 pin, then installs sglang-omni. This is not the SGLang
+  # Diffusion image. --image-only copies the digest to ${BUILDKITE_COMMIT}-a3.
+  - &npu_image_build
+    label: ":docker: Build Ascend SGLang comparison image"
+    key: image-build-sglang-omni-npu
+    if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
+    timeout_in_minutes: 180
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - bash .buildkite/npu/scripts/build-comparison-image.sh --image-only
+    env:
+      BUILDKITD_ADDR: "tcp://buildkitd-service.buildkitd:1234"
+    agents:
+      queue: "ascend-a3"
+      resource_class: "npu-2"
+    plugins:
+      - kubernetes:
+          metadata:
+            annotations:
+              vault.hashicorp.com/agent-init-first: "true"
+              vault.hashicorp.com/agent-inject: "true"
+              vault.hashicorp.com/agent-inject-perms-ca.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-cert.pem: "0400"
+              vault.hashicorp.com/agent-inject-perms-config.json: "0400"
+              vault.hashicorp.com/agent-inject-perms-key.pem: "0400"
+              vault.hashicorp.com/agent-inject-secret-ca.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-cert.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-config.json: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-secret-key.pem: internal/data/ascend/buildkitd
+              vault.hashicorp.com/agent-inject-template-ca.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.RootCA }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-cert.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaCert }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-config.json: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.dockerConfig }}\n{{- end }}"
+              vault.hashicorp.com/agent-inject-template-key.pem: "{{- with secret \"internal/data/ascend/buildkitd\" -}}\n{{ .Data.data.ClientCaKey }}\n{{- end }}"
+              vault.hashicorp.com/agent-pre-populate-only: "true"
+              vault.hashicorp.com/agent-run-as-group: "1000"
+              vault.hashicorp.com/agent-run-as-user: "1000"
+              vault.hashicorp.com/agent-service-account-token-volume-name: token-vol
+              vault.hashicorp.com/role: ascend-gha-runners
+              vault.hashicorp.com/secret-volume-path: /home/user/.docker/
+              vault.hashicorp.com/tls-skip-verify: "true"
+          podSpecPatch:
+            volumes:
+              - name: token-vol
+                projected:
+                  defaultMode: 420
+                  sources:
+                    - serviceAccountToken:
+                        audience: api
+                        expirationSeconds: 600
+                        path: token
+
+  # Official SGLang 1.0.0 A3 image with diffusion. Does not install sglang-omni
+  # and does not replace the SGLang-Omni comparison image above. Air-gapped
+  # BuildKit pulls quay.nju.edu.cn/ascend/sglang at the same tag and digest.
+  - <<: *npu_image_build
+    label: ":docker: Build Ascend SGLang Diffusion comparison image"
+    key: image-build-sglang-diffusion-npu
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - bash .buildkite/npu/scripts/build-comparison-diffusion-image.sh --image-only
+
+  - &npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 1-card recipe · 2 A3 · C1"
+    key: perf-sglang-npu-minicpm-o-seed-tts
+    if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
+    mirror_hardwares: a3_npu_2
+    depends_on: image-build-sglang-omni-npu
+    timeout_in_minutes: 240
+    artifact_paths: *comparison_artifacts
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c1
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c1/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 A3 · C1"
+    key: perf-sglang-npu-minicpm-o-duplex-eval-c1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 A3 · C8"
+    key: perf-sglang-npu-minicpm-o-duplex-eval-c8
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  # NPU Qwen3-Omni Seed-TTS stays unscheduled until sglang-omni / torch_npu can
+  # capture talker decode NPUGraph (aclnnNonzeroV2). The adapter remains.
+  # The H100 job perf-sglang-qwen3-omni-seed-tts stays on the sglang-omni image.
+  # It starts one server and runs official Seed-TTS C1 and C64.
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 A3 · C64"
+    key: perf-sglang-npu-qwen3-tts-base-c64
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c64
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 1 A3 · C1"
+    key: perf-sglang-npu-qwen3-tts-base-c1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_tts_base_npu_c1.json --output-dir tests/dfx/perf/results/generated/qwen3-tts-base-c1
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c1/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  # MiniMax-H3 T2VA on 4 A3 cards. Serve flags stay the measured values:
+  # num-gpus 4, TP 1, SP 4, Ulysses 4, ring 1, laser_attn. The client is the
+  # issue 192 vLLM-Omni workload through run_benchmark.py. This step uses the
+  # diffusion image above. MiniCPM and Qwen3-TTS stay on the sglang-omni image.
+  # MiniMax-H3-Image and Qwen-Image are not NPU jobs.
+  - <<: *npu_case
+    label: ":frame_with_picture: SGLang Diffusion · MiniMax-H3 T2VA · 4 A3 · 50 steps"
+    key: perf-sglang-npu-minimax-h3-t2va-4
+    mirror_hardwares: a3_npu_4
+    depends_on: image-build-sglang-diffusion-npu
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json --output-dir tests/dfx/perf/results/generated/minimax-h3-t2va-npu-4
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-npu-4/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":film_frames: SGLang Diffusion · Wan2.2 T2V-A14B W8A8 · 2 A3 · C1"
+    key: perf-sglang-npu-wan22-t2v-a14b-w8a8
+    depends_on: image-build-sglang-diffusion-npu
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_t2v_a14b_w8a8_npu_sglang.json --run-level full_model
+        BACKEND_NPU

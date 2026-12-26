@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H100 1-card MiniMax-H3-Image row, mapped onto SGLang v1.0.0 flags:
+# DiT TP1/SP1, layerwise offload of DiT and the text encoder, online AdaLN,
+# eager, and cross-request conditioning cache off.
+# NPU is not mapped: issue 192 leaves the SGLang column empty.
+model_path: MiniMaxAI/MiniMax-H3-Image
+serve_args:
+  backend: sglang
+  num-gpus: 1
+  tp-size: 1
+  sp-degree: 1
+  dit-layerwise-offload: true
+  layerwise-offload-components: dit,text_encoder
+  minimax-h3-adaln-online: true
+  enable-torch-compile: false
+  disable-conditioning-cache: true

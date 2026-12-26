@@ -4,6 +4,9 @@ This document describes **where** Buildkite YAML lives in the repo, **how each p
 
 For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_overview.md). For test authoring, see [Test Writing Guide](./test_writing_guide.md). For running tests locally or replaying CI jobs, see [Test Execution Guide](./test_execution_guide.md).
 
+For the isolated SGLang-Omni schedule and reuse of daily vLLM-Omni results, see
+[Scheduled Backend Comparison](./backend_comparison.md).
+
 ## Run CUDA or NPU CI from a PR comment
 
 In the PR conversation, a commenter trusted by Buildkite can request one or more jobs
@@ -34,6 +37,24 @@ Select multiple jobs on the same platform with ` | ` between selectors, as in
 steps together and builds each required image once. Each step retains its own
 automatic sharding. All selectors must resolve before the pipeline is uploaded.
 Use a separate comment for each platform.
+
+### SGLang comparison jobs
+
+Select comparison jobs from `.buildkite/cuda/test-sglang-omni.yml` by key or exact label.
+Use a separate comment for ordinary CI jobs, which have different pipeline settings.
+Ready declarations and tier prefixes only select ordinary CI jobs.
+
+```text
+/ci-cuda perf-sglang-qwen3-omni-seed-tts | perf-sglang-qwen3-tts-base-c1
+/ci-cuda perf-sglang-minimax-h3-t2va-h100-4
+/ci-npu perf-sglang-npu-minicpm-o-seed-tts
+/ci-npu perf-sglang-npu-minimax-h3-t2va-4
+```
+
+Each required image builds once. The SGLang-Omni CUDA builder uploads the
+selected models after resolving the upstream revision. All comparison jobs
+use the PR commit as `BACKEND_COMPARISON_COMMIT`. The CUDA command also accepts
+A3 jobs from the shared comparison YAML. The NPU command only selects NPU jobs.
 
 ### Choose Ready jobs for CUDA and NPU comments and labels
 

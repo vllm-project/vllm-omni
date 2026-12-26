@@ -1,0 +1,43 @@
+[
+  {
+    "test_name": "test_sglang_hunyuanvideo15_t2v_single_device",
+    "server_params": {
+      "model": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+      "serve_args": {
+        "backend": "diffusers",
+        "revision": "286be7ce72277246578a3e3cc2487e95ddae5bcf",
+        "dit-precision": "bf16"
+      }
+    },
+    "model_audit": {
+      "config_values": {
+        "model_index.json": {
+          "_class_name": "HunyuanVideo15Pipeline",
+          "guider": ["diffusers", "ClassifierFreeGuidance"],
+          "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"]
+        },
+        "guider/guider_config.json": {
+          "guidance_scale": 6.0,
+          "guidance_rescale": 0.0,
+          "enabled": true,
+          "start": 0.0,
+          "stop": 1.0,
+          "use_original_formulation": false
+        },
+        "scheduler/scheduler_config.json": {
+          "shift": 5.0,
+          "use_dynamic_shifting": false,
+          "stochastic_sampling": false,
+          "use_karras_sigmas": false,
+          "use_exponential_sigmas": false,
+          "use_beta_sigmas": false
+        }
+      },
+      "precision": {
+        "load_dtype": "bf16",
+        "vae": "bf16",
+        "vllm_reference_vae": "fp32"
+      }
+    }
+  }
+]

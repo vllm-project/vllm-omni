@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# Follows vllm-project/vllm-omni main platforms.npu in
+# vllm_omni/deploy/qwen3_omni_moe.yaml, not the issue 192 two-card split
+# (Thinker alone on card 0, Talker and Code2Wav on card 1).
+# Main A3: Thinker TP2 on devices 0,1 at gpu_memory_utilization 0.6,
+# prefix cache off, max_num_batched_tokens 8192, cudagraph_mode PIECEWISE;
+# Talker on device 2 at 0.6 with the same token budget and PIECEWISE;
+# Code2Wav on device 2 at 0.3 with PIECEWISE.
+# SGLang has no cudagraph_mode. Prefill graphs are already off on NPU, and
+# decode graphs stay at the platform default. PIECEWISE is not set here.
+# Talker prefill is unchunked, so max_num_batched_tokens 8192 is not copied
+# onto talker_ar. Thinker chunked_prefill_size 8192 matches the main budget
+# and the SGLang thinker default. Image and audio encoders stay on device 0
+# at 0.02; platforms.npu does not list those stages.
+# sgl_qwen3_omni_seed_tts_npu_replica2.yaml is a different topology: two
+# Code2Wav processes share the 0.3 fraction.
+config_cls: Qwen3OmniSpeechPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+stages:
+  image_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu: [0, 1]
+    tp_size: 2
+    gpu_memory_fraction: 0.6
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+      chunked_prefill_size: 8192
+  talker_ar:
+    gpu: 2
+    gpu_memory_fraction: 0.6
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      enable_torch_compile: false
+      disable_radix_cache: true
+      max_running_requests: 64
+    factory:
+      codec_coalesce_first_frames: 4
+      codec_coalesce_early_frames: 0
+      codec_coalesce_frames: 25
+  code2wav:
+    gpu: 2
+    gpu_memory_fraction: 0.3
+    factory:
+      initial_codec_chunk_frames: 4
+      stream_chunk_size: 25
+      left_context_size: 25

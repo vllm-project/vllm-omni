@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ordinary Qwen3-Omni speech pipeline. Serves /v1/chat/completions.
+# The H100 Seed-TTS comparison selects this file. Session
+# sgl_qwen3_omni_session_h100.yaml cannot serve that chat client.
+config_cls: Qwen3OmniSpeechPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+# Thinker and Code2Wav share GPU 0; Talker uses GPU 1. TP stays at its default of 1.
+stages:
+  image_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu: 0
+    # The pinned backend reserves 0.05 of this budget for the encoders.
+    gpu_memory_fraction: 0.90
+    engine:
+      disable_radix_cache: true
+  talker_ar:
+    gpu: 1
+    gpu_memory_fraction: 0.60
+    engine:
+      max_running_requests: 64
+      disable_radix_cache: true
+    # Pinned SGLang-Omni 137eaa97 talker_stage coalesce: first 0, early 10, steady 10.
+    factory:
+      codec_coalesce_first_frames: 0
+      codec_coalesce_early_frames: 10
+      codec_coalesce_frames: 10
+  code2wav:
+    # Ordinary speech places Code2Wav on the Thinker GPU.
+    gpu: 0
+    # Pinned SGLang-Omni 137eaa97 code2wav_stage memory fraction.
+    gpu_memory_fraction: 0.02
+    # Pinned SGLang-Omni 137eaa97 create_code2wav_scheduler window: first 0, steady 10, left 25.
+    factory:
+      initial_codec_chunk_frames: 0
+      stream_chunk_size: 10
+      left_context_size: 25

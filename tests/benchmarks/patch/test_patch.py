@@ -50,6 +50,7 @@ from vllm_omni.benchmarks.patch.patch import (
     async_request_openai_image_edits_omni,
     async_request_openai_image_generations_omni,
     async_request_openai_realtime_duplex,
+    async_request_openai_videos_omni,
     should_request_stage_metrics,
 )
 from vllm_omni.clients.duplex import DuplexProtocolError, DuplexSessionClosedError, EventCollector
@@ -132,7 +133,8 @@ def _seed_tts_request_func_input() -> MixRequestFuncInput:
     )
 
 
-def test_seed_tts_chat_request_carries_reference_audio_once() -> None:
+@pytest.mark.parametrize("field", ["ref_audio", "audio.ref_audio"])
+def test_seed_tts_chat_request_carries_reference_audio_once(field: str) -> None:
     reference_audio_url = "data:audio/wav;base64,AAAA"
     sample = SeedTTSSampleRequest(
         prompt="target text",
@@ -140,6 +142,7 @@ def test_seed_tts_chat_request_carries_reference_audio_once() -> None:
         expected_output_len=20,
         multi_modal_data=None,
         seed_tts_system_prompt="Clone the supplied voice.",
+        seed_tts_chat_ref_audio_field=field,
         seed_tts_speech_extra={
             "ref_audio": reference_audio_url,
             "ref_text": "reference text",
@@ -157,7 +160,8 @@ def test_seed_tts_chat_request_carries_reference_audio_once() -> None:
         },
         {"role": "user", "content": [{"type": "text", "text": "target text"}]},
     ]
-    assert request_func_input.extra_body["ref_audio"] == reference_audio_url
+    reference_config = request_func_input.extra_body if field == "ref_audio" else request_func_input.extra_body["audio"]
+    assert reference_config["ref_audio"] == reference_audio_url
     serialized_request = json.dumps(
         {"messages": request_func_input.omni_chat_messages, **request_func_input.extra_body},
     )
@@ -629,6 +633,104 @@ async def test_bundled_first_text_chunk_uses_stage0_token_timings(mocker: Mocker
     assert output.itl == pytest.approx([0.010, 0.011, 0.012])
     assert output.text_latency - output.ttft == pytest.approx(0.033)
     assert output.tpot_measured is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire_format", ["tagged_content", "tagged_audio", "openai"])
+async def test_chat_audio_stream_protocols(mocker: MockerFixture, wire_format: str) -> None:
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(24000)
+        writer.writeframes(b"\x01\x00" * 480)
+    encoded_audio = base64.b64encode(wav_buffer.getvalue()).decode()
+    text_chunk: dict[str, object] = {"choices": [{"delta": {"content": "Hello"}}]}
+    audio_chunk: dict[str, object] = {"choices": [{"delta": {"audio": {"id": "audio-test", "data": encoded_audio}}}]}
+    if wire_format != "openai":
+        text_chunk["modality"] = "text"
+        audio_chunk["modality"] = "audio"
+    if wire_format == "tagged_content":
+        audio_chunk["choices"] = [{"delta": {"content": encoded_audio}}]
+    chunks = [
+        create_sse_chunk({"choices": [{"delta": {"role": "assistant"}}]}),
+        create_sse_chunk(text_chunk),
+        create_sse_chunk(audio_chunk),
+        create_sse_chunk(
+            {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            }
+        ),
+        b"data: [DONE]\n\n",
+    ]
+    session = mocker.AsyncMock()
+    session.post = mocker.MagicMock(return_value=MockResponse(200, chunks))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success is True
+    assert output.generated_text == "Hello"
+    assert output.ttft > 0
+    assert output.audio_frames == 480
+    assert output.audio_duration == pytest.approx(0.02)
+    assert output.audio_ttfp > 0
+    assert output.audio_latency == pytest.approx(output.audio_ttfp)
+    assert output.audio_rtf == pytest.approx(output.audio_latency / output.audio_duration)
+
+
+@pytest.mark.asyncio
+async def test_chat_requested_audio_requires_decodable_frames(mocker: MockerFixture) -> None:
+    chunks = [
+        create_sse_chunk({"choices": [{"delta": {"content": "Hello"}}]}),
+        create_sse_chunk({"choices": [{"delta": {"audio": {"id": "audio-test", "data": ""}}}]}),
+        b"data: [DONE]\n\n",
+    ]
+    session = mocker.AsyncMock()
+    session.post = mocker.MagicMock(return_value=MockResponse(200, chunks))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success is False
+    assert output.error == "Audio was requested but no decodable audio frames were received"
+    assert output.audio_ttfp == 0
+
+
+@pytest.mark.asyncio
+async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: MockerFixture) -> None:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as pcm:
+        pcm.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        pcm.writeframes(b"\x00\x00" * 240)
+    audio = base64.b64encode(buffer.getvalue()).decode()
+    stream = [
+        create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
+        for modality, content in [
+            ("audio", audio),
+            ("audio", ""),
+            ("text", "hello"),
+            ("audio", audio),
+            ("audio", audio),
+        ]
+    ]
+    stream.append(b"data: [DONE]\n\n")
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, stream)
+    now = 10.0
+
+    async def timed_reads():
+        nonlocal now
+        for now, chunk in zip([10.2, 10.23, 10.25, 10.26, 10.41, 10.5], stream, strict=True):
+            yield chunk
+
+    mocker.patch.object(session.post.return_value, "iter_any", timed_reads)
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success
+    assert output.audio_ttfp == pytest.approx(0.2)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
 
 
 @pytest.mark.asyncio
@@ -2826,6 +2928,152 @@ async def test_image_generations_e2el_includes_json_body_consume(mocker: MockerF
     assert output.latency >= 0.05
 
 
+@pytest.mark.asyncio
+async def test_text_only_video_request_is_sent_as_multipart_with_prompt() -> None:
+    """Text-only /v1/videos posts must be multipart and carry the dataset prompt.
+
+    MiniMax-H3 T2VA sends width, height, steps, and seed from extra_body and
+    the prompt from the JSONL row. No file part is attached. SGLang create_video
+    parses that form only when Content-Type contains multipart/form-data.
+    """
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    prompt = "a red paper boat crossing a quiet harbor at dawn"
+    extra_params = '{"task":"t2va","duration":5.0,"aspect_ratio":"16:9","audio_flow_shift":3.0}'
+    captured: dict[str, object] = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        captured["content_type"] = request.headers.get("Content-Type", "")
+        form = await request.post()
+        captured["prompt"] = form.get("prompt")
+        captured["model"] = form.get("model")
+        captured["size"] = form.get("size")
+        captured["num_inference_steps"] = form.get("num_inference_steps")
+        captured["seed"] = form.get("seed")
+        captured["flow_shift"] = form.get("flow_shift")
+        captured["extra_params"] = form.get("extra_params")
+        return web.json_response({"id": "vid_test", "status": "completed"})
+
+    app = web.Application()
+    app.router.add_post("/v1/videos", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        request = RequestFuncInput(
+            model="MiniMaxAI/MiniMax-H3",
+            model_name="MiniMaxAI/MiniMax-H3",
+            prompt=prompt,
+            api_url=str(server.make_url("/v1/videos")),
+            prompt_len=10,
+            output_len=1,
+            extra_body={
+                "width": 1344,
+                "height": 768,
+                "num_inference_steps": 50,
+                "seed": 1101,
+                "flow_shift": 12.0,
+                "extra_params": extra_params,
+            },
+        )
+        async with aiohttp.ClientSession() as session:
+            output = await async_request_openai_videos_omni(request, session)
+    finally:
+        await server.close()
+
+    assert output.success, output.error
+    content_type = str(captured["content_type"])
+    assert content_type.startswith("multipart/form-data"), content_type
+    assert "boundary=" in content_type
+    assert "application/x-www-form-urlencoded" not in content_type
+    assert captured["prompt"] == prompt
+    assert captured["model"] == "MiniMaxAI/MiniMax-H3"
+    assert captured["size"] == "1344x768"
+    assert captured["num_inference_steps"] == "50"
+    assert captured["seed"] == "1101"
+    assert captured["flow_shift"] == "12.0"
+    assert captured["extra_params"] == extra_params
+
+
+@pytest.mark.asyncio
+async def test_sglang_minimax_h3_t2va_target_is_a_multipart_object() -> None:
+    """A top-level target dict must survive multipart encoding as a JSON object.
+
+    SGLang 1.0.0 MiniMax-H3 accepts declared extra fields on the form, including
+    target, and json-decodes them. Width and height stay off the form; size is
+    the only geometry transport field, and it does not replace target.
+    """
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    source_extra_params = '{"task":"t2va","duration":5.0,"aspect_ratio":"16:9","audio_flow_shift":3.0}'
+    target = {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5.0}
+    captured: dict[str, object] = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        captured["content_type"] = request.headers.get("Content-Type", "")
+        form = await request.post()
+        captured["fields"] = {key: form.getall(key) for key in form.keys()}
+        return web.json_response({"id": "vid_test", "status": "completed"})
+
+    app = web.Application()
+    app.router.add_post("/v1/videos", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        request = RequestFuncInput(
+            model="MiniMaxAI/MiniMax-H3",
+            model_name="MiniMaxAI/MiniMax-H3",
+            prompt="three cats march in playing tiny brass instruments",
+            api_url=str(server.make_url("/v1/videos")),
+            prompt_len=10,
+            output_len=1,
+            extra_body={
+                "width": 1344,
+                "height": 768,
+                "num_inference_steps": 50,
+                "seed": 1101,
+                "flow_shift": 12.0,
+                "extra_params": source_extra_params,
+                "target": target,
+                "conditions": [],
+                "seconds": 5,
+            },
+        )
+        async with aiohttp.ClientSession() as session:
+            output = await async_request_openai_videos_omni(request, session)
+    finally:
+        await server.close()
+
+    assert output.success, output.error
+    content_type = str(captured["content_type"])
+    assert content_type.startswith("multipart/form-data"), content_type
+    fields = captured["fields"]
+    assert isinstance(fields, dict)
+
+    def one(name: str) -> str:
+        values = fields[name]
+        assert isinstance(values, list) and len(values) == 1
+        value = values[0]
+        assert isinstance(value, str)
+        return value
+
+    assert "width" not in fields
+    assert "height" not in fields
+    assert one("size") == "1344x768"
+    assert one("seconds") == "5"
+    assert one("num_inference_steps") == "50"
+    assert one("seed") == "1101"
+    assert one("flow_shift") == "12.0"
+    assert one("extra_params") == source_extra_params
+    assert json.loads(one("conditions")) == []
+    assert json.loads(one("target")) == target
+    assert "num_frames" not in fields
+    assert "fps" not in fields
+
+
 def test_video_local_image_reference_not_forwarded_as_raw_extra_field(tmp_path, mocker: MockerFixture) -> None:
     """Local image_reference must only be uploaded via dedicated serializer."""
     import aiohttp
@@ -3098,6 +3346,21 @@ def test_image_and_inline_video_use_combined_reference_fields(mocker: MockerFixt
     assert isinstance(video_payload, (str, bytes, bytearray))
     assert json.loads(image_payload) == {"image_url": "https://example.com/ref.png"}
     assert json.loads(video_payload) == {"video_url": "data:video/mp4;base64,AAAA"}
+
+
+def test_single_inline_image_can_use_native_video_file_upload(mocker: MockerFixture) -> None:
+    import aiohttp
+
+    form = aiohttp.FormData()
+    add_field = mocker.spy(form, "add_field")
+    content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC"}}]
+    extra_body = {"upload_inline_image": True}
+    _add_video_extra_body_to_form(form, extra_body, extra_body)
+    _add_combined_video_form_references(form, content, extra_body)
+
+    add_field.assert_called_once_with(
+        "input_reference", b"\x00\x01\x02", filename="benchmark-reference.png", content_type="image/png"
+    )
 
 
 def test_image_url_and_bare_data_video_string_use_json_fields(mocker: MockerFixture) -> None:

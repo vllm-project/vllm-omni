@@ -310,9 +310,13 @@ async def async_request_openai_image_generations(
                 resp_json = await response.json()
                 output.response_body = resp_json
                 output.success = True
-                # Check for usage/memory info if available
-                if "usage" in resp_json and "peak_memory_mb" in resp_json.get("usage", {}):
-                    output.peak_memory_mb = resp_json["usage"]["peak_memory_mb"]
+                # SGLang returns nullable usage and top-level memory metrics.
+                usage = resp_json.get("usage") or {}
+                peak_memory_mb = usage.get("peak_memory_mb")
+                if peak_memory_mb is None:
+                    peak_memory_mb = resp_json.get("peak_memory_mb")
+                if peak_memory_mb is not None:
+                    output.peak_memory_mb = peak_memory_mb
             else:
                 output.error = f"HTTP {response.status}: {await response.text()}"
                 output.success = False

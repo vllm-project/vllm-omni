@@ -398,13 +398,14 @@ async def test_realtime_client_stamps_append_after_send():
     await client.send(
         {
             "type": "input_audio_buffer.append",
-            "audio": "xx",
+            "audio": "AAA=",
             "video_frames": ["frame"],
         }
     )
     await client.send({"type": "input_audio_buffer.commit"})
     assert len(client.events.client_appends) == 1
-    assert client.events.client_appends[0].keys() == {"sent_at_s", "event_id"}
+    assert client.events.client_appends[0]["pcm_samples"] == 1
+    assert client.events.client_appends[0]["sent_at_s"] <= client.events.commit_sent_at_s
     assert client.events.client_appends[0]["event_id"] == ""
 
 

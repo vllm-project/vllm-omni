@@ -200,10 +200,10 @@ def prepare_sample(
     )
 
 
-def _cached_response_mix(output: Path) -> str:
+def _cached_response_mix(output: Path, *, protocol: str) -> str:
     """Return the mix recorded for an existing sample; missing metadata is ``question``."""
     meta_path = output.with_name(output.stem + ".meta.json")
-    if not meta_path.exists():
+    if not meta_path.exists() and protocol == "vllm-omni":
         return MIX_QUESTION
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -211,6 +211,8 @@ def _cached_response_mix(output: Path) -> str:
         raise ValueError(f"cannot read mix from {meta_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise ValueError(f"cannot read mix from {meta_path}: metadata must be a JSON object")
+    if meta.get("protocol", "vllm-omni") != protocol:
+        raise ValueError(f"existing response {output} uses a different protocol; pass --overwrite")
     mix = meta.get("mix", MIX_QUESTION)
     if mix not in MIX_MODES:
         raise ValueError(f"{meta_path} records unsupported mix={mix!r}")
@@ -899,6 +901,7 @@ async def _admitted_session(
     additional_headers: dict[str, str] | None,
     *,
     admission: AdmissionMetrics | None = None,
+    frame_times: list[float] | None = None,
     **session_options: Any,
 ) -> AsyncIterator[RealtimeDuplexClient]:
     """Wait for a released slot when the server explicitly rejects the open."""
@@ -912,9 +915,15 @@ async def _admitted_session(
         try:
             with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
                 while True:
-                    client = await session.enter_async_context(
-                        RealtimeDuplexClient(url, additional_headers=additional_headers)
-                    )
+                    if frame_times is None:
+                        connection = RealtimeDuplexClient(url, additional_headers=additional_headers)
+                    else:
+                        from .sglang_session import SGLangEvalClient
+
+                        connection = SGLangEvalClient(
+                            url, additional_headers=additional_headers, frame_times=frame_times
+                        )
+                    client = await session.enter_async_context(connection)
                     try:
                         await client.configure(model, **session_options)
                     except (ConnectionError, DuplexProtocolError, TimeoutError):
@@ -997,6 +1006,7 @@ async def generate_sample(
     additional_headers: dict[str, str] | None = None,
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
+    protocol: str = "vllm-omni",
     turn_detection: str = TURN_DETECTION_NONE,
     admission: AdmissionMetrics | None = None,
     backend: str = BACKEND_REALTIME,
@@ -1060,7 +1070,7 @@ async def generate_sample(
                 f"existing response {output} was generated with backend={cached_backend!r}, not {backend!r}; "
                 "pass --overwrite or choose another response directory"
             )
-        cached_mix = _cached_response_mix(output)
+        cached_mix = _cached_response_mix(output, protocol=protocol)
         if cached_mix != mix:
             raise ValueError(
                 f"existing response {output} was generated with mix={cached_mix!r}, not {mix!r}; "
@@ -1108,6 +1118,8 @@ async def generate_sample(
         # No final commit: trailing silence lets the VAD close the last turn.
         pcm += bytes(round(SERVER_VAD_TAIL_S * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE)
     realtime = pace == "realtime"
+    if protocol not in ("vllm-omni", "sglang-session"):
+        raise ValueError(f"Unknown DuplexEval protocol {protocol}")
     response_done = False
     drain_timeout = None
     drain_timeout_state: dict[str, object] | None = None
@@ -1132,6 +1144,7 @@ async def generate_sample(
         model,
         additional_headers,
         admission=admission,
+        frame_times=[t * 1000 for t, _ in prepared.frames] if protocol == "sglang-session" else None,
         ref_audio=prepared.ref_audio,
         instructions=instructions,
         extra_body=extra_body,
@@ -1140,6 +1153,7 @@ async def generate_sample(
         # Use the deployment default; a text-only deployment rejects audio.
         modalities=None,
     ) as client:
+        session_client = client if protocol == "sglang-session" else None
         frame_transport = select_frame_transport(_session_capabilities(client))
         if input_clock:
             from vllm_omni.clients.duplex import chunk_period_ms
@@ -1152,7 +1166,7 @@ async def generate_sample(
             )
             expected_units = len(pcm) // (period_ms * PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE // 1000)
             admission.units_expected = expected_units
-        elif not server_turns:
+        elif not server_turns and session_client is None:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
 
             # Keep a residual model unit for the commit to flush, so the
@@ -1205,6 +1219,10 @@ async def generate_sample(
             settle_s = _SERVER_TURN_SETTLE_S if server_turns else _COMPLETION_SETTLE_S
 
             def terminal_decision(*, settled_silence_is_terminal: bool = False) -> bool:
+                if session_client is not None:
+                    return not server_turns_pending(
+                        client.events.events, include_speech=not session_client.native_unit_samples
+                    )
                 if input_clock:
                     for event in reversed(client.events.events[commit_from:]):
                         units = event.get("units")
@@ -1243,7 +1261,9 @@ async def generate_sample(
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if input_clock:
+                if session_client is not None:
+                    await session_client.finish_input(timeout_s=_drain_timeout_s(prepared.duration))
+                elif input_clock:
                     silence_task = asyncio.create_task(_pad_silence_until_stopped(client, period_ms, silence_stop))
                 elif not server_turns:
                     silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
@@ -1371,6 +1391,10 @@ async def generate_sample(
         "session_stats_errors": session_stats_errors,
         "ref_audio_sha256": prepared.ref_audio_sha256,
     }
+    if session_client is not None:
+        meta.update(protocol=protocol, **session_client.delivery)
+        if protocol == "sglang-session":
+            meta["frame_transport"] = "sglang.input_image.append"
     errors = []
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
@@ -1391,9 +1415,10 @@ async def generate_sample(
     # ``close_timeout`` is advisory there (like ``ack_timeout``) and only
     # names the transport that died when it is the session that did not finish.
     errors.extend(str(error) for error in (input_timeout, commit_timeout, drain_timeout) if error)
-    if close_timeout and not response_done:
+    if close_timeout and (session_client is not None or not response_done):
         errors.append(close_timeout)
     finished = set()
+    failed_responses = []
     for event in events:
         response = event.get("response")
         if event.get("type") == "response.done" and isinstance(response, dict):
@@ -1407,7 +1432,18 @@ async def generate_sample(
                 status == "incomplete" and isinstance(details, dict) and details.get("reason") == "continuation_limit"
             )
             if status not in {"completed", "cancelled"} and not at_limit:
-                errors.append(f"Response did not complete: {response}")
+                failure = {
+                    "sample_id": sample.id,
+                    "protocol": protocol,
+                    "response_id": response.get("id"),
+                    "status": status,
+                    "reason": details.get("reason") if isinstance(details, dict) else None,
+                    "usage": response.get("usage"),
+                }
+                failed_responses.append(failure)
+                errors.append(f"Response did not complete: {failure}")
+    if failed_responses:
+        meta["failed_responses"] = failed_responses
     # A turn may be created while closing the continuous session. Record this
     # boundary in metadata; drain/close timeouts and server errors above still
     # fail the sample instead of silently publishing a broken session.
@@ -1424,7 +1460,18 @@ async def generate_sample(
         real_time_factor_success=response_done and not errors,
     )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
-    if input_clock or unit_receipts:
+    if session_client is not None and session_client.native_unit_samples:
+        from .native_units import collect_unit_metrics
+
+        session_metrics.update(
+            collect_unit_metrics(
+                collector,
+                input_samples=len(pcm) // PCM16_BYTES_PER_SAMPLE,
+                unit_samples=session_client.native_unit_samples,
+                success=response_done and not errors,
+            )
+        )
+    elif input_clock or unit_receipts:
         from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
 
         session_metrics.update(

@@ -1,0 +1,57 @@
+[
+  {
+    "test_name": "test_sglang_hunyuan_image3_tp4_online",
+    "description": "Online T2I using the legacy vLLM diffusion client workload; actual GPU identities are recorded at runtime.",
+    "server_type": "sglang-diffusion",
+    "server_params": {
+      "model": "tencent/HunyuanImage-3.0-Instruct",
+      "serve_args": {
+        "backend": "sglang",
+        "revision": "2ec2c78bee7d4b94157341fba86c4c2c7b1858b2",
+        "num-gpus": 4,
+        "tp-size": 4,
+        "ulysses-degree": 1,
+        "ring-degree": 1,
+        "attention-backend": "torch_sdpa",
+        "warmup-mode": "off"
+      }
+    },
+    "benchmark_params": [
+      {
+        "dataset": "random",
+        "task": "t2i",
+        "endpoint": "/v1/images/generations",
+        "width": 1024,
+        "height": 1024,
+        "num-inference-steps": 8,
+        "num-prompts": 10,
+        "max-concurrency": 1,
+        "request-rate": "inf",
+        "warmup-requests": 1,
+        "warmup-concurrency": 1,
+        "warmup-num-inference-steps": 2,
+        "seed": 42,
+        "extra-body": {
+          "guidance_scale": 5.0,
+          "bot_task": "auto",
+          "system_prompt": "none"
+        }
+      }
+    ],
+    "request_contract": {
+      "sampling_class": "sglang.multimodal_gen.configs.sample.hunyuan_image3.HunyuanImage3SamplingParams",
+      "image_extra_fields": {"bot_task": "auto", "system_prompt": "none"}
+    },
+    "comparison_notes": {
+      "baseline": "SP_H200 vLLM-Omni 7a92afde03efea84583d716221107899d7ffbd12 TP4 nightly",
+      "historical_checkpoint_revision": null,
+      "historical_client_seed": null,
+      "historical_server_seed": 42,
+      "historical_endpoint": "/v1/chat/completions",
+      "historical_vae_patch_parallel_size": 4,
+      "historical_vae_tiling": true,
+      "hardware": "Compare only after reviewing the actual GPU identities; no automatic L20X/H200 alias.",
+      "checkpoint": "Historical vLLM revision was not recorded; matching checkpoint identity remains unverified."
+    }
+  }
+]

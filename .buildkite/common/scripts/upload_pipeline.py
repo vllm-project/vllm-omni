@@ -963,6 +963,15 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+SGLANG_COMPARISON_PIPELINE = ROOT / ".buildkite" / "cuda" / "test-sglang-omni.yml"
+SGLANG_IMAGE_KEYS = frozenset(
+    {
+        "image-build-sglang-omni",
+        "image-build-sglang-diffusion",
+        "image-build-sglang-omni-npu",
+        "image-build-sglang-diffusion-npu",
+    }
+)
 _COMMENT_TIERS = ("ready", "merge", "nightly", "weekly")
 
 
@@ -1137,8 +1146,6 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
         raise missing
 
     rendered = [_render_comment_job(bootstrap_path, *job) for job in resolved]
-    if len(rendered) == 1:
-        return yaml.safe_dump(rendered[0], sort_keys=False, width=4096)
 
     from runtime_shard import _shard_slug
 
@@ -1146,7 +1153,15 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     jobs = []
     job_keys = set()
     shard_slugs = set()
+    models = []
     for pipeline in rendered:
+        if model := pipeline.pop("comparison_model", None):
+            if model in models:
+                raise ValueError(f"multiple selectors resolve to the same comparison model: {model!r}")
+            models.append(model)
+            (image,) = pipeline["steps"]
+            images[image["key"]] = image
+            continue
         image, job = pipeline["steps"]
         key = job.get("key")
         label = job.get("label") or key or "<step>"
@@ -1162,10 +1177,48 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
         images[image["key"]] = image
         jobs.append(job)
 
+    if models:
+        # The weekly image builder uploads these jobs after it freezes the upstream revision.
+        images["image-build-sglang-omni"]["command"] += " --only-models " + ",".join(models)
+
     metadata = [{key: value for key, value in pipeline.items() if key != "steps"} for pipeline in rendered]
     if any(entry != metadata[0] for entry in metadata[1:]):
         raise ValueError("selected jobs use different pipeline settings; select them in separate comments")
     return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
+
+
+def _comparison_step_platform(step: dict[str, Any]) -> str:
+    """NPU comparison steps name only the npu platform. CUDA steps also allow an empty platform."""
+    condition = str(step.get("if") or "")
+    if '== "npu"' in condition and "== null" not in condition:
+        return "npu"
+    return "cuda"
+
+
+def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[dict]]:
+    if not SGLANG_COMPARISON_PIPELINE.is_file():
+        return {}, []
+    doc = yaml.safe_load(SGLANG_COMPARISON_PIPELINE.read_text(encoding="utf-8"))
+    # GPU and A3 comparison steps both live in the CUDA comparison YAML and
+    # are uploaded by the CUDA pipeline. A CUDA comment must be able to select
+    # an A3 step even when that step's if names BACKEND_COMPARISON_PLATFORM=npu.
+    # The NPU bootstrap still selects only steps classified as npu.
+    matches = [
+        step
+        for step in doc["steps"]
+        if isinstance(step, dict)
+        and step.get("key") not in SGLANG_IMAGE_KEYS
+        and (platform == "cuda" or _comparison_step_platform(step) == platform)
+        and selector
+        in (
+            step.get("key"),
+            step.get("label"),
+            (step.get("label") or "").replace(":speaker: ", "🔈 ", 1)
+            if (step.get("label") or "").startswith(":speaker: ")
+            else None,
+        )
+    ]
+    return doc, matches
 
 
 def _resolve_comment_job(
@@ -1174,7 +1227,8 @@ def _resolve_comment_job(
     platform = _get_bootstrap_platform(bootstrap_path)
     tiers = (required_tier,) if required_tier is not None else _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
-    if separator and prefix in tiers:
+    tier_selected = bool(separator) and prefix in tiers
+    if tier_selected:
         tiers = (prefix,)
         selector = name
 
@@ -1198,6 +1252,9 @@ def _resolve_comment_job(
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
                     matches.append((doc, path, step))
 
+    if required_tier is None and not tier_selected:
+        comparison_doc, comparison_matches = _sglang_comment_matches(platform, selector)
+        matches.extend((comparison_doc, SGLANG_COMPARISON_PIPELINE, step) for step in comparison_matches)
     if not matches:
         raise _MissingJobError(f"no {platform.upper()} PR step matches {selector!r}")
     if len(matches) > 1:
@@ -1212,6 +1269,8 @@ def _render_comment_job(
     bootstrap_path: Path, selector: str, doc: dict[str, Any], path: Path, step: dict[str, Any]
 ) -> dict[str, Any]:
     """Upload one command step plus its image prerequisite, independent of PR labels."""
+    if path == SGLANG_COMPARISON_PIPELINE:
+        return _render_sglang_comment_job(selector, doc, step)
     platform = _get_bootstrap_platform(bootstrap_path)
     dependency = step.get("depends_on")
     if (
@@ -1246,6 +1305,46 @@ def _render_comment_job(
         raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
     job["depends_on"] = image["key"]
     selected["steps"].insert(0, image)
+    return selected
+
+
+def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> dict[str, Any]:
+    """Upload one comparison case and the image build that case already names."""
+    if not (step.get("command") or step.get("commands")) or step.get("skip") or step.get("parallelism", 1) != 1:
+        raise ValueError(f"step {selector!r} cannot run as an independent comparison job")
+    scripts = ROOT / ".buildkite" / "cuda" / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import comparison_smoke_pipeline as comparison
+
+    dependency = step.get("depends_on")
+    images = [item for item in doc["steps"] if isinstance(item, dict) and item.get("key") == dependency]
+    if len(images) != 1 or dependency not in SGLANG_IMAGE_KEYS:
+        raise ValueError(f"step {selector!r} does not depend on a comparison image build")
+    image = copy.deepcopy(images[0])
+    image.pop("if", None)
+    comparison._normalize_step(image)
+    preset = step.get("mirror_hardwares")
+    if not isinstance(preset, str):
+        raise ValueError(f"step {selector!r} has no hardware preset")
+    expanded = _expand_mirror_hardwares(copy.deepcopy(step))
+    if expanded is None:
+        raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
+    if dependency == "image-build-sglang-omni":
+        model = step["key"].removeprefix("perf-sglang-")
+        if (comparison.WEEKLY_MODEL_KEYS | comparison.OPT_IN_MODEL_KEYS).get(model) != step["key"]:
+            raise ValueError(f"unknown comparison model for {selector!r}")
+        selected: dict[str, Any] = {"steps": [image], "comparison_model": model}
+    else:
+        comparison._retarget_comparison_image(expanded, preset)
+        if preset.startswith("h100_"):
+            comparison._use_benchmark_client_check(expanded)
+        expanded.pop("if", None)
+        expanded["depends_on"] = dependency
+        comparison._normalize_step(expanded)
+        selected = {"steps": [image, expanded]}
+    if isinstance(doc.get("env"), dict):
+        selected["env"] = copy.deepcopy(doc["env"])
     return selected
 
 

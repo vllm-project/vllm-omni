@@ -1,0 +1,139 @@
+# syntax=docker/dockerfile:1.7
+# Resolve these from the same weekly SGLang-Omni checkout before building.
+ARG SGLANG_BASE_IMAGE
+
+FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
+
+FROM ${SGLANG_BASE_IMAGE} AS comparison-deps
+
+ARG APP_DIR=/opt/vllm-omni
+
+ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
+ENV SGLANG_OMNI_EXECUTABLE=/opt/sglang/bin/sgl-omni
+ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
+
+WORKDIR ${APP_DIR}
+
+# apt-get does not use the weekly pins. Declare those ARGs after this RUN so a
+# new SGLANG_OMNI_COMMIT or UCX_COMMIT does not rebuild it. BuildKit puts every
+# ARG declared so far into later RUN environments.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends espeak-ng ffmpeg git jq sox libsox-fmt-all && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# UCX is cloned from its own pin and does not read the SGLang-Omni checkout.
+# Keep this ARG and compile ahead of SGLANG_OMNI_COMMIT so that layer stays
+# cached when only the weekly SGLang-Omni SHA changes. The checkout audit
+# below still rejects a UCX pin that disagrees with that checkout.
+ARG UCX_COMMIT
+RUN git clone --filter=blob:none https://github.com/openucx/ucx.git /tmp/ucx && \
+    git -C /tmp/ucx checkout "${UCX_COMMIT}" && \
+    cd /tmp/ucx && ./autogen.sh && \
+    ./contrib/configure-release-mt --enable-shared --disable-static --disable-doxygen-doc \
+      --enable-optimizations --enable-cma --enable-devel-headers \
+      --with-cuda=/usr/local/cuda --with-verbs --with-dm --prefix=/usr/local && \
+    make -j"$(nproc)" && make install-strip && ldconfig && rm -rf /tmp/ucx
+
+# Inspect exactly the requested source, never resolve main again inside the build.
+ARG SGLANG_OMNI_COMMIT
+RUN git clone --filter=blob:none --no-checkout https://github.com/sgl-project/sglang-omni.git /tmp/sglang-omni && \
+    git -C /tmp/sglang-omni checkout "${SGLANG_OMNI_COMMIT}" && \
+    test "$(git -C /tmp/sglang-omni rev-parse HEAD)" = "${SGLANG_OMNI_COMMIT}"
+
+# uv does not inherit tool.uv overrides from a Git dependency. Reuse the exact
+# checkout's overrides and FlashInfer pin, including future upstream changes.
+ARG SGLANG_BASE_IMAGE
+RUN /opt/sglang/bin/python3 - <<'PY'
+import os
+import tomllib
+from pathlib import Path
+from packaging.requirements import Requirement
+
+source = Path('/tmp/sglang-omni')
+project = tomllib.loads((source / 'pyproject.toml').read_text())
+upstream_args = dict(
+    line.removeprefix('ARG ').split('=', 1)
+    for line in (source / 'docker/Dockerfile').read_text().splitlines()
+    if line.startswith(('ARG SGLANG_IMAGE=', 'ARG UCX_COMMIT='))
+)
+assert upstream_args['SGLANG_IMAGE'] == os.environ['SGLANG_BASE_IMAGE']
+assert upstream_args['UCX_COMMIT'] == os.environ['UCX_COMMIT']
+Path('/tmp/sglang-overrides.txt').write_text(
+    '\n'.join(project['tool']['uv']['override-dependencies']) + '\n'
+)
+flashinfer = [
+    Requirement(value) for value in project['project']['dependencies']
+    if Requirement(value).name.replace('_', '-') == 'flashinfer-python'
+]
+assert len(flashinfer) == 1 and str(flashinfer[0].specifier).startswith('==')
+Path('/tmp/sglang-flashinfer.txt').write_text(f'flashinfer-python{flashinfer[0].specifier}\n')
+PY
+
+# Keep the matching FlashInfer AOT providers from the upstream base together.
+RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prerelease=allow \
+      --overrides /tmp/sglang-overrides.txt \
+      "sglang-omni[minicpm-o] @ git+https://github.com/sgl-project/sglang-omni.git@${SGLANG_OMNI_COMMIT}" \
+      "pytest>=8" && \
+    uv pip install --python /opt/sglang/bin/python3 --no-deps "qwen-tts==0.1.1" && \
+    uv pip install --python /opt/sglang/bin/python3 --no-deps --reinstall -r /tmp/sglang-flashinfer.txt && \
+    rm -rf /tmp/sglang-omni /tmp/sglang-overrides.txt /tmp/sglang-flashinfer.txt
+
+FROM comparison-deps AS comparison-client-deps
+COPY pyproject.toml setup.py README.md ./
+COPY requirements/ requirements/
+COPY tools/build_gradio_pillow13.py tools/prepare_ci_telemetry.py tools/
+COPY tools/gradio_pillow13/ tools/gradio_pillow13/
+
+# Keep the common benchmark client aligned with docker/Dockerfile.ci.
+# These pins are stable across weekly upstream SHA changes. Declare them at
+# the client install, not in comparison-deps, so they cannot bust that cache.
+ARG VLLM_VERSION=0.35.0
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+
+RUN mkdir -p vllm_omni && \
+    uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
+    "${VLLM_OMNI_VENV}/bin/python" tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
+    UV_OVERRIDE="" VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
+      -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
+      "nvidia-nccl-cu13==2.30.7" \
+      /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
+      "vllm==${VLLM_VERSION}" -e ".[dev]" && \
+    "${VLLM_OMNI_VENV}/bin/python" tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt && \
+    rm -rf /tmp/gradio-pillow13
+
+FROM comparison-client-deps AS runtime
+COPY . .
+RUN UV_OVERRIDE="" VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
+      --no-deps --reinstall-package vllm-omni -e .
+
+# Exercise client imports and test collection on the CPU builder. The vLLM
+# inference gate and cuDNN overlay do not apply to this isolated client venv.
+RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \
+      "${VLLM_OMNI_VENV}/bin/python" .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client && \
+    CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 "${VLLM_OMNI_VENV}/bin/python" -m pytest \
+      --collect-only -q tests/dfx/perf/scripts/run_benchmark.py \
+      --test-config-file tests/dfx/perf/tests/test_tts.json --run-level full_model
+
+RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -c \
+      "from sglang_omni.models.minicpm_o.components.token2wav.speech_tokenizer_weights import load_tokenizer_weights"
+
+# The weekly job reads this file from a scratch stage. It does not load or pull
+# the runtime image to collect package, commit, hash, and patch evidence.
+# SGLANG_OMNI_COMMIT is not inherited from comparison-deps. Declare it here so
+# the evidence script can see it without putting it on the client-install RUNs.
+ARG SGLANG_VERSION
+ARG SGLANG_OMNI_COMMIT
+RUN /opt/sglang/bin/python3 docker/scripts/emit_comparison_evidence.py
+
+# setup_cuda_compat.sh selects these libraries by host driver version.
+COPY --from=cuda-compat /usr/local/cuda-13.2/compat/ /opt/vllm-omni-cuda-compat/
+COPY --from=cuda-compat /usr/share/doc/cuda-compat-13-2/ /usr/share/doc/cuda-compat-13-2/
+
+# pytest and the common benchmark client use vLLM; only the server uses SGLang.
+ENV PATH=${VLLM_OMNI_VENV}/bin:${PATH}
+ENTRYPOINT []
+
+FROM scratch AS comparison-evidence
+COPY --from=runtime /opt/vllm-omni-comparison-evidence.json /evidence.json
+
+FROM runtime

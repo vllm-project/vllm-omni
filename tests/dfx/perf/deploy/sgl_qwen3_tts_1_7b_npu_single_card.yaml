@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+config_cls: Qwen3TTSPipelineConfig
+model_path: Qwen/Qwen3-TTS-12Hz-1.7B-Base
+stages:
+  tts_engine:
+    process: pipeline
+    gpu: 0
+    engine:
+      attention_backend: ascend
+  vocoder:
+    process: pipeline
+    gpu: 0

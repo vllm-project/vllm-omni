@@ -1,0 +1,94 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json",
+    "test_name": "test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2",
+    "benchmark_name": "custom_it2i_steps8",
+    "model": "tencent/HunyuanImage-3.0-Instruct-Distil",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 4
+    },
+    "backend": null,
+    "endpoint": "/v1/images/edits"
+  },
+  "test_name": "test_sglang_hunyuan_image3_h100_ar_dit",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_hunyuan_image3_npu_ar_dit.yaml"
+    }
+  },
+  "source_deploy": {
+    "profile": "hunyuan-image-ar-dit",
+    "expected": {
+      "serve_args": {
+        "trust-remote-code": true,
+        "enable-diffusion-pipeline-profiler": true,
+        "stage-init-timeout": 900,
+        "init-timeout": 1800,
+        "quantization": "fp8",
+        "deploy-config": "vllm_omni/deploy/hunyuan_image_3_moe.yaml"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1",
+          "tensor_parallel_size": 2,
+          "max_num_seqs": 16,
+          "gpu_memory_utilization": 0.85,
+          "enforce_eager": false,
+          "enable_prefix_caching": false,
+          "max_num_batched_tokens": 32768
+        },
+        "1": {
+          "devices": "2,3",
+          "additional_config": {
+            "vae_cudnn_benchmark": true
+          },
+          "max_num_batched_tokens": 32768,
+          "parallel_config": {
+            "tensor_parallel_size": 1,
+            "sequence_parallel_size": 2,
+            "ulysses_degree": 2,
+            "ring_degree": 1,
+            "allgather_degree": 1,
+            "enable_expert_parallel": true,
+            "vae_patch_parallel_size": 2
+          },
+          "vae_use_tiling": true
+        }
+      },
+      "update": {
+        "stages": {
+          "0": {
+            "output_connectors": {
+              "to_stage_1": "shared_memory_connector"
+            }
+          },
+          "1": {
+            "input_connectors": {
+              "from_stage_0": "shared_memory_connector"
+            },
+            "omni_kv_config.enable_kv_async_prefetch": false
+          }
+        }
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 4,
+      "vae-tiling": true,
+      "text-encoder-cpu-offload": true,
+      "warmup-mode": "off"
+    },
+    "serve_arg_overlay": {"quantization": "fp8"},
+    "expected_pipeline": "hunyuan_image_3_moe"
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "H100 issue 192 row: 4-card distil, AR TP2 + DiT TP1/SP2, custom, concurrency 1 and 16. Source case is test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2. vLLM main already serves this case with quantization fp8; the H100 serve args add --quantization fp8 after the shared YAML audit.",
+      "The 4-H100 comparison job launches the SGLang 1.0.0 diffusion image. Its native pipeline builds a single HunyuanImage3AR stage followed by decoding. The four-GPU launch does not place AR TP2 on GPUs 0,1 and DiT SP2 on GPUs 2,3. See https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/python/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py#L364-L398",
+      "At the shared guidance scale of 2.5, the native stage takes two CFG branches. The Distil checkpoint requires embedded guidance and a MeanFlow next timestep. Keep measurements as candidates pending output and topology validation. See https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py#L1219-L1220"
+    ]
+  }
+}

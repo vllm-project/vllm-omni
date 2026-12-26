@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Ascend A3 runtime for SGLang Diffusion comparison cases.
+# Official SGLang v1.0.0 publishes lmsysorg/sglang:v1.0.0-cann9.1.0-a3 from
+# docker/npu.Dockerfile with DEVICE_TYPE=a3 and SGLANG_TAG=v1.0.0. That
+# Dockerfile installs python .[all_npu], and python/pyproject_npu.toml at
+# v1.0.0 sets all_npu = ["sglang[diffusion]"]. The package includes
+# sglang.multimodal_gen. This image must not install sglang-omni.
+# The lock below stays on Docker Hub. Air-gapped A3 BuildKit overrides
+# SGLANG_IMAGE with quay.nju.edu.cn/ascend/sglang at the same tag and digest.
+ARG SGLANG_IMAGE=lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b
+ARG RELEASE_FILES_IMAGE=release-artifacts
+FROM ${SGLANG_IMAGE} AS fetch-release-files
+COPY --from=vllm-omni /docker/scripts/resume_download.py /tmp/resume_download.py
+RUN mkdir -p /artifacts
+RUN python3 /tmp/resume_download.py \
+        --url https://github.com/sgl-project/sgl-kernel-npu/releases/download/2026.11.0.post8/sgl-kernel-npu-2026.11.0.post8-torch2.10.0-py312-cann9.1.0-a3-aarch64.zip \
+        --output /artifacts/sgl-kernel-npu-a3.zip \
+        --sha256 20232fdd9d9c0a8e5e319096093e14cd543f414b800321beb5a30d202b187e9d \
+        --size 61141401
+RUN python /tmp/resume_download.py \
+        --url https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --output /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --sha256 a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86 \
+        --size 82838224
+
+FROM scratch AS release-artifacts
+COPY --from=fetch-release-files /artifacts/ /artifacts/
+
+FROM ${RELEASE_FILES_IMAGE} AS release-files
+FROM ${SGLANG_IMAGE}
+
+ARG PIP_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_EXTRA_INDEX_URL=https://ascend.devcloud.huaweicloud.com/cann/pypi/simple \
+    PIP_DEFAULT_TIMEOUT=60
+
+# Fail the build if this is not SGLang 1.0.0, if sglang-omni leaked in,
+# or if the diffusion package is missing from the official A3 image.
+RUN python3 - <<'PY'
+import importlib.metadata
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+
+version = importlib.metadata.version("sglang")
+if not version.startswith("1.0.0"):
+    raise SystemExit(f"expected sglang 1.0.0.*, got {version}")
+if importlib.util.find_spec("sglang_omni") is not None:
+    raise SystemExit("sglang-omni must not be installed in this image")
+if shutil.which("sgl-omni"):
+    raise SystemExit("sgl-omni must not be present")
+import sglang.multimodal_gen  # noqa: F401
+
+sglang_root = Path(importlib.util.find_spec("sglang").origin).parent
+adaln = sglang_root / "multimodal_gen/runtime/models/dits/minimax_h3_adaln_cache.py"
+source = adaln.read_text(encoding="utf-8")
+old = 'device=device if device.type == "cuda" else "cpu",'
+new = 'device=device if device.type in {"cuda", "npu"} else "cpu",'
+if source.count(old) != 1:
+    raise SystemExit("unexpected MiniMax-H3 AdaLN collective device selection in the pinned image")
+patched = source.replace(old, new)
+compile(patched, str(adaln), "exec")
+adaln.write_text(patched, encoding="utf-8")
+
+dit = sglang_root / "multimodal_gen/runtime/models/dits/minimax_h3.py"
+source = dit.read_text(encoding="utf-8")
+start = source.index("    def _fuses_gate_norm2(")
+end = source.index("\ndef ", start)
+method = source[start:end]
+old = "            not self.preserve_input_for_cache_dit\n"
+new = "            not current_platform.is_npu()\n            and not self.preserve_input_for_cache_dit\n"
+if method.count(old) != 1:
+    raise SystemExit("unexpected MiniMax-H3 gate_norm2 fusion check in the pinned image")
+patched = source[:start] + method.replace(old, new) + source[end:]
+compile(patched, str(dit), "exec")
+dit.write_text(patched, encoding="utf-8")
+
+print(f"sglang {version}", file=sys.stderr)
+PY
+
+RUN command -v sglang >/dev/null \
+    && if command -v sgl-omni >/dev/null 2>&1; then \
+         echo "sgl-omni must not be present" >&2; exit 1; \
+       fi
+
+# The client venv is isolated, as in docker/Dockerfile.comparison-npu. GPU
+# installs the PyPI CUDA wheel `vllm==0.35.0` there. That wheel does not run
+# on this CANN image. The same 0.35.0 release publishes an aarch64 CPU wheel
+# whose console script is still `vllm` (`vllm.entrypoints.cli.main:main`),
+# and that script delegates `vllm bench serve --omni` to vllm-omni. Its
+# published filename is manylinux_2_39, which pip rejects on this glibc 2.35
+# base. The wheel's own tag is linux_aarch64 and the binaries only need
+# GLIBC <= 2.34, so verify the published SHA-256 and rename before install.
+# torch==2.14.0+cpu stays in this venv. vllm's dependencies then
+# select generic torchvision/torchaudio; those miss torchvision::nms, so the
+# matching +cpu wheels are force-installed with --no-deps from the PyTorch
+# CPU index. vllm._C may warn that this base lacks CXXABI_1.3.15; bench help
+# still runs. requirements/npu.txt pins torchaudio==2.10.0, which cannot sit
+# next to torch 2.14, so the editable install uses the CPU requirement set.
+# The case image is the Buildkite job image. Its trust store must verify the
+# artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg libjemalloc2 && \
+    update-ca-certificates && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+ENV LD_PRELOAD=libjemalloc.so.2
+ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
+# Official v1.0.0 docker/npu.Dockerfile installs sgl_kernel_npu, deep_ep, and
+# torch_memory_saver from this zip and leaves attentions unpacked. laser_attn
+# imports attentions when the server process starts. The wheel declares torch
+# and torch_npu; --no-deps keeps the base image's NPU stack.
+# Do not import attentions while building: its package init imports torch_npu,
+# and the build environment cannot open libascend_hal.so. Check the installed
+# distribution metadata instead. The MiniMax-H3 case imports it at runtime,
+# where the NPU driver is mounted.
+RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
+    echo "20232fdd9d9c0a8e5e319096093e14cd543f414b800321beb5a30d202b187e9d  /artifacts/sgl-kernel-npu-a3.zip" | sha256sum -c - \
+    && python3 - <<'PY'
+import zipfile
+from pathlib import Path
+
+archive = zipfile.ZipFile("/artifacts/sgl-kernel-npu-a3.zip")
+wheels = [
+    name
+    for name in archive.namelist()
+    if Path(name).name.startswith("attentions-") and name.endswith(".whl")
+]
+expected = ["attentions-0.2-cp312-cp312-linux_aarch64.whl"]
+if wheels != expected:
+    raise SystemExit(f"unexpected attentions wheel: {wheels}")
+archive.extract(wheels[0], "/tmp/sgl-kernel-npu")
+PY
+RUN python3 -m pip install --no-deps \
+        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl \
+    && python3 -c "import importlib.metadata; importlib.metadata.version('attentions')" \
+    && rm -rf /tmp/sgl-kernel-npu
+RUN python3 -m pip install --no-deps modelscope==1.35.3 \
+    && python3 -c "import importlib.metadata; importlib.metadata.version('modelscope')"
+RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
+    echo "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86  /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
+    && cp /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
+
+COPY --from=vllm-omni /pyproject.toml /setup.py /README.md /opt/vllm-omni/
+COPY --from=vllm-omni /requirements/ /opt/vllm-omni/requirements/
+RUN mkdir -p /opt/vllm-omni/vllm_omni \
+    && python -m venv "${VLLM_OMNI_VENV}" \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.14.0+cpu" \
+    && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+        "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
+        "torch==2.14.0+cpu" \
+        "vllm[bench] @ file:///tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl" \
+        -e /opt/vllm-omni \
+        "pytest==9.1.0" \
+        watchfiles \
+        "pydantic-settings==2.14.2" \
+        ijson \
+        "pytest-asyncio==1.4.0" \
+        pytest-timeout \
+        "openai-whisper==20250625" \
+        "aenum==3.1.16" \
+        "einops==0.8.1" \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --force-reinstall --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torchvision==0.29.0+cpu" \
+        "torchaudio==2.11.0+cpu" \
+    && "${VLLM_OMNI_VENV}/bin/python" -c "import pandas; from vllm.benchmarks.datasets import CustomDataset" \
+    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
+COPY --from=vllm-omni . /opt/vllm-omni
+RUN VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+    "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e /opt/vllm-omni \
+    && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help
+ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

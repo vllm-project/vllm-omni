@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+WORKDIR /
+
+# Keep the sglang server interpreter and the benchmark client apart, matching
+# docker/Dockerfile.other. The A3 base ships NumPy 2.x with SciPy 1.18. A
+# numpy<1.27 cap downgrades NumPy in that shared env and leaves SciPy 1.18,
+# so sgl-omni fails on np.long. The floor blocks that downgrade. whisper,
+# einops, onnx, and audioread stay on the server because MiniCPM's vocoder,
+# speech tokenizer, and video_frontend import them there. onnxruntime is
+# already in the NPU manifest; it is not the onnx package.
+# The client venv is isolated, as in Dockerfile.other. GPU installs the PyPI
+# CUDA wheel `vllm==0.35.0` there. That wheel does not run on this CANN image.
+# The same 0.35.0 release publishes an aarch64 CPU wheel whose console script
+# is still `vllm` (`vllm.entrypoints.cli.main:main`), and that script delegates
+# `vllm bench serve --omni` to vllm-omni. Its published filename is
+# manylinux_2_39, which pip rejects on this glibc 2.35 base. The wheel's own
+# tag is linux_aarch64 and the binaries only need GLIBC <= 2.34, so rename
+# before install. The shared release image supplies the wheel, and the build
+# checks its published SHA-256 before renaming it.
+# torch==2.14.0+cpu stays in this venv. vllm's dependencies
+# then select generic torchvision/torchaudio; those miss torchvision::nms, so
+# the matching +cpu wheels are force-installed from the PyTorch CPU index.
+# vllm._C may warn that this base lacks CXXABI_1.3.15; bench help still runs.
+# requirements/npu.txt pins torchaudio==2.10.0, which cannot sit next to torch
+# 2.14, so the editable install uses the CPU requirement set. The dev extra is
+# omitted. sgl-omni keeps the base interpreter.
+# The case image is the Buildkite job image. Its trust store must verify the
+# artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libjemalloc2 && \
+    update-ca-certificates && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+ENV LD_PRELOAD=libjemalloc.so.2
+ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
+RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
+    && python -m pip install --upgrade-strategy only-if-needed \
+        --constraint /tmp/comparison-npu-floor.txt \
+        "openai-whisper==20250625" \
+        "einops>=0.8.1" \
+        "onnx>=1.16.0" \
+        "audioread>=3.1.0" \
+    && python -c "import onnx" \
+    && python -c "import audioread"
+COPY --from=vllm-omni /pyproject.toml /setup.py /README.md /opt/vllm-omni/
+COPY --from=vllm-omni /requirements/ /opt/vllm-omni/requirements/
+RUN --mount=from=release-files,source=/artifacts,target=/artifacts \
+    echo "a7259f16009f8bb4a0008508500afa6525cbe52b56c2c11085f2dc5e4c7a1f86  /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl" | sha256sum -c - \
+    && cp /artifacts/vllm-0.35.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl \
+    && mkdir -p /opt/vllm-omni/vllm_omni \
+    && python -m venv "${VLLM_OMNI_VENV}" \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torch==2.14.0+cpu" \
+    && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+        "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
+        "torch==2.14.0+cpu" \
+        /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl \
+        -e /opt/vllm-omni \
+        "pytest==9.1.0" \
+        watchfiles \
+        "pydantic-settings==2.14.2" \
+        ijson \
+        "pytest-asyncio==1.4.0" \
+        pytest-timeout \
+        "openai-whisper==20250625" \
+        "aenum==3.1.16" \
+        "einops==0.8.1" \
+    && PIP_EXTRA_INDEX_URL= "${VLLM_OMNI_VENV}/bin/python" -m pip install --force-reinstall --no-deps \
+        --index-url https://download.pytorch.org/whl/cpu \
+        "torchvision==0.29.0+cpu" \
+        "torchaudio==2.11.0+cpu" \
+    && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.35.0+cpu-cp38-abi3-linux_aarch64.whl
+
+RUN "${VLLM_OMNI_VENV}/bin/python" -m pip install "datasets==3.3.0" \
+    && "${VLLM_OMNI_VENV}/bin/python" -c "import av; from datasets import load_dataset"
+
+COPY --from=vllm-omni . /opt/vllm-omni
+RUN VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+    "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e /opt/vllm-omni \
+    && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help
+RUN --mount=from=comparison-evidence,target=/run/comparison \
+    python -I /run/comparison/comparison_image.py --installed \
+    && python -I /opt/vllm-omni/docker/scripts/add_minicpm_session_diagnostics.py
+ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

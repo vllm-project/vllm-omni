@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 NPU Qwen3-TTS-Base, 2-card 2-stage. The engine stays on device 0
+# and the vocoder on device 1, matching test_qwen3_tts_base stage_overrides.
+config_cls: Qwen3TTSPipelineConfig
+model_path: Qwen/Qwen3-TTS-12Hz-1.7B-Base
+stages:
+  tts_engine:
+    process: pipeline
+    gpu: 0
+    engine:
+      attention_backend: ascend
+  vocoder:
+    process: vocoder
+    gpu: 1

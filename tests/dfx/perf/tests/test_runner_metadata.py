@@ -23,6 +23,8 @@ class ServerEndpoint:
     port: int = 8000
     model: str = "model"
     judge_base_url: str | None = None
+    config_path: str | None = None
+    server_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,94 @@ def test_task_excluded_from_cli_args():
     assert "--task" not in args
     assert "--enabled" not in args
     assert "--dataset-name" in args
+
+
+def test_default_runner_discovery_excludes_sglang():
+    from tests.dfx.perf.scripts import run_benchmark
+
+    assert run_benchmark.SERVER_TYPE == "vllm-omni"
+    assert all(cfg.get("server_type", "vllm-omni") == "vllm-omni" for cfg in run_benchmark.BENCHMARK_CONFIGS)
+
+
+@pytest.mark.parametrize(
+    ("config_name", "model_type"),
+    [
+        ("adapters/qwen3_tts_base_h100_c64.json", "tts"),
+        ("adapters/qwen3_omni_seed_tts_h100.json", "omni"),
+        ("adapters/qwen3_omni_seed_tts_replica2.json", "omni"),
+    ],
+)
+def test_explicit_sglang_config_uses_shared_marks(monkeypatch, tmp_path, config_name: str, model_type: str):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    config = Path(__file__).parents[1] / config_name
+    if config.parent.name == "adapters":
+        from tests.dfx.perf.scripts.resolve_comparison_config import resolve_comparison_config
+
+        resolved = resolve_comparison_config(config)
+        config = tmp_path / "resolved.json"
+        config.write_text(json.dumps(resolved), encoding="utf-8")
+    runner = Path(__file__).parents[1] / "scripts" / "run_benchmark.py"
+    monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(config)])
+    module = runpy.run_path(str(runner))
+    assert module["SERVER_TYPE"] == "sglang-omni"
+    expected_pairs = 2 if config_name.endswith("qwen3_omni_seed_tts_h100.json") else 1
+    assert len(module["paired_benchmark_params"]) == expected_pairs
+    names = {mark.name for mark in module["paired_benchmark_params"][0].marks}
+    assert {"gpu", "cuda", "H100", "cards_2", "full_model", model_type} <= names
+
+
+@pytest.mark.parametrize("sweep_name,sweep_values", [("max_concurrency", [1, 2]), ("request_rate", [0.1, 0.2])])
+def test_sglang_uses_common_client_metadata(monkeypatch, sweep_name, sweep_values):
+    from pathlib import Path
+
+    from tests.dfx.perf.scripts import run_benchmark
+
+    monkeypatch.setattr(run_benchmark, "SERVER_TYPE", "sglang-omni")
+    monkeypatch.setattr(
+        run_benchmark,
+        "CONFIG_FILE_PATH",
+        str(Path(__file__).parents[1] / "adapters" / "qwen3_omni_seed_tts_h100.json"),
+    )
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H200")
+    calls = []
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": kwargs["num_prompt"]}
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(model="test-model"),
+        {
+            "test_name": "sglang_smoke",
+            "params": {
+                "dataset_name": "seed-tts",
+                "num_prompts": [1, 2],
+                sweep_name: sweep_values,
+                "num_warmups": [0, 3],
+            },
+        },
+        pytestconfig=PytestOptions(assert_baseline=False),
+    )
+    assert len(calls) == 2
+    for index, call in enumerate(calls):
+        assert call["resource_label"] == "H200"
+        assert call["num_warmups"] == [0, 3][index]
+        assert call["args"].count("--model") == 1
+        metadata = call["experiment_metadata"]
+        assert metadata["server_type"] == "sglang-omni"
+        assert metadata["server_revision"] is None
+        assert metadata["workload"]["num_warmups"] == call["num_warmups"]
+        assert metadata["workload"]["num_prompts"] == index + 1
+        assert metadata["workload"]["max_concurrency"] == (
+            sweep_values[index] if sweep_name == "max_concurrency" else None
+        )
+        assert metadata["workload"]["request_rate"] == (
+            "inf" if sweep_name == "max_concurrency" else sweep_values[index]
+        )
 
 
 def test_enabled_false_entry_is_skipped():
@@ -587,6 +677,7 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
     shared_test = "test_wan22_i2v_usp2"
     name_a = "832x480_frames81_steps4"
     name_b = "1280x720_frames121_steps4"
+    experiment_metadata = {"schema_version": 1, "workload": {"num_warmups": 2, "seed": None}}
 
     result_a = dfx_conftest.run_benchmark(
         args=["--host", "127.0.0.1", "--port", "8000"],
@@ -609,6 +700,7 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
         random_output_len=1,
         resource_label="H800",
         benchmark_params_name=name_b,
+        experiment_metadata=experiment_metadata,
     )
 
     assert result_a["test_name"] == shared_test
@@ -617,6 +709,8 @@ def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeyp
     assert result_b["name"] == name_b
     assert "benchmark_params" not in result_a
     assert "benchmark_params" not in result_b
+    assert "experiment_metadata" not in result_a
+    assert result_b["experiment_metadata"] == experiment_metadata
 
     files = sorted(p.name for p in result_dir.glob("result_*.json"))
     assert len(files) == 2
@@ -1185,6 +1279,18 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
     for session in result["duplex_session_metrics"]:
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
+    result["omni_duplex_eval"]["duplex_retry_count"] = 0
+    result.update(
+        unit_lag_s={"count": count, "p90": 0.1},
+        units_expected=count,
+        units_completed=count,
+        units_missed=0,
+        unit_miss_rate=0.0,
+    )
+    for metric in ("duplex_client_ttfp_ms", "duplex_client_rtf", "duplex_stall_ratio"):
+        result[f"num_{metric}_samples"] = count
+        for stat in ("mean", "median", "p99"):
+            result[f"{stat}_{metric}"] = 0.1
     assert_result(result, params, count)
 
 
@@ -1365,6 +1471,18 @@ def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
         "benchmark_params"
     ][1]
     accuracy["pr"]["mean_all_success"] = 0.0
+    result["omni_duplex_eval"]["duplex_retry_count"] = 0
+    result.update(
+        unit_lag_s={"count": count, "p90": 0.1},
+        units_expected=count,
+        units_completed=count,
+        units_missed=0,
+        unit_miss_rate=0.0,
+    )
+    for metric in ("duplex_client_ttfp_ms", "duplex_client_rtf", "duplex_stall_ratio"):
+        result[f"num_{metric}_samples"] = count
+        for stat in ("mean", "median", "p99"):
+            result[f"{stat}_{metric}"] = 0.1
     assert_result(result, params, count)
 
 
@@ -1398,6 +1516,38 @@ def test_judge_uses_allocated_device(monkeypatch, device_env, devices, judge_ind
     assert __import__("os").environ[device_env] == devices
     with pytest.raises(ValueError, match="outside"):
         runner._resolve_judge_visible_devices(str(len(devices.split(","))), device_env)
+
+
+@pytest.mark.parametrize("evaluate", [True, False])
+def test_sglang_server_manages_source_judge(monkeypatch, evaluate):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    events = []
+    judge_params = {"model": "judge"} if evaluate else None
+    case = {"test_name": "comparison", "judge_server_params": judge_params}
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", [case])
+
+    @contextmanager
+    def inference(config):
+        assert config["test_name"] == "comparison"
+        events.append("inference started")
+        yield ServerEndpoint(model="inference")
+        events.append("inference stopped")
+
+    @contextmanager
+    def judge(params):
+        assert params is judge_params
+        events.append("judge started")
+        yield ServerEndpoint(model="judge", host="127.0.0.1", port=8001)
+        events.append("judge stopped")
+
+    monkeypatch.setattr(runner, "SglangOmniServer", inference)
+    monkeypatch.setattr(runner, "_start_judge_server", judge)
+    with runner._start_sglang_server({"test_name": "comparison"}) as server:
+        assert getattr(server, "judge_base_url", None) == ("http://127.0.0.1:8001" if evaluate else None)
+
+    expected = ["judge started", "judge stopped"] if evaluate else []
+    assert events == ["inference started", *expected, "inference stopped"]
 
 
 def test_performance_server_defers_stderr_replay(monkeypatch):
@@ -2977,6 +3127,31 @@ def test_response_performance_requires_measurements_not_accuracy(dataset_name):
         assert_result(result, params, 16)
 
 
+@pytest.mark.parametrize(
+    ("factor", "error"),
+    [
+        (None, "Missing real_time_factor"),
+        ({"count": 0, "p90": None}, "not comparable"),
+        ({"count": 1, "p90": None}, "invalid real_time_factor.p90"),
+        ({"count": 1, "p90": float("nan")}, "invalid real_time_factor.p90"),
+        ({"count": 1, "p90": -0.1}, "invalid real_time_factor.p90"),
+    ],
+)
+def test_required_real_time_factor_rejects_unmeasured_results(factor, error):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result = _response_performance_result("omni-duplex-eval")
+    if factor is not None:
+        result["real_time_factor"] = factor
+    params = {
+        "dataset_name": "omni-duplex-eval",
+        "duplex_performance_only": True,
+        "required_duplex_metrics": ["real_time_factor"],
+    }
+    with pytest.raises(AssertionError, match=error):
+        assert_result(result, params, 16)
+
+
 def _qwen3_joint_result(dataset):
     from pathlib import Path
 
@@ -2986,6 +3161,9 @@ def _qwen3_joint_result(dataset):
     result = _response_performance_result(params["dataset_name"])
     result["completed"] = count
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "real_time_factor":
+            result[metric] = {"count": count, "p90": 0.1}
+            continue
         result[f"num_{metric}_samples"] = count
         for stat in ("mean", "median", "p99"):
             result[f"{stat}_{metric}"] = 0.1
@@ -3408,10 +3586,10 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     (config,) = (
         case
         for case in configs
-        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
+        if case["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
     )
-    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
+    assert "cuda" in config["mark"][0]["hardware_marks"]["res"]
 
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
@@ -3609,3 +3787,34 @@ def test_tpot_in_percentile_metrics_requires_samples():
         assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
     result["num_tpot_samples"] = 1
     assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
+
+
+@pytest.mark.parametrize(
+    "count,expected,missed,p90,retries,passes",
+    [
+        (2, 2, 0, 0.2, 0, True),
+        (0, 2, 2, None, 0, False),
+        (2, 1, 0, 0.2, 0, False),
+        (1, 2, 0, 0.2, 0, False),
+        (2, 2, 0, 0.2, 1, False),
+        (2, 2, 0, 0.2, None, False),
+    ],
+)
+def test_native_unit_metric_requires_consistent_coverage(count, expected, missed, p90, retries, passes):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result = {
+        "completed": 1,
+        "omni_duplex_eval": {"duplex_retry_count": retries},
+        "unit_lag_s": {"count": count, "p90": p90},
+        "units_expected": expected,
+        "units_completed": count,
+        "units_missed": missed,
+        "unit_miss_rate": missed / expected,
+    }
+    params = {"required_duplex_metrics": ["unit_lag_s"]}
+    if passes:
+        assert_result(result, params, 1)
+    else:
+        with pytest.raises(AssertionError):
+            assert_result(result, params, 1)

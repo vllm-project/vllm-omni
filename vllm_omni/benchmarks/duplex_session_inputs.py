@@ -172,11 +172,12 @@ def turn_activity_count(events: Sequence[Mapping[str, object]]) -> int:
     )
 
 
-def server_turns_pending(events: Sequence[Mapping[str, object]]) -> bool:
+def server_turns_pending(events: Sequence[Mapping[str, object]], *, include_speech: bool = True) -> bool:
     """Whether server-detected speech or a response is still open.
 
     Open speech is a ``speech_started`` without its ``speech_stopped``; an open
-    response is a ``response.created`` without its ``response.done``.
+    response is a ``response.created`` without its ``response.done``. Native
+    input-clock sessions use unit completion instead of VAD speech boundaries.
     """
     speaking = False
     created: set[str] = set()
@@ -191,4 +192,4 @@ def server_turns_pending(events: Sequence[Mapping[str, object]]) -> bool:
             response_id = _response_id(event)
             if response_id:
                 (created if event_type == "response.created" else done).add(response_id)
-    return speaking or bool(created - done)
+    return (include_speech and speaking) or bool(created - done)

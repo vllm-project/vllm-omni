@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from __future__ import annotations
+
 import json
 import logging
 import math
@@ -13,15 +15,16 @@ from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import pytest
+
+if TYPE_CHECKING:
+    from tests.helpers.runtime import OmniServerParams
 
 from tests.helpers.hardware import _safe_filename_token, hardware_json_value
 from tests.helpers.hardware import get_runtime_resource_label as get_runtime_resource_label
 from tests.helpers.mark import get_hardware_mark_list, hardware_marks
-from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
 
@@ -454,6 +457,8 @@ def load_benchmark_configs(
 
 
 def modify_stage(default_path: str, updates: dict[str, Any] | None, deletes: dict[str, Any] | None) -> str:
+    from tests.helpers.stage_config import modify_stage_config
+
     kwargs: dict[str, Any] = {}
     if updates is not None:
         kwargs["updates"] = updates
@@ -575,6 +580,8 @@ def extract_server_args_by_test_name(configs: list[dict[str, Any]]) -> dict[str,
 def create_reliability_omni_server_params(
     configs: list[dict[str, Any]], stage_configs_dir: Path
 ) -> list[OmniServerParams]:
+    from tests.helpers.runtime import OmniServerParams
+
     unique_params = _create_unique_server_params(configs, stage_configs_dir)
     server_args_by_name = extract_server_args_by_test_name(configs)
     runtime_params_by_name = {str(cfg.get("test_name")): cfg.get("server_params") or {} for cfg in configs}
@@ -1021,7 +1028,7 @@ def prepare_dataset_benchmark(params: dict[str, object], stack: ExitStack) -> di
 
         prepared.update(prepare_daily_omni_inputs(source, count, work, indices=indices))
     elif params.get("dataset_name") == "seed-tts":
-        from vllm_omni.benchmarks.data_modules.seed_tts_dataset import prepare_seed_tts_inputs
+        from vllm_omni.benchmarks.data_modules.seed_tts_rows import prepare_seed_tts_inputs
 
         prepared.update(prepare_seed_tts_inputs(source, count, work))
     else:
@@ -1100,7 +1107,8 @@ def annotate_dataset_result(
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields"})
+_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields", "declared_fields"})
+_SGLANG_RECORD_SERVER_TYPES = frozenset({"sglang-omni", "sglang-diffusion"})
 _RESULT_RECORD_SERVE_ARGS = frozenset({"deploy-config", "revision", "init-timeout", "stage-init-timeout"})
 _RESULT_RECORD_UNSUPPORTED_SERVER_PARAMS = ("extra_cli_args", "update", "delete", "stage_config_name")
 
@@ -1109,6 +1117,22 @@ def _positive_int(value: Any, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
     return value
+
+
+def _sglang_diffusion_topology(serve_args: Mapping[str, Any]) -> dict[str, int]:
+    """Parallel layout of an SGLang Diffusion server from its CLI flag mapping."""
+    ulysses = _positive_int(serve_args.get("ulysses-degree", 1), "serve_args.ulysses-degree")
+    ring = _positive_int(serve_args.get("ring-degree", 1), "serve_args.ring-degree")
+    sequence = _positive_int(serve_args.get("sp-degree", ulysses * ring), "serve_args.sp-degree")
+    if sequence != ulysses * ring:
+        raise ValueError(f"serve_args sp-degree {sequence} != ulysses-degree {ulysses} x ring-degree {ring}")
+    return {
+        "tensor_parallel_size": _positive_int(serve_args.get("tp-size", 1), "serve_args.tp-size"),
+        "sequence_parallel_size": sequence,
+        "ulysses_degree": ulysses,
+        "ring_degree": ring,
+        "usp": sequence,
+    }
 
 
 def _deep_merge_override(base: Any, override: Any) -> Any:
@@ -1163,6 +1187,12 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
       ``delete`` or ``stage_config_name``.
     * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
       pipeline default used when the YAML omits the key; the effective value is recorded.
+    * For an SGLang comparison case (``server_type`` ``sglang-*``): ``framework`` is
+      ``"sglang"``; an ``sglang-diffusion`` case derives ``tensor_parallel_size``,
+      ``sequence_parallel_size``/``usp``, ``ulysses_degree`` and ``ring_degree`` from its
+      resolved ``serve_args`` flags. ``result_record.declared_fields`` adds reviewed
+      values the server flags cannot express (e.g. dtype); it may not overwrite a
+      derived field and is rejected for vLLM-Omni cases, whose deploy YAML is the source.
     """
     record = params.get("result_record")
     if record is None:
@@ -1195,9 +1225,22 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
     model_config_fields = record.get("model_config_fields", {})
     if not isinstance(model_config_fields, Mapping):
         raise ValueError("result_record.model_config_fields must be an object")
+    server_type = case_config.get("server_type", "vllm-omni")
+    declared = record.get("declared_fields", {})
+    if not isinstance(declared, Mapping):
+        raise ValueError("result_record.declared_fields must be an object")
+    if declared and server_type not in _SGLANG_RECORD_SERVER_TYPES:
+        raise ValueError("result_record.declared_fields is only for SGLang comparison cases")
     if deploy_path is None:
         if model_config_fields:
             raise ValueError("result_record.model_config_fields requires a deploy-config server argument")
+        if server_type in _SGLANG_RECORD_SERVER_TYPES:
+            fields["framework"] = "sglang"
+        if server_type == "sglang-diffusion" and isinstance(serve_args, Mapping):
+            fields.update(_sglang_diffusion_topology(serve_args))
+        if collision := sorted(set(declared) & set(fields)):
+            raise ValueError(f"result_record.declared_fields cannot overwrite derived fields: {collision}")
+        fields.update(declared)
         return fields
     if "deploy-config" in serve_args and "deploy_config" in serve_args:
         raise ValueError("result_record deployment metadata requires a single deploy-config server argument")
@@ -1307,6 +1350,7 @@ def run_benchmark(
     num_warmups: int = 2,
     benchmark_params_name: str | None = None,
     accuracy_baseline: dict[str, Any] | None = None,
+    experiment_metadata: dict[str, object] | None = None,
     check_duplex_eval_exit_code: bool = True,
     result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
     record_fields: Mapping[str, Any] | None = None,
@@ -1426,6 +1470,8 @@ def run_benchmark(
     result["test_name"] = test_name
     if benchmark_params_name:
         result["name"] = benchmark_params_name
+    if experiment_metadata is not None:
+        result["experiment_metadata"] = experiment_metadata
     if result_transform is not None:
         result = result_transform(result, returncode)
     if record_fields:

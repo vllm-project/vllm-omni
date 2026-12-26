@@ -171,6 +171,45 @@ for that status. Benchmark sweeps evaluate each point once per job.
 
 ## Qwen3-Omni dataset accuracy and performance
 
+Backend comparison workloads can be materialized on CPU from one selected
+CUDA case and uniquely selected benchmark plus an explicit backend adapter. Shared input
+and quality fields follow the source; deployment and incompatible request
+fields remain reviewed backend differences. Generated evidence identifies
+the source, adapter, deployment (including parent YAMLs) and effective configuration. Performance
+baselines belonging to the source backend are not inherited. This explicit
+preparation does not expand ordinary test discovery or weekly job selection.
+
+CUDA comparison workloads that enable evaluation inherit the selected source
+case's judge configuration. The SGLang benchmark runner starts that judge
+alongside the inference server and uses its endpoint for scoring. Ascend
+comparisons use a CPU-only benchmark client and still need an Ascend judge
+runtime for scored workloads.
+
+CUDA generated candidates require explicit selection in a manual comparison
+refresh. The uploader resolves and validates the shared source before building
+an image and derives accelerator resources from that resolved case. The model
+job freezes the same commit's inputs, checks the planned configuration, and
+passes the frozen `resolved.json` to DFX. Its artifacts include nested source
+and deployment snapshots alongside the measured results. Candidate execution
+does not qualify a scene for weekly scheduling or cross-backend comparison.
+
+The opt-in Ascend comparison smoke
+uses the same Seed-TTS manifest parser without loading the vLLM runtime. It
+records its single-request overrides and executed Ascend deployment separately
+from the shared CUDA workload. A smoke WAV establishes response validity;
+formal quality, streaming metrics and cross-backend matching require their own
+acceptance evidence. Its dedicated pipeline never uploads ordinary NPU tests.
+
+The five formal NPU adapters are steps in `test-sglang-omni.yml`. The
+`vllm-omni` comparison uploader includes them when
+`BACKEND_COMPARISON_PLATFORM=npu`. Each step resolves `--adapter` and runs on
+Ascend A3. The same file's CUDA steps are the issue 192 H100 rows that have a
+matching source and remain scheduled: Qwen3-Omni Seed-TTS C64, Qwen3-TTS
+Base C64, and Qwen-Image-2.1-Turbo. HunyuanImage AR+DiT and DiT SP4 adapters
+stay in the tree and are not scheduled. The scheduled steps also resolve
+`--adapter`. Machine blocks come
+from `mirror_hardwares`.
+
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
 accuracy flag selects scoring independently of concurrency. Accuracy scenarios
 share their measured inference requests with performance collection and use the
@@ -179,7 +218,10 @@ prefixes with explicit sample counts. The shared DFX parameter fixture prepares
 pinned sources through the existing dataset modules. JSON declares evaluator
 environment, input packing, score thresholds and deployment metadata. The
 ordinary runner and result writer check complete requests, audio, scoring and
-metric samples, and persist diagnostics before asserting. Smoke subsets are identified
+metric samples, and persist diagnostics before asserting. Async-prefix Seed-TTS
+requests `audio_icl`. `mean_audio_icl_ms` is the mean interval, in milliseconds,
+between successive non-empty audio chunks received for successful requests, and
+`num_audio_icl_samples` counts those intervals. Smoke subsets are identified
 separately from full-dataset accuracy and regular performance subsets.
 Numerical performance floors require
 hardware-specific calibration; collect mode still checks measurement validity.

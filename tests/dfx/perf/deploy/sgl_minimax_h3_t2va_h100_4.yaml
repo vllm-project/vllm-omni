@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H100 MiniMax-H3 video row, mapped onto SGLang Diffusion v1.0.0.
+# fl2va weights, DiT TP2, Ulysses SP2 on 4 GPUs, performance-mode speed,
+# torch.compile off. Cache-DiT stays off: v1.0.0 enables it only when
+# --cache-dit-config is set, and this file does not set it.
+# The client request stays T2VA (task t2va), not a first-frame fl2va request.
+# The comparison adapter adds the SGLang target object; this file only launches
+# the server. The measured 4x910B1 serve flags are in
+# sgl_minimax_h3_t2va_npu_4.yaml and are scheduled on A3 with the SGLang
+# Diffusion image. This H100 file stays TP2 / SP2.
+model_path: MiniMaxAI/MiniMax-H3
+serve_args:
+  backend: sglang
+  model-variant: fl2va
+  num-gpus: 4
+  tp-size: 2
+  sp-degree: 2
+  ulysses-degree: 2
+  ring-degree: 1
+  performance-mode: speed
+  enable-torch-compile: false
+  trust-remote-code: true

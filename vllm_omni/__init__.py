@@ -39,7 +39,13 @@ except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
     # Allow importing vllm_omni without vllm (e.g., documentation builds)
     pass
 
-from .config import OmniModelConfig
+try:
+    from .config import OmniModelConfig
+except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
+    if exc.name != "vllm":
+        raise
+    # The comparison benchmark client imports dataset helpers without vLLM.
+    OmniModelConfig = None  # type: ignore
 
 # Apply the process-wide default at vllm_omni import; later backend policies
 # take precedence.

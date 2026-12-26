@@ -30,6 +30,7 @@ from vllm_omni.benchmarks.realtime_video.client import (
     save_video,
 )
 from vllm_omni.benchmarks.realtime_video.metrics import performance_metrics
+from vllm_omni.benchmarks.realtime_video.sglang_client import run_sglang_session, sglang_realtime_video_url
 from vllm_omni.benchmarks.realtime_video.workload import (
     DEFAULT_FLOW_SHIFT,
     DEFAULT_FPS,
@@ -63,6 +64,9 @@ class RealtimeVideoOptions:
     workload_file: str | None = None
     camera_pattern: str = "forward"
     insecure: bool = False
+    # Wire protocol of the server under test. The workload and metrics stay shared.
+    protocol: str = "vllm-omni"
+    sglang_init_extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -85,6 +89,18 @@ class RealtimeVideoRequestOutput(RequestFuncOutput):
     video_ttfc: float | None = None
     video_fps: float | None = None
     video_steady_intervals: list[float] = field(default_factory=list)
+
+
+REALTIME_VIDEO_PROTOCOLS = ("vllm-omni", "sglang")
+
+
+def endpoint_url(api_url: str, protocol: str) -> str:
+    """WS endpoint of the server under test for one of :data:`REALTIME_VIDEO_PROTOCOLS`."""
+    if protocol == "sglang":
+        return sglang_realtime_video_url(api_url)
+    if protocol != "vllm-omni":
+        raise ValueError(f"Unknown realtime-video protocol {protocol!r}")
+    return realtime_video_url(api_url)
 
 
 def build_serve_args(argv: list[str], *, workload: Workload | None = None) -> argparse.Namespace:
@@ -155,6 +171,8 @@ def get_realtime_video_samples(args: argparse.Namespace) -> list[SampleRequest]:
         workload_file=args.dataset_path,
         camera_pattern=args.realtime_video_camera_pattern,
         insecure=args.insecure,
+        protocol=args.realtime_video_protocol,
+        sglang_init_extra=dict(args.realtime_video_sglang_init or {}),
     )
     return [
         RealtimeVideoSampleRequest(
@@ -207,22 +225,36 @@ async def async_request_realtime_video(
     def retain_partial(result: SessionResult, error: BaseException | None) -> None:
         output.session_result = result
 
-    url = realtime_video_url(request_func_input.api_url)
+    url = endpoint_url(request_func_input.api_url, options.protocol)
     measured = getattr(request_func_input, "measured", True)
     try:
-        output.session_result = await run_session(
-            url,
-            request_func_input.model,
-            sample.workload,
-            first_chunk_timeout=options.first_chunk_timeout,
-            chunk_timeout=options.chunk_timeout,
-            ping_interval=options.ping_interval,
-            collect_media=measured and options.save_video is not None,
-            print_chunks=options.print_chunks and measured,
-            on_failure=retain_partial,
-            extra_headers=request_func_input.extra_headers,
-            insecure=options.insecure,
-        )
+        if options.protocol == "sglang":
+            output.session_result = await run_sglang_session(
+                url,
+                request_func_input.model,
+                sample.workload,
+                first_chunk_timeout=options.first_chunk_timeout,
+                chunk_timeout=options.chunk_timeout,
+                init_extra=options.sglang_init_extra,
+                print_chunks=options.print_chunks and measured,
+                on_failure=retain_partial,
+                extra_headers=request_func_input.extra_headers,
+                insecure=options.insecure,
+            )
+        else:
+            output.session_result = await run_session(
+                url,
+                request_func_input.model,
+                sample.workload,
+                first_chunk_timeout=options.first_chunk_timeout,
+                chunk_timeout=options.chunk_timeout,
+                ping_interval=options.ping_interval,
+                collect_media=measured and options.save_video is not None,
+                print_chunks=options.print_chunks and measured,
+                on_failure=retain_partial,
+                extra_headers=request_func_input.extra_headers,
+                insecure=options.insecure,
+            )
         output.success = True
     except Exception as error:
         # A failed request remains a failed central result, with its partial raw
@@ -339,7 +371,7 @@ def finalize_realtime_video(
     document = {
         "benchmark": "lingbot_world_realtime",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "endpoint": realtime_video_url(endpoint),
+        "endpoint": endpoint_url(endpoint, options.protocol),
         "model": model,
         "git_revision": git_revision(),
         "hostname": platform.node(),
@@ -356,6 +388,8 @@ def finalize_realtime_video(
             "playback_buffer_chunks": options.playback_buffer_chunks,
             "workload_file": options.workload_file,
             "insecure": options.insecure,
+            "protocol": options.protocol,
+            "sglang_init_extra": options.sglang_init_extra,
         },
         "warmups": warmup_payloads,
         "sessions": session_payloads,

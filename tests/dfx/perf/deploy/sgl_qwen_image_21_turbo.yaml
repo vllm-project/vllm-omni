@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H100 row for Qwen-Image-2.1-Turbo: one card, default weights,
+# resident DiT, FlashAttention, eager, torch.compile off, Cache-DiT off.
+# The Turbo checkpoint owns the 8-step schedule; this file does not set
+# num-inference-steps. NPU is not mapped: issue 192 leaves the SGLang column
+# empty, and the public Ascend recipe is vLLM, not SGLang Diffusion.
+model_path: Qwen/Qwen-Image-2.1-Turbo
+serve_args:
+  backend: sglang
+  num-gpus: 1
+  performance-mode: speed
+  attention-backend: fa
+  enable-torch-compile: false
