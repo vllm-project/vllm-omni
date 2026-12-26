@@ -48,6 +48,7 @@ from runtime_shard import (  # noqa: E402
     _file_shard_command,
     _inject_plugin,
     apply_automatic_shard,
+    discover_test_files,
     fallback_file_bins,
     fallback_shard_count,
     pack_files,
@@ -980,6 +981,161 @@ def test_cpu():
     (tests / "test_match_b.py").unlink()
     single = plan()
     assert "parallelism" not in single
+
+
+@pytest.mark.parametrize("ignore_option", ["--ignore", "--ignore-glob"], ids=["path", "glob"])
+@pytest.mark.parametrize("with_timings", [False, True], ids=["fallback", "weighted"])
+def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: bool, ignore_option: str) -> None:
+    label = "Diffusion · Model Test"
+    kept = "tests/test_kept.py"
+    ignored_file = "tests/test_ignored.py"
+    ignored_dir = "tests/ignored"
+    nested = f"{ignored_dir}/test_nested.py"
+    for name in (kept, ignored_file, nested):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "import pytest\npytestmark = [pytest.mark.core_model, pytest.mark.cuda]\ndef test_example(): pass\n",
+            encoding="utf-8",
+        )
+
+    file_pattern = "tests/test_ignor*.py" if ignore_option == "--ignore-glob" else ignored_file
+    dir_pattern = "tests/ignor[ea]d" if ignore_option == "--ignore-glob" else ignored_dir
+    command = f"pytest tests {ignore_option}={shlex.quote(file_pattern)} {ignore_option} {shlex.quote(dir_pattern)}"
+    command += " -m 'core_model and cuda'"
+    assert discover_test_files(command, tmp_path) == [kept]
+
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: {kept: 1, ignored_file: 40, nested: 40}} if with_timings else None,
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert not (tmp_path / "timings" / "file-shards").exists()
+
+
+def test_ignore_glob_matches_the_path_relative_to_the_invocation_directory(tmp_path: Path) -> None:
+    nested = "tests/sub/test_model_slow.py"
+    path = tmp_path / nested
+    path.parent.mkdir(parents=True)
+    path.write_text("def test_example(): pass\n", encoding="utf-8")
+
+    assert discover_test_files("pytest tests --ignore-glob='*_slow.py'", tmp_path) == []
+    assert discover_test_files("pytest tests --ignore-glob=test_model_slow.py", tmp_path) == [nested]
+
+
+def test_discover_test_files_preserves_explicit_ignore_glob_targets(tmp_path: Path) -> None:
+    test_dir = tmp_path / "tests" / "ignored"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_kept.py").write_text("def test_example(): pass\n", encoding="utf-8")
+
+    command = "pytest tests/ignored/test_kept.py --ignore-glob='tests/*'"
+
+    assert discover_test_files(command, tmp_path) == ["tests/ignored/test_kept.py"]
+
+
+@pytest.mark.parametrize("targets", ["tests tests/sub/test_a.py", "tests/sub tests", "tests tests/sub/test_a*.py"])
+@pytest.mark.parametrize("exclude", ["--ignore=tests/sub", "--ignore-glob='tests/s?b'", "-o norecursedirs=tests/sub"])
+def test_ignore_applies_to_targets_covered_by_a_parent(tmp_path: Path, targets: str, exclude: str) -> None:
+    child = "tests/sub/test_a.py"
+    sibling = "tests/sub/test_sibling.py"
+    kept = "tests/test_b.py"
+    (tmp_path / "tests/sub").mkdir(parents=True)
+    for name in (child, sibling, kept):
+        (tmp_path / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    command = f"pytest {targets} {exclude}"
+    assert discover_test_files(command, tmp_path) == [kept]
+    assert discover_test_files(f"{command} --keep-duplicates", tmp_path) == [child, sibling, kept]
+    assert discover_test_files(f"{command} --keepduplicates --ignore={sibling}", tmp_path) == [child, kept]
+
+
+@pytest.mark.parametrize("option", ["--confcutdir tests", "--rootdir ."])
+def test_directory_option_value_is_not_a_collection_target(tmp_path: Path, option: str) -> None:
+    (tmp_path / "tests").mkdir()
+    for name in ("test_a.py", "test_b.py", "test_c.py"):
+        (tmp_path / "tests" / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    command = f"pytest {option} tests/test_a.py tests/test_b.py --ignore=tests/test_a.py"
+    assert discover_test_files(command, tmp_path) == ["tests/test_a.py", "tests/test_b.py"]
+
+
+def test_shell_glob_targets_include_visible_directories(tmp_path: Path) -> None:
+    for directory in ("sub", ".hidden"):
+        path = tmp_path / "tests" / directory / "test_a.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("def test_example(): pass\n", encoding="utf-8")
+
+    assert discover_test_files("pytest tests/*", tmp_path) == ["tests/sub/test_a.py"]
+    assert discover_test_files('pytest "tests"/*', tmp_path) == ["tests/sub/test_a.py"]
+
+
+def test_hidden_directory_requires_an_explicit_target(tmp_path: Path) -> None:
+    hidden = "suite/.hidden/test_a.py"
+    (tmp_path / "suite/.hidden").mkdir(parents=True)
+    (tmp_path / hidden).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    assert discover_test_files("pytest suite", tmp_path) == []
+    assert discover_test_files("pytest sui*", tmp_path) == []
+    assert discover_test_files("pytest suite/.hidden", tmp_path) == [hidden]
+    assert discover_test_files("pytest suite suite/.hidden --keep-duplicates", tmp_path) == [hidden]
+    assert discover_test_files("pytest -o norecursedirs= suite", tmp_path) == [hidden]
+    assert discover_test_files("pytest --override-ini=norecursedirs=.hidden suite", tmp_path) == []
+
+
+@pytest.mark.parametrize("option", ["--ignore", "--ignore-glob"])
+def test_shell_expands_unquoted_exclusion_values_before_pytest(tmp_path: Path, option: str) -> None:
+    child = "tests/sub/test_a.py"
+    sibling = "tests/sub/test_sibling.py"
+    kept = "tests/test_b.py"
+    (tmp_path / "tests/sub").mkdir(parents=True)
+    for name in (child, sibling, kept):
+        (tmp_path / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    args = f"{option} tests/sub/test_*.py tests"
+    assert discover_test_files(f"pytest {args}", tmp_path) == [sibling, kept]
+    assert discover_test_files(f'pytest {option} "tests/sub"/test_*.py tests', tmp_path) == [sibling, kept]
+    assert _inject_plugin(f"pytest {args}") == f"pytest -p {PLUGIN_MODULE} {args}"
+    quoted = f"{option} 'tests/sub/test_*.py' tests"
+    expected = [kept] if option == "--ignore-glob" else [child, sibling, kept]
+    assert discover_test_files(f"pytest {quoted}", tmp_path) == expected
+    assert _inject_plugin(f"pytest {quoted}") == f"pytest -p {PLUGIN_MODULE} {quoted}"
+
+
+@pytest.mark.parametrize("prefix", ["", "timeout\t60\t"], ids=["pytest", "timeout"])
+def test_single_job_preserves_explicit_shell_glob_targets(tmp_path: Path, prefix: str) -> None:
+    label = "Diffusion shell glob"
+    test_dir = tmp_path / "tests"
+    test_dir.mkdir()
+    files = ["tests/test_ignored.py", "tests/test_kept.py"]
+    for name in files:
+        (tmp_path / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    args = "tests/test_*.py --ignore=tests/test_ignored.py --ignore-glob='tests/test_ignor*.py'"
+    command = f"{prefix}pytest {args}"
+    assert discover_test_files(command, tmp_path) == files
+
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: dict.fromkeys(files, 1)},
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert f"{prefix}pytest -p {PLUGIN_MODULE} {args}" in step["commands"]
 
 
 def test_marker_match_follows_each_item(tmp_path: Path) -> None:
