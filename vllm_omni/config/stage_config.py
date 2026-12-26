@@ -474,6 +474,7 @@ class StagePipelineConfig:
     final_output_type: str | None = None
     owns_tokenizer: bool = False
     requires_multimodal_data: bool = False
+    supports_transcription: bool = False
     hf_config_name: str | None = None
     engine_output_type: str | None = None
     model_arch: str | None = None
