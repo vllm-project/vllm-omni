@@ -33,7 +33,6 @@ NUM_INFERENCE_STEPS = 5
 SEED = 42
 MIN_PSNR_DB = 28.0
 MIN_SSIM = 0.95
-# Pipeline components the server loads; the repo's unused transformer_ode is left out.
 PREFETCH_PATTERNS = [
     "model_index.json",
     "tokenizer/*",
@@ -118,9 +117,6 @@ def test_helios_streaming_output_matches_non_streaming(
     tmp_path: Path,
     record_property,
 ):
-    # A cold Hub download inside the first server start consumes most of the
-    # 900s init timeout (#12692), so fill the HF cache under the same Hub id
-    # before starting it. Local prefixes, local paths and offline mode are left alone.
     if not get_model_prefix() and not Path(model).exists() and not hf_constants.HF_HUB_OFFLINE:
         hf_api().snapshot_download(repo_id=model, allow_patterns=PREFETCH_PATTERNS)
 
