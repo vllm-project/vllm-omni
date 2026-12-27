@@ -150,7 +150,7 @@ class CUDAGraphDecoderWrapper:
         return self._xvec_previous_frames_by_target if mode == "xvec" else self._icl_previous_frames_by_target
 
     def _cached_conv_frames(self, previous_frames: int) -> int:
-        return min(previous_frames, self.prefix_length - 2)
+        return self.prefix_length - 2 if previous_frames >= self.prefix_length else previous_frames
 
     def _record_graph_hit(self, phase: str, batch_size: int, request_count: int) -> None:
         if (
@@ -713,7 +713,7 @@ class CUDAGraphDecoderWrapper:
         suffix_quantized = caches["suffix_quantized"]
         suffix_conv = caches["suffix_conv"]
         quantized_capacity = self.prefix_length
-        conv_capacity = self.prefix_length - 2
+        conv_capacity = self.prefix_length - 1
         quantized_buffers = [
             suffix_quantized.new_zeros((*suffix_quantized.shape[:-1], quantized_capacity)) for _ in range(2)
         ]
@@ -1206,6 +1206,11 @@ class CUDAGraphDecoderWrapper:
             raise ValueError("caches are required when async_chunk=True")
         if not self.async_chunk and caches is not None:
             raise ValueError("caches must be None when async_chunk=False")
+        if self.async_chunk and caches is not None and not caches.get("_is_dummy_run", False):
+            output = self._batched_request_decode([codes], [caches])[0]
+            if output.is_cuda and not torch.cuda.is_current_stream_capturing():
+                torch.cuda.current_stream(output.device).synchronize()
+            return output
 
         wavs = []
         start_index = 0

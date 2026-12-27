@@ -3,19 +3,23 @@
 
 import copy
 from collections import Counter
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
 from transformers.cache_utils import DynamicCache
 
+from tests.model_executor.models.qwen3_tts.test_qwen3_tts_code2wav import _make_model
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import (
     Qwen3TTSCode2Wav,
     _SegmentRhoTracker,
 )
 from vllm_omni.model_executor.models.qwen3_tts.segmented_graph_wrapper import CUDAGraphDecoderWrapper
+from vllm_omni.model_executor.models.qwen3_tts.streaming_code2wav import StreamingCode2Wav
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2DecoderConfig,
 )
@@ -1236,10 +1240,12 @@ def test_stateless_replay_pads_to_bucket_and_trims_output(monkeypatch):
     )
 
 
-def test_stateful_eager_partial_final_chunk_is_right_trimmed():
+def test_stateful_eager_partial_final_chunk_is_right_trimmed(mocker):
     torch.manual_seed(10)
     with torch.no_grad():
         batched_decoder, per_request_decoder, batched_caches, per_request_caches = _initialize_stateful_batch("xvec")
+        batched_caches[1]["_is_terminal"] = True
+        batch = mocker.spy(batched_decoder, "_decode_suffix_eager_batch")
         codes = torch.randint(
             0,
             batched_decoder.config.codebook_size,
@@ -1257,6 +1263,219 @@ def test_stateful_eager_partial_final_chunk_is_right_trimmed():
 
     full_samples = lengths[0] * batched_decoder.total_upsample
     partial_samples = lengths[1] * batched_decoder.total_upsample
+    assert [call.args[4] for call in batch.call_args_list] == [[25, 12]]
     assert [output.shape[-1] for output in batched] == [full_samples, partial_samples]
     torch.testing.assert_close(batched[0], per_request[0][0], atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(batched[1], per_request[1][0], atol=1e-5, rtol=1e-4)
+
+
+def _make_seeded_small_decoder(steady=8, ramp=()):
+    torch.manual_seed(16)
+    decoder = _make_small_decoder()
+    decoder._incremental_chunk_frames, decoder._incremental_chunk_ramp = steady, ramp
+    for name, param in decoder.named_parameters():
+        if param.ndim >= 2:
+            param.normal_(0, 1.0 if name.endswith("embedding_sum") else 0.14)
+    return decoder
+
+
+def _assert_pcm(decoder, output, codes, width, prefix=0):
+    window = torch.cat((codes[..., :prefix], codes[..., prefix:][..., -72 - width :]), -1)
+    reference = decoder._forward_exact(window)[0, :, -width * decoder.total_upsample :]
+    assert reference.size(-1) == width * decoder.total_upsample and reference.abs().max() > 1e-2
+    torch.testing.assert_close(output, reference, atol=1e-5, rtol=1e-4)
+
+
+_RAMP = [4, 4, 8, 16, 25]
+_LONG = [25, 25, 25, 301, 25]
+_BOUNDARY_RAMPS = [[4, 66, 1, 8, 8], [4, 67, 8, 8], [6, 16, 16, 16, 16, 1, 1], [7, 16, 16, 16, 16], [6, 16, 16, 16, 16]]
+
+
+@pytest.mark.parametrize("prefix,wrapped", [(0, False), (16, False), (0, True)])
+@pytest.mark.parametrize(
+    "steady,ramp,widths,targets",
+    [
+        (8, _RAMP, _RAMP + [8] * 5 + [3], [8, 16, 32, 57, 65, 73, 80, 80, 80, 80]),
+        (25, [4, 8, 16, 32], [4, 8, 16, 32, 25, 15], [12, 28, 60, 85, 97]),
+        (8, _RAMP, [4, 4, 8, 12], [8, 16, 32]),
+        (8, [20, 30, 30, 40], [20, 30, 30, 40, 8], [50, None, None, 80]),
+        (8, [60, 16, 4, 8], [60, 16, 4, 8], [76, None, 80]),
+        (8, [4, 100], [4, 100, 8, 8], [104, 80, 80]),
+        (25, _LONG, _LONG, [50, 75, None, 97]),
+        *((s, [], [1, s, s], [1 + s, 1 + 2 * s]) for s in (8, 25)),
+        (8, [4, 4, 8, 16, 39, 8, 8], [4, 4, 8, 16, 39, 8, 8], [8, 16, 32, 71, 79, 80]),
+        *((8, [4, n, 8, 8], [4, n, 8, 8], [4 + n, 12 + n, 80]) for n in (66, 67, 68)),
+        *((8, [n, 16, 8], [n, 16, 8], [None, 80]) for n in (72, 301)),
+    ],
+)
+@torch.no_grad()
+def test_chunk_ramp_exceeding_steady(mocker, prefix, wrapped, steady, ramp, widths, targets):
+    decoder = _make_seeded_small_decoder(steady, ramp)
+    batch = mocker.spy(decoder, "_decode_suffix_eager_batch")
+    fallback = mocker.spy(decoder, "decode_suffix")
+    cache = {"prefix_frames": prefix}
+    if wrapped:
+        mocker.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)
+        decoder._cudagraph_enabled = True
+        decoder._cudagraph_wrapper = CUDAGraphDecoderWrapper(decoder, codec_chunk_frames=steady, codec_chunk_ramp=ramp)
+        targets = [None] * len(targets)
+
+    def decode(packet):
+        if wrapped:
+            return decoder.chunked_decode(packet, cache)[0]
+        return decoder.batched_chunked_decode(packet, [packet.size(-1)], caches=[cache])[0]
+
+    codes = torch.randint(32, (1, 2, prefix + sum(widths)))
+    for width, end, target in zip(widths, accumulate(widths), [None, *targets], strict=True):
+        packet = codes[..., prefix + end - width if end > width else 0 : prefix + end]
+        cache["_is_terminal"] = end == sum(widths)
+        _assert_pcm(decoder, decode(packet), codes[..., : prefix + end], width, prefix)
+        frames = min(end - width, 72) + width
+        if not target or frames == target:
+            assert cache["suffix_frames"] == frames
+            assert cache["suffix_conv"].size(1) == (70 if end >= 72 else end)
+            expected = decoder.quantizer.decode(codes[..., prefix + max(0, end - 72) : prefix + end])
+            torch.testing.assert_close(cache["suffix_quantized"], expected)
+    steps = list(zip(targets, widths[1:], strict=True))
+    assert [(c.args[1], c.args[4]) for c in batch.call_args_list] == [(t, [n]) for t, n in steps if t]
+    assert [c.args[0].size(-1) for c in fallback.call_args_list] == [n for t, n in steps if not t]
+    if not wrapped or ramp != _LONG:
+        cache = {"prefix_frames": prefix}
+        decode(codes[..., : prefix + widths[0]])
+    bound = max([steady, *ramp])
+    bad = 305 if ramp == _LONG else 301 if steady == 25 and not ramp else bound + 1
+    with pytest.raises(ValueError, match=rf"expected 1\.\.{bound} new frames, got new_frames={bad}"):
+        decode(torch.zeros(1, 2, bad, dtype=torch.long))
+
+
+@torch.no_grad()
+def test_stateless_overlap():
+    decoder = _make_seeded_small_decoder()
+    codes = torch.randint(32, (1, 2, 35))
+    wrapper = CUDAGraphDecoderWrapper(decoder, async_chunk=False, enabled=False)
+    for decode in (decoder.chunked_decode, wrapper.chunked_decode_with_cudagraph):
+        wav = decode(codes, chunk_size=20, left_context_size=5)
+        _assert_pcm(decoder, wav[0, :, : 20 * decoder.total_upsample], codes[..., :20], 20)
+        _assert_pcm(decoder, wav[0, :, 20 * decoder.total_upsample :], codes[..., 15:35], 15)
+
+
+def test_max_incremental_chunk_frames():
+    bound = Qwen3TTSTokenizerV2Decoder._max_incremental_chunk_frames
+    assert bound(_decoder_stub()) == 25
+    assert bound(_decoder_stub(_incremental_chunk_frames=8)) == 8
+    for steady, ramp, expected in [(8, None, 8), (8, (), 8), (8, (4, 8, 32), 32), (25, (4, 8), 25)]:
+        assert bound(_decoder_stub(_incremental_chunk_frames=steady, _incremental_chunk_ramp=ramp)) == expected
+
+
+@pytest.mark.parametrize("mode,prefix,rolling", [("xvec", 0, 73), ("xvec", 0, 76), ("icl", 48, 73)])
+def test_wrapper_suffix_routes(mocker, mode, prefix, rolling):
+    wrapper = CUDAGraphDecoderWrapper(_make_small_decoder(), codec_chunk_frames=8, codec_chunk_ramp=_RAMP)
+    batch = mocker.patch.object(wrapper, "_decode_suffix_batch", side_effect=lambda m, t, rows, *args: [t] * len(rows))
+    fallback = mocker.patch.object(wrapper, "_decode_request_fallback", return_value=-1)
+    kv = Mock(get_seq_length=lambda: 72 if prefix else 0)
+    base = dict(prefix_frames=prefix, decoder_prefix_frames=kv.get_seq_length(), past_key_values=kv)
+    caches = []
+    for i, n in enumerate([16, 16, 16, rolling, rolling, rolling]):
+        q = torch.zeros(1, 2, min(n, 72))
+        caches.append(dict(base, suffix_frames=n, suffix_quantized=q, _is_terminal=i in (1, 5)))
+    codes = [torch.zeros(1, 2, n) for n in [16, 12, 12, 16, 4, 4]]
+    assert wrapper._batched_request_decode(codes, caches) == [32, 32, -1, -1, -1, 80]
+    assert [(c.args[0], c.args[1], c.args[4]) for c in batch.call_args_list] == [(mode, 32, [16, 12]), (mode, 80, [4])]
+    assert [c.args[0].size(-1) for c in fallback.call_args_list] == [12, 16, 4]
+
+
+@pytest.mark.parametrize("prefix,steps", [(0, [(2, 2), (4, 4), (7, 9), (8, 8)]), (301, [(4, 4), (8, 8), (8, 8)])])
+@torch.no_grad()
+def test_live_cache_advances(prefix, steps):
+    decoder = _make_seeded_small_decoder(8, [4, 8, 8]) if prefix else _make_seeded_small_decoder(25, [2, 4, 8, 25])
+    caches = [{"prefix_frames": prefix} for _ in range(2)]
+    rows = [torch.empty(1, 2, 0, dtype=torch.long) for _ in caches]
+    for step, widths in enumerate(steps):
+        lengths = [n if step else prefix + n for n in widths]
+        codes = torch.randint(32, (2, 2, max(lengths)))
+        outputs = decoder.batched_chunked_decode(codes, lengths, caches=caches, max_batch_size=4)
+        for i, n in enumerate(widths):
+            rows[i] = torch.cat((rows[i], codes[i : i + 1, :, : lengths[i]]), -1)
+            assert caches[i]["suffix_frames"] == rows[i].size(-1) - prefix
+            _assert_pcm(decoder, outputs[i], rows[i], n, prefix)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@torch.no_grad()
+def test_code2wav_segment_reuse(mocker, streaming):
+    decoder = _make_seeded_small_decoder(8, [4, 4, 8])
+    model = _make_model(async_chunk=True)
+    model.decoder, model._total_upsample = decoder, decoder.total_upsample
+    batch = mocker.spy(decoder, "batched_chunked_decode")
+    if streaming:
+        codec = model._streaming_codec = StreamingCode2Wav.__new__(StreamingCode2Wav)
+        codec.decode_modes, codec.max_batch_size, codec.decoder = ("icl", "xvec"), 4, None
+        codec.free_slots, codec.request_states, codec.fallback_ids = [], {}, set()
+    for flag, widths in [("is_segment_finished", [4, 3]), ("finished", [4, 3]), ("finished", [4]), ("finished", [19])]:
+        codes = torch.randint(32, (1, 2, sum(widths)))
+        for n, end in zip(widths, accumulate(widths), strict=True):
+            flat = codes[..., end - n : end].reshape(-1)
+            terminal = end == sum(widths)
+            meta = {"request_id": flag, flag: terminal, "first_audio": len(widths) == 1}
+            inputs = dict(input_ids=flat, seq_token_counts=[flat.numel()], request_ids=["sched"])
+            out = model(**inputs, model_intermediate_buffer=[{"meta": meta}]).multimodal_outputs
+            assert batch.call_args.kwargs["caches"][0]["_is_terminal"] is terminal
+            assert bool(model._decoder_state_cache) != terminal
+            assert not streaming or bool(codec.fallback_ids) != terminal
+            _assert_pcm(decoder, out["model_outputs"][0][None], codes[..., :end], n - (len(widths) == 1))
+
+
+def _cpu_suffix_graph(wrapper, mode, target, batch):
+    previous = wrapper._transitions_for_mode(mode)[target]
+    make_cache = wrapper._make_dummy_icl_cache if mode == "icl" else wrapper._make_dummy_xvec_cache
+    cache = make_cache(batch, torch.device("cpu"), torch.float32)
+    codes = torch.empty(batch, 2, target - previous, dtype=torch.long)
+    q = torch.empty(batch, 16, previous)
+    conv = torch.empty(batch, wrapper._cached_conv_frames(previous), 16)
+    mask = torch.empty(batch, target + (72 if mode == "icl" else 0), dtype=torch.bool)
+    inputs = dict(codes=codes, quantized=q, conv=conv, mask=mask)
+
+    def replay():
+        state["output"] = wrapper._run_combined_suffix(mode, codes, q, conv, cache, target, mask)
+
+    state = dict(graph=Mock(replay=replay), input=inputs, cache=cache)
+    wrapper.combined_states[mode, batch, target] = state
+
+
+@pytest.mark.parametrize("mode,prefix", [("xvec", 0), ("icl", 72)])
+@pytest.mark.parametrize("ramp", _BOUNDARY_RAMPS + [[71, 8], [2, 4, 8], [4, 4, 8], _RAMP])
+@torch.no_grad()
+def test_concurrent_suffix_replay(monkeypatch, mode, prefix, ramp):
+    mixed_step, short = {66: (3, 3), 67: (1, 37)}.get(ramp[1], (len(ramp), 4))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    decoder = _make_seeded_small_decoder(8, ramp)
+    wrapper = CUDAGraphDecoderWrapper(decoder, codec_chunk_frames=8, codec_chunk_ramp=ramp, capture_batch_sizes=[1, 2])
+    wrapper._stats_enabled = True
+    assert [wrapper._cached_conv_frames(n) for n in (4, 70, 71, 72, 79)] == [4, 70, 71, 70, 70]
+    if ramp == [4, 67, 8, 8]:
+        assert wrapper._transitions_for_mode(mode) == {71: 4, 79: 71, 80: 72}
+    caches = [{"prefix_frames": prefix} for _ in range(2)]
+    codes = torch.randint(32, (2, 2, 200))
+    offset = ramp[0]
+    decoder.batched_chunked_decode(codes, [prefix + offset] * 2, caches=caches)
+    for step, width in enumerate(ramp[1:] + [8, 8], 1):
+        target = min(offset, 72) + width
+        _cpu_suffix_graph(wrapper, mode, target, len(caches))
+        start = offset + prefix
+        lengths = [short, width] if step == mixed_step else [width] * len(caches)
+        caches[0]["_is_terminal"] = step == mixed_step
+        outputs = wrapper.batched_chunked_decode_with_cudagraph(codes[..., start : start + width], lengths, caches)
+        for i, n in enumerate(lengths):
+            _assert_pcm(decoder, outputs[i], codes[i : i + 1, :, : start + n], n, prefix)
+        if step == mixed_step:
+            assert caches.pop(0)["suffix_frames"] == offset
+            codes = codes[1:]
+        offset += width
+        cache = caches[-1]
+        assert cache["suffix_frames"] == target
+        assert cache["suffix_conv"].size(1) == (70 if offset >= 72 else offset)
+        assert cache["_suffix_conv_buffers"][0].shape == (1, 71, 16)
+        assert cache["suffix_quantized"].shape == (1, 16, min(offset, 72))
+    assert sum(wrapper._stats_replays.values()) == len(ramp) + 1 and len(caches) == 1
+    assert wrapper._stats_hit_requests == len(ramp) + 1 + mixed_step
+    assert wrapper._stats_fallback_requests == 0

@@ -635,6 +635,7 @@ class Qwen3TTSCode2Wav(nn.Module):
                     self._decoder_state_cache[state_req_id] = state
                 state.setdefault("skip_first_audio", first_audio_flags[i])
                 state.setdefault("prefix_frames", 0)
+                state["_is_terminal"] = finished_flags[i] or segment_finished_flags[i]
                 if state_req_id.startswith(_DUMMY_REQUEST_ID):
                     state["_is_dummy_run"] = True
                 if ref_ctx_frames > 0:
