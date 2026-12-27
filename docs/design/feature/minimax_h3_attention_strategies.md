@@ -37,6 +37,17 @@ quality override or use `quality="lossless"`. Requests selecting Cache-DiT are
 rejected before changing its runtime hooks. Existing non-strategy behavior is
 preserved.
 
+## Ascend dense transport
+
+For the legacy MiniMax-H3 attention executor on Ascend, the
+[three INT8 settings](../../user_guide/diffusion/attention_backends.md#minimax-h3-int8-dense-attention-on-ascend)
+control the QKV projection and the dense QK and PV products. Resolve the actual
+dense or sparse plan before choosing the Ulysses payload. The INT8 route
+requires sequence-sharded input rows with all heads present. The strategy
+executor, input exchange with local heads, reference reuse and partitioned
+QKV use their existing communication contracts. All participating ranks
+must agree on the payload before the first quantized exchange.
+
 ## Validation
 
 ```bash
