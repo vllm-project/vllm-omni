@@ -37,7 +37,7 @@ VLIVE_TEST_TEXTEDIT=1 python -m pytest --confcutdir=tests/apps/vlive -o addopts=
 
 With the numbered-request bridge ([#13125](https://github.com/vllm-project/vllm-omni/pull/13125))
 on the Python path, install aiohttp 3 and set `VLIVE_WEB_ROOT` to a trusted
-[Web preview](https://github.com/lisawocado/vllm-omni/tree/b0bbd7e13eb1876116bb8cebf12f2bee48e18778/apps/vlive/web).
+[Web preview](https://github.com/lisawocado/vllm-omni/tree/74bd2d3cebbb8f408bbad4e2a3b0b85f5dcb5d73/apps/vlive/web).
 For separate checkouts set `PYTHONPATH=.:/path/to/bridge-checkout`. Start the local server with
 
 ```sh
@@ -55,6 +55,10 @@ or later). A cached image never acquires a new timestamp.
 To run the browser test install Playwright for
 Node and Chromium, export `VLIVE_WEB_ROOT`, and repeat the pytest command.
 The test drives the real JobScreen directly without a model or microphone.
+It requires a desktop source and checks that interruption advances the task
+revision. Leave VLIVE_TEST_MEDIA unset for this Web checkout. Set it to 1
+only for the experimental desktop Web branch (868695781) to exercise recorded
+PCM interruption and video frame boundaries instead.
 
 ## Local edit trials
 

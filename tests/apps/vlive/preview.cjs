@@ -22,21 +22,26 @@ async function run() {
     const page = await browser.newPage();
     await page.goto(url);
     await page.selectOption('#task', 'job');
-    const wave = readFileSync('tests/assets/minicpmo_4_5/response_required_16k.wav');
-    assert.equal(wave.readUInt32LE(24), 16000);
-    const audio = wave.subarray(wave.indexOf('data') + 8, wave.indexOf('data') + 8 + 4 * 32000);
-    const integrated = await page.locator('#task option[value="video"]').count();
-    if (integrated) await page.selectOption('#task', 'video');
+    // Only the experimental desktop Web branch implements PCM and video.
+    let audio = null;
+    if (process.env.VLIVE_TEST_MEDIA === '1') {
+      const wave = readFileSync('tests/assets/minicpmo_4_5/response_required_16k.wav');
+      assert.equal(wave.readUInt32LE(24), 16000);
+      const start = wave.indexOf('data') + 8;
+      audio = wave.subarray(start, start + 4 * 32000).toString('base64');
+      await page.selectOption('#task', 'video');
+    }
     const result = await page.evaluate(async (encoded) => {
-      const { JobScreen } = await import('./tasks/job/task.mjs');
+      const { JobScreen, job } = await import('./tasks/job/task.mjs');
       const screen = new JobScreen();
       await screen.attach();
       const field = screen.controls[0];
-      if (screen.planSource) {
-        const { job } = await import('./tasks/job/task.mjs');
+      let testedVideo = false;
+      if (encoded !== null) {
+        if (!screen.planSource) throw Error('missing media plan source');
         const agent = new job.loop.Agent({ screen, task: job });
         const old = screen.planSource;
-        agent.interrupt();
+        await agent.interrupt();
         await screen.look();
         if (screen.planSource.binding.task_revision !== old.binding.task_revision + 1) throw Error('missing interruption');
         const { VideoUnits } = await import('./tasks/job/video.mjs');
@@ -60,15 +65,58 @@ async function run() {
         if (screen.planSource.binding.task_revision !== revision + 1) throw Error('local interruption did not reach Mac');
         agent.stop();
         if (String(boundaries) !== '32,63,94,125') throw Error('incorrect frame boundaries: ' + boundaries);
+        testedVideo = true;
+      } else {
+        const revision = screen.source?.taskRevision;
+        if (!Number.isInteger(revision)) throw Error('missing desktop source revision');
+        await screen.interrupt();
+        await screen.look();
+        if (screen.source?.taskRevision !== revision + 1) throw Error('missing desktop interruption');
+        // Correct an active turn while the first planner response is pending.
+        const started = Promise.withResolvers();
+        const corrected = Promise.withResolvers();
+        let replacing = false;
+        const initial = Promise.withResolvers();
+        const answer = Promise.withResolvers();
+        const agent = new job.loop.Agent({
+          screen, task: { ...job, fixes: { ...job.fixes, talk: false } },
+          recorded: () => [], send() {}, note() {}, end() {},
+          ask: () => {
+            if (replacing) {
+              corrected.resolve();
+              return answer.promise;
+            }
+            started.resolve();
+            return initial.promise;
+          },
+        });
+        try {
+          const first = agent.typed('Type Rome into Document.');
+          await Promise.race([started.promise, first.then(() => { throw Error('planner never started'); })]);
+          const pending = screen.source.taskRevision;
+          replacing = true;
+          const correction = agent.typed('No, type Paris instead.');
+          initial.resolve('');
+          await Promise.race([corrected.promise, correction.then(() => { throw Error('correction never started'); })]);
+          if (screen.source?.taskRevision !== pending + 1) throw Error('missing agent interruption');
+          agent.stop();
+          answer.resolve('');
+          await Promise.all([first, correction]);
+        } finally {
+          initial.resolve('');
+          answer.resolve('');
+          agent.stop();
+        }
       }
-      const reply = await screen.take({ do: 'type', on: field.n, text: 'Rome' }, screen.planSource);
+      const source = testedVideo ? screen.planSource : screen.source;
+      const reply = await screen.take({ do: 'type', on: field.n, text: 'Rome' }, source);
       await screen.look();
       const seen = screen.shown().startsWith('data:image/');
       await globalThis.tabCall('close');
-      return { seen, field: field.name, result: reply.result };
-    }, audio.toString('base64'));
-    assert.deepEqual(result, { seen: true, field: 'Document', result: 'nothing was done: read-only session' });
-    console.log({ ...result, testedVideo: Boolean(integrated) });
+      return { testedVideo, seen, field: field.name, result: reply.result };
+    }, audio);
+    assert.deepEqual(result, { testedVideo: audio !== null, seen: true, field: 'Document', result: 'nothing was done: read-only session' });
+    console.log(result);
   } finally {
     clearTimeout(timeout);
     server.kill();
