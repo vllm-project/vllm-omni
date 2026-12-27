@@ -192,12 +192,12 @@ class Yue2SchedulerBase(OmniARScheduler):
         OmniARScheduler.__init__(self, *args, **kwargs)
 
     @staticmethod
-    def _settle_control_output(request, tokens: list[int], *, append: bool) -> None:
+    def _settle_control_output(request, tokens: list[int], *, is_stale: bool, append: bool) -> None:
         # These rows bypass the generic stop handler but still fulfill the
         # async scheduler's output reservation for this step.
         if append:
             request.append_output_token_ids(tokens)
-        if request.num_output_placeholders:
+        if not is_stale and request.num_output_placeholders:
             request.num_output_placeholders -= len(tokens)
             assert request.num_output_placeholders >= 0
 
@@ -214,19 +214,21 @@ class Yue2SchedulerBase(OmniARScheduler):
 
     def _update_request_with_output(self, request, new_token_ids, is_stale=False):
         args = request.sampling_params.extra_args or {}
-        if not is_stale and args.get(AUTO_ABC):
+        # Recompute invalidates KV and output reservations, but in-flight
+        # tokens still advance the phase. Dropped outputs are filtered upstream.
+        if args.get(AUTO_ABC):
             bridge = getattr(request, "yue2_abc_bridge", None)
             if bridge is not None:
                 if new_token_ids != [bridge]:
                     raise RuntimeError(f"YuE2 ABC bridge must emit {bridge}")
-                self._settle_control_output(request, new_token_ids, append=True)
+                self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=True)
                 if bridge == ABC_END:
                     request.yue2_abc_bridge = MUSIC_START
                 else:
                     request.yue2_abc_bridge = None
                     request.sampling_params.extra_args = request.yue2_semantic_phase_args
                 return [], False
-            self._settle_control_output(request, new_token_ids, append=True)
+            self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=True)
             tokens = list(request.output_token_ids)
             if ABC_END in tokens or len(tokens) >= request.max_tokens:
                 hit_end = bool(tokens and tokens[-1] == ABC_END)
@@ -251,7 +253,7 @@ class Yue2SchedulerBase(OmniARScheduler):
                     request.yue2_next_prefix = prefix
             # ABC tokens are an internal phase; no client-visible completion.
             return [], False
-        if not is_stale and new_token_ids == [MUSIC_END] and args.get("yue2_skip_synthesis", False):
+        if new_token_ids == [MUSIC_END] and args.get("yue2_skip_synthesis", False):
             if (parent_id := args.get("yue2_cfg_parent")) is not None:
                 parent = self.requests.get(parent_id)
                 if (
@@ -260,34 +262,35 @@ class Yue2SchedulerBase(OmniARScheduler):
                 ):
                     # Both branches must consume EOS on the parent's synthesis handoff step.
                     self._settle_control_output(
-                        request, new_token_ids, append=request.output_token_ids[-1:] != [MUSIC_END]
+                        request, new_token_ids, is_stale=is_stale, append=request.output_token_ids[-1:] != [MUSIC_END]
                     )
                     return [], False
             return super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
         phase = getattr(request, "yue2_acoustic_phase", None)
-        if phase in _DETACHED_ACOUSTIC and not is_stale:
+        if phase in _DETACHED_ACOUSTIC:
             assert new_token_ids == [MUSIC_END]
             # Keep the end token for the final audio output, not this AR handoff.
-            self._settle_control_output(request, new_token_ids, append=False)
+            self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=False)
             return [], False
-        if not is_stale and new_token_ids == [MUSIC_END]:
+        if new_token_ids == [MUSIC_END]:
             if uses_scheduler_acoustic(args) and request.num_tokens == len(args["yue2_prefix_ids"]):
-                self._settle_control_output(request, new_token_ids, append=True)
+                self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=True)
                 request.status = RequestStatus.FINISHED_ERROR
                 request.stop_reason = "YuE2 generated an empty semantic sequence"
                 return [], True
             if phase is not None:
-                self._settle_control_output(request, new_token_ids, append=False)
+                self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=False)
                 return [], False
             # The sampled EOS still needs its own forward to write its KV.
             # Keep the request running for the tail instead of applying the
             # generic scheduler's EOS stop and immediately releasing its pages.
-            self._settle_control_output(request, new_token_ids, append=True)
+            self._settle_control_output(request, new_token_ids, is_stale=is_stale, append=True)
             request.yue2_acoustic_phase = AcousticPhase.TAIL_PENDING
             request.yue2_semantic_truncated = getattr(request, "yue2_force_music_end", False)
             request.yue2_force_music_end = False
             if (
-                uses_scheduler_acoustic(args)
+                not is_stale
+                and uses_scheduler_acoustic(args)
                 and request.num_computed_tokens >= request.num_tokens
                 and request.num_in_flight_tokens > 0
             ):
@@ -296,8 +299,7 @@ class Yue2SchedulerBase(OmniARScheduler):
         prefix = len(args.get("yue2_prefix_ids", ()))
         budget = args.get("yue2_max_audio_frames")
         if (
-            not is_stale
-            and prefix
+            prefix
             and budget is not None
             and args.get("yue2_phase", "semantic") == "semantic"
             and args.get("yue2_cfg_scale", 1) == 1

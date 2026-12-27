@@ -58,27 +58,45 @@ class Yue2LifecycleWorkerExtension:
 
         self.yue2_full_graph_patch = patch.object(manager, "run_fullgraph", count_full_replays)
         self.yue2_full_graph_patch.start()
-        self.yue2_cancel_id = None
+        self.yue2_cancel_job = None
         previous: dict[str, int] = {}
-        prepare = model.prepare_runner_inputs
-        sample = model.sample
+        histories: dict[str, list[int]] = {}
+        postprocess = self.model_runner.postprocess_sampled
         queue = model._synthesis
         velocity = BatchedCachedNAR.velocity
-        cancel_request = queue.cancel_request
 
-        def sample_tokens(logits, sampling_metadata, **kwargs):
-            phases = {model._states[rid].constants.phase for rid, _, _ in model._step_rows if rid in model._states}
+        def check_history(idx_mapping, sampled_tokens, num_sampled, *args, **kwargs):
+            # This probe runs non-speculative requests. Observe the
+            # final tokens after forced rows have been applied, including EOS.
+            rows = model._step_rows
+            states = self.model_runner.req_states
+            slots = idx_mapping.tolist()
+            counts = num_sampled.tolist()
+            tokens = sampled_tokens[:, 0].tolist()
+            postprocess(idx_mapping, sampled_tokens, num_sampled, *args, **kwargs)
+            phases = set()
+            for (rid, computed, span), slot, count, token in zip(rows, slots, counts, tokens, strict=True):
+                assert states.req_id_to_index[rid] == slot
+                state = model._states[rid]
+                phases.add(state.constants.phase)
+                # Keep the oracle by request ID across preemption and slot reuse.
+                # Replayed prompt/output chunks must not append a second draw.
+                if rid not in histories:
+                    histories[rid] = list(state.prefix_ids)
+                expected = histories[rid]
+                assert computed + span <= len(expected), (rid, computed, span, len(expected))
+                assert count == int(computed + span == len(expected)), (rid, computed, span, count)
+                if count:
+                    expected.append(token)
+                length = int(states.total_len.gpu[slot])
+                assert length == len(expected), (rid, length, len(expected))
+                assert states.all_token_ids.gpu[slot, :length].tolist() == expected, rid
+                if computed < previous.get(rid, 0):
+                    self.yue2_probe["preemptions"] += 1
+                previous[rid] = computed
+                self.yue2_probe["checked_rows"] += 1
             if len(phases) == 2:
                 self.yue2_probe["mixed_steps"] += 1
-            self.yue2_probe["checked_rows"] += len(model._step_rows)
-            return sample(logits, sampling_metadata, **kwargs)
-
-        def prepare_inputs(**kwargs):
-            for rid, computed in zip(kwargs["req_ids"], kwargs["num_computed_tokens"], strict=True):
-                if int(computed) < previous.get(rid, 0):
-                    self.yue2_probe["preemptions"] += 1
-                previous[rid] = int(computed)
-            return prepare(**kwargs)
 
         def observe_velocity(engine, *args, **kwargs):
             result = velocity(engine, *args, **kwargs)
@@ -87,34 +105,40 @@ class Yue2LifecycleWorkerExtension:
             job = queue.active
             if job is not None and "cancel-synthesis" in job.request_id:
                 assert len(queue.members) == 1
-                self.yue2_cancel_id = job.request_id
+                self.yue2_cancel_job = job
                 # Stop advance() at its next yield. pump() still handles
                 # cancellation and records the real completion event.
                 job.MAX_INFLIGHT = 0
                 self.yue2_probe["synthesis_started"] = True
             return result
 
-        def cancel(request_id):
-            result = cancel_request(request_id)
-            if request_id == self.yue2_cancel_id:
-                self.yue2_probe["cancelled"] = True
-            return result
-
-        model.prepare_runner_inputs = prepare_inputs
-        model.sample = sample_tokens
+        self.model_runner.postprocess_sampled = check_history
         self.yue2_velocity_patch = patch.object(BatchedCachedNAR, "velocity", observe_velocity)
         self.yue2_velocity_patch.start()
-        queue.cancel_request = cancel
         return True
 
     def get_yue2_probe(self):
         result = dict(self.yue2_probe)
-        request_id = self.yue2_cancel_id
-        if request_id is not None:
+        job = self.yue2_cancel_job
+        if job is not None:
+            request_id = job.request_id
+            result["cancelled"] = job.cancelled
+            if job._released:
+                # Undo the probe's pause so it cannot hide work after release.
+                job.MAX_INFLIGHT = type(job).MAX_INFLIGHT
+                submitted = job.submitted_work
+                job.advance()
+                assert job.submitted_work == submitted
             model = self.model_runner.get_model()
             queue = model._synthesis
-            result["released"] = request_id not in queue.nar_tail and all(
-                state.request_id != request_id for state in queue.members
+            result["released"] = (
+                job._released
+                and job.work is None
+                and not job.keep
+                and job.stream is None
+                and queue.active is not job
+                and request_id not in queue.nar_tail
+                and all(state.request_id != request_id for state in queue.members)
             )
             result["removed"] = (
                 result["released"]
