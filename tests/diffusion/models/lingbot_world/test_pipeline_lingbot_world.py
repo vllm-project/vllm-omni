@@ -38,7 +38,6 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.utils import StepRequestState
-from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -2672,6 +2671,7 @@ def test_recorded_replay_far_from_origin_matches_the_whole_path_embedding_exactl
     geometry must equal the whole interpolated path's FP32 embedding exactly,
     offline and streaming alike."""
     from vllm_omni.diffusion.models.lingbot_world import camera as camera_module
+    from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
 
     module = _load_pipeline_module()
     monkeypatch.setattr(module, "interpolate_camera_trajectory", camera_module.interpolate_camera_trajectory)
