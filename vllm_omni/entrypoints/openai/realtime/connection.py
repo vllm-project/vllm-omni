@@ -1247,6 +1247,18 @@ class OpenAIFullDuplexConnection:
         except VLLMValidationError as exc:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
+        except ValueError as exc:
+            # The truncation probe renders the same history the final
+            # _build_full_prompt below renders, so a legacy item that
+            # cannot be rendered (e.g. an undecodable image that entered
+            # the session before item validation) surfaces here first.
+            await self._send_error(
+                f"The conversation contains an item that cannot be rendered: {exc}. "
+                "Delete the offending item with conversation.item.delete and retry.",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
         if preflight_items is None:
             await self._send_error(
                 "The response input exceeds the model's input token limit",
@@ -1262,6 +1274,16 @@ class OpenAIFullDuplexConnection:
                 preflight_items = await self._truncate_prompt_items(response)
             except VLLMValidationError as exc:
                 await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
+                return
+            except ValueError as exc:
+                # Same legacy-item path as above: the probe renders the
+                # history before the final _build_full_prompt call.
+                await self._send_error(
+                    f"The conversation contains an item that cannot be rendered: {exc}. "
+                    "Delete the offending item with conversation.item.delete and retry.",
+                    "invalid_request_error",
+                    event_id=event.event_id,
+                )
                 return
             if preflight_items is None:
                 await self._send_error(

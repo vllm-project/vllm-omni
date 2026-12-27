@@ -2115,3 +2115,39 @@ async def test_item_create_rejects_unsupported_image_scheme() -> None:
     errors = [event for event in events if event["type"] == "error"]
     assert errors and errors[0]["error"]["type"] == "invalid_request_error"
     assert connection.session.items == []
+
+
+@pytest.mark.asyncio
+async def test_response_create_reports_legacy_unrenderable_item(monkeypatch) -> None:
+    """#13006 follow-up: a legacy item that cannot be rendered surfaces through
+    the truncation probe, which runs before the final _build_full_prompt call,
+    so both call sites must map the failure to invalid_request_error (pointing
+    at the item) instead of letting it escape as a server error."""
+
+    async def fail_render(**kwargs):
+        raise ValueError("could not decode the image")
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    bad_png = "data:image/png;base64," + base64.b64encode(b"not an image").decode("ascii")
+    # A legacy item that predates the item.create validation: it is already in
+    # the session, so only response.create's error handling stands between it
+    # and the render.
+    connection.session.items.append(
+        types.RealtimeConversationItemUserMessage(
+            type="message",
+            role="user",
+            content=[{"type": "input_image", "image_url": bad_png}],
+        )
+    )
+    monkeypatch.setattr(connection, "_build_full_prompt", fail_render)
+
+    await connection._handle_response_create(SimpleNamespace(event_id="evt_resp", response=None))
+
+    events = _websocket_events(websocket)
+    assert [event["type"] for event in events] == ["error"]
+    error = events[0]["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "cannot be rendered" in error["message"]
+    assert error["event_id"] == "evt_resp"
+    assert connection.session.active_response is None
