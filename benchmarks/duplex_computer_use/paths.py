@@ -186,6 +186,7 @@ class DuplexPath:
         whole session has a limit too.
         """
         async with asyncio.timeout(self.world.episode.longest_s + _SESSION_MARGIN_S), self.client:
+            self.world.note("session_started", session_id=self.client.session_id)
             self._background_error = asyncio.get_running_loop().create_future()
             reader = asyncio.create_task(self._read())
             speaker = asyncio.create_task(self._stream(voice))

@@ -545,6 +545,34 @@ def test_a_dropped_session_is_reported_as_a_failed_trial(tmp_path, monkeypatch):
     result = json.loads((tmp_path / "result.json").read_text())
     assert result["summary"]["failed_trials"] == 1
     assert result["config"]["instructions"] == PATHS["minicpmo"].instructions
+    trial = json.loads((tmp_path / "trial-0.json").read_text())
+    assert trial["trace"][0]["session_id"] == "s"
+
+
+def test_failed_handshake_has_no_session_id(tmp_path, monkeypatch):
+    async def refuse(url):
+        raise ConnectionError("handshake failed")
+
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    args = cli._parser().parse_args(
+        [
+            "run",
+            "--path",
+            "native-tools",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--trials",
+            "1",
+            "--warmup",
+            "0",
+        ]
+    )
+    asyncio.run(cli.run_path(args, connect=refuse))
+    trial = json.loads((tmp_path / "trial-0.json").read_text())
+    assert trial["failure"]
+    assert not any(r["kind"] == "session_started" for r in trial["trace"])
 
 
 def test_a_model_without_tools_refuses_the_session_and_fails_the_trial(tmp_path, monkeypatch):
@@ -680,11 +708,35 @@ def test_invalid_concurrency(path, n, tmp_path):
         cli.main(["run", "--path", path, "--model", "mock", "--concurrency", n, "--output-dir", str(tmp_path)])
 
 
-def test_concurrent_native_tools_keep_sessions_separate(tmp_path, monkeypatch):
-    servers = []
+@pytest.mark.parametrize("drop_receipt", [False, True])
+def test_concurrent_native_tools_keep_sessions_separate(tmp_path, monkeypatch, drop_receipt):
+    servers: list[_NativeServer] = []
+    calls = {}
+    units = {}
+    missing = {("session-0", 3_000_000)} if drop_receipt else set()
+
+    class TracedServer(_NativeServer):
+        def __init__(self, session_id):
+            super().__init__(_click_with_tool)
+            self.session_id = session_id
+            self.seq = 0
+
+        def emit(self, type_: str, **fields) -> None:
+            if type_ == "session.created":
+                fields["session"].update(session_id=self.session_id, private_field="handshake-only")
+            elif type_ == "response.output_item.done":
+                item = fields["item"]
+                calls[self.session_id, item["call_id"]] = paths.parse_click_arguments(item["arguments"])
+            elif type_ == "input_audio_buffer.unit_done":
+                self.seq += 1
+                key = (self.session_id, fields["audio_end_us"])
+                units[key] = self.seq
+                if key in missing:
+                    return
+            super().emit(type_, **fields)
 
     async def connect(url):
-        server = _NativeServer(_click_with_tool)
+        server = TracedServer(f"session-{len(servers)}")
         servers.append(server)
         return await server.connect(url)
 
@@ -716,6 +768,30 @@ def test_concurrent_native_tools_keep_sessions_separate(tmp_path, monkeypatch):
         replies = [msg["item"] for msg in server.sent if msg["type"] == "conversation.item.create"]
         assert len(replies) == 7
         assert [r["call_id"] for r in replies] == [f"cr{i}" for i in range(1, 8)]
+
+    clicks = {}
+    received = set()
+    for seed in (0, 1):
+        raw = (tmp_path / f"trial-{seed}.json").read_text()
+        assert "handshake-only" not in raw
+        trial = json.loads(raw)
+        assert trial["seed"] == seed
+        trace = trial["trace"]
+        sessions = [r for r in trace if r["kind"] == "session_started"]
+        assert len(sessions) == 1
+        assert set(sessions[0]) == {"kind", "at_s", "session_id"}
+        sid = sessions[0]["session_id"]
+        for row in trace:
+            if row["kind"] == "click":
+                clicks[sid, row["call_id"]] = (row["x"], row["y"])
+            event = row.get("event", {})
+            if event.get("type") == "input_audio_buffer.unit_done":
+                received.add((sid, event["audio_end_us"]))
+    assert len(clicks) == 14 and clicks == calls
+    assert received == units.keys() - missing
+    joined = {key: seq if key in received else None for key, seq in units.items()}
+    assert [joined["session-0", t * 1_000_000] for t in (2, 3, 4)] == [2, None if drop_receipt else 3, 4]
+    assert [joined["session-1", t * 1_000_000] for t in (2, 3, 4)] == [2, 3, 4]
 
 
 def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():

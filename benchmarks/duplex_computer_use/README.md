@@ -113,7 +113,14 @@ Zero means no qualifying events were recorded. Check `failed_trials` and misses 
 connection can also produce zero calls. Older reports can omit the trace for zero calls or report a misleading
 zero for Qwen. Do not infer a verified count from ordinary hits.
 
-Use the trial seed and `call_id` together. Different sessions may reuse the same call ID.
+After the handshake, each served trial records a `session_started` trace row with the server-assigned
+`session_id` alongside the trial's seed. The handshake payload is not logged. A seed identifies the workload,
+not a connection. Join tool calls within a run by `(session_id, call_id)`, since sessions may reuse call IDs.
+
+For paired 1 FPS, if the server trace records its unit sequence alongside the emitted `audio_end_us`, match
+receipts by `(session_id, audio_end_us)`. Leave missing or ambiguous keys unmatched. Do not zip the logs by
+position. For standalone vision receipts use `request_event_id` within the session instead. A failed handshake
+has no start row, and a missing server ID stays null.
 A published click tool call produces a local `click` row (with layout and outcome), or an
 `unusable_action` row for an unsupported call or unreadable coordinates. Both get the same
 neutral string `ok`. The row gains `result_sent_at_s` only after the client send returns.
