@@ -153,17 +153,62 @@ whitespace `negative_prompt` moved one model from 71.9% to 51.7% on the same dat
 
 ## Categories
 
-| Category | Mode | Checks |
+`category` on each line picks the checks. Two exist:
+
+| Category | Mode | What it checks |
 |---|---|---|
 | `coloring_page` | generate | no colour, no shading, ink amount, no solid fill, enough closed regions, aspect |
 | `photo_edit` | edit | the edit changed something, aspect, and — where the data names a region to keep — that it survived |
 
-Preservation is checked only on a named region. Applied to the whole frame it is inverted: a
-model that redraws to make the edit scores low everywhere, while one that hands back its input
-scores perfectly.
+**If neither fits your workload**, name it anyway and run `--check-dataset`: those lines are
+counted and named, and the rest of your dataset still runs. You will see
 
-**Adding one:** a module under `scorers/` with `score(image, step)` returning an object with
-`.passed` and `.to_dict()`, plus one entry in `SCORERS`. Nothing else names a category.
+```
+[agentic] 36 trajectories, 169 steps ...; skipped 26 no scorer for category 'poster_ad'
+```
 
-Resist a check that is right for most images of a kind but wrong for the rest: a wrong check is
-worse than none, because it rejects correct images silently.
+which tells you how much of your workload this measures and how much it does not. Scoring the
+rest means either a scorer for that category, or the VLM judge in the follow-up — which asks
+whether the image matches the prompt and so needs no category-specific checks.
+
+---
+
+## Extending it
+
+*The rest of this page is for changing the benchmark, not for running it.*
+
+### Adding a category
+
+1. a file under `scorers/` with a function `score(image, step)`
+2. it returns an object with `.passed` (true or false) and `.to_dict()` (the numbers behind it)
+3. one line in `SCORERS` in `bench.py`
+
+Nothing else in the runner mentions a category by name, and the report finds its dimensions
+from `meta`.
+
+### Only check what is true for every image of that kind
+
+Our own export has a `product_photo` category, and most product photos are shot on white — so a
+white-background check sounds right. But one of them asks for
+
+> a woven clothing label sewn onto **cream** heavyweight cotton fabric
+
+Cream is the correct answer there. The check would fail a good image, say nothing about why, and
+show up as the model being worse than it is. A check you leave out costs you a little
+information; a check that is wrong costs you the result.
+
+### Why `photo_edit` only checks part of the frame
+
+Say the request is "put the sofa in a park, leave the sofa alone". You want to check the sofa
+survived. Compare the **whole** image and you get the answer backwards:
+
+| the model | whole-frame comparison | the truth |
+|---|---|---|
+| repaints the background properly | the image changed a lot → low score | did the job |
+| hands your input straight back | nothing changed at all → perfect score | did nothing |
+
+So the check only looks at the region the dataset names with `keep_box`, and says nothing about
+the rest. No region named, no preservation check — a missing check is safer than a backwards one.
+
+This was real: before the fix it scored a model that redraws at 6.8% and one that often returns
+its input at 41.7%, exactly reversing the published ranking.
