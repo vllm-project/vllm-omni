@@ -571,10 +571,19 @@ class LoRAManager:
         A single request (or None) behaves exactly like set_active_adapter().
         Multiple requests are composed into one rank-sum adapter whose deltas
         equal sum(scale_i * B_i @ A_i @ x); see _compose_lora_models().
+
+        Raises:
+            ValueError: The scales are an empty sequence while a request, or a
+                non-empty request sequence, was given.
         """
         if lora_requests is None:
             self.set_active_adapter(None)
             return
+        if lora_requests and isinstance(lora_scales, (list, tuple)) and not lora_scales:
+            raise ValueError(
+                "Received an empty lora_scale list for a LoRA request or non-empty request slots. "
+                "Pass a scalar or one scale per slot."
+            )
         if isinstance(lora_requests, LoRARequest):
             scale = lora_scales[0] if isinstance(lora_scales, (list, tuple)) else lora_scales
             self.set_active_adapter(lora_requests, scale)
