@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""MiniCPM-o 5.5 first-append cache admission with real attention and recurrent block managers."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pybase64
+import pytest
+import torch
+from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec, ManagerConfig
+from vllm.v1.request import RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
+
+from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import CONTEXT
+from vllm_omni.outputs import OmniModelRunnerOutput
+from vllm_omni.request import OmniRequest
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+BLOCK = 16
+STATIC = 4 * BLOCK
+PROMPT = STATIC + BLOCK
+
+
+def _scheduler(*, async_mode=False, enabled=True):
+    block = BLOCK
+    init_none_hash(sha256)
+    cfg = VllmConfig()
+    cfg.model_config = SimpleNamespace(
+        multimodal_config=None,
+        uses_mrope=True,
+        is_encoder_decoder=False,
+        max_model_len=1024,
+        runner_type="generate",
+        is_diffusion=False,
+        supports_multimodal_inputs=False,
+        return_sampling_mask=False,
+        recompute_preemption="fail",
+        model_arch="MiniCPMO55OmniForConditionalGeneration",
+        model_stage="llm",
+        session_mode="duplex",
+        use_v2_model_runner=True,
+        async_chunk=False,
+        supports_native_mrv2_data_plane=True,
+        stage_id=0,
+    )
+    cfg.scheduler_config = SchedulerConfig(
+        max_model_len=1024,
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        is_encoder_decoder=False,
+        async_scheduling=async_mode,
+    )
+    cfg.cache_config = CacheConfig(block_size=block, enable_prefix_caching=enabled)
+    cfg.cache_config.num_gpu_blocks = 64
+    attn = AttentionSpec(block_size=block, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    recurrent = MambaSpec(block_size=block, shapes=((block, 32),), dtypes=(torch.float16,))
+    groups = [
+        KVCacheGroup({"attn": attn}, ManagerConfig(FullAttentionManager, FullAttentionManager.Params()), block),
+        KVCacheGroup(
+            {"gdn": recurrent},
+            ManagerConfig(MambaManager, MambaManager.Params(enable_prefix_caching=enabled)),
+            block,
+        ),
+    ]
+    kv = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        hash_block_size=block,
+        cache_hit_alignment_tokens=block,
+    )
+    cls = OmniARAsyncScheduler if async_mode else OmniARScheduler
+    return cls(cfg, kv, Mock(spec=StructuredOutputManager), block)
+
+
+def _request(name, *, salt="tenant", ref=0, tool=3, epoch=0):
+    before = [1] * 4
+    reference_tokens = 10 if ref is not None else 0
+    after = [2] * (2 * BLOCK - len(before) - reference_tokens) + [tool] + [2] * (2 * BLOCK - 1)
+    runtime = {
+        OPTIONS_KEY: {"slot_protocol": True},
+        CONTEXT: [before, after],
+        "duplex_first_append_context_tokens": STATIC,
+    }
+    if ref is not None:
+        pcm = torch.full((16000,), float(ref), dtype=torch.float32).numpy().tobytes()
+        runtime.update(
+            ref_audio_format="pcm_f32le",
+            ref_audio_sample_rate_hz=16000,
+            ref_audio_data=pybase64.b64encode(pcm).decode("ascii"),
+        )
+    duplex = {
+        "session_id": f"session-{name}",
+        "epoch": epoch,
+        "seq": 1,
+        "data_plane": True,
+        "scheduler_token_budget": PROMPT,
+        "runtime_config": runtime,
+        "payload": {},
+    }
+    return OmniRequest(
+        request_id=name,
+        prompt_token_ids=[0] * PROMPT,
+        sampling_params=SamplingParams(max_tokens=4, temperature=0),
+        pooling_params=None,
+        resumable=True,
+        model_intermediate_buffer={"duplex": duplex},
+        block_hasher=get_request_block_hasher(BLOCK, sha256),
+        cache_salt=salt,
+    )
+
+
+def _prime_every_block(scheduler, **kwargs):
+    source = _request("source", **kwargs)
+    scheduler.max_num_scheduled_tokens = BLOCK
+    scheduler.add_request(source)
+    for _ in range(PROMPT // BLOCK):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"source": BLOCK}
+        result = OmniModelRunnerOutput(
+            req_ids=["source"], sampled_token_ids=[[]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
+        )
+        result.multimodal_outputs = result.inter_stage_outputs = [{}]
+        scheduler.update_from_output(step, result)
+    scheduler.finish_requests(["source"], RequestStatus.FINISHED_ABORTED)
+    scheduler.max_num_scheduled_tokens = 512
+    pool = scheduler.kv_cache_manager.block_pool
+    return [pool.get_cached_block(key, [0, 1]) for key in source.block_hashes[: STATIC // BLOCK]]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    ("evicted", "expected"),
+    [
+        ((), 64),
+        (("last_state",), 48),
+        (("second_state",), 64),
+        (("kv_gap",), 32),
+        (("first_kv",), 0),
+        (("all_states",), 0),
+        (("kv_gap", "second_state"), 16),
+    ],
+)
+def test_only_jointly_cached_rows_are_admitted(async_mode, evicted, expected):
+    scheduler = _scheduler(async_mode=async_mode)
+    pool = scheduler.kv_cache_manager.block_pool
+    cached = _prime_every_block(scheduler)
+    targets = {
+        "last_state": [cached[-1][1]],
+        "kv_gap": [cached[2][0]],
+        "first_kv": [cached[0][0]],
+        "all_states": [pair[1] for pair in cached],
+        "second_state": [cached[1][1]],
+    }
+    pool.evict_blocks({block.block_id for name in evicted for block in targets[name]})
+    scheduler.add_request(_request("target"))
+    step = scheduler.schedule()
+    (data,) = step.scheduled_new_reqs
+    assert data.num_computed_tokens == expected
+    assert list(data.prefill_token_ids) == [0] * PROMPT
+    hit = data.local_duplex_hit
+    if expected:
+        assert hit.matches(data)
+        assert hit.num_tokens == expected
+        assert hit.recurrent_block == cached[expected // BLOCK - 1][1].block_id
+    else:
+        assert hit is None
+
+
+@pytest.mark.parametrize("case", ["apc_off", "no_context", "invalid_audio", "no_read", "later_append", "window"])
+def test_unsupported_inputs_take_the_cold_path(case):
+    scheduler = _scheduler(enabled=case != "apc_off")
+    _prime_every_block(scheduler)
+    req = _request("fresh")
+    env = req.model_intermediate_buffer["duplex"]
+    if case == "no_context":
+        del env["runtime_config"][CONTEXT]
+    elif case == "invalid_audio":
+        env["runtime_config"]["ref_audio_data"] = "AQ=="
+    elif case == "no_read":
+        req.prefix_cache_hit_limit = 0
+    elif case == "later_append":
+        env["seq"] = 2
+    elif case == "window":
+        env["stage0_window"] = {"replay_cut": True}
+    scheduler.add_request(req)
+    (data,) = scheduler.schedule().scheduled_new_reqs
+    assert data.num_computed_tokens == 0
+    assert data.local_duplex_hit is None
+
+
+def test_retry_after_block_recycling_discards_the_first_hit():
+    scheduler = _scheduler()
+    pool = scheduler.kv_cache_manager.block_pool
+    cached = _prime_every_block(scheduler)
+    request = _request("retry")
+    scheduler.add_request(request)
+    assert scheduler._get_local_prefix_cache_hit(request)[1] == STATIC
+    recycled = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert {block.block_id for pair in cached for block in pair} <= {b.block_id for b in recycled}
+    pool.free_blocks(recycled)
+    (data,) = scheduler.schedule().scheduled_new_reqs
+    assert data.num_computed_tokens == 0
+    assert data.local_duplex_hit is None
+
+
+def test_abort_does_not_release_another_sessions_blocks():
+    scheduler = _scheduler()
+    pool = scheduler.kv_cache_manager.block_pool
+    _prime_every_block(scheduler)
+    scheduler.add_request(_request("a"))
+    scheduler.add_request(_request("b"))
+    first, second = scheduler.schedule().scheduled_new_reqs
+    hit = second.local_duplex_hit
+    assert hit.matches(second)
+    assert not hit.matches(first)
+    scheduler.finish_requests([first.req_id], RequestStatus.FINISHED_ABORTED)
+    pinned = {*hit.kv_blocks, hit.recurrent_block}
+    recycled = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert pinned.isdisjoint(b.block_id for b in recycled)
+    pool.free_blocks(recycled)
+    scheduler.finish_requests([second.req_id], RequestStatus.FINISHED_ABORTED)
+    assert all(pool.blocks[i].ref_cnt == 0 for i in pinned)
+
+
+def test_interleaved_sessions_respect_content_and_cache_salt():
+    scheduler = _scheduler()
+    _prime_every_block(scheduler)
+    scheduler.add_request(_request("new-tenant", salt="other"))
+    scheduler.add_request(_request("new-clip", ref=1))
+    scheduler.add_request(_request("new-tool", tool=4))
+    scheduler.add_request(_request("same"))
+    data = scheduler.schedule().scheduled_new_reqs
+    assert {req.req_id: req.num_computed_tokens for req in data} == {
+        "new-tenant": 0,
+        "new-clip": 0,
+        "new-tool": 32,
+        "same": 64,
+    }
+    for item in data:
+        if item.num_computed_tokens:
+            assert item.local_duplex_hit.matches(item)
+            assert item.local_duplex_hit.session_id == "session-" + item.req_id
+        else:
+            assert item.local_duplex_hit is None
+
+
+@pytest.fixture
+def thinker(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
+
+    model = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)
+    helper = SimpleNamespace(sessions={}, image_start_token_id=100, image_end_token_id=101)
+
+    def session_state(helper, sid, duplex):
+        state = SimpleNamespace(
+            session_id=sid,
+            prepared_append_identity=(duplex["epoch"], 1),
+            context_token_ids=[1] * STATIC,
+            prepared_input_token_ids=[1] * PROMPT,
+        )
+        helper.sessions[sid] = state
+        return state
+
+    def prepare(self, ids, embeds, **kwargs):
+        return ids, embeds, {"duplex": {"success": True}}
+
+    monkeypatch.setattr(model, "_duplex_data_plane_helper", lambda: helper)
+    monkeypatch.setattr(model, "_minicpmo45_duplex_session_state", session_state)
+    monkeypatch.setattr(MiniCPMO45OmniForConditionalGeneration, "preprocess", prepare)
+    return model
+
+
+@pytest.mark.parametrize(
+    "change", ["attention", "state", "other-state", "offset", "epoch", "session", "context", "replay", "request"]
+)
+def test_stale_hit_cannot_create_a_session(thinker, change):
+    scheduler = _scheduler()
+    _prime_every_block(scheduler)
+    scheduler.add_request(_request("one"))
+    (item,) = scheduler.schedule().scheduled_new_reqs
+    hit = item.local_duplex_hit
+    assert hit.matches(item)
+    env = item.model_intermediate_buffer["duplex"]
+    if change == "attention":
+        item.block_ids[0][1] = item.block_ids[0][0]
+    elif change == "state":
+        item.block_ids[1][3] = 0
+    elif change == "other-state":
+        item.block_ids[1][3] = item.block_ids[0][0]
+    elif change == "offset":
+        item.num_computed_tokens -= BLOCK
+    elif change == "epoch":
+        env["epoch"] += 1
+    elif change == "session":
+        env["session_id"] = "other"
+    elif change == "context":
+        env["runtime_config"][CONTEXT][0][1] += 1
+    elif change == "replay":
+        item.replay_start = BLOCK
+    else:
+        item.local_duplex_hit = replace(hit, request_id="old")
+    thinker.accept_local_duplex_prefix(item)
+    assert not thinker._duplex_data_plane_helper().sessions
+    assert not thinker._minicpmo45_duplex_request_session_map()
+
+
+@pytest.mark.parametrize("ref", [None, 0])
+def test_reordered_batch_consumes_each_prefix_once(thinker, monkeypatch, ref):
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.staged_writes import StagedWrites
+
+    scheduler = _scheduler()
+    _prime_every_block(scheduler, ref=ref)
+    scheduler.add_request(_request("full", ref=ref))
+    scheduler.add_request(_request("short", ref=ref, tool=4))
+    step = scheduler.schedule()
+    batch = step.scheduled_new_reqs
+    assert [item.num_computed_tokens for item in batch] == [64, 32]
+    sessions = thinker._duplex_data_plane_helper().sessions
+
+    def install(self, output):
+        assert output is step
+        assert not sessions
+
+    monkeypatch.setattr(GPUModelRunner, "add_requests", install)
+    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
+    runner.model = thinker
+    runner._staged_writes = StagedWrites()
+    runner.add_requests(step)
+    assert len(sessions) == 2
+    for item in reversed(batch):
+        offset = item.num_computed_tokens
+        env = item.model_intermediate_buffer["duplex"]
+        state = sessions[env["session_id"]]
+        assert state.restored_prefix.request_id == item.req_id
+        _, _, updates = thinker.preprocess(
+            torch.zeros(BLOCK, dtype=torch.long),
+            req_id=item.req_id,
+            duplex=env,
+            _omni_num_computed_tokens=offset,
+            _omni_prompt_len=PROMPT,
+        )
+        assert state.restored_prefix is None
+        assert state.canvas.start == 0
+        assert torch.equal(updates["canvas_positions"], torch.arange(offset, offset + BLOCK).expand(3, -1))
+        thinker.accept_local_duplex_prefix(item)
+        assert state.restored_prefix is None

@@ -3228,6 +3228,25 @@ samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
 with ten Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
 `token2wav_cfg_rate` to keep the checkpoint's guidance rate.
 
+### Local prefix reuse for tool sessions
+
+Both profiles leave prefix caching disabled. When enabled for Stage 0, a
+fresh MRv2 tool session can reuse full blocks of the initial static context.
+The scheduler hashes the rendered token IDs and reference PCM under the
+request's cache salt. It keeps the original placeholder IDs for execution
+and excludes live observations from the reusable range. Sessions that
+require isolation must use separate cache salts or keep caching disabled.
+
+The local cache manager selects a contiguous attention prefix ending at
+a retained recurrent checkpoint. Eviction can shorten that prefix to an
+earlier checkpoint or zero. The scheduler sends the selected block IDs,
+request, session, epoch and context digest with the new request. The
+Thinker checks the admission once, builds the complete Canvas at the
+original prompt origin and slices it at the scheduled offset. A mismatch
+after admission fails the affected first prefill because the worker cannot
+reschedule skipped rows. Subsequent appends and window restores do not
+use this path.
+
 ## Realtime-Venus delegation speech condition
 
 Realtime-Venus selects the native duplex engine by default through

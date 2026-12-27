@@ -25,6 +25,7 @@ from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing.processor import MultiModalPromptUpdates
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.core.sched.output import DuplexPrefixHit, OmniNewRequestData
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration as StreamingAudio,
@@ -296,6 +297,31 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         if helper is not None:
             helper.clear_weight_caches()
 
+    def accept_local_duplex_prefix(self, data: OmniNewRequestData) -> None:
+        """Bind an admitted local hit to the new session before its first prefill."""
+        from .duplex.prefix import static_context
+
+        hit = data.local_duplex_hit
+        if not isinstance(hit, DuplexPrefixHit) or not hit.matches(data) or not data.resumable:
+            return
+        parsed = static_context(data.model_intermediate_buffer, data.prompt_len)
+        if parsed is None:
+            return
+        if not (
+            parsed.digest == hit.context_digest
+            and hit.num_tokens <= parsed.length
+            and hit.session_id == parsed.session_id
+            and hit.epoch == parsed.epoch
+        ):
+            return
+        helper = self._duplex_data_plane_helper()
+        if hit.session_id in helper.sessions:
+            return
+        duplex = data.model_intermediate_buffer["duplex"]
+        self._minicpmo45_duplex_request_session_map()[data.req_id] = hit.session_id
+        state = self._minicpmo45_duplex_session_state(helper, hit.session_id, duplex)
+        state.restored_prefix = hit
+
     def preprocess(self, input_ids, input_embeds=None, **kwargs):
         duplex = kwargs.get("duplex")
         if not isinstance(duplex, dict) or not duplex.get("data_plane"):
@@ -307,6 +333,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         ids, embeds, updates = super().preprocess(input_ids, input_embeds, **kwargs)
         helper = self._duplex_data_plane_helper()
         state = helper.sessions.get(duplex["session_id"])
+        restored = getattr(state, "restored_prefix", None)
+        if restored is not None:
+            state.restored_prefix = None
         info = updates.get("duplex", {})
         if state is None or (offset < prompt_len and not info.get("success")):
             updates["request_error"] = info.get("reason") or "Duplex prefill failed"
@@ -318,16 +347,30 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 non_spoken_end_token_id=self.slot_decoder.non_spoken_end,
             )
         try:
+            if restored is not None:
+                if not (
+                    isinstance(restored, DuplexPrefixHit)
+                    and restored.request_id == kwargs.get("req_id")
+                    and restored.session_id == state.session_id == duplex["session_id"]
+                    and restored.epoch == duplex.get("epoch")
+                    and state.prepared_append_identity == (restored.epoch, 1)
+                    and getattr(state, "canvas", None) is None
+                    and not duplex.get("stage0_window")
+                    and prompt_len == restored.prompt_len == duplex.get("scheduler_token_budget")
+                    and prompt_len == len(state.prepared_input_token_ids)
+                    and 0 < offset == restored.num_tokens <= len(state.context_token_ids)
+                    and offset + len(ids) <= prompt_len
+                ):
+                    raise ValueError("Invalid restored duplex prefix")
             if offset < prompt_len:
                 identity = state.prepared_append_identity
                 if getattr(state, "canvas_identity", None) != identity:
                     tokens = state.prepared_input_token_ids
                     start = prompt_len - len(tokens)
                     previous = getattr(state, "canvas", None)
-                    if start != offset:
-                        updates["request_error"] = f"Duplex append starts at {start}, scheduled at {offset}"
-                        return ids, embeds, updates
-                    state.canvas = Canvas.build(
+                    if start != offset and restored is None:
+                        raise ValueError(f"Duplex append starts at {start}, scheduled at {offset}")
+                    canvas = Canvas.build(
                         start,
                         previous.delta if start and previous else 0,
                         tokens,
@@ -335,7 +378,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                         helper.image_start_token_id,
                         helper.image_end_token_id,
                     )
+                    updates["canvas_positions"] = canvas.slice(offset, len(ids))
+                    state.canvas = canvas
                     state.canvas_identity = identity
+                    return ids, embeds, updates
             updates["canvas_positions"] = state.canvas.slice(offset, len(ids))
         except ValueError as exc:
             updates["request_error"] = str(exc)

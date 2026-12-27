@@ -389,6 +389,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         with self._staged_writes.deferred() if static_staged_writes else nullcontext():
             super().add_requests(scheduler_output)
 
+        accept_prefix = getattr(self.model, "accept_local_duplex_prefix", None)
+        if callable(accept_prefix):
+            for data in scheduler_output.scheduled_new_reqs:
+                if getattr(data, "local_duplex_hit", None) is not None:
+                    accept_prefix(data)
+
         apply_update = getattr(self.model, "apply_text_input_update", None)
         if callable(apply_update):
             for data in scheduler_output.scheduled_new_reqs:

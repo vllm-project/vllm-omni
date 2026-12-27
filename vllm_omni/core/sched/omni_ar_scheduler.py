@@ -275,6 +275,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._parked_duplex_req_ids: set[str] = set()
+        self._duplex_apc = (
+            getattr(self.vllm_config.model_config, "model_arch", None) == "MiniCPMO55OmniForConditionalGeneration"
+            and self._is_duplex_stage0()
+            and self.cache_config.enable_prefix_caching
+        )
         policy_path = getattr(self.vllm_config.model_config, "scheduler_window_policy", None)
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
@@ -361,7 +366,25 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
 
+    def _get_local_prefix_cache_hit(self, request: Request, max_cache_hit_length: int | None = None):
+        if not getattr(self, "_duplex_apc", False):
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        request._local_duplex_hit = None
+        if request.num_preemptions or not getattr(request, "_local_duplex_layout", None):
+            return super()._get_local_prefix_cache_hit(request, 0)
+        from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix import record_lookup
+
+        result = super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        record_lookup(request, result)
+        if result[1] and request._local_duplex_hit is None:
+            return super()._get_local_prefix_cache_hit(request, 0)
+        return result
+
     def add_request(self, request: Request) -> None:
+        if getattr(self, "_duplex_apc", False) and request.request_id not in self.requests:
+            from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix import prepare_lookup
+
+            prepare_lookup(self, request)
         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
             logger.debug("[Omni] Dropping append for overflowed request %s pending ordered abort", request.request_id)
             return
