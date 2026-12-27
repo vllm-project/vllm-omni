@@ -281,13 +281,17 @@ def test_qwen_select01_large_row_offset(with_residual: bool):
     index = x.new_zeros((1, seq_len), dtype=torch.int64)
     index[:, -1] = 1
     eps = 1e-6
+    zero_row = x.new_zeros((1, hidden_size))
 
     if with_residual:
         out, residual, gate = fused_residual_layernorm_select01(x, x, x, mod_params, index, eps)
+        torch.testing.assert_close(residual[:, 0], zero_row, atol=0, rtol=0)
         torch.testing.assert_close(residual[:, -1], 2 * x[:, -1])
     else:
         out, gate = fused_layernorm_select01(x, mod_params, index, eps)
 
+    torch.testing.assert_close(out[:, 0], zero_row, atol=0, rtol=0)
+    torch.testing.assert_close(gate[:, 0], zero_row, atol=0, rtol=0)
     torch.testing.assert_close(out[:, -1], 2 * x[:, -1] - 1)
     torch.testing.assert_close(gate[:, -1], x.new_full((1, hidden_size), 3))
 
