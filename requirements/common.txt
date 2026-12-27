@@ -35,6 +35,7 @@ prettytable>=3.8.0
 aenum==3.1.16
 pyzmq>=25.0.0
 janus>=1.0.0
+websockets>=15
 msgpack>=1.0.0
 # structs.replace must run SamplingParams.__post_init__ for sampling validation.
 msgspec>=0.21.1

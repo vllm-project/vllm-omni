@@ -109,7 +109,9 @@ async def test_websocket_text_warmup_seeds_before_open_and_closes_normally(monke
     client_class = httpx.AsyncClient
     monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: socket)
     monkeypatch.setattr(
-        httpx, "AsyncClient", lambda: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(200))),
     )
     await warmup._warmup_duplex_realtime(app, _Args(), 1)
     session = socket.sent[0]["session"]
