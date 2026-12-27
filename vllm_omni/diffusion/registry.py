@@ -1023,6 +1023,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
+    "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
+    "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
 }
 
 

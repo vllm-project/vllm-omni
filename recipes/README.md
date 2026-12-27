@@ -84,6 +84,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Google/Magenta-RealTime-3.md`](./Google/Magenta-RealTime-3.md) | Full-duplex 48 kHz stereo music accompaniment | 1x RTX PRO 6000 Blackwell 96GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
+| [`GensPI/Vidu-S3-A800.md`](./GensPI/Vidu-S3-A800.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA A800 80GB PCIe |
 | [`GensPI/Vidu-S3-AMD.md`](./GensPI/Vidu-S3-AMD.md) | Offline Avatar and Editing, Mini INT8 | 1x AMD Instinct MI325X 256 GiB |
 | [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
 | [`GensPI/Vidu-S3-B200.md`](./GensPI/Vidu-S3-B200.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 1x NVIDIA B200 180 GiB (Mini) / 4x NVIDIA B200 (Mini CP4, Pro TP4) |
@@ -174,6 +175,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen-Image-Edit.md`](./Qwen/Qwen-Image-Edit.md) | Text-guided single-image editing | 1x or 2x H200 141GB |
 | [`Qwen/Qwen-Image-Edit-2511-NPU-A3.md`](./Qwen/Qwen-Image-Edit-2511-NPU-A3.md) | Multi-image edit performance on Atlas 800I A3 at 1024x1024 and 2048x2048 with 1/2/3 condition images (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen3-Omni.md`](./Qwen/Qwen3-Omni.md) | Online serving for multimodal chat; offline end-to-end text-to-speech on XPU | 1x A100 80GB / 5x Intel Arc Pro B70 32GB |
+| [`Qwen/Qwen3-Omni-NPU-950DT.md`](./Qwen/Qwen3-Omni-NPU-950DT.md) | Online text chat, speech generation and transcription | 3x Ascend 950DT (A5) 96 GiB |
 | [`Qwen/Qwen3-TTS.md`](./Qwen/Qwen3-TTS.md) | Text-to-speech serving (CustomVoice / VoiceDesign / Base) | 1x H100/A100 80GB / 1x AMD MI300X |
 | [`Qwen/Qwen3-TTS-RTX4070TiSUPER.md`](./Qwen/Qwen3-TTS-RTX4070TiSUPER.md) | Text-to-speech serving on a 16 GB consumer card (0.6B CustomVoice) | 1x RTX 4070 Ti SUPER 16GB |
 | [`Qwen/Qwen3-TTS-Ascend910B3.md`](./Qwen/Qwen3-TTS-Ascend910B3.md) | Text-to-speech serving (1.7B CustomVoice / VoiceDesign / Base), qualified on v0.28.0 | 1x Ascend 910B3 64GB |

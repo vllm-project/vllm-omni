@@ -1140,7 +1140,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
             self._configure_colocated_thinker_graphs(thinker, int(device))
         else:
-            logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
+            logger.info("MiniCPM-o colocated duplex preparation disabled: %s", reason)
 
     @staticmethod
     def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:

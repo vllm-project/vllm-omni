@@ -327,7 +327,13 @@ and `model_type: qwen3` to `Qwen3DSparkModel`. Drafters that read Thinker
 layers use the Thinker MRv2 auxiliary-hidden-state interface.
 CUDA turn sessions support DSpark with greedy text and speech output. Ascend
 MRv2 also supports DSpark for ordinary chat, including chat served by a duplex
-deployment. Native duplex requests keep their own sampler and skip drafts.
+deployment. For native duplex DSpark, use a dedicated endpoint with
+synchronous MRv2 scheduling on the Thinker. The duplex sampler verifies
+deterministic proposals in order and advances its sampling state only for
+committed tokens. When a batch includes action capture, it commits one
+target draw per request so the capture record covers the whole step.
+Mixed ordinary and native duplex batches skip drafts before scheduling
+counters advance.
 Greedy text can differ from decoding without drafts at near-tied tokens.
 
 The default single-card and two-card Ascend YAMLs use synchronous MRv2
@@ -335,13 +341,13 @@ with seven Ngram draft tokens for greedy Thinker requests. The scheduler
 drafts from committed token history and the NPU verifies the drafts. When
 a Thinker decode batch includes non-greedy sampling, MRv2 scheduler Ngram
 skips drafts for that step so sampled requests use the ordinary sampler.
-Native duplex batches use ordinary decoding so the duplex sampler receives
+With Ngram, native duplex batches use ordinary decoding so the duplex sampler receives
 one logit row per request. Ascend profiles use the scheduler `ngram` proposer.
 
 The CUDA profile also enables Thinker Ngram. In a duplex deployment, ordinary
 chat requests retain the stock rejection sampler alongside the duplex sampler;
 verification is required for both CUDA worker drafts and Ascend scheduler
-drafts. On every platform, a batch containing native duplex requests drops
+drafts. With Ngram, a batch containing native duplex requests drops
 its drafts before the scheduler accounts for the scheduled tokens.
 
 The MiniCPM-o 4.5 Ascend profile enables `ngram_single_token_graphs` by

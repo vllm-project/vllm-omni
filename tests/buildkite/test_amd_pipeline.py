@@ -1878,7 +1878,17 @@ def test_minimax_h3_50step_uses_a_separate_nightly_budget() -> None:
     cases = {c["test_name"]: c for c in json.loads(config.read_text(encoding="utf-8"))}
     assert cases[name]["mark"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["mark"]
     assert cases[name]["server_params"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["server_params"]
-    assert cases[name]["benchmark_params"] == cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+
+    def workload(params: list[dict]) -> list[dict]:
+        return [{key: value for key, value in point.items() if key != "baseline"} for point in params]
+
+    cuda_params = cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+    assert workload(cases[name]["benchmark_params"]) == workload(cuda_params)
+    assert "baseline" not in cases[name]["benchmark_params"][0]
+    h100 = cuda_params[0]["baseline"]
+    assert set(h100) == {"H100"}
+    assert set(h100["H100"]) == {"mean_e2el_ms"}
+    assert h100["H100"]["mean_e2el_ms"] > 0
     deps = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
     assert cases[name]["benchmark_params"][0]["dataset_path"] in deps["diffusion_minimax_h3_perf"]
 

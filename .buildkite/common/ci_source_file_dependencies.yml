@@ -984,9 +984,24 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/attention/
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
+    - docker/check_npu_vllm.py
+    - docker/install_npu_vllm.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
+
+  diffusion_ulysses_symmetric_memory_npu:
+    - docker/Dockerfile.npu
+    - docker/Dockerfile.npu.ci
+    - docker/check_npu_vllm.py
+    - docker/install_npu_vllm.sh
+    - requirements/npu.txt
+    - requirements/npu-test.txt
+    - vllm_omni/diffusion/attention/parallel/
+    - vllm_omni/diffusion/distributed/
+    - tests/diffusion/distributed/test_ulysses_symmetric_memory_npu.py
+    - tests/helpers/mark.py
+    - .buildkite/npu/test-npu-ready.yml
 
   ci_rocm:
     - *ci_common
