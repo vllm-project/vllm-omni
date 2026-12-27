@@ -24,7 +24,7 @@ accelerate>=1.13.0,<2
 soundfile>=0.12.1
 # Breeze reference conditioning must use the released codec's soxr resampling.
 soxr>=0.5.0.post1
-cache-dit==1.5.0
+cache-dit==1.5.11
 tqdm>=4.66.0
 torchsde>=0.2.6
 openai-whisper>=20250625

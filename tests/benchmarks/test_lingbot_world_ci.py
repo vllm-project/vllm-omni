@@ -21,6 +21,7 @@ from vllm_omni.benchmarks.realtime_video.metrics import RegressionError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
+STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
 
 
 # AMD coverage lives in test_amd_cpu_timing.py with main's shared CPU runner.
@@ -54,6 +55,7 @@ def test_rocm_profile_reuses_cuda_capture_workload():
         **{key: value for key, value in cuda.items() if key not in recorded},
         "platform": "rocm",
         "hardware": "MI300",
+        "lingbot_profile": "bf16_sp2",
     }
     # ROCm verdicts use ROCm-recorded values, never the CUDA ones.
     source = rocm["precision_baseline"]["source"]
@@ -199,12 +201,14 @@ def test_device_cleanup_cannot_accept_empty_or_invalid_device_populations(tmp_pa
 @pytest.mark.parametrize("timeout", [37, 1200])
 def test_server_initialization_and_stage_deadlines_use_the_explicit_profile_budget(timeout):
     settings = {
-        "deploy_config": "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml",
+        "deploy_config": STEPWISE_DEPLOY,
+        "lingbot_profile": "sm90_sp2",
         "startup_timeout_s": timeout,
     }
     arguments = server_arguments(settings)
     assert dict(zip(arguments[::2], arguments[1::2])) == {
         "--deploy-config": str(ROOT / settings["deploy_config"]),
+        "--stage-overrides": json.dumps({"0": {"lingbot_profile": "sm90_sp2"}}),
         "--init-timeout": str(timeout),
         "--stage-init-timeout": str(timeout),
     }
@@ -325,7 +329,8 @@ def test_invalid_worker_thread_count_fails_before_launch(tmp_path: Path, threads
         server_environment(tmp_path, cpu_threads=threads)
 
 
-def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("platform", ["cuda", "npu", "rocm"])
+def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monkeypatch, platform):
     from tests.e2e.accuracy.lingbot_world import runner
 
     calls = []
@@ -336,9 +341,7 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
         tmp_path / "model",
         tmp_path / "precision.npz",
         {
-            "height": 480,
-            "width": 832,
-            "precision_timeout_s": 600,
+            **runner.load_settings(runner.ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json", tmp_path),
             "cpu_threads_per_worker": 1,
         },
     )
@@ -348,6 +351,31 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
     assert all(options["env"][name] == "1" for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"))
     assert options["env"]["VLLM_OMNI_AR_DIFFUSION_KV_GATHER"] == "0"
     assert options["env"]["AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH"] == "0"
+
+
+@pytest.mark.parametrize("change", [{"width": 640}, {"precision": "float16"}])
+def test_precision_rejects_deployment_mismatch(tmp_path, change):
+    from tests.e2e.accuracy.lingbot_world import runner
+
+    settings = runner.load_settings(runner.ROOT / "tests/e2e/accuracy/lingbot_world/configs/cuda.json", tmp_path)
+    with pytest.raises(runner.RegressionError, match="deployment"):
+        runner._capture(tmp_path / "model", tmp_path / "precision.npz", {**settings, **change})
+
+
+def test_precision_checks_effective_npu_stage_dtype(tmp_path):
+    import yaml
+
+    from tests.e2e.accuracy.lingbot_world import runner
+
+    settings = runner.load_settings(ROOT / "tests/e2e/accuracy/lingbot_world/configs/npu.json", tmp_path)
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+    deploy = resolve_deploy_yaml(ROOT / STEPWISE_DEPLOY)
+    deploy["platforms"]["npu"]["lingbot_profiles"]["a2_sp4"]["stages"][0]["dtype"] = "float16"
+    path = tmp_path / "deployment.yaml"
+    path.write_text(yaml.safe_dump(deploy))
+    with pytest.raises(RegressionError, match="bfloat16 deployment"):
+        runner._capture(tmp_path / "model", tmp_path / "precision.npz", {**settings, "deploy_config": str(path)})
 
 
 def evaluator_repository(root: Path):
@@ -700,12 +728,29 @@ def test_ready_evaluator_rejects_changed_opencv_without_reinstall(tmp_path, monk
     assert all(p.read_bytes() == value for p, value in original.items())
 
 
-@pytest.mark.parametrize("platform,cards", [("cuda", 2), ("npu", 4)])
+@pytest.mark.parametrize(("platform", "cards"), [("cuda", 2), ("npu", 4), ("rocm", 2)])
 def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
-    import yaml
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
     profile = json.loads((ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json").read_text())
-    tests = json.loads((ROOT / "tests/dfx/perf/tests/test_lingbot_world_realtime.json").read_text())
+    directory = ROOT / "tests/dfx/perf/tests"
+    tests = json.loads((directory / "test_lingbot_world_realtime.json").read_text())
+    if platform == "cuda":
+        reference = tests[0]
+        tests = [test for test in tests if test["test_name"].endswith("_usp2_fast_clean_kv")]
+        (fast,) = tests
+        assert fast["test_name"] != reference["test_name"]
+        control = reference["benchmark_params"][0]
+        candidate = fast["benchmark_params"][0]
+        assert control["baseline"]["H100"] != candidate["baseline"]["H100"]
+        assert control["name"] != candidate["name"]
+        assert f"recipe={candidate['name']}" in candidate["metadata"]
+        assert reference["server_params"]["serve_args"]["deploy-config"] == STEPWISE_DEPLOY
+        assert reference["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": "bf16_sp2"}}
+        excluded = {"baseline", "name", "metadata", "result_record"}
+        assert {k: v for k, v in candidate.items() if k not in excluded} == {
+            k: v for k, v in control.items() if k not in excluded
+        }
     entry = next(
         test
         for test in tests
@@ -713,12 +758,28 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
             platform in mark.get("hardware_marks", {}).get("res", {}) for mark in test["mark"] if isinstance(mark, dict)
         )
     )
-    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"]
+    assert f"deploy_config={STEPWISE_DEPLOY}" in entry["benchmark_params"][0]["metadata"]
+    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"] == STEPWISE_DEPLOY
     assert profile["cards"] == profile["dies"] == profile.get("reserved_cards", cards) == cards
-    stage = yaml.safe_load((ROOT / profile["deploy_config"]).read_text())["stages"][0]
-    assert stage["devices"] == ",".join(map(str, range(cards)))
-    assert stage["parallel_config"]["sequence_parallel_size"] == cards
-    assert stage["parallel_config"]["ulysses_degree"] == cards
-    assert stage["parallel_config"]["tensor_parallel_size"] == stage["parallel_config"]["ring_degree"] == 1
-    assert stage["model_config"]["ar_diffusion_height"] == profile["height"] == 480
-    assert stage["model_config"]["ar_diffusion_width"] == profile["width"] == 832
+    args = server_arguments(profile)
+    assert args[args.index("--deploy-config") + 1] == str(ROOT / STEPWISE_DEPLOY)
+    overrides = json.loads(args[args.index("--stage-overrides") + 1])
+    assert (
+        overrides == entry["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": profile["lingbot_profile"]}}
+    )
+    deploy = _apply_platform_overrides(
+        load_deploy_config(ROOT / STEPWISE_DEPLOY),
+        platform=platform,
+        cli_overrides={"stage_0_lingbot_profile": profile["lingbot_profile"]},
+    )
+    (stage,) = deploy.stages
+    (params,) = entry["benchmark_params"]
+    assert deploy.dtype == "bfloat16"
+    assert stage.devices == ",".join(map(str, range(cards)))
+    parallel = stage.engine_extras["parallel_config"]
+    assert parallel["sequence_parallel_size"] == parallel["ulysses_degree"] == cards
+    assert parallel["tensor_parallel_size"] == parallel["ring_degree"] == 1
+    model = stage.engine_extras["model_config"]
+    assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
+    assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
+    assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")

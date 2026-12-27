@@ -23,8 +23,8 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 

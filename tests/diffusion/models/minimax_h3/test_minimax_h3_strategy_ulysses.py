@@ -23,7 +23,11 @@ def _worker(rank, device_type, offload_mode, init_method):
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
     from tests.diffusion.models.cosmos3.test_cosmos3_strategy_ulysses import _cpu_group
-    from tests.diffusion.models.minimax_h3.test_minimax_h3_sparse_ulysses import _configuration, _inputs
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_sparse_ulysses import (
+        _configuration,
+        _initialize_tiny_weights,
+        _inputs,
+    )
     from tests.helpers.attention_strategy import configure_strategy_test
     from vllm_omni.diffusion.attention import layer as layer_mod
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -113,8 +117,7 @@ def _worker(rank, device_type, offload_mode, init_method):
             with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device=device_type))):
                 with set_current_diffusion_config(configs[0]), context(configs[0], 0):
                     reference = h3.MiniMaxH3DiTModel(configs[0]).to(device).eval()
-                for weight in reference.parameters():
-                    weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
+                _initialize_tiny_weights(reference)
                 reference.post_load_weights()
                 with set_current_diffusion_config(configs[1]), context(configs[1], 0):
                     model = h3.MiniMaxH3DiTModel(configs[1]).to(device).eval()

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
@@ -21,6 +22,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -370,9 +372,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             return hidden
 
         if static_replay and is_minicpmo_talker(self.vllm_config):
-            from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
+            if input_batch.num_reqs == 1:
+                from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
-            return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
+                return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
+            options = self.vllm_config.additional_config or {}
+            if HAS_TRITON and 2 <= input_batch.num_reqs <= 8 and options.get("fused_batch_decode") is True:
+                from vllm_omni.platforms.npu.models.minicpmo_talker_fused_batch import run_fused_batch_step
+
+                return run_fused_batch_step(self, batch_desc, model_inputs, input_batch, run_model)
         return self._run_kstep_frames(model_inputs, input_batch, run_model=run_model)
 
     def _run_kstep_frames(self, model_inputs, input_batch, run_model=None):
@@ -407,9 +415,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             self._kstep_ran_last = False
             return None
         if not uniform or len(infos) != len(spans):
-            if not uniform and getattr(self, "_omni_kstep_dummy_profile", False):
-                # Memory profiling distributes its token budget across dummy
-                # requests. Uneven spans still need a full-sized forward.
+            # RC0 warms speculative and single-token rows together. Only
+            # synthetic batches can safely run a plain forward on uneven spans.
+            req_ids = getattr(input_batch, "req_ids", ())
+            warmup = (
+                bool(req_ids)
+                and len(req_ids) == len(spans) == len(infos)
+                and all(is_warmup_request(rid) for rid in req_ids)
+            )
+            if not uniform and (getattr(self, "_omni_kstep_dummy_profile", False) or warmup):
                 self._kstep_ran_last = False
                 return None
             # Plain forward would sample one frame per span and desync codec and scheduler rows.

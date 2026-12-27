@@ -266,13 +266,15 @@ def test_musa_pro_projection_shapes_reference_parity(dtype: torch.dtype) -> None
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("m", [512, 4096])
-def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: int) -> None:
+@pytest.mark.parametrize(
+    ("m", "n", "group_size"), [(512, 512, 64), (1728, 4096, 64), (4096, 512, 64), (512, 4096, 128), (512, 4097, 64)]
+)
+def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: int, n: int, group_size: int) -> None:
     dev = _require_musa()
     torch.manual_seed(4)
     tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
 
-    k, n, group_size = 512, 512, 64
+    k = 512
     x = torch.randn((m, k), device=dev, dtype=dtype)
     w = torch.randint(-64, 64, (n, k), device=dev, dtype=torch.int8)
     s = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3
@@ -286,6 +288,22 @@ def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: in
     out_sw = swiglu_int8_linear(gate_up, w, s)
     ref_sw = _ref_int8_linear(hidden, w, s)
     torch.testing.assert_close(out_sw, ref_sw, rtol=tol[0], atol=tol[1])
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize(("m", "n", "group_size"), [(16, 128, 64), (512, 512, 64), (512, 4096, 128)])
+def test_musa_int8_full_tiles_match_masked_loads(m: int, n: int, group_size: int) -> None:
+    dev = _require_musa()
+    torch.manual_seed(42)
+    k = 512
+    x = torch.randn((m + 1, k), device=dev, dtype=torch.bfloat16)
+    weight = torch.randint(-127, 128, (n, k), device=dev, dtype=torch.int8)
+    scales = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+
+    # One extra row forces masked loads with the same tile and the same first m inputs.
+    full = int8_linear(x[:m], weight, scales)
+    masked = int8_linear(x, weight, scales)
+    torch.testing.assert_close(full, masked[:m], rtol=0, atol=0)
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)

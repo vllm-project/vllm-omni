@@ -180,7 +180,12 @@ class InteractionChunkMetadata:
 def merge_interaction_metadata(
     metas: list[InteractionChunkMetadata],
 ) -> InteractionChunkMetadata:
-    """Merge per-handler metadata while preserving order and de-duplicating ids."""
+    """Merge per-handler metadata while preserving order and de-duplicating ids.
+
+    An event whose parts reach several handlers is completed only when no
+    handler still reports it active without completing it, so a part that
+    finishes early does not complete an event whose other part runs on.
+    """
     started: list[str] = []
     active: list[str] = []
     completed: list[str] = []
@@ -206,6 +211,10 @@ def merge_interaction_metadata(
             if event_id not in seen_coalesced:
                 seen_coalesced.add(event_id)
                 coalesced.append(event_id)
+    running = {
+        event_id for meta in metas for event_id in meta.active_event_ids if event_id not in meta.completed_event_ids
+    }
+    completed = [event_id for event_id in completed if event_id not in running]
     return InteractionChunkMetadata(
         started_event_ids=started,
         active_event_ids=active,

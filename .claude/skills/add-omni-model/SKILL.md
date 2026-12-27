@@ -7,6 +7,10 @@ description: Integrate a new multi-stage autoregressive omni model (thinker/talk
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 ```
 HF reference -> Stage split -> Pipeline + registry -> Stage hand-off -> Deploy YAML
   (Phase 1)      (Phase 2)        (Phase 3)            (Phase 4)        (Phase 5)

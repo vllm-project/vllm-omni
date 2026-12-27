@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import os
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -664,13 +665,28 @@ def _load_ltx_vocoder(
         "revision": revision,
         "prefetch_list": prefetch_list,
     }
-    try:
-        return _load_component(profile.vocoder_cls, model, "vocoder", **component_kwargs)
-    except (TypeError, OSError, ValueError):
-        fallback_cls = profile.vocoder_fallback_cls
-        if fallback_cls is None or fallback_cls is profile.vocoder_cls:
-            raise
-        return _load_component(fallback_cls, model, "vocoder", **component_kwargs)
+    build_ctx: AbstractContextManager[Any] = (
+        nullcontext() if current_omni_platform.supports_signal_window_ops() else torch.device("cpu")
+    )
+    with build_ctx:
+        try:
+            return _load_component(profile.vocoder_cls, model, "vocoder", **component_kwargs)
+        except (TypeError, OSError, ValueError):
+            fallback_cls = profile.vocoder_fallback_cls
+            if fallback_cls is None or fallback_cls is profile.vocoder_cls:
+                raise
+            return _load_component(fallback_cls, model, "vocoder", **component_kwargs)
+
+
+_LTX25_KEYFRAME_TYPE_EMBEDDING_KEY = "decoder.type_emb"
+
+
+def _has_keyframe_type_embedding(decoder: torch.nn.Module, loading_info: dict[str, list[str]]) -> bool:
+    """Whether the loaded checkpoint has the key that the rc4 export lacked."""
+    key = _LTX25_KEYFRAME_TYPE_EMBEDDING_KEY
+    if key in loading_info["unexpected_keys"]:
+        return True
+    return key in decoder.state_dict() and key not in loading_info["missing_keys"]
 
 
 def _load_ltx25_native_diffusion_decoder(
@@ -680,20 +696,54 @@ def _load_ltx25_native_diffusion_decoder(
     dtype: torch.dtype,
     revision: str | None,
 ) -> DistributedLTX2VideoDiffusionDecoderModel:
-    """Load canonical Native weights into the local Diffusers-compatible class."""
+    """Load canonical Native weights into the local Diffusers-compatible class.
+
+    If the Native checkpoint cannot be resolved (e.g. offline with only the
+    Diffusers repo), fall back to the ``diffusion_decoder/`` weights shipped in
+    the model repo. Copies from 2026-10-08 on are bit-identical to the Native
+    weights after conversion; an older rc4 copy logs a second warning.
+    """
     config = DistributedLTX2VideoDiffusionDecoderModel.load_config(
         model,
         subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
         local_files_only=local_files_only,
         revision=revision,
     )
-    checkpoint_path = resolve_ltx_artifact(
-        model,
-        LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
-        LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
-        model_revision=revision,
-        artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
-    )
+    try:
+        checkpoint_path = resolve_ltx_artifact(
+            model,
+            LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
+            model_revision=revision,
+            artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
+        )
+    except FileNotFoundError as exc:
+        logger.warning(
+            "%s Loading the Diffusers-format weights from %s/ in %s instead.",
+            exc,
+            _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            model,
+        )
+        decoder, loading_info = from_pretrained_with_prefetch(
+            DistributedLTX2VideoDiffusionDecoderModel.from_pretrained,
+            model,
+            subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            prefetch_list=(_LTX2_DIFFUSION_DECODER_SUBFOLDER,),
+            local_files_only=local_files_only,
+            revision=revision,
+            torch_dtype=dtype,
+            output_loading_info=True,
+        )
+        if not _has_keyframe_type_embedding(decoder, loading_info):
+            logger.warning(
+                "%s/ in %s has no %s, so it is probably the pre-2026-10-08 rc4 export, whose weights differ "
+                "from the Native checkpoint. Update the LTX-2.5-Diffusers copy or make %s available.",
+                _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+                model,
+                _LTX25_KEYFRAME_TYPE_EMBEDDING_KEY,
+                LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            )
+        return decoder
     decoder = DistributedLTX2VideoDiffusionDecoderModel.from_ltx25_native_checkpoint(
         checkpoint_path,
         config,
