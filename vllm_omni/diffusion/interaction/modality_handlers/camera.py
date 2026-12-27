@@ -306,7 +306,7 @@ class SE3DeltaCameraHandler(InteractionHandler):
         for event in timed:
             if event.deferred_offset_s is not None:
                 event_at = max(last_mapped_at, window_start + event.deferred_offset_s)
-                carried_shift = event_at - event.received_at
+                carried_shift = event_at - event.received_at if event.deferred_fresh_shift_s is not None else None
                 carried_fresh_shift = event.deferred_fresh_shift_s
             elif event.received_at < window_start:
                 if backlog_shift is None:

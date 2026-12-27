@@ -225,6 +225,23 @@ def test_fresh_press_after_pause_does_not_wait_for_the_carried_clock(state, carr
     torch.testing.assert_close(translations(state), torch.tensor(expected, dtype=torch.float64))
 
 
+def test_tap_during_pause_does_not_inherit_the_deferred_backlog_clock(state):
+    handler = SE3DeltaCameraHandler()
+    state.interaction_boundary = InteractionBoundaryContext(boundary_at=20, window_opened_at=10, window_end_at=11)
+    enqueue(handler, state, "backlog-press", 2)
+    enqueue(handler, state, "backlog-release", 3.2, z=0)
+    assert apply(handler, state).started_event_ids == ["backlog-press"]
+    enqueue(handler, state, "tap-press", 11.05)
+    enqueue(handler, state, "tap-release", 11.2, z=0)
+    enqueue(handler, state, "fresh-press", 20.5)
+    enqueue(handler, state, "fresh-release", 20.65, z=0)
+    state.interaction_boundary = InteractionBoundaryContext(boundary_at=21, window_opened_at=20, window_end_at=21)
+    meta = apply(handler, state)
+    assert meta.started_event_ids == ["backlog-release", "tap-press", "tap-release", "fresh-press", "fresh-release"]
+    assert not state.interaction_sessions["camera"].pending_events
+    torch.testing.assert_close(translations(state), torch.tensor([0.2, 0.225, 0.225], dtype=torch.float64))
+
+
 def test_late_target_applies_on_resume_and_supersedes_older_deferred_velocity(state):
     handler = SE3DeltaCameraHandler()
     state.interaction_boundary = InteractionBoundaryContext(boundary_at=10, window_opened_at=0, window_end_at=1)
