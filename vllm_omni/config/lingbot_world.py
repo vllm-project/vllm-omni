@@ -58,10 +58,16 @@ def lingbot_sp_fast_path(model_config: Mapping[str, object], *, default: bool = 
     return value
 
 
-def parallel_profile_conflict(*, worldkv: bool, multi_rank: bool, sp_fast_path: bool, vae_sharding: bool) -> str | None:
-    """Return the first conflict shared by automatic selection and pipeline startup."""
-    if worldkv and multi_rank:
-        return "worldkv currently requires single-rank attention"
+def parallel_profile_conflict(
+    *, worldkv: bool, parallel_sizes: tuple[int, int] | None, sp_fast_path: bool, vae_sharding: bool
+) -> str | None:
+    """Automatic candidates are multi-rank. Only startup knows the exact TP and Ulysses sizes."""
+    if worldkv and parallel_sizes != (1, 1):
+        message = "worldkv currently requires single-rank attention"
+        if parallel_sizes is not None:
+            tensor_parallel_size, ulysses_degree = parallel_sizes
+            message += f", got {tensor_parallel_size=}, {ulysses_degree=}."
+        return message
     if sp_fast_path and not vae_sharding:
         return "LingBot SP fast path requires lingbot_vae_spatial_sharding=True."
     return None
@@ -112,7 +118,7 @@ def rejects_fast_path(
         return True
     if parallel_profile_conflict(
         worldkv=model.get("worldkv") is not None,
-        multi_rank=True,
+        parallel_sizes=None,
         sp_fast_path=platform == "cuda",
         vae_sharding=model.get("lingbot_vae_spatial_sharding", True),
     ):

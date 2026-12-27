@@ -686,8 +686,10 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("worldkv requires eager clean commits without first-block sharing")
         conflict = parallel_profile_conflict(
             worldkv=worldkv_value is not None,
-            multi_rank=getattr(parallel_config, "tensor_parallel_size", 1) != 1
-            or getattr(parallel_config, "ulysses_degree", 1) != 1,
+            parallel_sizes=(
+                getattr(parallel_config, "tensor_parallel_size", 1),
+                getattr(parallel_config, "ulysses_degree", 1),
+            ),
             sp_fast_path=self._sp2_fast_path,
             vae_sharding=vae_sharding,
         )
