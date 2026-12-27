@@ -213,7 +213,7 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         if self._fused_full_enabled:
             adapter = self._get_fused_adapter()
             if adapter is not None:
-                adapter._ensure_view()
+                adapter._ensure_weights()
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         probabilities, indices = self._route(x_heads)

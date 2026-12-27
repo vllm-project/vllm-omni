@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,49 +14,28 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-ADAPTER_PATH = REPO_ROOT / "vllm_omni" / "diffusion" / "models" / "magi2" / "layers" / "npu" / "mindie_fused_mhmoe.py"
+ADAPTER_PATH = (
+    REPO_ROOT
+    / "vllm_omni"
+    / "diffusion"
+    / "models"
+    / "magi2"
+    / "layers"
+    / "npu"
+    / "mindie_fused_mhmoe.py"
+)
 
 
 def _load_adapter_module():
     spec = importlib.util.spec_from_file_location("magi2_mindie_fused_mhmoe_full_under_test", ADAPTER_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
 adapter_mod = _load_adapter_module()
-
-
-class _FakeParallelConfig:
-    def __init__(self, *, world_size=4, head_group=2, rank=0):
-        self.world_size = world_size
-        self.head_group = head_group
-        self.rank = rank
-        self.exchange_group = None
-
-    @property
-    def position_size(self):
-        return self.world_size // self.head_group
-
-    @property
-    def group_id(self):
-        return 0
-
-    @property
-    def position(self):
-        return 0
-
-    def validate_for(self, config):
-        return None
-
-
-class _FakeSpec:
-    def __init__(self, w_fc1, w_fc2, modality_group_sizes=None):
-        assert w_fc1.is_contiguous() and w_fc2.is_contiguous()
-        self.w_fc1 = w_fc1
-        self.w_fc2 = w_fc2
-        self.modality_group_sizes = modality_group_sizes
 
 
 def _make_full_layer():
@@ -124,6 +104,7 @@ def _make_full_layer():
         ),
         local_num_heads=local_heads,
         local_flatten_num_experts=local_heads * experts,
+        ep_group=SimpleNamespace(world_size=8, rank=0),
         layer_id=0,
         full_layer=folder,
     )
@@ -131,22 +112,27 @@ def _make_full_layer():
 
 
 def _patch_entry(monkeypatch):
-    captured = {}
+    captured = {"prepare": [], "forward": []}
 
-    def fake_entry(hidden_states, **kwargs):
-        captured["call"] = kwargs
+    def fake_prepare(**kwargs):
+        captured["prepare"].append(kwargs)
+        return SimpleNamespace(prepare_kwargs=kwargs)
+
+    def fake_entry(hidden_states, weights, **kwargs):
+        captured["forward"].append((hidden_states, weights, kwargs))
         return torch.zeros_like(hidden_states)
 
-    def _fake_weight(tensor=None, **kwargs):
-        return SimpleNamespace(tensor=tensor, **kwargs)
-
-    mindiesd = SimpleNamespace(
-        MHMoEParallelConfig=_FakeParallelConfig,
-        MHMoEConfig=lambda **kwargs: SimpleNamespace(**kwargs),
-        MHMoEWeight=_fake_weight,
-        SharedExpertWeights=_FakeSpec,
+    monkeypatch.setattr(
+        adapter_mod,
+        "_load_fused_mhmoe_entry",
+        lambda: (SimpleNamespace(), fake_entry, fake_prepare),
     )
-    monkeypatch.setattr(adapter_mod, "_load_fused_mhmoe_entry", lambda: (mindiesd, fake_entry))
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
     return captured
 
 
@@ -159,35 +145,48 @@ def _clean_env(monkeypatch):
 def test_t3_adapter_full_pipeline_builds_stacked_shared_weights_per_call(monkeypatch):
     captured = _patch_entry(monkeypatch)
     layer, folder = _make_full_layer()
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
-    assert adapter.split_weight.tensor.data_ptr() == folder.split_linear.weight.data_ptr()
-    assert adapter.merge_weight.tensor.data_ptr() == folder.merge_linear.weight.data_ptr()
-    assert adapter.shared_fc1.data_ptr() == folder.shared_expert_fc1.weight.data_ptr()
-    assert adapter.modality_fc2.data_ptr() == folder.modality_specific_shared_expert_fc2.weight.data_ptr()
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    assert captured["prepare"] == []
 
     hidden = torch.zeros(2, 3072, dtype=torch.bfloat16)
     out = adapter.forward_full(hidden, [1, 1, 0])
     assert out.shape == (2, 3072)
-    call = captured["call"]
-    assert "pipeline" not in call
-    assert call["split_weight"].tensor.data_ptr() == folder.split_linear.weight.data_ptr()
-    assert call["merge_weight"].tensor.data_ptr() == folder.merge_linear.weight.data_ptr()
-    spec = call["shared_expert"]
-    assert spec.w_fc1.shape == (4, 2560, 3072)
-    assert spec.w_fc2.shape == (4, 3072, 1280)
-    assert spec.modality_group_sizes == (1, 1, 0)
-    # index 0 is the global shared expert, 1..3 are the modality experts.
-    assert spec.w_fc1[0].float().unique().tolist() == [3.0]
-    assert spec.w_fc1[1].float().unique().tolist() == [5.0]
-    assert spec.w_fc1[3].float().unique().tolist() == [5.0]
-    assert spec.w_fc2[0].float().unique().tolist() == [4.0]
-    assert spec.w_fc2[2].float().unique().tolist() == [6.0]
+    assert len(captured["prepare"]) == 1
+    assert len(captured["forward"]) == 1
+
+    prepared = captured["prepare"][0]
+    assert prepared["head_parallel_size"] == 2
+    assert prepared["split_weight"].data_ptr() == folder.split_linear.weight.data_ptr()
+    assert prepared["merge_weight"].data_ptr() == folder.merge_linear.weight.data_ptr()
+    sh1, sh2 = prepared["shared_expert"]
+    assert sh1.data_ptr() == folder.shared_expert_fc1.weight.data_ptr()
+    assert sh2.data_ptr() == folder.shared_expert_fc2.weight.data_ptr()
+    assert tuple(sh1.shape) == (2560, 3072)
+    assert tuple(sh2.shape) == (3072, 1280)
+    md1, md2 = prepared["modality_expert"]
+    assert md1.data_ptr() == folder.modality_specific_shared_expert_fc1.weight.data_ptr()
+    assert md2.data_ptr() == folder.modality_specific_shared_expert_fc2.weight.data_ptr()
+    assert tuple(md1.shape) == (3, 2560, 3072)
+    assert tuple(md2.shape) == (3, 3072, 1280)
+    # index 0..2 are the three modality experts; shared is a separate operand.
+    assert md1.float().unique().tolist() == [5.0]
+    assert md2.float().unique().tolist() == [6.0]
+
+    hidden_states, weights, kwargs = captured["forward"][0]
+    assert hidden_states is hidden
+    assert weights is adapter.weights
+    assert kwargs == {"modality_group_sizes": (1, 1, 0)}
+
+    # A second forward reuses the cached bundle (prepare runs once).
+    adapter.forward_full(hidden, (0, 2, 0))
+    assert len(captured["prepare"]) == 1
+    assert len(captured["forward"]) == 2
 
 
 def test_t3_adapter_full_pipeline_validation(monkeypatch):
     _patch_entry(monkeypatch)
     layer, folder = _make_full_layer()
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     hidden = torch.zeros(2, 3072, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="modality_group_sizes"):
         adapter.forward_full(hidden, None)
@@ -199,36 +198,43 @@ def test_t3_adapter_full_pipeline_validation(monkeypatch):
     layer, folder = _make_full_layer()
     folder.split_linear.tp_group = SimpleNamespace(world_size=2)
     with pytest.raises(ValueError, match="TP=1"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
     layer, folder = _make_full_layer()
     folder.shared_expert_fc1.num_experts = 2
     with pytest.raises(ValueError, match="expects 1 experts"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
     layer, folder = _make_full_layer()
     folder.modality_specific_shared_expert_fc2.bias = torch.zeros(12, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="must be bias-free"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
     layer, folder = _make_full_layer()
     folder.merge_linear.weight = torch.empty(3072, 3071, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="merge_linear.weight shape"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+    layer, folder = _make_full_layer()
+    del layer.full_layer
+    with pytest.raises(ValueError, match="full_layer"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
 def test_t3_adapter_forward_full_passes_token_state(monkeypatch):
     captured = _patch_entry(monkeypatch)
     layer, _ = _make_full_layer()
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     hidden = torch.zeros(2, 3072, dtype=torch.bfloat16)
     token_state = {"split_sizes": [3, 3, 3, 2]}
     adapter.forward_full(hidden, [1, 1, 0], token_state=token_state)
-    assert captured["call"]["token_state"] == token_state
+    assert captured["forward"][0][2] == {
+        "modality_group_sizes": (1, 1, 0),
+        "token_state": token_state,
+    }
 
-    captured["call"] = {}
     adapter.forward_full(hidden, [1, 1, 0])
-    assert "token_state" not in captured["call"]
+    assert "token_state" not in captured["forward"][1][2]
 
 
 def test_t3_moe_layer_run_moe_reorders_split_sizes_for_head_exchange():
@@ -240,7 +246,7 @@ def test_t3_moe_layer_run_moe_reorders_split_sizes_for_head_exchange():
     assert isinstance(layer, Magi2MultiHeadMoELayer)
     layer._fused_full = True
     layer._sp_world_size = 8
-    layer._ep_split_indices = (0, 2, 4, 6)
+    layer._ep_split_indices = (0, 1, 2, 3)
     captured = {}
 
     class _FakeMoe(torch.nn.Module):
@@ -255,20 +261,12 @@ def test_t3_moe_layer_run_moe_reorders_split_sizes_for_head_exchange():
     hidden = torch.randn(4, layer.config.hidden_size, dtype=torch.bfloat16)
     sp_split = [6, 5, 4, 3, 2, 1, 1, 0]
     layer.run_moe(hidden, dispatcher, sp_split)
-    assert captured["token_state"] == {"split_sizes": [6, 4, 2, 1]}
+    assert captured["token_state"] == {"split_sizes": [6, 5, 4, 3]}
     assert captured["groups"] == dispatcher.group_size_cpu
     assert layer.ep_sequence_split_sizes([1] * 8) == [1, 1, 1, 1]
     assert layer.ep_sequence_split_sizes(torch.tensor(sp_split)) is None
     with pytest.raises(ValueError, match="SP group rank order"):
         layer.ep_sequence_split_sizes([1, 2])
-
-
-def test_t3_adapter_requires_full_layer(monkeypatch):
-    _patch_entry(monkeypatch)
-    layer, _ = _make_full_layer()
-    del layer.full_layer
-    with pytest.raises(ValueError, match="full_layer"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=_FakeParallelConfig())
 
 
 def test_t3_moe_layer_full_boundary_skips_split_merge_and_passes_group_sizes(monkeypatch):

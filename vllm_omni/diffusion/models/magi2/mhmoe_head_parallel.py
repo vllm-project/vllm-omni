@@ -5,8 +5,10 @@
 
 The parameter ``mhmoe_head_parallel_size`` is defined by vllm-omni only and
 does not overlap with the existing TP/SP/DP parallel knobs.  MindIE-SD never
-reads it: the NPU adapter converts the validated value into
-``mindiesd.MHMoEParallelConfig(head_group=G, ...)``.
+reads it: the NPU adapter forwards the validated value as
+``prepare_mhmoe_weights(head_parallel_size=G, ...)`` on the contiguous
+full-mesh controller layout (``group_id = rank % G``,
+``position = rank // G``, exchange group ``p`` = ``p*G .. p*G+G-1``).
 
 ``None`` and ``1`` mean "HEAD parallelism disabled" and keep the original
 EP path unchanged.  An explicit value ``G > 1`` must satisfy the P x G grid

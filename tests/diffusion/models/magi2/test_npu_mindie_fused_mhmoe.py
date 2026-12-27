@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CPU unit tests for the MAGI-2 NPU MindIE fused_mhmoe adapter (T1/T2)."""
+"""CPU unit tests for the MAGI-2 NPU MindIE fused_mhmoe adapter (T1/T2/T4)."""
 
 from __future__ import annotations
 
@@ -16,18 +16,88 @@ import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-ADAPTER_PATH = REPO_ROOT / "vllm_omni" / "diffusion" / "models" / "magi2" / "layers" / "npu" / "mindie_fused_mhmoe.py"
+ADAPTER_PATH = (
+    REPO_ROOT
+    / "vllm_omni"
+    / "diffusion"
+    / "models"
+    / "magi2"
+    / "layers"
+    / "npu"
+    / "mindie_fused_mhmoe.py"
+)
 
 
 def _load_adapter_module():
     spec = importlib.util.spec_from_file_location("magi2_mindie_fused_mhmoe_under_test", ADAPTER_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
 adapter_mod = _load_adapter_module()
+
+
+def _install_fake_mindiesd(monkeypatch, *, entry=None, prepare=None):
+    """Patch ``_load_fused_mhmoe_entry`` with a two-phase fake backend."""
+    state = {"prepare_calls": [], "forward_calls": [], "mindiesd": SimpleNamespace()}
+
+    def fake_prepare(**kwargs):
+        state["prepare_calls"].append(kwargs)
+        if prepare is not None:
+            return prepare(**kwargs)
+        return SimpleNamespace(prepare_kwargs=kwargs)
+
+    def fake_entry(hidden_states, weights, **kwargs):
+        state["forward_calls"].append((hidden_states, weights, kwargs))
+        if entry is not None:
+            return entry(hidden_states, weights, **kwargs)
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(
+        adapter_mod,
+        "_load_fused_mhmoe_entry",
+        lambda: (state["mindiesd"], fake_entry, fake_prepare),
+    )
+    return state
+
+
+def _attach_full_layer(layer, hidden, intermediate):
+    """Attach a full-layer stub matching the layer's hidden/intermediate sizes."""
+    bf16 = torch.bfloat16
+
+    def _linear():
+        return SimpleNamespace(
+            weight=torch.empty(hidden, hidden, dtype=bf16),
+            bias=None,
+            tp_group=SimpleNamespace(world_size=1),
+        )
+
+    def _shared(experts):
+        return SimpleNamespace(
+            weight=torch.empty(experts * 2 * intermediate, hidden, dtype=bf16),
+            bias=None,
+            num_experts=experts,
+        )
+
+    def _shared_down(experts):
+        return SimpleNamespace(
+            weight=torch.empty(experts * hidden, intermediate, dtype=bf16),
+            bias=None,
+            num_experts=experts,
+        )
+
+    layer.full_layer = SimpleNamespace(
+        split_linear=_linear(),
+        merge_linear=_linear(),
+        shared_expert_fc1=_shared(1),
+        shared_expert_fc2=_shared_down(1),
+        modality_specific_shared_expert_fc1=_shared(3),
+        modality_specific_shared_expert_fc2=_shared_down(3),
+    )
+    return layer
 
 
 def _make_layer(
@@ -41,6 +111,7 @@ def _make_layer(
     route_norm=False,
     route_scale=2.5,
     params_dtype=torch.bfloat16,
+    head_parallel_size=1,
 ):
     total = num_heads * num_experts
     gen = torch.Generator().manual_seed(20261220)
@@ -55,6 +126,7 @@ def _make_layer(
             score_func=score_func,
             route_norm=route_norm,
             route_scale=route_scale,
+            head_parallel_size=head_parallel_size,
         ),
         num_heads=num_heads,
         num_experts=num_experts,
@@ -70,42 +142,22 @@ def _make_layer(
             expert_bias_ema=torch.full((total,), -2.5, dtype=torch.float32),
         ),
     )
-    return _attach_full_layer(layer, layer.config.hidden_size)
-
-
-def _attach_full_layer(layer, hidden):
-    """Attach a meta-device full-layer stub so adapter validation stays O(1)."""
-    meta = {"dtype": torch.bfloat16, "device": "meta"}
-
-    def _linear():
-        return SimpleNamespace(
-            weight=torch.empty(hidden, hidden, **meta),
-            bias=None,
-            tp_group=SimpleNamespace(world_size=1),
-        )
-
-    def _shared(rows, cols, experts):
-        return SimpleNamespace(
-            weight=torch.empty(experts * rows, cols, **meta),
-            bias=None,
-            num_experts=experts,
-        )
-
-    layer.full_layer = SimpleNamespace(
-        split_linear=_linear(),
-        merge_linear=_linear(),
-        shared_expert_fc1=_shared(2560, 3072, 1),
-        shared_expert_fc2=_shared(3072, 1280, 1),
-        modality_specific_shared_expert_fc1=_shared(2560, 3072, 3),
-        modality_specific_shared_expert_fc2=_shared(3072, 1280, 3),
-    )
-    return layer
+    return _attach_full_layer(layer, num_heads * head_dim, intermediate)
 
 
 def _hidden(layer, tokens=6):
-    return torch.randn(tokens, layer.num_heads, layer.d_head, generator=torch.Generator().manual_seed(7)).to(
-        torch.bfloat16
-    )
+    return torch.randn(
+        tokens, layer.num_heads, layer.d_head, generator=torch.Generator().manual_seed(7)
+    ).to(torch.bfloat16)
+
+
+def _patch_dist(monkeypatch, *, world_size=8, rank=5, initialized=True):
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
 
 
 @pytest.fixture(autouse=True)
@@ -114,12 +166,15 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("MAGI2_ROUTER_BIAS_SOURCE", raising=False)
 
 
-# T1-UT-03: BF16 parameter mapping from the layer to fused_mhmoe.
+# T1-UT-03: BF16 parameter mapping from the layer to prepare_mhmoe_weights.
 def test_t1_ut_03_maps_asymmetric_layer_parameters_without_swaps(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
     layer = _make_layer()
     layer.W_gate.fill_(1.0)
     layer.W_up.fill_(2.0)
     layer.W_down.fill_(3.0)
+    layer.full_layer.split_linear.weight.fill_(4.0)
+    layer.full_layer.merge_linear.weight.fill_(5.0)
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
     cfg = adapter.mh_config
@@ -129,48 +184,99 @@ def test_t1_ut_03_maps_asymmetric_layer_parameters_without_swaps(monkeypatch):
     assert cfg.score_func == "softmax"
     assert cfg.route_norm is False
     assert cfg.route_scale == pytest.approx(2.5)
+    assert adapter.local_heads == 2
+    assert adapter.head_parallel_size == 1
+    assert adapter.expert_bias_source == "ema"
+    # from_layer stays lazy: no weights bundle until the first forward.
+    assert state["prepare_calls"] == []
 
-    refs = adapter.weight_refs
-    assert set(refs) == {"gate_weight", "up_weight", "down_weight"}
-    # Read-only views share storage with the original parameters (no copy).
-    assert refs["gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
-    assert refs["up_weight"].tensor.data_ptr() == layer.W_up.data_ptr()
-    assert refs["down_weight"].tensor.data_ptr() == layer.W_down.data_ptr()
-    assert refs["gate_weight"].tensor.float().unique().tolist() == [1.0]
-    assert refs["up_weight"].tensor.float().unique().tolist() == [2.0]
-    assert refs["down_weight"].tensor.float().unique().tolist() == [3.0]
-    assert tuple(refs["gate_weight"].tensor.shape) == (6, 4, 5)
-    assert tuple(refs["down_weight"].tensor.shape) == (6, 5, 4)
-    for ref in refs.values():
-        assert ref.expert_range == (0, 6)
-        assert ref.head_range == (0, 2)
-        assert ref.tensor.dtype == torch.bfloat16
-    assert adapter.router_weight.data_ptr() == layer.gate.data_ptr()
-    assert tuple(adapter.router_weight.shape) == (6, 4)
+    weights = adapter.weights
+    assert len(state["prepare_calls"]) == 1
+    assert adapter.weights is weights
+    assert len(state["prepare_calls"]) == 1
+
+    kwargs = state["prepare_calls"][0]
+    assert set(kwargs) == {
+        "split_weight",
+        "split_bias",
+        "merge_weight",
+        "merge_bias",
+        "router_weight",
+        "expert_bias",
+        "top_k",
+        "score_func",
+        "route_norm",
+        "route_scale",
+        "head_parallel_size",
+        "gate_weight",
+        "up_weight",
+        "down_weight",
+        "shared_expert",
+        "modality_expert",
+    }
+    layer.full_layer.split_linear.weight.fill_(4.0)
+    layer.full_layer.merge_linear.weight.fill_(5.0)
+    # The bundle holds detached views of the live tensors (no copy).
+    assert kwargs["split_weight"].data_ptr() == layer.full_layer.split_linear.weight.data_ptr()
+    assert kwargs["merge_weight"].data_ptr() == layer.full_layer.merge_linear.weight.data_ptr()
+    assert kwargs["split_weight"].float().unique().tolist() == [4.0]
+    assert kwargs["merge_weight"].float().unique().tolist() == [5.0]
+    assert kwargs["gate_weight"].data_ptr() == layer.W_gate.data_ptr()
+    assert kwargs["up_weight"].data_ptr() == layer.W_up.data_ptr()
+    assert kwargs["down_weight"].data_ptr() == layer.W_down.data_ptr()
+    assert kwargs["gate_weight"].float().unique().tolist() == [1.0]
+    assert kwargs["up_weight"].float().unique().tolist() == [2.0]
+    assert kwargs["down_weight"].float().unique().tolist() == [3.0]
+    assert tuple(kwargs["gate_weight"].shape) == (6, 4, 5)
+    assert tuple(kwargs["down_weight"].shape) == (6, 5, 4)
+    for name in ("gate_weight", "up_weight", "down_weight"):
+        assert kwargs[name].dtype == torch.bfloat16
+    assert kwargs["router_weight"].data_ptr() == layer.gate.data_ptr()
+    assert tuple(kwargs["router_weight"].shape) == (6, 4)
+    assert kwargs["top_k"] == 2
+    assert kwargs["score_func"] == "softmax"
+    assert kwargs["route_norm"] is False
+    assert kwargs["route_scale"] == pytest.approx(2.5)
+    assert kwargs["head_parallel_size"] == 1
+
+    shared_fc1, shared_fc2 = kwargs["shared_expert"]
+    assert shared_fc1.data_ptr() == layer.full_layer.shared_expert_fc1.weight.data_ptr()
+    assert shared_fc2.data_ptr() == layer.full_layer.shared_expert_fc2.weight.data_ptr()
+    assert tuple(shared_fc1.shape) == (10, 8)
+    assert tuple(shared_fc2.shape) == (8, 5)
+    mod_fc1, mod_fc2 = kwargs["modality_expert"]
+    assert mod_fc1.data_ptr() == layer.full_layer.modality_specific_shared_expert_fc1.weight.data_ptr()
+    assert mod_fc2.data_ptr() == layer.full_layer.modality_specific_shared_expert_fc2.weight.data_ptr()
+    assert tuple(mod_fc1.shape) == (3, 10, 8)
+    assert tuple(mod_fc2.shape) == (3, 8, 5)
 
     # Default bias source follows native behavior: EMA.
-    assert adapter.expert_bias_source == "ema"
-    assert adapter.expert_bias.data_ptr() == layer.router.expert_bias_ema.data_ptr()
+    assert kwargs["expert_bias"].data_ptr() == layer.router.expert_bias_ema.data_ptr()
     monkeypatch.setenv("MAGI2_ROUTER_BIAS_SOURCE", "main")
     adapter_main = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     assert adapter_main.expert_bias_source == "main"
-    assert adapter_main.expert_bias.data_ptr() == layer.router.expert_bias.data_ptr()
+    adapter_main.weights
+    assert state["prepare_calls"][-1]["expert_bias"].data_ptr() == layer.router.expert_bias.data_ptr()
     monkeypatch.setenv("MAGI2_ROUTER_BIAS_SOURCE", "EMA")
     adapter_ema = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     assert adapter_ema.expert_bias_source == "ema"
-    assert adapter_ema.expert_bias.data_ptr() == layer.router.expert_bias_ema.data_ptr()
+    adapter_ema.weights
+    assert state["prepare_calls"][-1]["expert_bias"].data_ptr() == layer.router.expert_bias_ema.data_ptr()
 
 
-def test_t1_adapter_release_device_state_rebinds_live_layer_tensors():
+def test_t1_adapter_release_device_state_rebinds_live_layer_tensors(monkeypatch):
     """ISSUE-S05-002: adapter must not pin old tensors across module moves."""
+    state = _install_fake_mindiesd(monkeypatch)
     layer = _make_layer()
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     old_gate = layer.W_gate
-    assert adapter.weight_refs["gate_weight"].tensor.data_ptr() == old_gate.data_ptr()
-    assert adapter.router_weight.data_ptr() == layer.gate.data_ptr()
+    adapter.weights
+    assert state["prepare_calls"][0]["gate_weight"].data_ptr() == old_gate.data_ptr()
+    assert state["prepare_calls"][0]["router_weight"].data_ptr() == layer.gate.data_ptr()
 
     adapter.release_device_state()
-    assert adapter._view is None
+    assert adapter._weights is None
+    assert adapter._weights_signature is None
 
     # Simulate nn.Module.to("cpu") rebinding parameters to fresh storage.
     new_gate = old_gate.clone()
@@ -179,48 +285,44 @@ def test_t1_adapter_release_device_state_rebinds_live_layer_tensors():
     new_router = layer.gate.clone()
     layer.W_gate, layer.W_up, layer.W_down, layer.gate = new_gate, new_up, new_down, new_router
 
-    refs = adapter.weight_refs
-    assert refs["gate_weight"].tensor.data_ptr() == new_gate.data_ptr()
-    assert refs["up_weight"].tensor.data_ptr() == new_up.data_ptr()
-    assert refs["down_weight"].tensor.data_ptr() == new_down.data_ptr()
-    assert adapter.router_weight.data_ptr() == new_router.data_ptr()
-    assert refs["gate_weight"].expert_range == (0, 6)
-    assert refs["gate_weight"].head_range == (0, 2)
+    adapter.weights
+    assert len(state["prepare_calls"]) == 2
+    latest = state["prepare_calls"][1]
+    assert latest["gate_weight"].data_ptr() == new_gate.data_ptr()
+    assert latest["up_weight"].data_ptr() == new_up.data_ptr()
+    assert latest["down_weight"].data_ptr() == new_down.data_ptr()
+    assert latest["router_weight"].data_ptr() == new_router.data_ptr()
 
 
-def test_t1_ut_03_forward_passes_exact_mapped_kwargs():
+def test_t1_ut_03_forward_passes_bundle_and_group_sizes(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
     layer = _make_layer()
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     x = _hidden(layer).reshape(6, -1)
     expected = torch.zeros_like(x)
-    captured = {}
+    adapter._fused_entry = lambda hidden_states, weights, **kwargs: (
+        state["forward_calls"].append((hidden_states, weights, kwargs)),
+        expected,
+    )[1]
 
-    def fake_entry(hidden_states, **kwargs):
-        captured["hidden_states"] = hidden_states
-        captured.update(kwargs)
-        return expected
-
-    adapter._fused_entry = fake_entry
     out = adapter.forward_full(x, (6, 0, 0))
     assert out is expected
-    assert captured["hidden_states"] is x
-    assert captured["mh_config"] is adapter.mh_config
-    assert captured["gate_weight"] is adapter.weight_refs["gate_weight"]
-    assert captured["up_weight"] is adapter.weight_refs["up_weight"]
-    assert captured["down_weight"] is adapter.weight_refs["down_weight"]
-    assert captured["router_weight"] is adapter.router_weight
-    assert captured["expert_bias"] is adapter.expert_bias
-    assert adapter.expert_bias_source == "ema"
-    assert "pipeline" not in captured
-    assert "return_aux" not in captured
-    assert "weight_store" not in captured
-    assert captured["parallel_config"] is None
-    assert captured["split_weight"] is adapter.split_weight
-    assert captured["merge_weight"] is adapter.merge_weight
-    assert captured["shared_expert"].w_fc1.shape == (4, 2560, 3072)
+    hidden_states, weights, kwargs = state["forward_calls"][0]
+    assert hidden_states is x
+    assert weights is adapter.weights
+    assert kwargs == {"modality_group_sizes": (6, 0, 0)}
+    assert state["forward_calls"][0][2].get("token_state") is None
+
+    token_state = {"split_sizes": [6, 0, 0, 0]}
+    adapter.forward_full(x, [3, 1, 2], token_state=token_state)
+    assert state["forward_calls"][1][2] == {
+        "modality_group_sizes": (3, 1, 2),
+        "token_state": token_state,
+    }
 
 
-def test_t1_ut_03_rejects_non_bf16_or_sharded_layout():
+def test_t1_ut_03_rejects_non_bf16_or_sharded_layout(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_layer(params_dtype=torch.float16)
     with pytest.raises(ValueError, match="bfloat16"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
@@ -231,10 +333,16 @@ def test_t1_ut_03_rejects_non_bf16_or_sharded_layout():
     with pytest.raises(ValueError, match="local_num_heads\\*num_experts"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     layer = _make_layer()
-    with pytest.raises(TypeError, match="MHMoEParallelConfig"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=object())
     layer.W_gate = torch.zeros(6, 4, 5, dtype=torch.float32)
     with pytest.raises(ValueError, match="bfloat16"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    layer = _make_layer()
+    layer.gate = torch.zeros(5, 4)
+    with pytest.raises(ValueError, match="gate shape"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    layer = _make_layer()
+    del layer.full_layer
+    with pytest.raises(ValueError, match="full_layer"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
@@ -259,6 +367,7 @@ def test_t1_ut_04_import_does_not_load_mindiesd():
         "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('adapter_iso', r'{ADAPTER_PATH}')\n"
         "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['adapter_iso'] = mod\n"
         "spec.loader.exec_module(mod)\n"
         "assert 'mindiesd' not in sys.modules, 'adapter import must stay lazy'\n"
         "assert mod.fused_mhmoe_enabled() is False\n"
@@ -281,7 +390,15 @@ def test_t1_ut_04_old_mindiesd_without_entry_raises(monkeypatch):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
-def test_t1_ut_04_unimplemented_backend_warns_once_and_returns_none(caplog):
+def test_t1_ut_04_mindiesd_without_prepare_entry_raises(monkeypatch):
+    layer = _make_layer()
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_mhmoe=lambda *a, **k: None))
+    with pytest.raises(ImportError, match="does not export prepare_mhmoe_weights"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+
+def test_t1_ut_04_unimplemented_backend_warns_once_and_returns_none(monkeypatch, caplog):
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_layer()
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
@@ -297,11 +414,12 @@ def test_t1_ut_04_unimplemented_backend_warns_once_and_returns_none(caplog):
     assert len(warnings) == 1
 
 
-def test_t1_ut_04_invalid_config_error_propagates():
+def test_t1_ut_04_invalid_config_error_propagates(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_layer()
     captured = {}
 
-    def failing_entry(hidden_states, **kwargs):
+    def failing_entry(hidden_states, weights, **kwargs):
         captured["called"] = True
         raise ValueError("invalid router shape")
 
@@ -319,7 +437,7 @@ def _make_sharded_layer(*, local_heads=2):
     num_experts = 3
     head_dim = 4
     intermediate = 5
-    total = local_heads * num_experts if local_heads is not None else full_heads * num_experts
+    total = local_heads * num_experts
     gen = torch.Generator().manual_seed(20261221)
     layer = SimpleNamespace(
         config=SimpleNamespace(
@@ -332,6 +450,7 @@ def _make_sharded_layer(*, local_heads=2):
             score_func="sigmoid",
             route_norm=True,
             route_scale=4.9,
+            head_parallel_size=1,
         ),
         num_heads=full_heads,
         num_experts=num_experts,
@@ -350,28 +469,29 @@ def _make_sharded_layer(*, local_heads=2):
             expert_bias_ema=torch.full((total,), -1.0, dtype=torch.float32),
         ),
     )
-    return _attach_full_layer(layer, layer.config.hidden_size)
+    return _attach_full_layer(layer, full_heads * head_dim, intermediate)
 
 
-def test_t2_adapter_local_head_slice_contract():
+def test_t2_adapter_local_head_slice_contract(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
     layer = _make_sharded_layer(local_heads=2)
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     cfg = adapter.mh_config
     assert cfg.num_heads == 2
     assert cfg.hidden_size == 8
-    assert cfg.num_flat_experts == 6
     assert cfg.num_experts == 3 and cfg.head_dim == 4 and cfg.top_k == 2
+    assert adapter.local_heads == 2
+    adapter.weights
+    kwargs = state["prepare_calls"][0]
     for name in ("gate_weight", "up_weight", "down_weight"):
-        ref = adapter.weight_refs[name]
-        assert ref.expert_range == (0, 6)
-        assert ref.head_range == (0, 2)
-        assert ref.layer_id == 7
-    assert adapter.weight_refs["gate_weight"].tensor.data_ptr() == layer.W_gate.data_ptr()
-    assert adapter.router_weight.shape == (6, 4)
-    assert adapter.expert_bias_source == "ema"
+        assert tuple(kwargs[name].shape)[0] == 6
+    assert kwargs["gate_weight"].data_ptr() == layer.W_gate.data_ptr()
+    assert tuple(kwargs["router_weight"].shape) == (6, 4)
+    assert kwargs["expert_bias"].data_ptr() == layer.router.expert_bias_ema.data_ptr()
 
 
-def test_t2_adapter_rejects_bad_local_head_declarations():
+def test_t2_adapter_rejects_bad_local_head_declarations(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_sharded_layer(local_heads=2)
     layer.local_num_heads = 0
     with pytest.raises(ValueError, match="local_num_heads"):
@@ -392,15 +512,16 @@ def test_t2_adapter_rejects_bad_local_head_declarations():
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
-def test_t2_adapter_success_logs_once_and_returns_result(caplog):
+def test_t2_adapter_success_logs_once_and_returns_result(monkeypatch, caplog):
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_sharded_layer(local_heads=2)
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     x = torch.randn(6, 8, generator=torch.Generator().manual_seed(9)).to(torch.bfloat16)
     sentinel = torch.zeros_like(x)
 
-    def ok_entry(hidden_states, **kwargs):
-        assert "pipeline" not in kwargs
-        assert kwargs["mh_config"] is adapter.mh_config
+    def ok_entry(hidden_states, weights, **kwargs):
+        assert kwargs["modality_group_sizes"] == (6, 0, 0)
+        assert weights is adapter.weights
         return sentinel
 
     adapter._fused_entry = ok_entry
@@ -408,13 +529,14 @@ def test_t2_adapter_success_logs_once_and_returns_result(caplog):
         out1 = adapter.forward_full(x, (6, 0, 0))
         out2 = adapter.forward_full(x, (6, 0, 0))
     assert out1 is sentinel and out2 is sentinel
-    infos = [rec for rec in caplog.records if "fused_mhmoe full backend executed" in rec.getMessage()]
+    infos = [
+        rec for rec in caplog.records if "fused_mhmoe full backend executed" in rec.getMessage()
+    ]
     assert len(infos) == 1
     assert "local_heads=2 experts=3 top_k=2" in infos[0].getMessage()
 
 
-# T4: HEAD-parallel adapter maps replicated head-group weights and exchanges
-# through the MindIE-SD parallel config.
+# T4: HEAD-parallel adapter maps the local head segment; fused_mhmoe exchanges.
 def _make_head_parallel_layer(
     *,
     num_heads=8,
@@ -424,9 +546,7 @@ def _make_head_parallel_layer(
     head_groups=4,
     world_size=8,
     rank=5,
-    declared_head_groups=None,
 ):
-    mindiesd = pytest.importorskip("mindiesd")
     local_heads = num_heads // head_groups
     total = local_heads * num_experts
     gen = torch.Generator().manual_seed(20261222)
@@ -441,7 +561,7 @@ def _make_head_parallel_layer(
             score_func="sigmoid",
             route_norm=True,
             route_scale=4.9,
-            head_parallel_size=(head_groups if declared_head_groups is None else declared_head_groups),
+            head_parallel_size=head_groups,
         ),
         num_heads=num_heads,
         num_experts=num_experts,
@@ -461,119 +581,114 @@ def _make_head_parallel_layer(
             expert_bias_ema=torch.full((total,), -1.0, dtype=torch.float32),
         ),
     )
-    _attach_full_layer(layer, layer.config.hidden_size)
-    parallel_config = mindiesd.MHMoEParallelConfig(
-        world_size=world_size,
-        head_group=head_groups,
-        rank=rank,
-    )
-    return layer, parallel_config, mindiesd
+    _attach_full_layer(layer, num_heads * head_dim, intermediate)
+    return layer
 
 
-def test_t4_adapter_head_parallel_maps_replicated_group_weights():
-    layer, parallel_config, mindiesd = _make_head_parallel_layer()
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+def test_t4_adapter_head_parallel_maps_replicated_group_weights(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
+    _patch_dist(monkeypatch, world_size=8, rank=5)
+    layer = _make_head_parallel_layer()
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     cfg = adapter.mh_config
-    # Full MHMoE config is passed to fused_mhmoe; the backend derives local 2 heads.
+    # Full MHMoE config is passed to prepare_mhmoe_weights; head_parallel_size
+    # derives the local 2-head segment inside the backend.
     assert cfg.num_heads == 8
     assert cfg.head_dim == 4
     assert cfg.num_experts == 3
-    assert cfg.num_flat_experts == 24
     assert cfg.hidden_size == 32
-    assert isinstance(parallel_config, mindiesd.MHMoEParallelConfig)
-    assert adapter.parallel_config is parallel_config
     assert adapter.local_heads == 2
-    # rank=5 in the default 8-rank G=4 grid -> head group 2 (heads 4..5).
-    assert parallel_config.group_id == 2
-    assert adapter.weight_refs["gate_weight"].head_range == (4, 6)
-    assert adapter.weight_refs["gate_weight"].expert_range == (0, 6)
+    assert adapter.head_parallel_size == 4
+    assert adapter.expert_bias_source == "ema"
+
+    adapter.weights
+    kwargs = state["prepare_calls"][0]
+    assert kwargs["head_parallel_size"] == 4
     for name, expected_shape in (
         ("gate_weight", (6, 4, 5)),
         ("up_weight", (6, 4, 5)),
         ("down_weight", (6, 5, 4)),
     ):
-        ref = adapter.weight_refs[name]
-        assert tuple(ref.tensor.shape) == expected_shape
-        assert ref.expert_range == (0, 6)
-        assert ref.head_range == (4, 6)
-        assert ref.layer_id == 3
-    assert adapter.router_weight.shape == (6, 4)
-    assert adapter.expert_bias_source == "ema"
+        assert tuple(kwargs[name].shape) == expected_shape
+        assert kwargs[name].data_ptr() == getattr(layer, "W_" + name.split("_")[0]).data_ptr()
+    assert tuple(kwargs["router_weight"].shape) == (6, 4)
+    assert kwargs["router_weight"].data_ptr() == layer.gate.data_ptr()
+    assert kwargs["expert_bias"].data_ptr() == layer.router.expert_bias_ema.data_ptr()
 
 
-def test_t4_adapter_head_parallel_forward_passes_parallel_config():
-    layer, parallel_config, _ = _make_head_parallel_layer()
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+def test_t4_adapter_head_parallel_forward_passes_weights(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
+    _patch_dist(monkeypatch, world_size=8, rank=5)
+    layer = _make_head_parallel_layer()
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     x = torch.randn(6, 32, generator=torch.Generator().manual_seed(11)).to(torch.bfloat16)
     expected = torch.zeros_like(x)
-    captured = {}
+    calls = []
 
-    def fake_entry(hidden_states, **kwargs):
-        captured["hidden_states"] = hidden_states
-        captured.update(kwargs)
+    def fake_entry(hidden_states, weights, **kwargs):
+        calls.append((hidden_states, weights, kwargs))
         return expected
 
     adapter._fused_entry = fake_entry
     out = adapter.forward_full(x, (6, 0, 0))
     assert out is expected
-    assert captured["hidden_states"] is x
-    assert captured["mh_config"] is adapter.mh_config
-    assert captured["parallel_config"] is parallel_config
-    assert "pipeline" not in captured
+    hidden_states, weights, kwargs = calls[0]
+    assert hidden_states is x
+    assert weights is adapter.weights
+    assert kwargs == {"modality_group_sizes": (6, 0, 0)}
 
 
-def test_t4_adapter_head_parallel_rejects_layout_mismatches():
-    layer, parallel_config, _ = _make_head_parallel_layer()
+def test_t4_adapter_head_parallel_rejects_layout_mismatches(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
+    _patch_dist(monkeypatch, world_size=8, rank=5)
+
+    layer = _make_head_parallel_layer()
     layer.local_num_heads = 3
     with pytest.raises(ValueError, match="HEAD parallel"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
-    layer, parallel_config, _ = _make_head_parallel_layer()
+    layer = _make_head_parallel_layer()
     layer.local_flatten_num_experts = 5
     with pytest.raises(ValueError, match="local_flatten_num_experts"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
-    layer, parallel_config, _ = _make_head_parallel_layer()
+    layer = _make_head_parallel_layer()
     layer.W_gate = layer.W_gate[:5]
     with pytest.raises(ValueError, match="local_num_heads\\*num_experts"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
-    layer, parallel_config, _ = _make_head_parallel_layer()
+    layer = _make_head_parallel_layer()
     layer.W_down = torch.zeros(6, 4, 5, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="W_down shape"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
-    layer, parallel_config, _ = _make_head_parallel_layer()
+    layer = _make_head_parallel_layer()
     layer.gate = torch.zeros(5, 4)
     with pytest.raises(ValueError, match="gate shape"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
-    layer, parallel_config, _ = _make_head_parallel_layer(declared_head_groups=2)
-    with pytest.raises(ValueError, match="does not match"):
-        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
+    layer = _make_head_parallel_layer(num_heads=7, head_groups=4)
+    with pytest.raises(ValueError, match="must be divisible by head_parallel_size"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
-def test_t4_adapter_head_parallel_auto_build_requires_distributed(monkeypatch):
-    import torch.distributed as dist
-
-    layer, _, _ = _make_head_parallel_layer()
-    monkeypatch.setattr(dist, "is_available", lambda: True)
-    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+def test_t4_adapter_head_parallel_requires_distributed(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
+    layer = _make_head_parallel_layer()
+    _patch_dist(monkeypatch, world_size=8, rank=5, initialized=False)
     with pytest.raises(RuntimeError, match="torch.distributed"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
-def test_t4_adapter_head_parallel_requires_initialized_dist_rank_match(monkeypatch):
-    import torch.distributed as dist
-
-    layer, parallel_config, _ = _make_head_parallel_layer(world_size=8, rank=5)
-    # Explicit parallel_config skips process-group construction entirely.
-    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer, parallel_config=parallel_config)
-    assert adapter.parallel_config is parallel_config
-    assert adapter.mh_config.num_heads == 8
-    monkeypatch.setattr(dist, "is_available", lambda: True)
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
-    monkeypatch.setattr(dist, "get_rank", lambda: 4)
+def test_t4_adapter_head_parallel_requires_rank_match(monkeypatch):
+    _install_fake_mindiesd(monkeypatch)
+    layer = _make_head_parallel_layer(world_size=8, rank=5)
+    _patch_dist(monkeypatch, world_size=8, rank=4)
     with pytest.raises(ValueError, match="rank mapping must match"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+    layer = _make_head_parallel_layer(world_size=8, rank=5)
+    del layer.ep_group
+    _patch_dist(monkeypatch, world_size=8, rank=5)
+    with pytest.raises(ValueError, match="ep_group.world_size/rank"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)

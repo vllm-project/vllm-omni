@@ -213,9 +213,11 @@ class Magi2MultiHeadMoE(nn.Module):
             self.padded_num_heads = self.num_heads
             self.local_num_heads = self.num_heads // self.head_parallel_size
             self.local_flatten_num_experts = self.local_num_heads * self.num_experts
-            position_size = world_size // self.head_parallel_size
-            group_id = self.ep_group.rank // position_size
-            position = self.ep_group.rank % position_size
+            # Contiguous full-mesh grid: group_id = rank % G owns head segment
+            # [group_id*local_heads, ...), position = rank // G indexes the
+            # token shard (exchange group p = (p*G .. p*G+G-1)).
+            group_id = self.ep_group.rank % self.head_parallel_size
+            position = self.ep_group.rank // self.head_parallel_size
             self.local_head_start = group_id * self.local_num_heads
             self.ep_pad_heads = 0
             self.has_real_moe_heads = True

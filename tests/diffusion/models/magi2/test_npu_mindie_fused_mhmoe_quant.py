@@ -22,9 +22,12 @@ QUANT_PATH = MAGI2_DIR / "mhmoe_quant.py"
 
 
 def _load_adapter_module():
-    spec = importlib.util.spec_from_file_location("magi2_mindie_fused_mhmoe_quant_under_test", ADAPTER_PATH)
+    spec = importlib.util.spec_from_file_location(
+        "magi2_mindie_fused_mhmoe_quant_under_test", ADAPTER_PATH
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -39,6 +42,26 @@ def _load_quant_module():
 
 adapter_mod = _load_adapter_module()
 quant_mod = _load_quant_module()
+_ORIGINAL_LOAD_ENTRY = adapter_mod._load_fused_mhmoe_entry
+
+
+def _install_fake_mindiesd(monkeypatch):
+    state = {"prepare_calls": [], "forward_calls": []}
+
+    def fake_prepare(**kwargs):
+        state["prepare_calls"].append(kwargs)
+        return SimpleNamespace(prepare_kwargs=kwargs)
+
+    def fake_entry(hidden_states, weights, **kwargs):
+        state["forward_calls"].append((hidden_states, weights, kwargs))
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(
+        adapter_mod,
+        "_load_fused_mhmoe_entry",
+        lambda: (SimpleNamespace(), fake_entry, fake_prepare),
+    )
+    return state
 
 
 def _quant_spec_dict():
@@ -173,10 +196,12 @@ def test_t6_ut_04_import_does_not_load_mindiesd():
         "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('adapter_iso', r'{ADAPTER_PATH}')\n"
         "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['adapter_iso'] = mod\n"
         "spec.loader.exec_module(mod)\n"
         "assert 'mindiesd' not in sys.modules, 'adapter import must stay lazy'\n"
         f"spec2 = importlib.util.spec_from_file_location('quant_iso', r'{QUANT_PATH}')\n"
         "mod2 = importlib.util.module_from_spec(spec2)\n"
+        "sys.modules['quant_iso'] = mod2\n"
         "spec2.loader.exec_module(mod2)\n"
         "assert 'mindiesd' not in sys.modules, 'mhmoe_quant import must stay lazy'\n"
         "assert mod2.QUANT_FORMAT == 'magi2-pr1021-mixed-v1'\n"
@@ -185,47 +210,82 @@ def test_t6_ut_04_import_does_not_load_mindiesd():
     assert result.returncode == 0, result.stderr
 
 
-# T6-UT-04: offline adapter maps quant buffers to MHMoEQuantWeight/SharedExpertWeights.
-def test_t6_ut_04_adapter_offline_quant_mapping_and_forward():
-    mindiesd = pytest.importorskip("mindiesd")
+# T6-UT-04: offline adapter maps quant buffers into prepare_mhmoe_weights kwargs.
+def test_t6_ut_04_adapter_offline_quant_mapping_and_forward(monkeypatch):
+    state = _install_fake_mindiesd(monkeypatch)
     layer = _make_quant_layer(mode="offline")
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     assert adapter.quant_config == layer.mhmoe_quant_config
-    refs = adapter.weight_refs
-    for name in ("gate_weight", "up_weight", "down_weight"):
-        ref = refs[name]
-        assert isinstance(ref, mindiesd.MHMoEQuantWeight)
-        assert ref.layout == "row_major"
-        assert ref.packing == "mxfp4_e2m1"
-        assert ref.layer_id == 5
-        assert ref.head_range == (0, 12)
-        assert ref.expert_range == (0, 24)
-    assert tuple(refs["gate_weight"].weight.shape) == (24, 1280, 128)
-    assert tuple(refs["down_weight"].scale.shape) == (24, 256, 40)
+    assert state["prepare_calls"] == []
 
-    captured = {}
+    weights = adapter.weights
+    assert len(state["prepare_calls"]) == 1
+    prepared = state["prepare_calls"][0]
+    assert prepared["head_parallel_size"] == 1
 
-    def fake_entry(hidden_states, **kwargs):
-        captured.update(kwargs)
-        return torch.zeros_like(hidden_states)
+    # Routed weights are (weight, scale) uint8 pairs sharing the layer buffers.
+    for name, weight_shape, scale_shape in (
+        ("gate_weight", (24, 1280, 128), (24, 1280, 8)),
+        ("up_weight", (24, 1280, 128), (24, 1280, 8)),
+        ("down_weight", (24, 256, 640), (24, 256, 40)),
+    ):
+        part = prepared[name]
+        assert isinstance(part, tuple) and len(part) == 2
+        q, scale = part
+        assert q.dtype == torch.uint8 and scale.dtype == torch.uint8
+        assert tuple(q.shape) == weight_shape
+        assert tuple(scale.shape) == scale_shape
+    assert prepared["gate_weight"][0].untyped_storage()._cdata == (
+        getattr(layer, adapter_mod.quant_buffer_name("w_gate_q")).untyped_storage()._cdata
+    )
 
-    adapter._fused_entry = fake_entry
+    shared = prepared["shared_expert"]
+    assert isinstance(shared, tuple) and len(shared) == 4
+    assert [tuple(t.shape) for t in shared] == [
+        (1, 2560, 3072),
+        (1, 3072, 1280),
+        (1, 2560, 96),
+        (1, 3072, 40),
+    ]
+    for part, key in zip(
+        shared,
+        ("w_shared_fc1_q", "w_shared_fc2_q", "w_shared_fc1_scale", "w_shared_fc2_scale"),
+    ):
+        assert part.dtype == torch.uint8
+        assert part.storage_offset() == 0
+        assert part.untyped_storage()._cdata == (
+            getattr(layer, adapter_mod.quant_buffer_name(key)).untyped_storage()._cdata
+        )
+
+    modality = prepared["modality_expert"]
+    assert isinstance(modality, tuple) and len(modality) == 4
+    assert [tuple(t.shape) for t in modality] == [
+        (3, 2560, 3072),
+        (3, 3072, 1280),
+        (3, 2560, 96),
+        (3, 3072, 40),
+    ]
+    for part, key in zip(
+        modality,
+        ("w_shared_fc1_q", "w_shared_fc2_q", "w_shared_fc1_scale", "w_shared_fc2_scale"),
+    ):
+        assert part.storage_offset() > 0
+        assert part.untyped_storage()._cdata == (
+            getattr(layer, adapter_mod.quant_buffer_name(key)).untyped_storage()._cdata
+        )
+
     x = torch.zeros(3, 3072, dtype=torch.bfloat16)
     out = adapter.forward_full(x, (3, 0, 0))
     assert out is not None and tuple(out.shape) == (3, 3072)
-    assert "quant_config" not in captured
-    shared = captured["shared_expert"]
-    assert isinstance(shared, mindiesd.SharedExpertWeights)
-    assert tuple(shared.w_fc1.shape) == (4, 2560, 3072)
-    assert shared.modality_group_sizes == (3, 0, 0)
-    assert isinstance(captured["gate_weight"], mindiesd.MHMoEQuantWeight)
-    assert captured["gate_weight"] is refs["gate_weight"]
-    # BF16 shared fields are not touched on the quantized path.
-    assert adapter.shared_fc1 is None
+    hidden_states, passed_weights, kwargs = state["forward_calls"][0]
+    assert hidden_states is x
+    assert passed_weights is weights
+    assert kwargs == {"modality_group_sizes": (3, 0, 0)}
+    assert "quant_config" not in kwargs
 
 
 def test_t6_ut_04_adapter_quant_errors_are_not_swallowed(monkeypatch):
-    mindiesd = pytest.importorskip("mindiesd")
+    state = _install_fake_mindiesd(monkeypatch)
 
     # Missing requirement on shared/modality branch reaches config validation.
     layer = _make_quant_layer(mode="offline")
@@ -240,7 +300,7 @@ def test_t6_ut_04_adapter_quant_errors_are_not_swallowed(monkeypatch):
     delattr(layer, adapter_mod.quant_buffer_name("w_down_scale"))
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     with pytest.raises(RuntimeError, match="missing"):
-        adapter.weight_refs
+        adapter.weights
 
     # Bad buffer shape is rejected during mapping.
     layer = _make_quant_layer(mode="offline")
@@ -262,35 +322,20 @@ def test_t6_ut_04_adapter_quant_errors_are_not_swallowed(monkeypatch):
     adapter._fused_entry = unavailable
     with pytest.raises(RuntimeError, match="refusing to fall back to BF16"):
         adapter.forward_full(torch.zeros(2, 3072, dtype=torch.bfloat16), (2, 0, 0))
-    assert isinstance(adapter.weight_refs["gate_weight"], mindiesd.MHMoEQuantWeight)
+    assert adapter._weights is not None
+    assert len(state["prepare_calls"]) >= 1
 
     # Missing mindiesd raises ImportError, not a silent BF16 fallback.
     layer = _make_quant_layer(mode="offline")
+    monkeypatch.setattr(adapter_mod, "_load_fused_mhmoe_entry", _ORIGINAL_LOAD_ENTRY)
     monkeypatch.setitem(sys.modules, "mindiesd", None)
     with pytest.raises(ImportError, match="MindIE-SD"):
         adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
 
 
 def test_t6_ut_04_adapter_online_quantizes_local_shard_lazily(monkeypatch):
-    pytest.importorskip("mindiesd")
+    _install_fake_mindiesd(monkeypatch)
     layer = _make_quant_layer(mode="online", with_buffers=False, with_bf16=True)
-    # Full layer needs real tensors for the online shared BF16 cat path.
-    layer.full_layer.shared_expert_fc1 = SimpleNamespace(
-        weight=_meta((2560, 3072), torch.bfloat16),
-        num_experts=1,
-    )
-    layer.full_layer.shared_expert_fc2 = SimpleNamespace(
-        weight=_meta((3072, 1280), torch.bfloat16),
-        num_experts=1,
-    )
-    layer.full_layer.modality_specific_shared_expert_fc1 = SimpleNamespace(
-        weight=_meta((3 * 2560, 3072), torch.bfloat16),
-        num_experts=3,
-    )
-    layer.full_layer.modality_specific_shared_expert_fc2 = SimpleNamespace(
-        weight=_meta((3 * 3072, 1280), torch.bfloat16),
-        num_experts=3,
-    )
     adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
     captured = {}
 
@@ -511,7 +556,9 @@ def test_t6_pipeline_quant_config_resolution(monkeypatch):
     assert root == "/mnt/realquant"
     assert mode == "offline"
     assert config == _quant_spec_dict()
-    online, default_root, online_mode = pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="online"), 4)
+    online, default_root, online_mode = pipeline._resolve_mhmoe_quant_config(
+        _cfg(mhmoe_quant_mode="online"), 4
+    )
     assert default_root is None
     assert online_mode == "online"
     assert online == config
@@ -542,11 +589,19 @@ def test_t6_transformer_quant_config_and_drop_helpers():
     torch.nn.Module.__init__(model)
     with torch.device("meta"):
         moe = torch.nn.Module()
-        moe.register_parameter("W_gate", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16)))
-        moe.register_parameter("W_up", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16)))
-        moe.register_parameter("W_down", torch.nn.Parameter(torch.empty(2, 1280, 256, dtype=torch.bfloat16)))
+        moe.register_parameter(
+            "W_gate", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16))
+        )
+        moe.register_parameter(
+            "W_up", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16))
+        )
+        moe.register_parameter(
+            "W_down", torch.nn.Parameter(torch.empty(2, 1280, 256, dtype=torch.bfloat16))
+        )
         shared = torch.nn.Module()
-        shared.register_parameter("weight", torch.nn.Parameter(torch.empty(2560, 3072, dtype=torch.bfloat16)))
+        shared.register_parameter(
+            "weight", torch.nn.Parameter(torch.empty(2560, 3072, dtype=torch.bfloat16))
+        )
         full = Magi2MultiHeadMoELayer.__new__(Magi2MultiHeadMoELayer)
         torch.nn.Module.__init__(full)
         full.moe_mlp = moe

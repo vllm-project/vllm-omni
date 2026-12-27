@@ -368,11 +368,10 @@ class Magi2MultiHeadMoELayer(nn.Module):
         world_size = int(ep_group.world_size)
         if head_groups <= 1 or world_size % head_groups:
             return
-        position_size = world_size // head_groups
-        position = int(ep_group.rank) % position_size
-        # Matches MHMoEParallelConfig.exchange_groups()[position]: same grid
-        # position across head groups, in head-group order.
-        exchange_order = tuple(g * position_size + position for g in range(head_groups))
+        position = int(ep_group.rank) // head_groups
+        # Matches MHMoEParallelConfig.exchange_groups()[position]: contiguous
+        # full-mesh blocks (p*G .. p*G+G-1) across head segments.
+        exchange_order = tuple(position * head_groups + g for g in range(head_groups))
         if any(rank >= len(ep_to_sp) for rank in exchange_order):
             return
         self._sp_world_size = int(sp_group.world_size)
