@@ -212,7 +212,6 @@ class Zonos3PromptBuilder:
             "frame_ids": frames,
             "condition_start": condition_start,
             "condition_buckets": condition_ids(c, values, buckets),
-            "has_audio_prefix": bool((frames[-1, :10] != c.audio_pad_id).any()),
             "silence_prefill_frames": silence_frames,
         }
         if speaker_embedding is not None:

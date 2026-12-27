@@ -63,7 +63,7 @@ def _batch(req_ids: list[str]) -> _Batch:
 
 
 def test_sample_step_skips_a_request_without_state():
-    live = RequestAudio(SamplingParams(temperature=0.0, seed=1), has_audio_prefix=True)
+    live = RequestAudio(SamplingParams(temperature=0.0, seed=1), primer_frames=NUM_CODEBOOKS)
     sampler = _sampler({"live": live})
 
     output = sampler.sample_step(torch.zeros(2, 4), _batch(["gone", "live"]), None, None, None)
@@ -77,7 +77,7 @@ def test_sample_step_skips_a_request_without_state():
 
 
 def test_sample_step_continues_until_the_eoa_countdown_finishes():
-    state = RequestAudio(SamplingParams(temperature=0.0, seed=1), has_audio_prefix=True)
+    state = RequestAudio(SamplingParams(temperature=0.0, seed=1), primer_frames=NUM_CODEBOOKS)
     sampler = _sampler({"req": state})
 
     output = sampler.sample_step(torch.zeros(1, 4), _batch(["req"]), None, None, None)
@@ -134,7 +134,7 @@ def _info(req_id: str, codes: list[int]) -> dict:
         "req_id": req_id,
         "frame_ids": [[code] * (NUM_CODEBOOKS + 1) for code in codes],
         "sampling_params": SamplingParams(temperature=0.0, seed=1),
-        "has_audio_prefix": True,
+        "silence_prefill_frames": 3,
     }
 
 
@@ -156,7 +156,7 @@ def test_chunked_prefill_with_a_one_token_last_chunk():
 
 def test_mixed_prefill_and_decode_batch():
     model, infos = _talker(), [_info("decode", [5]), _info("prefill", [6, 7])]
-    state = RequestAudio(infos[0]["sampling_params"], has_audio_prefix=True)
+    state = RequestAudio(infos[0]["sampling_params"], primer_frames=NUM_CODEBOOKS)
     state.last_row = torch.full((NUM_CODEBOOKS,), 9)
     model.requests["decode"] = state
 

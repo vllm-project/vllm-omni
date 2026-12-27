@@ -26,7 +26,6 @@ def test_prompt_rows_and_roundtrip(tmp_path: Path, with_speaker: bool, release_p
     assert prompt["prompt_token_ids"] == [0] * (offset + 3 + 7 + 3)
     assert info["condition_start"] == offset
     assert info["condition_buckets"] == [10, 10, 30]
-    assert info["has_audio_prefix"]
     assert frames[offset + 3 : -3, 10].tolist() == [2, *(192 + b for b in b"hello"), 3]
     assert frames[-1, :3].tolist() == list(SILENCE_FRAME[:3])
     assert frames[-1, 3:10].tolist() == [4097] * 7

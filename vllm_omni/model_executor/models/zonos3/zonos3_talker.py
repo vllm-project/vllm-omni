@@ -334,7 +334,7 @@ class Zonos3TalkerForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             frames = info["frame_ids"]
             state = self.requests.get(req_id)
             if state is None:
-                state = RequestAudio(info["sampling_params"], bool(info["has_audio_prefix"]))
+                state = RequestAudio(info["sampling_params"], int(info["silence_prefill_frames"]))
                 self.requests[req_id] = state
             if offset < len(frames):
                 rows = torch.as_tensor(frames[offset : offset + end - start], device=x.device, dtype=torch.long)

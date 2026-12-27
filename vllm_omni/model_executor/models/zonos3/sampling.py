@@ -74,7 +74,7 @@ def sample_row(
 @dataclass
 class RequestAudio:
     params: SamplingParams
-    has_audio_prefix: bool
+    primer_frames: int
     history: deque[torch.Tensor] = field(init=False)
     generator: torch.Generator | None = None
     last_row: torch.Tensor | None = None
@@ -97,8 +97,7 @@ class RequestAudio:
         row = sample_row(
             logits, self.params, recent, self.repetition_codebooks, self.generated, self.min_frames, self.generator
         )
-        if not self.has_audio_prefix:
-            row[self.generated + 1 :] = PAD
+        row[self.primer_frames + self.generated + 1 :] = PAD
         countdown = self.countdown if self.countdown is not None else row.new_full((), -1)
         countdown = torch.where((countdown < 0) & (row == EOA).any(), NUM_CODEBOOKS + 1, countdown)
         self.countdown = countdown - (countdown > 0).to(countdown.dtype)
