@@ -1,5 +1,5 @@
 ARG VLLM_ASCEND_IMAGE=quay.nju.edu.cn/atlas-ci/vllm-ascend
-ARG VLLM_ASCEND_VERSION=v0.36.0rc0
+ARG VLLM_ASCEND_VERSION=v0.36.0
 ARG VLLM_ASCEND_DEVICE_SUFFIX=
 FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX} AS deps
 
@@ -74,7 +74,7 @@ FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
 
-ARG NPU_EXPECTED_VLLM_VERSION=0.36.0
+ARG NPU_EXPECTED_VLLM_VERSION=0.36.0rc1.dev902
 RUN --mount=type=bind,source=docker/check_npu_vllm.py,target=/tmp/check_npu_vllm.py \
     --mount=type=bind,source=vllm_omni/diffusion/diffusion_kv/initialization.py,target=vllm_omni/diffusion/diffusion_kv/initialization.py \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /tmp/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
