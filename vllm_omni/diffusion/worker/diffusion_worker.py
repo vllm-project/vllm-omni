@@ -1480,14 +1480,11 @@ class DiffusionWorker:
             request = req
 
         if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            # Never swallow a failure here, including for adapter-free requests:
+            # a failed deactivation would serve the previous request's adapter.
+            self.lora_manager.set_request_adapters(
+                request.sampling_params.lora_request, request.sampling_params.lora_scale
+            )
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
         with ctx, self._flashinfer_autotune_context([request]):
@@ -1516,12 +1513,8 @@ class DiffusionWorker:
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            # Failures propagate even without an adapter; see execute_model.
+            self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
@@ -1535,10 +1528,12 @@ class DiffusionWorker:
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
-        self._activate_step_lora(scheduler_output)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
         try:
+            # Inside the guard so a failed (de)activation retires the scheduled
+            # step state exactly like a model error.
+            self._activate_step_lora(scheduler_output)
             new_reqs = scheduler_output.scheduled_new_reqs
             tune_ctx = self._flashinfer_autotune_context(
                 [new_req.req for new_req in new_reqs],
@@ -1604,12 +1599,8 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
-        try:
-            self.lora_manager.set_request_adapters(lora_request, lora_scale)
-        except Exception as exc:
-            if lora_request is not None:
-                raise
-            logger.warning("LoRA activation skipped: %s", exc)
+        # Failures propagate even without an adapter; see execute_model.
+        self.lora_manager.set_request_adapters(lora_request, lora_scale)
 
     def remove_lora(self, adapter_id: int) -> bool:
         if self.lora_manager is None:

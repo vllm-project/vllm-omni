@@ -2451,6 +2451,30 @@ def test_set_active_adapters_single_and_empty_fall_back(monkeypatch):
     assert sorted(load_calls) == [1, 2]
 
 
+@pytest.mark.parametrize("scales", [[], 1.0])
+def test_no_adapter_request_deactivates_without_reading_scales(monkeypatch, scales):
+    """An adapter-free request after an adapter request must suspend the
+    adapter whatever its (meaningless) scales are, including an empty list."""
+    adapter_id = 7
+    req = _dummy_lora_request(adapter_id)
+    manager, layer = _suspend_harness(monkeypatch, adapter_id)
+
+    manager.set_request_adapters(req)
+    assert manager._active_adapter_id == adapter_id
+    assert layer.active_slices == (True,)
+
+    manager.set_request_adapters(None, scales)
+    assert layer.active_slices == (False,)
+    assert layer.suspend_calls == 1
+    assert manager._active_adapter_id is None
+    assert manager._suspended_adapter_id == adapter_id
+
+    manager.set_request_adapters(req)
+    assert layer.active_slices == (True,)
+    assert manager._active_adapter_id == adapter_id
+    assert manager._suspended_adapter_id is None
+
+
 def test_set_active_adapters_composed_eviction_with_transient_sources(monkeypatch):
     """Stacking loads missing sources transiently (never registered), so it
     works with the default cache capacity of 1; composed adapters still share

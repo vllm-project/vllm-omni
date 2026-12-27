@@ -1725,6 +1725,11 @@ class _RecordingLoRAManager:
         self.calls.append((adapters, scales))
 
 
+class _FailingLoRAManager:
+    def set_request_adapters(self, adapters, scales=1.0) -> None:
+        raise RuntimeError("deactivation failed")
+
+
 def _make_step_worker(lora_manager=None, *, expected_output=None):
     """Build a bare DiffusionWorker primed for execute_stepwise tests."""
     worker = object.__new__(DiffusionWorker)
@@ -1877,6 +1882,35 @@ class TestWorker:
             worker.execute_stepwise(scheduled)
 
         assert worker._step_lora_state == {"unscheduled": (None, 0.5)}
+
+    def test_no_adapter_activation_failure_retires_scheduled_lora_state(self):
+        """A failed deactivation must fail the step, not run it on the stale adapter."""
+        worker = _make_step_worker(lora_manager=_FailingLoRAManager())
+        worker._step_lora_state["unscheduled"] = (None, 0.5)
+        forwards: list[object] = []
+        worker.model_runner.execute_stepwise = forwards.append
+        scheduled = _make_batch_scheduler_output([_make_engine_request(rid) for rid in ("first", "second")])
+
+        with pytest.raises(RuntimeError, match="deactivation failed"):
+            worker.execute_stepwise(scheduled)
+
+        assert not forwards
+        assert worker._step_lora_state == {"unscheduled": (None, 0.5)}
+
+    def test_no_adapter_activation_failure_propagates_from_request_and_batch(self):
+        worker = _make_step_worker(lora_manager=_FailingLoRAManager())
+        forwards: list[object] = []
+        worker.model_runner.execute_model = lambda *args, **kwargs: forwards.append(args)
+        worker.model_runner.execute_model_batch = lambda *args, **kwargs: forwards.append(args)
+        request = _make_engine_request("req-1")
+        assert request.sampling_params.lora_request is None
+
+        with pytest.raises(RuntimeError, match="deactivation failed"):
+            worker.execute_model(request, worker.od_config)
+        with pytest.raises(RuntimeError, match="deactivation failed"):
+            worker.execute_model_batch(_make_scheduler_output(request), worker.od_config)
+
+        assert not forwards
 
 
 @pytest.mark.cpu

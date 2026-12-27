@@ -572,7 +572,12 @@ class LoRAManager:
         Multiple requests are composed into one rank-sum adapter whose deltas
         equal sum(scale_i * B_i @ A_i @ x); see _compose_lora_models().
         """
-        if lora_requests is None or isinstance(lora_requests, LoRARequest):
+        if lora_requests is None:
+            # No adapter: scales carry no meaning (and may be empty), so
+            # deactivate without reading them.
+            self.set_active_adapter(None)
+            return
+        if isinstance(lora_requests, LoRARequest):
             scale = lora_scales[0] if isinstance(lora_scales, (list, tuple)) else lora_scales
             self.set_active_adapter(lora_requests, scale)
             return
