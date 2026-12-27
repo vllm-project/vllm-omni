@@ -941,6 +941,7 @@ class MiniMaxH3DiTModel(nn.Module):
             raise ValueError("ffn_hidden_size must be positive.")
 
     attention_strategy_support = StrategyModelSupport(ulysses=True)
+    comfy_qkv: bool = False
     attention_execution = DEFAULT_ATTENTION_EXECUTION
 
     def __init__(
@@ -949,10 +950,12 @@ class MiniMaxH3DiTModel(nn.Module):
         quant_config: QuantizationConfig | None = None,
         *,
         diffusers_weights: bool | None = None,
+        comfy_image: bool = False,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
         attention_component: str = "transformer",
     ) -> None:
         super().__init__()
+        self.comfy_qkv = comfy_image
         tf_config = od_config.tf_model_config
         config_mapping = tf_config.to_dict() if hasattr(tf_config, "to_dict") else dict(tf_config)
         # The native MiniMax-H3 Hub snapshot advertises the Diffusers
@@ -1002,7 +1005,8 @@ class MiniMaxH3DiTModel(nn.Module):
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
         default_offload_adaln = (
-            cache_active
+            not comfy_image
+            and cache_active
             and quant_config is None
             and not conflicting_offload
             and (
@@ -1028,6 +1032,8 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         if raw_offload_adaln is not _unset and type(raw_offload_adaln) is not bool:
             raise ValueError("minimax_h3_adaln_offload must be a boolean")
+        if comfy_image and (online_adaln or raw_offload_adaln is True):
+            raise ValueError("Comfy curve projections must remain resident")
         if online_adaln:
             if raw_offload_adaln is True:
                 raise ValueError("minimax_h3_adaln_online cannot be combined with minimax_h3_adaln_offload=True")
@@ -1460,7 +1466,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.
-                if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
+                if self.comfy_qkv or (name.endswith(".weight_scale") and loaded_weight.numel() == 1):
                     weight_loader(param, loaded_weight)
                 else:
                     loaded_weight = _reorder_grouped_qkv_to_qkv(

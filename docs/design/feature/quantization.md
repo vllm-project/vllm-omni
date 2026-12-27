@@ -187,6 +187,10 @@ epilogue scaling and `packed_weight` VAE layers). See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
 and [INT8 guide](../../user_guide/quantization/int8.md#minimax-h3-offline-int4int8-checkpoints).
 
+The [MiniMax-H3-Image ComfyUI release](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-Image-A100.md) selects its serialized layout with `_minimax_h3.comfy_image` in the model index. The image pipeline owns the CPU mappings for the W4A8 DiT and INT8 ConvRot encoder. It stages each projection for a single CUDA or Ascend device and passes the remaining dense tensors to the existing loaders. This layout requires BF16 compute and rejects additional quantization, explicit CPU offload and sleep mode.
+
+The pruned time table already represents activated AdaLN coordinates. The token refiner stores contiguous Q, K and V rows. Only the first PDD head is absolute, so the loader adds each remaining offset to the first head before denoising. On Ascend A3 the loader expands E4M3 group scales on the host because the device cannot cast them directly.
+
 ## Model and layer integration
 
 Diffusion model constructors receive the resolved configuration and pass it to

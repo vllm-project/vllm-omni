@@ -30,6 +30,8 @@ set; Atlas 350 has its own. Atlas 800T A3 counts dies: 1, 2, 4 or 8 dies, so
 its 8-NPU command is 8 dies (4 cards). Atlas 800I A2 and Atlas 350 provide
 1, 2, 4 or 8 cards.
 
+For the 38.1 GiB ComfyUI checkpoint, use the [single-die A3 profile](#comfyui-weights-on-one-atlas-800t-a3-die) instead of the native checkpoint commands below.
+
 ## Supported model contract
 
 | Task | Endpoint | Inputs | Output |
@@ -453,3 +455,23 @@ Historical measurement on `quay.io/ascend/vllm-omni:v0.33.0rc1`; not re-measured
 | DiT DLO | `--diffusion-offload-config '{"mode":"layer","components":["dit"]}'` (add `"layer_options":{"dit":{"weight_transfer":"allgather"}}` for multiple NPUs) |
 | Text-encoder DLO | `--diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}'` (add `"layer_options":{"text_encoder":{"weight_transfer":"rank-local"}}` for multiple NPUs) |
 | VAE tile parallel | On by default with multiple NPUs (`additional_config.vae_tile_parallel`) |
+
+## ComfyUI weights on one Atlas 800T A3 die
+
+Follow [Prepare the ComfyUI weights](./MiniMax-H3-Image-A100.md#prepare-the-comfyui-weights) to link the pruned W4A8 DiT, INT8 ConvRot encoder and FP16 VAE into `h3-comfy`. The worker memory-maps packed weights on the host and transfers projections to one 64 GiB die during inference. Use a vLLM-Ascend environment with the adapter installed and a writable temporary directory that allows Triton to load compiled kernels.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 vllm serve "$PWD/h3-comfy" \
+  --omni --host 127.0.0.1 --port 18469 --enforce-eager
+```
+
+Run the [six-step generation and editing requests](./MiniMax-H3-Image-A100.md#generate-and-edit). Each edit uses the same-size generated image. The VAE reference short edge is capped at 2048 pixels.
+
+The test host had 2 TiB RAM. The container used Ubuntu 22.04.5, Python 3.12.13, PyTorch 2.13.0, torch-npu 2.13.0.post1, vLLM 0.35.0, vLLM-Ascend `e1ee54b6c` and the ComfyUI adapter on vLLM-Omni base `1c0a2708e`. Each cell is one request after server warmup, including image transfer.
+
+| Output | Generate | Edit |
+| --- | ---: | ---: |
+| 2048×2048 | 128.33 s | 139.73 s |
+| 4096×4096 | 163.09 s | 186.93 s |
+
+Both edits changed the teapot to blue. The background showed some speckling.

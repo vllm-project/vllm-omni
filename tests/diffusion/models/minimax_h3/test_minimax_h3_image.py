@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import json
 import weakref
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -625,6 +626,33 @@ def test_rope_follows_position_device_when_buffer_is_offloaded():
     assert freqs.device.type == "meta" and freqs.shape == (4, 96)
 
 
+@pytest.mark.parametrize(
+    ("flag", "world_size", "cpu_offload", "message"),
+    [
+        ("false", 1, False, "comfy_image must be a boolean"),
+        (True, 2, False, "requires one CUDA or Ascend device"),
+        (True, 1, True, "default quantization and offload"),
+    ],
+)
+def test_comfy_constraints_before_weight_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool | str, world_size: int, cpu_offload: bool, message: str
+) -> None:
+    release = {"partition": "image", "tasks": ["edit"], "pdd_fused_heads": "heads", "comfy_image": flag}
+    index = {"_class_name": "MiniMaxH3ImagePipeline", "_minimax_h3": release}
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        parallel_config=DiffusionParallelConfig(ulysses_degree=world_size),
+        enable_cpu_offload=cpu_offload,
+    )
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3i.current_omni_platform, "is_cuda", lambda: True)
+    with pytest.raises(ValueError, match=message):
+        h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
 def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatch):
     monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
     config = OmniDiffusionConfig(
@@ -762,7 +790,9 @@ def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path
     transformer._diffusers_weights = False
     transformer.independently_managed_offload_paths = lambda: ()
     transformer.adaln_cache = MiniMaxH3RuntimeAdalnCache()
-    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", lambda od_config, quant_config, attention_cls: transformer)
+    monkeypatch.setattr(
+        h3i, "MiniMaxH3DiTModel", lambda od_config, quant_config, attention_cls, comfy_image: transformer
+    )
     monkeypatch.setattr(h3i.Qwen2TokenizerFast, "from_pretrained", lambda path, subfolder, local_files_only: None)
     monkeypatch.setattr(h3i.Qwen3VLProcessor, "from_pretrained", lambda path, subfolder, local_files_only: None)
     monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("meta"))

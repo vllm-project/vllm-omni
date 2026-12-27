@@ -1,4 +1,9 @@
-# MiniMax-H3-Image for text-to-image on two RTX 3090 GPUs
+# MiniMax-H3-Image on RTX 3090
+
+- [One RTX 3090 with ComfyUI weights](#comfyui-weights-on-one-rtx-3090) supports 2K and 4K generation and editing with the 38.1 GiB checkpoint.
+- [Two RTX 3090 GPUs with native weights](#native-weights-on-two-rtx-3090-gpus) use NVLink and CPU offload for 2048×2048 text-to-image generation.
+
+## Native weights on two RTX 3090 GPUs
 
 This recipe runs native 2048x2048 text-to-image generation on two 24 GiB
 RTX 3090 GPUs with NVLink. It uses the released six-step schedule, tensor
@@ -9,7 +14,7 @@ smoke test also passed on the rebased implementation, as described below.
 The historical results do not establish current performance or qualify a fresh
 installation.
 
-## Summary
+### Summary
 
 - Vendor: MiniMax
 - Model: [MiniMaxAI/MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)
@@ -19,7 +24,7 @@ installation.
 - Precision: native checkpoint precision, BF16 DiT and FP32 image VAE
 - Maintainer: barkly1te
 
-## Supported model contract
+### Supported model contract
 
 | Setting | This deployment profile |
 | --- | --- |
@@ -36,7 +41,7 @@ been qualified for them. See the [model contract](./MiniMax-H3-Image-H200.md#sup
 for the broader interface. A 1024x1024 response uses a larger canvas and a final
 resize by default, so it is not the native 2048x2048 workload measured here.
 
-## Hardware and software
+### Hardware and software
 
 The historical run used two 24 GiB RTX 3090 GPUs joined by NVLink NV4 and a
 host with about 376 GiB total RAM. That host size is an observation, not an
@@ -57,7 +62,7 @@ for loading, the OS, and filesystem cache. Check available RAM before startup.
 The existing environment was reused. A clean environment rebuild was not part
 of that measurement.
 
-## Prepare the source and runtime
+### Prepare the source and runtime
 
 Use an upstream checkout that includes this recipe and its runtime options.
 The [paired comparison](#reproduce-the-paired-six-prompt-comparison) gives
@@ -85,7 +90,7 @@ The printed module path must be inside this checkout. The remaining commands
 run from its root. They also require the Hugging Face `hf` CLI, `curl`, `jq`,
 and `base64`.
 
-## Prepare local weights
+### Prepare local weights
 
 Use a directory on your model disk. The image checkpoint plus its external
 text encoder occupy about 126 GiB before cache or temporary copies. Obtain
@@ -117,7 +122,7 @@ symlink, over the external repository named in `model_index.json`. Keep the
 image model index, `pdd_config.json`, fused heads, tokenizer, processor,
 transformer, and VAE together. No model-index rewrite is needed.
 
-## Start the server
+### Start the server
 
 Select two free GPUs and an unused port. This command matches the measured
 profile. Keep its default attention and VAE decode policies when reproducing
@@ -151,7 +156,7 @@ Flash Attention, TP2, USP1, DP1, and unquantized weights. HWR, AllGather, and
 HSDP are outside this profile. See [exact AdaLN staging](../../docs/user_guide/diffusion/offloader/distributed_layerwise_offload.md#minimax-h3-image-exact-adaln-staging)
 for the compatibility rules.
 
-## Generate and check an image
+### Generate and check an image
 
 After loading finishes, run these commands in another terminal:
 
@@ -200,7 +205,7 @@ nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total \
   --format=csv --loop=1
 ```
 
-## Reproduce the paired six-prompt comparison
+### Reproduce the paired six-prompt comparison
 
 The [PR test results](https://github.com/vllm-project/vllm-omni/pull/10243)
 record a comparison with vLLM 0.34.0 and PyTorch 2.14.0+cu130. From the
@@ -225,7 +230,7 @@ these two configuration arguments:
   --additional-config '{"min_generation_area":4194304}'
 ```
 
-## Historical qualification
+### Historical qualification
 
 The author recorded these local results on Omni `0b74da131` plus the final
 optimization patch. The rebased branch has not repeated this campaign.
@@ -257,7 +262,7 @@ maximum observed gap of 8.441 seconds. These values describe observed memory,
 not a continuous peak bound. Sampling can miss short allocations, so do not
 treat the observed headroom as a guarantee for another host or workload.
 
-### Rebased implementation smoke test
+#### Rebased implementation smoke test
 
 On November 12, 2026, a local service smoke test used implementation commit
 `9ca183980555c0730088d4db9d9dc99402ee4b10` with documentation-only cleanup,
@@ -276,10 +281,36 @@ change. It does not repeat the five-trial performance campaign or the
 installation, fresh weight downloads, other resolutions, concurrent requests,
 editing, and other hardware require separate validation.
 
-## References
+### References
 
 - [Canonical model card and download layout](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image#download)
 - [H200 model contract and other deployment profiles](./MiniMax-H3-Image-H200.md)
 - [Distributed layerwise offloading](../../docs/user_guide/diffusion/offloader/distributed_layerwise_offload.md)
 - [Images API](../../docs/serving/image_generation_api.md)
 - [Shared text-to-image client](../../examples/online_serving/text_to_image/openai_chat_client.py), which does not expose `generator_device`; use the JSON request above for this workload
+
+## ComfyUI weights on one RTX 3090
+
+Use the 38.1 GiB [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) checkpoint for six-step generation and single-reference editing on a 24 GiB GPU. The worker memory-maps the packed weights on the CPU and transfers projections as needed.
+
+### Deployment
+
+Follow [Prepare the ComfyUI weights](./MiniMax-H3-Image-A100.md#prepare-the-comfyui-weights) to link the pruned W4A8 DiT, INT8 ConvRot encoder and FP16 VAE into `h3-comfy`. Start one worker with the default quantization and offload settings.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 vllm serve "$PWD/h3-comfy" \
+  --omni --host 127.0.0.1 --port 18469 --enforce-eager
+```
+
+### Verification
+
+Run the [generation and editing requests](./MiniMax-H3-Image-A100.md#generate-and-edit). Each edit uses the same-size generated image. The pipeline caps the reference short edge at 2048 pixels for the VAE and returns the requested output resolution.
+
+One NVIDIA GeForce RTX 3090, 62 GiB host RAM, Ubuntu 24.04.4, NVIDIA driver 610.43.02, Python 3.12.3, PyTorch 2.14.0 and vLLM 0.35.0. The measurements used the ComfyUI adapter on vLLM-Omni base `1c0a2708e`. Each cell is one request after server warmup, including image transfer. The host RAM figure describes the test machine.
+
+| Output | Generate | Edit |
+| --- | ---: | ---: |
+| 2048×2048 | 69.55 s | 95.93 s |
+| 4096×4096 | 134.58 s | 169.75 s |
+
+Both edits changed the teapot to blue. Background speckling was visible, and the 4096×4096 edit changed some details of the teapot and table.

@@ -763,6 +763,7 @@ class MiniMaxH3AdalnProj(nn.Module):
             raise ValueError(
                 f"adaln out_features mismatch: {out_features} != {expand_ratio}*{arch.hidden_size}*{modality_num}"
             )
+        self.curve_input = False
         self._adaln_cache = adaln_cache
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
@@ -880,10 +881,13 @@ class MiniMaxH3AdalnProj(nn.Module):
 
     def forward(self, t_emb: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """t_emb: [M, t_dim] -> expand_ratio tensors of [M*modality_num, H]."""
-        use_cache_boundary = self._adaln_cache is not None and (
-            self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
-        )
-        x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
+        if self.curve_input:
+            x = self.linear(t_emb.to(_BF16_DTYPE))[0]
+        else:
+            use_cache_boundary = self._adaln_cache is not None and (
+                self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
+            )
+            x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
         m = x.shape[0]
         x = x.view(m * self.modality_num, self.expand_ratio * self.hidden_size)
         return tuple(x.chunk(self.expand_ratio, dim=-1))
