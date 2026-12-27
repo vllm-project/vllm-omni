@@ -113,9 +113,11 @@ def _check_parity(rank, device, patch, *, scheduled):
 
     pipeline = torch.nn.Module()
     pipeline.transformer = model
+    pipeline.text_encoder = torch.nn.Linear(1, 1)
     pipeline._dit_modules = ["transformer"]
-    pipeline._encoder_modules = []
+    pipeline._encoder_modules = ["text_encoder"]
     pipeline._vae_modules = []
+    pipeline._resident_modules = []
     if scheduled:
         offloader = LayerWiseOffloadBackend(OffloadConfig(strategy=OffloadStrategy.LAYER_WISE), device)
     else:
