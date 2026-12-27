@@ -1672,6 +1672,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         rows: list[int],
         chunk_eos_id: int,
         sampling_metadata: SimpleNamespace,
+        row_params: list[tuple[float, float, float]],
         *,
         probs_out: dict[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -1693,13 +1694,22 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             capture_probs = self._duplex_boundary_chunk_eos_probs(rows_logits.float(), chunk_eos_id)
             for local_idx in range(len(rows)):
                 probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
-        if all_greedy:
-            return torch.argmax(rows_logits, dim=-1) == chunk_eos_id
+        # Greedy rows use argmax in both passes, even alongside sampled requests.
+        drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
+        if not drawn:
+            return rows_logits.argmax(-1) == chunk_eos_id
+        indices = index_to_device(drawn, logits.device) if len(drawn) != len(rows) else None
+        sampled_logits = rows_logits if indices is None else rows_logits[indices]
         generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
-        noise = torch.empty_like(rows_logits)
-        for local_idx, row_idx in enumerate(rows):
-            noise[local_idx].exponential_(generator=generators.get(row_idx))
-        return rows_logits.softmax(-1).div_(noise).argmax(-1) == chunk_eos_id
+        noise = torch.empty_like(sampled_logits)
+        for pos, local_idx in enumerate(drawn):
+            noise[pos].exponential_(generator=generators.get(rows[local_idx]))
+        sampled_hits = sampled_logits.softmax(-1).div_(noise).argmax(-1) == chunk_eos_id
+        if indices is None:
+            return sampled_hits
+        hits = rows_logits.argmax(-1) == chunk_eos_id
+        hits[indices] = sampled_hits
+        return hits
 
     def _minicpmo45_duplex_stage2_draws(
         self,
@@ -1886,7 +1896,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if boundary:
                 probs_out: dict[int, torch.Tensor] | None = {} if capture_rows else None
                 hits = self._minicpmo45_duplex_boundary_hits(
-                    logits, boundary, chunk_eos_id, sampling_metadata, probs_out=probs_out
+                    logits, boundary, chunk_eos_id, sampling_metadata, row_params, probs_out=probs_out
                 )
                 if probs_out is not None:
                     boundary_probs = dict(zip(boundary, _side_channel_column(probs_out, len(boundary)), strict=True))
@@ -1988,7 +1998,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if stage2_rows:
             positions_t = index_to_device([position[row_idx] for row_idx in stage2_rows], device)
             hit = (
-                self._minicpmo45_duplex_boundary_hits(logits, stage2_rows, chunk_eos_id, sampling_metadata)
+                self._minicpmo45_duplex_boundary_hits(logits, stage2_rows, chunk_eos_id, sampling_metadata, row_params)
                 if has_chunk_eos
                 else torch.zeros(len(stage2_rows), dtype=torch.bool, device=device)
             )

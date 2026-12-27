@@ -85,13 +85,21 @@ def _reference(logits, md, states, row_params, payloads=None) -> list[int]:
     Rows with a ``listen_prob_scale`` / ``listen_top_k`` payload get the released
     ``StreamDecoder.decode`` listen treatment: the listen logit scales after the
     repetition penalty, and a listen ranking within ``listen_top_k`` is returned
-    outright. The oracle uses the two
-    torch.multinomial draws from StreamDecoder.decode.
+    outright. Both passes use argmax for greedy rows and torch.multinomial
+    for sampled rows, following StreamDecoder.decode.
     """
     out = []
     for row, (temperature, top_k, top_p) in enumerate(row_params):
         generator, recent = md.generators[row], md.output_token_ids[row]
-        if len(recent) >= 4 or torch.multinomial(logits[row].softmax(-1), 1, generator=generator).item() == CHUNK_EOS:
+        if len(recent) >= 4:
+            out.append(CHUNK_EOS)
+            continue
+        boundary = (
+            logits[row].argmax()
+            if temperature <= 0
+            else torch.multinomial(logits[row].softmax(-1), 1, generator=generator)
+        )
+        if boundary.item() == CHUNK_EOS:
             out.append(CHUNK_EOS)
             continue
         row_logits = logits[row : row + 1].clone()
@@ -186,6 +194,28 @@ def test_seeded_listen_speak_transition_matches_stream_decoder(device, sequence)
         expected = torch.multinomial(probs, 1, generator=reference).item()
         assert actual == [expected]
         assert torch.equal(md.generators[0].get_state(), reference.get_state())
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
+)
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("winner", [CHUNK_EOS, LISTEN])
+def test_mixed_batch_greedy_boundary_uses_argmax_without_rng(monkeypatch, deferred, winner, device):
+    model, _, md, steps = _setup(0, turns_open=False)
+    md.generators = {row: torch.Generator(device=device).manual_seed(100 + row) for row in range(6)}
+    if not deferred:
+        monkeypatch.setattr(model, "_sample_minicpmo45_native_duplex_rows_deferred", lambda *a, **k: None)
+    logits = steps[0]
+    logits[4].fill_(-torch.inf)
+    logits[4, [CHUNK_EOS, LISTEN]] = 0.0
+    logits[4, winner] = 0.01
+    before = md.generators[4].get_state()
+    tokens, pending = _run(model, md, [logits.to(device)])
+    assert pending == [deferred]
+    assert tokens[0][4] == winner
+    assert torch.equal(md.generators[4].get_state(), before)
 
 
 @pytest.mark.parametrize("all_greedy", [False, True])

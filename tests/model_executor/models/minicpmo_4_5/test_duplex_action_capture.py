@@ -156,6 +156,8 @@ def test_capture_logprobs_ignore_truncation_and_repetition_penalty() -> None:
     ):
         model, states, md, steps = _setup(0)
         _enable_capture(model)
+        # Keep the same winning token across truncation and penalty settings.
+        steps[0][0, 23] = 6.0
         if top_k is not None:
             md.top_k, md.top_p = torch.full((6,), top_k), torch.full((6,), top_p)
         for row, tokens in history.items():
@@ -407,9 +409,8 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
     pinned distribution yields ``sampled`` with logprob exactly 0 (log 1):
     indistinguishable from the policy choosing to listen. The record is
     ``forced``/``force_listen`` with the protocol's no-draw logprob slot. Only
-    the record changes: the draws still run, so the generator advances as
-    before (the trainer's replay mirrors that sequence) and the other rows'
-    records are those of the same step without the mask.
+    the record changes. The sampled row still consumes its draws and the
+    greedy row consumes none. Other rows keep their unmasked records.
     """
     forced = {0, 4}  # a sampled row and a greedy one: the mask, not the argmax, decides
     records: dict[bool, tuple[list[int], dict[str, dict[str, Any]]]] = {}
@@ -424,7 +425,8 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
             payload: dict[str, object] | None = {"is_speech": False}
         else:
             payload = {"force_listen": pinned}
-        rows = tuple(_capture_row(row, payload=payload if row in forced else None) for row in range(6))
+        # Each row needs its own capture generator to check its RNG consumption.
+        rows = tuple(_capture_row(row, epoch=row, payload=payload if row in forced else None) for row in range(6))
         model._minicpmo45_duplex_payload_for_row = lambda row, rows=rows: rows[row].payload
         logits = steps[0].clone()
         model.prepare_duplex_sampling(logits, md, rows)
@@ -437,11 +439,8 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
             {k: decode_unit_payload(v) for k, v in _published(model).items()},
         )
         if pinned:
-            assert all(
-                not torch.equal(step.generators[row].get_state(), before[row])
-                for row in forced
-                if row in step.generators
-            )
+            assert not torch.equal(step.generators[0].get_state(), before[0])
+            assert torch.equal(step.generators[4].get_state(), before[4])
 
     tokens, entries = records[True]
     baseline_tokens, baseline = records[False]

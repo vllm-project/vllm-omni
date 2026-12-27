@@ -2311,8 +2311,10 @@ for `<|chunk_eos|>`. On a miss it draws again from the filtered distribution.
 The second draw divides by the scalar temperature before rounding the
 scaled logits to their original dtype. The top-p probabilities and cumulative
 mass use that dtype, including at a tied cutoff. Both draws assign random
-values in vocabulary order using each request's generator. A fixed seed can therefore produce different output from earlier
-vLLM-Omni versions. End-to-end transcripts can also differ from the reference
+values in vocabulary order using each request's generator. Greedy requests
+use argmax in both passes and consume no random numbers, including in a
+batch with sampled requests. A fixed seed can produce different output from
+earlier vLLM-Omni versions. End-to-end transcripts can also differ from the reference
 when logits differ or speech synthesis consumes random numbers in the same
 stream as text generation.
 
