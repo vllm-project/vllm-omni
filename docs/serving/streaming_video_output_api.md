@@ -374,9 +374,18 @@ extra timing is taken. When enabled, these frames carry a `perf` object with
 - `session.done` and terminal `error` frames: `chunks_sent`, `trailer_flush_ms`,
   `send_wait_ms` (per-chunk `transport_chunk_index` and `send_wait_ms`, the first
   512 chunks only), `send_wait_ms_truncated` and `send_wait_ms_summary`
-  (`count`, `mean`, `p50`, `p95`, `max`; percentiles cover only the retained
-  entries when truncated).
+  (`count`, `mean`, `p50`, `p95`, `max`). A send is completed only when both
+  its metadata and media writes finish. `send_wait_ms` and
+  `send_wait_ms_summary` cover completed sends only, and the retained samples
+  supply the percentiles. If a send is cancelled, the frame also carries
+  `cancelled_send_wait_ms`, the elapsed time from before lock acquisition
+  until cancellation is observed during either write. It includes the lock
+  wait and any grace wait. The cancelled chunk's transport index equals
+  `chunks_sent`, and the field does not identify the cancellation source.
 
 Samples from results that produced no media packet are reported later in
 `pending_samples`. The `realtime-video` benchmark aggregates these fields into
-per-session and pooled `diagnostics` when present.
+per-session and pooled `diagnostics` when present. There, `send_wait_ms` is
+labelled `"send_wait_ms_scope": "completed_sends"`, and cancelled sends are
+summarized separately in `cancelled_send_wait_ms` only when a session reported
+one.

@@ -337,6 +337,7 @@ def _collect_session_perf_samples(
     media_encode_ms: list[float] = []
     trailer_flush_ms: list[float] = []
     send_wait_ms: list[float] = []
+    cancelled_send_wait_ms: list[float] = []
     peak_memory_mb: list[float] = []
     trailer_flush_from_chunk: float | None = None
 
@@ -403,6 +404,8 @@ def _collect_session_perf_samples(
             for entry in raw_send_waits:
                 if isinstance(entry, dict) and _is_finite_number(entry.get("send_wait_ms")):
                     send_wait_ms.append(float(entry["send_wait_ms"]))
+        if _is_finite_number(done_perf.get("cancelled_send_wait_ms")):
+            cancelled_send_wait_ms.append(float(done_perf["cancelled_send_wait_ms"]))
         if done_perf.get("send_wait_ms_truncated") is True:
             send_wait_truncated = True
             summary = done_perf.get("send_wait_ms_summary")
@@ -418,6 +421,7 @@ def _collect_session_perf_samples(
         "media_encode_ms": media_encode_ms,
         "trailer_flush_ms": trailer_flush_ms,
         "send_wait_ms": send_wait_ms,
+        "cancelled_send_wait_ms": cancelled_send_wait_ms,
         "send_wait_truncated": send_wait_truncated,
         "done_send_wait_summary": done_send_wait_summary,
         "send_wait_session_totals": _extract_valid_send_wait_totals(
@@ -450,7 +454,7 @@ def _summarize_perf_samples(samples: dict[str, Any]) -> dict[str, Any]:
     else:
         send_wait_summary = _summarize_diagnostic_ms(samples["send_wait_ms"])
     peak_memory_samples = samples["peak_memory_mb"]
-    return {
+    summary: dict[str, Any] = {
         "stage_durations_ms": {
             "all": {stage: _summarize_diagnostic_ms(vals) for stage, vals in sorted(samples["stage_all"].items())},
             "steady": {
@@ -460,9 +464,13 @@ def _summarize_perf_samples(samples: dict[str, Any]) -> dict[str, Any]:
         "encode_queue_ms": _summarize_diagnostic_ms(samples["encode_queue_ms"]),
         "media_encode_ms": _summarize_diagnostic_ms(samples["media_encode_ms"]),
         "send_wait_ms": send_wait_summary,
+        "send_wait_ms_scope": "completed_sends",
         "trailer_flush_ms": _summarize_diagnostic_ms(samples["trailer_flush_ms"]),
         "max_peak_memory_mb": round(max(peak_memory_samples), 4) if peak_memory_samples else None,
     }
+    if samples.get("cancelled_send_wait_ms"):
+        summary["cancelled_send_wait_ms"] = _summarize_diagnostic_ms(samples["cancelled_send_wait_ms"])
+    return summary
 
 
 def _build_session_diagnostics(
@@ -492,6 +500,7 @@ def _aggregate_session_diagnostics(
         "media_encode_ms": [],
         "trailer_flush_ms": [],
         "send_wait_ms": [],
+        "cancelled_send_wait_ms": [],
         "send_wait_truncated": False,
         "done_send_wait_summary": None,
         "pooled_send_wait_totals": None,
@@ -523,6 +532,7 @@ def _aggregate_session_diagnostics(
         pooled["media_encode_ms"].extend(samples["media_encode_ms"])
         pooled["trailer_flush_ms"].extend(samples["trailer_flush_ms"])
         pooled["send_wait_ms"].extend(samples["send_wait_ms"])
+        pooled["cancelled_send_wait_ms"].extend(samples["cancelled_send_wait_ms"])
         pooled["peak_memory_mb"].extend(samples["peak_memory_mb"])
         if samples["send_wait_truncated"]:
             pooled["send_wait_truncated"] = True

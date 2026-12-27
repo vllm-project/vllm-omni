@@ -3359,7 +3359,7 @@ def test_ar_text_projection_activates_offloaded_transformer(monkeypatch, fail):
     assert len(events) == count  # Cache hit must not reload transformer weights.
 
 
-def test_profiler_sync_guard_skips_unspecified_platform_and_not_implemented(monkeypatch) -> None:
+def test_profiler_sync_guard_skips_unspecified_platform_and_propagates_not_implemented(monkeypatch) -> None:
     import vllm_omni.diffusion.profiler.diffusion_pipeline_profiler as profiler_mod
     from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
 
@@ -3382,7 +3382,8 @@ def test_profiler_sync_guard_skips_unspecified_platform_and_not_implemented(monk
             synchronize=_raise_not_impl,
         ),
     )
-    profiler_mod._sync_if_useful()
+    with pytest.raises(NotImplementedError):
+        profiler_mod._sync_if_useful()
     assert calls == ["sync"]
 
 

@@ -1282,6 +1282,8 @@ def test_finalize_summarizes_perf_diagnostics_for_all_and_steady_chunks() -> Non
     assert agg_diag["media_encode_ms"]["count"] == 9
     assert agg_diag["send_wait_ms"]["count"] == 9
     assert agg_diag["send_wait_ms"]["mean"] == pytest.approx(6.0)
+    assert agg_diag["send_wait_ms_scope"] == "completed_sends"
+    assert "cancelled_send_wait_ms" not in agg_diag
     assert agg_diag["trailer_flush_ms"]["mean"] == pytest.approx(4.25)
     assert agg_diag["max_peak_memory_mb"] == pytest.approx(2080.0)
     # Timed benchmark metrics remain intact.
@@ -1378,7 +1380,14 @@ def test_diagnostics_pools_truncated_multi_session_send_waits_and_marks_partial(
         _aggregate_session_diagnostics,
     )
 
-    def _make_output(req_id: str, wire_vals: list[float], *, truncated: bool, summary: dict[str, object] | None):
+    def _make_output(
+        req_id: str,
+        wire_vals: list[float],
+        *,
+        truncated: bool,
+        summary: dict[str, object] | None,
+        cancelled_ms: float | None = None,
+    ):
         done_event = {
             "type": "session.done",
             "chunks": len(wire_vals),
@@ -1390,6 +1399,7 @@ def test_diagnostics_pools_truncated_multi_session_send_waits_and_marks_partial(
                 "send_wait_ms": [{"transport_chunk_index": i, "send_wait_ms": val} for i, val in enumerate(wire_vals)],
                 "send_wait_ms_truncated": truncated,
                 "send_wait_ms_summary": summary,
+                **({"cancelled_send_wait_ms": cancelled_ms} if cancelled_ms is not None else {}),
             },
         }
         sr = SessionResult(
@@ -1424,9 +1434,17 @@ def test_diagnostics_pools_truncated_multi_session_send_waits_and_marks_partial(
         [10.0, 20.0],
         truncated=False,
         summary={"count": 2, "mean": 15.0, "p50": 15.0, "p95": 19.5, "max": 20.0},
+        cancelled_ms=2500.0,
+    )
+    out2 = _make_output(
+        "req-2",
+        [],
+        truncated=False,
+        summary={"count": 0, "mean": None, "p50": None, "p95": None, "max": None},
+        cancelled_ms=1500.0,
     )
 
-    pooled = _aggregate_session_diagnostics([out0, out1], warmup_chunks=6, num_chunks=9)
+    pooled = _aggregate_session_diagnostics([out0, out1, out2], warmup_chunks=6, num_chunks=9)
     assert pooled is not None
     sw = pooled["send_wait_ms"]
     assert sw["count"] == 602
@@ -1435,6 +1453,8 @@ def test_diagnostics_pools_truncated_multi_session_send_waits_and_marks_partial(
     assert sw["truncated"] is True
     assert sw["partial_percentiles"] is True
     assert sw["percentiles_sample_count"] == 5
+    assert pooled["send_wait_ms_scope"] == "completed_sends"
+    assert pooled["cancelled_send_wait_ms"] == {"count": 2, "mean": 2000.0, "p50": 2000.0, "p95": 2450.0, "max": 2500.0}
 
 
 def test_diagnostics_extracts_partial_perf_from_terminal_error_event() -> None:
@@ -1452,6 +1472,7 @@ def test_diagnostics_extracts_partial_perf_from_terminal_error_event() -> None:
             "send_wait_ms": [{"transport_chunk_index": 0, "send_wait_ms": 4.5}],
             "send_wait_ms_truncated": False,
             "send_wait_ms_summary": {"count": 1, "mean": 4.5, "p50": 4.5, "p95": 4.5, "max": 4.5},
+            "cancelled_send_wait_ms": 2050.0,
         },
     }
     sr = SessionResult(
@@ -1468,4 +1489,6 @@ def test_diagnostics_extracts_partial_perf_from_terminal_error_event() -> None:
     assert diag is not None
     assert diag["send_wait_ms"]["count"] == 1
     assert diag["send_wait_ms"]["mean"] == pytest.approx(4.5)
+    assert diag["send_wait_ms_scope"] == "completed_sends"
+    assert diag["cancelled_send_wait_ms"] == {"count": 1, "mean": 2050.0, "p50": 2050.0, "p95": 2050.0, "max": 2050.0}
     assert diag["trailer_flush_ms"]["mean"] == pytest.approx(1.25)

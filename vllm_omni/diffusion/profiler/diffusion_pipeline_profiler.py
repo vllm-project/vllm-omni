@@ -25,10 +25,7 @@ def _sync_if_useful() -> None:
     if callable(is_unspecified) and is_unspecified():
         return
     if current_omni_platform.is_available() and not current_omni_platform.is_graph_capturing():
-        try:
-            current_omni_platform.synchronize()
-        except NotImplementedError:
-            pass
+        current_omni_platform.synchronize()
 
 
 def profiler(name: str, func: Callable, instance: Any) -> Callable:

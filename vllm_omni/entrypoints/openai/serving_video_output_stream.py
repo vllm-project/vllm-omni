@@ -157,6 +157,7 @@ class _VideoStreamPerfState:
         "send_wait_max_ms",
         "send_wait_retained_ms",
         "send_wait_entries",
+        "cancelled_send_wait_ms",
     )
 
     def __init__(self) -> None:
@@ -170,6 +171,7 @@ class _VideoStreamPerfState:
         self.send_wait_max_ms: float = 0.0
         self.send_wait_retained_ms: list[float] = []
         self.send_wait_entries: list[dict[str, Any]] = []
+        self.cancelled_send_wait_ms: float | None = None
 
     def compute_stage_deltas_ms(self, raw_stage_durations: Any) -> dict[str, float]:
         deltas: dict[str, float] = {}
@@ -297,6 +299,8 @@ class _VideoStreamPerfState:
                 overall_max=self.send_wait_max_ms,
             ),
         }
+        if self.cancelled_send_wait_ms is not None:
+            done_perf["cancelled_send_wait_ms"] = round(self.cancelled_send_wait_ms, 4)
         if self.pending_media_samples:
             done_perf["pending_samples"] = list(self.pending_media_samples)
         return done_perf
@@ -645,8 +649,15 @@ class OmniStreamingVideoOutputHandler:
                             if not acquired:
                                 return
                             metadata["transport_chunk_index"] = chunks_sent
-                            await transport.send_json(metadata)
-                            await transport.send_bytes(chunk)
+                            try:
+                                await transport.send_json(metadata)
+                                await transport.send_bytes(chunk)
+                            except asyncio.CancelledError:
+                                if perf_state is not None:
+                                    perf_state.cancelled_send_wait_ms = max(
+                                        0.0, (_perf_counter() - send_started_at) * 1000.0
+                                    )
+                                raise
                             chunk_sent = True
                             if perf_state is not None:
                                 perf_state.record_send_wait(

@@ -3446,6 +3446,7 @@ async def test_stall_watchdog_preserves_error_across_send_lock_backpressure_past
     assert len(err_perf["send_wait_ms"]) == 1
     assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
     assert err_perf["send_wait_ms"][0]["send_wait_ms"] >= 1000.0
+    assert "cancelled_send_wait_ms" not in err_perf
     engine.abort.assert_awaited_once()
     assert not (asyncio.all_tasks() - tasks_before)
 
@@ -3870,6 +3871,7 @@ async def test_unpaced_wedged_media_send_aborts_and_tears_down_promptly(
         assert err_perf["send_wait_ms_summary"]["count"] == 1
         assert len(err_perf["send_wait_ms"]) == 1
         assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+        assert err_perf["cancelled_send_wait_ms"] >= 1000.0
 
 
 @pytest.mark.asyncio
@@ -3914,6 +3916,9 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
     )
     handler._stall_media_send_grace_s = 0.5
     assert handler._is_video_stream_perf_enabled() is False
+    import vllm_omni.entrypoints.openai.serving_video_output_stream as stream_mod
+
+    perf_counter_spy = mocker.spy(stream_mod, "_perf_counter")
 
     async def abort_and_signal(request_id: str, *, timeout: float | None = None) -> None:
         del request_id, timeout
@@ -3958,6 +3963,7 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
     assert ws.sent[-1] is terminal_frames[0]
     # Diagnostics off: no frame carries perf data.
     assert not any("perf" in m for m in ws.sent_json)
+    perf_counter_spy.assert_not_called()
     assert b"media0" in ws.sent
     assert (b"media1" in ws.sent) is send_recovers
 
