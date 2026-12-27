@@ -263,7 +263,7 @@ from .regenerate import (
     regenerate_schedule,
     resolve_regenerate_adapter,
 )
-from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, X0Pin
 from .startup_lora import MiniMaxH3StartupLoRA, load_startup_peft_adapter
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
@@ -438,6 +438,7 @@ _STEP_SHAPE = "minimax_h3_shape"
 _STEP_TRANSFORMER = "minimax_h3_transformer"
 _STEP_VIDEO_EDIT = "minimax_h3_video_edit"
 _STEP_AUDIO_EDIT = "minimax_h3_audio_edit"
+_STEP_PINS = "minimax_h3_pins"
 
 
 def _read_base_schedule(release: Mapping[str, Any]) -> DMD2SigmaSchedule | None:
@@ -712,6 +713,26 @@ def _check_replicated_across_dit_ranks(fingerprint: torch.Tensor | None, *, what
             f"{what} differs across {world_size} DiT ranks; device RNG streams must match "
             "(use identical GPU models in one SP group)"
         )
+
+
+def _edit_pin(edit: MiniMaxH3LatentEdit | None) -> X0Pin | None:
+    """Return the x0 pin of a latent ``edit`` that holds whole rows at clean values, or ``None`` without an edit.
+
+    ``edit`` must noise every row (noise mask all ones) and have a 1-D restore mask of 0 and 1, as the
+    ``continuation_pin`` and ``continue_into`` edits do. Returns ``(rows, held)``: the indices of the rows whose
+    restore mask is 0 and their clean values. Raises ``RuntimeError`` for any other edit.
+    """
+    if edit is None:
+        return None
+    restore = edit.restore_mask_rows
+    if (
+        restore.ndim != 1
+        or not bool(torch.all(edit.mask_rows == 1.0))
+        or not bool(torch.all((restore == 0) | (restore == 1)))
+    ):
+        raise RuntimeError("Pika H3 Flex x0 pins take only edits that hold whole rows at clean values")
+    rows = (restore == 0).nonzero().view(-1)
+    return rows, edit.clean_rows.index_select(0, rows)
 
 
 def _dit_rank_world() -> tuple[Any, int, int]:
@@ -3141,7 +3162,10 @@ class MiniMaxH3Pipeline(
         source draws the initial rows and the visual condition augmentation and is
         returned as ``noise_source`` (``None`` elsewhere). Building it is collective
         over the DiT ranks: a rank that fails raises on every rank, and noise that
-        differs across ranks raises ``RuntimeError``.
+        differs across ranks raises ``RuntimeError``. There the latent edits that
+        ``continuation_pin`` and ``continue_into`` build are returned as ``pins``
+        (see :func:`_edit_pin`, which raises ``RuntimeError`` for any other edit)
+        instead of ``video_edit`` and ``audio_edit``; ``pins`` is ``None`` otherwise.
         """
         pika = self._pika_spec
         noise_source: PikaNoise | None = None
@@ -3458,6 +3482,10 @@ class MiniMaxH3Pipeline(
                 audio_edit_restore_mask_rows,
             )
 
+        pins = None
+        if noise_source is not None and (video_edit is not None or audio_edit is not None):
+            pins = (_edit_pin(video_edit), _edit_pin(audio_edit))
+            video_edit = audio_edit = None
         if self._variant.pdd:
             from .pdd import pdd_sigmas
 
@@ -3468,6 +3496,7 @@ class MiniMaxH3Pipeline(
         return {
             "branch": branch,
             "noise_source": noise_source,
+            "pins": pins,
             # The request-mode loop moves these onto the device itself; step mode
             # keeps them resident across steps, so normalize once for both.
             "video_rows": initial_video.to(device=self.device, dtype=torch.float32),
@@ -3654,6 +3683,7 @@ class MiniMaxH3Pipeline(
                     begin_step=begin_step,
                     update_progress=lambda step, video, audio: progress.update(),
                     noise_source=inputs["noise_source"],
+                    pins=inputs["pins"],
                 )
             if workspaces is not None and offloader.cache is not None:
                 workspaces[layout] = offloader.cache.workspace
@@ -4518,7 +4548,7 @@ class MiniMaxH3Pipeline(
                     )
                 ):
                     raise OmniClientError(
-                        f"{pika.name} supports plain Ref2VA requests only: "
+                        f"{pika.name} supports plain Ref2VA requests and continue_from/continue_into chains only: "
                         "no control, timeline guides or latent-mask editing"
                     )
                 if pika is not None and self._resolve_latent_refine(sampling.extra_args or {}) is not None:
@@ -6102,6 +6132,7 @@ class MiniMaxH3Pipeline(
                 ),
                 _STEP_VIDEO_EDIT: inputs.get("video_edit"),
                 _STEP_AUDIO_EDIT: inputs.get("audio_edit"),
+                _STEP_PINS: inputs.get("pins"),
                 _STEP_SHAPE: {
                     "height": context["height"],
                     "width": context["width"],
@@ -6170,6 +6201,7 @@ class MiniMaxH3Pipeline(
                         attention_sigma_schedule=request.attention_sigma_schedule,
                         attention_schedule_trace=request.attention_schedule_trace,
                         grid_sigma_x0=name == RENOISE_SAMPLER,
+                        pins=request.extra.get(_STEP_PINS),
                     )
                     request.extra[_STEP_MODEL_ROWS] = adapter.model_rows
                     models[sample] = adapter

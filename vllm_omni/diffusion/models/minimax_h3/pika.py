@@ -138,10 +138,10 @@ class PikaSpec:
         The request must target ``self.task`` and leave sampling to the release: ``num_inference_steps``,
         ``flow_shift`` and ``audio_flow_shift`` omitted or equal to the release values; no timesteps, sigmas,
         sampler, request LoRA, regenerate, keep_steps or reference_resize_mode; one full-mode window without
-        continuation prompts, ``continue_from`` or ``continue_into``; native audio; no ``quality=high``; and one
-        output per request. Control, timeline guides, latent-mask edits and ``latent_refine`` are refused by the
-        pipeline, not here. Raises ``ValueError`` naming the field, or ``TypeError`` for a ``num_inference_steps``
-        of the wrong type.
+        continuation prompts (``continue_from`` and ``continue_into`` chain such windows); native audio; no
+        ``quality=high``; and one output per request. Control, timeline guides, latent-mask edits and
+        ``latent_refine`` are refused by the pipeline, not here. Raises ``ValueError`` naming the field, or
+        ``TypeError`` for a ``num_inference_steps`` of the wrong type.
         """
         if task != self.task:
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
@@ -167,11 +167,9 @@ class PikaSpec:
         if resolve_long_video_mode(extra, task) != "full" or extra.get("continuation_prompts") is not None:
             raise ValueError(
                 f"{self.name} generates one window per request (no long_video_mode=continuation or "
-                "continuation_prompts; send long_video_mode=full with long_video)"
+                "continuation_prompts; send long_video_mode=full with long_video, or chain requests with "
+                "continue_from)"
             )
-        for key in ("continue_from", "continue_into"):
-            if extra.get(key) is not None:
-                raise ValueError(f"{self.name} serves single requests; {key} is not supported")
         if extra.get("audio_mode", "native") != "native":
             raise ValueError(f"{self.name} requires audio_mode=native")
         if extra.get("regenerate", False):
