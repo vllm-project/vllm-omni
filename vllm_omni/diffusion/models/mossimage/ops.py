@@ -3,14 +3,23 @@
 """Inference kernels preserving MOSSImage's eager BF16 rounding boundaries."""
 
 import torch
-from torch.torch_version import TorchVersion
+from packaging.version import InvalidVersion, Version
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+
+def _supports_matched_reduction(torch_version: str) -> bool:
+    # Include nightly and release candidate builds of supported minor versions.
+    try:
+        return Version(torch_version).release[:2] >= (2, 13)
+    except InvalidVersion:
+        return False
+
 
 # The vectorized reduction below matches the CUDA mean kernel (Reduce.cuh) of
 # torch 2.13 and 2.14, whose per-thread accumulation and warp-reduction order
 # are unchanged. tests/diffusion/test_mossimage_ops.py checks exactness against
 # eager, so a later torch release that changes the order fails there.
-_MATCHED_REDUCTION = TorchVersion(torch.__version__) >= (2, 13)
+_MATCHED_REDUCTION = _supports_matched_reduction(torch.__version__)
 
 if HAS_TRITON:
     from triton.language.extra.cuda import libdevice
