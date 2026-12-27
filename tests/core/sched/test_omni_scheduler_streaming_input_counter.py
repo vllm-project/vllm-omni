@@ -10,7 +10,7 @@ parks in a waiting queue as ``WAITING_FOR_STREAMING_REQ``, ``-1`` when the
 next update arrives or the request is finished) and
 ``Scheduler.get_num_unfinished_requests`` *subtracts* it from the waiting
 queues. Omni rewrites ``request.status`` outside both hooks -- the
-chunk-transfer adapter's park/restore and
+chunk coordinator's park/restore and
 ``_realign_request_status_to_queues`` -- so a counted request can leave
 ``WAITING_FOR_STREAMING_REQ`` without the matching decrement and inflate the
 counter for the lifetime of the process.
@@ -54,7 +54,6 @@ _SCHEDULER_PARAMS = [
 
 def _make_scheduler(scheduler_cls, *, requests, running, waiting, counter, skipped=None):
     scheduler = scheduler_cls.__new__(scheduler_cls)
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = None
     scheduler.requests = requests
     scheduler.running = running
@@ -119,14 +118,13 @@ def test_resync_counts_parked_requests_in_kv_holding_waiting() -> None:
 
 
 def test_ar_schedule_resyncs_before_delegating_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pins placement in ``schedule``: the chunk-transfer adapter rewrites
+    """Pins placement in ``schedule``: the chunk coordinator rewrites
     status during ``process_pending_chunks``, so the resync has to run after
     that and before upstream schedules, while ``self.waiting`` is still the
     real queue."""
     parked = _StubRequest("req-resumed", RequestStatus.RUNNING)
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
     scheduler._model_input_streams = {}
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = None
     scheduler.requests = {parked.request_id: parked}
     scheduler.running = [parked]

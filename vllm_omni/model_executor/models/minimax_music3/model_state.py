@@ -36,9 +36,9 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from .talker import MiniMaxMusic3TalkerForConditionalGeneration

@@ -8,7 +8,7 @@ import logging
 
 import pytest
 
-from tests.diffusion.weight_management.fakes import FakeStackFactory, make_startup_context, run_stack
+from tests.diffusion.weight_management.fakes import FakeRuntimeFactory, make_startup_context, run_startup
 from vllm_omni.diffusion.weight_management.errors import (
     STEP_ERROR_TYPES,
 )
@@ -37,12 +37,12 @@ PRE_WRITE_POINTS = {
 
 @pytest.mark.parametrize("point", sorted(STEP_ERROR_TYPES))
 def test_fault_at_every_startup_step_cleans_up_once(point):
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     ctx = make_startup_context(stage_id=1)
     expected_type = STEP_ERROR_TYPES[point]
 
     with pytest.raises(expected_type) as exc_info:
-        run_stack(ctx, factory, fail_at=point)
+        run_startup(ctx, factory, fail_at=point)
 
     err = exc_info.value
     assert err.stage_id == 1
@@ -83,10 +83,10 @@ def test_compile_setup_fault_warns_and_returns_committed_handle(caplog, monkeypa
     from tests.diffusion.weight_management.fakes import FakeOffloader
 
     monkeypatch.setattr(FakeOffloader, "setup_compile", Mock(side_effect=RuntimeError("compile failed")))
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     ctx = make_startup_context(compile_enabled=True)
     with caplog.at_level(logging.WARNING):
-        handle = run_stack(ctx, factory=factory)
+        handle = run_startup(ctx, factory=factory)
     assert handle.state is LoadState.COMMITTED
     assert any("setup_compile failed" in rec.getMessage() for rec in caplog.records)
     handle.close()
@@ -99,7 +99,7 @@ def test_cleanup_failure_preserves_startup_error_and_confirmation(point, cleanup
     from vllm_omni.diffusion.weight_management.group import GroupConfirmation
     from vllm_omni.platforms import current_omni_platform
 
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     group = GroupConfirmation(world_size=1)
     exchanged = []
     exchange = group.exchange
@@ -120,7 +120,7 @@ def test_cleanup_failure_preserves_startup_error_and_confirmation(point, cleanup
         monkeypatch.setattr(current_omni_platform, "empty_cache", fail_cleanup)
     context = make_startup_context(stage_id=7)
     with caplog.at_level(logging.ERROR), pytest.raises(STEP_ERROR_TYPES[point]) as caught:
-        run_stack(context, factory, group, fail_at=point)
+        run_startup(context, factory, group, fail_at=point)
     error = caught.value
     assert str(error.__cause__) == f"failed at {point}"
     assert (error.stage_id, error.rank, error.world_size) == (7, 0, 1)
@@ -140,7 +140,7 @@ def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(interrupt, 
     from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeLoader
     from vllm_omni.diffusion.weight_management.group import GroupConfirmation
 
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     group = GroupConfirmation(world_size=1)
     exchanged = []
     exchange = group.exchange
@@ -164,7 +164,7 @@ def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(interrupt, 
         monkeypatch.setattr(FakeHostStorage, "close", cancel)
     context = make_startup_context()
     with pytest.raises(interrupt, match="cancel startup"):
-        run_stack(context, factory, group, fail_at="write" if source == "storage" else None)
+        run_startup(context, factory, group, fail_at="write" if source == "storage" else None)
     assert exchanged[-1] == "point2_ready"
     assert factory.offloader is not None
     assert factory.offloader.slot_closed == 1
@@ -185,7 +185,7 @@ def test_group_setup_failure_survives_loader_close(monkeypatch):
     monkeypatch.setattr(group, "create_allgather_groups", fail_setup)
     monkeypatch.setattr(FakeLoader, "close", fail_close)
     with pytest.raises(STEP_ERROR_TYPES["confirm"], match="group construction failed"):
-        run_stack(make_startup_context(), factory=FakeStackFactory())
+        run_startup(make_startup_context(), factory=FakeRuntimeFactory())
 
 
 def test_failed_write_releases_model_before_final_confirmation(monkeypatch):
@@ -208,7 +208,7 @@ def test_failed_write_releases_model_before_final_confirmation(monkeypatch):
 
     monkeypatch.setattr(FakeLoader, "write", fail_write)
     with pytest.raises(STEP_ERROR_TYPES["write"]) as error:
-        run_stack(make_startup_context(), factory=FakeStackFactory(), group=Channel())
+        run_startup(make_startup_context(), factory=FakeRuntimeFactory(), group=Channel())
     assert isinstance(error.value.__cause__, ValueError)
     assert refs[0]() is None
 
@@ -243,7 +243,7 @@ def test_exchange_timeout_reports_stage_id():
             raise ConfirmationTimeoutError("deadline", phase=point)
 
     with pytest.raises(ConfirmationTimeoutError) as error:
-        run_stack(make_startup_context(stage_id=7), factory=FakeStackFactory(), group=Channel())
+        run_startup(make_startup_context(stage_id=7), factory=FakeRuntimeFactory(), group=Channel())
     assert error.value.stage_id == 7
 
 

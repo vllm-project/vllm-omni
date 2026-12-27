@@ -222,7 +222,7 @@ def test_v1_preprocess_delta_preserves_existing_codes_audio():
 
 
 def test_mrv2_preprocess_delta_preserves_existing_codes_audio():
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
     model = _make_voxtral_tts_model()
     audio_tokens = torch.tensor([[[5, 6, 7, 8]]])
@@ -351,7 +351,7 @@ def test_store_feedback_frames_updates_only_history(keep_history_on_device):
 
 
 def test_make_omni_output_mrv2_uses_request_slots_and_sampling_cfg():
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
     model = _make_voxtral_tts_model()
     request_infos = [

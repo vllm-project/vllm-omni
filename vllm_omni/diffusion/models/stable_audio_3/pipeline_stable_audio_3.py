@@ -144,8 +144,7 @@ class StableAudio3Pipeline(
     max_audio_seconds: ClassVar[float] = 380.0  # SA3 Medium upper bound per issue #3787
 
     # Component discovery for CPU offload / layerwise offload
-    # (per SupportsComponentDiscovery protocol; dotted paths supported)
-    _dit_modules: ClassVar[list[str]] = ["diffusion_model.model"]  # DiffusionTransformer (1.4B DiT)
+    _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["conditioner"]  # MultiConditioner → T5Gemma + Number
     _vae_modules: ClassVar[list[str]] = ["pretransform.model"]  # AudioAutoencoder (SAME)
     _resident_modules: ClassVar[list[str]] = []  # nothing extra to pin

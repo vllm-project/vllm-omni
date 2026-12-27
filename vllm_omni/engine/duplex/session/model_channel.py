@@ -793,6 +793,11 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
+                if snapshot is not None and not resumable:
+                    session.request_resources[(stage_id, request_id)].tool_history_anchor = (
+                        len(snapshot.source_ids),
+                        snapshot.source_ids[-1] if snapshot.source_ids else None,
+                    )
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
@@ -1194,7 +1199,10 @@ class ModelChannel:
         engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
-            drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
+            drain_result,
+            expected_epoch=expected_epoch,
+            model_turn_id=item.context.model_turn_id,
+            projects_intermediate=item.stage_id < item.context.final_stage_id,
         )
         if self._ctx.run.closing:
             return None
@@ -1265,6 +1273,7 @@ class ModelChannel:
         *,
         expected_epoch: int | None = None,
         model_turn_id: int | None = None,
+        projects_intermediate: bool = False,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
@@ -1277,8 +1286,12 @@ class ModelChannel:
         if request_id is not None and session.active_request_id is None:
             session.bind_request(request_id)
         context = self._runtime_data_plane_context()
-        if isinstance(context, DuplexDataPlaneContext) and model_turn_id is not None:
-            context = replace(context, model_turn_id=model_turn_id)
+        if isinstance(context, DuplexDataPlaneContext) and (model_turn_id is not None or projects_intermediate):
+            context = replace(
+                context,
+                model_turn_id=context.model_turn_id if model_turn_id is None else model_turn_id,
+                projects_intermediate=projects_intermediate or context.projects_intermediate,
+            )
         for model_result in self._ctx.plugin.data_plane.project(result, context=context):
             # Consume the projector even when discarding output: cumulative
             # token/audio cursors must not replay the cancelled reply later.
@@ -1641,7 +1654,7 @@ class ModelChannel:
         model_result: Mapping[str, object],
         function_call: Mapping[str, object],
         *,
-        data_plane_request_id: object,
+        data_plane_request_id: str | None,
     ) -> None:
         """Publish and free a non-resumable turn whose only output is a function call.
 
@@ -1660,7 +1673,9 @@ class ModelChannel:
         else:
             session.clear_request()
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
-        await self._expose_function_call(function_call, response_id=response_id, model_turn_id=model_turn_id)
+        await self._expose_function_call(
+            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+        )
         if response_id is not None:
             self._out.emit(
                 {
@@ -1688,6 +1703,7 @@ class ModelChannel:
         *,
         response_id: str | None = None,
         model_turn_id: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1729,7 +1745,7 @@ class ModelChannel:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
-            history_len, source_id = session.tool_history_anchor()
+            history_len, source_id = session.tool_history_anchor(request_id)
             updated_runtime = self._ctx.plugin.note_published_function_call(
                 session.runtime_config,
                 call_id=call_id,
@@ -1863,6 +1879,7 @@ class ModelChannel:
             )
             return close_reason, True
         if isinstance(function_call, dict):
+            request_id = data_plane_request_id if isinstance(data_plane_request_id, str) else None
             if (
                 not session.capabilities.supports_core_resumable_request
                 and self._ctx.plugin.function_call_releases_turn(model_result)
@@ -1873,7 +1890,7 @@ class ModelChannel:
                 await self._finish_ephemeral_tool_call_turn(
                     model_result,
                     function_call,
-                    data_plane_request_id=data_plane_request_id,
+                    data_plane_request_id=request_id,
                 )
             else:
                 # A spoken prefix already owns this response. Publishing the
@@ -1883,6 +1900,7 @@ class ModelChannel:
                 speech_response_id = session.active_response_id
                 await self._expose_function_call(
                     function_call,
+                    request_id=request_id,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
                     model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )
@@ -1890,6 +1908,15 @@ class ModelChannel:
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_result.get("continue_with_partial_input") is True and model_turn_id is not None:
             self._ctx.run.partial_input_continuation_turn = (session.epoch, model_turn_id)
+        if model_result.get("observes_first_text") is True:
+            text = model_result.get("text")
+            origin = model_result.get("ttft_origin")
+            if isinstance(text, str) and text:
+                session.mark_turn_first_text(
+                    coerce_int(model_result.get("model_turn_id")),
+                    observed_at_s=session._clock(),
+                    origin=origin if isinstance(origin, str) else None,
+                )
         if model_result.get("requires_stage_handoff") is True or model_result.get("requires_tts_stage") is True:
             # Reserve the protocol response only when Stage1 emits text/audio.
             return close_reason, False
@@ -2316,6 +2343,7 @@ class ModelChannel:
             committed=committed,
             awaiting_playback=awaiting_playback and not committed,
             response_id=response_id if isinstance(response_id, str) else None,
+            release_owner=should_commit and not committed and not awaiting_playback,
         )
         return committed
 
@@ -2427,16 +2455,21 @@ class ModelChannel:
         """One silence unit in the model's own format: the plugin defines it (rate and length)."""
         return dict(self._ctx.plugin.silence_unit_payload())
 
+    def _response_continuation_limit(self, *, auto_response: bool) -> int:
+        if not auto_response:
+            return self._RESPONSE_MAX_CONTINUATION_UNITS
+        override = self._ctx.plugin.auto_response_max_continuation_units
+        if override is None:
+            return self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
+        if override <= 0:
+            raise ValueError("auto_response_max_continuation_units must be positive")
+        return override
+
     def response_continuations_remaining(self, response_id: str) -> bool:
         model_state = self._ctx.model_state
         owner_id = f"response:{response_id}"
         count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
-        limit = (
-            self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
-            if self._out.auto_responds()
-            else self._RESPONSE_MAX_CONTINUATION_UNITS
-        )
-        return count < limit
+        return count < self._response_continuation_limit(auto_response=self._out.auto_responds())
 
     async def _finish_response_at_continuation_limit(
         self,
@@ -3103,9 +3136,7 @@ class ModelChannel:
             owner_id = f"model-turn:{expected_model_turn_id}"
             payload_turn_id_value = expected_model_turn_id
         count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
-        continuation_limit = (
-            self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS if auto_response else self._RESPONSE_MAX_CONTINUATION_UNITS
-        )
+        continuation_limit = self._response_continuation_limit(auto_response=auto_response)
         if count >= continuation_limit:
             if auto_response or (finished_segment and response_owned):
                 await self._finish_response_at_continuation_limit(
