@@ -46,9 +46,11 @@ class _WarmupHandler:
     """Plays the server's half of a warmup session and records what reaches it."""
 
     def __init__(self) -> None:
+        self.host: str | None = None
         self.received: list[str | None] = []
 
     async def handle_realtime_session(self, websocket: WebSocket) -> None:
+        self.host = websocket.url.hostname
         self.received.append(websocket.headers.get("authorization"))
         await websocket.accept()
         async for event in websocket.iter_json():
@@ -165,7 +167,10 @@ async def test_warmup_probes_only_the_address_the_server_is_bound_to(
 
 
 async def _start_until_warm(mocker: MockerFixture, *cli_options: str) -> _WarmupHandler:
-    """Start the real server worker on a fake engine and stop it once it has warmed itself up."""
+    """Start the real server worker on a fake engine and stop it once it has warmed itself up.
+
+    The warmup is scheduled before ``serve_http``, so the socket must accept connections by then.
+    """
     engine = _FakeDuplexOmni()
     engine._duplex_session_config = DuplexSessionRuntimeConfig(warmup_frames=1)
     mocker.patch.object(engine, "check_health")
@@ -177,6 +182,7 @@ async def _start_until_warm(mocker: MockerFixture, *cli_options: str) -> _Warmup
         state.openai_serving_duplex = handler
 
     async def serve_until_warm(app: FastAPI, sock: socket.socket, **kwargs: object) -> Awaitable[None]:
+        socket.create_connection(sock.getsockname()[:2], timeout=1).close()
         async with _serving(app, sock):
             await app.state.duplex_warmup_done.wait()
         return asyncio.sleep(0)
@@ -195,9 +201,10 @@ async def _start_until_warm(mocker: MockerFixture, *cli_options: str) -> _Warmup
 
 @pytest.mark.asyncio
 async def test_server_warms_itself_up_at_its_bound_address(mocker: MockerFixture) -> None:
-    """``--port 0`` binds a free port, which only the socket knows."""
-    handler = await _start_until_warm(mocker, "--host", "127.0.0.1", "--port", "0")
+    """Only the socket knows the port behind ``--port 0`` and the address behind ``--host localhost``."""
+    handler = await _start_until_warm(mocker, "--host", "localhost", "--port", "0")
 
+    assert handler.host == "127.0.0.1"
     assert handler.received == ["Bearer test-key", *_SERVER_REPLIES]
 
 

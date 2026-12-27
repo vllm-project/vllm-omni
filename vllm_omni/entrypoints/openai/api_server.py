@@ -670,6 +670,7 @@ async def omni_run_server_worker(
             # Scheduled before serve_http (which may not return until shutdown).
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
+            sock.listen()
             warmup_task = asyncio.create_task(
                 _warmup_duplex_realtime(app, args, duplex_warmup_frames, sock.getsockname())
             )
