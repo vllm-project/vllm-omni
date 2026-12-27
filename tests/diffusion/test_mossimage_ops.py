@@ -55,7 +55,7 @@ def test_rotary_rounding(shape, per_sample_rope):
 
 @pytest.mark.parametrize("batch,sequence,heads", [(1, 6620, 24), (2, 257, 12), (1, 17, 3)])
 @pytest.mark.parametrize("per_sample_rope", [False, True])
-@pytest.mark.skipif(not _MATCHED_REDUCTION, reason="Fused Q/K reduction requires PyTorch 2.13")
+@pytest.mark.skipif(not _MATCHED_REDUCTION, reason="Fused Q/K reduction requires PyTorch >= 2.13")
 @torch.inference_mode()
 def test_qk_norm_rope_rounding(batch, sequence, heads, per_sample_rope):
     from vllm_omni.diffusion.models.mossimage.ops import try_qk_norm_rope
