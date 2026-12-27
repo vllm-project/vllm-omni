@@ -147,6 +147,14 @@ def test_single_token_prefill_reads_the_prompt_frame():
     assert _embed(_talker(), ["a"], [0, 1], [0], [_info("a", [5])]) == [5]
 
 
+def test_prefill_passes_the_primer_length_to_the_sampler():
+    model = _talker()
+
+    _embed(model, ["a"], [0, 1], [0], [_info("a", [5]) | {"silence_prefill_frames": 2}])
+
+    assert model.requests["a"].primer_frames == 2
+
+
 def test_chunked_prefill_with_a_one_token_last_chunk():
     model, infos = _talker(), [_info("a", [5, 6, 7])]
 
