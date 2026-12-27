@@ -8,7 +8,7 @@ import torch
 import vllm.envs as vllm_envs
 from safetensors.torch import save_file
 from vllm.config import LoadConfig, set_current_vllm_config
-from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -111,7 +111,7 @@ def test_mixed_decoder_stacking_and_fp8_execution(
         torch.cat([source[f"decoder.layers.0.mlp.{part}_proj.fp8_scale"] for part in ("gate", "up")]),
     )
     quant_method = layer.attn.q_proj.quant_method
-    assert isinstance(quant_method.fp8_linear, Fp8BlockScaledMMLinearKernel)
+    assert isinstance(quant_method.fp8_linear, Fp8BlockLinearKernel)
     assert not quant_method.use_marlin
     original_postprocess = quant_method.process_weights_after_loading
 
@@ -141,19 +141,18 @@ def test_mixed_decoder_stacking_and_fp8_execution(
             with (
                 set_current_vllm_config(override_vllm_config),
                 set_current_diffusion_config(override_options),
-                pytest.raises(
-                    ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"
-                ),
+                pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFp8LinearKernel"),
             ):
                 build_decoder(config, device, fp8_checkpoint=path)
 
         disabled_block_kernels = [
-            "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
-            "DeepGemmFp8BlockScaledMMKernel",
-            "CutlassFp8BlockScaledMMKernel",
-            "B12xFp8BlockScaledMMKernel",
-            "TritonFp8BlockScaledMMKernel",
-            "BlockWiseTorchFP8ScaledMMLinearKernel",
+            "FlashInferFp8DeepGemmDynamicBlockLinearKernel",
+            "DeepGemmFp8BlockLinearKernel",
+            "FlashInferTrtllmFp8BlockLinearKernel",
+            "CutlassFp8BlockLinearKernel",
+            "B12xFp8BlockLinearKernel",
+            "TritonFp8BlockLinearKernel",
+            "BlockWiseTorchFp8LinearKernel",
         ]
         monkeypatch.setitem(vllm_envs.__dict__, "VLLM_DISABLED_KERNELS", disabled_block_kernels)
         monkeypatch.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))

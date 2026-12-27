@@ -10,7 +10,7 @@ import torch
 import vllm.envs as vllm_envs
 from safetensors.torch import save_file
 from vllm.model_executor.kernels import linear as linear_kernels
-from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 from vllm.model_executor.layers.fusion import quant_activation
 from vllm.platforms import current_platform
 
@@ -25,7 +25,7 @@ from vllm_omni.diffusion.models.hy_nomas.decoder_fp8 import validate_fp8_checkpo
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-class DummyBlockKernel(Fp8BlockScaledMMLinearKernel):
+class DummyBlockKernel(Fp8BlockLinearKernel):
     @classmethod
     def is_supported(cls, compute_capability=None):
         return True, None

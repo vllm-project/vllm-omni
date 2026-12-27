@@ -30,7 +30,7 @@ from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -87,7 +87,7 @@ def _strict_fp8_quant_scheme() -> Iterator[None]:
 
 
 def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None:
-    if isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
+    if isinstance(method.fp8_linear, Fp8BlockLinearKernel):
         return
 
     from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
@@ -110,7 +110,7 @@ def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None
             f"no supported block-FP8 kernel is available: {exc}"
         ) from exc
 
-    if not isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+    if not isinstance(kernel, Fp8BlockLinearKernel):
         raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(kernel).__name__}")
 
     logger.info_once(

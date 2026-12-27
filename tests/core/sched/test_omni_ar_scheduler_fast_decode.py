@@ -276,7 +276,7 @@ def test_withheld_token_only_step_stays_withheld_without_capture(monkeypatch) ->
 
 
 def test_capture_step_is_emitted_on_the_general_arm_when_per_step_outputs_are_withheld(monkeypatch) -> None:
-    """A stage with a chunk adapter never takes the fast arm; capture still forbids dropping the step."""
+    """A resumable speech stage never takes the fast arm; capture still forbids dropping the step."""
     import vllm_omni.core.sched.omni_ar_scheduler as module
 
     monkeypatch.setattr(module, "_should_emit_engine_output", lambda *args, **kwargs: False)
@@ -285,7 +285,8 @@ def test_capture_step_is_emitted_on_the_general_arm_when_per_step_outputs_are_wi
     requests[0].num_computed_tokens = 10
     requests[0].num_in_flight_tokens = 1
     scheduler = _make_scheduler_stub(requests)
-    scheduler.chunk_transfer_adapter = SimpleNamespace(segment_finished_requests=set())
+    scheduler._native_resumable = True
+    scheduler._pending_chunk_commits = []
     _bind_request_lifecycle(scheduler, update_request=lambda request, token_ids: (token_ids, False))
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={"r0": 1},
@@ -299,3 +300,5 @@ def test_capture_step_is_emitted_on_the_general_arm_when_per_step_outputs_are_wi
     assert list(output.new_token_ids) == [5]
     assert output.action_capture_payload == payload
     assert output.action_capture_expected is True
+    [commit] = scheduler._pending_chunk_commits
+    assert commit.request_id == "r0" and commit.token_ids == [5]

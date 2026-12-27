@@ -117,6 +117,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._wake_generation = 0
         self._wake_closed = False
         self._visibility_path: str | None = None
+        self._visibility_error: str | None = None
         self._publish_visibility()
         self._atomic_dir: str | None = None
         self._scope_fd: int | None = None
@@ -200,6 +201,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(fd)
         except OSError as exc:
+            self._visibility_error = str(exc)
             logger.error("SharedMemoryConnector could not publish visibility for stage %s: %s", stage, exc)
             return
         self._visibility_path = path
@@ -556,4 +558,6 @@ class SharedMemoryConnector(OmniConnectorBase):
                     self._pending_keys[key] = None
 
     def health(self) -> dict[str, Any]:
+        if self._visibility_error is not None:
+            return {"status": "unhealthy", "error": self._visibility_error, **self._metrics}
         return {"status": "healthy", **self._metrics}

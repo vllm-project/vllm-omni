@@ -71,7 +71,7 @@
           "H100": {
             "request_throughput": 0.0182,
             "mean_e2el_ms": 54981.4884,
-            "mean_video_ttfc_ms": 2974.2173,
+            "mean_video_ttfc_ms": 2753.9484,
             "min_video_fps": 8.4569,
             "mean_video_rtf": 1.3831,
             "mean_video_steady_interval_ms": 1333.8288,
@@ -154,12 +154,12 @@
         "baseline": {
           "A2": {
             "request_throughput": 0.0081,
-            "mean_e2el_ms": 124173.445,
+            "mean_e2el_ms": 123832.577,
             "mean_video_ttfc_ms": 5104.1772,
-            "min_video_fps": 3.8205,
-            "mean_video_rtf": 3.1238,
-            "mean_video_steady_interval_ms": 3079.0264,
-            "p95_video_steady_interval_ms": 3713.4307
+            "min_video_fps": 3.8327,
+            "mean_video_rtf": 3.1152,
+            "mean_video_steady_interval_ms": 3064.8458,
+            "p95_video_steady_interval_ms": 3662.02
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
@@ -311,10 +311,10 @@
             "request_throughput": 0.045952,
             "mean_e2el_ms": 21761.556699,
             "mean_video_ttfc_ms": 1526.973085,
-            "min_video_fps": 18.794632,
+            "min_video_fps": 19.8167,
             "mean_video_rtf": 0.547404,
             "mean_video_steady_interval_ms": 521.035477,
-            "p95_video_steady_interval_ms": 692.404436
+            "p95_video_steady_interval_ms": 653.3404
           }
         }
       }
@@ -392,13 +392,13 @@
         },
         "baseline": {
           "A2": {
-            "request_throughput": 0.0122,
-            "mean_e2el_ms": 81110.0297,
+            "request_throughput": 0.0131,
+            "mean_e2el_ms": 76608.0524,
             "mean_video_ttfc_ms": 5807.0491,
-            "min_video_fps": 5.8113,
-            "mean_video_rtf": 2.0404,
-            "mean_video_steady_interval_ms": 1929.4237,
-            "p95_video_steady_interval_ms": 3352.8019
+            "min_video_fps": 6.0419,
+            "mean_video_rtf": 1.9272,
+            "mean_video_steady_interval_ms": 1776.4095,
+            "p95_video_steady_interval_ms": 2508.2045
           }
         },
         "baseline_tolerance": 0,
@@ -481,12 +481,12 @@
         "metric_percentiles": "50,95,99",
         "baseline": {
           "H100": {
-            "request_throughput": 0.027007,
-            "mean_e2el_ms": 37027.639928,
+            "request_throughput": 0.0273,
+            "mean_e2el_ms": 36707.6457,
             "mean_video_ttfc_ms": 1660.752963,
             "min_video_fps": 12.874918,
-            "mean_video_rtf": 0.931463,
-            "mean_video_steady_interval_ms": 916.410595,
+            "mean_video_rtf": 0.9234,
+            "mean_video_steady_interval_ms": 903.9534,
             "p95_video_steady_interval_ms": 925.738686
           }
         }
