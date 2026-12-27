@@ -33,9 +33,6 @@ NUM_INFERENCE_STEPS = 5
 SEED = 42
 MIN_PSNR_DB = 28.0
 MIN_SSIM = 0.95
-# Hand-kept against the BestWishYsh/Helios-Distilled manifest: only the
-# components this test loads; transformer_ode/ is deliberately excluded.
-# The prefetch is strict: a download error must fail here, before the server.
 PREFETCH_PATTERNS = [
     "model_index.json",
     "tokenizer/*",

@@ -6,7 +6,6 @@
 import pytest
 from huggingface_hub import constants as hf_constants
 
-# Import the module, not the test function, so pytest does not collect the GPU test here.
 import tests.e2e.accuracy.test_video_streaming_output_similarity as helios_e2e
 from tests.helpers.mock import patch_hf_snapshot_download
 
