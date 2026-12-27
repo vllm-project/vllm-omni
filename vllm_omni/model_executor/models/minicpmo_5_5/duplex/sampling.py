@@ -52,7 +52,6 @@ def _penalize(logits: torch.Tensor, history: list[int], options: DuplexOptions) 
 
 
 def _validate_logits(logits: torch.Tensor, phase: str) -> None:
-    # A finite maximum permits masked entries but rejects NaN, +inf and all -inf.
     if not torch.isfinite(logits.max()):
         raise FloatingPointError(f"Invalid {phase} logits")
 

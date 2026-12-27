@@ -61,7 +61,6 @@ class SlotDecoder:
             if len(generated) - generated.index(self.non_spoken_start) - 1 >= budget:
                 return self.budget_reached
 
-        # FC uses one draw per free token. Only the decoder emits slot boundaries.
         blocked = {self.spoken_end, self.non_spoken_start, self.non_spoken_end, self.budget_reached}
         blocked.update(getattr(sampler, "controls", ()))
         if spoken:
@@ -71,7 +70,6 @@ class SlotDecoder:
             if history:
                 _penalize(values, history, options)
         else:
-            # Tool arguments must not inherit spoken repetition or length penalties.
             values = _sampling_logits(logits, options)
         blocked.update(getattr(sampler, "forbidden", ()))
         values[list(blocked)] = -torch.inf

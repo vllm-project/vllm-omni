@@ -156,8 +156,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if not item.has_payload:
                 continue
             if not item.tokens.numel() and (item.previous is None or not item.previous.token2wav.started):
-                # Empty boundaries still consume a chunk sequence number. Keep
-                # the transport cursor without starting a decoder or emitting silence.
                 state = _TurnState({}, {}, started=False)
             else:
                 outputs[item.output_index], state = self.backend.decode(item)

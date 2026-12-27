@@ -74,7 +74,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._prepare_tool_context(state, runtime_config)
             return
         super()._prepare_session_context(state, session_config, runtime_config=runtime_config)
-        # The inherited boundary IDs do not imply Canvas replay support.
         state.window_enabled = False
         unit_id = self._required_token_id("unit_token_id")
         placeholder = int(self._vision_embedding_placeholder_token_id())
@@ -117,7 +116,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         unit_end = self._required_token_id("unit_end_token_id")
         image_start = self._required_optional_token_id("image_start_token_id")
         image_end = self._required_optional_token_id("image_end_token_id")
-        # Only the previous append had a spoken slot. Internal chunks have no decode step.
         close_previous = not tools_enabled
         for i, token in enumerate(ids):
             if token == unit_end and close_previous:

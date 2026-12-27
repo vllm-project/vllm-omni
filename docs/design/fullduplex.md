@@ -2842,10 +2842,20 @@ counts from the start of the session across turn boundaries.
 MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
 `slot_protocol`. The Thinker closes the spoken slot within the unit and
 continues decoding a non-spoken slot. Only spoken tokens condition the
-Talker. A call can span units. `ToolStream` decodes its arguments against
-the declared schema before the session publishes the call. The next
-accepted observation carries queued tool events after the user input
+Talker. Repetition and length penalties apply only to spoken text.
+`ToolStream` carries unfinished XML into the next unit only when the
+non-spoken budget runs out. It discards incomplete calls on abort,
+no-action or EOS and validates completed calls against the declared
+schema before the session publishes them. The next accepted
+observation carries queued tool events after the user input
 slots. `reconcile_submitted_runtime` removes only the events in that append.
+
+When a tool session commits several seconds of buffered audio, the plugin
+splits it into one-second units. The runner queues them in order on the
+same request. Each unit gets its own decode. When enabled, the input
+clock counts only the original samples in each unit, excluding padding.
+The original commit retains the byte reservation until the last unit
+settles or a submission fails. Only the last unit carries the commit ID.
 
 The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
 the position delta into decode. During preprocessing it stores the
@@ -2853,15 +2863,18 @@ scheduled positions in each request's buffer. Its `forward()` consumes
 those slices in batch order using `seq_token_counts`. Both profiles use
 eager execution because full CUDA graph replay skips this update.
 Sliding-window eviction would require replaying the Canvas and recurrent
-state. The Talker uses 1D rotary positions.
+state. A forced interruption starts a new epoch and discards the old
+request's KV cache. The Talker uses 1D rotary positions.
 
 In tool sessions a spoken slot with no condition ends at the Thinker.
 The `<|tts_pad|>` token is a Talker condition. It travels with its own
 hidden row even when the slot contains no text. A turn end closes the text condition and
 finishes within one codec unit. The Talker retains its KV cache across units
 and starts a fresh repetition window for each unit. The causal vocoder owns
-the lookahead, so the connector forwards only fresh codes. The StepAudio2
-solver can return views into shared scratch buffers. Before serving another
+the lookahead, so the connector forwards only fresh codes. Empty initial
+chunks advance the sequence number without starting the vocoder.
+The StepAudio2 solver can return views into shared scratch buffers.
+Before serving another
 request the vocoder copies any such views into the current turn's state.
 The scratch buffers hold only the ten Euler steps used for synthesis so
 each session stores history for those steps alone.

@@ -199,7 +199,7 @@ def test_invalid_text_logits(temperature, invalid, monkeypatch):
 
     monkeypatch.setattr(torch, "multinomial", unexpected_draw)
     scores = torch.full((12,), -torch.inf)
-    scores[0] = 1  # Listen is masked before the boundary draw.
+    scores[0] = 1
     scores[11] = invalid
     opts = DuplexOptions(temperature=temperature)
     with pytest.raises(FloatingPointError):
@@ -211,7 +211,7 @@ def test_invalid_text_logits(temperature, invalid, monkeypatch):
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 def test_no_text_after_boundary_mask(temperature):
     scores = torch.full((12,), -torch.inf)
-    scores[10] = 1  # The only finite token is forbidden after the boundary draw.
+    scores[10] = 1
     with pytest.raises(FloatingPointError):
         SAMPLER.text(scores, DuplexOptions(temperature=temperature), [], (), None)
 

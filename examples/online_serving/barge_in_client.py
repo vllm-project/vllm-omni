@@ -220,7 +220,6 @@ async def run(args: argparse.Namespace) -> int:
             # until the model yields the turn.
             print("[2] interrupting mid-answer ...", file=sys.stderr)
             ids_before_interrupt = set(collector.response_ids)
-            # Checkpoint playback before a later input commit makes this ack stale.
             await acknowledge_collected_playback(client, collector)
             await client.stream_pcm(interrupt, chunk_ms=chunk_ms)
             await client.commit(create_response=False)

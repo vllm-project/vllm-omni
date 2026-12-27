@@ -16,7 +16,6 @@ async def probe(args: argparse.Namespace, tools: bool) -> None:
         temperature=0.0,
         max_output_tokens=8,
         instructions="Answer in detail, using at least three sentences.",
-        # Exercise cancellation independently of the model's choice to keep listening.
         extra_body={
             "force_listen_count": 2,
             "ls_speak_threshold": 0.0,
@@ -42,7 +41,6 @@ async def probe(args: argparse.Namespace, tools: bool) -> None:
             await client.stream_pcm(read_pcm16_wav(path), chunk_ms=1000, realtime=False)
             await client.commit(create_response=False)
 
-        # Subscribe before streaming so a fast first decision cannot be missed.
         async def interrupt():
             response = await until("response.created")
             await client.cancel_response(response["id"])

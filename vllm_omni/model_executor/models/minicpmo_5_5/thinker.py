@@ -220,7 +220,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             state = self._minicpmo45_duplex_state_for_row(row)
             generated = sampling_metadata.output_token_ids[row]
             last = next((t for t in reversed(generated) if isinstance(t, int) and t >= 0), None)
-            # Listen and chunk EOS close only the spoken part of a tool unit.
             closed = last == self.slot_decoder.non_spoken_end if state.tools_enabled else last in terminators
             if closed:
                 tokens.append(last)
@@ -249,8 +248,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         try:
             return self._sample_unit_token(logits, metadata, row)
         except FloatingPointError as exc:
-            # End only this row's current slot. Never submit invalid probabilities
-            # to CUDA or let a partial tool call survive an invalid draw.
             logger.warning("MiniCPM-o duplex row %d: %s", row, exc)
             generated = metadata.output_token_ids[row]
             if not generated:

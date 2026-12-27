@@ -856,8 +856,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 if not hasattr(params, name):
                     continue
                 if name == "stop_token_ids":
-                    # check_stop reads the cached set, while min_tokens uses
-                    # all_stop_token_ids, which can also contain model EOS IDs.
                     stops = [int(token_id) for token_id in value]
                     eos = params.all_stop_token_ids.difference(params.stop_token_ids or ())
                     params.stop_token_ids = stops
@@ -1283,11 +1281,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
             else:
                 wav_np, sr = default_ref_audio
-            # torchaudio resampling is CPU work: keep it off the orchestrator loop.
             wav_np = await asyncio.to_thread(normalize_ref_audio, wav_np, int(sr), target_sr=16000)
-            # Preserve the reference waveform used by the checkpoint's prepare().
-            # Its final samples still condition the encoder even when pooling does
-            # not produce another token. Budget the actual encoder output below.
             ref_audio_bytes = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
             runtime_config["ref_audio_data"] = base64.b64encode(ref_audio_bytes).decode("ascii")
             runtime_config["ref_audio_format"] = "pcm_f32le"

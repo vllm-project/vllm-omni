@@ -76,7 +76,6 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
                 event["stage_metrics"], metrics = metrics, None
             return event
 
-        # Process every newly completed unit, retaining only an unfinished tail.
         start = 0
         for index, token in enumerate(ids):
             if token != stream.protocol.stop:

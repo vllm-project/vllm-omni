@@ -141,8 +141,6 @@ def test_multi_unit_audio_matches_plan(worker, tools_enabled, seq, monkeypatch):
     if tools_enabled:
         runtime[TOOLS] = []
         monkeypatch.setattr(plugin.data_plane, "start_tool_stream", lambda *args: None)
-    # A non-tool first prefill consumes a longer first mel window. Tool
-    # sessions instead follow the normal one-second streaming cadence.
     n = 48000 if seq == 1 else 32000
     payload = {"audio": pybase64.b64encode(bytes(n * 4)).decode(), "format": "pcm_f32le", "final": True}
     prefixes, terminal = plugin.split_committed_audio(payload, runtime)
@@ -181,8 +179,6 @@ def test_multi_unit_audio_matches_plan(worker, tools_enabled, seq, monkeypatch):
         assert result["inputs_embeds"].flatten().tolist() == expected
         assert len(plan.prompt["prompt_token_ids"]) == len(expected)
         if tools_enabled:
-            # Generate through both slots, deferring the sampled terminator
-            # to the next prefill as the scheduler does.
             decoder = SlotDecoder(16, 18, 17, 19, frozenset({20}), abort=21)
             sampler = SimpleNamespace(listen=8, chunk_eos=9, turn_eos=10)
             scores = torch.full((22,), -torch.inf)

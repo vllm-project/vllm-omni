@@ -2711,8 +2711,6 @@ class DuplexSessionRunner:
                 unanswered_source_ids = tuple(
                     dict.fromkeys((*unanswered_source_ids, *session.user_source_ids_for_items(item_ids)))
                 )
-        # A flush or merged commit can contain several model decisions.
-        # Keep the original retained payload as the owner of the byte charge.
         prefixes, terminal = (
             self.plugin.split_committed_audio(payload, session.runtime_config)
             if pcm_reservation is None and not silence_continuation
@@ -2758,10 +2756,7 @@ class DuplexSessionRunner:
                 input_us=duration, epoch=append_epoch, turn=turn, from_input=self._current_input_ack is not None
             )
 
-        # Queue the entire chain before yielding, so a refusal stops the
-        # remaining units. Only the terminal attempt settles the commit.
         if prefixes and attempt.still_owns_audio():
-            # A second commit must not merge audio already queued for decode.
             model_state.mark_committed_audio_consume_started()
         turn = operation_id if final else None
         for prefix in prefixes:

@@ -100,8 +100,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         self.protocol = None
 
     def interruption_payload(self) -> dict[str, object] | None:
-        # Canvas cannot consume the 4.5 resident interruption unit. Let the
-        # runner cancel the old epoch before admitting the next observation.
         return None
 
     def capabilities(self, *, max_sessions: int):
@@ -184,8 +182,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     def split_committed_audio(
         self, payload: dict[str, object], runtime_config: Mapping[str, object]
     ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
-        # Normal streaming already emits one second at a time. A flush or a
-        # merged commit can carry several units, each with its own FC decision.
         audio = payload_audio(payload)
         if TOOLS not in runtime_config or payload.get("format") != "pcm_f32le" or not isinstance(audio, str):
             return (), payload

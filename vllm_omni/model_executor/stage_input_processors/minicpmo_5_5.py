@@ -20,7 +20,7 @@ def spoken_tokens(ids: list[int], special_token_ids: Mapping[str, int]) -> list[
     if stop is None or spoken_end is None:
         raise ValueError("Incomplete MiniCPM-o 5.5 spoken slot metadata")
     if tools is None and ids[-1] != stop and spoken_end not in ids and stop not in ids:
-        return ids  # Non-tool speech ends at the chunk boundary.
+        return ids
     unit = parse_unit(ids, spoken_end=spoken_end, stop=stop, listen=special_token_ids.get("listen_token_id"))
     if unit is None:
         raise ValueError("Missing MiniCPM-o 5.5 spoken slot boundary")

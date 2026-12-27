@@ -53,7 +53,6 @@ def test_empty_initial_chunks_do_not_start_stream():
     item.last_chunk = True
     assert model._synthesize([item], [torch.empty(0)]) == {"s": None}
 
-    # A first real payload after an empty boundary must initialize the decoder.
     vocoder = code2wav.CausalVocoder.__new__(code2wav.CausalVocoder)
     vocoder.silence_prefix = False
     vocoder.decoder = Mock(stream_cache={}, hift_cache_dict={})
