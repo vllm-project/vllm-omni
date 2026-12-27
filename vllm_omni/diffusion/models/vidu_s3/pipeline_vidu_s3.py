@@ -51,6 +51,7 @@ import os
 import subprocess
 import threading
 import time
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -71,7 +72,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
-from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors
+from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors, sync_world_stage_errors
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -1060,21 +1061,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         target_sizes: Sequence[tuple[int, int]] | None = None,
         check_ar_grid: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        if not references:
-            self._check_avatar_reference_args(references, resolution=resolution)
-            return ()
-        if target_sizes is None:
-            prepared = self.validate_avatar_references(references, resolution=resolution, check_ar_grid=check_ar_grid)
-        else:
-            self._check_avatar_reference_args(references, resolution=resolution, check_resolution=False)
-            if len(target_sizes) != len(references):
-                raise ValueError("target_sizes must match references length")
-            if check_ar_grid:
-                self._check_avatar_reference_grid(target_sizes)
-            prepared = list(zip(references, target_sizes, strict=True))
-
-        encode = self.prepare_avatar_reference_encode(prepared, vae=vae)
-        return encode()
+        # Deferred timelines bypass the interaction coordinator's preparation and enqueue votes.
+        with sync_world_stage_errors("Vidu S3 Avatar reference preparation"):
+            if not references or target_sizes is None:
+                prepared = self.validate_avatar_references(
+                    references, resolution=resolution, check_ar_grid=check_ar_grid
+                )
+            else:
+                self._check_avatar_reference_args(references, resolution=resolution, check_resolution=False)
+                if len(target_sizes) != len(references):
+                    raise ValueError("target_sizes must match references length")
+                if check_ar_grid:
+                    self._check_avatar_reference_grid(target_sizes)
+                prepared = list(zip(references, target_sizes, strict=True))
+            encode = self.prepare_avatar_reference_encode(prepared, vae=vae)
+        with sync_world_stage_errors("Vidu S3 Avatar reference encode"):
+            return encode()
 
     def prepare_avatar_reference_encode(
         self,
@@ -1093,17 +1095,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def _get_cached_avatar_reference(
         self,
-        codec: ViduS3VideoCodec,
+        codec: ViduS3VideoCodec | None,
         source: str | Path | Image.Image,
         size: tuple[int, int],
         digest: str | None,
     ) -> torch.Tensor:
         def compute() -> torch.Tensor:
-            try:
-                pixels = load_avatar_reference(source, size, expected_digest=digest)
-            except ValueError as exc:
-                raise OmniClientError(str(exc)) from exc
-            return codec.encode(pixels.to(self.device), image=True).detach().cpu()
+            with sync_world_stage_errors("Vidu S3 Avatar reference preparation"):
+                if codec is None:
+                    raise RuntimeError("Vidu S3 VAE is not loaded")
+                try:
+                    pixels = load_avatar_reference(source, size, expected_digest=digest)
+                except ValueError as exc:
+                    raise OmniClientError(str(exc)) from exc
+                pixels = pixels.to(self.device)
+            # Publish the same cache entries on all ranks, including after a failed request.
+            with sync_world_stage_errors("Vidu S3 Avatar reference encode"):
+                return codec.encode(pixels, image=True).detach().cpu()
 
         if digest is None:
             return compute()
@@ -1122,8 +1130,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not spec:
             return ()
         codec = self.vae if self.vae is not None else self.resident_models.get("vae")
-        if codec is None:
-            raise RuntimeError("Vidu S3 VAE is not loaded")
         if not self.conditioning.capacity:
             return self.encode_avatar_references(
                 [path for path, _ in spec],
@@ -1394,35 +1400,33 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             )
 
         t = index * 0.5
+        if not rollout.reference_version and rollout.ref_timeline_starts:
+            previous_ref = rollout.ref_timeline_index
+            next_ref = bisect_right(rollout.ref_timeline_starts, t, lo=previous_ref + 1) - 1
+            if next_ref != previous_ref:
+                if rollout.ref_timeline_specs:
+                    spec = rollout.ref_timeline_specs[next_ref]
+                    rollout.ref_latents = self._encode_timeline_entry(
+                        spec, rollout.ref_timeline_digests, rollout.resolution
+                    )
+                    for consumed in range(max(0, previous_ref), next_ref + 1):
+                        rollout.ref_timeline_specs[consumed] = ()
+                    if next_ref + 1 == len(rollout.ref_timeline_starts):
+                        rollout.ref_timeline_specs.clear()
+                        rollout.ref_timeline_digests.clear()
+                elif rollout.ref_timeline_latents:
+                    rollout.ref_latents = rollout.ref_timeline_latents[next_ref]
+                    for consumed in range(max(0, previous_ref), next_ref + 1):
+                        rollout.ref_timeline_latents[consumed] = ()
+                    if next_ref + 1 == len(rollout.ref_timeline_starts):
+                        rollout.ref_timeline_latents.clear()
+                rollout.ref_timeline_index = next_ref
         previous = rollout.timeline_index
         if not rollout.prompt_version:
             while rollout.timeline_index + 1 < len(rollout.prompt_starts):
                 if rollout.prompt_starts[rollout.timeline_index + 1] > t:
                     break
                 rollout.timeline_index += 1
-        if not rollout.reference_version and rollout.ref_timeline_starts:
-            previous_ref = rollout.ref_timeline_index
-            while rollout.ref_timeline_index + 1 < len(rollout.ref_timeline_starts):
-                if rollout.ref_timeline_starts[rollout.ref_timeline_index + 1] > t:
-                    break
-                rollout.ref_timeline_index += 1
-            if rollout.ref_timeline_index != previous_ref:
-                if rollout.ref_timeline_specs:
-                    spec = rollout.ref_timeline_specs[rollout.ref_timeline_index]
-                    rollout.ref_latents = self._encode_timeline_entry(
-                        spec, rollout.ref_timeline_digests, rollout.resolution
-                    )
-                    for consumed in range(max(0, previous_ref), rollout.ref_timeline_index + 1):
-                        rollout.ref_timeline_specs[consumed] = ()
-                    if rollout.ref_timeline_index + 1 == len(rollout.ref_timeline_starts):
-                        rollout.ref_timeline_specs.clear()
-                        rollout.ref_timeline_digests.clear()
-                elif rollout.ref_timeline_latents:
-                    rollout.ref_latents = rollout.ref_timeline_latents[rollout.ref_timeline_index]
-                    for consumed in range(max(0, previous_ref), rollout.ref_timeline_index + 1):
-                        rollout.ref_timeline_latents[consumed] = ()
-                    if rollout.ref_timeline_index + 1 == len(rollout.ref_timeline_starts):
-                        rollout.ref_timeline_latents.clear()
         prompt, mask = live_prompt, None
         if prompt is None and (index == 0 or rollout.timeline_index != previous):
             prompt = rollout.prompt_embeds[rollout.timeline_index]

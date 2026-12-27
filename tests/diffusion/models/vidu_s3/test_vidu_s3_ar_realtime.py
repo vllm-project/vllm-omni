@@ -1085,15 +1085,13 @@ def test_vidu_avatar_cpu_offload_reference_swap_and_clear(tmp_path, monkeypatch)
     assert stage_transitions[-2:] == [("backbone", "cpu"), ("refiner", "cpu")]
 
 
-def _run_avatar_cp2(rank, rendezvous, image_path):
+def _avatar_cp2_pipeline(rank, rendezvous):
     from datetime import timedelta
 
     import torch.distributed as dist
 
     from vllm_omni.diffusion.distributed import parallel_state
-    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
     from vllm_omni.diffusion.models.vidu_s3.vae import ViduS3VideoCodec
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc, WorkerWrapperBase
 
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
@@ -1104,7 +1102,35 @@ def _run_avatar_cp2(rank, rendezvous, image_path):
         dist.broadcast_object_list(values, src=src)
         return values[0]
 
-    parallel_state._WORLD = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD, broadcast_object=broadcast_object)
+    parallel_state._WORLD = SimpleNamespace(
+        world_size=2, rank_in_group=rank, cpu_group=dist.group.WORLD, broadcast_object=broadcast_object
+    )
+    decoder = _Codec()
+    codec = object.__new__(ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.vae = SimpleNamespace(_feat_map=[], clear_cache=decoder.reset_causal_state)
+    codec.mean = torch.zeros(1)
+    codec.encode_tile = lambda pixels: pixels[..., ::16, ::16]
+    codec.decode_chunk = decoder.decode_chunk
+    codec.group = None
+    pipe = object.__new__(vidu.ViduS3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.task = "avatar"
+    pipe.ar_grid_tokens = 1152
+    pipe.vae = codec
+    pipe.od_config = SimpleNamespace(model_class_name="ViduS3Pipeline", step_execution=True, streaming_output=True)
+    return pipe
+
+
+def _run_avatar_cp2(rank, rendezvous, image_path):
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc, WorkerWrapperBase
+
+    pipe = _avatar_cp2_pipeline(rank, rendezvous)
+    codec = pipe.vae
     prompt_calls = []
 
     def encode_prompt(prompt, **kwargs):
@@ -1117,20 +1143,8 @@ def _run_avatar_cp2(rank, rendezvous, image_path):
             raise RuntimeError("rank-local VAE failure")
         return pixels[..., ::16, ::16]
 
-    codec = object.__new__(ViduS3VideoCodec)
-    torch.nn.Module.__init__(codec)
-    codec.vae = SimpleNamespace(_feat_map=[])
-    codec.mean = torch.zeros(1)
     codec.encode_tile = encode_tile
-    codec.group = None
-    pipe = object.__new__(vidu.ViduS3Pipeline)
-    torch.nn.Module.__init__(pipe)
-    pipe.device = torch.device("cpu")
-    pipe.task = "avatar"
-    pipe.ar_grid_tokens = 1152
-    pipe.vae = codec
     pipe.encode_prompt = encode_prompt
-    pipe.od_config = SimpleNamespace(model_class_name="ViduS3Pipeline", step_execution=True, streaming_output=True)
     state = StepRequestState(request_id="cp2", prompt="hello", sampling=OmniDiffusionSamplingParams())
     state.prompt_embeds = torch.zeros(1, 4, 2)
     state.extra["vidu_s3"] = SimpleNamespace(resolution="384")
@@ -1213,3 +1227,101 @@ def test_avatar_cp2_rank_local_interaction_failure_is_atomic(tmp_path):
     reference = tmp_path / "reference.png"
     Image.new("RGB", (32, 32)).save(reference)
     torch.multiprocessing.spawn(_run_avatar_cp2, args=(str(tmp_path / "rendezvous"), str(reference)), nprocs=2)
+
+
+def _run_avatar_timeline_cp2(rank, rendezvous, paths, patch_size):
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    pipe = _avatar_cp2_pipeline(rank, rendezvous)
+    pipe.vae.group = dist.group.WORLD if patch_size == 2 else None
+    pipe.variant = "mini"
+    pipe.stage_residency = "resident"
+    pipe.conditioning = vidu.ConditioningCache(0)
+    pipe._bound_ar_kv = object()
+    pipe._encode_text = lambda texts, _: ([torch.ones(1, 2, 4) for _ in texts], [None] * len(texts))
+    pipe._encode_avatar_audio = lambda *_: torch.zeros(1, 65, HEAD_AUDIO + 2 * BODY_AUDIO)
+    pipe.refiner = SimpleNamespace(reset=lambda: None, infer=lambda req: req.video_latent)
+    seen = []
+
+    def infer(req, *, ar_kv):
+        seen.append(req.references)
+        dist.barrier()
+        return torch.zeros(1, 48, 1 if req.mode == "prefill" else BODY_FRAMES, 2, 2)
+
+    def fail_on_rank_one(obj, method, fail=True):
+        error = RuntimeError("rank-local failure") if rank == 1 and fail else None
+        return patch.object(obj, method, wraps=getattr(obj, method), side_effect=error)
+
+    pipe.backbone = SimpleNamespace(infer=infer, reset=seen.clear)
+    timeline = [{"start": i * 0.5, "images": [path]} for i, path in enumerate(paths)]
+    prompt = {
+        "prompt": '[[0, 0.5, "first"], [0.5, 1.5, "second"]]',
+        "multi_modal_data": {"image": Image.new("RGB", (32, 32)), "audio": (torch.ones(48_000), 48_000)},
+    }
+    try:
+        with patch.dict(vidu.RESOLUTION_PRESETS, {"384": 32}):
+            for index, failure in enumerate(("read", None, "encode", None)):
+                state = StepRequestState(
+                    request_id=f"timeline-{index}",
+                    prompt=prompt,
+                    sampling=OmniDiffusionSamplingParams(
+                        num_frames=25, extra_args={"backbone_resolution": "384", "reference_timeline": timeline}
+                    ),
+                )
+                pipe.prepare_encode(state)
+                rollout = state.extra["vidu_s3"]
+                pipe.denoise_step(None, states=[state])
+                assert not pipe.post_decode(state).finished
+                assert rollout.ref_timeline_index == 0
+                active, specs = rollout.ref_latents, rollout.ref_timeline_specs.copy()
+                if failure:
+                    stage = "preparation" if failure == "read" else "encode"
+                    with (
+                        fail_on_rank_one(vidu, "load_avatar_reference", failure == "read"),
+                        fail_on_rank_one(pipe.vae, "encode_tile", failure == "encode") as tile,
+                        pytest.raises(RuntimeError, match=f"Vidu S3 Avatar reference {stage} failed"),
+                    ):
+                        pipe.denoise_step(None, states=[state])
+                    if failure == "read":
+                        tile.assert_not_called()
+                    assert len(seen) == 2
+                    assert rollout.ref_latents is active
+                    assert rollout.ref_timeline_specs == specs
+                    assert rollout.ref_timeline_index == rollout.timeline_index == 0
+                    assert rollout.pending_window is None
+                    assert state.chunk_index == state.step_index == 1
+                else:
+                    pipe.denoise_step(None, states=[state])
+                    assert pipe.post_decode(state).finished
+                    assert len(seen) == 3
+                    assert rollout.ref_timeline_index == rollout.timeline_index == 1
+                    assert not torch.equal(active[0], seen[-1][0])
+                pipe.close_ar_diffusion_session(state.request_id)
+                assert pipe._active_session is None
+
+        # Resident offline timelines must not cache a rank's success if a peer failed.
+        pipe.conditioning = vidu.ConditioningCache(1)
+        spec = ((paths[1], (32, 32)),)
+        digests = {paths[1]: vidu.media_digest(paths[1])}
+        with (
+            fail_on_rank_one(pipe.vae, "encode_tile"),
+            pytest.raises(RuntimeError, match="Vidu S3 Avatar reference encode failed"),
+        ):
+            pipe._encode_timeline_entry(spec, digests, "384")
+        assert not pipe.conditioning.entries["avatar_reference"]
+        assert len(pipe._encode_timeline_entry(spec, digests, "384")) == 1
+        assert len(pipe.conditioning.entries["avatar_reference"]) == 1
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("patch_size", [1, 2])
+def test_avatar_cp2_deferred_timeline_failure_and_recovery(tmp_path, patch_size):
+    paths = [tmp_path / "first.png", tmp_path / "second.png"]
+    for path, color in zip(paths, ("red", "blue"), strict=True):
+        Image.new("RGB", (32, 32), color).save(path)
+    torch.multiprocessing.spawn(
+        _run_avatar_timeline_cp2, args=(str(tmp_path / "rendezvous"), list(map(str, paths)), patch_size), nprocs=2
+    )
