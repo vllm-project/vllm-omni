@@ -12,7 +12,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.prompt import CFG_UNCOND_SUFFI
 from vllm_omni.model_executor.stage_input_processors.bagel import ExpandedPrompt
 
 if TYPE_CHECKING:
-    from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+    from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 
 def expand_cfg_prompts(prompt: dict[str, Any] | str, sampling_params: Any) -> list[ExpandedPrompt]:

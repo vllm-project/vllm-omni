@@ -1442,6 +1442,7 @@ async def test_lazy_preparation_keeps_loop_responsive_and_excludes_decode_latenc
 
     async def generate(*args, **kwargs):
         nonlocal clock
+        assert kwargs["request_deadline"] == 100.0 + patch._omni_request_timeout_s()
         clock += 2.0
         return _result(sample)
 
@@ -1449,6 +1450,8 @@ async def test_lazy_preparation_keeps_loop_responsive_and_excludes_decode_latenc
         @staticmethod
         def perf_counter():
             return clock
+
+        monotonic = perf_counter
 
     monkeypatch.setattr(adapter, "prepare_sample", prepare)
     monkeypatch.setattr(runner, "generate_sample", generate)
