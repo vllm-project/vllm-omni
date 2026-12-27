@@ -886,7 +886,7 @@ def test_cleanup_prefix_rechecks_claim_acquisition_after_snapshot(producer, monk
         assert producer.put("0", "1", key, torch.ones(2))[0]
     registered_before = len(producer._agent.registered)
     original_take_pending = producer._take_pending
-    interleaved = []
+    interleaved: list[str] = []
 
     def take_pending_with_claim(key, expected=None):
         if key == race_key and not interleaved:
