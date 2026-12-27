@@ -403,10 +403,15 @@ A forced emission carries the replaced draw as `sampled_token` in its action's
 `listen_top_k_early` to that same entry: the marker rides the action because a
 mid-turn rewrite stacked on an early return takes the rewrite's reason,
 `mid_turn_listen_rewrite`, so the reason alone cannot say which action rewound
-its stage-2 draw. The recorded boundary probability `p0` is an fp32 softmax of
-the raw logits; the draw compares against the probability in the logits' dtype,
-so a BF16 row whose gap rounds `p0` to 1.0 still records `log p0 < 0`. A unit
-marked `is_speech` keeps a sampled listen (the policy yields) and ends the turn;
+its stage-2 draw.
+
+Capture computes the boundary probability `p0` from the FP32 softmax of the
+raw logits. For sampled rows, the boundary draw divides each probability in
+the logits' dtype by an independent exponential variate and takes the argmax.
+Even when BF16 rounds the chunk EOS probability to 1.0, capture can still
+record `log p0 < 0`.
+
+A unit marked `is_speech` keeps a sampled listen (the policy yields) and ends the turn;
 silence during the model's own turn still rewrites listen to `tts_bos`.
 
 With capture off no payload is built, no stage measure is computed and the
