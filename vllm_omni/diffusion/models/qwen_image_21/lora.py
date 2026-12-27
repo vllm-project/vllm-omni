@@ -137,13 +137,21 @@ class QwenImage21LoraLoaderMixin(QwenImageLoraLoaderMixin):
         from vllm_omni.lora.manager import LoRAManager
 
         path = Path(lora_path)
-        directory = path.is_dir()
-        weights_file = path / "adapter_model.safetensors" if directory else path
+        peft_directory = path.is_dir()
+        weights_file = path / "adapter_model.safetensors" if peft_directory else path
         if weights_file.suffix != ".safetensors" or not weights_file.is_file():
-            return None
+            if not peft_directory or (path / "adapter_config.json").is_file() or not (path / "config.yaml").is_file():
+                return None
+            candidates = [p for p in path.glob("*.safetensors") if p.is_file()]
+            if not candidates:
+                return None
+            if len(candidates) > 1:
+                raise ValueError(f"Multiple .safetensors files in {path}. Pass the desired LoRA file path explicitly.")
+            weights_file = candidates[0]
+            peft_directory = False
         with safe_open(weights_file, framework="pt", device="cpu") as checkpoint:
             keys = checkpoint.keys()
-            if directory and not any(
+            if peft_directory and not any(
                 ".img_mlp.gate_up." in k
                 or ".attn.to_out.0." in k
                 or k.removeprefix("base_model.model.").startswith("diffusion_model.")
@@ -151,7 +159,7 @@ class QwenImage21LoraLoaderMixin(QwenImageLoraLoaderMixin):
             ):
                 return None  # Let the shared manager load ordinary PEFT directories.
             config_dir = weights_file.parent
-            if directory or (config_dir / "adapter_config.json").is_file():
+            if peft_directory or (config_dir / "adapter_config.json").is_file():
                 helper = PEFTHelper.from_local_dir(str(config_dir), max_position_embeddings=None)
             else:
                 helper = _training_config(config_dir / "config.yaml")

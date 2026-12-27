@@ -114,10 +114,13 @@ def _request(path, adapter_id):
 
 
 @pytest.mark.parametrize(("tp_size", "tp_rank"), [(1, 0), (2, 0), (2, 1)])
-@pytest.mark.parametrize("bare", [False, True], ids=["peft-dir", "author-layout"])
-def test_qwen21_packed_and_split_runtime(tmp_path, build_pipeline, tp_size, tp_rank, bare):
+@pytest.mark.parametrize("layout", ["peft-dir", "author-file", "author-dir"])
+def test_qwen21_packed_and_split_runtime(tmp_path, build_pipeline, tp_size, tp_rank, layout):
+    bare = layout != "peft-dir"
     packed = _write_adapter(tmp_path / "packed", bare=bare)
     split = _write_adapter(tmp_path / "split", packed=False, bare=bare)
+    if layout == "author-dir":
+        packed, split = packed.parent, split.parent
     pipe = build_pipeline(tp_size, tp_rank)
     mlp = pipe.transformer.transformer_blocks[0].img_mlp
     x = torch.arange(1, 9, dtype=torch.float32).reshape(2, 4)
@@ -149,6 +152,38 @@ def test_qwen21_packed_and_split_runtime(tmp_path, build_pipeline, tp_size, tp_r
     check(0.25)
     manager.set_request_adapter(_request(packed, loaded_at_startup), 0.75)
     check(0.75)
+
+
+def test_qwen21_author_directory_requires_explicit_file_for_multiple_weights(tmp_path, build_pipeline):
+    packed = _write_adapter(tmp_path / "author", bare=True)
+    split = _write_adapter(tmp_path / "split", packed=False, bare=True)
+    split = split.rename(packed.parent / "split.safetensors")
+    pipe = build_pipeline()
+    manager = DiffusionLoRAManager(pipe, torch.device("cpu"), torch.float32, max_cached_adapters=2)
+    with pytest.raises(ValueError, match=r"Multiple .*safetensors.*explicit"):
+        manager.set_request_adapter(_request(packed.parent, 1))
+
+    mlp = pipe.transformer.transformer_blocks[0].img_mlp
+    x = torch.ones(1, 4)
+    base = mlp.gate_layer(x)
+    for adapter_id, path in enumerate((packed, split), start=2):
+        manager.set_request_adapter(_request(path, adapter_id))
+        torch.testing.assert_close(mlp.gate_layer(x) - base, (x @ _A.T) @ _GATE_B.T * 1.5)
+
+
+@pytest.mark.parametrize("extension", ["safetensors", "bin", "pt"])
+def test_qwen21_standard_peft_directory_takes_precedence(tmp_path, build_pipeline, mocker, extension):
+    directory = _write_adapter(tmp_path / "standard", packed=False)
+    if extension != "safetensors":
+        weights = directory / "adapter_model.safetensors"
+        torch.save(load_file(weights), directory / f"adapter_model.{extension}")
+        weights.unlink()
+    (directory / "config.yaml").write_text("unused")
+    (directory / "other.safetensors").touch()
+    shared = mocker.spy(LoRAModel, "from_local_checkpoint")
+    manager = DiffusionLoRAManager(build_pipeline(), torch.device("cpu"), torch.float32)
+    manager.set_request_adapter(_request(directory, 1))
+    shared.assert_called_once()
 
 
 @pytest.mark.parametrize(

@@ -71,7 +71,10 @@ mapped to `attn.to_out` or a `diffusion_model.` prefix mapped to `transformer.`.
 For either original
 [Doodle-in-LoRA checkpoint](https://huggingface.co/ML-Intern-lab/Qwen-Image-2.1-doodle-in-LoRA/tree/cd3fe4d2d568d7224e18d06a732c3b49e55defad),
 keep the author's `config.yaml` alongside the file. Its plain AI Toolkit LoRA
-recipe supplies rank and alpha when the directory has no PEFT config.
+recipe supplies rank and alpha when `adapter_config.json` is absent. In that
+case, you can pass the directory itself if it contains just one `.safetensors`
+file with the author's original filename. If you downloaded both packed and
+split files, pass the file you want explicitly.
 
 To load the packed file on the first edit request, start the engine with the
 base model alone. Use the same edit prompt and parameters for the base reference:
