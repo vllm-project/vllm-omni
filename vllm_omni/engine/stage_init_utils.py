@@ -66,7 +66,7 @@ from vllm_omni.inputs.preprocess import build_omni_renderer, omni_renderer_cls
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.inc_config import OmniINCConfig
-from vllm_omni.transformers_utils.repo_utils import hf_api
+from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot, hf_api
 from vllm_omni.watermarking.utils import to_vllm_watermark_config
 
 logger = init_logger(__name__)
@@ -1609,6 +1609,52 @@ def _check_stage_device_layout(
         raise ValueError(message) from e
 
 
+_STAGE_HUB_ENV_KEYS = (
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "HUGGINGFACE_HUB_CACHE",
+    "HF_ENDPOINT",
+    "HF_HUB_OFFLINE",
+    "TRANSFORMERS_OFFLINE",
+    "VLLM_USE_MODELSCOPE",
+)
+
+
+def _stage_overrides_hub_env(stage_config: Any) -> bool:
+    """Whether the stage's ``runtime.env`` points it at a different hub or cache."""
+    runtime = getattr(stage_config, "runtime_config", getattr(stage_config, "runtime", None))
+    stage_env = _to_dict(_get_attr_or_item(runtime, "env", None) or {}) if runtime is not None else {}
+    return any(key in stage_env and str(stage_env[key]) != os.environ.get(key) for key in _STAGE_HUB_ENV_KEYS)
+
+
+def _use_verified_snapshot(engine_args_dict: dict[str, Any], stage_config: Any) -> None:
+    """Point a stage at the snapshot the startup Hub check already downloaded.
+
+    ``omni_snapshot_download`` checks a Hub repo ID once and downloads its whole
+    snapshot. Without this, every stage would pass the repo ID to vLLM and
+    Transformers, which ask the Hub again for the revision, file list,
+    safetensors header and each config. This mirrors vLLM's ``HF_HUB_OFFLINE``
+    handling, which also replaces the repo ID with the snapshot path. The
+    served model name stays the repo ID. Stages with their own ``download_dir``,
+    ``code_revision`` or hub environment keep resolving the repo ID themselves.
+    """
+    model = engine_args_dict.get("model")
+    if not isinstance(model, str) or engine_args_dict.get("download_dir") is not None:
+        return
+    revision = engine_args_dict.get("revision")
+    if engine_args_dict.get("code_revision") not in (None, revision) or _stage_overrides_hub_env(stage_config):
+        return
+    snapshot_path = get_verified_snapshot(model, revision)
+    if snapshot_path is None:
+        return
+    engine_args_dict["model"] = snapshot_path
+    if engine_args_dict.get("tokenizer") == model and engine_args_dict.get("tokenizer_revision") in (None, revision):
+        engine_args_dict["tokenizer"] = snapshot_path
+    if engine_args_dict.get("served_model_name") is None:
+        engine_args_dict["served_model_name"] = model
+    logger.debug("Loading stage model %s from verified snapshot %s", model, snapshot_path)
+
+
 def build_vllm_config(
     stage_config: Any,
     model: str,
@@ -1638,6 +1684,7 @@ def build_vllm_config(
         )
 
     filtered_engine_args_dict = filter_dataclass_kwargs(OmniEngineArgs, engine_args_dict)
+    _use_verified_snapshot(filtered_engine_args_dict, stage_config)
     if api_process_count != 1 or api_process_rank != 0:
         filtered_engine_args_dict["_api_process_count"] = api_process_count
         filtered_engine_args_dict["_api_process_rank"] = api_process_rank

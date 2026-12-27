@@ -11,6 +11,7 @@ still took the ModelScope path.
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 from huggingface_hub import constants
@@ -20,10 +21,16 @@ from vllm import envs
 from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.entrypoints import omni_base
 from vllm_omni.entrypoints.utils import prepare_stage_config_inputs
+from vllm_omni.transformers_utils import repo_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 MODEL_ID = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+
+
+@pytest.fixture(autouse=True)
+def reset_verified_snapshots(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(repo_utils, "_verified_snapshots", {})
 
 
 @pytest.mark.parametrize(
@@ -148,11 +155,15 @@ def download_backend(monkeypatch: pytest.MonkeyPatch):
 
     picked: list[str] = []
 
-    snapshot_module = types.ModuleType("modelscope.hub.snapshot_download")
-    snapshot_module.snapshot_download = lambda model_id: picked.append("modelscope") or model_id
-    hub_module = types.ModuleType("modelscope.hub")
+    def modelscope_snapshot_download(model_id: str) -> str:
+        picked.append("modelscope")
+        return model_id
+
+    snapshot_module: Any = types.ModuleType("modelscope.hub.snapshot_download")
+    snapshot_module.snapshot_download = modelscope_snapshot_download
+    hub_module: Any = types.ModuleType("modelscope.hub")
     hub_module.snapshot_download = snapshot_module
-    root_module = types.ModuleType("modelscope")
+    root_module: Any = types.ModuleType("modelscope")
     root_module.hub = hub_module
     for name, module in (
         ("modelscope", root_module),

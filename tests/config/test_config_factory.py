@@ -5143,6 +5143,15 @@ class TestObjectStorageConfigResolution:
         matching = "s3://any-bucket/my-cosyvoice3-model"
         assert StageConfigFactory.try_infer_model_type(model=matching, trust_remote_code=False) == "cosyvoice3"
 
+    def test_get_hf_config_returns_none_when_materialization_fails(self, monkeypatch):
+        class UnreachableObjectStorageModel:
+            def __init__(self, url: str):
+                raise RuntimeError(f"cannot reach {url}")
+
+        monkeypatch.setattr(config_factory_module, "ObjectStorageModel", UnreachableObjectStorageModel)
+
+        assert StageConfigFactory.get_hf_config("s3://bucket/unreachable-model", False) is None
+
 
 class TestAsyncChunkDefaults:
     def test_async_chunk_auto_disabled_when_yaml_omits_key(self, tmp_path):

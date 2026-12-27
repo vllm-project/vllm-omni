@@ -41,6 +41,7 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfi
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
 from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
+from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot
 
 logger = init_logger(__name__)
 
@@ -205,7 +206,7 @@ class StageConfigFactory:
         try:
             # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
             return get_config(
-                _materialize_object_storage_configs(model),
+                get_verified_snapshot(model, revision) or _materialize_object_storage_configs(model),
                 trust_remote_code=bool(trust_remote_code),
                 revision=revision,
             )
