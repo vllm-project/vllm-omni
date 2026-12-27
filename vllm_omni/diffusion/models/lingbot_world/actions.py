@@ -17,6 +17,7 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 
 LINGBOT_CONTROLLER_TRANSLATION_UNIT = 0.05
 PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = "_lingbot_camera_action_script"
+CAMERA_ACTION_SCRIPT_KEY = "camera_action_script"
 _ACTION_ORDER = ("w", "a", "s", "d", "i", "j", "k", "l")
 _VALID_ACTIONS = frozenset(_ACTION_ORDER)
 _REFERENCE_HEIGHT = 480

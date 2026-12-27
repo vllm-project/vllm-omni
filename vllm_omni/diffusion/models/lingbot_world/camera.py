@@ -18,6 +18,8 @@ import numpy as np
 import torch
 
 PREPROCESSED_CAMERA_TRAJECTORY_KEY = "_lingbot_camera_trajectory"
+CAMERA_EMBEDDING_CACHE_KEY = "camera_embedding_cache"
+CAMERA_REPLAY_CONFLICT_ERROR = "Cannot use mid-generation camera interaction together with {source}."
 _REFERENCE_HEIGHT = 480
 _REFERENCE_WIDTH = 832
 _MAX_SOURCE_ACTION_FRAMES = 4096

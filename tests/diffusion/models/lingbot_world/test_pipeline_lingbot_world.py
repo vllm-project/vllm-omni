@@ -2774,7 +2774,10 @@ def test_prepare_next_chunk_rejects_live_camera_with_scripted_paths() -> None:
         pipeline.prepare_encode(state)
         assert state.extra.get("camera_embedding_cache") is not None
         state.interaction_sessions["camera"] = CameraSession(has_received_input=True)
-        with pytest.raises(ValueError, match="camera_embedding_cache"):
+        with pytest.raises(
+            ValueError,
+            match=r"^Cannot use mid-generation camera interaction together with action_path\.$",
+        ):
             pipeline.prepare_next_chunk(state)
 
 
@@ -2904,6 +2907,54 @@ async def test_live_camera_event_during_replay_fails_alone_and_replay_continues(
     assert outputs[-1].finished is True
     assert state.interaction_chunk_metadata.started_event_ids == []
     assert state.interaction_chunk_metadata.active_event_ids == []
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "replay_source"),
+    [
+        ({"camera_action_script": [[["w"], ["w"], ["w"]], [["a"], [], []]]}, "camera_action_script"),
+        ({"action_path": "."}, "action_path"),
+    ],
+    ids=["scripted", "recorded"],
+)
+async def test_live_camera_event_is_refused_from_step_state_alone(
+    extra_args: dict[str, object], replay_source: str
+) -> None:
+    """The replay a running request holds in its step state is enough to refuse a live event.
+
+    The refusal names the field the client sent, and leaves the step state and
+    the camera queue as they were.
+    """
+    module = _load_pipeline_module()
+    runner, state = _served_streaming_request(module, extra_args)
+
+    with runner.pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+        chunks = _interactive_stepwise_chunks(runner, state)
+        next(chunks)
+        state.sampling.extra_args.pop("_lingbot_camera_action_script")
+        state.sampling.extra_args.pop("_lingbot_camera_trajectory")
+        step_state = dict(state.extra)
+        errors = await _deliver_live_camera_event(runner, state.request_id, "cam-live-1")
+        chunks.close()
+
+    assert errors == [
+        ErrorMessage(
+            error=(
+                "Failed interaction for request req-1: "
+                f"Cannot use mid-generation camera interaction together with {replay_source}."
+            ),
+            fatal=False,
+            request_id="req-1",
+            event_id="cam-live-1",
+            stage_id=0,
+        )
+    ]
+    session = state.interaction_sessions["camera"]
+    assert isinstance(session, CameraSession)
+    assert session.pending_events == []
+    assert session.has_received_input is False
+    assert state.extra.keys() == step_state.keys()
+    assert all(state.extra[key] is value for key, value in step_state.items())
 
 
 async def test_live_camera_event_steers_an_idle_session_without_a_replay_source() -> None:

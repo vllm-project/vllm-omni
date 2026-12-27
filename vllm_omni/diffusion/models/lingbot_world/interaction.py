@@ -10,8 +10,15 @@ from typing_extensions import override
 
 from vllm_omni.diffusion.interaction.modality_handlers.camera import SE3DeltaCameraHandler
 from vllm_omni.diffusion.interaction.types import InteractionPayload
-from vllm_omni.diffusion.models.lingbot_world.actions import PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
-from vllm_omni.diffusion.models.lingbot_world.camera import PREPROCESSED_CAMERA_TRAJECTORY_KEY
+from vllm_omni.diffusion.models.lingbot_world.actions import (
+    CAMERA_ACTION_SCRIPT_KEY,
+    PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
+)
+from vllm_omni.diffusion.models.lingbot_world.camera import (
+    CAMERA_EMBEDDING_CACHE_KEY,
+    CAMERA_REPLAY_CONFLICT_ERROR,
+    PREPROCESSED_CAMERA_TRAJECTORY_KEY,
+)
 from vllm_omni.diffusion.worker.utils import StepRequestState
 
 
@@ -34,7 +41,7 @@ class LingBotCameraInteractionHandler(SE3DeltaCameraHandler):
     ) -> None:
         replay_source = _camera_replay_source(state)
         if replay_source is not None:
-            raise ValueError(f"Cannot use mid-generation camera interaction together with {replay_source}.")
+            raise ValueError(CAMERA_REPLAY_CONFLICT_ERROR.format(source=replay_source))
         super().validate_payload(
             state,
             event_id=event_id,
@@ -54,12 +61,12 @@ def _camera_replay_source(state: StepRequestState) -> str | None:
         extra_args = {}
     if (
         extra_args.get(PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY) is not None
-        or state.extra.get("camera_action_script") is not None
+        or state.extra.get(CAMERA_ACTION_SCRIPT_KEY) is not None
     ):
         return "camera_action_script"
     if (
         extra_args.get(PREPROCESSED_CAMERA_TRAJECTORY_KEY) is not None
-        or state.extra.get("camera_embedding_cache") is not None
+        or state.extra.get(CAMERA_EMBEDDING_CACHE_KEY) is not None
     ):
         return "action_path"
     return None
