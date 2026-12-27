@@ -99,6 +99,25 @@ python -m benchmarks.duplex_computer_use report results/*/result.json
 Each output directory holds `result.json`, `result.md` and one JSON file per trial with every frame, click and server
 event.
 
+### Click tool trace
+
+Use the trial seed and `call_id` together. Different sessions may reuse the same call ID.
+A published click tool call produces a local `click` row (with layout and outcome), or an
+`unusable_action` row for an unsupported call or unreadable coordinates. Both get the same
+neutral string `ok`. The row gains `result_sent_at_s` only after the client send returns.
+All times use the client monotonic clock, not a server acknowledgement.
+
+On a hit, `moved_to_layout` identifies the new screen. The first capture of **that layout**
+adds `first_frame_id` and `first_frame_at_s` to the hit. These fields stay absent when
+the episode ends or the layout changes again before capture. A capture can race the send.
+Neither event identifies which frame the model consumed.
+
+The original hit scores remain available. In `summary.tool_trace`, `verified_silent_hits`
+counts silent targets hit by a tool call only after the preceding hit's reply was sent
+and the client captured the moved layout. A stale click followed by a correct retry can
+qualify, so read this alongside first-click accuracy, misses and stale positions.
+Use the number of silent targets as the denominator, including missed opportunities.
+
 ## Reading the numbers
 
 - **First click right** is the headline. The `random` baseline clicks the centre of a random square every second. It

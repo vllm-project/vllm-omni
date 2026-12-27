@@ -48,7 +48,36 @@ def aggregate(trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, 
         or (row["kind"] == "server_event" and row["event"].get("type") == "error")
         for row in rows
     )
+    if any("call_id" in row for row in rows):
+        totals = Counter()
+        for trial in trials:
+            totals.update(_tool_trace(trial))
+        summary["tool_trace"] = dict(totals)
     return summary
+
+
+def _tool_trace(trial: Mapping[str, object]) -> Counter:
+    """A tool reply alone cannot establish a hit, or tie an action to a consumed frame."""
+    calls = [row for row in trial["trace"] if "call_id" in row]
+    moves = {row["moved_to_layout"]: row for row in calls if "moved_to_layout" in row}
+    hits = {row["layout"]: row for row in calls if row.get("outcome") == HIT}
+    verified = 0
+    for target in _of_kind(trial, FOLLOW_UP):
+        previous = moves.get(target["layout"])
+        hit = hits.get(target["layout"])
+        if (
+            previous
+            and hit
+            and previous.get("result_sent_at_s", math.inf) <= hit["at_s"]
+            and previous.get("first_frame_at_s", math.inf) <= hit["at_s"]
+        ):
+            verified += 1
+    return Counter(
+        calls=len(calls),
+        results_sent=sum("result_sent_at_s" in row for row in calls),
+        rejected=sum(row["kind"] == "unusable_action" for row in calls),
+        verified_silent_hits=verified,
+    )
 
 
 def _of_kind(trial: Mapping[str, object], kind: str) -> list[Mapping[str, object]]:
@@ -166,6 +195,15 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
             f"| {summary['reprompts']} | {summary['errors']} | {summary['failed_trials']}/{summary['trials']} "
             f"| {clicks['with_known_frame']} | {_seconds(clicks['frame_age_p50_s'])} |"
         )
+    for result in results:
+        trace = result["summary"].get("tool_trace")
+        if trace:
+            targets = result["summary"]["kinds"][FOLLOW_UP]["targets"]
+            lines.append(
+                f"\n{label(result['config'])}: {trace['results_sent']}/{trace['calls']} tool results sent, "
+                f"{trace['rejected']} rejected calls, {trace['verified_silent_hits']}/{targets} silent targets "
+                "hit after a tool result and capture of the moved layout."
+            )
     return "\n".join(lines) + "\n"
 
 

@@ -715,3 +715,76 @@ def test_concurrent_native_tools_keep_sessions_separate(tmp_path, monkeypatch):
         replies = [msg["item"] for msg in server.sent if msg["type"] == "conversation.item.create"]
         assert len(replies) == 7
         assert [r["call_id"] for r in replies] == [f"cr{i}" for i in range(1, 8)]
+
+
+def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
+    world = World(Episode(3, timeout_s=60))
+    path = PATHS["native-tools"](PathOptions(url="ws://test", model="mock"), world)
+    sent = []
+
+    async def send(call_id, result):
+        sent.append((call_id, result))
+
+    path.client = SimpleNamespace(send_function_call_output=send)
+    world.episode.speak(ends_at=paths.time.monotonic())
+    _, initial = world.capture("camera")
+
+    async def click(call_id, point):
+        x, y = point
+        args = {"x": round(x * 1000 / WIDTH), "y": round(y * 1000 / HEIGHT)}
+        await path._on_click_call({"call_id": call_id, "name": "click", "arguments": args})
+
+    async def play():
+        await path._on_click_call({"call_id": "invalid", "name": "click", "arguments": {"y": 2}})
+        await click("miss", _miss_point(world.episode))
+        first = world.episode.screen.centres[world.episode.target]
+        await click("first", first)
+        _, moved = world.capture("camera")
+        world.capture("camera")
+        await click("stale", first)
+        await click("retry", world.episode.screen.centres[world.episode.target])
+        return moved
+
+    moved = asyncio.run(play())
+    calls = {row["call_id"]: row for row in world.trace if "call_id" in row}
+    assert sent == [(name, "ok") for name in ("invalid", "miss", "first", "stale", "retry")]
+    assert calls["invalid"]["kind"] == "unusable_action"
+    assert calls["miss"]["outcome"] == "empty"
+    assert calls["stale"]["outcome"] == "stale_position"
+    assert calls["first"]["layout"] == initial["layout"]
+    assert calls["first"]["moved_to_layout"] == moved["layout"] == calls["retry"]["layout"]
+    assert calls["first"]["first_frame_id"] == moved["id"]
+    assert calls["first"]["first_frame_at_s"] == moved["at_s"]
+    assert all(row["result_sent_at_s"] >= row["at_s"] for row in calls.values())
+    assert all("first_frame_id" not in calls[k] for k in ("invalid", "miss", "stale", "retry"))
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    assert summary["tool_trace"] == {"calls": 5, "rejected": 1, "results_sent": 5, "verified_silent_hits": 1}
+    assert summary["clicks"]["with_known_frame"] == 0
+
+
+def test_unseen_layout_or_timeout_cannot_supply_a_follow_up_frame():
+    world = World(Episode(3, timeout_s=60))
+    world.episode.speak(ends_at=paths.time.monotonic())
+    for cid in ("one", "two"):
+        row = world.click(world.episode.screen.centres[world.episode.target], "tool", call_id=cid)
+        row["result_sent_at_s"] = row["at_s"]
+    world.episode.tick(world.episode.opportunities[-1].deadline)
+    world.capture("camera")
+    assert all("first_frame_id" not in row for row in world.trace)
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    assert summary["kinds"][FOLLOW_UP]["hits"] == 1
+    assert summary["tool_trace"]["verified_silent_hits"] == 0
+
+
+def test_tool_trace_does_not_claim_failed_send():
+    world = World(Episode(3))
+    path = PATHS["native-tools"](PathOptions(url="ws://test", model="mock"), world)
+
+    async def send(call_id, result):
+        raise ConnectionError("closed")
+
+    path.client = SimpleNamespace(send_function_call_output=send)
+    with pytest.raises(ConnectionError):
+        asyncio.run(path._on_click_call({"call_id": "broken", "name": "click", "arguments": {}}))
+    assert world.trace[-1]["call_id"] == "broken"
+    assert "result_sent_at_s" not in world.trace[-1]

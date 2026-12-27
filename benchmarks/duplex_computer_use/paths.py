@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 import pybase64 as base64
 
-from benchmarks.duplex_computer_use.episode import Episode
+from benchmarks.duplex_computer_use.episode import HIT, Episode
 from benchmarks.duplex_computer_use.screen import is_unreadable_click, parse_click_arguments, parse_clicks
 from vllm_omni.benchmarks.duplex_session_inputs import SERVER_VAD_FRAME_MS, session_turn_detection
 from vllm_omni.clients.duplex import AudioFormat, DuplexClient, DuplexClientError, DuplexEvent, SessionConfig
@@ -72,6 +72,7 @@ class World:
     episode: Episode
     trace: list[dict[str, object]] = field(default_factory=list)
     frames: int = 0
+    _moved_by: dict[str, object] | None = field(default=None, init=False, repr=False)
 
     def note(self, kind: str, at: float | None = None, **fields: object) -> dict[str, object]:
         """Add a row to the trace and return it."""
@@ -86,14 +87,28 @@ class World:
         self.episode.frame_sent(now)
         self.frames += 1
         frame = self.note("frame", now, id=f"frame-{self.frames}", source=source, layout=self.episode.screen.layout)
-        return self.episode.screen.jpeg(), frame
+        jpeg = self.episode.screen.jpeg()
+        if self._moved_by is not None:
+            # The screen may already have advanced again (another hit or a timeout).
+            if self._moved_by["moved_to_layout"] == frame["layout"]:
+                self._moved_by.update(first_frame_id=frame["id"], first_frame_at_s=now)
+            self._moved_by = None
+        return jpeg, frame
 
-    def click(self, point: tuple[float, float], source: str) -> dict[str, object]:
+    def click(self, point: tuple[float, float], source: str, *, call_id: str | None = None) -> dict[str, object]:
         """Apply a click to the screen and note its outcome."""
         now = time.monotonic()
+        # Expire the old opportunity before recording the layout used for scoring.
+        self.episode.tick(now)
         layout = self.episode.screen.layout
         outcome = self.episode.click(*point, now)
-        return self.note("click", now, source=source, x=point[0], y=point[1], layout=layout, outcome=outcome)
+        row = self.note("click", now, source=source, x=point[0], y=point[1], layout=layout, outcome=outcome)
+        if call_id is not None:
+            row["call_id"] = call_id
+            if outcome == HIT:
+                row["moved_to_layout"] = self.episode.screen.layout
+                self._moved_by = row
+        return row
 
 
 class Microphone:
@@ -282,12 +297,14 @@ class DuplexPath:
 
     async def _on_click_call(self, call: Mapping[str, object]) -> None:
         """Apply a call of the declared ``click`` tool and answer it."""
+        call_id = str(call["call_id"])
         point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
         if point is None:
-            self.world.note("unusable_action", text=str(call.get("arguments")))
+            row = self.world.note("unusable_action", call_id=call_id, text=str(call.get("arguments")))
         else:
-            self.world.click(point, "tool")
-        await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+            row = self.world.click(point, "tool", call_id=call_id)
+        await self.client.send_function_call_output(call_id, CALL_RESULT)
+        row["result_sent_at_s"] = time.monotonic()
 
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
         """Tie clicks to the newest frame the model had finished when their unit completed.
