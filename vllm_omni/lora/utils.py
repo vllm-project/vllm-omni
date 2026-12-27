@@ -19,9 +19,8 @@ def canonical_lora_path(lora_path: str) -> str:
 def _adapter_files(path: str) -> list[str]:
     if not os.path.isdir(path):
         return [path] if os.path.isfile(path) else []
-    entries = list(os.scandir(path))
-    entries += [child for entry in entries if entry.is_dir() for child in os.scandir(entry.path)]
-    return sorted(entry.path for entry in entries if entry.is_file())
+    suffixes = (".safetensors", ".bin", ".pt", ".json")
+    return sorted(entry.path for entry in os.scandir(path) if entry.name.endswith(suffixes) and entry.is_file())
 
 
 def stable_lora_int_id(lora_path: str) -> int:
