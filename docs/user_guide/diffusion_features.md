@@ -84,6 +84,7 @@ cache, TeaCache and Cache-DiT.
 | Other SP/TP combinations, CFGP>1 | Prefix-hit E2E accuracy not yet validated |
 | AR-imported KV / cross-stage missing-page transfer | Not covered by local prefix caching |
 | Sleep mode | Rejected with prefix caching; discarded KV pages would leave stale cache hits |
+| Weight transfer | Rejected with prefix caching; cached prefix KV was computed with the previous weights |
 | TeaCache / Cache-DiT, offload, quantization | Not validated with prefix hits |
 | Step execution | Not supported with HunyuanImage3 paged KV; use request-level execution |
 | Other diffusion models | No prefix-cache model adapter yet |

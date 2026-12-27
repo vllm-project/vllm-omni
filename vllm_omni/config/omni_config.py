@@ -1356,6 +1356,13 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
                 "enable_prefix_caching=True requires diffusion_kv_mode='paged_scheduler'; "
                 "set diffusion_kv_mode='paged_scheduler' or disable enable_prefix_caching"
             )
+        if self.enable_prefix_caching and self.weight_transfer_config is not None:
+            raise ValueError(
+                "Diffusion prefix caching cannot be combined with weight transfer: "
+                "a weight update does not invalidate cached prefixes, so later requests "
+                "would reuse KV computed with the previous weights; "
+                "disable enable_prefix_caching or weight_transfer_config"
+            )
         if (
             self.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER
             and self.diffusion_kv_max_rows_per_request is None

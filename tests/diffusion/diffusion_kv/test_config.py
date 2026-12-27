@@ -68,6 +68,34 @@ def test_sleep_mode_accepts_disabled_prefix_caching(mode) -> None:
     assert config.enable_prefix_caching is False
 
 
+@pytest.mark.parametrize(
+    "build_config",
+    [OmniDiffusionConfig, OmniDiffusionConfig.from_kwargs, _DiffusionConfigProjection.from_kwargs],
+)
+def test_prefix_caching_rejects_weight_transfer(build_config) -> None:
+    with pytest.raises(ValueError, match="disable enable_prefix_caching or weight_transfer_config"):
+        build_config(
+            diffusion_kv_mode="paged_scheduler",
+            diffusion_kv_max_rows_per_request=2,
+            enable_prefix_caching=True,
+            weight_transfer_config={"backend": "ipc"},
+        )
+
+
+@pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
+@pytest.mark.parametrize("mode", ["dense_legacy", "paged_scheduler"])
+def test_weight_transfer_accepts_disabled_prefix_caching(config_cls, mode) -> None:
+    config = config_cls.from_kwargs(
+        diffusion_kv_mode=mode,
+        diffusion_kv_max_rows_per_request=2,
+        enable_prefix_caching=False,
+        weight_transfer_config={"backend": "ipc"},
+    )
+
+    assert config.weight_transfer_config == {"backend": "ipc"}
+    assert config.enable_prefix_caching is False
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 def test_native_kv_transfer_requires_prefix_caching_disabled(enable_prefix_caching) -> None:
     kwargs = dict(
