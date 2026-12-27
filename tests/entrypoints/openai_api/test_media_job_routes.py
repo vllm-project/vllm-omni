@@ -25,6 +25,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.entrypoints.openai.storage import LocalStorageManager
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
+from vllm_omni.entrypoints.openai.video.generation import api_router as video_router
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -40,7 +41,7 @@ def client(tmp_path, monkeypatch):
     storage = LocalStorageManager(str(tmp_path))
     monkeypatch.setattr(generation_jobs, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(image_jobs, "STORAGE_MANAGER", storage)
-    monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     app = FastAPI()
     app.include_router(api_server.router)
     app.state.api_server_count = 1

@@ -107,6 +107,7 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64,
     encode_image_base64_with_compression,
 )
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.protocol import OmniChatCompletionStreamResponse
 from vllm_omni.entrypoints.openai.protocol.audio import (
     DEFAULT_AUDIO_FORMAT,
@@ -114,7 +115,6 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
     CreateAudio,
 )
-from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionRequest,
     OmniChatCompletionResponse,
