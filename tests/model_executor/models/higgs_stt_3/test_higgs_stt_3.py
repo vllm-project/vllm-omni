@@ -402,3 +402,61 @@ def test_embeddings_invariant_to_padding_solo_mixed_and_cached(stride: int, clip
     max_diff_cached = (emb_solo - emb_cached_padded).abs().max().item()
     assert max_diff_mixed < 1e-6, f"Solo vs mixed-length max abs diff too large: {max_diff_mixed}"
     assert max_diff_cached < 1e-6, f"Solo vs cached-padded max abs diff too large: {max_diff_cached}"
+
+
+def test_stereo_channel_normalization_and_1d_splitter_validation():
+    """Parser downmixes stereo (channels-first & channels-last) to mono; splitter rejects non-1D input."""
+    import numpy as np
+    from transformers import WhisperFeatureExtractor
+
+    from vllm_omni.model_executor.models.higgs_stt_3.higgs_stt_3 import (
+        HiggsSTT3MultiModalProcessor,
+        HiggsSTT3ProcessingInfo,
+        split_audio_chunks,
+    )
+
+    rng = np.random.default_rng(99)
+    mono = rng.standard_normal(64000).astype(np.float32)
+    stereo_cf = np.stack([mono, mono], axis=0)  # (2, 64000) channels-first
+    stereo_cl = np.stack([mono, mono], axis=-1)  # (64000, 2) channels-last
+
+    # Direct splitter must reject non-1D waveforms rather than flattening channels into time.
+    with pytest.raises(ValueError, match="1-D mono waveform"):
+        split_audio_chunks(stereo_cf)
+    with pytest.raises(ValueError, match="1-D mono waveform"):
+        split_audio_chunks(stereo_cl)
+
+    cfg = HiggsAudio3Config(
+        text_config={"model_type": "qwen3", "hidden_size": 48, "num_hidden_layers": 2},
+        audio_encoder_config={"num_mel_bins": 128, "d_model": 32, "encoder_layers": 2},
+    )
+    fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+
+    class _FakeTokenizer:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+    info = object.__new__(HiggsSTT3ProcessingInfo)
+    info.get_hf_config = lambda: cfg
+    info.get_feature_extractor = lambda: fe
+    info.get_tokenizer = lambda: _FakeTokenizer()
+
+    parser = info.get_data_parser()
+    assert getattr(parser, "target_channels", 1) == 1
+
+    proc = object.__new__(HiggsSTT3MultiModalProcessor)
+    proc.info = info
+
+    mono_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [mono]}, {}, {})
+    assert mono_out["audio_num_chunks"].tolist() == [1]
+    assert mono_out["audio_num_tokens"].tolist() == [50]
+
+    for stereo in (stereo_cf, stereo_cl):
+        parsed_items = parser.parse_mm_data({"audio": (stereo, 16000)})
+        parsed_audio = parsed_items["audio"].get(0)
+        parsed_arr = np.asarray(parsed_audio[0] if isinstance(parsed_audio, tuple) else parsed_audio, dtype=np.float32)
+        assert parsed_arr.ndim == 1 and len(parsed_arr) == 64000
+        stereo_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [parsed_arr]}, {}, {})
+        assert stereo_out["audio_num_chunks"].tolist() == [1]
+        assert stereo_out["audio_num_tokens"].tolist() == [50]
+        assert torch.allclose(stereo_out["input_features"], mono_out["input_features"], atol=1e-6)

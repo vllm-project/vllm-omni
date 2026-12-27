@@ -86,7 +86,11 @@ def split_audio_chunks(
       cannot yield a projected token and is dropped before extraction so chunk
       counts, masks, and placeholders stay consistent.
     """
-    audio_1d = np.asarray(audio, dtype=np.float32).reshape(-1)
+    audio_1d = np.asarray(audio, dtype=np.float32)
+    if audio_1d.ndim != 1:
+        raise ValueError(
+            f"split_audio_chunks expects a 1-D mono waveform, got shape {audio_1d.shape} (ndim={audio_1d.ndim})."
+        )
     if len(audio_1d) == 0:
         raise ValueError("Audio clip must contain at least 1 sample.")
     if min_chunk_samples > 0 and len(audio_1d) < min_chunk_samples:
@@ -410,8 +414,8 @@ class HiggsSTT3ProcessingInfo(BaseProcessingInfo):
         )
 
     def get_data_parser(self) -> MultiModalDataParser:
-        # Resample every input to the 16 kHz rate the Whisper encoder expects.
-        return MultiModalDataParser(target_sr=16000)
+        # Resample to 16 kHz and downmix multi-channel inputs to mono for Whisper.
+        return MultiModalDataParser(target_sr=16000, target_channels=1)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None}
