@@ -234,3 +234,171 @@ def test_mm_max_tokens_and_dummy_inputs_reflect_supported_duration():
     budget_8192 = info.get_mm_max_tokens_per_item(8192, {"audio": 1})["audio"]
     assert dummy_toks <= budget_8192
     assert dummy_toks >= budget_8192 - 1
+
+
+def test_short_tail_and_standalone_subtoken_clips():
+    """Tails < 480 samples are dropped before extraction; standalone sub-token clips zero-pad to 480."""
+    import numpy as np
+    from transformers import WhisperFeatureExtractor
+
+    from vllm_omni.model_executor.models.higgs_stt_3.higgs_stt_3 import (
+        HiggsAudio3Model,
+        HiggsSTT3MultiModalProcessor,
+        split_audio_chunks,
+    )
+
+    cfg = HiggsAudio3Config(
+        text_config={"model_type": "qwen3", "hidden_size": 48, "num_hidden_layers": 2},
+        audio_encoder_config={
+            "num_mel_bins": 128,
+            "d_model": 32,
+            "encoder_layers": 2,
+            "encoder_attention_heads": 4,
+            "encoder_ffn_dim": 64,
+            "max_source_positions": 256,
+        },
+        projector_type="mlp",
+        projector_temporal_downsample=2,
+    )
+    fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+
+    class _FakeTokenizer:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+    class _FakeInfo:
+        def get_hf_config(self):
+            return cfg
+
+        def get_feature_extractor(self):
+            return fe
+
+        def get_tokenizer(self):
+            return _FakeTokenizer()
+
+    proc = object.__new__(HiggsSTT3MultiModalProcessor)
+    proc.info = _FakeInfo()
+
+    model = object.__new__(HiggsAudio3Model)
+    torch.nn.Module.__init__(model)
+    model.config = cfg
+    model.audio_tower = HiggsAudioEncoder(cfg.audio_encoder_config).eval()
+    model.audio_encoder_proj = HiggsAudioFeatureProjector(cfg).eval()
+
+    rng = np.random.default_rng(7)
+    # 64,000 + 1 / 160 / 200: tail < 480 samples cannot yield a token -> dropped cleanly.
+    for tail in (1, 160, 200):
+        wav = rng.standard_normal(64000 + tail).astype(np.float32)
+        out = proc._call_hf_processor("<|AUDIO|>", {"audios": [wav]}, {}, {})
+        assert out["audio_num_chunks"].tolist() == [1]
+        assert out["feature_attention_mask"].sum(dim=-1).tolist() == [400]
+        assert out["audio_num_tokens"].tolist() == [50]
+        with torch.no_grad():
+            embeds = model._encode_audio(out["input_features"], out["feature_attention_mask"], out["audio_num_chunks"])
+        assert len(embeds) == 1 and embeds[0].shape == (50, 48)
+
+    # 64,000 + 480: tail == 480 samples yields 3 mel frames -> 1 projected token -> kept.
+    wav_480 = rng.standard_normal(64000 + 480).astype(np.float32)
+    out_480 = proc._call_hf_processor("<|AUDIO|>", {"audios": [wav_480]}, {}, {})
+    assert out_480["audio_num_chunks"].tolist() == [2]
+    assert out_480["feature_attention_mask"].sum(dim=-1).tolist() == [400, 3]
+    assert out_480["audio_num_tokens"].tolist() == [51]
+    with torch.no_grad():
+        embeds_480 = model._encode_audio(
+            out_480["input_features"], out_480["feature_attention_mask"], out_480["audio_num_chunks"]
+        )
+    assert len(embeds_480) == 1 and embeds_480[0].shape == (51, 48)
+
+    # Standalone clips shorter than 1 token (< 480 samples): right-zero-padded to 480 -> 1 token.
+    for short_len in (1, 160, 200, 479):
+        wav_short = rng.standard_normal(short_len).astype(np.float32)
+        out_short = proc._call_hf_processor("<|AUDIO|>", {"audios": [wav_short]}, {}, {})
+        assert out_short["audio_num_chunks"].tolist() == [1]
+        assert out_short["feature_attention_mask"].sum(dim=-1).tolist() == [3]
+        assert out_short["audio_num_tokens"].tolist() == [1]
+        with torch.no_grad():
+            embeds_short = model._encode_audio(
+                out_short["input_features"], out_short["feature_attention_mask"], out_short["audio_num_chunks"]
+            )
+        assert len(embeds_short) == 1 and embeds_short[0].shape == (1, 48)
+
+    # Empty 0-sample clip raises ValueError.
+    with pytest.raises(ValueError, match="at least 1 sample"):
+        split_audio_chunks(np.zeros(0, dtype=np.float32))
+
+
+@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("clip_samples", [15840, 16000])  # 99 (odd) and 100 (even) valid mel frames
+def test_embeddings_invariant_to_padding_solo_mixed_and_cached(stride: int, clip_samples: int):
+    """Valid embeddings must match across solo, mixed-length batch, and cached padded row inputs."""
+    import numpy as np
+    from transformers import WhisperFeatureExtractor
+
+    from vllm_omni.model_executor.models.higgs_stt_3.higgs_stt_3 import (
+        HiggsAudio3Model,
+        HiggsSTT3MultiModalProcessor,
+    )
+
+    torch.manual_seed(42)
+    cfg = HiggsAudio3Config(
+        text_config={"model_type": "qwen3", "hidden_size": 48, "num_hidden_layers": 2},
+        audio_encoder_config={
+            "num_mel_bins": 128,
+            "d_model": 32,
+            "encoder_layers": 2,
+            "encoder_attention_heads": 4,
+            "encoder_ffn_dim": 64,
+            "max_source_positions": 256,
+        },
+        projector_type="mlp",
+        projector_temporal_downsample=stride,
+    )
+    fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+
+    class _FakeTokenizer:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": torch.tensor([[1, 2, 3]], dtype=torch.long)}
+
+    class _FakeInfo:
+        def get_hf_config(self):
+            return cfg
+
+        def get_feature_extractor(self):
+            return fe
+
+        def get_tokenizer(self):
+            return _FakeTokenizer()
+
+    proc = object.__new__(HiggsSTT3MultiModalProcessor)
+    proc.info = _FakeInfo()
+
+    model = object.__new__(HiggsAudio3Model)
+    torch.nn.Module.__init__(model)
+    model.config = cfg
+    model.audio_tower = HiggsAudioEncoder(cfg.audio_encoder_config).float().eval()
+    model.audio_encoder_proj = HiggsAudioFeatureProjector(cfg).float().eval()
+
+    rng = np.random.default_rng(1234)
+    clip_a = rng.standard_normal(clip_samples).astype(np.float32)
+    clip_b = rng.standard_normal(19200).astype(np.float32)  # 120 valid mel frames
+
+    solo = proc._call_hf_processor("<|AUDIO|>", {"audios": [clip_a]}, {}, {})
+    mixed = proc._call_hf_processor("<|AUDIO|><|AUDIO|>", {"audios": [clip_a, clip_b]}, {}, {})
+
+    with torch.no_grad():
+        emb_solo = model._encode_audio(
+            solo["input_features"], solo["feature_attention_mask"], solo["audio_num_chunks"]
+        )[0]
+        emb_mixed = model._encode_audio(
+            mixed["input_features"], mixed["feature_attention_mask"], mixed["audio_num_chunks"]
+        )[0]
+        # Cached padded row: encode only the first (padded-to-120) row from mixed batch.
+        emb_cached_padded = model._encode_audio(
+            mixed["input_features"][0:1], mixed["feature_attention_mask"][0:1], torch.tensor([1])
+        )[0]
+
+    assert emb_solo.shape == emb_mixed.shape == emb_cached_padded.shape
+    max_diff_mixed = (emb_solo - emb_mixed).abs().max().item()
+    max_diff_cached = (emb_solo - emb_cached_padded).abs().max().item()
+    assert max_diff_mixed < 1e-6, f"Solo vs mixed-length max abs diff too large: {max_diff_mixed}"
+    assert max_diff_cached < 1e-6, f"Solo vs cached-padded max abs diff too large: {max_diff_cached}"

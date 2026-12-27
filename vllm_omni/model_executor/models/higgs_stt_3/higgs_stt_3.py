@@ -57,23 +57,47 @@ _UNUSED_STT_WEIGHT_NAMES = frozenset(
 )
 
 
+# Minimum mel frames required by Whisper conv2 (stride 2) + avg_pooler (kernel 2, stride 2)
+# to yield at least 1 projected audio token (post_conv=2 -> post_pool=1 -> 1 token).
+MIN_AUDIO_MEL_FRAMES = 3
+MIN_AUDIO_SAMPLES = MIN_AUDIO_MEL_FRAMES * 160  # 480 samples (30 ms at 16 kHz)
+
+
 def split_audio_chunks(
     audio: np.ndarray,
     *,
     sampling_rate: int = 16000,
     chunk_size_seconds: float = 4.0,
+    min_chunk_samples: int = MIN_AUDIO_SAMPLES,
 ) -> list[np.ndarray]:
     """Split a 1D waveform into contiguous ``chunk_size_seconds`` segments.
 
     ``bosonai/higgs-audio-v3-stt`` resets Whisper positional embeddings every
     ``chunk_size_seconds`` (4.0 s = 64,000 samples at 16 kHz) and concatenates
     the resulting projected chunk embeddings in order.
+
+    Short-tail & sub-token contract:
+    - Empty waveforms (0 samples) raise ``ValueError``.
+    - A standalone clip shorter than ``min_chunk_samples`` (480 samples = 30 ms
+      at 16 kHz, the minimum needed to survive Whisper's 200-sample STFT
+      reflection pad and yield 1 projected token) is right-zero-padded to
+      ``min_chunk_samples`` so it produces 1 valid chunk and 1 ``<|AUDIO|>`` token.
+    - For multi-chunk clips, a trailing tail shorter than ``min_chunk_samples``
+      cannot yield a projected token and is dropped before extraction so chunk
+      counts, masks, and placeholders stay consistent.
     """
-    audio_1d = np.asarray(audio, dtype=np.float32)
+    audio_1d = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if len(audio_1d) == 0:
+        raise ValueError("Audio clip must contain at least 1 sample.")
+    if min_chunk_samples > 0 and len(audio_1d) < min_chunk_samples:
+        return [np.pad(audio_1d, (0, min_chunk_samples - len(audio_1d)), mode="constant")]
     chunk_samples = int(round(chunk_size_seconds * sampling_rate))
     if chunk_samples <= 0 or len(audio_1d) <= chunk_samples:
         return [audio_1d]
-    return [audio_1d[start : start + chunk_samples] for start in range(0, len(audio_1d), chunk_samples)]
+    chunks = [audio_1d[start : start + chunk_samples] for start in range(0, len(audio_1d), chunk_samples)]
+    if len(chunks) > 1 and min_chunk_samples > 0 and len(chunks[-1]) < min_chunk_samples:
+        chunks.pop()
+    return chunks
 
 
 def _pad_and_concat_last_dim(tensors: Sequence[torch.Tensor], *, pad_value: float | int = 0) -> torch.Tensor:
@@ -95,8 +119,9 @@ def max_audio_samples_for_tokens(
     projector_temporal_downsample: int = 2,
 ) -> int:
     """Return the largest 16 kHz sample count whose chunked encoding fits in ``token_budget`` tokens."""
+    min_samples = MIN_AUDIO_MEL_FRAMES * hop_length
     if token_budget <= 0:
-        return hop_length
+        return min_samples
     chunk_samples = int(round(chunk_size_seconds * sampling_rate))
     chunk_mel_frames = max(1, chunk_samples // hop_length)
     tokens_per_chunk = max(
@@ -125,7 +150,7 @@ def max_audio_samples_for_tokens(
             else:
                 hi = mid - 1
     total_samples = full_chunks * chunk_samples + rem_mel_frames * hop_length
-    return max(hop_length, total_samples)
+    return max(min_samples, total_samples)
 
 
 def get_audio_output_length(
@@ -268,9 +293,20 @@ class HiggsAudioEncoder(nn.Module):
         self,
         input_features: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        mel_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # input_features: (B, n_mels, T_mel)
+        if mel_mask is not None:
+            mel_mask_3d = mel_mask[:, None, :].to(dtype=input_features.dtype, device=input_features.device)
+            input_features = input_features * mel_mask_3d
+        else:
+            mel_mask_3d = None
+
         x = F.gelu(self.conv1(input_features))
+        # Zero padded conv1 positions so stride-2 conv2 sees 0.0 (matching
+        # unpadded conv2 padding=1) when valid mel lengths are odd.
+        if mel_mask_3d is not None:
+            x = x * mel_mask_3d
         x = F.gelu(self.conv2(x))
         x = x.permute(0, 2, 1)  # (B, T_enc, d_model)
 
@@ -321,12 +357,26 @@ class HiggsAudioFeatureProjector(nn.Module):
             self.relu = nn.ReLU()
             self.linear2 = nn.Linear(2048, llm_hidden_dim, bias=True)
 
-    def forward(self, audio_features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        audio_features: torch.Tensor,
+        valid_lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.projector_type == "linear":
             return self.linear(audio_features)
         x = audio_features
         if self.stride > 1:
-            x = self.temporal(x.permute(0, 2, 1)).permute(0, 2, 1)
+            x = x.permute(0, 2, 1)  # (B, C, T_pool)
+            layers = list(self.temporal) if isinstance(self.temporal, nn.Sequential) else [self.temporal]
+            lengths = valid_lengths
+            for conv in layers:
+                if lengths is not None:
+                    t_idx = torch.arange(x.shape[-1], device=x.device).unsqueeze(0)
+                    mask = (t_idx < lengths.unsqueeze(1)).to(dtype=x.dtype)
+                    x = x * mask[:, None, :]
+                    lengths = (lengths - 1) // 2 + 1
+                x = conv(x)
+            x = x.permute(0, 2, 1)
         return self.linear2(self.relu(self.linear1(x)))
 
 
@@ -586,14 +636,19 @@ class HiggsAudio3Model(nn.Module, SupportsMultiModal, SupportsPP):
         batch_size, _, max_mel_len = input_features.shape
         mel_lengths = feature_attention_mask.sum(dim=-1).to(dtype=torch.long)
         post_conv_lengths = (mel_lengths - 1) // 2 + 1
+        post_pool_lengths = (post_conv_lengths - 2) // 2 + 1
         max_enc_len = (max_mel_len - 1) // 2 + 1
 
         seq_range = torch.arange(max_enc_len, device=input_features.device).unsqueeze(0).expand(batch_size, max_enc_len)
         padding_mask = seq_range < post_conv_lengths.unsqueeze(1)
         attn_mask = padding_mask[:, None, None, :].expand(batch_size, 1, max_enc_len, max_enc_len)
 
-        enc_out = self.audio_tower(input_features, attention_mask=attn_mask)
-        projected = self.audio_encoder_proj(enc_out)
+        enc_out = self.audio_tower(
+            input_features,
+            attention_mask=attn_mask,
+            mel_mask=feature_attention_mask,
+        )
+        projected = self.audio_encoder_proj(enc_out, valid_lengths=post_pool_lengths)
 
         out_lengths = [
             min(
