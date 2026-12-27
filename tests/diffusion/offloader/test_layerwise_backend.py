@@ -3,6 +3,7 @@
 
 """Unit tests for LayerwiseOffloadHook and LayerWiseOffloadBackend utilities."""
 
+import gc
 import weakref
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
@@ -767,14 +768,21 @@ def test_pin_budget_releases_previous_storage_without_gc(patched_offload_runtime
 
     monkeypatch.setattr(torch, "empty", track)
     backend = LayerWiseOffloadBackend(_resolve_offload_config(_budget_config(4608, 1536)), torch.device("cpu"))
-    for _ in range(2):
-        pipeline = _ComponentPipeline()
-        pipeline.transformer.blocks[0].weight = nn.Parameter(torch.arange(1152, dtype=torch.float32))
-        allocations.clear()
-        backend.enable(pipeline)
-        assert len(allocations) == 5 and all(ref() is not None for ref in allocations)
-        getattr(backend, teardown)()
-        assert all(ref() is None for ref in allocations)
+    # A cyclic collection could hide a strong reference between hooks.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(2):
+            pipeline = _ComponentPipeline()
+            pipeline.transformer.blocks[0].weight = nn.Parameter(torch.arange(1152, dtype=torch.float32))
+            allocations.clear()
+            backend.enable(pipeline)
+            assert len(allocations) == 5 and all(ref() is not None for ref in allocations)
+            getattr(backend, teardown)()
+            assert all(ref() is None for ref in allocations)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("packed", [False, True])
