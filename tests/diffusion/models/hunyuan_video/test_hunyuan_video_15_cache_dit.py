@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from unittest.mock import Mock
-
 import pytest
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
@@ -17,6 +15,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
+from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.models.hunyuan_video.hunyuan_video_15_transformer import HunyuanVideo15Transformer3DModel
 from vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5 import HunyuanVideo15Pipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -28,15 +27,16 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.fixture
-def cpu_runtime(tmp_path, monkeypatch):
+def cpu_runtime(tmp_path, mocker, monkeypatch):
+    monkeypatch.setattr(RotaryEmbedding, "dispatch_forward", lambda self: self.forward_native)
     platform = type(current_omni_platform)
-    monkeypatch.setattr(
+    mocker.patch.object(
         platform,
         "get_diffusion_attn_backend_cls",
-        Mock(return_value="vllm_omni.diffusion.attention.backends.sdpa.SDPABackend"),
+        return_value="vllm_omni.diffusion.attention.backends.sdpa.SDPABackend",
     )
-    monkeypatch.setattr(platform, "is_out_of_tree", Mock(return_value=True))
-    monkeypatch.setattr(platform, "is_available", Mock(return_value=False), raising=False)
+    mocker.patch.object(platform, "is_out_of_tree", return_value=True)
+    mocker.patch.object(platform, "is_available", return_value=False, create=True)
 
     rendezvous = (tmp_path / "gloo").as_uri()
     torch.distributed.init_process_group("gloo", init_method=rendezvous, world_size=1, rank=0)
@@ -64,7 +64,8 @@ def cpu_runtime(tmp_path, monkeypatch):
         destroy_distributed_env()
 
 
-def test_t2v_cache_dit_counts_steps_when_cfg_changes(cpu_runtime):
+@pytest.mark.parametrize(("steps", "expected_cached"), [(4, []), (8, [4])])
+def test_t2v_cache_dit_counts_steps_when_cfg_changes(cpu_runtime, steps, expected_cached):
     pipeline = HunyuanVideo15Pipeline.__new__(HunyuanVideo15Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.od_config = cpu_runtime
@@ -108,17 +109,17 @@ def test_t2v_cache_dit_counts_steps_when_cfg_changes(cpu_runtime):
         return positive + (negative if do_classifier_free_guidance else (None,) * 4)
 
     pipeline.encode_prompt = encode_prompt
-    backend = CacheDiTBackend({"max_warmup_steps": 4})
+    backend = CacheDiTBackend({"max_warmup_steps": 4, "max_cached_steps": 1, "residual_diff_threshold": 1e6})
     backend.enable(pipeline)
     try:
-        for index, (guidance_scale, expected_forwards) in enumerate(((1.0, 4), (4.0, 8), (1.0, 4))):
-            backend.refresh(pipeline, 4, verbose=False)
+        for index, (guidance_scale, forwards_per_step) in enumerate(((1.0, 1), (4.0, 2), (1.0, 1))):
+            backend.refresh(pipeline, steps, verbose=False)
             request = OmniDiffusionRequest(
                 prompt="a short video",
                 request_id=f"hunyuan-cfg-{index}",
                 sampling_params=OmniDiffusionSamplingParams(
                     guidance_scale=guidance_scale,
-                    num_inference_steps=4,
+                    num_inference_steps=steps,
                     latents=torch.randn(1, 2, 2, 4, 4),
                     seed=0,
                 ),
@@ -127,7 +128,10 @@ def test_t2v_cache_dit_counts_steps_when_cfg_changes(cpu_runtime):
             assert result.output.shape == (1, 2, 2, 4, 4)
             assert torch.isfinite(result.output).all()
             context = model._context_manager.get_context()
-            assert context.transformer_executed_steps == expected_forwards
-            assert context.executed_steps == 4
+            assert pipeline.scheduler.step_index == steps
+            assert context.transformer_executed_steps == steps * forwards_per_step
+            assert context.executed_steps == steps
+            assert context.get_cached_steps() == expected_cached
+            assert context.get_cfg_cached_steps() == (expected_cached if guidance_scale > 1.0 else [])
     finally:
         backend.disable(pipeline)

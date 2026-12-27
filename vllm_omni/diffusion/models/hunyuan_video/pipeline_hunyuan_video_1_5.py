@@ -487,7 +487,6 @@ class _HunyuanVideo15PipelineBase(
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps)
 
-        # Cache-DiT must use the same CFG decision as the denoising loop.
         set_separate_cfg(self.transformer, do_true_cfg)
 
         with self.progress_bar(total=len(timesteps)) as pbar:
