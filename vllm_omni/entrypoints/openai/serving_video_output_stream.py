@@ -34,7 +34,7 @@ import json
 import math
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
+from collections.abc import AsyncGenerator, Coroutine, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager, suppress
 from http import HTTPStatus
@@ -318,6 +318,33 @@ class _SessionProgress:
         return time.monotonic() - self._last_at > stall_timeout
 
 
+class _SessionAbort:
+    """Aborts one session's engine request at most once, however many paths ask for it."""
+
+    __slots__ = ("_handler", "_request_id", "_task")
+
+    def __init__(self, handler: OmniStreamingVideoOutputHandler, request_id: str) -> None:
+        self._handler = handler
+        self._request_id = request_id
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._handler._abort_request(self._request_id))
+
+    def start_if_failed(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            self.start()
+
+    async def run(self) -> None:
+        self.start()
+        await self.join()
+
+    async def join(self) -> None:
+        if self._task is not None:
+            await asyncio.shield(self._task)
+
+
 class OmniStreamingVideoOutputHandler:
     """Handles `/v1/realtime/video` sessions for generated video output."""
 
@@ -469,13 +496,12 @@ class OmniStreamingVideoOutputHandler:
         request_id: str | None = None
         stop_event = asyncio.Event()
         stall_triggered = asyncio.Event()
-        stall_abort_done = asyncio.Event()
         terminal_sent = asyncio.Event()
         send_lock = asyncio.Lock()
         control_task: asyncio.Task[None] | None = None
         interaction_delivery_task: asyncio.Task[None] | None = None
         response_task: asyncio.Task[None] | None = None
-        stall_abort_task: asyncio.Task[None] | None = None
+        session_abort: _SessionAbort | None = None
         response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_MAX_CONTROL_RESPONSE_QUEUE_SIZE)
         interaction_queue: asyncio.Queue[OmniInteractionPrompt] = asyncio.Queue(maxsize=_MAX_INTERACTION_QUEUE_SIZE)
         stopped = False
@@ -524,6 +550,7 @@ class OmniStreamingVideoOutputHandler:
                         return
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
+            session_abort = _SessionAbort(self, request_id)
             progress = _SessionProgress()
             await asyncio.wait_for(
                 self._send_json(
@@ -552,6 +579,7 @@ class OmniStreamingVideoOutputHandler:
                     terminal_sent=terminal_sent,
                 )
             )
+            response_task.add_done_callback(session_abort.start_if_failed)
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
                     interaction_queue,
@@ -563,17 +591,10 @@ class OmniStreamingVideoOutputHandler:
                     progress=progress,
                     interaction_event_ids=interaction_event_ids,
                     track_playback=request.streaming_buffer_seconds is not None,
+                    session_abort=session_abort,
                     proxy=proxy,
                 )
             )
-
-            def start_stall_abort() -> asyncio.Task[None]:
-                nonlocal stall_abort_task
-                if stall_abort_task is None:
-                    assert request_id is not None
-                    stall_abort_task = asyncio.create_task(self._run_stall_abort(request_id, stall_abort_done))
-                return stall_abort_task
-
             control_task = asyncio.create_task(
                 self._control_loop(
                     transport,
@@ -589,9 +610,8 @@ class OmniStreamingVideoOutputHandler:
                     perf_state=perf_state,
                     idle_timeout=idle_timeout,
                     stall_triggered=stall_triggered,
-                    stall_abort_done=stall_abort_done,
                     terminal_sent=terminal_sent,
-                    start_stall_abort=start_stall_abort,
+                    session_abort=session_abort,
                     proxy=proxy,
                 )
             )
@@ -636,6 +656,7 @@ class OmniStreamingVideoOutputHandler:
                     await self._await_stall_aware_send(
                         send_chunk(),
                         stall_triggered=stall_triggered,
+                        stop_event=stop_event,
                         idle_timeout=idle_timeout,
                         post_stall_grace_s=self._stall_media_send_grace_s,
                     )
@@ -808,10 +829,10 @@ class OmniStreamingVideoOutputHandler:
                         lock_timeout=_STALL_ERROR_SEND_TIMEOUT,
                         send_timeout=_STALL_ERROR_SEND_TIMEOUT,
                     )
-                if stall_abort_task is not None:
-                    await asyncio.gather(stall_abort_task, return_exceptions=True)
-                if request_id is not None and not generation_done and not stall_abort_done.is_set():
-                    await self._abort_request(request_id)
+                if session_abort is not None:
+                    if not generation_done:
+                        session_abort.start()
+                    await session_abort.join()
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
@@ -1041,7 +1062,7 @@ class OmniStreamingVideoOutputHandler:
                     response_queue.task_done()
         except Exception:
             stop_event.set()
-            await self._abort_request(request_id)
+            raise
 
     @staticmethod
     async def _await_stall_aware_send(
@@ -1050,20 +1071,24 @@ class OmniStreamingVideoOutputHandler:
         stall_triggered: asyncio.Event,
         idle_timeout: float | None,
         post_stall_grace_s: float,
+        stop_event: asyncio.Event | None = None,
     ) -> None:
-        """Await a websocket send while racing against stall_triggered and idle_timeout.
+        """Await a websocket send while racing against stall, stop and idle_timeout.
 
-        If stall_triggered fires while the send is still in flight, give it a bounded
-        post-stall grace window (capped by any remaining idle_timeout) so recoverable
-        slow sends can complete and record perf diagnostics before teardown, while
-        permanently wedged sends are cancelled and reaped so send_lock is released.
+        If stall_triggered or the optional stop_event fires while the send is still in
+        flight, give it a bounded grace window (capped by any remaining idle_timeout)
+        so recoverable slow sends can complete and record perf diagnostics before
+        teardown, while permanently wedged sends are cancelled and reaped so send_lock
+        is released.
         """
         send_deadline = (time.monotonic() + idle_timeout) if idle_timeout is not None else None
         send_task = asyncio.create_task(send_coro)
-        stall_task = asyncio.create_task(stall_triggered.wait())
+        interrupt_tasks = [asyncio.create_task(stall_triggered.wait())]
+        if stop_event is not None:
+            interrupt_tasks.append(asyncio.create_task(stop_event.wait()))
         try:
             done, _ = await asyncio.wait(
-                {send_task, stall_task},
+                {send_task, *interrupt_tasks},
                 timeout=idle_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -1090,11 +1115,11 @@ class OmniStreamingVideoOutputHandler:
             if isinstance(result, WebSocketDisconnect):
                 raise result
         finally:
-            if not stall_task.done():
-                stall_task.cancel()
+            for interrupt_task in interrupt_tasks:
+                interrupt_task.cancel()
             if not send_task.done():
                 send_task.cancel()
-            await asyncio.gather(send_task, stall_task, return_exceptions=True)
+            await asyncio.gather(send_task, *interrupt_tasks, return_exceptions=True)
 
     @staticmethod
     async def _acquire_send_lock_unless(
@@ -1174,12 +1199,6 @@ class OmniStreamingVideoOutputHandler:
             if acquired:
                 send_lock.release()
 
-    async def _run_stall_abort(self, request_id: str, stall_abort_done: asyncio.Event) -> None:
-        try:
-            await self._abort_request(request_id)
-        finally:
-            stall_abort_done.set()
-
     @staticmethod
     async def _send_stall_error(
         websocket: WebSocketTransport,
@@ -1236,16 +1255,14 @@ class OmniStreamingVideoOutputHandler:
         *,
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
+        session_abort: _SessionAbort,
         perf_state: _VideoStreamPerfState | None = None,
         idle_timeout: float | None = None,
         stall_triggered: asyncio.Event | None = None,
-        stall_abort_done: asyncio.Event | None = None,
         terminal_sent: asyncio.Event | None = None,
-        start_stall_abort: Callable[[], asyncio.Task[None]] | None = None,
         proxy: ProxyIngress | None = None,
     ) -> None:
         stall_triggered = stall_triggered or asyncio.Event()
-        stall_abort_done = stall_abort_done or asyncio.Event()
         terminal_sent = terminal_sent or asyncio.Event()
         try:
             while not stop_event.is_set():
@@ -1263,19 +1280,13 @@ class OmniStreamingVideoOutputHandler:
                             lock_timeout=_resolve_stall_lock_timeout(idle_timeout),
                         )
                     )
-                    owned_abort_task: asyncio.Task[None] | None = None
-                    if start_stall_abort is not None:
-                        start_stall_abort()
-                    else:
-                        owned_abort_task = asyncio.create_task(self._run_stall_abort(request_id, stall_abort_done))
+                    session_abort.start()
                     try:
                         await send_task
                     finally:
                         if not send_task.done():
                             send_task.cancel()
                             await asyncio.gather(send_task, return_exceptions=True)
-                        if owned_abort_task is not None:
-                            await asyncio.gather(owned_abort_task, return_exceptions=True)
                     return
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
@@ -1285,7 +1296,7 @@ class OmniStreamingVideoOutputHandler:
                     if isinstance(exc, KeyError):
                         await self._send_error(websocket, "Expected a JSON control message", send_lock=send_lock)
                     stop_event.set()
-                    await self._abort_request(request_id)
+                    await session_abort.run()
                     return
 
                 if raw is None:
@@ -1318,8 +1329,8 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.stop":
                     if not stop_received_at:
                         stop_received_at.append(time.monotonic())
-                    await self._abort_request(request_id)
                     stop_event.set()
+                    await session_abort.run()
                     return
                 if msg_type == "session.ping":
                     progress.touch()
@@ -1334,7 +1345,7 @@ class OmniStreamingVideoOutputHandler:
                         continue
                     except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
                         stop_event.set()
-                        await self._abort_request(request_id)
+                        await session_abort.run()
                         return
                     if packet is not None:
                         interaction_queue.put_nowait(proxy.interaction_prompt(packet))
@@ -1375,7 +1386,7 @@ class OmniStreamingVideoOutputHandler:
                             websocket, "Failed to update playback", send_lock=send_lock, response_queue=response_queue
                         )
                         stop_event.set()
-                        await self._abort_request(request_id)
+                        await session_abort.run()
                         return
                     progress.touch()
                     continue
@@ -1391,6 +1402,7 @@ class OmniStreamingVideoOutputHandler:
                         stop_event=stop_event,
                         progress=progress,
                         track_playback=track_playback,
+                        session_abort=session_abort,
                     )
                     continue
                 await self._send_error(
@@ -1400,7 +1412,7 @@ class OmniStreamingVideoOutputHandler:
         except asyncio.QueueFull:
             if not stop_event.is_set():
                 stop_event.set()
-                await self._abort_request(request_id)
+                await session_abort.run()
             await self._send_error(
                 websocket, "control response queue is full", code="control_queue_full", send_lock=send_lock
             )
@@ -1417,6 +1429,7 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         interaction_event_ids: set[str],
         track_playback: bool,
+        session_abort: _SessionAbort,
         proxy: ProxyIngress | None = None,
     ) -> None:
         """Deliver accepted interactions in ingress order without blocking the reader."""
@@ -1437,7 +1450,7 @@ class OmniStreamingVideoOutputHandler:
             )
             if proxy is not None:
                 stop_event.set()
-                await self._abort_request(request_id)
+                await session_abort.run()
 
         try:
             while True:
@@ -1478,14 +1491,14 @@ class OmniStreamingVideoOutputHandler:
                         )
                         if proxy is not None:
                             stop_event.set()
-                            await self._abort_request(request_id)
+                            await session_abort.run()
                             return
                 finally:
                     interaction_queue.task_done()
 
         except asyncio.QueueFull:
             stop_event.set()
-            await self._abort_request(request_id)
+            await session_abort.run()
 
     async def _release_interaction_reservation(self, request_id: str, event_id: str, track_playback: bool) -> None:
         if not track_playback:
@@ -1536,6 +1549,7 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         track_playback: bool = False,
         response_queue: asyncio.Queue[dict[str, Any]],
+        session_abort: _SessionAbort | None = None,
     ) -> None:
         interaction = msg.get("interaction")
         if not isinstance(interaction, dict):
@@ -1702,7 +1716,10 @@ class OmniStreamingVideoOutputHandler:
             interaction_event_ids.discard(event_id)
             await self._release_interaction_reservation(request_id, event_id, reservation_attempted)
             stop_event.set()
-            await self._abort_request(request_id)
+            if session_abort is None:
+                await self._abort_request(request_id)
+            else:
+                await session_abort.run()
             await self._send_error(
                 websocket,
                 "interaction queue is full",

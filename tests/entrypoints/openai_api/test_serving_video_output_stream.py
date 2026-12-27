@@ -8,7 +8,7 @@ import asyncio
 import json
 import queue
 import threading
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,7 +227,7 @@ def _build_test_app(
     mock_generate: Callable[..., AsyncGenerator[OmniRequestOutput, None]],
     final_chunk: bytes = b"",
     stall_timeout: float = 5.0,
-    stage_configs: list[object] | None = None,
+    stage_configs: Sequence[object] | None = None,
     allowed_local_media_path: str = "",
 ) -> tuple[FastAPI, OmniStreamingVideoOutputHandler, MagicMock]:
     engine_client = mocker.MagicMock()
@@ -3876,6 +3876,163 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
     engine.abort.assert_awaited_once()
     assert engine.abort.await_args.args[0] == generate_request_ids[0]
     assert generator_closed.is_set()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+async def test_pong_send_failure_during_stall_abort_aborts_engine_request_once(mocker: MockerFixture):
+    """A session.pong send that fails while the stall abort is in flight must not abort the request again."""
+    chunk0_sent = asyncio.Event()
+    pong_blocked = asyncio.Event()
+    abort_started = asyncio.Event()
+    release_abort = asyncio.Event()
+    stall_error_sent = asyncio.Event()
+    pong_send: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    aborted_request_ids: list[str] = []
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            finished=False,
+        )
+        await release_abort.wait()
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False)],
+        stall_timeout=0.05,
+    )
+
+    async def slow_abort(request_id: str, *, timeout: float | None = None) -> None:
+        del timeout
+        aborted_request_ids.append(request_id)
+        abort_started.set()
+        await release_abort.wait()
+
+    engine.abort = mocker.AsyncMock(side_effect=slow_abort)
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def failing_pong_send_json(data: dict) -> None:
+        if data.get("type") == "session.pong":
+            pong_blocked.set()
+            await pong_send
+        await orig_send_json(data)
+        if data.get("type") == "error":
+            stall_error_sent.set()
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = failing_pong_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.ping"}))
+        await asyncio.wait_for(pong_blocked.wait(), timeout=2.0)
+        await asyncio.wait_for(abort_started.wait(), timeout=2.0)
+        pong_send.set_exception(RuntimeError("pong send failed"))
+        await asyncio.wait_for(stall_error_sent.wait(), timeout=2.0)
+        release_abort.set()
+        await asyncio.wait_for(session_task, timeout=4.0)
+    finally:
+        release_abort.set()
+        if not pong_send.done():
+            pong_send.cancel()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    assert aborted_request_ids == [ws.sent_json[0]["request_id"]]
+    engine.abort.assert_awaited_once()
+    terminal_frames = [m for m in ws.sent_json if m.get("type") in {"error", "session.done"}]
+    assert len(terminal_frames) == 1
+    assert "Stall timeout" in terminal_frames[0]["message"]
+    assert ws.sent[-1] is terminal_frames[0]
+    assert not any(m.get("type") == "session.pong" for m in ws.sent_json)
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_recovers", [False, True], ids=["send-wedged", "send-recovers-in-grace"])
+async def test_session_stop_ends_unpaced_session_with_media_send_holding_send_lock(
+    mocker: MockerFixture,
+    send_recovers: bool,
+):
+    """session.stop must end an unpaced session whose media send is still holding send_lock.
+
+    The control loop exits on session.stop, so no stall watchdog remains to free a
+    blocked send. A wedged send is cancelled after the grace window and a recoverable
+    one completes inside it; either way the session sends session.done, aborts the
+    engine request exactly once and leaves no tasks behind.
+    """
+    media_send_started = asyncio.Event()
+    release_media = asyncio.Event()
+    abort_called = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", True)],
+        stall_timeout=60.0,
+    )
+    handler._stall_media_send_grace_s = 2.0 if send_recovers else 0.05
+
+    async def abort_and_signal(request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        abort_called.set()
+
+    engine.abort = mocker.AsyncMock(side_effect=abort_and_signal)
+
+    orig_send_bytes = ws.send_bytes
+
+    async def blocking_send_bytes(data: bytes) -> None:
+        media_send_started.set()
+        if send_recovers:
+            await release_media.wait()
+        else:
+            await asyncio.Future()
+        await orig_send_bytes(data)
+
+    ws.send_bytes = blocking_send_bytes  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(media_send_started.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.stop"}))
+        await asyncio.wait_for(abort_called.wait(), timeout=2.0)
+        release_media.set()
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        release_media.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    assert (b"media0" in ws.sent) is send_recovers
+    terminal_frames = [m for m in ws.sent_json if m.get("type") in {"error", "session.done"}]
+    assert len(terminal_frames) == 1
+    assert ws.sent[-1] is terminal_frames[0]
+    assert terminal_frames[0]["type"] == "session.done"
+    assert terminal_frames[0]["stopped"] is True
+    assert terminal_frames[0]["chunks"] == (1 if send_recovers else 0)
+    engine.abort.assert_awaited_once()
+    assert engine.abort.await_args.args[0] == ws.sent_json[0]["request_id"]
     assert not (asyncio.all_tasks() - tasks_before)
 
 

@@ -61,7 +61,7 @@ def _parse_part(part: str) -> tuple[str, int | None]:
     return part, None
 
 
-def _get_attribute_by_path(obj: Any, path: str) -> tuple[Any, str]:
+def _get_attribute_by_path(obj: Any, path: str) -> tuple[Any, str | None]:
     """Traverse an object by dotted path and return (parent_obj, attribute_name)."""
     parts = path.split(".")
     current = obj
@@ -82,7 +82,7 @@ def wrap_methods_by_paths(root_obj: Any, method_paths: list[str]) -> None:
     """Wrap specified methods of an object with profiler."""
     for path in method_paths:
         obj, method_name = _get_attribute_by_path(root_obj, path)
-        if not obj or not hasattr(obj, method_name):
+        if not obj or method_name is None or not hasattr(obj, method_name):
             logger.warning(f"[DiffusionPipelineProfiler] Method path {path} not found")
             continue
 
