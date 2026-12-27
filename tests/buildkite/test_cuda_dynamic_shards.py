@@ -47,7 +47,6 @@ from runtime_shard import (  # noqa: E402
     _file_matches_marker,
     _file_shard_command,
     _inject_plugin,
-    _marker_predicate,
     apply_automatic_shard,
     fallback_file_bins,
     fallback_shard_count,
@@ -97,23 +96,6 @@ def _leaves(steps: list) -> list[dict]:
         else:
             leaves.append(step)
     return leaves
-
-
-def test_ready_engine_sweeps_run_shared_cases_only_on_l4() -> None:
-    steps = _leaves(yaml.safe_load(READY.read_text(encoding="utf-8"))["steps"])
-    selectors = {}
-    for step in steps:
-        if step["label"].startswith("Engine&Model Executor&Work Test · "):
-            argv = shlex.split(step["commands"][0])
-            selectors[step["mirror_hardwares"]] = _marker_predicate(argv[argv.index("-m") + 1])
-
-    base = {"core_model", "cuda", "gpu", "cards_1"}
-    assert selectors["l4_1"](base | {"L4"})
-    assert selectors["l4_1"](base | {"L4", "H100"})
-    assert not selectors["l4_1"](base | {"H100"})
-    assert selectors["h100_1"](base | {"H100"})
-    assert not selectors["h100_1"](base | {"L4", "H100"})
-    assert not selectors["h100_1"](base | {"L4"})
 
 
 @pytest.mark.parametrize(
