@@ -270,10 +270,23 @@ class RainFusionAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        if attn_metadata and "dense07_layer" in attn_metadata.extra:
+            from .dense07 import log
+
+            log(
+                "rainfusion_entry",
+                layer=attn_metadata.extra["dense07_layer"],
+                step=attn_metadata.extra.get("dense07_step"),
+                shape=list(query.shape),
+                dtype=str(query.dtype),
+                precision=self.rainfusion.precision,
+            )
         reference_rows = (
             int(attn_metadata.extra.get("minimax_h3_compact_reference_rows", 0)) if attn_metadata is not None else 0
         )
         if reference_rows:
+            from .dense07 import fallback
+            fallback(attn_metadata.extra,"reference_compact")
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
@@ -334,7 +347,12 @@ class RainFusionAttentionImpl(AttentionImpl):
             return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
         if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape or plan.used_len > query.shape[1]:
             raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
-        return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+        output = self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+        if attn_metadata and "dense07_layer" in attn_metadata.extra:
+            from .dense07 import log
+
+            log("sparse", layer=attn_metadata.extra["dense07_layer"], step=attn_metadata.extra.get("dense07_step"))
+        return output
 
     def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
         if (
