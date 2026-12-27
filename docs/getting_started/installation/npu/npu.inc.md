@@ -75,17 +75,20 @@ We are keeping [issue #886](https://github.com/vllm-project/vllm-omni/issues/886
 # --8<-- [start:installation-main]
 
 To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
-`v0.36.0rc0` base image for your hardware:
+`v0.36.0` base image for your hardware:
 
 | Hardware | Base image |
 | - | - |
-| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0` |
-| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a3` |
-| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-a5` |
-| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0rc0-310p` |
+| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0` |
+| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a3` |
+| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a5` |
+| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0-310p` |
 
-The installer upgrades vLLM to `0.36.0` and updates three version checks in the
-installed Ascend plugin so `0.36.0` uses the same KV cache and RoPE APIs as `0.36.0rc0`.
+The installer upgrades vLLM to the pinned `v0.37.0`-cycle development overlay
+(`0.36.0rc1.dev902`, commit `f7096899436ed16da368e23166aa175aab414acc`) and
+patches the installed Ascend plugin's example EC connector import and aux-output
+connector hook for vLLM `main` compatibility (`vllm-ascend:v0.36.0` routes
+non-`0.36.0` versions through its built-in vLLM `main` lane).
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
@@ -221,9 +224,9 @@ git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 ```
 
-Both NPU Dockerfiles retain the published vLLM-Ascend `v0.36.0rc0` base for
-its device plugin, CANN and PyTorch. They install vLLM `0.36.0` from the
-[`v0.36.0` source commit](https://github.com/vllm-project/vllm/commit/770a0d5eab903ce8c34f7fd24334cb190dabae94)
+Both NPU Dockerfiles use the published vLLM-Ascend `v0.36.0` base for
+its device plugin, CANN and PyTorch. They install vLLM `0.36.0rc1.dev902` from the
+[pinned vLLM `main` source commit](https://github.com/vllm-project/vllm/commit/f7096899436ed16da368e23166aa175aab414acc)
 after checking the archive SHA-256. The build verifies the imported runtime,
 package metadata and KV planning API after installing the Omni dependencies.
 Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
