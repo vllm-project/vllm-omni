@@ -19,7 +19,7 @@ from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from PIL import Image
 from pydantic import TypeAdapter
-from vllm.exceptions import RetryableRequestError
+from vllm.exceptions import GenerationError, RetryableRequestError
 from vllm.parser.utils import (
     count_chat_history_tool_calls as get_history_tool_calls_cnt,
 )
@@ -1157,6 +1157,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             )
         except ValueError as e:
             return self.create_error_response(e)
+        except GenerationError as e:
+            logger.exception("Chat completion failed: %s", e)
+            return self.create_error_response(e)
 
     async def _preprocess_chat(
         self,
@@ -1848,15 +1851,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             harmony_tools_streamed = [False] * num_choices
         tools_streamed = [False] * num_choices
 
-        if (
-            isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
-            and self._tool_parser_supports_required_and_named()
-        ):
-            tool_choice_function_name = request.tool_choice.function.name
-        else:
-            tool_choice_function_name = None
+        named_tool = (
+            request.tool_choice.function.name
+            if isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+            else None
+        )
+        tool_choice_function_name = named_tool if self._tool_parser_supports_required_and_named() else None
 
         tool_choice_auto = not tool_choice_function_name and self._should_use_tool_parser(request)
+        named_tool_call_index: list[int | None] = [None] * num_choices
+        held_tool_calls: list[list[DeltaToolCall]] = [[] for _ in range(num_choices)]
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
@@ -2526,6 +2530,26 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                             finish_reason_sent[i] = True
 
+                        if named_tool and tools_streamed[i]:
+                            held_tool_calls[i].extend(delta_message.tool_calls)
+                            if named_tool_call_index[i] is None:
+                                for tool_call in delta_message.tool_calls:
+                                    if tool_call.function and (tool_call.function.name or "").strip() == named_tool:
+                                        tool_call.function.name = named_tool
+                                        named_tool_call_index[i] = tool_call.index
+                                        break
+                            delta_message.tool_calls = []
+                            if named_tool_call_index[i] is not None:
+                                delta_message.tool_calls = [
+                                    tool_call.model_copy(update={"index": 0})
+                                    for tool_call in held_tool_calls[i]
+                                    if tool_call.index == named_tool_call_index[i]
+                                ]
+                                held_tool_calls[i].clear()
+                            elif output.finish_reason == "stop":
+                                raise GenerationError(
+                                    f"The model did not call the function {named_tool!r} named in tool_choice."
+                                )
                         choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
                         chunk = OmniChatCompletionStreamResponse(
                             id=request_id,
@@ -3176,11 +3200,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                 tool_call_info = tool_parser.extract_tool_calls(content if content is not None else "", request=request)
                 if tool_call_info.tools_called:
+                    tool_calls = tool_call_info.tool_calls
+                    if tool_calls and isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
+                        named_tool = request.tool_choice.function.name
+                        tool_calls = [call for call in tool_calls if call.function.name.strip() == named_tool][:1]
+                        if tool_calls:
+                            tool_calls[0].function.name = named_tool
+                        elif output.finish_reason == "stop":
+                            raise GenerationError(
+                                f"The model did not call the function {named_tool!r} named in tool_choice."
+                            )
                     message = ChatMessage(
                         role=role,
                         reasoning=reasoning,
                         content=tool_call_info.content,
-                        tool_calls=tool_call_info.tool_calls,
+                        tool_calls=tool_calls,
                     )
 
                 else:

@@ -11,11 +11,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import jinja2
 import pytest
-from vllm.entrypoints.generate.base.protocol import DeltaMessage
+from vllm.entrypoints.generate.base.protocol import (
+    DeltaFunctionCall,
+    DeltaMessage,
+    DeltaToolCall,
+    ExtractedToolCallInformation,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.exceptions import GenerationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
 from vllm.sampling_params import SamplingParams
@@ -62,6 +68,7 @@ def _request(
     tool_choice: Literal["none", "auto", "required"] | dict | None = "required",
     include_tools: bool = True,
     include_reasoning: bool = True,
+    parallel_tool_calls: bool | None = None,
 ) -> ChatCompletionRequest:
     request = ChatCompletionRequest(
         model="test-model",
@@ -71,6 +78,7 @@ def _request(
         stream=True,
         n=n,
         include_reasoning=include_reasoning,
+        parallel_tool_calls=parallel_tool_calls,
     )
     request.modalities = modalities if modalities is not None else ["text"]  # type: ignore[attr-defined]
     return request
@@ -123,6 +131,8 @@ async def _stream(
     parser_cls=None,
     tokenizer=None,
     enable_auto_tools: bool = False,
+    parallel_tool_calls: bool | None = None,
+    expect_error: bool = False,
 ) -> list[dict]:
     async def result_generator():
         for output in outputs:
@@ -141,6 +151,7 @@ async def _stream(
                 tool_choice=tool_choice,
                 include_tools=include_tools,
                 include_reasoning=include_reasoning,
+                parallel_tool_calls=parallel_tool_calls,
             ),
             result_generator=result_generator(),
             request_id="test-req",
@@ -152,7 +163,7 @@ async def _stream(
         )
     )
     chunks = parse_sse_chunks(raw_lines)
-    assert [chunk["error"] for chunk in chunks if "error" in chunk] == []
+    assert any("error" in chunk for chunk in chunks) == expect_error
     return chunks
 
 
@@ -189,6 +200,34 @@ def _assemble_tool_calls(chunks: list[dict], index: int = 0) -> list[dict]:
 
 def _finish_reasons(chunks: list[dict], index: int = 0) -> list[str]:
     return [choice["finish_reason"] for choice in _choices(chunks, index) if choice.get("finish_reason")]
+
+
+_HERMES_PARSER = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
+_JSON_PARSER = SimpleNamespace(tool_parser_cls=ToolParser, reasoning_parser_cls=None)
+
+
+def _hermes_call(name: str, city: str = "Paris") -> str:
+    return f'<tool_call>{{"name":"{name}","arguments":{{"city":"{city}"}}}}</tool_call>'
+
+
+def _split(text: str, size: int) -> list[str]:
+    return [text[start : start + size] for start in range(0, len(text), size)]
+
+
+def _full_choice(
+    text: str,
+    tool_choice,
+    parallel_tool_calls: bool | None = None,
+    finish_reason: str = "stop",
+    parser_cls=_HERMES_PARSER,
+):
+    serving = build_serving_chat(enable_auto_tools=True)
+    serving.parser_cls = parser_cls
+    request = _request(tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls)
+    request.stream = False
+    result = make_text_omni_output(text=text, finish_reason=finish_reason)
+    (choice,), *_ = serving._create_text_choice(request, result, MagicMock(), [], "assistant")
+    return choice
 
 
 @pytest.mark.asyncio
@@ -582,11 +621,10 @@ async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parse
             ),
         ]
 
-    parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
     chunks = await _stream(
         outputs,
         reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
-        parser_cls=parser_cls,
+        parser_cls=_HERMES_PARSER,
         tool_choice=tool_choice,
         enable_auto_tools=False,
     )
@@ -609,127 +647,361 @@ async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parse
     ],
 )
 def test_nonstreaming_tool_choice_uses_hermes_parser(tool_choice, engine_finish_reason: str, finish_reason: str):
-    serving = build_serving_chat(enable_auto_tools=tool_choice == "auto")
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
-    request = _request(tool_choice=tool_choice)
-    request.stream = False
-    result = make_text_omni_output(
-        text='<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>',
-        finish_reason=engine_finish_reason,
-    )
+    choice = _full_choice(_hermes_call("get_weather"), tool_choice, finish_reason=engine_finish_reason)
 
-    choices, *_ = serving._create_text_choice(request, result, MagicMock(), [], "assistant")
-
-    (choice,) = choices
     (call,) = choice.message.tool_calls
     assert call.function.name == "get_weather"
     assert call.function.arguments == '{"city": "Paris"}'
     assert choice.finish_reason == finish_reason
 
 
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_nonstreaming_tool_choice_reports_stop_for_text(tool_choice: str):
+    choice = _full_choice("It is sunny.", tool_choice)
+
+    assert (choice.message.content, choice.message.tool_calls) == ("It is sunny.", [])
+    assert choice.finish_reason == "stop"
+
+
 def test_nonstreaming_required_tool_choice_reports_tool_calls_for_json_schema_parsers():
-    class _JsonRequiredToolParser(ToolParser):
-        supports_required_and_named = True
-
-    serving = build_serving_chat()
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
-    request = _request()
-    request.stream = False
-    result = make_text_omni_output(
-        text='[{"name": "get_weather", "parameters": {"city": "Paris"}}]', finish_reason="stop"
-    )
-
-    (choice,), *_ = serving._create_text_choice(request, result, MagicMock(), [], "assistant")
+    text = '[{"name": "get_weather", "parameters": {"city": "Paris"}}]'
+    choice = _full_choice(text, "required", parser_cls=_JSON_PARSER)
 
     (call,) = choice.message.tool_calls
     assert (call.function.name, call.function.arguments) == ("get_weather", '{"city": "Paris"}')
     assert choice.finish_reason == "tool_calls"
 
 
-@pytest.mark.parametrize(("parallel_tool_calls", "cities"), [(None, ["Paris", "Rome"]), (False, ["Paris"])])
-@pytest.mark.parametrize("tool_choice", ["auto", "required", _NAMED_TOOL_CHOICE], ids=["auto", "required", "named"])
-def test_nonstreaming_hermes_tool_calls_respect_parallel_tool_calls(tool_choice, parallel_tool_calls, cities):
-    serving = build_serving_chat(enable_auto_tools=tool_choice == "auto")
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
-    request = _request(tool_choice=tool_choice)
-    request.stream = False
-    request.parallel_tool_calls = parallel_tool_calls
-    text = "".join(
-        f'<tool_call>{{"name":"get_weather","arguments":{{"city":"{city}"}}}}</tool_call>' for city in ("Paris", "Rome")
-    )
-
-    (choice,), *_ = serving._create_text_choice(
-        request, make_text_omni_output(text=text, finish_reason="stop"), MagicMock(), [], "assistant"
-    )
-
-    assert [json.loads(call.function.arguments)["city"] for call in choice.message.tool_calls] == cities
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["It is sunny.", '{"city": "Paris"}'])
 async def test_named_tool_choice_returns_content_when_hermes_finds_no_call(text: str):
-    parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
-    chunks = await _stream(
-        _text_outputs([text[:5], text[5:]]),
-        tool_choice=_NAMED_TOOL_CHOICE,
-        parser_cls=parser_cls,
-        enable_auto_tools=False,
-    )
+    choice = _full_choice(text, _NAMED_TOOL_CHOICE)
+    assert (choice.message.tool_calls, choice.message.content, choice.finish_reason) == ([], text, "stop")
+
+    chunks = await _stream(_text_outputs(_split(text, 5)), tool_choice=_NAMED_TOOL_CHOICE, parser_cls=_HERMES_PARSER)
     assert _assemble_tool_calls(chunks) == []
     assert "".join(choice["delta"].get("content") or "" for choice in _choices(chunks)) == text
     assert _finish_reasons(chunks) == ["stop"]
 
-    serving = build_serving_chat(enable_auto_tools=False)
-    serving.parser_cls = parser_cls
-    request = _request(tool_choice=_NAMED_TOOL_CHOICE)
-    request.stream = False
-    (choice,), *_ = serving._create_text_choice(
-        request, make_text_omni_output(text=text, finish_reason="stop"), MagicMock(), [], "assistant"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_size", [1, 7, 1000])
+@pytest.mark.parametrize("parallel_tool_calls", [None, False])
+@pytest.mark.parametrize(
+    "text",
+    [
+        _hermes_call("get_time", "Rome") + _hermes_call("get_weather"),
+        _hermes_call("get_weather") + _hermes_call("get_time", "Rome"),
+        _hermes_call("get_weather") + _hermes_call("get_weather", "Rome"),
+        _hermes_call("my_get_weather", "Rome") + _hermes_call("get_weather_v2", "Rome") + _hermes_call("get_weather"),
+    ],
+    ids=["other_first", "other_last", "named_twice", "similar_names"],
+)
+async def test_named_tool_choice_returns_only_the_first_call_to_the_named_tool(
+    text: str, parallel_tool_calls: bool | None, delta_size: int
+):
+    choice = _full_choice(text, _NAMED_TOOL_CHOICE, parallel_tool_calls)
+    (call,) = choice.message.tool_calls
+    assert (call.function.name, json.loads(call.function.arguments)) == ("get_weather", {"city": "Paris"})
+    assert choice.finish_reason == "stop"
+
+    chunks = await _stream(
+        _text_outputs(_split(text, delta_size)),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+        enable_auto_tools=True,
+        parallel_tool_calls=parallel_tool_calls,
     )
-    assert (choice.message.tool_calls, choice.message.content, choice.finish_reason) == ([], text, "stop")
+    (streamed,) = _assemble_tool_calls(chunks)
+    assert (streamed["names"], json.loads(streamed["arguments"])) == (["get_weather"], {"city": "Paris"})
+    assert len(streamed["ids"]) == 1
+    deltas = [delta for choice in _choices(chunks) for delta in choice["delta"].get("tool_calls") or []]
+    assert {delta["index"] for delta in deltas} == {0}
+    assert _finish_reasons(chunks) == ["stop"]
 
 
 @pytest.mark.asyncio
-async def test_named_tool_choice_keeps_plain_arguments_for_json_schema_parsers():
-    class _JsonNamedToolParser(ToolParser):
-        supports_required_and_named = True
+@pytest.mark.parametrize("delta_size", [1, 7, 1000])
+@pytest.mark.parametrize("parallel_tool_calls", [None, False])
+async def test_named_tool_choice_fails_when_only_another_tool_is_called(
+    parallel_tool_calls: bool | None, delta_size: int
+):
+    text = _hermes_call("get_time")
+    with pytest.raises(GenerationError, match="get_weather"):
+        _full_choice(text, _NAMED_TOOL_CHOICE, parallel_tool_calls)
 
-    arguments = '{"city": "Paris"}'
-    parser_cls = SimpleNamespace(tool_parser_cls=_JsonNamedToolParser, reasoning_parser_cls=None)
     chunks = await _stream(
-        _text_outputs(['{"city": ', '"Paris"}']), tool_choice=_NAMED_TOOL_CHOICE, parser_cls=parser_cls
+        _text_outputs(_split(text, delta_size)),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+        parallel_tool_calls=parallel_tool_calls,
+        expect_error=True,
     )
-    (streamed,) = _assemble_tool_calls(chunks)
-    assert (streamed["names"], streamed["arguments"]) == (["get_weather"], arguments)
+    assert _assemble_tool_calls(chunks) == []
+    assert _finish_reasons(chunks) == []
+    assert chunks[-1]["error"]["code"] == 500
+    assert "get_weather" in chunks[-1]["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_fails_when_audio_follows_a_call_to_another_tool():
+    chunks = await _stream(
+        [*_text_outputs([_hermes_call("get_time")]), _audio_output()],
+        modalities=["text", "audio"],
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+        expect_error=True,
+    )
+    assert _assemble_tool_calls(chunks) == []
+    assert chunks[-1]["error"]["code"] == 500
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_fails_when_only_another_tool_is_called_after_reasoning():
+    chunks = await _stream(
+        [
+            make_text_omni_output(text="thinking", token_ids=[7], num_prompt_tokens=0),
+            make_text_omni_output(text="</think>", token_ids=[0], num_prompt_tokens=0),
+            make_text_omni_output(
+                text=_hermes_call("get_time"), token_ids=[8], finish_reason="stop", num_prompt_tokens=0
+            ),
+        ],
+        reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+        expect_error=True,
+    )
+    assert "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks)) == "thinking"
+    assert _assemble_tool_calls(chunks) == []
+    assert _finish_reasons(chunks) == []
+    assert "get_weather" in chunks[-1]["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_returns_an_error_response_when_only_another_tool_is_called():
+    async def generate(**_kwargs):
+        yield make_text_omni_output(text=_hermes_call("get_time"), finish_reason="stop")
 
     serving = build_serving_chat()
-    serving.parser_cls = parser_cls
+    serving.models = MagicMock()
+    serving.parser_cls = _HERMES_PARSER
+    serving.online_renderer.validate_chat_template.return_value = None
+    serving.engine_client.output_modalities = ["text"]
+    serving.engine_client.generate = generate
+    serving._check_model = AsyncMock(return_value=None)
+    serving._maybe_get_adapters = MagicMock(return_value=None)
+    serving._preprocess_chat = AsyncMock(return_value=([], [{}]))
+    serving._build_sampling_params_list_from_request = MagicMock(return_value=[SamplingParams()])
     request = _request(tool_choice=_NAMED_TOOL_CHOICE)
     request.stream = False
-    (choice,), *_ = serving._create_text_choice(
-        request, make_text_omni_output(text=arguments, finish_reason="stop"), MagicMock(), [], "assistant"
+
+    response = await serving._create_chat_completion(request)
+
+    assert isinstance(response, ErrorResponse)
+    assert (response.error.code, response.error.type) == (500, "InternalServerError")
+    assert "get_weather" in response.error.message
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_n2_fails_when_one_choice_only_calls_another_tool():
+    named, other = _hermes_call("get_weather"), _hermes_call("get_time")
+    serving = build_serving_chat()
+    serving.parser_cls = _HERMES_PARSER
+    request = _request(2, tool_choice=_NAMED_TOOL_CHOICE)
+    request.stream = False
+    result = make_text_omni_output(text=named, finish_reason="stop")
+    result.outputs.append(make_text_omni_output(text=other, finish_reason="stop", index=1).outputs[0])
+    with pytest.raises(GenerationError):
+        serving._create_text_choice(request, result, MagicMock(), [], "assistant")
+
+    chunks = await _stream(
+        _text_outputs([named]) + _text_outputs([other], index=1),
+        n=2,
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+        expect_error=True,
     )
+    assert [call["names"] for call in _assemble_tool_calls(chunks)] == [["get_weather"]]
+    assert _assemble_tool_calls(chunks, index=1) == []
+    assert (_finish_reasons(chunks), _finish_reasons(chunks, index=1)) == (["stop"], [])
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_n2_keeps_text_in_the_other_choice():
+    chunks = await _stream(
+        _text_outputs([_hermes_call("get_weather")]) + _text_outputs(["It is sunny."], index=1),
+        n=2,
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    assert [call["names"] for call in _assemble_tool_calls(chunks)] == [["get_weather"]]
+    assert _assemble_tool_calls(chunks, index=1) == []
+    assert "".join(choice["delta"].get("content") or "" for choice in _choices(chunks, index=1)) == "It is sunny."
+    assert (_finish_reasons(chunks), _finish_reasons(chunks, index=1)) == (["stop"], ["stop"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_size", [7, 1000])
+async def test_named_tool_choice_keeps_text_before_the_call(delta_size: int):
+    text = "Let me check." + _hermes_call("get_time") + _hermes_call("get_weather")
+    choice = _full_choice(text, _NAMED_TOOL_CHOICE)
+    assert choice.message.content == "Let me check."
+
+    chunks = await _stream(
+        _text_outputs(_split(text, delta_size)), tool_choice=_NAMED_TOOL_CHOICE, parser_cls=_HERMES_PARSER
+    )
+    assert "".join(choice["delta"].get("content") or "" for choice in _choices(chunks)) == "Let me check."
+    assert [call["names"] for call in _assemble_tool_calls(chunks)] == [["get_weather"]]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_ignores_spaces_around_the_name():
+    text = _hermes_call(" get_weather ")
+    (call,) = _full_choice(text, _NAMED_TOOL_CHOICE).message.tool_calls
+    assert call.function.name == "get_weather"
+
+    chunks = await _stream(_text_outputs(_split(text, 7)), tool_choice=_NAMED_TOOL_CHOICE, parser_cls=_HERMES_PARSER)
+    (streamed,) = _assemble_tool_calls(chunks)
+    assert (streamed["names"], json.loads(streamed["arguments"])) == (["get_weather"], {"city": "Paris"})
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_keeps_arguments_streamed_before_the_name():
+    deltas = [
+        DeltaToolCall(index=0, id="time", type="function", function=DeltaFunctionCall(arguments='{"city": "Rome"}')),
+        DeltaToolCall(index=0, function=DeltaFunctionCall(name="get_time")),
+        DeltaToolCall(index=1, id="weather", type="function"),
+        DeltaToolCall(index=1, function=DeltaFunctionCall(arguments='{"city": ')),
+        DeltaToolCall(index=1, function=DeltaFunctionCall(name="get_weather")),
+        DeltaToolCall(index=1, function=DeltaFunctionCall(arguments='"Paris"}')),
+    ]
+
+    class _ArgumentsFirstToolParser(ToolParser):
+        supports_required_and_named = False
+
+        def extract_tool_calls_streaming(self, *args, delta_text: str, **kwargs):
+            return DeltaMessage(tool_calls=[deltas[int(delta_text)]])
+
+    chunks = await _stream(
+        _text_outputs([str(position) for position in range(len(deltas))]),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=SimpleNamespace(tool_parser_cls=_ArgumentsFirstToolParser, reasoning_parser_cls=None),
+    )
+    assert _assemble_tool_calls(chunks) == [
+        {"ids": ["weather"], "names": ["get_weather"], "arguments": '{"city": "Paris"}'}
+    ]
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", _NAMED_TOOL_CHOICE])
+def test_nonstreaming_tool_choice_reports_stop_when_the_parser_returns_no_call(tool_choice):
+    class _UnfinishedCallToolParser(ToolParser):
+        supports_required_and_named = False
+
+        def extract_tool_calls(self, *args, **kwargs):
+            return ExtractedToolCallInformation(tools_called=True, tool_calls=[], content="unfinished")
+
+    parser_cls = SimpleNamespace(tool_parser_cls=_UnfinishedCallToolParser, reasoning_parser_cls=None)
+    choice = _full_choice("unfinished", tool_choice, parser_cls=parser_cls)
+    assert (choice.message.tool_calls, choice.message.content, choice.finish_reason) == ([], "unfinished", "stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "abort"])
+async def test_named_tool_choice_keeps_finish_reason_when_cut_off_after_another_tool(finish_reason: str):
+    text = _hermes_call("get_time")
+    choice = _full_choice(text, _NAMED_TOOL_CHOICE, finish_reason=finish_reason)
+    assert (choice.message.tool_calls, choice.finish_reason) == ([], finish_reason)
+
+    chunks = await _stream(
+        _text_outputs(_split(text, 7), final_finish_reason=finish_reason),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    assert _assemble_tool_calls(chunks) == []
+    assert _finish_reasons(chunks) == [finish_reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "finish_reason"), [("", "stop"), (_hermes_call("get_time"), "length")])
+async def test_nonstreaming_named_tool_choice_fails_when_audio_is_skipped_and_nothing_is_left(
+    text: str, finish_reason: str
+):
+    serving = build_serving_chat()
+    serving.parser_cls = _HERMES_PARSER
+    request = _request(modalities=["text", "audio"], tool_choice=_NAMED_TOOL_CHOICE)
+    request.stream = False
+    audio = _audio_output()
+    audio.outputs[0].multimodal_output = {"skip_generation": True}
+
+    async def results():
+        yield make_text_omni_output(text=text, finish_reason=finish_reason)
+        yield audio
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], MagicMock(), MagicMock()
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert "no audio was produced" in response.error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+@pytest.mark.parametrize(("parallel_tool_calls", "names"), [(None, ["get_time", "get_weather"]), (False, ["get_time"])])
+async def test_auto_and_required_tool_choice_keep_calls_to_every_tool(
+    tool_choice: Literal["auto", "required"], parallel_tool_calls: bool | None, names: list[str]
+):
+    text = _hermes_call("get_time") + _hermes_call("get_weather")
+    choice = _full_choice(text, tool_choice, parallel_tool_calls)
+    assert [call.function.name for call in choice.message.tool_calls] == names
+
+    chunks = await _stream(
+        _text_outputs(_split(text, 7)),
+        tool_choice=tool_choice,
+        parser_cls=_HERMES_PARSER,
+        enable_auto_tools=tool_choice == "auto",
+        parallel_tool_calls=parallel_tool_calls,
+    )
+    assert [call["names"] for call in _assemble_tool_calls(chunks)] == [[name] for name in names]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_n2_selects_calls_per_choice():
+    first = _text_outputs(_split(_hermes_call("get_time") + _hermes_call("get_weather"), 7), index=0)
+    second = _text_outputs(_split(_hermes_call("get_weather", "Rome") + _hermes_call("get_time"), 7), index=1)
+    chunks = await _stream(
+        [output for pair in zip(first, second, strict=True) for output in pair],
+        n=2,
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    for index, city in enumerate(("Paris", "Rome")):
+        (call,) = _assemble_tool_calls(chunks, index)
+        assert (call["names"], json.loads(call["arguments"])) == (["get_weather"], {"city": city})
+
+
+def test_nonstreaming_named_tool_choice_keeps_plain_arguments_for_json_schema_parsers():
+    choice = _full_choice('{"city": "Paris"}', _NAMED_TOOL_CHOICE, parser_cls=_JSON_PARSER)
+
     (call,) = choice.message.tool_calls
-    assert (call.function.name, call.function.arguments) == ("get_weather", arguments)
+    assert (call.function.name, call.function.arguments) == ("get_weather", '{"city": "Paris"}')
 
 
 @pytest.mark.asyncio
 async def test_named_tool_choice_n2_numbers_tool_calls_per_choice():
-    class _JsonNamedToolParser(ToolParser):
-        supports_required_and_named = True
-
     first = _text_outputs(['{"city": ', '"Paris"}'], index=0)
     second = _text_outputs(['{"city": ', '"Rome"}'], index=1)
     chunks = await _stream(
         [first[0], second[0], first[1], second[1]],
         n=2,
         tool_choice=_NAMED_TOOL_CHOICE,
-        parser_cls=SimpleNamespace(tool_parser_cls=_JsonNamedToolParser, reasoning_parser_cls=None),
+        parser_cls=_JSON_PARSER,
     )
 
     for index, city in enumerate(("Paris", "Rome")):
         calls = [call for choice in _choices(chunks, index) for call in choice["delta"].get("tool_calls") or []]
         assert [call["index"] for call in calls] == [0, 0]
+        assert calls[0]["function"]["name"] == "get_weather"
         assert "".join(call["function"]["arguments"] for call in calls) == f'{{"city": "{city}"}}'
 
 
