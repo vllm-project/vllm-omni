@@ -323,9 +323,12 @@ class Zonos3TalkerForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             self._runner_offsets,
             strict=True,
         )
-        for (req_id, start, end, offset), info in zip(spans, infos):
-            if not info or info.get("req_id") != req_id or is_warmup_request(req_id):
+        for index, (req_id, start, end, offset) in enumerate(spans):
+            if is_warmup_request(req_id):
                 continue
+            info = infos[index] if index < len(infos) else None
+            if not info or info.get("req_id") != req_id:
+                raise RuntimeError(f"ZONOS3 has no metadata for request {req_id} in this batch")
             if "frame_ids" not in info:
                 raise ValueError("ZONOS3 offline prompts must be built with Zonos3PromptBuilder")
             frames = info["frame_ids"]

@@ -41,7 +41,7 @@ def sample_row(
     if min_frames > 0 and blocked:
         logits[-blocked:, EOA] = -torch.inf
 
-    if recent is not None and repetition_codebooks and params.repetition_penalty > 1:
+    if recent is not None and repetition_codebooks and params.repetition_penalty != 1.0:
         ids = recent[:, :repetition_codebooks].T.long()
         valid = (ids >= 0) & (ids < EOA)
         counts = torch.zeros_like(logits[:repetition_codebooks], dtype=torch.int32)
@@ -50,10 +50,11 @@ def sample_row(
         adjusted = torch.where(books > 0, books / params.repetition_penalty, books * params.repetition_penalty)
         logits[:repetition_codebooks] = torch.where(counts > 0, adjusted, books)
 
+    if params.temperature == 0 or params.top_k == 1:
+        return logits.argmax(-1).int()
     logits = logits / max(params.temperature, 1e-6)
-    top_k = params.top_k if params.top_k >= 1 else EOA
-    if top_k < logits.shape[-1]:
-        kth = logits.topk(top_k, dim=-1).values[:, -1:]
+    if 0 < params.top_k < logits.shape[-1]:
+        kth = logits.topk(params.top_k, dim=-1).values[:, -1:]
         logits = logits.masked_fill(logits < kth, -torch.inf)
 
     probs = logits.softmax(dim=-1)
@@ -92,7 +93,7 @@ class RequestAudio:
     def step(self, logits: torch.Tensor) -> torch.Tensor:
         if self.generator is None and self.params.seed is not None:
             self.generator = torch.Generator(device=logits.device).manual_seed(self.params.seed)
-        recent = torch.stack(list(self.history)) if self.history and self.params.repetition_penalty > 1 else None
+        recent = torch.stack(list(self.history)) if self.history and self.params.repetition_penalty != 1.0 else None
         row = sample_row(
             logits, self.params, recent, self.repetition_codebooks, self.generated, self.min_frames, self.generator
         )

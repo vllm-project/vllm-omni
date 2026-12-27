@@ -20,12 +20,18 @@ class Zonos3ModelState(OmniMambaHybridModelState):
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
         inputs = super().prepare_inputs(input_batch, req_states)
         num_reqs = input_batch.num_reqs
+        if not any(req_id in req_states.req_id_to_index for req_id in input_batch.req_ids[:num_reqs]):
+            num_reqs = 0
         self.model.prepare_runner_inputs(
             req_ids=input_batch.req_ids[:num_reqs],
             query_start_loc=input_batch.query_start_loc_np[: num_reqs + 1],
             num_computed_tokens=input_batch.num_computed_tokens_np[:num_reqs],
         )
         return inputs
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        self.model.prepare_runner_inputs(req_ids=[], query_start_loc=[0], num_computed_tokens=[])
+        return super().prepare_dummy_inputs(num_reqs, num_tokens)
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         super().on_requests_finished(req_ids)

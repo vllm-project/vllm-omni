@@ -7,10 +7,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from torch import nn
 from vllm import SamplingParams
 
+from vllm_omni.model_executor.models.zonos3.model_state import Zonos3ModelState
 from vllm_omni.model_executor.models.zonos3.sampling import CONTINUE_TOKEN, NUM_CODEBOOKS, PAD, RequestAudio
-from vllm_omni.model_executor.models.zonos3.zonos3_talker import Zonos3Sampler, _check_supported_config
+from vllm_omni.model_executor.models.zonos3.zonos3_talker import (
+    Zonos3Sampler,
+    Zonos3TalkerForConditionalGeneration,
+    _check_supported_config,
+)
+from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -108,3 +115,94 @@ def test_supported_config_passes():
 def test_unsupported_config_fails_fast(overrides, name):
     with pytest.raises(ValueError, match=name):
         _check_supported_config(_config(**overrides))
+
+
+def _talker() -> Zonos3TalkerForConditionalGeneration:
+    model = object.__new__(Zonos3TalkerForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.arch = SimpleNamespace(dim=4, text_vocab=100)
+    model.multi_output = nn.Linear(4, 1)
+    model.requests = {}
+    model.embed_input_ids = lambda input_ids: torch.zeros(len(input_ids), 4)
+    model.embed_rows = lambda rows, info=None, offset=0: rows[:, :1].float().expand(-1, 4)
+    model.prepare_runner_inputs(req_ids=[], query_start_loc=[0], num_computed_tokens=[])
+    return model
+
+
+def _info(req_id: str, codes: list[int]) -> dict:
+    return {
+        "req_id": req_id,
+        "frame_ids": [[code] * (NUM_CODEBOOKS + 1) for code in codes],
+        "sampling_params": SamplingParams(temperature=0.0, seed=1),
+        "has_audio_prefix": True,
+    }
+
+
+def _embed(model, req_ids, starts, offsets, infos) -> list[float]:
+    model.prepare_runner_inputs(req_ids=req_ids, query_start_loc=starts, num_computed_tokens=offsets)
+    return model._request_embeddings(torch.zeros(starts[-1], dtype=torch.long), infos)[:, 0].tolist()
+
+
+def test_single_token_prefill_reads_the_prompt_frame():
+    assert _embed(_talker(), ["a"], [0, 1], [0], [_info("a", [5])]) == [5]
+
+
+def test_chunked_prefill_with_a_one_token_last_chunk():
+    model, infos = _talker(), [_info("a", [5, 6, 7])]
+
+    assert _embed(model, ["a"], [0, 2], [0], infos) == [5, 6]
+    assert _embed(model, ["a"], [0, 1], [2], infos) == [7]
+
+
+def test_mixed_prefill_and_decode_batch():
+    model, infos = _talker(), [_info("decode", [5]), _info("prefill", [6, 7])]
+    state = RequestAudio(infos[0]["sampling_params"], has_audio_prefix=True)
+    state.last_row = torch.full((NUM_CODEBOOKS,), 9)
+    model.requests["decode"] = state
+
+    assert _embed(model, ["decode", "prefill"], [0, 1, 3], [4, 0], infos) == [9, 6, 7]
+
+
+@pytest.mark.parametrize("second", [None, {}, _info("other", [6])], ids=["short", "empty", "mismatched"])
+def test_request_without_matching_metadata_raises(second):
+    infos = [_info("a", [5])] + ([] if second is None else [second])
+
+    with pytest.raises(RuntimeError, match="no metadata for request b"):
+        _embed(_talker(), ["a", "b"], [0, 1, 2], [0, 0], infos)
+
+
+def test_warmup_request_needs_no_metadata():
+    assert _embed(_talker(), ["_warmup_0_"], [0, 2], [0], []) == [0, 0]
+
+
+@pytest.mark.parametrize("method", ["prepare_inputs", "prepare_dummy_inputs"])
+def test_dummy_run_after_a_real_batch_ignores_old_request_ids(monkeypatch, method):
+    monkeypatch.setattr(OmniMambaHybridModelState, method, lambda *args: {})
+    model = _talker()
+    model.prepare_runner_inputs(req_ids=["a"], query_start_loc=[0, 1], num_computed_tokens=[0])
+    state = object.__new__(Zonos3ModelState)
+    state.model = model
+
+    if method == "prepare_inputs":
+        batch = SimpleNamespace(
+            req_ids=["dummy"], num_reqs=1, query_start_loc_np=np.arange(2), num_computed_tokens_np=np.zeros(1)
+        )
+        state.prepare_inputs(batch, SimpleNamespace(req_id_to_index={"a": 0}))
+        infos = [_info("a", [5])]
+    else:
+        state.prepare_dummy_inputs(1, 1)
+        infos = [{}]
+
+    assert model._request_embeddings(torch.zeros(1, dtype=torch.long), infos)[:, 0].tolist() == [0]
+
+
+def test_finished_request_drops_its_audio_state(monkeypatch):
+    monkeypatch.setattr(OmniMambaHybridModelState, "on_requests_finished", lambda *args: None)
+    model = _talker()
+    model.requests = {"done": object(), "live": object()}
+    state = object.__new__(Zonos3ModelState)
+    state.model = model
+
+    state.on_requests_finished({"done", "unknown"})
+
+    assert list(model.requests) == ["live"]
