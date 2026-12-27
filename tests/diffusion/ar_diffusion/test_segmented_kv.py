@@ -325,6 +325,41 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
     assert cache.manager.block_pool.get_num_free_blocks() == free
 
 
+def test_runner_retries_only_unreleased_adapters(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    branches = (ARDiffusionKVBranchSpec("main", 0), ARDiffusionKVBranchSpec("aux", 1))
+    cache = make_cache(kv_branches=branches)
+    adapters = {branch.name: cache.begin_request(branch.name) for branch in branches}
+    owner = ARDiffusionKVState(cache, "session", adapters, num_layers=cache.num_layers)
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._sessions = {"session": owner}
+    runner._pending_cleanup = {}
+    runner._ar_diffusion_capability = None
+    runner.noisy_kv_cache = None
+    release = cache.release_history
+    calls = []
+
+    def refuse(adapter):
+        calls.append(adapter.request_id)
+        if adapter is adapters["main"]:
+            raise RuntimeError("adapter refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="adapter refused"):
+            runner.close_session("session")
+        assert runner._pending_cleanup["session"] is owner
+        with pytest.raises(RuntimeError, match="pending KV cleanup"):
+            runner._get_or_create_session("session")
+    assert calls == ["main", "aux", "main"]
+    monkeypatch.setattr(cache, "release_history", release)
+    runner.close_session("session")
+    assert not cache._adapters
+    assert not runner._pending_cleanup
+
+
 def test_runner_retries_failed_segment_cleanup(monkeypatch):
     from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 

@@ -91,7 +91,7 @@ from .geometry import (
     phases_for_frames,
     request_plan,
 )
-from .kv_cache import TaoMateKVHistory, TaoMateRetention, resolve_retention
+from .kv_cache import MAX_RETAINED_SEGMENTS, TaoMateKVHistory, TaoMateRetention, resolve_retention
 from .lora import MergedStudentWeights, prepare_taomate_lora
 from .packed import taomate_phase_packed_layout
 from .schedule import euler_eta0_update_, student_sigmas
@@ -1050,7 +1050,7 @@ class TaoMateH3Pipeline(MiniMaxH3Pipeline, SupportsStepExecution, InteractionMix
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=256,
                 max_retained_tokens=retained_rows,
-                max_retained_segments=5,
+                max_retained_segments=MAX_RETAINED_SEGMENTS,
                 max_pending_tokens=pending_rows,
                 max_pending_segments=2,
                 initial_staging_tokens=retained_rows + pending_rows + max(self._tm_pad_text_tokens, 256),
