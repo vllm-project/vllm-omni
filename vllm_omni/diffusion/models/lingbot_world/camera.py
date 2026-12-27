@@ -17,6 +17,7 @@ from typing import BinaryIO
 import numpy as np
 import torch
 
+PREPROCESSED_CAMERA_TRAJECTORY_KEY = "_lingbot_camera_trajectory"
 _REFERENCE_HEIGHT = 480
 _REFERENCE_WIDTH = 832
 _MAX_SOURCE_ACTION_FRAMES = 4096

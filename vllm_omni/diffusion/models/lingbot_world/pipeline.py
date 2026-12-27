@@ -41,6 +41,7 @@ from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_p
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery, SupportsStepExecution
 from vllm_omni.diffusion.models.lingbot_world.actions import (
     LINGBOT_CONTROLLER_TRANSLATION_UNIT,
+    PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
     LingBotCameraActionFrames,
     LingBotCameraActionScript,
     as_camera_action_script,
@@ -49,6 +50,7 @@ from vllm_omni.diffusion.models.lingbot_world.actions import (
     parse_lingbot_camera_action_script,
 )
 from vllm_omni.diffusion.models.lingbot_world.camera import (
+    PREPROCESSED_CAMERA_TRAJECTORY_KEY,
     CameraTrajectory,
     build_plucker_embedding,
     interpolate_camera_trajectory,
@@ -126,8 +128,8 @@ _MAX_SEQUENCE_LENGTH = 512
 # plus the switches it makes, at no meaningful cost next to its KV.
 _PROMPT_EMBEDS_CACHE_SIZE = 4
 _ACTION_ROOT_ENV = "VLLM_OMNI_LINGBOT_ACTION_ROOT"
-_PREPROCESSED_CAMERA_KEY = "_lingbot_camera_trajectory"
-_PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = "_lingbot_camera_action_script"
+_PREPROCESSED_CAMERA_KEY = PREPROCESSED_CAMERA_TRAJECTORY_KEY
+_PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
 _SOURCE_IMAGE_ERROR = (
     "Unable to load multi_modal_data.image; expected a decodable image within 4096 * 4096 source pixels."
 )

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
 import os
@@ -22,6 +23,7 @@ import vllm_omni.diffusion.models.lingbot_world.dmd_block as lingbot_dmd_block
 import vllm_omni.diffusion.models.lingbot_world.pipeline as lingbot_pipeline
 from tests.diffusion.models.wan2_2.conftest import noop_progress_bar
 from vllm_omni.diffusion.attention.conditioning import ConditioningKVScope, TensorConditioningKVStorage
+from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
 from vllm_omni.diffusion.models.interface import (
     SupportsStepExecution,
@@ -36,7 +38,11 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
     build_plucker_embedding as _real_build_plucker_embedding,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.engine.messages import ErrorMessage, InteractionMessage
+from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
+from vllm_omni.inputs.data import OmniInteractionPrompt
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -2770,6 +2776,157 @@ def test_prepare_next_chunk_rejects_live_camera_with_scripted_paths() -> None:
         state.interaction_sessions["camera"] = CameraSession(has_received_input=True)
         with pytest.raises(ValueError, match="camera_embedding_cache"):
             pipeline.prepare_next_chunk(state)
+
+
+class _RunnerStagePool:
+    """Stage pool that hands an interaction straight to the worker's model runner."""
+
+    def __init__(self, runner: DiffusionModelRunner) -> None:
+        self._runner = runner
+
+    async def submit_interaction(self, request_id: str, interaction: OmniInteractionPrompt) -> None:
+        self._runner.submit_interaction(request_id, interaction)
+
+
+def _served_streaming_request(module, extra_args: dict[str, object]) -> tuple[DiffusionModelRunner, StepRequestState]:
+    """Admit one streaming request as serving does.
+
+    The camera arguments go through the real pre-process, and the runner owns
+    the coordinator the handler registry builds for this pipeline.
+    """
+    od_config = _od_config(streaming_output=True, model_class_name="LingBotWorldCausalDMDPipeline")
+    sampling = _SamplingParams(num_frames=21, include_action=False, extra_args=extra_args)
+    request = _preprocess_request(module, sampling=sampling, od_config=od_config)
+    state = StepRequestState(request_id="req-1", sampling=request.sampling_params, prompt=request.prompt)
+    state.sampling.fps = 16.0
+    pipeline = _streaming_pipeline(module)
+    runner = object.__new__(DiffusionModelRunner)
+    runner.pipeline = pipeline
+    runner.od_config = od_config
+    runner.state_cache = {state.request_id: state}
+    runner._interaction_coordinator = InteractionCoordinator.build(pipeline, od_config)
+    pipeline._interaction_coordinator = runner._interaction_coordinator
+    return runner, state
+
+
+def _interactive_stepwise_chunks(runner: DiffusionModelRunner, state: StepRequestState):
+    """Yield one chunk at a time, applying interactions at each boundary in the runner's order."""
+    pipeline = runner.pipeline
+    pipeline.prepare_encode(state)
+    state.interaction_chunk_metadata = runner._interaction_coordinator.maybe_prepare_initial_session(state, pipeline)
+    pipeline.prepare_next_chunk(state)
+    while not state.request_denoise_completed:
+        noise = pipeline.denoise_step(None, states=[state])
+        pipeline.step_scheduler(state, noise)
+        if state.chunk_denoise_completed:
+            yield pipeline.post_decode(state)
+            if not state.request_denoise_completed:
+                pipeline.apply_interaction_at_chunk_boundary(state)
+                pipeline.prepare_next_chunk(state)
+
+
+async def _deliver_live_camera_event(
+    runner: DiffusionModelRunner,
+    request_id: str,
+    event_id: str,
+) -> list[ErrorMessage]:
+    """Send one live camera event through the engine's interaction dispatch; return the errors it reports."""
+    reported: asyncio.Queue[ErrorMessage] = asyncio.Queue()
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator.stage_pools = [_RunnerStagePool(runner)]
+    orchestrator.output_async_queue = reported
+    orchestrator.request_states = {request_id: OrchestratorRequestState(request_id=request_id)}
+    await orchestrator._handle_interaction(
+        InteractionMessage(
+            request_id=request_id,
+            interaction={
+                "event_id": event_id,
+                "event": {
+                    "multi_modal_data": {
+                        "camera": {
+                            "mode": "velocity",
+                            "data": {"translation": [0.0, 0.0, 0.05], "rotation": [0.0, 0.0, 0.0, 1.0]},
+                        }
+                    }
+                },
+            },
+        )
+    )
+    errors: list[ErrorMessage] = []
+    while not reported.empty():
+        errors.append(reported.get_nowait())
+    return errors
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "replay_source"),
+    [
+        ({"camera_action_script": [[["w"], ["w"], ["w"]], [["a"], [], []]]}, "camera_action_script"),
+        ({"action_path": "."}, "action_path"),
+    ],
+    ids=["scripted", "recorded"],
+)
+async def test_live_camera_event_during_replay_fails_alone_and_replay_continues(
+    extra_args: dict[str, object], replay_source: str
+) -> None:
+    """A live event sent into a scripted or recorded replay is refused under its own id.
+
+    Queueing it would abort the whole rollout at the next chunk boundary, so
+    the refusal has to happen at ingress and the replay has to keep streaming.
+    """
+    module = _load_pipeline_module()
+    runner, state = _served_streaming_request(module, extra_args)
+
+    outputs = []
+    errors: list[ErrorMessage] = []
+    with runner.pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+        for output in _interactive_stepwise_chunks(runner, state):
+            outputs.append(output)
+            if len(outputs) == 1:
+                errors = await _deliver_live_camera_event(runner, state.request_id, "cam-live-1")
+                session = state.interaction_sessions["camera"]
+                assert isinstance(session, CameraSession)
+                assert session.pending_events == []
+
+    assert errors == [
+        ErrorMessage(
+            error=(
+                "Failed interaction for request req-1: "
+                f"Cannot use mid-generation camera interaction together with {replay_source}."
+            ),
+            fatal=False,
+            request_id="req-1",
+            event_id="cam-live-1",
+            stage_id=0,
+        )
+    ]
+    assert [output.chunk_index for output in outputs] == [0, 1]
+    assert outputs[-1].finished is True
+    assert state.interaction_chunk_metadata.started_event_ids == []
+    assert state.interaction_chunk_metadata.active_event_ids == []
+
+
+async def test_live_camera_event_steers_an_idle_session_without_a_replay_source() -> None:
+    """A session with no request-scoped camera input still accepts live control."""
+    module = _load_pipeline_module()
+    runner, state = _served_streaming_request(module, {})
+
+    outputs = []
+    errors: list[ErrorMessage] = []
+    with runner.pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+        for output in _interactive_stepwise_chunks(runner, state):
+            outputs.append(output)
+            if len(outputs) == 1:
+                errors = await _deliver_live_camera_event(runner, state.request_id, "cam-live-1")
+
+    assert errors == []
+    assert [output.chunk_index for output in outputs] == [0, 1]
+    assert outputs[-1].finished is True
+    assert state.interaction_chunk_metadata.started_event_ids == ["cam-live-1"]
+    assert state.interaction_chunk_metadata.active_event_ids == ["cam-live-1"]
+    session = state.interaction_sessions["camera"]
+    assert isinstance(session, CameraSession)
+    assert float(session.last_absolute_poses[-1, 2, 3]) > 0.0
 
 
 def test_peek_chunk_media_matches_streaming_decoder_frame_counts(monkeypatch) -> None:

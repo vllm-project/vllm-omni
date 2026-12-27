@@ -247,6 +247,8 @@ LingBot World v2 uses the runner through step execution rather than ticks:
 - `lingbot_world/actions.py` parses request-scoped WASD `camera_action_script`s
   and integrates them into camera trajectories;
 - `lingbot_world/camera.py` loads or constructs camera trajectories and Plücker embeddings;
+- `lingbot_world/interaction.py` refuses a live camera event at ingress while the request
+  replays `camera_action_script` or `action_path`, so only that event fails;
 - `lingbot_world/transformer.py` implements checkpoint-compatible causal attention; and
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block per step-execution chunk plus the standard metadata envelope.
