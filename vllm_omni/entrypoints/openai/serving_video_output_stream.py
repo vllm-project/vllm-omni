@@ -497,6 +497,7 @@ class OmniStreamingVideoOutputHandler:
         stop_event = asyncio.Event()
         stall_triggered = asyncio.Event()
         terminal_sent = asyncio.Event()
+        terminal_delivered = asyncio.Event()
         send_lock = asyncio.Lock()
         control_task: asyncio.Task[None] | None = None
         interaction_delivery_task: asyncio.Task[None] | None = None
@@ -611,6 +612,7 @@ class OmniStreamingVideoOutputHandler:
                     idle_timeout=idle_timeout,
                     stall_triggered=stall_triggered,
                     terminal_sent=terminal_sent,
+                    terminal_delivered=terminal_delivered,
                     session_abort=session_abort,
                     proxy=proxy,
                 )
@@ -713,8 +715,9 @@ class OmniStreamingVideoOutputHandler:
                     if not acquired:
                         return
                     generation_done = True
-                    await transport.send_json(done_payload)
                     terminal_sent.set()
+                    await transport.send_json(done_payload)
+                    terminal_delivered.set()
 
             if idle_timeout is None:
                 done_timeout = _DONE_SEND_TIMEOUT
@@ -761,8 +764,9 @@ class OmniStreamingVideoOutputHandler:
                         async with send_lock:
                             if stall_triggered.is_set() or terminal_sent.is_set():
                                 return
-                            await transport.send_json(stopped_done_payload)
                             terminal_sent.set()
+                            await transport.send_json(stopped_done_payload)
+                            terminal_delivered.set()
 
                     await asyncio.wait_for(send_stopped_done(), timeout=1.0)
                 except Exception:
@@ -775,12 +779,13 @@ class OmniStreamingVideoOutputHandler:
                 async with send_lock:
                     if stall_triggered.is_set() or terminal_sent.is_set():
                         return
+                    terminal_sent.set()
                     await self._send_error(
                         transport,
                         err_msg,
                         perf=perf_state.build_done_perf(chunks_sent) if perf_state is not None else None,
                     )
-                    terminal_sent.set()
+                    terminal_delivered.set()
 
             try:
                 await asyncio.wait_for(send_session_error(), timeout=1.0)
@@ -1224,8 +1229,8 @@ class OmniStreamingVideoOutputHandler:
             }
             if perf_state is not None:
                 payload["perf"] = perf_state.terminal_summary()
-            await asyncio.wait_for(websocket.send_json(payload), timeout=send_timeout)
             terminal_sent.set()
+            await asyncio.wait_for(websocket.send_json(payload), timeout=send_timeout)
             return True
         except Exception:
             return not terminal_sent.is_set()
@@ -1260,14 +1265,16 @@ class OmniStreamingVideoOutputHandler:
         idle_timeout: float | None = None,
         stall_triggered: asyncio.Event | None = None,
         terminal_sent: asyncio.Event | None = None,
+        terminal_delivered: asyncio.Event | None = None,
         proxy: ProxyIngress | None = None,
     ) -> None:
         stall_triggered = stall_triggered or asyncio.Event()
         terminal_sent = terminal_sent or asyncio.Event()
+        terminal_delivered = terminal_delivered or asyncio.Event()
         try:
             while not stop_event.is_set():
                 if progress.stalled_for(self._stall_timeout):
-                    if terminal_sent.is_set():
+                    if terminal_delivered.is_set():
                         return
                     stall_triggered.set()
                     stop_event.set()

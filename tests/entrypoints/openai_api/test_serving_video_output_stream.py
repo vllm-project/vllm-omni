@@ -935,6 +935,50 @@ class _MockVideoOutputWebSocket:
         return [m for m in self.sent if isinstance(m, dict)]
 
 
+class _DrainStallingVideoOutputWebSocket(_MockVideoOutputWebSocket):
+    """Accepts frames of one type into the transport, then never finishes draining them."""
+
+    def __init__(self, messages: list[str], stalled_type: str) -> None:
+        super().__init__(messages)
+        self._stalled_type = stalled_type
+        self._drained = asyncio.Event()
+        self.frame_accepted = asyncio.Event()
+
+    async def send_json(self, data: dict) -> None:
+        await super().send_json(data)
+        if data.get("type") == self._stalled_type:
+            self.frame_accepted.set()
+            await self._drained.wait()
+
+
+class _SingleOutputEngine:
+    """Emits one generation output; an unfinished request then stays silent until aborted."""
+
+    def __init__(self, *, finished: bool) -> None:
+        self._finished = finished
+        self._aborted = asyncio.Event()
+
+    async def generate(
+        self,
+        *,
+        prompt: object,
+        request_id: str,
+        sampling_params_list: object,
+    ) -> AsyncGenerator[OmniRequestOutput, None]:
+        del prompt, sampling_params_list
+        yield OmniRequestOutput.from_diffusion(
+            request_id=request_id,
+            images=[_fake_video_frames(2)],
+            finished=self._finished,
+        )
+        if not self._finished:
+            await self._aborted.wait()
+
+    async def abort(self, request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        self._aborted.set()
+
+
 def _build_handler_for_async_tests(
     mocker: MockerFixture,
     *,
@@ -3488,6 +3532,51 @@ async def test_session_teardown_flushes_undelivered_stall_error_with_fresh_perf(
     assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
     assert isinstance(err_perf["trailer_flush_ms"], float)
     assert err_perf["trailer_flush_ms"] >= 0.0
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_type", "generation_finishes"),
+    [("error", False), ("session.done", True)],
+    ids=["stall-error", "session-done"],
+)
+async def test_terminal_frame_stalled_in_drain_is_the_only_terminal_frame(
+    mocker: MockerFixture,
+    terminal_type: str,
+    generation_finishes: bool,
+):
+    """A terminal frame the transport accepted before stalling in drain must never be followed by another.
+
+    The stall watchdog still aborts the engine request once and the session tears down
+    without leaving tasks behind.
+    """
+    source = _SingleOutputEngine(finished=generation_finishes)
+    handler, engine, scripted_ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=source.generate,
+        streaming_chunks=[(b"media0", generation_finishes)],
+        stall_timeout=0.2,
+    )
+    engine.abort = mocker.AsyncMock(side_effect=source.abort)
+    ws = _DrainStallingVideoOutputWebSocket([scripted_ws._messages.get_nowait()], terminal_type)
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(ws.frame_accepted.wait(), timeout=2.0)
+        await asyncio.wait_for(session_task, timeout=4.0)
+    finally:
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    terminal_frames = [m for m in ws.sent_json if m.get("type") in {"error", "session.done"}]
+    assert len(terminal_frames) == 1
+    assert terminal_frames[0]["type"] == terminal_type
+    assert ws.sent[-1] is terminal_frames[0]
+    assert b"media0" in ws.sent
     engine.abort.assert_awaited_once()
     assert not (asyncio.all_tasks() - tasks_before)
 

@@ -353,7 +353,9 @@ The engine request is aborted once. A media send already in flight gets a
 2-second grace window, capped by the remaining paced `idle_timeout_s`; if it
 has not finished, it is cancelled and the chunk may be lost. Delivery of
 the error itself is bounded: if the client socket stays blocked, the session
-ends without it.
+ends without it. Once the server starts sending a terminal frame it never
+sends another, even if that send is cut short, so a client may receive no
+terminal frame but never two.
 
 ## Performance Diagnostics
 
