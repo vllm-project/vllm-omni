@@ -1056,6 +1056,39 @@ def test_sweep_paces_frames_independently_of_audio(monkeypatch, fps, expected):
     assert result["ordered_hits_per_s"] == 0
 
 
+def test_sweep_skips_frame_encoded_at_window_end(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    episode = sweep.SilentEpisode(3, 1, 0.25, 0.5)
+    path = sweep.SweepPath(PathOptions(url="ws://test", model="mock", frame_mode="standalone"), episode, 5)
+    jpeg = Screen.jpeg
+
+    async def sleep(delay):
+        clock.now += delay
+
+    def slow_jpeg(screen):
+        data = jpeg(screen)
+        clock.now = 0.25
+        return data
+
+    async def append(pcm):
+        assert clock.now == pytest.approx(0.2)
+
+    async def send(event):
+        pytest.fail("frame sent during drain")
+
+    monkeypatch.setattr(sweep, "time", clock)
+    monkeypatch.setattr(paths, "time", clock)
+    monkeypatch.setattr(sweep, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(Screen, "jpeg", slow_jpeg)
+    path.client = SimpleNamespace(append_audio=append, send=send)
+    episode.speak(ends_at=0)
+    path.world.click(episode.screen.centres[episode.first_colour], "tool", call_id="first")
+    asyncio.run(path._stream(_voice()))
+    assert path.world.frames == 1 and not path._frames
+    assert episode.done and clock.now == pytest.approx(0.75)
+
+
 def test_sweep_counts_matched_receipts_and_ordered_hits_in_window_only():
     episode = sweep.SilentEpisode(3, 2, 10, 2)
     world = World(episode)

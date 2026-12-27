@@ -210,7 +210,9 @@ produces a failure and a null summary in `sweep.json`. Retain these trials when 
   match each frame's event ID to the first VISION `unit_done.request_event_id` on the client clock.
   `receipts_per_s` and live P50/P90 (send start to receipt) only include in-window matches. A receipt at the
   end boundary is late. Count it in `late_receipts` if it arrives before the drain deadline. Frames still
-  missing a match are `unmatched`. The drain sends no more inputs or scored actions.
+  missing a match are `unmatched`. The client stops scheduling audio and video at the window boundary.
+  It skips frames still being encoded at that point. Sends already in flight can finish during the drain,
+  and late tool calls still receive a neutral reply without being scored.
 - `ordered_hits_per_s` uses the result-send → new-layout frame-send → correct-hit order above, divided by the
   full window. Raw hits and stale clicks are separate. A matching receipt cannot identify which frame caused
   an action. Rates can differ since some actions can use frames submitted before the window.

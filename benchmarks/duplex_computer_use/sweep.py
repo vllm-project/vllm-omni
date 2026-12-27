@@ -99,7 +99,8 @@ class SweepPath(NativeToolPath):
             now = time.monotonic()
             episode.tick(now)
             if not episode.done and now >= frame_due:
-                await self.send_standalone_frame()
+                deadline = episode.opportunities[-1].deadline if episode.opportunities else None
+                await self.send_standalone_frame(deadline=deadline)
                 frame = max(frame + 1, math.floor((now - epoch) * self.fps) + 1)
         if episode.start is not None:
             end = episode.start + episode.window_s
