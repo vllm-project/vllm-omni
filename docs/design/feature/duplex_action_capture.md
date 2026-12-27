@@ -406,8 +406,9 @@ mid-turn rewrite stacked on an early return takes the rewrite's reason,
 its stage-2 draw.
 
 Capture computes the boundary probability `p0` from the FP32 softmax of the
-raw logits. For sampled rows, the boundary draw divides each probability in
-the logits' dtype by an independent exponential variate and takes the argmax.
+raw logits. The boundary draw uses the logits' dtype. Ascend samples with
+`torch.multinomial` directly. CPU and CUDA divide each probability by an
+independent exponential variate and take the argmax.
 Even when BF16 rounds the chunk EOS probability to 1.0, capture can still
 record `log p0 < 0`.
 

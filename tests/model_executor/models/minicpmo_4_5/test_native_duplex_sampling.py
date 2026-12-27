@@ -8,11 +8,24 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")),
+    pytest.param(
+        "npu",
+        marks=[
+            *hardware_marks(res={"npu": "A2"}),
+            pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="NPU required"),
+        ],
+    ),
+]
 
 Model = minicpmo_4_5_omni.MiniCPMO45OmniForConditionalGeneration
 CHUNK_EOS, LISTEN, TTS_PAD, VOCAB = 5, 6, 10, 40
@@ -150,56 +163,58 @@ def _run(model, md, steps) -> tuple[list[list[int]], list[bool]]:
     return tokens, deferred
 
 
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seed", range(4))
-def test_batched_rows_match_the_row_by_row_reference(seed):
+def test_batched_rows_match_the_row_by_row_reference(seed, device):
     model, states, md, steps = _setup(seed, max_chars=10**6, turns_open=False)
     _, ref_states, ref_md, _ = _setup(seed)
+    for metadata in (md, ref_md):
+        metadata.generators = {r: torch.Generator(device=device).manual_seed(100 + r) for r in range(6)}
+    logits = steps[0].to(device)
     params = model._minicpmo45_duplex_row_params(md, 6)
     kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
-    rows = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
-    assert rows == _reference(steps[0], ref_md, ref_states, params)
+    rows = model._sample_minicpmo45_native_duplex_rows(logits, md, **kwargs)
+    assert rows == _reference(logits, ref_md, ref_states, params)
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
 
 
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
-)
-@pytest.mark.parametrize(
-    "sequence",
+    "seed,at_boundary,sequence",
     [
-        pytest.param(((15.0, 7.125), (15.25, 4.1875), (16.875, 16.125)), id="after-two-listens"),
-        pytest.param(((14.125, 15.125),), id="temperature-rounding"),
-        pytest.param(((0.0, 0.97265625),), id="nucleus-rounding"),
+        pytest.param(42, False, ((15.0, 7.125), (15.25, 4.1875), (16.875, 16.125)), id="after-two-listens"),
+        pytest.param(42, False, ((14.125, 15.125),), id="temperature-rounding"),
+        pytest.param(42, False, ((0.0, 0.97265625),), id="nucleus-rounding"),
+        pytest.param(1, True, ((14.125, 15.125),), id="boundary-draw"),
+        pytest.param(4, False, ((14.125, 14.5),), id="content-draw"),
     ],
 )
-def test_seeded_listen_speak_transition_matches_stream_decoder(device, sequence):
+def test_seeded_listen_speak_transition_matches_stream_decoder(device, seed, at_boundary, sequence):
     """Match close BF16 decisions with the checkpoint's vocabulary layout and seed."""
     model, _, md, _ = _setup(0, turns_open=False)
     listen, speak, boundary = 151705, 151706, 151718
     ids = dict(TOKEN_IDS, listen_token_id=listen, speak_token_id=speak, chunk_eos_token_id=boundary)
     md.output_token_ids = [[]]
-    md.generators = {0: torch.Generator(device=device).manual_seed(42)}
-    reference = torch.Generator(device=device).manual_seed(42)
+    md.generators = {0: torch.Generator(device=device).manual_seed(seed)}
+    reference = torch.Generator(device=device).manual_seed(seed)
     for step, scores in enumerate(sequence):
         logits = torch.full((1, 151748), -torch.inf, device=device, dtype=torch.bfloat16)
-        logits[0, listen], logits[0, speak] = scores
+        logits[0, listen], logits[0, boundary if at_boundary else speak] = scores
         actual = model._sample_minicpmo45_native_duplex_rows(
             logits, md, row_idxs=[0], token_ids=ids, row_params=[(0.7, 100, 0.8)]
         )
-        assert torch.multinomial(logits[0].softmax(-1), 1, generator=reference).item() != boundary
-        if step:
-            logits[0, listen] /= 1.05
-        probs = _reference_probs(logits / 0.7, top_k=100, top_p=0.8)
-        expected = torch.multinomial(probs, 1, generator=reference).item()
+        expected = torch.multinomial(logits[0].softmax(-1), 1, generator=reference).item()
+        if expected != boundary:
+            logits[0, boundary] = -torch.inf
+            if step:
+                logits[0, listen] /= 1.05
+            probs = _reference_probs(logits / 0.7, top_k=100, top_p=0.8)
+            expected = torch.multinomial(probs, 1, generator=reference).item()
         assert actual == [expected]
         assert torch.equal(md.generators[0].get_state(), reference.get_state())
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
-)
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("winner", [CHUNK_EOS, LISTEN])
 def test_mixed_batch_greedy_boundary_uses_argmax_without_rng(monkeypatch, deferred, winner, device):
@@ -286,10 +301,7 @@ class _NoHostReads(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
-)
+@pytest.mark.parametrize("device", _DEVICES)
 def test_candidate_sampling_reads_nothing_back_to_the_host(device):
     logits = _tied_logits(device)
     model, _, md, _ = _setup(0)

@@ -2314,8 +2314,10 @@ mass use that dtype. The filter preserves vocabulary order among tied
 logits. The reference calls `torch.sort` without requesting a stable sort,
 so tied candidates at the top-p cutoff can differ across backends.
 
-Both draws assign random values in vocabulary order using each request's
-generator. Greedy requests use argmax in both passes and consume no random
+Both draws use each request's generator in the original batch order.
+On Ascend, the sampler calls `torch.multinomial` directly because explicitly
+drawing exponential noise can select a different token with the same seed.
+Greedy requests use argmax in both passes and consume no random
 numbers, including in a batch with sampled requests. A fixed seed can
 produce different output from earlier vLLM-Omni versions. End-to-end
 transcripts can also differ from the reference when logits differ or speech

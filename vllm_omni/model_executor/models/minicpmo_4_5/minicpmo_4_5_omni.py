@@ -184,6 +184,36 @@ def _generator_rewind(generator: torch.Generator) -> Callable[[], None]:
         return lambda: generator.set_state(state)
 
 
+def _duplex_draw_tokens(
+    logits: torch.Tensor,
+    rows: list[int],
+    drawn: list[int],
+    generators: dict[int, torch.Generator],
+    rewinds: dict[int, Callable[[], None]] | None = None,
+) -> torch.Tensor:
+    """Draw in request order. Ascend's multinomial and explicit exponential noise use different seeded draws."""
+    if not drawn:
+        return logits.argmax(-1)
+    indices = index_to_device(drawn, logits.device) if len(drawn) != len(rows) else None
+    probs = (logits if indices is None else logits[indices]).softmax(-1)
+    noise = None if logits.device.type == "npu" else torch.empty_like(probs)
+    tokens = []
+    for pos, local_idx in enumerate(drawn):
+        generator = generators.get(rows[local_idx])
+        if rewinds is not None:
+            rewinds[local_idx] = _generator_rewind(generator) if generator is not None else (lambda: None)
+        if noise is None:
+            tokens.append(torch.multinomial(probs[pos], 1, generator=generator))
+        else:
+            noise[pos].exponential_(generator=generator)
+    sampled = torch.cat(tokens) if noise is None else probs.div_(noise).argmax(-1)
+    if indices is None:
+        return sampled
+    result = logits.argmax(-1)
+    result[indices] = sampled
+    return result
+
+
 def _side_channel_column(chunks: dict[int, torch.Tensor], count: int) -> list[Any]:
     """The per-position slices a draw filled its side channel with, as one host read."""
     return torch.stack([chunks[position] for position in range(count)]).reshape(-1).tolist()
@@ -1680,8 +1710,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         StreamDecoder samples over the whole vocabulary before testing for
         chunk_eos. A scalar Bernoulli has the same marginal probability but
-        changes seeded listen/speak decisions. Use the exponential race of
-        torch.multinomial(..., 1) with each row's own generator.
+        changes seeded listen/speak decisions. Use each row's own generator.
 
         ``probs_out`` (capture only) receives, per row position, the fp32
         probability of chunk_eos. The draw keeps the logits' dtype, so a
@@ -1695,20 +1724,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             for local_idx in range(len(rows)):
                 probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
         drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
-        if not drawn:
-            return rows_logits.argmax(-1) == chunk_eos_id
-        indices = index_to_device(drawn, logits.device) if len(drawn) != len(rows) else None
-        sampled_logits = rows_logits if indices is None else rows_logits[indices]
         generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
-        noise = torch.empty_like(sampled_logits)
-        for pos, local_idx in enumerate(drawn):
-            noise[pos].exponential_(generator=generators.get(rows[local_idx]))
-        sampled_hits = sampled_logits.softmax(-1).div_(noise).argmax(-1) == chunk_eos_id
-        if indices is None:
-            return sampled_hits
-        hits = rows_logits.argmax(-1) == chunk_eos_id
-        hits[indices] = sampled_hits
-        return hits
+        return _duplex_draw_tokens(rows_logits, rows, drawn, generators) == chunk_eos_id
 
     def _minicpmo45_duplex_stage2_draws(
         self,
@@ -1725,9 +1742,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Each row's stage-2 token: forbidden ids masked, repetition penalty, then greedy or a candidate draw.
 
-        Each stochastic row draws vocabulary-sized exponential noise before
-        grouping by sampling parameters. This preserves StreamDecoder's
-        token-to-random-number mapping and the shared generator's row order.
+        Filter in parameter groups, then draw in the original row order so
+        grouping never changes the order of draws from a shared generator.
         ``rewinds`` receives, per row position, a call undoing that row's draw.
 
         A row whose payload carries ``listen_prob_scale`` / ``listen_top_k``
@@ -1812,41 +1828,27 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 ranks = (stage2_logits > stage2_logits[:, listen_id].unsqueeze(1)).sum(dim=-1)
                 early_mask = ranks < thresholds
 
-        samples: list[torch.Tensor | None] = [None] * len(rows)
-        greedy = [local for local, row_idx in enumerate(rows) if all_greedy or float(row_params[row_idx][0]) <= 0]
-        if greedy:
-            greedy_sample = torch.argmax(stage2_logits[index_to_device(greedy, device)], dim=-1)
-            for pos, local_idx in enumerate(greedy):
-                samples[local_idx] = greedy_sample[pos : pos + 1]
-        drawn = [local_idx for local_idx in range(len(rows)) if samples[local_idx] is None]
-        if drawn:
-            noise = torch.empty_like(stage2_logits)
-            groups: dict[tuple[float, int, float], list[int]] = {}
-            for local_idx in drawn:
-                generator = generators.get(rows[local_idx])
-                if rewinds is not None:
-                    rewinds[local_idx] = _generator_rewind(generator) if generator is not None else (lambda: None)
-                noise[local_idx].exponential_(generator=generator)
-                temperature, top_k, top_p = row_params[rows[local_idx]]
-                groups.setdefault((temperature, int(top_k), top_p), []).append(local_idx)
-            for (temperature, top_k, top_p), members in groups.items():
-                if len(members) == len(rows):
-                    group_logits, group_noise = stage2_logits, noise
-                else:
-                    members_t = index_to_device(members, device)
-                    group_logits, group_noise = stage2_logits[members_t], noise[members_t]
-                filtered = self._top_k_top_p_filter(group_logits / temperature, top_k=top_k, top_p=top_p)
-                draws = filtered.softmax(-1).div_(group_noise).argmax(-1)
-                for i, local_idx in enumerate(members):
-                    samples[local_idx] = draws[i : i + 1]
-        tokens = torch.cat(samples)  # type: ignore[arg-type]
+        drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
+        groups: dict[tuple[float, int, float], list[int]] = {}
+        for local_idx in drawn:
+            temperature, top_k, top_p = row_params[rows[local_idx]]
+            groups.setdefault((temperature, int(top_k), top_p), []).append(local_idx)
+        for (temperature, top_k, top_p), members in groups.items():
+            indices = index_to_device(members, device) if len(members) != len(rows) else None
+            group_logits = stage2_logits if indices is None else stage2_logits[indices]
+            filtered = self._top_k_top_p_filter(group_logits / temperature, top_k=top_k, top_p=top_p)
+            if indices is None:
+                stage2_logits = filtered
+            else:
+                stage2_logits[indices] = filtered
+        tokens = _duplex_draw_tokens(stage2_logits, rows, drawn, generators, rewinds)
         if raw_out is not None:
             for local_idx in range(len(rows)):
                 raw_out[local_idx] = tokens[local_idx : local_idx + 1]
         if logprobs_out is not None:
-            greedy_rows = set(greedy)
+            sampled_rows = set(drawn)
             temperatures = [
-                1.0 if local_idx in greedy_rows else float(row_params[row_idx][0])
+                float(row_params[row_idx][0]) if local_idx in sampled_rows else 1.0
                 for local_idx, row_idx in enumerate(rows)
             ]
             logprobs = (
