@@ -954,7 +954,7 @@ vllm serve "$MODEL" --omni --task-type fl2va --trust-remote-code \
 ```
 
 The initial control path uses resident BF16 weights and tensor parallelism.
-Keyframe conditioning, visual timeline guides, continuation (`continue_from` and long-video), sequence parallelism,
+Keyframe conditioning, visual timeline guides, continuation (`continue_from`, `continue_into` and long-video), sequence parallelism,
 approximate cache acceleration and quantized control execution require separate support; do not combine them with
 this configuration. The branch hints the task its DiT serves: an FL2VA server (`--task-type fl2va`) takes control on
 T2VA requests without references, and a Ref2VA server (`--task-type ref2va`) takes it on Ref2VA requests with their
@@ -1932,6 +1932,48 @@ file or a directory holding only that file. The full files are rank 768 on
 the packed QKV projection, which sets the per-layer LoRA buffer rank to 768 for the whole server; the `_lite_r32`
 files stay at rank 96.
 
+### Pika H3 Flex six-step adapter
+
+[Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) ships one adapter directory per task
+(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A Ref2VA server whose
+`--lora-path` names the `ref2va/` directory runs the release's own sampling contract for every request:
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --omni --task-type ref2va --trust-remote-code \
+  --lora-backend peft --lora-path /models/Pika-H3-Flex/ref2va
+```
+
+- The manifest and the adapter's SHA-256 are checked at startup. The adapter is the server's fixed dynamic LoRA at
+  scale 1, so requests carry no `lora` field. An `adapter.safetensors` whose `manifest.json` cannot be read loads
+  as a plain LoRA, with a warning.
+- Each request runs six transformer forwards on the release's knots `1000/750/500/250/100/40/0`, shifted by 12
+  (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
+  `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
+  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
+  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
+  latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`,
+  `long_video_mode=continuation`, `continue_from` and `continue_into` are refused.
+  A request with `long_video: true` must also send `long_video_mode: full`.
+- `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
+  stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
+  Leave `--cache-backend` at `none`, and set neither `--lora-scale` nor a `latent_refine` default in
+  `--additional-config`.
+- Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
+  2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
+- Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which
+  are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
+- The release encodes references in upload order; this server packs them as described for Ref2VA references above.
+  When comparing a request with the release, upload the references to the release in the order this server packs
+  them.
+- The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
+  (PyTorch's defaults) for the whole diffusion worker process, and encodes image references with cuDNN TF32
+  allowed.
+- `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` is refused at startup.
+- The manifest pins the base revision `42ed227ee7df40d41602854ae760620d6eb651fe`; a server started with another
+  `--revision`, or from another Hub snapshot, logs a warning.
+- Adjacent seeds share noise streams; space the seeds of a batch apart, for example `base + k * 10007`.
+
 ### PDD acceleration LoRA
 
 [alibaba-pai/MiniMax-H3-Acc-LoRAs](https://huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs) applies Parallel
@@ -2238,9 +2280,9 @@ reused as they are.
 | `latent_refine_max_tokens_per_rank` | `65536` | Reject larger refine layouts before denoising. Set `0` only after validating a larger deployment. |
 | `latent_upscale` | unset | A default target applied to every request, in the request's own format. A request overrides it, and `false` opts out. |
 | `latent_refine` | unset | A default refine strength applied to every request. A request overrides it, and `false` opts out. |
-| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from`. `0` disables continuation. |
-| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
-| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from`). The API server then removes it, and `continue_from` it returns 400. `0` or `null` keeps clips until `DELETE`. |
+| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from` and `continue_into`. `0` disables continuation. |
+| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` and `continue_into` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
+| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from` or `continue_into`). The API server then removes it, except while a queued or running `POST /v1/videos` job names it as `continue_from` or `continue_into`, and a request naming it as either then returns 400. `0` or `null` keeps clips until `DELETE`. |
 | `latent_cache_sweep_interval` | `300` | Seconds between the API server's sweeps of `latent_cache_dir`, which also runs once at startup. |
 | `latent_cache_orphan_age` | `3600` | Seconds after which a sweep removes files no completed clip owns (`.pending`, a lone `.pt` or `.done`, a temporary `.pt`), such as those of a server killed mid-job. Set it above the longest job; the files of this server's queued and running jobs are never removed. |
 

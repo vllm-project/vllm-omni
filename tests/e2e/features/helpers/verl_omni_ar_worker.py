@@ -17,7 +17,7 @@ import torch
 from tests.e2e.features.helpers.custom_pipeline import set_death_signal
 
 if TYPE_CHECKING:
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 
 def _tensor_to_bytes(tensor: torch.Tensor) -> dict[str, Any]:
@@ -41,7 +41,7 @@ class vLLMOmniColocateWorkerExtensionForARTest:
 
     The production ``__new__`` installs verl's death signal on every vLLM worker
     process and enables the teacher hidden-state transport. That transport is
-    native on the worker-v2 runner, so only the death signal is replicated.
+    native on the Omni AR runner, so only the death signal is replicated.
     """
 
     model_runner: OmniARModelRunner

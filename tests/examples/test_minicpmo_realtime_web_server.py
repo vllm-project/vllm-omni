@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -66,6 +67,27 @@ def test_build_app_serves_health_and_injected_client_config():
     assert '"model": "local/MiniCPM-o-4_5"' in index.text
     assert '"realtimePath": "v1/realtime"' in index.text
     assert "__FULL_DUPLEX_CONFIG__" not in index.text
+
+
+@pytest.mark.parametrize(
+    ("default_profile", "args", "expected"),
+    [
+        ("aura-ptt", [], "vad"),
+        ("minicpm-native", ["--profile", "aura-ptt"], "vad"),
+        ("aura-ptt", ["--manual"], "manual"),
+        ("aura-ptt", ["--vad"], "vad"),
+        ("aura-ptt", ["--semantic-vad"], "semantic_vad"),
+        ("aura-ptt", ["--profile", "qwen3-turn"], "manual"),
+        ("minicpm-native", [], "manual"),
+    ],
+)
+def test_realtime_cli_turn_mode(default_profile, args, expected):
+    from examples.online_serving.realtime_web.server import main
+
+    with patch.object(sys, "argv", ["realtime_web", *args]), patch("uvicorn.run") as run:
+        main(default_profile=default_profile)
+    client = TestClient(run.call_args.args[0])
+    assert f'"turnMode": "{expected}"' in client.get("/").text
 
 
 def test_semantic_vad_mode_is_injected_for_qwen_and_aura():

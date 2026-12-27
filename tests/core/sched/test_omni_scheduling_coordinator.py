@@ -4,8 +4,7 @@
 
 These CPU tests mostly use mock request objects and mock queues. They cover native
 chunk and full-payload waiting, including running-list partitioning in
-`process_pending_chunks`. Legacy adapter tests live under
-`tests/distributed/omni_connectors/`.
+`process_pending_chunks`.
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     uses_native_mrv2_data_plane,
 )
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import _LoadEntry
 from vllm_omni.engine.orchestrator import build_engine_core_request_from_tokens
 from vllm_omni.outputs import SchedulingMetadataUpdate
 from vllm_omni.request import OmniRequest
@@ -107,8 +105,14 @@ class MockQueue:
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
     def test_native_plane_requires_async_chunk_capability(self):
         native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
+        non_mrv2 = SimpleNamespace(
+            use_v2_model_runner=False,
+            async_chunk=True,
+            supports_native_mrv2_data_plane=True,
+        )
 
         self.assertTrue(uses_native_mrv2_data_plane(native))
+        self.assertFalse(uses_native_mrv2_data_plane(non_mrv2))
         self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
 
 
@@ -196,6 +200,41 @@ def test_chunk_registration_ready_and_terminal_lifecycle():
     assert coord.get_scheduled_input_terminal_req_ids(scheduled) == {"internal"}
     coord.postprocess_scheduler_output(scheduled)
     assert coord.input_terminal_req_ids == set()
+
+
+@pytest.mark.parametrize("upstream_finished", [False, True])
+def test_active_window_keeps_running_stream_and_promotes_waiters_in_order(upstream_finished):
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1)
+    current = _make_request("current", status=RequestStatus.RUNNING)
+    first = _make_request("first", status=RequestStatus.WAITING)
+    second = _make_request("second", status=RequestStatus.WAITING)
+    waiting = MockQueue([first, second])
+    running = [current]
+    if upstream_finished:
+        coord.process_pending_chunks(waiting, running, {"current", "second"}, {"current"})
+        assert running == [current] and not waiting
+        assert coord._active_streams == {"current"}
+        coord.restore_queues(waiting, running)
+        coord.process_pending_chunks(waiting, running, set(), set())
+        assert running == [current] and not waiting and not coord.pending_chunk_registrations
+        running.remove(current)
+    else:
+        coord.process_pending_chunks(waiting, running, {"second"}, set())
+        assert [h.request_id for h in coord.pending_chunk_registrations] == ["current"]
+        assert not waiting and not running
+        assert set(coord._waiting_since) == {"current"}
+    coord.free_finished_request("current")
+    coord.restore_queues(waiting, running)
+    coord.process_pending_chunks(waiting, running, set(), set())
+    assert [h.request_id for h in coord.pending_chunk_registrations] == ["first"]
+    assert first.status == RequestStatus.WAITING_FOR_CHUNK
+    assert second.status == RequestStatus.WAITING
+    coord.free_finished_request("first")
+    coord.restore_queues(waiting, running)
+    coord.process_pending_chunks(waiting, running, set(), set())
+    assert list(waiting) == [second]
+    assert not coord.pending_chunk_registrations
+    assert not coord._waiting_since
 
 
 def test_chunk_waiting_removes_request_from_running_list():
@@ -524,8 +563,7 @@ class TestWaitingForInputTransition(unittest.TestCase):
 class TestTimeoutDetection(unittest.TestCase):
     """Regression tests for orphaned pending-recv timeout detection.
 
-    Covers WAITING_FOR_INPUT lifecycle timeouts. Chunk waiting timeouts are
-    covered by OmniChunkTransferAdapter tests.
+    Covers the lifecycle of requests waiting for full payloads and chunks.
     """
 
     def test_waiting_since_recorded_on_input_wait(self):
@@ -627,4 +665,88 @@ def test_sender_address_on_the_engine_request_reaches_both_receive_paths():
 
     # Ensure that the payload send info is accessible on both pending input registrations and a wrapped load entry
     assert [handle.payload_sender_info for handle in coordinator.pending_input_registrations] == [sender]
-    assert _LoadEntry(request).source_metadata == {"source_host": "10.0.0.2", "source_port": 50071}
+
+
+def test_chunk_timeout_measures_each_stall_and_releases_the_window(monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: now)
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True, active_stream_window=1)
+    first = _make_request("first", status=RequestStatus.WAITING)
+    next_request = _make_request("next", status=RequestStatus.WAITING)
+    waiting = MockQueue([first, next_request])
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    now = 5.0
+    coord.process_pending_chunks(waiting, [], {"first"}, set())
+    coord.postprocess_scheduler_output(
+        SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="first")], scheduled_cached_reqs=None)
+    )
+    coord.restore_queues(waiting)
+    coord.process_pending_chunks(waiting, [], set(), set())
+    now = 9.0
+    assert not coord.collect_timed_out_request_ids(5.0)
+    now = 11.0
+    assert coord.collect_timed_out_request_ids(5.0) == {"first"}
+    assert "first" not in coord._active_streams
+    coord.restore_queues(waiting)
+    coord.process_pending_chunks(waiting, [], set(), set())
+    assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["next"]
+    assert coord._active_streams == {"next"}
+
+
+def test_active_window_honors_default_max_seqs_and_nonpositive_bounds():
+    default_cap = OmniSchedulingCoordinator(stage_id=1, async_chunk=True, active_stream_window=2)
+    bounded = OmniSchedulingCoordinator(scheduler_max_num_seqs=3, stage_id=1, async_chunk=True, active_stream_window=5)
+    negative = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=3, stage_id=1, async_chunk=True, active_stream_window=-1
+    )
+
+    assert default_cap._active_window == 2
+    assert bounded._active_window == 3
+    assert negative._active_window == 0
+
+
+def test_active_window_preserves_running_requests_when_max_num_seqs_is_zero():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=0, stage_id=1, async_chunk=True, active_stream_window=2)
+    running_req = _make_request("r-run", status=RequestStatus.RUNNING)
+    waiting_req = _make_request("r-wait", status=RequestStatus.WAITING)
+    held_req = _make_request("r-held", status=RequestStatus.WAITING)
+    waiting = MockQueue([waiting_req, held_req])
+    running = [running_req]
+
+    coord.process_pending_chunks(waiting, running, {"r-run", "r-wait"}, set())
+
+    assert running == [running_req]
+    assert running_req.status == RequestStatus.RUNNING
+    assert list(waiting) == [waiting_req]
+    assert coord.is_held_by_active_window("r-run") is False
+    assert coord.is_held_by_active_window("r-wait") is False
+    assert coord.is_held_by_active_window("r-held") is True
+
+
+def test_is_held_by_active_window_requires_full_window(monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: now)
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=2)
+    first = _make_request("first", status=RequestStatus.WAITING)
+    waiting = MockQueue([first])
+
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    assert coord._active_streams == {"first"}
+    # Window still has capacity (1/2), so an unregistered arrival is not held.
+    assert coord.is_held_by_active_window("second") is False
+
+    second = _make_request("second", status=RequestStatus.WAITING)
+    third = _make_request("third", status=RequestStatus.WAITING)
+    waiting.add_request(second)
+    waiting.add_request(third)
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    assert coord._active_streams == {"first", "second"}
+    assert coord.is_held_by_active_window("third") is True
+
+    # Releasing a slot via timeout immediately unholds waiting requests.
+    now = 10.0
+    assert coord.collect_timed_out_request_ids(5.0) == {"first", "second"}
+    assert coord.is_held_by_active_window("third") is False

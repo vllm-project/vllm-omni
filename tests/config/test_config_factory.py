@@ -2157,6 +2157,104 @@ stages:
         assert resolved[1]["model"] == str(model_root / "FL2VA")
         assert all("model_path_resolver" not in engine_args for engine_args in resolved)
 
+    @pytest.mark.parametrize(
+        ("overrides", "encoder_components", "decoder_components"),
+        [
+            ({}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_1_enable_distributed_layerwise_offload": False}, [], []),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_layerwise_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_submodule_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
+            ({"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_cpu_offload": True}, [], []),
+            ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_layerwise_offload": False}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_submodule_offload": False}, ["vae", "text_encoder"], []),
+            (
+                {"stage_2_diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
+                ["vae", "text_encoder"],
+                [],
+            ),
+            (
+                {
+                    "stage_1_enable_distributed_layerwise_offload": False,
+                    "stage_1_diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]},
+                },
+                [],
+                [],
+            ),
+            ({"stage_2_enable_distributed_layerwise_offload": False}, ["vae", "text_encoder"], []),
+            (
+                {
+                    "stage_1_enable_distributed_layerwise_offload": False,
+                    "stage_1_diffusion_offload_config": {"mode": "layer", "components": ["dit"]},
+                },
+                [],
+                [],
+            ),
+            (
+                {"stage_2_enable_cpu_offload": False},
+                ["vae", "text_encoder"],
+                [],
+            ),
+        ],
+    )
+    def test_h3_split_component_residency(self, overrides, encoder_components, decoder_components):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(deploy), cli_overrides=overrides)
+        encoder, dit, decoder = config.stage_configs
+        legacy, _ = StageConfigFactory._create_legacy_from_registry(pipeline, overrides, deploy_config_path=str(deploy))
+        legacy_encoder, _, legacy_decoder = [stage.to_omegaconf().engine_args for stage in legacy]
+        assert legacy_encoder.get("additional_config", {}) == (encoder.runtime_config.additional_config or {})
+        assert legacy_decoder.get("additional_config", {}) == decoder.diffusion_config.additional_config
+        assert (encoder.runtime_config.additional_config or {}).get("_h3_staged_components", []) == encoder_components
+        assert decoder.diffusion_config.additional_config.get("_h3_staged_components", []) == decoder_components
+        assert "_h3_staged_components" not in dit.diffusion_config.additional_config
+        if encoder_components:
+            assert encoder.runtime_config.additional_config["_h3_pin_cpu_memory"] is overrides.get(
+                "stage_1_pin_cpu_memory", True
+            )
+        if "stage_2_diffusion_offload_config" in overrides:
+            assert decoder.diffusion_config.diffusion_offload_config == overrides["stage_2_diffusion_offload_config"]
+            assert "_h3_staged_components" not in decoder.diffusion_config.additional_config
+        if "stage_2_enable_layerwise_offload" in overrides:
+            assert decoder.diffusion_config.enable_layerwise_offload is overrides["stage_2_enable_layerwise_offload"]
+        assert decoder.diffusion_config.pin_cpu_memory is overrides.get("stage_2_pin_cpu_memory", True)
+        for field in ("enable_distributed_layerwise_offload", "enable_layerwise_offload", "enable_submodule_offload"):
+            if f"stage_1_{field}" in overrides:
+                assert getattr(dit.diffusion_config, field) is overrides[f"stage_1_{field}"]
+        if "stage_1_diffusion_offload_config" in overrides:
+            assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
+        assert not decoder.diffusion_config.enable_distributed_layerwise_offload
+
+    def test_h3_split_component_residency_rejects_unknown_public_vae_selector(self):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+        with pytest.raises(ValueError, match="Unknown diffusion offload component"):
+            VllmOmniConfig.from_pipeline_config(
+                OMNI_PIPELINES["minimax_h3_disaggregated_decode"],
+                deploy_config_path=str(deploy),
+                cli_overrides={"stage_2_diffusion_offload_config": {"mode": "module", "components": ["vae"]}},
+            )
+
+    def test_h3_two_stage_config_preserves_encoder_placement(self):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated.yaml")
+        config = VllmOmniConfig.from_pipeline_config(
+            OMNI_PIPELINES["minimax_h3_disaggregated"],
+            deploy_config_path=str(deploy),
+            cli_overrides={"stage_1_enable_layerwise_offload": True},
+        )
+        encoder, _ = config.stage_configs
+        assert "_h3_staged_components" not in (encoder.runtime_config.additional_config or {})
+
     def test_minimax_h3_text_encoder_tp_reaches_only_stage_zero(self):
         pipeline = OMNI_PIPELINES["minimax_h3_disaggregated"]
         stages, _ = StageConfigFactory._create_legacy_from_registry(
@@ -4173,23 +4271,38 @@ class TestPlatformOverrides:
             _apply_platform_overrides(deploy, platform="cuda")
 
     @pytest.mark.parametrize("native", [False, True])
-    def test_mrv2_undeclared_transport_warns(self, monkeypatch, native):
-        from unittest.mock import Mock
+    @pytest.mark.parametrize("async_chunk", [False, True])
+    def test_async_chunk_always_uses_runner_transport(self, native, async_chunk):
+        from vllm_omni.config.stage_config import resolve_stage_runner_args
 
-        warning = Mock()
-        monkeypatch.setattr("vllm_omni.config.stage_config.logger.warning", warning)
-        pipeline = PipelineConfig(
-            model_type="custom_pipeline",
-            stages=[
-                StagePipelineConfig(
-                    stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
-                )
-            ],
+        stage = StagePipelineConfig(
+            stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
         )
-        merge_pipeline_deploy(pipeline, DeployConfig())
-        assert warning.call_count == int(not native)
-        if warning.called:
-            assert "legacy transport path" in warning.call_args.args[0]
+        args = resolve_stage_runner_args(DeployConfig(async_chunk=async_chunk), stage)
+        assert args["supports_native_mrv2_data_plane"] is (async_chunk or native)
+
+    @pytest.mark.parametrize("model_type", ["miso_tts", "qwen3_omni_moe_resumable"])
+    def test_streaming_pipeline_uses_runner_transport_on_all_stages(self, model_type):
+        pipeline = resolve_pipeline_config(model_type)
+        deploy = DeployConfig(async_chunk=True)
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+        config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+        assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
+
+    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
+        miso = resolve_pipeline_config("miso_tts")
+        non_streaming = DeployConfig(async_chunk=False)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            merge_pipeline_deploy(miso, non_streaming)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            VllmOmniConfig.from_pipeline_config(miso, user_deploy_config=non_streaming)
+
+        # Single-stage pipelines without downstream consumers remain valid without native data plane.
+        thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
+        stages = merge_pipeline_deploy(thinker_only, non_streaming)
+        assert len(stages) == 1
+        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is False
 
     @pytest.mark.parametrize(
         "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
