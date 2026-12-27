@@ -114,8 +114,9 @@ pytest tests/e2e/online_serving/test_zonos3_mini.py -m "slow and L4 and tts" --r
 
 ### Observation on a Tesla T4 (not a qualified profile)
 
-This is a measured observation, not a provided profile. On a Colab Tesla T4
-(compute capability 7.5):
+This is a measured observation, not a provided profile. It was made with vLLM
+0.35.0, before the versions listed above. On a Colab Tesla T4 (compute
+capability 7.5):
 
 - `dtype: bfloat16` is rejected at startup with "Bfloat16 is only supported on
   GPUs with compute capability of at least 8.0".
