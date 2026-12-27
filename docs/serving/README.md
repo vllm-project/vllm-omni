@@ -242,7 +242,6 @@ and closes the connection with code `1008`.
   return an OpenAI-style error or a WebSocket `error` event.
 - Use JSON for Chat, Speech, Audio Generation, and Image Generation. Use
   `multipart/form-data` when uploading images, videos, or other files.
-- Generation can take minutes for large diffusion models. Use asynchronous
-  image or video jobs to avoid keeping the client connection open.
+- Generation can take minutes for large diffusion models. Use asynchronous image or video jobs to avoid keeping the client connection open.
 - Model-specific parameters are vLLM-Omni extensions. Check the endpoint
   reference before assuming an OpenAI SDK exposes them directly.
