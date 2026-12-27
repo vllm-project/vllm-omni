@@ -871,6 +871,52 @@ def test_cleanup_prefix_waits_for_completion_ack_of_claimed_payload(producer, co
     assert not producer._agent.registered
 
 
+@pytest.mark.usefixtures("reliable_claim_queries")
+def test_cleanup_prefix_rechecks_claim_acquisition_after_snapshot(producer, monkeypatch):
+    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import (
+        _GET_META_MSG,
+        _META_NOT_FOUND,
+        _XFER_DONE_MSG,
+    )
+
+    request_id = "req-claim-race"
+    release_key = f"{request_id}_0_0"
+    race_key = f"{request_id}_0_1"
+    for key in (release_key, race_key):
+        assert producer.put("0", "1", key, torch.ones(2))[0]
+    registered_before = len(producer._agent.registered)
+    original_take_pending = producer._take_pending
+    interleaved = []
+
+    def take_pending_with_claim(key, expected=None):
+        if key == race_key and not interleaved:
+            interleaved.append(key)
+            reply = producer._handle_handshake_message(
+                _GET_META_MSG + msgspec.msgpack.encode({"key": race_key, "claim_id": "late-claim"})
+            )
+            assert reply != _META_NOT_FOUND
+        return original_take_pending(key, expected=expected)
+
+    monkeypatch.setattr(producer, "_take_pending", take_pending_with_claim)
+
+    assert producer.cleanup_prefix(f"{request_id}_0_") == 1
+    assert interleaved == [race_key]
+    assert release_key not in producer._pending
+    assert release_key not in producer._published
+    assert race_key in producer._pending
+    assert race_key in producer._published
+    assert producer._pending[race_key].claims == {"late-claim"}
+    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 1
+
+    generation = producer._pending[race_key].generation
+    producer._handle_handshake_message(
+        _XFER_DONE_MSG + msgspec.msgpack.encode({"key": race_key, "generation": generation, "claim_id": "late-claim"})
+    )
+    assert race_key not in producer._pending
+    assert race_key not in producer._published
+    assert len(producer._agent.registered) == len(producer._registered_descs) == registered_before - 2
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_ephemeral_ownership_endpoint_supports_metadata_discovery(nixl_connector_cls, direct):
     connector = nixl_connector_cls({"host": "127.0.0.1", "zmq_port": 0})
