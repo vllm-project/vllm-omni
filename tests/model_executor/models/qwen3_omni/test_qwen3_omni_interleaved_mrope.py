@@ -52,6 +52,8 @@ def test_interleaved_positions_match_prompt_order_for_fractional_intervals(
             "grid_h": h,
             "grid_w": w,
             "t_factor": second_per_grid * POSITION_ID_PER_SECONDS,
+            "second_per_grid_ts": second_per_grid,
+            "position_id_per_seconds": POSITION_ID_PER_SECONDS,
             "placeholder_len": len(tokens),
         },
     )
@@ -130,3 +132,45 @@ def test_interleaved_positions_fractional_boundary_places_audio_before_video() -
     np.testing.assert_array_equal(positions[:, 17], np.array([16, 16, 16]))
     np.testing.assert_array_equal(positions[:, 18], np.array([16, 0, 0]))
     np.testing.assert_array_equal(positions[:, 19], np.array([17, 17, 17]))
+
+
+def test_interleaved_positions_integer_boundary_float_associativity() -> None:
+    """Frame 7 at second_per_grid=2/13, rate=13 gives (7*(2/13))*13 = 14.000000000000002.
+
+    The processor and position builder must share the same multiplication order so
+    audio token 14 precedes video frame 7 on both paths instead of disagreeing with
+    7 * ((2 / 13) * 13) == 14.0.
+    """
+    config = _make_config()
+    t, h, w = 8, 1, 1
+    second_per_grid = 2.0 / 13.0
+    audio_len = 18
+
+    tokens = Processor.get_updates_use_audio_in_video(None, config, audio_len, [t, h * 2, w * 2], second_per_grid)
+    positions, total_tokens = Thinker._compute_interleaved_positions(
+        None,
+        0,
+        {
+            "grid_t": t,
+            "grid_h": h,
+            "grid_w": w,
+            "t_factor": second_per_grid * POSITION_ID_PER_SECONDS,
+            "second_per_grid_ts": second_per_grid,
+            "position_id_per_seconds": POSITION_ID_PER_SECONDS,
+            "placeholder_len": len(tokens),
+        },
+    )
+
+    inner_tokens = np.array(tokens[1:-1])
+    assert total_tokens == len(inner_tokens)
+    t_idx, h_idx, w_idx = np.indices((t, h, w)).reshape(3, -1)
+    expected = np.empty((3, len(inner_tokens)), dtype=np.int64)
+    expected[:, inner_tokens == VIDEO_TOKEN_ID] = np.stack(
+        [(t_idx * second_per_grid * POSITION_ID_PER_SECONDS).astype(np.int64), h_idx, w_idx]
+    )
+    expected[:, inner_tokens == AUDIO_TOKEN_ID] = np.arange(audio_len, dtype=np.int64)
+
+    # Confirm audio token 14 lands immediately before video frame 7.
+    assert inner_tokens[21] == AUDIO_TOKEN_ID
+    assert inner_tokens[22] == VIDEO_TOKEN_ID
+    np.testing.assert_array_equal(positions, expected)
