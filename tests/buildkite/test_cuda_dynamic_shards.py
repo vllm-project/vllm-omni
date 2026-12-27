@@ -117,30 +117,33 @@ def test_ready_engine_sweeps_run_shared_cases_only_on_l4() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "card_counts"),
+    ("path", "expected"),
     [
-        ("cosmos3/test_cosmos3_strategy_parallel_compile.py", (2, 4)),
-        ("minimax_h3/test_adaln_cache_device.py", (1, 2)),
+        ("models/cosmos3/test_cosmos3_strategy_parallel_compile.py", [(2, "l4_2"), (4, "l4_4")]),
+        ("models/minimax_h3/test_adaln_cache_device.py", [(1, "l4_1"), (2, "l4_2")]),
+        ("models/sana_wm/test_reverse_delta_scan.py", [(1, "l4_1")]),
+        ("attention/test_flashinfer_sparse_adapter.py", [(1, "h100_1"), (1, "l4_1")]),
+        ("attention/test_vsa2_cuda.py", [(1, "l4_1")]),
     ],
 )
-def test_ready_parallel_model_cases_run_once_on_matching_l4s(path: str, card_counts: tuple[int, ...]) -> None:
-    target = Path("tests/diffusion/models") / path
+def test_ready_diffusion_cases_run_once_on_matching_gpus(path: str, expected: list[tuple[int, str]]) -> None:
+    target = Path("tests/diffusion") / path
     assert target.is_file()
     ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
     filtered = filter_pipeline_by_source_dependencies(ready, [target.as_posix()], pipeline_path=READY)
     matches = []
     for step in _leaves(filtered["steps"]):
         for command in step["commands"]:
-            if "tests/diffusion/models/" not in command:
+            if "pytest " not in command or "tests/diffusion/" not in command:
                 continue
             argv = shlex.split(command)
             if not any(arg.startswith("tests/") and target.is_relative_to(arg) for arg in argv):
                 continue
             selector = argv[argv.index("-m") + 1]
-            for count in card_counts:
+            for count in (1, 2, 4):
                 if _file_matches_marker(target, f"({selector}) and cards_{count}"):
                     matches.append((count, step["mirror_hardwares"]))
-    assert sorted(matches) == [(count, f"l4_{count}") for count in card_counts]
+    assert sorted(matches) == expected
 
 
 def test_source_filter_does_not_plan_cuda_shards() -> None:
