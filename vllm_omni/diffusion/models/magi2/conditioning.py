@@ -20,6 +20,9 @@ import torch.nn as nn
 from tokenizers import Regex, pre_tokenizers
 from transformers import AutoTokenizer
 
+from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
 
 def _strip_empty(obj: Any) -> Any:
     if isinstance(obj, dict):
@@ -243,13 +246,20 @@ class Magi2Qwen35TextEncoder(nn.Module):
         original = self.tokenizer.backend_tokenizer.pre_tokenizer
         self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk_split, original])
 
-        from transformers import Qwen3_5TextModel
+        self._execution_device = None
+        if using_unified_weights():
+            from .unified_build import build_text_model
 
-        self.text_model = Qwen3_5TextModel.from_pretrained(
-            model_path,
-            torch_dtype=dtype,
-            local_files_only=local_files_only,
-        )
+            self._execution_device = get_local_device()
+            self.text_model = build_text_model(model_path, dtype, local_files_only=local_files_only)
+        else:
+            from transformers import Qwen3_5TextModel
+
+            self.text_model = Qwen3_5TextModel.from_pretrained(
+                model_path,
+                torch_dtype=dtype,
+                local_files_only=local_files_only,
+            )
         self.text_model.eval().requires_grad_(False)
 
     def _tokenize(self, prompt: str, *, offsets: bool = False):
@@ -299,7 +309,7 @@ class Magi2Qwen35TextEncoder(nn.Module):
     @torch.inference_mode()
     def encode(self, prompt: str) -> torch.Tensor:
         inputs = self._tokenize(prompt)
-        device = next(self.text_model.parameters()).device
+        device = self._execution_device or next(self.text_model.parameters()).device
         inputs = inputs.to(device)
         outputs = self.text_model(
             input_ids=inputs["input_ids"],

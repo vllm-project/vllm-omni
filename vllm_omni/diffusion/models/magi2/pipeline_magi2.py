@@ -55,6 +55,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
@@ -342,12 +343,17 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         raise ValueError(f"MAGI-2 tensor_parallel_size={tp_size} does not divide: " + ", ".join(invalid_tp_dimensions))
 
     configured_world_size = dp_size * cfg_size * tp_size * sp_size
-    resolved_offload = resolve_offload(od_config)
-    strategy = resolved_offload.strategy
+    unified = using_unified_weights()
+    resolved_offload = None if unified else resolve_offload(od_config)
+    strategy = OffloadStrategy.NONE if resolved_offload is None else resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
     distributed_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
     magi_settings = resolve_magi2_compiler_settings(od_config)
     magi_cpu_offload = magi_settings.cpu_offload
+    if unified and od_config.offload_enabled:
+        raise ValueError("MAGI-2 unified loading requires resident weights")
+    if unified and magi_cpu_offload:
+        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot own unified weights")
     magi_whole_block = is_magi2_whole_block_enabled(magi_settings, od_config)
     raw_cache_backend = str(getattr(od_config, "cache_backend", "none") or "none").strip().lower()
     if (magi_cpu_offload or magi_whole_block) and raw_cache_backend != "none":
@@ -389,6 +395,8 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             f"world_size={dist.get_world_size()}, DP={dp_size}, CFG={cfg_size}, TP={tp_size}, SP={sp_size}."
         )
 
+    if vae_pp_size > 1 and dp_size > 1:
+        raise ValueError("MAGI-2 VAE patch parallelism requires data_parallel_size=1 across the decode group")
     if vae_pp_size not in (1, configured_world_size):
         raise ValueError(
             "MAGI-2 VAE patch parallelism currently uses the complete DiT group; "
@@ -402,8 +410,8 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
     if dp_size > 1 and not distributed_offload:
         raise ValueError("MAGI-2 data parallelism currently requires distributed layerwise offload")
     if dp_size > 1 and tp_size > 1:
-        raise ValueError("MAGI-2 DLO data-parallel replicas currently require tensor_parallel_size=1")
-    if distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT):
+        raise ValueError("MAGI-2 data-parallel replicas currently require tensor_parallel_size=1")
+    if distributed_offload and resolved_offload is not None and resolved_offload.uses_allgather(DIT_COMPONENT):
         if dp_size <= 1:
             raise ValueError(
                 "MAGI-2 DLO AllGather requires data_parallel_size > 1. SP ranks "
@@ -531,17 +539,23 @@ class _Magi2StagedComponent(nn.Module):
     ) -> None:
         super().__init__()
         self.module = module
-        self._stager = PinnedModuleStager(
-            module,
-            torch.device(device),
-            pin_memory=pin_memory,
+        self._stager = (
+            None
+            if using_unified_weights()
+            else PinnedModuleStager(
+                module,
+                torch.device(device),
+                pin_memory=pin_memory,
+            )
         )
 
     def load_to_device(self) -> None:
-        self._stager.load()
+        if self._stager is not None:
+            self._stager.load()
 
     def offload_to_cpu(self) -> None:
-        self._stager.offload()
+        if self._stager is not None:
+            self._stager.offload()
 
     def to(self, *_args: object, **_kwargs: object) -> _Magi2StagedComponent:
         """Keep lifecycle-managed auxiliaries on the host between stages.
@@ -575,8 +589,10 @@ class Magi2Pipeline(
 
     support_image_input: ClassVar[bool] = True
     support_audio_output: ClassVar[bool] = True
+    handles_vae_patch_parallel: ClassVar[bool] = True
     audio_sample_rate: ClassVar[int] = MAGI2_AUDIO_SAMPLE_RATE
     dummy_run_num_frames: ClassVar[int] = 0
+    _unified_weights: bool = False
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = [
@@ -646,8 +662,9 @@ class Magi2Pipeline(
         # Qwen3.5 encoder TP: every rank of the TP group holds a shard and encodes in lockstep, so
         # the output rank no longer has to stage its DiT shard out to make room for the encoder.
         self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
-        self._offload_aux_after_use = True
-        self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
+        self._unified_weights = using_unified_weights()
+        self._offload_aux_after_use = not self._unified_weights
+        self._transformer_is_layerwise_offloaded = not self._unified_weights and offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
         self._magi_compiler_settings = resolve_magi2_compiler_settings(od_config)
         self._transformer_is_magi_offloaded = self._magi_compiler_settings.cpu_offload
@@ -658,19 +675,17 @@ class Magi2Pipeline(
         from .modeling_magi2 import Magi2PreviewTransformer
 
         MAGI2_PREVIEW_CONFIG.validate()
-        resolved_offload = resolve_offload(od_config)
+        resolved_offload = None if self._unified_weights else resolve_offload(od_config)
         mmap_dlo = (
-            resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            resolved_offload is not None
+            and resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
         model_config = MAGI2_PREVIEW_CONFIG
         if current_omni_platform.is_npu():
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
             model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
-        if mmap_dlo:
-            # AllGather DLO binds checkpoint tensors as mmap views and copies
-            # only this rank's orthogonal DP shard.  Constructing the 212-GiB
-            # Preview transformer on CPU first would defeat that memory model.
+        if mmap_dlo or self._unified_weights:
             with torch.device("meta"):
                 self.transformer = Magi2PreviewTransformer(model_config)
             # The mmap path is inference-only. Removing autograd ownership here
@@ -767,6 +782,10 @@ class Magi2Pipeline(
                 fall_back_to_pt=False,
             )
         ]
+        if self._unified_weights:
+            from .unified_build import declare_magi2_components
+
+            declare_magi2_components(self)
         self.setup_diffusion_pipeline_profiler(
             profiler_targets=[
                 "_encode_prompts",
@@ -855,6 +874,9 @@ class Magi2Pipeline(
         Captured collectives must be recaptured on every rank after staging.
         """
 
+        if self._unified_weights:
+            yield
+            return
         stages_output_shard = (
             not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)

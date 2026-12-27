@@ -44,6 +44,7 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
             )
+        gate, up = self._gate_up_views()
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         if x_heads.device.type == "musa":
             return triton_mh_moe_forward(
@@ -51,9 +52,9 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 gather_ids,
                 sorted_probs,
                 offsets,
-                self.W_gate,
-                self.W_up,
+                gate,
+                up,
                 self.W_down,
                 deterministic=os.environ.get("MAGI2_DETERMINISTIC", "0") == "1",
             )
-        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
+        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, gate, up, self.W_down)

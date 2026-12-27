@@ -12,6 +12,7 @@ import os
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.platforms import current_omni_platform
 
 from ...parallel import Magi2ParallelGroup
@@ -442,6 +443,22 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         # ``_apply`` performs, so a device move can rebuild the bank.
         self._owned_w13: torch.Tensor | None = None
         self._owns_fused_layout = False
+        if using_unified_weights():
+            self.register_unified_w13()
+
+    def register_unified_w13(self) -> None:
+        if not self.W_gate.is_meta or not self.W_up.is_meta:
+            raise ValueError("W13 registration requires structure-only construction")
+        self.W13 = torch.nn.Parameter(
+            self.W_gate.new_empty((self.local_flatten_num_experts, 2 * self.d_expert, self.d_head)),
+            requires_grad=False,
+        )
+        del self.W_gate, self.W_up
+
+    def _gate_up_views(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if hasattr(self, "W13"):
+            return self.W13[:, 0::2].transpose(1, 2), self.W13[:, 1::2].transpose(1, 2)
+        return self.W_gate, self.W_up
 
     def _apply(self, fn, recurse: bool = True):
         # Do not migrate an extra full-size derived weight bank on .to().
@@ -525,6 +542,8 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     def _get_owned_w13(self) -> torch.Tensor | None:
         """Return the owned W13 bank, or ``None`` once it stops matching."""
 
+        if hasattr(self, "W13"):
+            return self.W13
         packed = self._owned_w13
         if packed is None:
             return None
@@ -552,7 +571,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         A no-op on host and meta weights, where the fused path never runs.
         """
 
-        if not _can_own_fused_w13(self.W_gate):
+        if hasattr(self, "W13") or not _can_own_fused_w13(self.W_gate):
             return
         self._rebind_w13_to_owned_bank()
         self._owns_fused_layout = True
@@ -600,6 +619,7 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
             )
+        gate, up = self._gate_up_views()
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         if x_heads.device.type == "cuda":
             return triton_mh_moe_forward(
@@ -607,12 +627,12 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 gather_ids,
                 sorted_probs,
                 offsets,
-                self.W_gate,
-                self.W_up,
+                gate,
+                up,
                 self.W_down,
                 deterministic=os.environ.get("MAGI2_DETERMINISTIC", "0") == "1",
             )
-        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
+        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, gate, up, self.W_down)
 
 
 __all__ = [

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Lance transformer pieces.
 
 The Lance LLM is BAGEL's Qwen2-MoT transformer verbatim — the released
@@ -149,8 +149,9 @@ class LancePositionEmbedding3D(nn.Module):
         self.max_num_patch_per_side = max_num_patch_per_side
         self.hidden_size = hidden_size
         n = max_num_frames * max_num_patch_per_side * max_num_patch_per_side
-        self.pos_embed = nn.Parameter(torch.zeros(n, hidden_size), requires_grad=False)
-        self._init_weights()
+        self.pos_embed = nn.Parameter(torch.empty(n, hidden_size), requires_grad=False)
+        if not self.pos_embed.is_meta:
+            self._init_weights()
 
     def _init_weights(self) -> None:
         pe = get_3d_sincos_pos_embed(
