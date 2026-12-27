@@ -40,6 +40,7 @@ def _make_real_cleanup_plane(connector=None, *, stage_id: int = 0) -> OmniRunner
         _pending_save_counts=defaultdict(int),
         _deferred_send_cleanup=set(),
         _request_ids_mapping={},
+        _omni_connector_initialized=True,
         _put_req_chunk=defaultdict(int),
         _get_req_chunk=defaultdict(int),
         _send_side_request_payload={},
@@ -161,3 +162,35 @@ def test_atomic_shm_siblings_do_not_collide_on_chunk_zero() -> None:
     finally:
         connector.cleanup_prefix(f"{ext_id}_0_")
         connector.close()
+
+
+def test_direct_cleanup_excludes_self_in_native_requests() -> None:
+    ext_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+    plane = _make_real_cleanup_plane()
+    plane.register_request(_make_req("bad", ext_id))
+    plane._request_ids_mapping["bad"] = ext_id
+    plane._put_req_chunk[ext_id] = 2
+    plane._send_side_request_payload[ext_id] = {"stale": True}
+
+    # No sibling shares ext_id, so cleanup must still drop it even while "bad"
+    # remains in _native_requests.
+    plane.cleanup_finished_request("bad")
+    assert ext_id not in plane._put_req_chunk
+    assert ext_id not in plane._send_side_request_payload
+
+    # With another live sibling registered, cleanup must preserve ext_id.
+    plane.register_request(_make_req("good", ext_id))
+    plane._request_ids_mapping["bad"] = ext_id
+    plane._put_req_chunk[ext_id] = 3
+    plane.cleanup_finished_request("bad")
+    assert plane._put_req_chunk[ext_id] == 3
+
+
+def test_direct_cleanup_handles_plane_without_native_requests() -> None:
+    plane = _make_real_cleanup_plane()
+    del plane._native_requests
+    plane._request_ids_mapping["r1"] = "ext-1"
+    plane._put_req_chunk["ext-1"] = 1
+
+    plane.cleanup_finished_request("r1")
+    assert "ext-1" not in plane._put_req_chunk

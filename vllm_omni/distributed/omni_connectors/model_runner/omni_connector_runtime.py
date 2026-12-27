@@ -9,7 +9,7 @@ import inspect
 import os
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -399,9 +399,23 @@ class _OmniConnectorRuntimeMixin:
             if isinstance(state, dict):
                 state.pop(key, None)
 
-    def _has_active_external_req_id(self, ext_id: str) -> bool:
+    def _has_active_external_req_id(self, ext_id: str, *, exclude_req_id: str | None = None) -> bool:
         """Return True when another live internal request still maps to *ext_id*."""
-        return ext_id in self._request_ids_mapping.values()
+        return any(
+            req_id != exclude_req_id and mapped_ext == ext_id
+            for req_id, mapped_ext in self._request_ids_mapping.items()
+        )
+
+    def _release_send_state_keys(self, keys: Sequence[str]) -> None:
+        """Clear or defer send-side state for *keys* under ``self._lock``."""
+        with self._lock:
+            keys_pending = [k for k in keys if self._pending_save_counts.get(k, 0)]
+            for k in keys_pending:
+                self._deferred_send_cleanup.add(k)
+            for k in keys:
+                if k in keys_pending:
+                    continue
+                _OmniConnectorRuntimeMixin._clear_send_state_key(self, k)
 
     def cleanup_finished_request(self, req_id: str) -> None:
         """Clean up per-request state after a request is fully finished.
@@ -438,17 +452,14 @@ class _OmniConnectorRuntimeMixin:
         self._drop_full_payload_token_end(req_id)
         ext_id = self._request_ids_mapping.pop(req_id, None)
         keys_to_clean: list[str] = [req_id]
-        if ext_id is not None and ext_id != req_id and not self._has_active_external_req_id(ext_id):
+        if (
+            ext_id is not None
+            and ext_id != req_id
+            and not self._has_active_external_req_id(ext_id, exclude_req_id=req_id)
+        ):
             keys_to_clean.append(ext_id)
 
-        with self._lock:
-            keys_pending = [k for k in keys_to_clean if self._pending_save_counts.get(k, 0)]
-            for k in keys_pending:
-                self._deferred_send_cleanup.add(k)
-            for k in keys_to_clean:
-                if k in keys_pending:
-                    continue
-                _OmniConnectorRuntimeMixin._clear_send_state_key(self, k)
+        self._release_send_state_keys(keys_to_clean)
         self._cleanup_recv_delivery_state(req_id)
 
     def _cleanup_recv_delivery_state(self, req_id: str) -> None:
