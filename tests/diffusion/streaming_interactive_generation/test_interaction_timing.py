@@ -184,7 +184,9 @@ def test_overflow_preserves_the_fresh_press_for_following_window(state):
 @pytest.mark.parametrize("resume_at", [11, 20])
 def test_overflowed_fresh_press_keeps_its_duration_when_release_follows_deadline(state, resume_at):
     handler = SE3DeltaCameraHandler()
-    state.interaction_boundary = InteractionBoundaryContext(boundary_at=resume_at, window_opened_at=10, window_end_at=11)
+    state.interaction_boundary = InteractionBoundaryContext(
+        boundary_at=resume_at, window_opened_at=10, window_end_at=11
+    )
     enqueue(handler, state, "backlog-press", 2)
     enqueue(handler, state, "backlog-release", 3.2, z=0)
     enqueue(handler, state, "fresh-press", 10.9)
