@@ -113,23 +113,30 @@ def window_metrics(world: World, start: float, duration: float, drain: float) ->
     sends = {}
     receipts = {}
     audio = 0
-    started = False
+    before_hit = {}
+    pending_ages = None
     stale = 0
     for row in world.trace:
         at = row["at_s"]
-        if not started:
-            started = row["kind"] == "click" and row["outcome"] == HIT
+        if row["kind"] == "server_event":
+            event = row["event"]
+            if event["type"] == "input_audio_buffer.unit_done" and event.get("modality") == "vision":
+                receipts.setdefault(event.get("request_event_id"), at)
+        if pending_ages is None:
+            if row["kind"] == "frame_sent":
+                before_hit[row["frame_id"]] = row["send_started_s"]
+            elif row["kind"] == "click" and row["outcome"] == HIT:
+                pending_ages = [(start - before_hit[key]) * 1000 for key in before_hit.keys() - receipts.keys()]
+                receipts.clear()
             continue
         if row["kind"] == "click" and start <= at < end and row["outcome"] == STALE_POSITION:
             stale += 1
         if row["kind"] == "frame_sent" and start <= row["send_started_s"] <= at < end:
             sends[row["frame_id"]] = row["send_started_s"]
-        if row["kind"] == "server_event":
-            event = row["event"]
-            if event["type"] == "input_audio_buffer.unit_done" and event.get("modality") == "vision":
-                receipts.setdefault(event.get("request_event_id"), at)
         if row["kind"] == "audio_sent" and start <= at < end:
             audio += 1
+    if pending_ages is None:
+        raise ValueError("silent window requires an initial hit")
     delays = []
     late = 0
     for key, sent in sends.items():
@@ -144,6 +151,8 @@ def window_metrics(world: World, start: float, duration: float, drain: float) ->
     ordered = _verified_silent_hits({"opportunities": targets, "trace": world.trace})
     return {
         "window_s": duration,
+        "pending_frames_at_first_hit": len(pending_ages),
+        "oldest_pending_frame_ms_at_first_hit": max(pending_ages, default=None),
         "audio_chunks": audio,
         "frames_sent": len(sends),
         "sends_per_s": len(sends) / duration,

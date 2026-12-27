@@ -1204,3 +1204,43 @@ def test_sweep_rejected_input_is_not_a_success(monkeypatch, tmp_path):
     assert result["window_start_s"] is not None
     assert result["summary"] is None
     assert "input_backpressure" in result["failure"] and "pending input exceeded" in result["failure"]
+
+
+@pytest.mark.parametrize("pending", [0, 1, 3])
+def test_first_hit_pending_frames_use_receipt_order(pending):
+    episode = sweep.SilentEpisode(3, 2, 10, 2)
+    world = World(episode)
+    episode.speak(ends_at=0)
+
+    def receipt(key, at, modality="vision"):
+        world.note(
+            "server_event",
+            at,
+            event={"type": "input_audio_buffer.unit_done", "modality": modality, "request_event_id": key},
+        )
+
+    world.note("frame_sent", 0.2, frame_id="ack", send_started_s=0.1, layout=0)
+    world.note("click", 0.22, outcome="empty", layout=0)
+    world.note("frame", 0.25, id="capture-only", layout=0)
+    receipt("raced", 0.3)
+    world.note("frame_sent", 0.32, frame_id="raced", send_started_s=0.29, layout=0)
+    for i in range(pending):
+        world.note("frame_sent", 0.5 + i * 0.2, frame_id=f"p{i}", send_started_s=0.48 + i * 0.2, layout=0)
+    receipt("p0", 0.98, "audio")
+    receipt("unknown", 0.99)
+    receipt("ack", 1)
+    receipt("ack", 1)
+    world.note("click", 1, outcome="hit", layout=0)
+    receipt("p0", 1)
+    receipt("p1", 1.1)
+    world.note("frame_sent", 1.2, frame_id="straddle", send_started_s=0.99, layout=1)
+    world.note("frame_sent", 2, frame_id="in-window", send_started_s=1.99, layout=1)
+    receipt("in-window", 2.1)
+    snapshot = sweep.window_metrics(world, 1, 10, 2)
+    assert snapshot["pending_frames_at_first_hit"] == pending
+    if pending:
+        assert snapshot["oldest_pending_frame_ms_at_first_hit"] == pytest.approx(520)
+    else:
+        assert snapshot["oldest_pending_frame_ms_at_first_hit"] is None
+    assert snapshot["frames_sent"] == snapshot["matched_receipts"] == 1
+    assert snapshot["unmatched"] == 0

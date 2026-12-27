@@ -200,6 +200,11 @@ retain their code and message. The first correct click moves the target and star
 The first click is excluded. Stalls count toward elapsed time. A first-click timeout or broken session
 produces a failure and a null summary in `sweep.json`. Retain these trials when comparing rates.
 
+- At the first correct click, `pending_frames_at_first_hit` counts completed standalone frame sends with
+  no matching VISION receipt observed yet. `oldest_pending_frame_ms_at_first_hit` measures from send start
+  to that click on the client clock, or is `null` for an empty set. Trace order breaks timestamp ties.
+  Late receipts leave this snapshot intact. It includes frames in transit or processing and cannot measure
+  server queue depth. No first hit means no window and a null summary.
 - `sends_per_s` counts standalone sends started and completed in the window.
 - Following [the #12740 sweep](https://github.com/vllm-project/vllm-omni/pull/12740#issuecomment-7961592302),
   match each frame's event ID to the first VISION `unit_done.request_event_id` on the client clock.
