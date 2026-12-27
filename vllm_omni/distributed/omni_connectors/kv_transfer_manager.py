@@ -496,6 +496,10 @@ class OmniKVTransferManager:
     def from_od_config(cls, config: Any) -> "OmniKVTransferManager":
         """Create from model or OmniDiffusion config."""
         omni_kv = getattr(config, "omni_kv_config", None)
+        if isinstance(omni_kv, dict) and omni_kv.get("stage_id") is None:
+            connector = omni_kv.get("connector_config")
+            if isinstance(connector, dict) and connector.get("type") == "SharedMemoryConnector":
+                omni_kv = {**omni_kv, "stage_id": getattr(config, "stage_id", None)}
         has_companion = getattr(config, "cfg_kv_collect_func", None) is not None
         async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=has_companion)
         return cls._create(omni_kv, async_prefetch=async_prefetch)
@@ -541,6 +545,8 @@ class OmniKVTransferManager:
             if cfg and (c_type := cfg.get("type")):
                 try:
                     c_extra = {k: v for k, v in cfg.items() if k != "type"}
+                    if c_type == "SharedMemoryConnector" and self.config.stage_id is not None:
+                        c_extra.setdefault("stage_id", self.config.stage_id)
                     if c_type in TRANSFER_ENGINE_CONNECTOR_NAMES:
                         base_port = expand_env_int(c_extra.get("zmq_port", 50051), "zmq_port")
                         c_extra["from_stage"] = (

@@ -780,15 +780,20 @@ def test_owned_sessions_release_worker_slots_across_reconnections(ending):
                     raise RuntimeError("inference failed after allocating state")
             yield SimpleNamespace(multimodal_output={"actions": np.zeros((1, 13), np.float32)})
 
+    class TimeoutAfterFirstRequest(openpi_connection.RobotRealtimeConnection):
+        def _unpack_request(self, data):
+            request = super()._unpack_request(data)
+            self._idle_timeout = 0.01
+            return request
+
     engine = StatefulEngine()
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine)
     app = FastAPI()
 
     @app.websocket("/policy")
     async def policy(websocket: WebSocket):
-        await openpi_connection.RobotRealtimeConnection(
-            websocket, serving, idle_timeout=0.01 if ending == "timeout" else None
-        ).handle_connection()
+        connection_cls = TimeoutAfterFirstRequest if ending == "timeout" else openpi_connection.RobotRealtimeConnection
+        await connection_cls(websocket, serving, idle_timeout=None).handle_connection()
 
     with TestClient(app) as client:
         for _ in range(6):
@@ -803,8 +808,9 @@ def test_owned_sessions_release_worker_slots_across_reconnections(ending):
                 elif ending == "timeout":
                     from starlette.websockets import WebSocketDisconnect
 
-                    with pytest.raises(WebSocketDisconnect):
+                    with pytest.raises(WebSocketDisconnect) as closed:
                         ws.receive_bytes()
+                    assert closed.value.code == 1000
             assert not engine.live
     assert len(set(engine.closed)) == 6
 
