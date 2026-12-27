@@ -19,7 +19,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def _devices() -> list:
     devices = [pytest.param("cpu", marks=pytest.mark.cpu, id="cpu")]
     if torch.cuda.is_available():
-        devices.append(pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="cuda"))
+        devices.append(
+            pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1), id="cuda")
+        )
     return devices
 
 

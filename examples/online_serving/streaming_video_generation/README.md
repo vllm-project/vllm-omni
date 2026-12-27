@@ -233,7 +233,10 @@ python streaming_video_client.py \
 ### LingBot-World 2.0
 
 `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` is image-conditioned and runs on the
-AR-Diffusion engine, so it needs the stepwise deploy config and a first frame. See
+AR-Diffusion engine. Supply a first frame and the stepwise deploy config.
+With one visible GPU the command below uses BF16 without SageAttention. With two or four
+visible SM90 GPUs, install SageAttention SM90 and Triton Gluon to enable automatic acceleration.
+See
 [the recipe](../../../recipes/Robbyant/LingBot-World-2.0.md) for the constraints on
 `width`/`height` and `num_frames`.
 

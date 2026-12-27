@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import sys
 import types
@@ -304,3 +304,33 @@ def test_packed_qkv_eagle_npu_matches_reference(monkeypatch: pytest.MonkeyPatch)
     torch.testing.assert_close(k_out, expected_k, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(v_out, v, atol=0, rtol=0)
     assert q_raw is None and k_raw is None
+
+
+@pytest.mark.parametrize(("tokens", "partitions"), [(9440, 4), (4720, 8)])
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+def test_eagle_head_partitions_match_ulysses_send_buffer(tokens, partitions):
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    if not fused.supports_eagle_head_partitions():
+        pytest.skip("MindIE-SD does not support head-partitioned Eagle outputs")
+
+    heads = 56
+    generator = torch.Generator().manual_seed(42)
+
+    def sample(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, generator=generator).to("npu")
+
+    args = (
+        sample(tokens, 3 * heads * _HEAD_DIM),
+        sample(_HEAD_DIM),
+        sample(_HEAD_DIM),
+        sample(tokens, _ROTARY_DIM),
+        _EPS,
+    )
+    kwargs = dict(num_heads=heads, num_kv_heads=heads, head_dim=_HEAD_DIM)
+    original = fused.fused_qkv_split_norm_rope(*args, **kwargs)
+    grouped = fused.fused_qkv_split_norm_rope(*args, **kwargs, num_head_partitions=partitions)
+    for snd, send in zip(original[:3], grouped[:3], strict=True):
+        expected = snd.view(tokens, partitions, heads // partitions, _HEAD_DIM).transpose(0, 1).contiguous()
+        assert send.is_contiguous()
+        assert torch.equal(send.view(torch.int16), expected.view(torch.int16))

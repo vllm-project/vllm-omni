@@ -9,6 +9,11 @@ projection into ``VllmConfig`` and ``SamplingParams`` is covered by
 ``tests/engine/test_qwen3_omni_deploy_projection.py`` and does not launch
 the 30B model.
 
+Thinking stays on ``advanced_model`` (CUDA Merge). Captioner is ``full_model``
+so the nightly single-GPU sweep
+(``full_model and H100 and B200 and omni and cards_1``) runs it, and Merge
+does not. Each model still has its own OmniRunner.
+
 Abort / sleep-admission coverage is in ``test_qwen3_omni_colocate_async.py``.
 """
 
@@ -25,7 +30,8 @@ from tests.helpers.stage_config import get_deploy_config_path, modify_stage_conf
 from vllm_omni.platforms import current_omni_platform
 
 models = ["Qwen/Qwen3-Omni-30B-A3B-Instruct"]
-thinker_only_models = ["Qwen/Qwen3-Omni-30B-A3B-Captioner", "Qwen/Qwen3-Omni-30B-A3B-Thinking"]
+_CAPTIONER = "Qwen/Qwen3-Omni-30B-A3B-Captioner"
+_THINKING = "Qwen/Qwen3-Omni-30B-A3B-Thinking"
 
 # Packaged production deploy for the Instruct video case. Its ``platforms:``
 # section selects rocm/xpu/cuda deltas. CUDA leaves ``enforce_eager`` unset
@@ -61,9 +67,8 @@ _STAGE_INIT = {"stage_init_timeout": QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S} if cu
 test_params = [(model, _PRODUCTION_DEPLOY, _STAGE_INIT) for model in models]
 # The resolver drops audio stages when the HF config has no audio output, so
 # thinker-only models can load this CI deploy without the full pipeline.
-thinker_test_params = [
-    (model, stage_config, _STAGE_INIT) for model in thinker_only_models for stage_config in thinker_stage_configs
-]
+captioner_test_params = [(_CAPTIONER, stage_config, _STAGE_INIT) for stage_config in thinker_stage_configs]
+thinking_test_params = [(_THINKING, stage_config, _STAGE_INIT) for stage_config in thinker_stage_configs]
 
 
 def get_question(prompt_type="video"):
@@ -87,13 +92,22 @@ def test_video_to_audio(omni_runner, offline_client) -> None:
     offline_client.send_omni_request(request_config)
 
 
+def _check_thinker_only_request(offline_client) -> None:
+    request_config = {"prompts": "what color is the sky?", "modalities": ["text"]}
+    offline_client.send_omni_request(request_config)
+
+
+@pytest.mark.full_model
+@pytest.mark.omni
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_runner", captioner_test_params, indirect=True)
+def test_captioner_thinker_only_model_request(omni_runner, offline_client) -> None:
+    _check_thinker_only_request(offline_client)
+
+
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_runner", thinker_test_params, indirect=True)
-def test_thinker_only_model_request(omni_runner, offline_client) -> None:
-    """Test that we can load and run a request through a model that only has the thinker stage."""
-    request_config = {"prompts": "what color is the sky?", "modalities": ["text"]}
-
-    # Test single completion
-    offline_client.send_omni_request(request_config)
+@pytest.mark.parametrize("omni_runner", thinking_test_params, indirect=True)
+def test_thinking_thinker_only_model_request(omni_runner, offline_client) -> None:
+    _check_thinker_only_request(offline_client)

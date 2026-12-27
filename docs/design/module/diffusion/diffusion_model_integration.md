@@ -138,6 +138,14 @@ the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
 
+## Regenerate IC
+
+IC owns its Ref2VA checkpoint, HyperFlow endpoints, silence and window schedule.
+It shares the H3 draft, token budget, denoise and decode paths with the FL2VA
+refiner. Both the draft and aligned output count toward each window's budget.
+For variable-length MP4s, IC blends matching frames before the shared encoder
+and copies AAC once. The HTTP layer passes `output_size` separately from `size`.
+
 ## HunyuanImage3 AR KV token identity
 
 The HunyuanImage3 AR-to-DiT bridge carries the original prompt and generated
@@ -165,6 +173,24 @@ output preserve the promoted dtype.
 Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
+
+## MAGI-2 TurboVAE on Ascend
+
+Acceleration requires a MindIE-SD build that includes
+[MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
+The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`, so a standard installation uses PyTorch.
+
+With a compatible build, eager NPU inference calls
+`channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
+the fused kernel or its PyTorch implementation for each call. The kernel
+targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds
+normalized values to BF16 before optional SiLU or ReLU. Small numerical
+differences are possible.
+
+The decoder keeps its original PyTorch path when the operator cannot be
+imported, on other devices, with gradients enabled and during `torch.compile`
+tracing. Errors from the operator propagate.
 
 ## Weight reloading
 
