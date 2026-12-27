@@ -28,6 +28,10 @@ IMAGE_KEY = ["square", "quadrate", "rectangle"]
 VIDEO_KEY = ["sphere", "globe", "circle", "round", "ball"]
 
 # Heavier synthetic inputs than the default cases (longer timeline / more pixels).
+# Two minutes at 30 fps. Keep the frame size small to bound host memory.
+LONG_VIDEO_WIDTH = 224
+LONG_VIDEO_HEIGHT = 224
+LONG_VIDEO_FRAMES = 3600
 LARGE_IMAGE_WIDTH = 1920
 LARGE_IMAGE_HEIGHT = 1080
 LONG_AUDIO_DURATION_SEC = 120
@@ -121,6 +125,7 @@ def get_system_prompt():
 def get_prompt(prompt_type="text_only"):
     prompts = {
         "text_only": "What is the capital of China? Answer in 20 words.",
+        "text_video": "What is in this video? ",
         "text_image": "What is in this image? ",
         "text_audio": "What is in this audio? ",
         "text_audio_video": "First, what is in this audio? Then, what is in this video? ",
@@ -133,6 +138,30 @@ def get_prompt(prompt_type="text_only"):
 def get_max_batch_size(size_type="few"):
     batch_sizes = {"few": 5, "medium": 100, "large": 256}
     return batch_sizes.get(size_type, 5)
+
+
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", test_params, indirect=True)
+def test_text_video_to_text_001(omni_server, online_client) -> None:
+    """
+    Input Modal: long synthetic video (120s @ 30fps, LONG_VIDEO_FRAMES frames)
+    Output Modal: text
+    Input Setting: stream=False
+    Datasets: few requests
+    """
+    video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(LONG_VIDEO_WIDTH, LONG_VIDEO_HEIGHT, LONG_VIDEO_FRAMES)['base64']}"
+    messages = dummy_messages_from_mix_data(
+        video_data_url=video_data_url, system_prompt=get_system_prompt(), content_text=get_prompt("text_video")
+    )
+
+    request_config = {
+        "model": omni_server.model,
+        "messages": messages,
+        "modalities": ["text"],
+        "key_words": {"video": VIDEO_KEY},
+    }
+
+    online_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)

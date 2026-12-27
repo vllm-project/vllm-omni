@@ -4,7 +4,7 @@
 """E2E online tests for MiniCPM-o 4.5 multimodal input and audio/text output.
 
 Exercises async chunk streaming (``--async-chunk``) on Ready/Merge, synchronous
-handoff (``--no-async-chunk``) on Weekly, and Turn / Talker-DSpark serving
+handoff (``--no-async-chunk``) on CUDA Weekly and NPU Nightly, and Turn / Talker-DSpark serving
 across separate Thinker, Talker, and Code2Wav stages.
 """
 
@@ -92,7 +92,7 @@ test_params = [
 ]
 
 # Deploy YAML defaults to ``async_chunk: true``; keep a weekly (``slow``)
-# synchronous handoff parametrization for long-form & isolation checks.
+# synchronous handoff case on CUDA. NPU runs it nightly because it has no weekly job.
 no_async_chunk_params = [
     pytest.param(
         OmniServerParams(
@@ -106,8 +106,7 @@ no_async_chunk_params = [
     ),
 ]
 
-# Reuse the Merge ``async_chunk`` server for ``advanced_model`` runs and keep
-# ``--no-async-chunk`` on Weekly (``slow``).
+# Reuse the Merge ``async_chunk`` server for ``advanced_model`` runs.
 long_form_and_isolation_params = [
     pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params
 ] + no_async_chunk_params
@@ -399,7 +398,7 @@ def test_sequential_requests_independent(omni_server, openai_client) -> None:
     """
     Verify that sequential requests produce independent results and that the
     second request does not receive the first request's audio or token state.
-    Deploy Setting: default single GPU (async_chunk on Merge, --no-async-chunk on Weekly)
+    Deploy Setting: default single GPU (async_chunk or --no-async-chunk)
     Input Modal: text (two different prompts)
     Output Modal: text + audio (both)
     """
@@ -452,7 +451,7 @@ def test_text_to_audio_long_form_001(omni_server, openai_client) -> None:
         "model": omni_server.model,
         "messages": messages,
         "stream": True,
-        # Override _CI_DEPLOY's short dummy-weight caps (stage 0: 64, stage 1: 1024)
+        # Override the async_chunk server's _CI_DEPLOY limits (stage 0: 64, stage 1: 1024)
         # so the 100-char Chinese story and its Talker codec stream are not truncated.
         "sampling_params_list": [{"max_tokens": 512}, {"max_tokens": 4096}],
         "extra_body": _TTS_EXTRA_BODY,
