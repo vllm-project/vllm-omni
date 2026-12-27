@@ -1595,6 +1595,13 @@ class OmniDiffusionConfig:
                 "sleep discards KV pages without invalidating cached prefixes; "
                 "disable enable_prefix_caching or enable_sleep_mode"
             )
+        if self.enable_prefix_caching and self.weight_transfer_config is not None:
+            raise ValueError(
+                "Diffusion prefix caching cannot be combined with weight transfer: "
+                "a weight update does not invalidate cached prefixes, so later requests would "
+                "attend to KV computed with the previous weights; "
+                "disable enable_prefix_caching or remove weight_transfer_config"
+            )
         if self.diffusion_kv_max_rows_per_request is not None and (
             type(self.diffusion_kv_max_rows_per_request) is not int or self.diffusion_kv_max_rows_per_request <= 0
         ):
