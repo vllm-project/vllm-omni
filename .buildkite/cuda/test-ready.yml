@@ -56,7 +56,7 @@ steps:
         cancel_on_build_failing: true
         timeout_in_minutes: 20
         commands:
-          - uv pip install --system --no-deps 'fastvideo-kernel==0.3.4'
+          - "python3 -c \"import glob, os, subprocess, sysconfig; s = sysconfig.get_path('purelib'); c = [os.path.dirname(os.path.dirname(p)) for p in glob.glob(f'{s}/**/cutlass/cutlass.h', recursive=True)]; (c or (subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'v3.9.2', 'https://github.com/NVIDIA/cutlass.git', '/tmp/cutlass'], check=True), c.append('/tmp/cutlass/include'))); e = {**os.environ, 'CPATH': ':'.join(p for p in (f'{s}/nvidia/cu13/include', f'{s}/nvidia/cusparselt/include', c[0], os.environ.get('CPATH', '')) if p)}; subprocess.run(['uv', 'pip', 'install', '--system', '--no-deps', 'fastvideo-kernel==0.3.4'], env=e, check=True)\""
           - python3 -c 'from fastvideo_kernel.block_sparse_attn import block_sparse_attn_triton'
           - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/ tests/diffusion/lora/ -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1

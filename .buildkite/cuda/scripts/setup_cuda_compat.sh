@@ -11,7 +11,7 @@ case "$omni_cuda_driver_branch" in
         exit 1
         ;;
     535|570|580|590)
-        omni_cuda_compat_dir=${VLLM_CUDA_COMPATIBILITY_PATH:-/opt/vllm-omni-cuda-compat}
+        omni_cuda_compat_dir=${VLLM_CUDA_COMPATIBILITY_PATH:-/usr/local/cuda/compat}
         if [ ! -r "$omni_cuda_compat_dir/libcuda.so.1" ] || [ ! -r "$omni_cuda_compat_dir/libnvidia-ptxjitcompiler.so.1" ]; then
             echo "CUDA 13.2 forward compatibility libraries missing from $omni_cuda_compat_dir" >&2
             exit 1
