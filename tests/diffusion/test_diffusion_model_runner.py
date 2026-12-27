@@ -1106,6 +1106,26 @@ def test_compile_transformer_merges_model_inductor_options(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_compile_transformer_passes_batch_invariance_to_inductor(monkeypatch):
+    runner = _make_compile_runner(
+        SimpleNamespace(inductor_compile_options={"batch_invariant": False, "triton.cudagraphs": True})
+    )
+    compile_calls = []
+
+    def _regionally_compile(target, *args, **kwargs):
+        compile_calls.append(kwargs)
+        return target
+
+    monkeypatch.setitem(vars(model_runner_module.envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(model_runner_module, "regionally_compile", _regionally_compile)
+
+    DiffusionModelRunner._compile_transformer(runner, "transformer")
+
+    assert compile_calls == [{"dynamic": True, "options": {"batch_invariant": True, "triton.cudagraphs": True}}]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_compile_transformer_uses_regional_dynamic_false_config(monkeypatch):
     model = _CompileTrackingModel()
     runner = _make_compile_runner(model, compile_dynamic=False)

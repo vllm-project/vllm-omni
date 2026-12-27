@@ -12,6 +12,7 @@ import logging
 from typing import Any
 
 import torch
+from vllm import envs
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
@@ -68,6 +69,9 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
         """
         self.scheduler.set_begin_index(0)
         additional_transformer_kwargs = additional_transformer_kwargs or {}
+        modulation = None
+        if envs.VLLM_BATCH_INVARIANT:
+            modulation = self.transformer.precompute_modulation(timesteps.to(latents) / 1000)
 
         with self.progress_bar(total=len(timesteps)) as pbar:
             for i, t in enumerate(timesteps):
@@ -78,6 +82,9 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
                 # Broadcast timestep to match batch size
                 timestep = t.expand(latents.shape[0]).to(device=latents.device, dtype=latents.dtype)
                 model_timestep = timestep / 1000
+                if modulation is not None:
+                    rows = modulation[i : i + 1].repeat(latents.shape[0], 1, 1)
+                    additional_transformer_kwargs = {**additional_transformer_kwargs, "modulation": rows}
 
                 # Concatenate image latents with noise latents if available (for editing pipelines)
                 latent_model_input = latents

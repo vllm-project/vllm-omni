@@ -82,6 +82,7 @@ from vllm_omni.diffusion.mixfusion.plan import (
     MixFusionRoot,
     PerRequestOutput,
 )
+from vllm_omni.diffusion.offloader.tensor_utils import is_dtensor
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -1080,7 +1081,8 @@ class QwenImageCrossAttention(nn.Module):
                         )
                     )
                 joint_mask = torch.cat(mask_list, dim=1) if len(mask_list) > 1 else mask_list[0]
-                attn_metadata = AttentionMetadata(attn_mask=joint_mask)
+                extra = {"attention_mask_mode": "padding"} if envs.VLLM_BATCH_INVARIANT else {}
+                attn_metadata = AttentionMetadata(attn_mask=joint_mask, extra=extra)
 
             joint_hidden_states = self.attn(joint_query, joint_key, joint_value, attn_metadata)
 
@@ -1252,16 +1254,20 @@ class QwenImageTransformerBlock(nn.Module):
         modulation_timestep: torch.Tensor | None = None,
         modulation_guidance: torch.Tensor | None = None,
         modulation_additional_t_cond: torch.Tensor | None = None,
+        modulation: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Get modulation parameters for both streams
-        img_mod_params, txt_mod_params = self._get_modulation_params(
-            temb,
-            modulation_cache_enabled,
-            modulation_timestep,
-            modulation_guidance,
-            modulation_additional_t_cond,
-            hidden_states,
-        )
+        if modulation is not None:
+            img_mod_params, txt_mod_params = modulation.split([6 * self.dim] * 2, dim=-1)
+        else:
+            img_mod_params, txt_mod_params = self._get_modulation_params(
+                temb,
+                modulation_cache_enabled,
+                modulation_timestep,
+                modulation_guidance,
+                modulation_additional_t_cond,
+                hidden_states,
+            )
 
         # Split modulation parameters for norm1 and norm2
         img_mod1, img_mod2 = img_mod_params.chunk(2, dim=-1)  # Each [B, 3*dim]
@@ -1585,6 +1591,26 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # Only active when zero_cond_t=True (image editing models)
         self.modulate_index_prepare = ModulateIndexPrepare(zero_cond_t=zero_cond_t)
 
+    def precompute_modulation(self, timesteps: torch.Tensor) -> torch.Tensor | None:
+        """Image and text modulation of every block, ``[num_steps, num_blocks, 12 * dim]``.
+
+        Batch-invariant kernels give a row the same bits at any row count, so one
+        launch per layer serves the whole schedule. ``None`` if the modulation
+        depends on more than the timestep, if Cache-DiT runs all blocks as one, or if
+        the weights are offloaded or sharded, because hooks load those only during a
+        forward pass.
+        """
+        if getattr(self, "_is_cached", False):
+            return None
+        if self.zero_cond_t or self.guidance_embeds or self.time_text_embed.use_additional_t_cond:
+            return None
+        weights = [p for b in self.transformer_blocks for mod in (b.img_mod, b.txt_mod) for p in mod.parameters()]
+        if any(is_dtensor(p) or p.device != timesteps.device or p.numel() == 0 for p in weights):
+            return None
+        temb = self.time_text_embed(timesteps, timesteps)
+        blocks = self.transformer_blocks
+        return torch.stack([torch.cat((b.img_mod(temb), b.txt_mod(temb)), dim=-1) for b in blocks], dim=1)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1597,6 +1623,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
         attention_kwargs: dict[str, Any] | None = None,
         additional_t_cond=None,
         return_dict: bool = True,
+        modulation: torch.Tensor | None = None,
     ) -> torch.Tensor | Transformer2DModelOutput | list[torch.Tensor]:
         """
         The [`QwenTransformer2DModel`] forward method.
@@ -1619,6 +1646,8 @@ class QwenImageTransformer2DModel(CachedTransformer):
             return_dict (`bool`, *optional*, defaults to `True`):
                 Whether or not to return a [`~models.transformer_2d.Transformer2DModelOutput`] instead of a plain
                 tuple.
+            modulation (`torch.Tensor` of shape `(batch_size, num_blocks, 12 * inner_dim)`, *optional*):
+                This step's rows of `precompute_modulation`.
 
         Returns:
             If `return_dict` is True, an [`~models.transformer_2d.Transformer2DModelOutput`] is returned, otherwise a
@@ -1735,6 +1764,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 modulation_timestep=modulation_timestep,
                 modulation_guidance=modulation_guidance,
                 modulation_additional_t_cond=modulation_additional_t_cond,
+                modulation=None if modulation is None else modulation[:, index_block],
             )
 
         if self.zero_cond_t:

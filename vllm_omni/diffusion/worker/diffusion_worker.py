@@ -27,12 +27,14 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
+import vllm.envs as envs
 import zmq
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.logging import LoggingConfig
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import configure_logging, init_logger
+from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 from vllm.profiler.wrapper import CudaProfilerWrapper, WorkerProfiler
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.mem_utils import GiB_bytes, MemorySnapshot, format_gib, memory_profiling
@@ -342,8 +344,6 @@ def _flashinfer_autotune_cache_path(od_config: OmniDiffusionConfig, rank: int) -
     """
     import hashlib
 
-    import vllm.envs as envs
-
     key_src = "|".join(
         _stable_config_repr(part)
         for part in (
@@ -620,6 +620,9 @@ class DiffusionWorker:
         # Setup device
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
+        if envs.VLLM_BATCH_INVARIANT and current_omni_platform.is_cuda():
+            init_batch_invariance()
+            torch.backends.cudnn.allow_tf32 = False
 
         hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
         if hccl_mode is not None:

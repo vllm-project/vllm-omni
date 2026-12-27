@@ -48,6 +48,7 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 from torch.library import Library
+from vllm import envs as vllm_envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -1345,7 +1346,14 @@ _MIN_TOKENS_ENV = "VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS"
 
 
 def fused_qk_norm_rope_min_tokens(default: int) -> int:
-    """Resolve a per-stream token threshold, using the caller's default when unset."""
+    """Resolve a per-stream token threshold, using the caller's default when unset.
+
+    Callers count the tokens of the whole batch, so under ``VLLM_BATCH_INVARIANT``
+    the threshold is 0. Otherwise a request could fuse in a batch but not alone,
+    and the two paths round differently.
+    """
+    if vllm_envs.VLLM_BATCH_INVARIANT:
+        return 0
     raw = envs.VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS
     if raw is None or not raw.strip():
         return default

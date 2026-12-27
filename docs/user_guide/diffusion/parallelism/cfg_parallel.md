@@ -108,11 +108,13 @@ calls per step, which helps most where a step is launch-bound (small resolutions
 enable it with `--enable-cfg-batching` or `Omni(..., enable_cfg_batching=True)`.
 
 - Pipelines opt in with `supports_cfg_batching = True`: SDXL, SD3, FLUX.1 (true CFG) and FLUX.1-Kontext,
-  FLUX.2 and FLUX.2-Klein, Wan2.2 T2V/TI2V/I2V/VACE.
+  FLUX.2 and FLUX.2-Klein, Qwen-Image, Wan2.2 T2V/TI2V/I2V/VACE.
 - It is not used with CFG-Parallel, pipeline parallelism, or any `cache_backend` (TeaCache and friends keep one state
   per branch). If the branch arguments differ in shape (for example different prompt lengths), that step runs the
-  branches sequentially and a warning is logged once.
-- Batched and sequential outputs are not bit-identical in bf16, since GEMMs run at twice the batch size.
+  branches sequentially and a warning is logged once. Qwen-Image pads the shorter prompts instead,
+  except with ring attention.
+- Batched and sequential outputs are not bit-identical in bf16, since GEMMs run at twice the batch size. The
+  exception is Qwen-Image with [`VLLM_BATCH_INVARIANT=1`](../execution_modes.md#batch-invariant-outputs).
 
 ---
 

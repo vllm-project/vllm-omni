@@ -2,15 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections.abc import Callable
+from functools import lru_cache
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+import vllm.envs as envs
+from torch.library import Library
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_omni.diffusion.layers.custom_op import CustomOp
 from vllm_omni.diffusion.layers.norm import LayerNorm
@@ -323,6 +327,8 @@ class AdaLayerNorm(CustomOp):
         scale: torch.Tensor,
         shift: torch.Tensor,
     ) -> torch.Tensor:
+        if envs.VLLM_BATCH_INVARIANT and not self.elementwise_affine and torch.compiler.is_compiling():
+            return torch.ops.vllm_omni.ada_layer_norm(x, scale, shift, self.eps)
         if _adaln_fused_forward is None:
             return self.forward_native(x, scale, shift)
         out = _adaln_fused_forward(self, x, scale, shift)
@@ -382,6 +388,35 @@ class AdaLayerNorm(CustomOp):
         else:
             normalized = self.layernorm(x)
         return normalized * (1 + scale) + shift
+
+
+@lru_cache
+def _eager_ada_layer_norm(hidden_size: int, eps: float) -> AdaLayerNorm:
+    return AdaLayerNorm(hidden_size, eps=eps)
+
+
+def _ada_layer_norm_impl(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float) -> torch.Tensor:
+    """Run the eager ``AdaLayerNorm`` inside a compiled graph.
+
+    Inductor splits the sum over the channels according to the shapes of the first
+    call, so the rounding of a compiled layer norm depends on the first batch.
+    """
+    return _eager_ada_layer_norm(x.shape[-1], eps)(x, scale, shift)
+
+
+def _ada_layer_norm_fake(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float) -> torch.Tensor:
+    return (x * scale + shift).contiguous()
+
+
+_ADALN_OP_LIB = Library("vllm_omni", "FRAGMENT")
+if not hasattr(torch.ops.vllm_omni, "ada_layer_norm"):
+    direct_register_custom_op(
+        op_name="ada_layer_norm",
+        op_func=_ada_layer_norm_impl,
+        fake_impl=_ada_layer_norm_fake,
+        mutates_args=[],
+        target_lib=_ADALN_OP_LIB,
+    )
 
 
 class AdaLayerNormZero(nn.Module):

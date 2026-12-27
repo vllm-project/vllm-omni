@@ -287,6 +287,39 @@ def _wan_vace(od_config, g):
     return Wan22VACEPipeline, model, make
 
 
+def _qwen_image(od_config, g):
+    from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
+    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import QwenImageTransformer2DModel
+
+    model = QwenImageTransformer2DModel(
+        od_config,
+        num_layers=2,
+        attention_head_dim=16,
+        num_attention_heads=2,
+        joint_attention_dim=32,
+        axes_dims_rope=(4, 6, 6),
+    )
+
+    def make(batch):
+        latents, timestep = _randn(g, batch, 16, 64), torch.full((batch,), 0.5, device=g.device)
+        return [
+            {
+                "hidden_states": latents,
+                "timestep": timestep,
+                "guidance": None,
+                "encoder_hidden_states_mask": torch.ones(batch, length, dtype=torch.long, device=g.device),
+                "encoder_hidden_states": _randn(g, batch, length, 32),
+                "img_shapes": [[(1, 4, 4)]] * batch,
+                "txt_seq_lens": [length] * batch,
+                "attention_kwargs": None,
+                "return_dict": False,
+            }
+            for length in (9, 4)
+        ]
+
+    return QwenImagePipeline, model, make
+
+
 CASES: dict[str, Callable] = {
     "sd3": _sd3,
     "sdxl": _sdxl,
@@ -296,6 +329,7 @@ CASES: dict[str, Callable] = {
     "flux-kontext-ids-collide": _flux(kontext=True, ids_collide=True),
     "flux2": _flux2(klein=False),
     "flux2-klein": _flux2(klein=True),
+    "qwen-image": _qwen_image,
     "wan2.2-t2v": _wan(i2v=False),
     "wan2.2-i2v": _wan(i2v=True),
     "wan2.2-vace": _wan_vace,

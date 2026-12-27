@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from typing import Literal
 
 import torch
+import vllm.envs as envs
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.logger import init_logger
 
@@ -87,6 +88,34 @@ def _sdpa_attention(
             scale=scale,
             enable_gqa=enable_gqa,
         )
+
+
+def _packed_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    valid: torch.Tensor | None,
+    scale: float,
+) -> torch.Tensor:
+    """Attend all requests in one FlashAttention call, each over its own tokens.
+
+    With ``num_splits=1``, a request gets the same bits whatever else is in the batch.
+    The valid tokens of all requests are packed to the front, and ``ends`` marks where
+    each request stops. The outputs of padded tokens are zero.
+    """
+    from torch.nn.attention.varlen import varlen_attn
+
+    batch, length, heads, dim = query.shape
+    query, key, value = (tensor.reshape(-1, heads, dim) for tensor in (query, key, value))
+    if valid is None:
+        valid = torch.ones(batch, length, dtype=torch.bool, device=query.device)
+    ends = torch.nn.functional.pad(valid.sum(1).cumsum(0), (1, 0)).int()
+    valid = valid.flatten()
+    position = torch.where(valid, valid.cumsum(0) - 1, ends[-1] + (~valid).cumsum(0) - 1)
+    query, key, value = (torch.empty_like(tensor).index_copy(0, position, tensor) for tensor in (query, key, value))
+    output = varlen_attn(query, key, value, ends, ends, length, length, scale=scale, num_splits=1)
+    output = output.index_select(0, position).masked_fill(~valid[:, None, None], 0)
+    return output.view(batch, length, heads, dim)
 
 
 if not hasattr(torch.ops.vllm_omni, "sdpa_gqa_attention"):
@@ -245,6 +274,7 @@ class SDPAImpl(AttentionImpl):
         unverified = ExecutionPathResult.unmigrated("SDPA", context, path="sdpa_unverified")
         if (
             context.platform != "cuda"
+            or envs.VLLM_BATCH_INVARIANT
             or not query.is_cuda
             or torch.is_autocast_enabled("cuda")
             or self.causal
@@ -350,6 +380,28 @@ class SDPAImpl(AttentionImpl):
         if attn_metadata:
             attention_mask = _maybe_reshape_attn_mask(query, key, attn_metadata.attn_mask, mask_mode=mask_mode)
 
+        use_packed_flash = (
+            envs.VLLM_BATCH_INVARIANT
+            and query.is_cuda
+            and torch.version.hip is None
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and query.shape == key.shape == value.shape
+            and query.shape[-1] % 8 == 0
+            and not self.causal
+            and (
+                attention_mask is None
+                or (
+                    attn_metadata is not None
+                    and attn_metadata.extra.get("attention_mask_mode") == "padding"
+                    and not attn_metadata.cross_kv_rows_validated
+                    and attention_mask.dtype == torch.bool
+                    and attention_mask.shape == (query.shape[0], 1, 1, query.shape[1])
+                )
+            )
+        )
+        if use_packed_flash:
+            valid = None if attention_mask is None else attention_mask.flatten(1)
+            return _packed_flash_attention(query, key, value, valid, self.softmax_scale)
         query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))
         if (
             use_gqa_custom_op

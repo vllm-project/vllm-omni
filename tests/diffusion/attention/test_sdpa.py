@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import vllm_omni.diffusion.attention.backends.sdpa as sdpa_backend
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
@@ -170,3 +171,71 @@ def test_out_of_tree_platforms_reject_backends_without_forward_oot():
         OutOfTreePlatform.validate_diffusion_attn_backend("FLASH_ATTN")
     with pytest.raises(ValueError, match=r"such as TORCH_SDPA\.$"):
         OutOfTreePlatform.validate_diffusion_attn_backend("RAINFUSION_ATTN")
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_packed_flash_attention_matches_each_request_alone(monkeypatch, padded):
+    calls = []
+
+    def flash(query, key, value, ends_q, ends_k, max_q, max_k, *, scale, num_splits):
+        calls.append((ends_q.tolist(), num_splits))
+        output = torch.full_like(query, torch.nan)
+        for start, end in zip(ends_q[:-1], ends_q[1:]):
+            q, k, v = (tensor[start:end].transpose(0, 1) for tensor in (query, key, value))
+            output[start:end] = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale).transpose(0, 1)
+        return output
+
+    monkeypatch.setattr("torch.nn.attention.varlen.varlen_attn", flash)
+    query, key, value = torch.randn(3, 3, 9, 2, 8).unbind(0)
+    mask = torch.ones(3, 9, dtype=torch.bool)
+    if padded:
+        mask[1, 2:5] = False
+        mask[2, 4:5] = False
+
+    output = sdpa_backend._packed_flash_attention(query, key, value, mask if padded else None, 8**-0.5)
+
+    assert calls == [([0, 9, 15, 23] if padded else [0, 9, 18, 27], 1)]
+    for row, valid in enumerate(mask):
+        q, k, v = (tensor[row, valid].transpose(0, 1) for tensor in (query, key, value))
+        alone = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=8**-0.5)
+        torch.testing.assert_close(output[row, valid], alone.transpose(0, 1))
+        assert not output[row, ~valid].any()
+
+
+@pytest.mark.parametrize(
+    "case", ["padding", "no_mask", "switch_off", "rocm", "float32", "causal", "gqa", "cross_kv_mask", "unlabelled_mask"]
+)
+def test_sdpa_packs_only_padded_self_attention_with_the_switch_on(monkeypatch, mocker, case):
+    monkeypatch.setitem(vars(sdpa_backend.envs), "VLLM_BATCH_INVARIANT", case != "switch_off")
+    monkeypatch.setattr(torch.version, "hip", "7.0" if case == "rocm" else None)
+    packed = mocker.patch.object(sdpa_backend, "_packed_flash_attention", side_effect=lambda query, *_: query)
+    mocker.patch.object(sdpa_backend, "_sdpa_attention", side_effect=lambda query, *_: query)
+    impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, causal=case == "causal")
+
+    with FakeTensorMode():
+        dtype = torch.float32 if case == "float32" else torch.bfloat16
+        query = torch.empty(2, 6, 2, 8, dtype=dtype, device="cuda")
+        key = query[:, :, :1] if case == "gqa" else query
+        mask = torch.ones(2, 6, dtype=torch.bool, device="cuda")
+        metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
+        if case == "no_mask":
+            metadata = None
+        elif case == "cross_kv_mask":
+            metadata.cross_kv_rows_validated = True
+        elif case == "unlabelled_mask":
+            metadata = AttentionMetadata(attn_mask=mask)
+        if case == "rocm":
+            impl.forward_hip(query, key, key, metadata)
+        else:
+            impl.forward_cuda(query, key, key, metadata)
+
+    assert packed.called is (case in ("padding", "no_mask"))
+
+
+@pytest.mark.parametrize("enabled,path", [(False, "sdpa_equal_heads"), (True, "sdpa_unverified")])
+def test_sdpa_contract_does_not_cover_the_batch_invariant_path(monkeypatch, enabled, path):
+    monkeypatch.setitem(vars(sdpa_backend.envs), "VLLM_BATCH_INVARIANT", enabled)
+    impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5)
+    with FakeTensorMode():
+        query = torch.empty(2, 6, 2, 8, dtype=torch.bfloat16, device="cuda")
+        assert impl.resolve_execution_path(ExecutionContext(platform="cuda"), query, query, query, None).path == path
