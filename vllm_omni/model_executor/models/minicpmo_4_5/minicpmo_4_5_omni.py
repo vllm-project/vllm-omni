@@ -1694,7 +1694,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             capture_probs = self._duplex_boundary_chunk_eos_probs(rows_logits.float(), chunk_eos_id)
             for local_idx in range(len(rows)):
                 probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
-        # Greedy rows use argmax in both passes, even alongside sampled requests.
         drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
         if not drawn:
             return rows_logits.argmax(-1) == chunk_eos_id

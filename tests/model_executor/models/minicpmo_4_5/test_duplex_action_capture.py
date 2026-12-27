@@ -156,7 +156,6 @@ def test_capture_logprobs_ignore_truncation_and_repetition_penalty() -> None:
     ):
         model, states, md, steps = _setup(0)
         _enable_capture(model)
-        # Keep the same winning token across truncation and penalty settings.
         steps[0][0, 23] = 6.0
         if top_k is not None:
             md.top_k, md.top_p = torch.full((6,), top_k), torch.full((6,), top_p)
@@ -425,7 +424,6 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
             payload: dict[str, object] | None = {"is_speech": False}
         else:
             payload = {"force_listen": pinned}
-        # Each row needs its own capture generator to check its RNG consumption.
         rows = tuple(_capture_row(row, epoch=row, payload=payload if row in forced else None) for row in range(6))
         model._minicpmo45_duplex_payload_for_row = lambda row, rows=rows: rows[row].payload
         logits = steps[0].clone()

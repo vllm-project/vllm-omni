@@ -218,6 +218,15 @@ def test_mixed_batch_greedy_boundary_uses_argmax_without_rng(monkeypatch, deferr
     assert torch.equal(md.generators[4].get_state(), before)
 
 
+def test_mixed_batch_greedy_boundary_without_generator_leaves_global_rng_unchanged():
+    model, _, md, steps = _setup(0, turns_open=False)
+    del md.generators[4]
+    before = torch.get_rng_state()
+    _, pending = _run(model, md, steps)
+    assert pending == [True, True]
+    assert torch.equal(torch.get_rng_state(), before)
+
+
 @pytest.mark.parametrize("all_greedy", [False, True])
 @pytest.mark.parametrize("seed", range(3))
 def test_deferred_rows_match_the_synchronous_rows(seed, all_greedy, monkeypatch):
