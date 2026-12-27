@@ -235,6 +235,11 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     qkv, q_weight, k_weight, rope_table = _packed_inputs()
     q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
     monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: is_npu)
+    if is_npu:
+        # The production device guard would short-circuit the import before
+        # the missing-Eagle ImportError path is hit; the CPU tensors here only
+        # stand in for real NPU ones.
+        monkeypatch.setattr(fused, "_eagle_device_supported", lambda qkv: True)
     eagle = Mock(side_effect=AssertionError("unexpected Eagle invocation"))
     module = None if is_npu else types.SimpleNamespace(eagle_split_norm_rope_concat=eagle)
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", module)
