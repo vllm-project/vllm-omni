@@ -254,16 +254,20 @@ class DuplexPath:
             self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
             return
         await self.client.append_audio(pcm)
+        await self.send_standalone_frame()
+
+    async def send_standalone_frame(self) -> None:
+        """Keep send start for receipt latency, and completion for action ordering."""
         jpeg, row = self.world.capture("camera")
         self._frames[row["id"]] = row
-        await self.client.send(
-            {
-                "type": "input_audio_buffer.append",
-                "event_id": row["id"],
-                "video_frames": [base64.b64encode(jpeg).decode("ascii")],
-            }
-        )
-        self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
+        event = {
+            "type": "input_audio_buffer.append",
+            "event_id": row["id"],
+            "video_frames": [base64.b64encode(jpeg).decode("ascii")],
+        }
+        started = time.monotonic()
+        await self.client.send(event)
+        self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"], send_started_s=started)
 
     async def _read(self) -> None:
         async for event in self.client.events():

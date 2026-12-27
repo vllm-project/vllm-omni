@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.duplex_computer_use import cli, paths, voice  # noqa: E402
+from benchmarks.duplex_computer_use import cli, paths, sweep, voice  # noqa: E402
 from benchmarks.duplex_computer_use.episode import CORRECTION, FIRST, FOLLOW_UP, Episode  # noqa: E402
 from benchmarks.duplex_computer_use.paths import PATHS, PathOptions, World  # noqa: E402
 from benchmarks.duplex_computer_use.report import aggregate, markdown  # noqa: E402
@@ -1014,3 +1014,193 @@ def test_tool_measurements_are_session_local():
     summary = aggregate([first, empty, second], follow_ups=FOLLOW_UPS, tool_trace=PATHS["native-tools"].tool_trace)
     assert summary["kinds"][FOLLOW_UP]["targets"] == 6
     assert summary["tool_trace"] == {"calls": 2, "results_sent": 2, "rejected": 0, "verified_silent_hits": 0}
+
+
+@pytest.mark.parametrize(("fps", "expected"), [(4, 40), (5, 50), (2.5, 25), (15, 150)])
+def test_sweep_paces_frames_independently_of_audio(monkeypatch, fps, expected):
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+
+    async def sleep(delay):
+        due = clock.now + delay
+        if clock.now == 0:
+            clock.now = 0.01
+            path.world.click(episode.screen.centres[episode.first_colour], "tool", call_id="first")
+        clock.now = due
+
+    monkeypatch.setattr(sweep, "time", clock)
+    monkeypatch.setattr(paths, "time", clock)
+    monkeypatch.setattr(sweep, "asyncio", SimpleNamespace(sleep=sleep))
+    episode = sweep.SilentEpisode(3, 1, 10, 0)
+    path = sweep.SweepPath(PathOptions(url="ws://test", model="mock", frame_mode="standalone"), episode, fps)
+    audio = []
+    frames = []
+
+    async def append(pcm):
+        assert len(pcm) == 6400
+        audio.append(clock.now)
+
+    async def send(event):
+        assert "audio" not in event and len(event["video_frames"]) == 1
+        frames.append(clock.now)
+
+    path.client = SimpleNamespace(append_audio=append, send=send)
+    episode.speak(ends_at=0)
+    asyncio.run(path._stream(_voice()))
+    assert audio == pytest.approx([i / 5 for i in range(1, 51)])
+    assert frames == pytest.approx([i / fps for i in range(1, expected + 1)])
+    assert episode.done and episode.wants_speech is None
+    result = sweep.window_metrics(path.world, 0.01, 10, 0)
+    assert result["audio_chunks"] == 50 and result["frames_sent"] == expected
+    assert result["unmatched"] == expected and result["live_receipt_p50_ms"] is None
+    assert result["ordered_hits_per_s"] == 0
+
+
+def test_sweep_counts_matched_receipts_and_ordered_hits_in_window_only():
+    episode = sweep.SilentEpisode(3, 2, 10, 2)
+    world = World(episode)
+    episode.speak(ends_at=0)
+
+    def hit(at):
+        layout = episode.screen.layout
+        outcome = episode.click(*episode.screen.centres[episode.target], at)
+        world.note("click", at, call_id=str(layout), outcome=outcome, layout=layout)
+
+    def receipt(key, at, modality="vision"):
+        world.note(
+            "server_event",
+            at,
+            event={"type": "input_audio_buffer.unit_done", "modality": modality, "request_event_id": key},
+        )
+
+    world.note("frame_sent", 0.8, frame_id="pre", send_started_s=0.7, layout=0)
+    hit(1)
+    world.note("tool_result_sent", 1.1, moved_to_layout=1)
+    receipt("pre", 1.15)
+    world.note("frame_sent", 1.3, frame_id="a", send_started_s=1.2, layout=1)
+    receipt("a", 1.4)
+    receipt("a", 1.5)
+    hit(1.6)
+    world.note("frame_sent", 2, frame_id="b", send_started_s=1.9, layout=2)
+    hit(2.1)
+    world.note("frame_sent", 3, frame_id="c", send_started_s=2.9, layout=3)
+    receipt("c", 3.2, "audio")
+    receipt("other", 4)
+    receipt("b", 11)
+    hit(11)
+    receipt("c", 13)
+    r = sweep.window_metrics(world, 1, 10, 2)
+    assert (r["frames_sent"], r["matched_receipts"], r["late_receipts"], r["unmatched"]) == (3, 1, 1, 1)
+    assert r["live_receipt_p50_ms"] == pytest.approx(200)
+    assert r["live_receipt_p90_ms"] == pytest.approx(200)
+    assert r["raw_hits"] == 2 and r["ordered_hits"] == 1
+    assert r["ordered_hits_per_s"] == r["receipts_per_s"] == 0.1
+    assert r["sends_per_s"] == 0.3
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [("--fps", "0"), ("--fps", "nan"), ("--window-s", "inf"), ("--drain-s", "-1"), ("--timeout-s", "0")],
+)
+def test_sweep_rejects_invalid_timing(tmp_path, flag, value):
+    with pytest.raises(SystemExit):
+        cli.main(["sweep", "--model", "mock", "--output-dir", str(tmp_path), "--fps", "5", flag, value])
+
+
+@pytest.mark.parametrize("silent", [True, False])
+def test_sweep_scripted_peer(tmp_path, monkeypatch, silent):
+    server = _NativeServer((lambda server, frame: None) if silent else _click_with_tool)
+    monkeypatch.setattr(sweep, "LEAD_IN_S", 0.2)
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    code = cli.main(
+        [
+            "sweep",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--fps",
+            "5",
+            "--window-s",
+            "1.1",
+            "--timeout-s",
+            "1",
+            "--drain-s",
+            "0.1",
+        ]
+    )
+    result = json.loads((tmp_path / "sweep.json").read_text())
+    assert len([r for r in result["trace"] if r["kind"] == "speech"]) == 1
+    assert not any(m["type"] == "response.create" for m in server.sent)
+    if silent:
+        assert code == 1 and result["failure"] == "no correct initial click"
+        assert result["summary"] is None
+    else:
+        assert code == 0 and result["failure"] is None
+        assert result["summary"]["ordered_hits"] > 0
+        assert result["summary"]["matched_receipts"] > 0
+
+
+def test_sweep_arms_first_hit_after_partial_speech_send(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+
+    async def sleep(delay):
+        clock.now += delay
+
+    monkeypatch.setattr(sweep, "time", clock)
+    monkeypatch.setattr(paths, "time", clock)
+    monkeypatch.setattr(sweep, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(sweep, "LEAD_IN_S", 0.2)
+    episode = sweep.SilentEpisode(3, 0.05, 1, 0)
+    path = sweep.SweepPath(PathOptions(url="ws://test", model="mock", frame_mode="standalone"), episode, 5)
+    samples = []
+
+    async def append(pcm):
+        samples.append(pcm)
+        if len(samples) == 3:
+            clock.now += 0.3
+            path.world.click(episode.screen.centres[episode.first_colour], "tool", call_id="early")
+
+    async def send(event):
+        if episode.target and episode.start is None:
+            path.world.click(episode.screen.centres[episode.first_colour], "tool", call_id="valid")
+
+    path.client = SimpleNamespace(append_audio=append, send=send)
+    asyncio.run(path._stream(_voice()))
+    assert samples[1] + samples[2] == _voice()["first"][episode.first_colour] + bytes(3200)
+    assert all(not any(chunk) for chunk in samples[3:])
+    assert episode.start == pytest.approx(0.9)
+    assert episode.opportunities[0].opened_at == pytest.approx(0.9)
+    assert [row["outcome"] for row in path.world.trace if row["kind"] == "click"] == ["before_instruction", "hit"]
+
+
+def test_sweep_rejected_input_is_not_a_success(monkeypatch, tmp_path):
+    class RefuseAfterClick(_NativeServer):
+        def handle(self, message):
+            super().handle(message)
+            if message.get("item", {}).get("type") == "function_call_output":
+                self.emit("error", error={"code": "input_backpressure", "message": "pending input exceeded"})
+
+    server = RefuseAfterClick(_click_with_tool)
+    monkeypatch.setattr(sweep, "LEAD_IN_S", 0.2)
+    args = cli._parser().parse_args(
+        [
+            "sweep",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--fps",
+            "5",
+            "--window-s",
+            "0.5",
+            "--drain-s",
+            "0.1",
+        ]
+    )
+    result = asyncio.run(sweep.run_sweep(args, _voice(), connect=server.connect))
+    assert result["window_start_s"] is not None
+    assert result["summary"] is None
+    assert "input_backpressure" in result["failure"] and "pending input exceeded" in result["failure"]

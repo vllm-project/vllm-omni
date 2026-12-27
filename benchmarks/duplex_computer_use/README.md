@@ -176,3 +176,36 @@ that the unit finished, not that this frame caused the click. If a click spans t
 `--frame-mode paired` (the default) puts each frame in the audio append that completes a second.
 `--frame-mode standalone` sends it as an append without audio, whose receipt names it by `request_event_id`. This adds
 a model unit per frame, so do not put both modes in one table. `--no-unit-receipts` turns the receipts off.
+
+## Single-session standalone sweep
+
+Use `sweep` with a native click tool server for a sustained test. The original `run` command still defaults to
+paired 1 FPS with a spoken correction. Use the same recordings and seed across rates and report the two modes separately.
+
+```bash
+for fps in 1 2.5 4 5 10; do
+  python -m benchmarks.duplex_computer_use sweep --model "$MODEL" --url "$URL" \
+    --voice-dir "$KIT/voice" --seed 3 --fps "$fps" --window-s 30 --drain-s 2 \
+    --output-dir "results/standalone-$fps"
+done
+```
+
+The client sends a single spoken instruction followed by silence. Audio keeps its 200 ms schedule. A separate
+visual deadline advances by 1/FPS from the same monotonic origin, skipping missed camera ticks. Transport and
+encoding can still delay both streams. There are no manual commits or client-triggered responses.
+
+First-click eligibility and its timeout begin when the last chunk carrying speech finishes sending,
+including a partially filled chunk. Server errors such as input backpressure fail the sweep and
+retain their code and message. The first correct click moves the target and starts a fixed window. Every later hit moves it again.
+The first click is excluded. Stalls count toward elapsed time. A first-click timeout or broken session
+produces a failure and a null summary in `sweep.json`. Retain these trials when comparing rates.
+
+- `sends_per_s` counts standalone sends started and completed in the window.
+- Following [the #12740 sweep](https://github.com/vllm-project/vllm-omni/pull/12740#issuecomment-7961592302),
+  match each frame's event ID to the first VISION `unit_done.request_event_id` on the client clock.
+  `receipts_per_s` and live P50/P90 (send start to receipt) only include in-window matches. A receipt at the
+  end boundary is late. Count it in `late_receipts` if it arrives before the drain deadline. Frames still
+  missing a match are `unmatched`. The drain sends no more inputs or scored actions.
+- `ordered_hits_per_s` uses the result-send → new-layout frame-send → correct-hit order above, divided by the
+  full window. Raw hits and stale clicks are separate. A matching receipt cannot identify which frame caused
+  an action. Rates can differ since some actions can use frames submitted before the window.

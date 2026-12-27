@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from benchmarks.duplex_computer_use.baselines import BASELINES, simulate
 from benchmarks.duplex_computer_use.episode import Episode
 from benchmarks.duplex_computer_use.paths import PATHS, PathOptions, World
 from benchmarks.duplex_computer_use.report import aggregate, markdown, session_overlap
+from benchmarks.duplex_computer_use.sweep import run_sweep
 from benchmarks.duplex_computer_use.voice import load_voice
 from vllm_omni.clients.duplex import reference_audio_data_url
 
@@ -64,6 +66,16 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--note", action="append", default=[], metavar="KEY=VALUE", help="recorded as is: revisions, card, deploy file"
     )
+    sweep = commands.add_parser("sweep", help="measure one native-tools standalone silent window")
+    sweep.add_argument("--url", default=run.get_default("url"))
+    sweep.add_argument("--model", required=True)
+    sweep.add_argument("--output-dir", type=Path, required=True)
+    sweep.add_argument("--voice-dir", type=Path)
+    sweep.add_argument("--seed", type=int, default=3)
+    sweep.add_argument("--fps", type=float, required=True)
+    sweep.add_argument("--window-s", type=float, default=30.0)
+    sweep.add_argument("--drain-s", type=float, default=2.0)
+    sweep.add_argument("--timeout-s", type=float, default=10.0, help="first correct click timeout after speech")
     report = commands.add_parser("report", help="print one Markdown table for several results")
     report.add_argument("results", type=Path, nargs="+")
     return parser
@@ -73,6 +85,18 @@ def main(argv: list[str] | None = None) -> int:
     """Exit 1 when a session broke. A path that never clicked is a result."""
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "sweep":
+        for key in ("fps", "window_s", "drain_s", "timeout_s"):
+            value = getattr(args, key)
+            if not math.isfinite(value) or value < 0 or (key != "drain_s" and not value):
+                parser.error(f"invalid --{key.replace('_', '-')}")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        voice, recordings = load_voice(args.voice_dir or args.output_dir / "voice")
+        sweep = asyncio.run(run_sweep(args, voice))
+        sweep["config"]["recordings"] = recordings
+        _write(args.output_dir / "sweep.json", sweep)
+        print(json.dumps(sweep["summary"], indent=2))
+        return int(bool(sweep["failure"]))
     if args.command == "report":
         print(markdown([json.loads(path.read_text(encoding="utf-8")) for path in args.results]))
         return 0
