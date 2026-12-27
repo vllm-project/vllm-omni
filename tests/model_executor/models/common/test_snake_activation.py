@@ -15,7 +15,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
 
-B, C, T = 33, 64, 1 << 20  # 2,214,592,352 flat elements: offsets pass 2**31
+B, C, T = 33, 64, 1 << 20  # 2,214,592,512 flat elements: offsets pass 2**31
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA-only Triton SnakeBeta path"),
