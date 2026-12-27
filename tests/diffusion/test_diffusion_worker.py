@@ -10,10 +10,13 @@ This module tests the DiffusionWorker implementation:
 - shutdown: Releasing collective resources before process groups
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from pytest_mock import MockerFixture
 
+from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -34,7 +37,20 @@ def mock_gpu_worker(mocker: MockerFixture):
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize")
     worker = DiffusionWorker.__new__(DiffusionWorker)
     worker.rank = 0
-    worker.od_config = mocker.Mock(enable_sleep_mode=False)
+    worker.od_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        cache_backend=None,
+        cache_config=None,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        kv_transfer_config=None,
+        weight_backend="legacy",
+        lora_application="runtime",
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        is_moe=False,
+        dtype=torch.bfloat16,
+    )
     worker.lora_manager = None
     worker.model_runner = mocker.Mock()
     worker.model_runner._kv_receive_progress = None
