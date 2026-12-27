@@ -673,7 +673,6 @@ def test_load_weights_reports_only_complete_qkv_parameters(projection: str, suff
     model = _tiny_model(attention_tests._load_module(), num_layers=2)
     checkpoint, _ = _checkpoint_weights_for_model(model)
     del checkpoint[f"blocks.0.self_attn.{projection}.{suffix}"]
-    # A repeated shard cannot stand in for the missing projection.
     repeated = "q" if projection != "q" else "v"
     name = f"blocks.0.self_attn.{repeated}.{suffix}"
     loaded = model.load_weights([*checkpoint.items(), (name, checkpoint[name])])

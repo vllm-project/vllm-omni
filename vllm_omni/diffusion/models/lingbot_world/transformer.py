@@ -1837,7 +1837,6 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 if weight_loader is default_weight_loader:
                     raise RuntimeError(f"Fused LingBot QKV parameter {name} has no stacked weight loader.")
                 weight_loader(param, loaded_weight, shard_id)
-                # Partial updates are valid, but a full load checks the fused parameter name.
                 shards = loaded_shards.setdefault(name, set())
                 shards.add(shard_id)
                 if len(shards) == len(projections):
