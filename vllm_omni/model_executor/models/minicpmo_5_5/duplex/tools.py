@@ -61,7 +61,8 @@ class ToolProtocol:
             raise DuplexRuntimeConfigError(str(exc)) from exc
         self.spoken_end = slots.spoken_end
         self.stop = slots.non_spoken_end
-        self.abort = self.token("<|non_spoken_abort|>")
+        self.abort = slots.abort
+        self.budget_reached = slots.budget_reached
         self.listen = self.token("<|listen|>")
         self.turn_end = self.token("<|turn_eos|>")
         self.spoken_boundaries = frozenset(
@@ -154,7 +155,8 @@ class ToolStream:
         definitions = protocol.codec.parse_and_validate_tools(tools)
         return cls(protocol, {tool.function.name: tool for tool in definitions})
 
-    def feed(self, ids):
+    def feed(self, ids: Sequence[int]):
+        """Consume one non-spoken slot, carrying unfinished XML only across budget cutoffs."""
         protocol = self.protocol
         for token in ids:
             if token == protocol.abort:
@@ -182,3 +184,5 @@ class ToolStream:
                 }
             elif self.fragment is not None and protocol.ordinary.is_ordinary_token_id(token):
                 self.fragment.append(token)
+        if not ids or ids[-1] != protocol.budget_reached:
+            self.fragment = None

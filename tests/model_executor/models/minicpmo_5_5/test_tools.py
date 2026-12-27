@@ -77,6 +77,7 @@ def lookup_protocol():
     return SimpleNamespace(
         start=1000,
         end=1001,
+        budget_reached=1002,
         abort=1003,
         stop=7,
         spoken_end=5,

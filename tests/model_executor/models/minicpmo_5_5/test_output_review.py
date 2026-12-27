@@ -87,10 +87,13 @@ def test_checkpoint_handoff():
     assert handoff(LISTEN + SPEAK) == ([2, 20, 3], "")
 
 
-@pytest.mark.parametrize("control,expected", [(1002, 0), (1003, 1)])
+@pytest.mark.parametrize(
+    "control,expected",
+    [("non_spoken_abort", 0), ("non_spoken_budget_reached", 1), ("no_action", 0), ("non_spoken_eos", 0)],
+)
 def test_cancel_or_resume(plugin, control, expected):
     plane = plugin.data_plane
-    first = [1, 5, 6, *CALL[:-1], control, 7]
+    first = [1, 5, 6, *CALL[:-1], plugin.protocol.token(f"<|{control}|>"), 7]
     list(plane.project_output(snapshot(first)))
     results = list(plane.project_output(snapshot(first + [1, 5, 6, 1001, 7])))
     assert sum("function_call" in item for item in results) == expected
