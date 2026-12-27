@@ -24,6 +24,7 @@ MINICPMO_5_5_PIPELINE = PipelineConfig(
     stages=(
         StagePipelineConfig(
             stage_id=0,
+            recompute_preemption="fail",
             model_stage="llm",
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),

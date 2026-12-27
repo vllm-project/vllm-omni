@@ -130,14 +130,15 @@ def _stage_matmul_policy(tf32_mode: str) -> Iterator[None]:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
 
 
-def default_prompt_wav(model_path: str) -> str:
+def default_prompt_wav(model_path: str, prompt_names: tuple[str, ...] = ()) -> str:
     """Return the model-bundled MiniCPM / Sage-Interaction prompt WAV path."""
     base = Path(model_path)
-    for rel in _FALLBACK_PROMPT_WAVS:
+    candidates = tuple(Path("assets") / name for name in prompt_names) or _FALLBACK_PROMPT_WAVS
+    for rel in candidates:
         candidate = base / rel
         if candidate.is_file():
             return str(candidate)
-    return str(base / _DEFAULT_PROMPT_WAV)
+    return str(base / candidates[0])
 
 
 def _batch_error(reason: str, **details: Any) -> RuntimeError:
@@ -188,10 +189,12 @@ def _read_reference_wav(path: str) -> tuple[Any, int]:
     return waveform, int(sample_rate_hz)
 
 
-def load_default_prompt_audio(model_ref: str, revision: str | None = None) -> tuple[Any, int] | None:
+def load_default_prompt_audio(
+    model_ref: str, revision: str | None = None, *, prompt_names: tuple[str, ...] = ()
+) -> tuple[Any, int] | None:
     """Load the model-bundled prompt WAV, returning ``None`` when it is absent."""
     model_dir = _resolve_model_dir(model_ref, revision=revision)
-    prompt_path = Path(default_prompt_wav(model_dir))
+    prompt_path = Path(default_prompt_wav(model_dir, prompt_names))
     if not prompt_path.is_file():
         return None
     return _read_reference_wav(str(prompt_path))
@@ -382,6 +385,7 @@ def _slot_resident(item: _WorkItem) -> bool:
 class MiniCPMO45Code2Wav(nn.Module):
     """LLM_GENERATION model with request-owned state and compatible batching."""
 
+    default_prompt_names: tuple[str, ...] = ()
     input_modalities = "audio"
     have_multimodal_outputs = True
     enable_update_additional_information = True
@@ -607,7 +611,7 @@ class MiniCPMO45Code2Wav(nn.Module):
     def _default_prompt_wav(self) -> str:
         if self._prompt_wav_override is not None:
             return str(self._prompt_wav_override)
-        return default_prompt_wav(self.model_path)
+        return default_prompt_wav(self.model_path, self.default_prompt_names)
 
     def _normalized_default_prompt(self) -> tuple[str, str]:
         """Fold the shipped default prompt onto the request-reference grid.

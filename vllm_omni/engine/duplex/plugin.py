@@ -680,6 +680,12 @@ class DuplexModelPlugin(ABC):
         """Select the entry stage for one append before reserving its request."""
         return 0
 
+    def split_committed_audio(
+        self, payload: dict[str, object], runtime_config: Mapping[str, object]
+    ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
+        """Split buffered audio into decode prefixes and a terminal unit, in wire order."""
+        return (), payload
+
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
 

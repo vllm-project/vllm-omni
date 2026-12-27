@@ -8,6 +8,7 @@ from dataclasses import astuple
 import torch
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5
 from vllm.v1.outputs import SamplerOutput
@@ -22,10 +23,12 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 )
 
 from .duplex.canvas import Canvas, apply_canvas_positions
-from .duplex.sampling import UnitSampler
+from .duplex.sampling import UnitSampler, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings
+
+logger = init_logger(__name__)
 
 
 class DuplexThinker(MiniCPMO5_5):
@@ -130,7 +133,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         seq_token_counts=None,
         **kwargs,
     ):
-        if model_intermediate_buffer is not None:
+        if model_intermediate_buffer is not None and seq_token_counts is not None:
             apply_canvas_positions(positions, model_intermediate_buffer, seq_token_counts)
         return self.thinker(
             input_ids=None if inputs_embeds is not None else input_ids,
@@ -158,26 +161,48 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         if state is None or (offset < prompt_len and not info.get("success")):
             updates["request_error"] = info.get("reason") or "Duplex prefill failed"
             return ids, embeds, updates
-        if offset < prompt_len:
-            identity = state.prepared_append_identity
-            if getattr(state, "canvas_identity", None) != identity:
-                tokens = state.prepared_input_token_ids
-                start = prompt_len - len(tokens)
-                previous = getattr(state, "canvas", None)
-                if start != offset:
-                    updates["request_error"] = f"Duplex append starts at {start}, scheduled at {offset}"
-                    return ids, embeds, updates
-                state.canvas = Canvas.build(
-                    start,
-                    previous.delta if previous else 0,
-                    tokens,
-                    duplex["payload"].get("frame_grids", ()),
-                    helper.image_start_token_id,
-                    helper.image_end_token_id,
-                )
-                state.canvas_identity = identity
-        updates["canvas_positions"] = state.canvas.slice(offset, len(ids))
+        if "special_token_ids" in info:
+            info["special_token_ids"].update(
+                duplex_tools_enabled=int(state.tools_enabled),
+                spoken_end_token_id=self.slot_decoder.spoken_end,
+                non_spoken_end_token_id=self.slot_decoder.non_spoken_end,
+            )
+        try:
+            if offset < prompt_len:
+                identity = state.prepared_append_identity
+                if getattr(state, "canvas_identity", None) != identity:
+                    tokens = state.prepared_input_token_ids
+                    start = prompt_len - len(tokens)
+                    previous = getattr(state, "canvas", None)
+                    if start != offset:
+                        updates["request_error"] = f"Duplex append starts at {start}, scheduled at {offset}"
+                        return ids, embeds, updates
+                    state.canvas = Canvas.build(
+                        start,
+                        previous.delta if start and previous else 0,
+                        tokens,
+                        duplex["payload"].get("frame_grids", ()),
+                        helper.image_start_token_id,
+                        helper.image_end_token_id,
+                    )
+                    state.canvas_identity = identity
+            updates["canvas_positions"] = state.canvas.slice(offset, len(ids))
+        except ValueError as exc:
+            updates["request_error"] = str(exc)
         return ids, embeds, updates
+
+    def prepare_duplex_sampling(self, logits, sampling_metadata, rows):
+        """Bind sessions without the 4.5 VAD gate. The 5.5 decision is made in _sample_unit."""
+        self._minicpmo45_active_duplex_rows = [row.row_idx for row in rows]
+        self._minicpmo45_duplex_row_sessions = {
+            row.row_idx: row.session_id for row in rows if row.session_id is not None
+        }
+        self._minicpmo45_duplex_request_session_map().update(
+            {row.request_id: row.session_id for row in rows if row.session_id is not None}
+        )
+        self._minicpmo45_duplex_row_payloads = {row.row_idx: row.payload for row in rows if row.payload is not None}
+        self._minicpmo45_capture_step = self._action_capture().begin_step(rows, logits.device)
+        self._minicpmo45_duplex_pinned_rows = {}
 
     def _sample_minicpmo45_native_duplex_stage0(self, logits, sampling_metadata, *, duplex_rows=None):
         if (
@@ -189,18 +214,27 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         ):
             return super()._sample_minicpmo45_native_duplex_stage0(logits, sampling_metadata, duplex_rows=duplex_rows)
         ids = self._minicpmo45_native_duplex_token_ids()
+        terminators = self._minicpmo45_chunk_terminator_token_ids(ids)
         tokens = []
         for row, scores in enumerate(logits):
-            token = self._sample_unit(scores, sampling_metadata, row)
             state = self._minicpmo45_duplex_state_for_row(row)
+            generated = sampling_metadata.output_token_ids[row]
+            last = next((t for t in reversed(generated) if isinstance(t, int) and t >= 0), None)
+            # Listen and chunk EOS close only the spoken part of a tool unit.
+            closed = last == self.slot_decoder.non_spoken_end if state.tools_enabled else last in terminators
+            if closed:
+                tokens.append(last)
+                continue
+            token = self._sample_unit(scores, sampling_metadata, row)
             if not state.tools_enabled:
                 self._record_minicpmo45_duplex_terminator(row, token, ids)
-            elif token == self.slot_decoder.non_spoken_end:
-                state.pending_terminator_token = token
-            elif token == self.unit_sampler.turn_eos:
-                state.current_turn_ended = True
-            elif token == self.unit_sampler.speak:
-                state.current_turn_ended = False
+            else:
+                state.pending_terminator_token = token if token == self.slot_decoder.non_spoken_end else None
+                if self.slot_decoder.spoken_end not in generated:
+                    if token == self.unit_sampler.turn_eos:
+                        state.current_turn_ended = True
+                    elif token == self.unit_sampler.speak:
+                        state.current_turn_ended = False
             tokens.append(token)
         sampled = torch.tensor(tokens, dtype=torch.int32, device=logits.device)
         return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
@@ -212,6 +246,23 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
 
     def _sample_unit(self, logits, metadata, row: int) -> int:
+        try:
+            return self._sample_unit_token(logits, metadata, row)
+        except FloatingPointError as exc:
+            # End only this row's current slot. Never submit invalid probabilities
+            # to CUDA or let a partial tool call survive an invalid draw.
+            logger.warning("MiniCPM-o duplex row %d: %s", row, exc)
+            generated = metadata.output_token_ids[row]
+            if not generated:
+                return self.unit_sampler.listen
+            if (
+                self._minicpmo45_duplex_state_for_row(row).tools_enabled
+                and self.slot_decoder.non_spoken_start in generated
+            ):
+                return self.slot_decoder.abort
+            return self.unit_sampler.chunk_eos
+
+    def _sample_unit_token(self, logits, metadata, row: int) -> int:
         state = self._minicpmo45_duplex_state_for_row(row)
         options = state.options
         sampler = self.unit_sampler
@@ -226,13 +277,17 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        if state.tools_enabled:
-            return self.slot_decoder.sample(logits, generated, sampler, options, generator)
-        if len(generated) >= options.max_new_speak_tokens_per_chunk - 1:
-            return sampler.chunk_eos
-        slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
         history = state.generated_tokens
-        token = sampler.text(logits, options, history, slots, generator)
+        if state.tools_enabled:
+            decoder = self.slot_decoder
+            token = decoder.sample(logits, generated, sampler, options, generator, history)
+            if token == decoder.spoken_end or decoder.spoken_end in generated:
+                return token
+        else:
+            if must_end_spoken(generated, sampler.turn_eos, options):
+                return sampler.chunk_eos
+            slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
+            token = sampler.text(logits, options, history, slots, generator)
         if token not in sampler.controls and options.repetition_window_size:
             history.append(token)
             del history[: -options.repetition_window_size]

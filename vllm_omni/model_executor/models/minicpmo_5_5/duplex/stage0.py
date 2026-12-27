@@ -14,7 +14,7 @@ from PIL import Image
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 
 from .config import OPTIONS_KEY, DuplexOptions
-from .plugin import vision_slots
+from .geometry import vision_embedding_count
 from .tools import CONTEXT
 from .vision import prepare_frame
 
@@ -74,6 +74,8 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._prepare_tool_context(state, runtime_config)
             return
         super()._prepare_session_context(state, session_config, runtime_config=runtime_config)
+        # The inherited boundary IDs do not imply Canvas replay support.
+        state.window_enabled = False
         unit_id = self._required_token_id("unit_token_id")
         placeholder = int(self._vision_embedding_placeholder_token_id())
         for name in ("context_token_ids", "context_prefix_token_ids"):
@@ -97,7 +99,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         return [prepare_frame(frame) for frame in frames]
 
     def _vision_block_length(self, grid: torch.Tensor) -> int:
-        return vision_slots((int(grid[0]), int(grid[1]))) - 2
+        return vision_embedding_count((int(grid[0]), int(grid[1])))
 
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs: Any):
         identity = (kwargs.get("epoch"), kwargs.get("seq"))
@@ -115,11 +117,15 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         unit_end = self._required_token_id("unit_end_token_id")
         image_start = self._required_optional_token_id("image_start_token_id")
         image_end = self._required_optional_token_id("image_end_token_id")
+        # Only the previous append had a spoken slot. Internal chunks have no decode step.
+        close_previous = not tools_enabled
         for i, token in enumerate(ids):
-            if token == unit_end and not tools_enabled:
+            if token == unit_end and close_previous:
                 yield i, slot.ai_spoken_slot_end
+                close_previous = False
             if token != unit:
                 continue
+            close_previous = False
             body = i + 1
             end = next((j for j in range(body, len(ids)) if ids[j] in (unit_end, unit)), len(ids))
             if end == len(ids):

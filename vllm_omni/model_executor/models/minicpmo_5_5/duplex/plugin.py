@@ -3,51 +3,43 @@
 """Reuse the MiniCPM-o transport and reserve exactly one unsliced grid per frame."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
-from math import sqrt
 
 import pybase64
-from PIL import Image
 from pydantic import ValidationError
+from vllm.multimodal.image import open_image
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence, DuplexOutputAction, DuplexOutputDecision
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, reject_changed_runtime_value
-from vllm_omni.model_executor.common.duplex.payload import payload_audio
+from vllm_omni.model_executor.common.audio.pcm import PCM_F32LE_BYTES_PER_SAMPLE, decode_pcm_f32le_base64
+from vllm_omni.model_executor.common.duplex.payload import payload_audio, payload_sample_count
 from vllm_omni.model_executor.common.request_outputs import first_completion
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     MiniCPMO45DuplexPlugin,
     _duplex_frames,
-    _duplex_pcm_sample_count,
     build_duplex_data_plane_prompt,
     duplex_first_append_unit_count,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY, MiniCPMO45DuplexPolicy
+from vllm_omni.protocol.duplex import base64_decoded_size
 
 from .config import OPTIONS_KEY, DuplexOptions
 from .data_plane import MiniCPMO55DataPlane
+from .geometry import frame_grid, vision_embedding_count
 from .tools import CONTEXT, EVENTS, TOOLS, ToolProtocol, tool_definitions
 
-
-def frame_grid(width: int, height: int) -> tuple[int, int]:
-    """Patch grid after the 448px area resize and both 2x2 merges."""
-    if min(width, height) <= 0:
-        raise ValueError("Frame dimensions must be positive")
-    ratio = width / height
-    h = int(448 / sqrt(ratio))
-    w = int(h * ratio)
-    return max(1, round(h / 56)) * 4, max(1, round(w / 56)) * 4
+_AUDIO_UNIT_SAMPLES = 16000
 
 
 def vision_slots(grid: tuple[int, int]) -> int:
-    h, w = grid
-    return (h // 4) * (w // 4) + 2
+    return vision_embedding_count(grid) + 2
 
 
 def _grid_from_frame(frame: str) -> tuple[int, int]:
-    with Image.open(BytesIO(pybase64.b64decode(frame, validate=True))) as image:
+    with open_image(BytesIO(pybase64.b64decode(frame, validate=True))) as image:
         return frame_grid(*image.size)
 
 
@@ -58,8 +50,6 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
             code="unsupported_sliding_window",
         )
     values = dict(defaults)
-    if config.temperature is not None:
-        values["temperature"] = config.temperature
     if config.max_tokens is not None:
         values["max_new_speak_tokens_per_chunk"] = config.max_tokens
     elif config.extra_body.get("realtime_tools"):
@@ -67,11 +57,14 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
     else:
         values.pop("max_new_speak_tokens_per_chunk", None)
     values.update({k: v for k, v in config.extra_body.items() if k in DuplexOptions.model_fields})
-    for key, value in (("top_k", config.top_k), ("top_p", config.top_p)):
+    for key in ("temperature", "top_k", "top_p"):
+        value = getattr(config, key)
         if value is not None:
             values[key] = value
         elif key not in config.extra_body:
             values.pop(key, None)
+    if config.extra_body.get("realtime_tools"):
+        values.setdefault("temperature", 0.0)
     try:
         return DuplexOptions.model_validate(values)
     except ValidationError as exc:
@@ -82,6 +75,7 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
 def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
     runtime[OPTIONS_KEY] = opts.model_dump()
     runtime["duplex_window_config"]["sliding_window_mode"] = "off"
+    runtime.pop("duplex_boundary_token_ids", None)
     runtime.setdefault("duplex_stage_max_tokens", {})["0"] = opts.max_new_speak_tokens_per_chunk
     sampling = runtime.setdefault("duplex_stage_sampling_params", {}).setdefault("0", {})
     sampling.update(opts.model_dump(include={"temperature", "top_k", "top_p", "repetition_penalty"}))
@@ -92,6 +86,7 @@ def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
 
 class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     plugin_id = "minicpmo55"
+    default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         OPTIONS_KEY,
         TOOLS,
@@ -103,6 +98,11 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         super().__init__(encode_audio)
         self.data_plane = MiniCPMO55DataPlane(encode_audio)
         self.protocol = None
+
+    def interruption_payload(self) -> dict[str, object] | None:
+        # Canvas cannot consume the 4.5 resident interruption unit. Let the
+        # runner cancel the old epoch before admitting the next observation.
+        return None
 
     def capabilities(self, *, max_sessions: int):
         return replace(
@@ -122,37 +122,46 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         hf_config = getattr(model_config, "hf_config", None)
         if getattr(hf_config, "downsample_mode", "16x") != "16x":
             raise ValueError("MiniCPM-o 5.5 duplex requires 16x downsampling")
-        tools = config.extra_body.get("realtime_tools")
         defaults = {"slot_protocol": getattr(hf_config, "duplex_slot_protocol", True)}
-        if tools:
-            defaults["temperature"] = 0.0
         opts = _parse_options(config, defaults)
+        if config.extra_body.get("realtime_tools") and not opts.slot_protocol:
+            raise DuplexRuntimeConfigError("Function calling requires the slot protocol")
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
-        if tools:
-            if not opts.slot_protocol:
-                raise DuplexRuntimeConfigError("Function calling requires the slot protocol")
-            tokenizer = await self._tokenizer_for(model_config)
-            if tokenizer is None:
-                raise DuplexRuntimeConfigError("MiniCPM-o tools require a tokenizer")
-            if self.protocol is None:
-                self.protocol = await asyncio.to_thread(ToolProtocol.from_model, tokenizer, model_config)
-            definitions = tool_definitions(tools)
-            ref = runtime.get("ref_audio_data")
-            before, after = await asyncio.to_thread(
-                self.protocol.context,
-                definitions,
-                config.extra_body.get("agent_prefix", ""),
-                config.instructions or "",
-                bool(ref),
-            )
-            samples = len(pybase64.b64decode(ref)) // 4 if ref else 0
-            runtime[CONTEXT] = [before, after]
-            runtime[TOOLS] = definitions
-            runtime["duplex_first_append_context_tokens"] = (
-                len(before) + len(after) + MiniCPMO45DuplexPolicy.audio_token_count(samples)
-            )
-            runtime["duplex_stage_sampling_params"]["0"]["stop_token_ids"] = [self.protocol.stop]
         return _apply_options(runtime, opts)
+
+    async def _prepare_first_append_context(
+        self, runtime, *, config, model_config, tokenizer, initial_user_text, ref_sample_count
+    ):
+        tools = config.extra_body.get("realtime_tools")
+        if not tools:
+            return await super()._prepare_first_append_context(
+                runtime,
+                config=config,
+                model_config=model_config,
+                tokenizer=tokenizer,
+                initial_user_text=initial_user_text,
+                ref_sample_count=ref_sample_count,
+            )
+        if tokenizer is None:
+            raise DuplexRuntimeConfigError("MiniCPM-o tools require a tokenizer")
+        if self.protocol is None:
+            async with self._tokenizer_lock:
+                if self.protocol is None:
+                    self.protocol = await asyncio.to_thread(ToolProtocol.from_model, tokenizer, model_config)
+        definitions = tool_definitions(tools)
+        before, after = await asyncio.to_thread(
+            self.protocol.context,
+            definitions,
+            config.extra_body.get("agent_prefix", ""),
+            config.instructions or "",
+            ref_sample_count is not None,
+        )
+        runtime[CONTEXT] = [before, after]
+        runtime[TOOLS] = definitions
+        runtime["duplex_first_append_context_tokens"] = (
+            len(before) + len(after) + MiniCPMO45DuplexPolicy.audio_token_count(ref_sample_count or 0)
+        )
+        runtime["duplex_stage_sampling_params"]["0"]["stop_token_ids"] = [self.protocol.stop]
 
     def runtime_config_for_update(self, config, current):
         tools = tool_definitions(config.extra_body.get("realtime_tools") or [])
@@ -171,6 +180,34 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         )
         runtime = super().runtime_config_for_update(config, current)
         return _apply_options(runtime, opts)
+
+    def split_committed_audio(
+        self, payload: dict[str, object], runtime_config: Mapping[str, object]
+    ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
+        # Normal streaming already emits one second at a time. A flush or a
+        # merged commit can carry several units, each with its own FC decision.
+        audio = payload_audio(payload)
+        if TOOLS not in runtime_config or payload.get("format") != "pcm_f32le" or not isinstance(audio, str):
+            return (), payload
+        unit_bytes = _AUDIO_UNIT_SAMPLES * PCM_F32LE_BYTES_PER_SAMPLE
+        if (base64_decoded_size(audio) or 0) <= unit_bytes:
+            return (), payload
+        raw = decode_pcm_f32le_base64(audio, check_finite=False)
+        units = []
+        for start in range(0, len(raw), unit_bytes):
+            chunk = raw[start : start + unit_bytes].ljust(unit_bytes, b"\0")
+            part = {**payload, "audio": pybase64.b64encode(chunk).decode("ascii")}
+            part.pop("data", None)
+            if start:
+                part.pop("first_audio_window", None)
+                part.pop("video_frames", None)
+                part.pop("transcript", None)
+            if start + unit_bytes < len(raw):
+                part.pop("final", None)
+                part.pop("realtime_item_id", None)
+                part.pop("committed_audio_segments", None)
+            units.append(part)
+        return units[:-1], units[-1]
 
     def plan_append(
         self,
@@ -192,13 +229,16 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             payload = {**payload, "frame_grids": grids}
         delta = 0
         if opts["slot_protocol"]:
+            samples = payload_sample_count(payload) or 0
+            if TOOLS in runtime_config and samples > _AUDIO_UNIT_SAMPLES:
+                raise DuplexRuntimeConfigError("Each MiniCPM-o tool append requires a single audio unit")
             first_audio = seq <= 1 or (isinstance(payload, dict) and payload.get("first_audio_window"))
             units = (
                 (duplex_first_append_unit_count(payload) or 1)
                 if first_audio
-                else max(1, (_duplex_pcm_sample_count(payload) or 0) // 16000)
+                else max(1, samples // _AUDIO_UNIT_SAMPLES)
             )
-            delta += units + int(seq > 1 and TOOLS not in runtime_config)
+            delta += 1 + int(seq > 1 and TOOLS not in runtime_config)
             if frames:
                 delta += 2
             if payload_audio(payload) is not None:
@@ -267,17 +307,14 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
                 ),
                 key=len,
             )
-            start = len(ids) - 1
-            while start > 0 and ids[start - 1] != self.protocol.stop:
-                start -= 1
-            listen = bool(ids) and ids[start] == self.protocol.listen
-            if listen or (start + 1 < len(ids) and ids[start + 1] in self.protocol.spoken_boundaries):
+            unit = self.protocol.parse_unit(ids)
+            if unit and (unit.model_listen or unit.empty_spoken):
                 return DuplexOutputDecision(
                     action=DuplexOutputAction.DIRECT_RESPONSE,
                     metadata={
                         "duplex_direct_response": True,
                         "duplex_native_decision": "listen",
-                        "model_listen": listen,
+                        "model_listen": unit.model_listen,
                     },
                 )
             return None

@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pybase64
+import pytest
+import torch
+from PIL import Image
+
+from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
+from vllm_omni.engine.duplex import commands
+from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.geometry import frame_grid, merged_grid, vision_embedding_count
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import DuplexSlotTokenIds, MiniCPMO55Stage0DuplexRuntime
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import EVENTS, TOOLS
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import prepare_frame
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE, MINICPMO_5_5_PIPELINE
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.fixture
+def worker():
+    runtime = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    runtime.stage_model = runtime.thinker = runtime.tokenizer = None
+    runtime.processor = object()
+    runtime.unit_token_id, runtime.unit_end_token_id = 1, 2
+    runtime.image_start_token_id, runtime.image_end_token_id = 3, 4
+    runtime.audio_placeholder_token_id = 7
+    runtime.slot_ids = DuplexSlotTokenIds(11, 12, 13, 14, 15, 16)
+    runtime._embed_token = lambda token: torch.tensor([[token]])
+    runtime._configure_streaming_processor = lambda state: runtime.processor
+    runtime._streaming_audio_feature = lambda *args: None
+    runtime._require_special_token_ids = lambda: None
+    runtime._special_token_ids = lambda: {}
+    return runtime
+
+
+def test_stage0_disables_window_with_boundary_ids(worker):
+    state = _MiniCPMO45Stage0SessionState(session_id="s")
+    runtime = {OPTIONS_KEY: DuplexOptions().model_dump(), "duplex_boundary_token_ids": [1, 2]}
+    worker._prepare_session_context(state, {}, runtime_config=runtime)
+    assert not state.window_enabled
+
+
+def test_stage0_fails_recompute_preemption():
+    for pipeline in (MINICPMO_5_5_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE):
+        assert pipeline.stages[0].recompute_preemption == "fail"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["flush", "deferred", "refused"])
+async def test_tool_commit_submits_one_decode_per_unit(monkeypatch, mode):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: [1], convert_tokens_to_ids=lambda name: 1)
+    monkeypatch.setattr(plugin, "_tokenizer_for", AsyncMock(return_value=tokenizer))
+    plugin.protocol = SimpleNamespace(
+        context=lambda *args: ([1], [2]),
+        stop=17,
+        events=lambda events: [21, 22],
+        codec=SimpleNamespace(parse_and_validate_tools=lambda tools: []),
+    )
+    h = await open_harness(
+        plugin=plugin,
+        auto_response=False,
+        extra_body={"unit_receipts": True, "realtime_tools": [{"type": "function", "name": "lookup"}]},
+    )
+    try:
+        h.session.replace_runtime_config({**h.session.runtime_config, EVENTS: [{"call_id": "a", "output": "ok"}]})
+        await h.run(append_audio(16000, value=0.25))
+        if mode == "deferred":
+            await h.run(commands.Commit(create_response=False))
+        await h.run(append_audio(24000, value=0.5))
+        assert not h.port.submissions
+        if mode == "refused":
+            submit = h.port.submit
+            attempts = []
+
+            async def reject_second(submission):
+                attempts.append(submission)
+                if len(attempts) == 2:
+                    raise RuntimeError("refuse second unit")
+                return await submit(submission)
+
+            monkeypatch.setattr(h.port, "submit", reject_second)
+        await h.run(commands.Commit(create_response=True))
+        if mode == "refused":
+            assert len(attempts) == 2
+            assert len(h.port.submissions) == 1
+            assert not h.session.pending_input_bytes
+            return
+        units = [s.prompt["model_intermediate_buffer"]["duplex"] for s in h.port.submissions]
+        assert [u["seq"] for u in units] == [1, 2, 3]
+        assert [u["final"] for u in units] == [False, False, True]
+        assert ["realtime_item_id" in u["payload"] for u in units] == [False, False, True]
+        assert not any(u["payload"].get("force_listen") for u in units)
+        assert [s.already_submitted for s in h.port.submissions] == [False, True, True]
+        assert [u["runtime_config"].get(APPEND_TEXT_TOKEN_IDS_KEY) for u in units] == [[21, 22], None, None]
+        assert not h.session.runtime_config[EVENTS]
+        assert [unit.input_us for unit in h.runner._unit_tracker._units] == [1000000, 1000000, 500000]
+        assert not h.session.pending_input_bytes
+        audio = [np.frombuffer(pybase64.b64decode(u["payload"]["audio"]), "<f4") for u in units]
+        assert [len(a) for a in audio] == [16000] * 3
+        np.testing.assert_array_equal(np.concatenate(audio), np.repeat([0.25, 0.5, 0], [16000, 24000, 8000]))
+    finally:
+        await close_harness(h)
+
+
+def test_tool_split_keeps_media_on_first_and_ack_on_last():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    payload = {
+        "audio": pybase64.b64encode(bytes(32000 * 4)).decode(),
+        "format": "pcm_f32le",
+        "video_frames": ["frame"],
+        "first_audio_window": True,
+        "realtime_item_id": "item",
+        "final": True,
+    }
+    (first,), last = plugin.split_committed_audio(payload, {TOOLS: []})
+    assert first["video_frames"] == ["frame"] and first["first_audio_window"]
+    assert "video_frames" not in last and "first_audio_window" not in last
+    assert "realtime_item_id" not in first and "final" not in first
+    assert last["realtime_item_id"] == "item" and last["final"]
+    assert plugin.split_committed_audio(payload, {}) == ((), payload)
+
+
+@pytest.mark.parametrize("tools_enabled", [False, True])
+@pytest.mark.parametrize("seq", [1, 2])
+def test_multi_unit_audio_matches_plan(worker, tools_enabled, seq, monkeypatch):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    runtime = {OPTIONS_KEY: DuplexOptions().model_dump(), "duplex_first_append_context_tokens": 0}
+    if tools_enabled:
+        runtime[TOOLS] = []
+        monkeypatch.setattr(plugin.data_plane, "start_tool_stream", lambda *args: None)
+    # A non-tool first prefill consumes a longer first mel window. Tool
+    # sessions instead follow the normal one-second streaming cadence.
+    n = 48000 if seq == 1 else 32000
+    payload = {"audio": pybase64.b64encode(bytes(n * 4)).decode(), "format": "pcm_f32le", "final": True}
+    prefixes, terminal = plugin.split_committed_audio(payload, runtime)
+    assert len(prefixes) == (n // 16000 - 1 if tools_enabled else 0)
+    state = _MiniCPMO45Stage0SessionState(session_id="s", audio_chunk_idx=seq - 1, audio_encoder_chunk_idx=seq - 1)
+    state.options = DuplexOptions()
+    state.tools_enabled = tools_enabled
+    worker._streaming_chunk_size = lambda processor: 16560 if state.audio_encoder_chunk_idx == 0 else 16000
+    if seq > 1:
+        state.pending_terminator_token = 17 if tools_enabled else 5
+    unit = [1, 13, *([7] * 10), 14]
+    for index, part in enumerate([*prefixes, terminal], start=seq):
+        plan = plugin.plan_append(
+            request_id="r",
+            fence=DuplexFence("s", turn_id=1),
+            session_config={},
+            runtime_config=runtime,
+            seq=index,
+            turn_seq=index,
+            payload=part,
+            final=part is terminal,
+            sampling_params=None,
+        )
+        steps = worker._stage_prefill_steps(state, worker._decode_audio_payload(part), seq=index)
+        next(steps)
+        audio = torch.full((10, 1), 7)
+        if not tools_enabled:
+            steps.send(audio)
+        with pytest.raises(StopIteration) as done:
+            steps.send(audio)
+        result = done.value.value
+        expected = (unit if tools_enabled else unit + [2] + unit) + [15]
+        if index > 1:
+            expected = ([17, 2] if tools_enabled else [5, 16, 2]) + expected
+        assert result["input_token_ids"] == expected
+        assert result["inputs_embeds"].flatten().tolist() == expected
+        assert len(plan.prompt["prompt_token_ids"]) == len(expected)
+        if tools_enabled:
+            # Generate through both slots, deferring the sampled terminator
+            # to the next prefill as the scheduler does.
+            decoder = SlotDecoder(16, 18, 17, 19, frozenset({20}), abort=21)
+            sampler = SimpleNamespace(listen=8, chunk_eos=9, turn_eos=10)
+            scores = torch.full((22,), -torch.inf)
+            scores[20] = 1
+            generated = [8]
+            for _ in range(4):
+                generated.append(decoder.sample(scores, generated, sampler, state.options, None))
+            assert generated == [8, 16, 18, 20, 17]
+            state.pending_terminator_token = generated[-1]
+
+
+@pytest.mark.parametrize("size,shape", [((448, 448), (8, 8)), ((1280, 720), (6, 11))])
+def test_frame_embedding_geometry(worker, size, shape):
+    grid = frame_grid(*size)
+    packed = prepare_frame(Image.new("RGB", size))["tgt_sizes"][0][0]
+    assert tuple(packed.tolist()) == grid
+    assert merged_grid(grid) == shape
+    count = worker._vision_block_length(packed)
+    assert count == vision_embedding_count(grid) == shape[0] * shape[1]
+    canvas = Canvas.build(0, 0, [3, *([0] * count), 4], [grid], 3, 4)
+    assert canvas.positions[1:, -1].tolist() == list(shape)

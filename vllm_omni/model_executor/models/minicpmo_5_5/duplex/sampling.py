@@ -31,6 +31,17 @@ _CONTROL_TOKENS = (
 )
 
 
+def must_end_spoken(generated: list[int], turn_eos: int, options: DuplexOptions) -> bool:
+    """The decision and the final chunk EOS both count toward the spoken limit."""
+    return generated[-1] == turn_eos or len(generated) >= options.max_new_speak_tokens_per_chunk - 1
+
+
+def _sampling_logits(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
+    if options.sampling_dtype == "float32" or not logits.is_floating_point():
+        return logits.to(torch.float32, copy=True)
+    return logits.clone()
+
+
 def _penalize(logits: torch.Tensor, history: list[int], options: DuplexOptions) -> None:
     if not history or not options.repetition_window_size or options.repetition_penalty == 1:
         return
@@ -40,10 +51,18 @@ def _penalize(logits: torch.Tensor, history: list[int], options: DuplexOptions) 
     logits[ids] = torch.where(values > 0, values / factor, values * factor)
 
 
+def _validate_logits(logits: torch.Tensor, phase: str) -> None:
+    # A finite maximum permits masked entries but rejects NaN, +inf and all -inf.
+    if not torch.isfinite(logits.max()):
+        raise FloatingPointError(f"Invalid {phase} logits")
+
+
 def _draw(logits: torch.Tensor, options: DuplexOptions, generator: torch.Generator | None) -> int:
-    if not options.temperature or (options.sampling_dtype == "float32" and options.top_k == 1):
-        return int(logits.argmax())
-    values = logits / options.temperature
+    greedy = not options.temperature or (options.sampling_dtype == "float32" and options.top_k == 1)
+    values = logits if greedy else logits / options.temperature
+    _validate_logits(values, "sampling")
+    if greedy:
+        return int(values.argmax())
     if 0 < options.top_k < values.numel():
         cutoff = values.topk(options.top_k).values[-1]
         values.masked_fill_(values < cutoff, -torch.inf)
@@ -62,6 +81,7 @@ class UnitSampler:
     turn_eos: int
     forbidden: tuple[int, ...]
     controls: frozenset[int]
+    private_tokens: tuple[int, ...] = ()
 
     @classmethod
     def from_tokenizer(cls, tokenizer) -> "UnitSampler":
@@ -83,6 +103,11 @@ class UnitSampler:
             token("turn_eos"),
             (token("tts_pad"), *(getattr(tokenizer, "bad_token_ids", None) or ())),
             controls,
+            tuple(
+                value
+                for marker in ("<tool_call>", "</tool_call>", "<|non_spoken_hold|>")
+                if (value := tokenizer.convert_tokens_to_ids(marker)) not in (None, tokenizer.unk_token_id)
+            ),
         )
 
     def decision(
@@ -94,8 +119,7 @@ class UnitSampler:
     ) -> int:
         actions = (self.listen, self.speak)
         pair = logits[[*actions]].float()
-        if not torch.isfinite(pair.max()):
-            raise FloatingPointError("Invalid listen/speak logits")
+        _validate_logits(pair, "listen/speak")
         if options.ls_decision_mode == "binary":
             p_speak = pair.softmax(-1)[1]
             if options.sampling_dtype == "model":
@@ -107,6 +131,13 @@ class UnitSampler:
         del history[: max(0, len(history) - options.repetition_window_size)]
         return actions[action]
 
+    def text_logits(self, logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
+        values = _sampling_logits(logits, options)
+        if options.length_penalty != 1:
+            eos = values[self.turn_eos]
+            values[self.turn_eos] = torch.where(eos > 0, eos / options.length_penalty, eos * options.length_penalty)
+        return values
+
     def text(
         self,
         logits: torch.Tensor,
@@ -115,11 +146,9 @@ class UnitSampler:
         slot_ids: tuple[int, ...],
         generator: torch.Generator | None,
     ) -> int:
-        values = logits.to(torch.float32, copy=True) if options.sampling_dtype == "float32" else logits.clone()
-        if options.length_penalty != 1:
-            eos = values[self.turn_eos]
-            values[self.turn_eos] = torch.where(eos > 0, eos / options.length_penalty, eos * options.length_penalty)
-        values[[self.listen, self.speak, *slot_ids]] = -torch.inf
+        values = self.text_logits(logits, options)
+        values[[self.listen, self.speak, *slot_ids, *self.private_tokens]] = -torch.inf
+        _validate_logits(values, "chunk boundary")
         pre = (
             values.argmax()
             if not options.temperature

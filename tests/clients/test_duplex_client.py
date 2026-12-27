@@ -2150,5 +2150,9 @@ def test_collected_playback_ack_follows_session_capability(supports_playback_ack
     collector.add({"type": "response.created", "response": {"id": "resp-a"}}, received_at_s=1.0)
 
     asyncio.run(acknowledge_collected_playback(_Client(), collector))
-
     assert sent == ([0] if supports_playback_ack else [])
+
+    previous = set(collector.response_ids)
+    collector.add({"type": "response.created", "response": {"id": "resp-b"}}, received_at_s=2.0)
+    asyncio.run(acknowledge_collected_playback(_Client(), collector, exclude=previous))
+    assert sent == ([0, 0] if supports_playback_ack else [])

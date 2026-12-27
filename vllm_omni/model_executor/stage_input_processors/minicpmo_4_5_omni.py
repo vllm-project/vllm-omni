@@ -766,7 +766,7 @@ def _native_duplex_segment_output_ids(
     *,
     request_id: str,
     special_token_ids: Mapping[str, int] | None = None,
-    spoken_tokens: Callable[[list[int]], list[int]] | None = None,
+    spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
 ) -> tuple[list[int], str, bool]:
     """Slice the cumulative thinker output down to the current segment.
 
@@ -776,6 +776,9 @@ def _native_duplex_segment_output_ids(
     """
     bridge_states = getattr(streaming_context, "bridge_states", None)
     if not isinstance(bridge_states, dict):
+        if spoken_tokens is not None:
+            spoken = spoken_tokens(output_ids, special_token_ids or {})
+            return spoken, output_text if spoken == output_ids else "", True
         return output_ids, output_text, True
     state = bridge_states.setdefault("minicpmo45_tts_handoff", {})
     duplex_state = bridge_states.get("duplex")
@@ -804,7 +807,7 @@ def _native_duplex_segment_output_ids(
     turn_start = sent_len == 0 or previous_turn_id != turn_id
     segment_ids = output_ids[sent_len:]
     if spoken_tokens is not None:
-        spoken = spoken_tokens(segment_ids)
+        spoken = spoken_tokens(segment_ids, special_token_ids or {})
         if spoken != segment_ids:
             output_text = ""
         segment_ids = spoken
@@ -1165,7 +1168,7 @@ def llm2tts(
     _streaming_context=None,
     *,
     unit_aligned: bool = False,
-    spoken_tokens: Callable[[list[int]], list[int]] | None = None,
+    spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:

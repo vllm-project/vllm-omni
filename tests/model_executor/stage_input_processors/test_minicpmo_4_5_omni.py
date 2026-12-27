@@ -441,6 +441,7 @@ def test_o5_talker_keeps_one_codec_unit_per_handoff(content, suffix):
         output_ids=[9304, *content, 9308],
         row_ids=[101, 102, 9304, *content],
     )
+    source.outputs[0].multimodal_output["meta"]["duplex_tools_enabled"] = 0
     context = StreamingInputState(
         bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
         source_token_decoder=lambda ids, **_: "unfinished" if 21 in ids else "",
@@ -461,7 +462,9 @@ def test_o55_tool_unit_forwards_tts_pad_with_its_own_hidden_row() -> None:
     spoken = [9304, 9311, 9308]
     ids = [*spoken, 248160, 248161, 248163, 248162]
     source, latent = _native_source([101], ids, [101, *ids[:-1]])
-    source.outputs[0].multimodal_output["meta"]["tts_pad_token_id"] = 9311
+    source.outputs[0].multimodal_output["meta"].update(
+        tts_pad_token_id=9311, spoken_end_token_id=248160, non_spoken_end_token_id=248162, duplex_tools_enabled=1
+    )
     context = StreamingInputState(bridge_states={"duplex": {"epoch": 0, "model_turn_id": 1}})
     (prompt,) = o55_handoff([source], prompt=[{}], _streaming_context=context)
     info = prompt["model_intermediate_buffer"]

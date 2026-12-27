@@ -5,13 +5,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 from xml.etree import ElementTree
 
+from tokenizers.decoders import DecodeStream
+
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+
+from .tool_sampling import SlotDecoder
+from .units import ToolUnit, parse_unit
 
 TOOLS = "minicpmo55_tools"
 EVENTS = "minicpmo55_events"
@@ -50,14 +55,18 @@ class ToolProtocol:
         self.ordinary = codec.O5OrdinaryTokenizer(tokenizer)
         self.start = self.token("<tool_call>")
         self.end = self.token("</tool_call>")
-        self.spoken_end = self.token("</ai_spoken_slot>")
-        self.stop = self.token("</ai_non_spoken_slot>")
+        try:
+            slots = SlotDecoder.from_tokenizer(tokenizer)
+        except ValueError as exc:
+            raise DuplexRuntimeConfigError(str(exc)) from exc
+        self.spoken_end = slots.spoken_end
+        self.stop = slots.non_spoken_end
+        self.abort = self.token("<|non_spoken_abort|>")
         self.listen = self.token("<|listen|>")
         self.turn_end = self.token("<|turn_eos|>")
         self.spoken_boundaries = frozenset(
             self.token(t)
             for t in (
-                "</ai_spoken_slot>",
                 "<|listen|>",
                 "<|tts_eos|>",
                 "<|chunk_eos|>",
@@ -65,6 +74,15 @@ class ToolProtocol:
                 "<unit>",
                 "</unit>",
             )
+        )
+
+    def parse_unit(self, ids: Sequence[int]) -> ToolUnit | None:
+        return parse_unit(
+            ids,
+            spoken_end=self.spoken_end,
+            stop=self.stop,
+            listen=self.listen,
+            spoken_boundaries=self.spoken_boundaries,
         )
 
     @classmethod
@@ -129,6 +147,7 @@ class ToolStream:
     fragment: list[int] | None = None
     sequence: Iterator[int] = field(default_factory=lambda: count(1))
     consumed: int = 0
+    decoder: DecodeStream | None = None
 
     @classmethod
     def create(cls, protocol, tools):
@@ -138,7 +157,9 @@ class ToolStream:
     def feed(self, ids):
         protocol = self.protocol
         for token in ids:
-            if token == protocol.start:
+            if token == protocol.abort:
+                self.fragment = None
+            elif token == protocol.start:
                 self.fragment = []
             elif token == protocol.end and self.fragment is not None:
                 fragment, self.fragment = self.fragment, None
@@ -149,8 +170,8 @@ class ToolStream:
                     if name not in self.definitions:
                         raise ValueError("Undeclared function")
                     call = protocol.serializer.deserialize_tool_call(wire, self.definitions[name])
-                except (ElementTree.ParseError, ValueError):
-                    yield {"error_code": "invalid_tool_call", "error_message": "Invalid MiniCPM-o tool call"}
+                except (ElementTree.ParseError, ValueError, TypeError):
+                    yield {"error_code": "invalid_tool_call", "error": "Invalid MiniCPM-o tool call"}
                     continue
                 yield {
                     "function_call": {

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .geometry import merged_grid
+
 
 def apply_canvas_positions(positions: torch.Tensor, buffers: list[dict], seq_token_counts: list[int]) -> None:
     """Consume this step's Canvas slices in batch order, leaving padding and warmup rows intact."""
@@ -37,10 +39,10 @@ class Canvas:
         pos = start + delta
         cursor = 0
         positions = torch.empty((3, len(ids)), dtype=torch.long)
-        for h, w in grids:
+        for grid in grids:
             i = ids.index(image_start, cursor)
             j = ids.index(image_end, i + 1)
-            height, width = h // 4, w // 4
+            height, width = merged_grid(grid)
             if j - i - 1 != height * width or not height or not width:
                 raise ValueError("Vision embedding count does not match the scheduled patch grid")
             positions[:, cursor:i] = torch.arange(pos, pos + i - cursor)

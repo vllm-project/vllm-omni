@@ -552,6 +552,7 @@ and returns text over the duplex endpoint.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800 \
     --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
 ```
 
@@ -576,10 +577,10 @@ until turn EOS. Set `ls_speak_threshold`, `force_listen_count` or
 `max_new_speak_tokens_per_chunk` in the session's `extra_body` to customize
 this behavior. The token budget includes the decision and chunk terminator.
 
-Set `top_k` and `top_p` on the session. Non-null session values take
+Set `temperature`, `top_k` and `top_p` on the session. Non-null session values take
 precedence over the same keys in `extra_body`. Clearing a field with
 `null` restores the corresponding `extra_body` value or the model default
-(`top_k=100`, `top_p=0.8`).
+(`temperature=0.7` without tools or `0.0` with tools, `top_k=100`, `top_p=0.8`).
 
 The session option `extra_body.sampling_dtype` defaults to `"model"`.
 It preserves the LM head dtype for chunk termination and text sampling,
@@ -610,6 +611,23 @@ these fields in the session payload.
 }
 ```
 
+In Python, pass the tools through the preset's `extra_body` and use the
+resulting config when opening the client.
+
+```python
+from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
+
+config = create_duplex_session_config(
+    modalities=("text",),
+    instructions="Use lookup to check the current order.",
+    extra_body={"realtime_tools": [{
+        "type": "function",
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {}},
+    }]},
+)
+```
+
 On `response.output_item.done`, check for an item of type `function_call`.
 Validate the name and JSON arguments before running the function. Send a
 string result with `await client.send_function_call_output(call_id, result)`
@@ -619,12 +637,19 @@ greedy decoding with a spoken budget of 24 tokens and non-spoken budgets
 of 45 tokens while listening and 25 while speaking. Set `agent_prefix`
 in `extra_body` to place a voice instruction before the reference audio.
 
+With tools enabled, the server splits buffered audio longer than one second
+into one-second units and pads the last unit with silence. Each unit gets
+its own spoken and non-spoken decoding steps, so speech and unfinished
+tool calls can continue across units. Committing a long recording at once
+can delay the final response.
+
 For speech output, select `minicpmo_5_5_audio.yaml` and request both
 `audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
 and the vocoder shares GPU 1. This profile needs the checkpoint's
 `assets/token2wav_causal_vocoder` directory
-and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Supply a
-reference WAV in `ref_audio`, for example the checkpoint's `assets/ref_audio_en.wav`.
+and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Pass a WAV in
+`ref_audio` to override the default voice. The server searches the checkpoint
+for `assets/ref_audio_en.wav` and then `assets/ref_audio_zh.wav`.
 
 When customizing stage 1, keep both RoPE overrides in `hf_overrides`.
 They let the Talker use 1D positions while the Thinker uses Canvas M-RoPE.

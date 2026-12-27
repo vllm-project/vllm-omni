@@ -7,7 +7,7 @@ import torch
 from PIL import Image
 from vllm.model_executor.models.idefics2_vision_model import Idefics2VisionEmbeddings
 
-from .plugin import frame_grid
+from .geometry import frame_grid
 
 
 def prepare_frame(frame: Image.Image) -> dict:

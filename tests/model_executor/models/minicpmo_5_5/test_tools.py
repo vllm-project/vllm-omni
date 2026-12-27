@@ -3,6 +3,7 @@
 """MiniCPM-o 5.5 tool sessions require neither weights nor a running engine here."""
 
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOpt
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import EVENTS, ToolStream, tool_definitions
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.units import parse_unit
 from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import spoken_tokens
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -31,17 +33,18 @@ def test_tool_declarations():
 
 
 def test_spoken_only_handoff():
+    special = {"spoken_end_token_id": 248160, "non_spoken_end_token_id": 248162, "listen_token_id": 1}
     listen = [1, 248160, 248161, 8, 248162]
     speak = [2, 3, 4, 248160, 248161, 9, 248162]
-    assert spoken_tokens([2, 3, 4]) == [2, 3, 4]
-    assert spoken_tokens(listen + speak) == [2, 3, 4]
+    assert spoken_tokens([2, 3, 4], special) == [2, 3, 4]
+    assert spoken_tokens(listen + speak, special) == [2, 3, 4]
     with pytest.raises(ValueError, match="spoken slot"):
-        spoken_tokens([2, 248162])
+        spoken_tokens([2, 248162], special)
 
 
 @pytest.mark.parametrize("first,spoken,budget", [(1, [1], 3), (2, [2, 4, 3], 2)])
 def test_tool_unit_boundaries(first, spoken, budget):
-    decoder = SlotDecoder(5, 6, 7, 8, frozenset({9}))
+    decoder = SlotDecoder(5, 6, 7, 8, frozenset({9}), abort=0)
     sampler = SimpleNamespace(listen=1, chunk_eos=3, turn_eos=4)
     opts = DuplexOptions(temperature=0.0, listening_budget=3, speaking_budget=2)
 
@@ -74,6 +77,12 @@ def lookup_protocol():
     return SimpleNamespace(
         start=1000,
         end=1001,
+        abort=1003,
+        stop=7,
+        spoken_end=5,
+        listen=1,
+        spoken_boundaries={1, 5},
+        parse_unit=partial(parse_unit, spoken_end=5, stop=7, listen=1, spoken_boundaries={1, 5}),
         codec=codec,
         serializer=codec,
         ordinary=SimpleNamespace(
@@ -127,9 +136,9 @@ def test_late_tool_response_survives_an_inflight_append():
     assert plugin.reconcile_submitted_runtime(remaining, remaining)[EVENTS] == []
 
 
-def test_listen_decision_uses_most_recent_slot_and_not_just_stop_token():
+def test_listen_decision_uses_most_recent_slot_and_not_just_stop_token(lookup_protocol):
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
-    protocol = SimpleNamespace(stop=7, listen=1, spoken_boundaries={1, 5})
+    protocol = lookup_protocol
     plugin.protocol = protocol
     plugin.data_plane.streams["session"] = ToolStream(protocol, {})
     completion = SimpleNamespace(token_ids=[7], cumulative_token_ids=[2, 5, 6, 9, 7, 1, 5, 6, 9, 7])
@@ -147,21 +156,9 @@ def test_listen_decision_uses_most_recent_slot_and_not_just_stop_token():
     assert "session" not in plugin.data_plane.streams
 
 
-def test_two_calls_in_listen_unit_published_once_and_no_private_text():
+def test_two_calls_in_listen_unit_published_once_and_no_private_text(lookup_protocol):
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
-    protocol = SimpleNamespace(
-        start=1000,
-        end=1001,
-        stop=7,
-        spoken_end=5,
-        listen=1,
-        serializer=SimpleNamespace(
-            deserialize_tool_call=lambda *args: SimpleNamespace(function=SimpleNamespace(arguments={}))
-        ),
-        ordinary=SimpleNamespace(
-            decode_ordinary=lambda ids: bytes(ids).decode(), is_ordinary_token_id=lambda i: i < 256
-        ),
-    )
+    protocol = lookup_protocol
     plugin.data_plane.streams["session"] = ToolStream(protocol, {"lookup": object()})
     call = [1000, *b'<function name="lookup"/>', 1001]
     ids = [1, 5, 6, *b"private", *call, *call, 7]

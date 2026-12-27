@@ -28,6 +28,7 @@ class _TurnState(BatchedToken2WavState):
     pending: tuple[int, ...] = ()
     flushed: bool = False
     mel_floor: int = 0
+    started: bool = True
 
 
 class CausalVocoder:
@@ -63,7 +64,7 @@ class CausalVocoder:
         """Consume fresh codes, retaining the causal lookahead across units."""
         decoder = copy(self.decoder)
         decoder.bounded_vocoder = copy(self.decoder.bounded_vocoder)
-        if item.previous is None:
+        if item.previous is None or not item.previous.token2wav.started:
             decoder.set_stream_cache(item.prompt_wav)
             pending = [SILENCE_CODE] * 3 if self.silence_prefix else []
             decoder.prefix_mel_floor_frames = 2 if self.silence_prefix else 0
@@ -108,9 +109,8 @@ class CausalVocoder:
     def _render(self, decoder, pending: list[int], flushed: bool, final: bool) -> torch.Tensor:
         lookahead = decoder.flow.pre_lookahead_len
         block = CODES_PER_SECOND + lookahead
-        threshold = block if flushed or final else FIRST_FLUSH_MIN
         parts = []
-        while len(pending) >= threshold:
+        while len(pending) >= (block if flushed or final or parts else FIRST_FLUSH_MIN):
             codes = pending[:block]
             parts.append(decoder.stream(codes, last_chunk=False, return_waveform=True))
             del pending[: len(codes) - lookahead]
@@ -130,6 +130,8 @@ class CausalVocoder:
 class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
     """Reuse transport, reference audio normalization and epoch handling from 4.5."""
 
+    default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
+
     def _prepare_reference(self, audio, sample_rate: int) -> tuple[torch.Tensor, int]:
         wave = torch.as_tensor(audio, dtype=torch.float32, device="cpu")
         if wave.ndim == 2:
@@ -145,7 +147,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             self._ref_prefetch_enabled = False
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
-                silence_prefix=self.vllm_config.additional_config.get("tts_silence_prefix", True),
+                silence_prefix=(self.vllm_config.additional_config or {}).get("tts_silence_prefix", True),
             )
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
@@ -153,10 +155,12 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         for item in items:
             if not item.has_payload:
                 continue
-            if not item.tokens.numel() and item.last_chunk and item.previous is None:
-                pending[item.state_id] = None
-                continue
-            outputs[item.output_index], state = self.backend.decode(item)
+            if not item.tokens.numel() and (item.previous is None or not item.previous.token2wav.started):
+                # Empty boundaries still consume a chunk sequence number. Keep
+                # the transport cursor without starting a decoder or emitting silence.
+                state = _TurnState({}, {}, started=False)
+            else:
+                outputs[item.output_index], state = self.backend.decode(item)
             pending[item.state_id] = (
                 None
                 if item.last_chunk

@@ -13,7 +13,7 @@ from a local checkpoint. Maintenance follows the MiniCPM-o model code.
 | Task | Input | Output |
 | --- | --- | --- |
 | Realtime duplex | Mono 16 kHz PCM16 audio in one-second units, optionally paired with a video frame | Listen or Speak decisions and text |
-| Realtime duplex with speech | Same input plus a reference WAV for the assistant voice | Text and mono 24 kHz PCM16 speech |
+| Realtime duplex with speech | Same input plus an optional reference WAV for the assistant voice | Text and mono 24 kHz PCM16 speech |
 
 | Profile | H100 placement | Settings |
 | --- | --- | --- |
@@ -39,9 +39,13 @@ downsampling. The tokenizer and processor must support duplex sessions.
 | vLLM-Omni | A checkout containing both profiles above, with the CUDA runtime installed |
 | Speech only | Causal StepAudio2 from `minicpmo-utils[tts]>=2.0.2`, a working WAV decoder and `assets/token2wav_causal_vocoder` under the checkpoint |
 
-Run this import check in the serving environment before allocating devices.
+The stock vLLM 0.35.0 build lacks this model. Until a compatible release
+is available, use a build containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852).
+The default CUDA image alone is insufficient. Check both installed versions
+and run this import check in the serving environment before allocating devices.
 
 ```bash
+python -m pip show vllm vllm-omni
 python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 ```
 
@@ -59,10 +63,17 @@ The Thinker-only profile has configuration test coverage.
 
 ## Command
 
-Run from the repository root. Use one profile at a time.
+Run from the repository root. Use one profile at a time. Allow up to 30 minutes
+for cold initialization. Reuse a writable FlashInfer cache across launches
+with the same CUDA and GPU configuration.
+
+```bash
+export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$HOME/.cache/flashinfer}"
+```
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800 \
     --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
 ```
 
@@ -73,6 +84,7 @@ TorchCodec, make sure it can load the FFmpeg shared libraries.
 ```bash
 python -c "from stepaudio2 import Token2wav; import torchaudio; torchaudio.load('reference.wav')"
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800 \
     --deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml
 ```
 
@@ -97,6 +109,10 @@ python examples/online_serving/barge_in_client.py \
 
 Check that spoken responses produce playable 24 kHz WAV files and that the
 session closes. A Listen decision alone produces no waveform.
+Repeat without `--ref-audio` to use the bundled `assets/ref_audio_en.wav`
+or, when absent, `assets/ref_audio_zh.wav`. On explicit cancellation the
+runner discards the interrupted request and starts a new epoch. Do not
+assume that the old request's KV cache survives cancellation.
 
 ## Supported features
 
