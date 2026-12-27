@@ -573,8 +573,6 @@ class LoRAManager:
         equal sum(scale_i * B_i @ A_i @ x); see _compose_lora_models().
         """
         if lora_requests is None:
-            # No adapter: scales carry no meaning (and may be empty), so
-            # deactivate without reading them.
             self.set_active_adapter(None)
             return
         if isinstance(lora_requests, LoRARequest):

@@ -1480,8 +1480,6 @@ class DiffusionWorker:
             request = req
 
         if self.lora_manager is not None:
-            # Never swallow a failure here, including for adapter-free requests:
-            # a failed deactivation would serve the previous request's adapter.
             self.lora_manager.set_request_adapters(
                 request.sampling_params.lora_request, request.sampling_params.lora_scale
             )
@@ -1513,7 +1511,6 @@ class DiffusionWorker:
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            # Failures propagate even without an adapter; see execute_model.
             self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
@@ -1531,8 +1528,6 @@ class DiffusionWorker:
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
         try:
-            # Inside the guard so a failed (de)activation retires the scheduled
-            # step state exactly like a model error.
             self._activate_step_lora(scheduler_output)
             new_reqs = scheduler_output.scheduled_new_reqs
             tune_ctx = self._flashinfer_autotune_context(
@@ -1599,7 +1594,6 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
-        # Failures propagate even without an adapter; see execute_model.
         self.lora_manager.set_request_adapters(lora_request, lora_scale)
 
     def remove_lora(self, adapter_id: int) -> bool:

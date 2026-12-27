@@ -2453,8 +2453,6 @@ def test_set_active_adapters_single_and_empty_fall_back(monkeypatch):
 
 @pytest.mark.parametrize("scales", [[], 1.0])
 def test_no_adapter_request_deactivates_without_reading_scales(monkeypatch, scales):
-    """An adapter-free request after an adapter request must suspend the
-    adapter whatever its (meaningless) scales are, including an empty list."""
     adapter_id = 7
     req = _dummy_lora_request(adapter_id)
     manager, layer = _suspend_harness(monkeypatch, adapter_id)

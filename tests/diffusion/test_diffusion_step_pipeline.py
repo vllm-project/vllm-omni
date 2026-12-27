@@ -1365,9 +1365,12 @@ class TestRunner:
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-        runner.pipeline = SimpleNamespace(
-            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
-        )
+
+        def step_wait(request_state: object) -> StepWait:
+            waits.append(request_state)
+            return StepWait()
+
+        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=step_wait)
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
@@ -1884,7 +1887,6 @@ class TestWorker:
         assert worker._step_lora_state == {"unscheduled": (None, 0.5)}
 
     def test_no_adapter_activation_failure_retires_scheduled_lora_state(self):
-        """A failed deactivation must fail the step, not run it on the stale adapter."""
         worker = _make_step_worker(lora_manager=_FailingLoRAManager())
         worker._step_lora_state["unscheduled"] = (None, 0.5)
         forwards: list[object] = []
