@@ -99,6 +99,7 @@ def _worker(rank, device_type, offload_mode, init_method, use_flashinfer=False):
             for config in configs:
                 if device_type == "cpu":
                     config.parallel_config.ulysses_a2a_backend = "nccl"
+                    config.cache_config = {"minimax_h3_adaln_cache": False}
                 config.diffusion_attention_config = attention
                 config.enforce_eager = True
                 config.diffusion_compile_granularity = "regional"

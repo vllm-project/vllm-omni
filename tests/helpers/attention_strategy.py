@@ -29,9 +29,10 @@ def configure_strategy_test(monkeypatch, device, role, *, parallel=False, use_fl
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
     if not parallel:
         monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kw: NoParallelAttention())
-    # Substitute just the CUDA provider with CPU numerical attention. Preserve
-    # the real model, layout selection, metadata, weights and compiler.
     if device == "cpu":
+        from vllm.model_executor.layers.utils import default_unquantized_gemm
+
+        monkeypatch.setattr(linear, "dispatch_unquantized_gemm", lambda *args, **kwargs: default_unquantized_gemm)
         monkeypatch.setattr(
             layer_mod, "get_attn_backend_for_role", lambda **kw: (SDPABackend, kw["attention_config"].default)
         )
