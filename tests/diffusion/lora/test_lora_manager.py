@@ -2404,7 +2404,6 @@ def test_set_active_adapters_composes_and_caches(monkeypatch):
     assert len(manager._composed_adapters) == 2
     assert activations[-1][0] != composed_id
 
-    # Same ids and scales, different path: must not reuse the cached stack.
     other = LoRARequest(lora_name="other", lora_int_id=2, lora_path="/tmp/other")
     with pytest.raises(ValueError, match="already used"):
         manager.set_active_adapters([req1, other], [0.5, 1.0])

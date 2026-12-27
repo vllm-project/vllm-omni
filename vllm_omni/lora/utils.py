@@ -12,13 +12,11 @@ if TYPE_CHECKING:
 
 
 def canonical_lora_path(lora_path: str) -> str:
-    """One spelling per local adapter; non-local strings (e.g. HF repo ids) pass through."""
     expanded = os.path.expanduser(lora_path)
     return os.path.realpath(expanded) if os.path.exists(expanded) else lora_path
 
 
 def _adapter_files(path: str) -> list[str]:
-    """Adapter files, including one subdirectory level (e.g. cold/ and warm/ banks)."""
     if not os.path.isdir(path):
         return [path] if os.path.isfile(path) else []
     entries = list(os.scandir(path))
@@ -32,8 +30,7 @@ def stable_lora_int_id(lora_path: str) -> int:
     vLLM uses `lora_int_id` as the adapter's cache key. Python's built-in
     `hash()` is intentionally randomized per process (PYTHONHASHSEED), which
     makes it unsuitable for persistent IDs. This helper derives a stable
-    63-bit positive integer from the adapter path: the same for every spelling
-    of a local path, and new when its files are rewritten.
+    63-bit positive integer from the adapter path.
     """
     path = canonical_lora_path(lora_path)
     identity = [path]

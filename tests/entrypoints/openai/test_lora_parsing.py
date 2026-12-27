@@ -125,7 +125,7 @@ class TestLocalAdapterId:
         root = tmp_path / "foo"
         weights = self._adapter(root / subdir)
         before = self._id(root)
-        weights.write_bytes(b"v2")  # same size
+        weights.write_bytes(b"v2")
         assert self._id(root) != before
 
     def test_unreadable_adapter_is_a_value_error(self, tmp_path, monkeypatch) -> None:

@@ -202,7 +202,7 @@ class LoRAManager:
         self._active_adapter_id: int | None = None
         self._active_scale = 1.0
         self._adapter_scales: dict[int, float] = {}  # adapter_id -> external scale
-        self._adapter_paths: dict[int, str] = {}  # adapter_id -> canonical source path
+        self._adapter_paths: dict[int, str] = {}
 
         # LRU cache tracking (adapter_id -> last_used_time)
         self._adapter_access_order: OrderedDict[int, float] = OrderedDict()
@@ -514,7 +514,6 @@ class LoRAManager:
         return sub_suffixes
 
     def _check_adapter_path(self, lora_request: LoRARequest) -> None:
-        """Refuse to serve cached weights for an id that now names a different adapter."""
         cached = self._adapter_paths.get(lora_request.lora_int_id)
         if cached is not None and cached != canonical_lora_path(lora_request.lora_path):
             raise ValueError(
