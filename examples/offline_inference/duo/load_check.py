@@ -31,6 +31,7 @@ Usage::
 
     python examples/offline_inference/duo/load_check.py \
         --model /path/to/Duo-1.0-causal-base \
+        --adapter /path/to/realization_adapter.safetensors \
         --deploy-config vllm_omni/deploy/duo_causal_4gpu.yaml
 """
 
@@ -40,6 +41,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 BACKBONE_ARCH = "DuoPipeline"
 
@@ -65,29 +67,6 @@ DUO_OPTIONS = {
     "alpha": 128,
     "role_embedding": False,
 }
-
-
-def ensure_backbone_config(backbone: Path) -> None:
-    """Give the Diffusers-style backbone config the key the native loader routes on.
-
-    ``resolve_model_class_name`` returns a single-element ``architectures``
-    verbatim, which is how DuoPipeline is selected. Do **not** add a
-    ``model_type``: ``minimax_h3_dit`` is not a Transformers architecture, and
-    writing it makes ``AutoConfig`` reject the directory before the diffusion
-    loader ever looks at ``architectures``.
-    """
-    path = backbone / "config.json"
-    cfg = json.loads(path.read_text())
-    if cfg.get("architectures") == [BACKBONE_ARCH] and "model_type" not in cfg:
-        return
-    backup = backbone / "config.json.orig"
-    if not backup.exists():
-        backup.write_text(json.dumps(cfg, indent=2))
-    # A stale model_type from an earlier patch attempt must not survive.
-    cfg.pop("model_type", None)
-    cfg["architectures"] = [BACKBONE_ARCH]
-    path.write_text(json.dumps(cfg, indent=2))
-    print(f"patched {path} with architectures=[{BACKBONE_ARCH}]")
 
 
 def main() -> int:
@@ -118,7 +97,6 @@ def main() -> int:
 
     root = Path(args.model)
     backbone = root / "realization" / "backbone"
-    ensure_backbone_config(backbone)
     adapter = Path(args.adapter)
     if not adapter.is_file():
         raise SystemExit(f"adapter not found: {adapter}")
@@ -128,26 +106,38 @@ def main() -> int:
 
     from vllm_omni.entrypoints.omni import Omni
 
-    print(f"deploy={args.deploy_config}")
-    print(f"model={backbone}")
-    print(f"adapter={adapter}")
-    engine = Omni(
-        model=str(backbone),
-        deploy_config_path=args.deploy_config,
-        model_class_name=BACKBONE_ARCH,
-        # Pass TP explicitly. Measured on 4xA100 with the released causal-base
-        # bundle: with only the deploy config's `tensor_parallel_size: 4` the
-        # engine resolved one stage at TP=1 and put all 66 GB on device 0
-        # (OOM on the first denoise step); with this argument the four workers
-        # report 16.6 GiB each.
-        tensor_parallel_size=args.tensor_parallel_size,
-        step_execution=True,
-        # Duo stage options, see the module docstring.
-        model_config={"duo": options},
-        disable_log_stats=True,
-    )
-    print("engine constructed")
-    print("stage0 metadata:", engine.engine.get_stage_metadata(0))
+    with TemporaryDirectory(prefix="duo-backbone-") as directory:
+        staged = Path(directory)
+        cfg = json.loads((backbone / "config.json").read_bytes())
+        cfg.pop("model_type", None)
+        cfg["architectures"] = [BACKBONE_ARCH]
+        (staged / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for source in backbone.absolute().iterdir():
+            if source.name.endswith((".safetensors", ".index.json")):
+                (staged / source.name).symlink_to(source)
+
+        print(f"deploy={args.deploy_config}")
+        print(f"model={backbone}")
+        print(f"adapter={adapter}")
+        engine = Omni(
+            model=str(staged),
+            deploy_config_path=args.deploy_config,
+            model_class_name=BACKBONE_ARCH,
+            # Pass TP explicitly. Measured on 4xA100 with the released causal-base
+            # bundle: with only the deploy config's `tensor_parallel_size: 4` the
+            # engine resolved one stage at TP=1 and put all 66 GB on device 0
+            # (OOM on the first denoise step); with this argument the four workers
+            # report 16.6 GiB each.
+            tensor_parallel_size=args.tensor_parallel_size,
+            step_execution=True,
+            # Duo stage options, see the module docstring.
+            model_config={"duo": options},
+            disable_log_stats=True,
+        )
+        try:
+            print("stage0 metadata:", engine.engine.get_stage_metadata(0))
+        finally:
+            engine.close()
     print("LOAD CHECK DONE")
     return 0
 

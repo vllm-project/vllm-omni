@@ -8,13 +8,8 @@
 # and pass via adapter_path with adapter_format="torchtitan_split_qkv"; do not
 # set backbone_includes_adapter=True), and no online FP8 conversion.
 #
-# The Realization backbone ships a Diffusers-style config.json carrying only
-# `_class_name`. Add ONLY a single `architectures` entry pointing at
-# DuoPipeline — do NOT add `model_type` (e.g. `minimax_h3_dit`), because
-# `AutoConfig` rejects unknown Transformers architectures before the diffusion
-# loader reads `architectures` (see examples/offline_inference/duo/load_check.py):
-#
-#   {"_class_name": "MiniMaxH3DiTModel", "architectures": ["DuoPipeline"], ...}
+# examples/offline_inference/duo/load_check.py stages a private DuoPipeline
+# config and links the original shards. Leave the released config unchanged.
 pipeline: duo
 async_chunk: false
 trust_remote_code: true
