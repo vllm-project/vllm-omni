@@ -456,7 +456,9 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
                 await asyncio.gather(pump, audio_ready, text_ready, listen_ready, return_exceptions=True)
 
 
-async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
+async def _warmup_duplex_realtime(
+    app, args, warmup_frames: int, bound_address: tuple[str, int] | tuple[str, int, int, int] | str
+) -> None:
     """Run throwaway realtime sessions before real clients are admitted.
 
     Video-required models send one short non-silent audio chunk and one image
@@ -465,8 +467,9 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
     until this finishes (see ``duplex_warmup_done``).
     Multiple frontends each probe their owned groups through the local engine;
     the single-frontend path retains its public websocket probe. That probe
-    carries the server's API key, so it connects directly to the address the
-    server listens on, and a Unix socket gets no probe.
+    carries the server's API key, so it goes only to ``bound_address``, the
+    ``getsockname()`` of the server's socket, or to loopback when that is a
+    wildcard address. A Unix socket gets no probe.
     """
     warmup_done = getattr(app.state, "duplex_warmup_done", None)
     try:
@@ -488,13 +491,11 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
         kind = startup_warmup_kind(plugin, warmup_frames)
         if kind is None:
             return
-        if getattr(args, "uds", None):
+        if isinstance(bound_address, str):
             logger.warning("Duplex warmup skipped: the server listens on a Unix socket.")
             return
-        host = getattr(args, "host", None)
-        if host in (None, "", "0.0.0.0", "::", "localhost"):
-            host = "127.0.0.1"
-        address = join_host_port(host, args.port)
+        host, port = bound_address[:2]
+        address = join_host_port({"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host), port)
         served = getattr(args, "served_model_name", None)
         if isinstance(served, list | tuple) and served:
             model_name = served[0]

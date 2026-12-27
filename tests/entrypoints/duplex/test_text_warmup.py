@@ -113,7 +113,7 @@ async def test_websocket_text_warmup_seeds_before_open_and_closes_normally(monke
         "AsyncClient",
         lambda **kwargs: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(200))),
     )
-    await warmup._warmup_duplex_realtime(app, _Args(), 1)
+    await warmup._warmup_duplex_realtime(app, _Args(), 1, ("127.0.0.1", 8099))
     session = socket.sent[0]["session"]
     assert isinstance(session, dict)
     assert session["modalities"] == ["text"]
