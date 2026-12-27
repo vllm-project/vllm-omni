@@ -25,6 +25,18 @@ def serving_chat():
     return object.__new__(OmniOpenAIServingChat)
 
 
+def test_multistage_chat_preserves_legacy_image_url_extraction(serving_chat):
+    content = [
+        {"type": "image_url", "image_url": {"url": "unsupported://first"}},
+        {"type": "image_url", "image_url": {"url": "data:imagex/png;base64,ZGVm"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+    ]
+    _, references = serving_chat._extract_diffusion_prompt_and_images_from_messages(
+        [{"role": "user", "content": content}]
+    )
+    assert references == ["ZGVm", "YWJj"]
+
+
 def test_edit_references_accept_pil_and_base64_in_order(serving_chat):
     serving_chat._diffusion_engine = SimpleNamespace(stage_configs=[None, None])
     source = Image.new("RGB", (3, 2), color="red")
