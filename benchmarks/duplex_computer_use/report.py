@@ -59,19 +59,23 @@ def aggregate(trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, 
 def _tool_trace(trial: Mapping[str, object]) -> Counter:
     """A tool reply alone cannot establish a hit, or tie an action to a consumed frame."""
     calls = [row for row in trial["trace"] if "call_id" in row]
-    moves = {row["moved_to_layout"]: row for row in calls if "moved_to_layout" in row}
-    hits = {row["layout"]: row for row in calls if row.get("outcome") == HIT}
+    # The reader can receive a click while the writer awaits send(). Use event
+    # order even when a replay clock gives several callbacks the same timestamp.
+    silent = {target["layout"] for target in _of_kind(trial, FOLLOW_UP)}
+    replied_layouts = set()
+    first_sends = {}
     verified = 0
-    for target in _of_kind(trial, FOLLOW_UP):
-        previous = moves.get(target["layout"])
-        hit = hits.get(target["layout"])
-        if (
-            previous
-            and hit
-            and previous.get("result_sent_at_s", math.inf) <= hit["at_s"]
-            and previous.get("first_frame_at_s", math.inf) <= hit["at_s"]
-        ):
-            verified += 1
+    for row in trial["trace"]:
+        if row["kind"] == "tool_result_sent":
+            if row["moved_to_layout"] is not None:
+                replied_layouts.add(row["moved_to_layout"])
+        elif row["kind"] == "frame_sent":
+            layout = row["layout"]
+            first_sends.setdefault(layout, layout in replied_layouts)
+        elif row["kind"] == "click" and "call_id" in row and row["outcome"] == HIT:
+            layout = row["layout"]
+            if layout in silent and first_sends.get(layout):
+                verified += 1
     return Counter(
         calls=len(calls),
         results_sent=sum("result_sent_at_s" in row for row in calls),
@@ -197,12 +201,12 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
         )
     for result in results:
         trace = result["summary"].get("tool_trace")
-        if trace:
+        if trace and result["config"]["path"] == "native-tools":
             targets = result["summary"]["kinds"][FOLLOW_UP]["targets"]
             lines.append(
                 f"\n{label(result['config'])}: {trace['results_sent']}/{trace['calls']} tool results sent, "
                 f"{trace['rejected']} rejected calls, {trace['verified_silent_hits']}/{targets} silent targets "
-                "hit after a tool result and capture of the moved layout."
+                "hit after sending the tool result and then the first frame of the moved layout."
             )
     return "\n".join(lines) + "\n"
 

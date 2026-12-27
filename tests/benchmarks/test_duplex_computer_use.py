@@ -602,9 +602,9 @@ def test_the_real_plugins_accept_each_session(path):
 @pytest.mark.parametrize("n", [1, 2, 4, 8])
 def test_concurrent_served_waves(n, tmp_path, monkeypatch):
     """Each invocation gets a separate world. A failed session cannot cancel its siblings."""
-    active = set()
-    waves = []
-    worlds = []
+    active: set[int] = set()
+    waves: list[list[int]] = []
+    worlds: list[World] = []
     monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
 
     async def run(self, voice):
@@ -725,7 +725,10 @@ def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
     async def send(call_id, result):
         sent.append((call_id, result))
 
-    path.client = SimpleNamespace(send_function_call_output=send)
+    async def append(pcm, *, video_frames):
+        assert len(video_frames) == 1
+
+    path.client = SimpleNamespace(send_function_call_output=send, append_audio=append)
     world.episode.speak(ends_at=paths.time.monotonic())
     _, initial = world.capture("camera")
 
@@ -739,7 +742,8 @@ def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
         await click("miss", _miss_point(world.episode))
         first = world.episode.screen.centres[world.episode.target]
         await click("first", first)
-        _, moved = world.capture("camera")
+        await path.send_input(bytes(6400), end_us=1_000_000, frame=True)
+        moved = next(row for row in world.trace if row["kind"] == "frame" and row["layout"] == 1)
         world.capture("camera")
         await click("stale", first)
         await click("retry", world.episode.screen.centres[world.episode.target])
@@ -788,3 +792,54 @@ def test_tool_trace_does_not_claim_failed_send():
         asyncio.run(path._on_click_call({"call_id": "broken", "name": "click", "arguments": {}}))
     assert world.trace[-1]["call_id"] == "broken"
     assert "result_sent_at_s" not in world.trace[-1]
+
+
+@pytest.mark.parametrize("mode", ["paired", "standalone"])
+@pytest.mark.parametrize("order", ["success", "no_frame", "in_flight", "failed", "late_result"])
+def test_tool_trace_requires_ordered_send_completions(mode, order, monkeypatch):
+    """Hold the monotonic clock fixed so an early second hit cannot win a timestamp tie."""
+    monkeypatch.setattr(paths, "time", SimpleNamespace(monotonic=lambda: 5.0))
+    world = World(Episode(3))
+    path = PATHS["native-tools"](PathOptions(url="ws://test", model="mock", frame_mode=mode), world)
+    world.episode.speak(ends_at=4.0)
+
+    async def click(call_id):
+        x, y = world.episode.screen.centres[world.episode.target]
+        args = {"x": round(x * 1000 / WIDTH), "y": round(y * 1000 / HEIGHT)}
+        await path._on_click_call({"name": "click", "call_id": call_id, "arguments": args})
+
+    async def send_frame():
+        await path.send_input(bytes(6400), end_us=1_000_000, frame=True)
+
+    async def reply(call_id, result):
+        assert result == "ok"
+        if order == "late_result" and call_id == "a":
+            await send_frame()
+
+    async def send(message):
+        if order == "failed":
+            raise ConnectionError("frame not sent")
+        if order == "in_flight":
+            await click("b")
+
+    async def append(pcm, *, video_frames=None):
+        if video_frames:
+            await send({"video_frames": video_frames})
+
+    path.client = SimpleNamespace(send_function_call_output=reply, append_audio=append, send=send)
+
+    async def play():
+        await click("a")
+        if order == "failed":
+            with pytest.raises(ConnectionError):
+                await send_frame()
+        elif order not in ("no_frame", "late_result"):
+            await send_frame()
+        if order != "in_flight":
+            await click("b")
+
+    asyncio.run(play())
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    assert summary["kinds"][FOLLOW_UP]["hits"] == 1
+    assert summary["tool_trace"]["verified_silent_hits"] == int(order == "success")
+    assert sum(r["kind"] == "frame_sent" for r in world.trace) == int(order not in ("failed", "no_frame"))

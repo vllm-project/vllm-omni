@@ -109,12 +109,15 @@ All times use the client monotonic clock, not a server acknowledgement.
 
 On a hit, `moved_to_layout` identifies the new screen. The first capture of **that layout**
 adds `first_frame_id` and `first_frame_at_s` to the hit. These fields stay absent when
-the episode ends or the layout changes again before capture. A capture can race the send.
-Neither event identifies which frame the model consumed.
+the episode ends or the layout changes again before capture. For paired and standalone input,
+a separate `frame_sent` event records the frame ID, layout and local completion time
+only after the send returns. Failed sends have no such event. Capture and send completion
+cannot establish which frame the model consumed.
 
 The original hit scores remain available. In `summary.tool_trace`, `verified_silent_hits`
-counts silent targets hit by a tool call only after the preceding hit's reply was sent
-and the client captured the moved layout. A stale click followed by a correct retry can
+counts silent tool hits in this trace order: `tool_result_sent` for the preceding hit,
+first `frame_sent` for its new layout, then the next correct click. Trace order breaks
+timestamp ties. This diagnostic applies to native tools, not the client-driven Qwen loop. A stale click followed by a correct retry can
 qualify, so read this alongside first-click accuracy, misses and stale positions.
 Use the number of silent targets as the denominator, including missed opportunities.
 

@@ -246,6 +246,7 @@ class DuplexPath:
             jpeg, row = self.world.capture("camera")
             self._frames[end_us] = row
             await self.client.append_audio(pcm, video_frames=[base64.b64encode(jpeg).decode("ascii")])
+            self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
             return
         await self.client.append_audio(pcm)
         jpeg, row = self.world.capture("camera")
@@ -257,6 +258,7 @@ class DuplexPath:
                 "video_frames": [base64.b64encode(jpeg).decode("ascii")],
             }
         )
+        self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
 
     async def _read(self) -> None:
         async for event in self.client.events():
@@ -304,7 +306,8 @@ class DuplexPath:
         else:
             row = self.world.click(point, "tool", call_id=call_id)
         await self.client.send_function_call_output(call_id, CALL_RESULT)
-        row["result_sent_at_s"] = time.monotonic()
+        sent = self.world.note("tool_result_sent", for_call_id=call_id, moved_to_layout=row.get("moved_to_layout"))
+        row["result_sent_at_s"] = sent["at_s"]
 
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
         """Tie clicks to the newest frame the model had finished when their unit completed.
