@@ -52,7 +52,7 @@ class CPUAttention(nn.Module):
 @pytest.fixture
 def cpu_layers(monkeypatch):
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(blocks, "Attention", CPUAttention)
+    monkeypatch.setattr(blocks, "build_attention", CPUAttention)
     with ExitStack() as stack:
         for module in (
             "vllm.distributed",

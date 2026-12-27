@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from typing import Any
 
 import torch
-from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
-    DistributedOperator,
     DistributedVaeMixin,
     GridSpec,
     TileTask,
 )
 from vllm_omni.diffusion.models.hunyuan_image3.autoencoder import AutoencoderKLConv3D
-
-logger = init_logger(__name__)
 
 
 class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
@@ -44,7 +40,7 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         blend_extent = int(self.tile_sample_min_size * self.tile_overlap_factor)
         row_limit = int(self.tile_sample_min_size - blend_extent)
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         for i in range(0, height, overlap_size):
             for j in range(0, width, overlap_size):
                 tile = z[:, :, :, i : i + self.tile_latent_min_size, j : j + self.tile_latent_min_size]
@@ -89,7 +85,7 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         blend_extent = int(self.tile_latent_min_size * self.tile_overlap_factor)
         row_limit = int(self.tile_latent_min_size - blend_extent)
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         for i in range(0, height, overlap_size):
             for j in range(0, width, overlap_size):
                 tile = x[:, :, :, i : i + self.tile_sample_min_size, j : j + self.tile_sample_min_size]
@@ -118,28 +114,31 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
     ) -> torch.Tensor:
         return self.tile_merge(coord_tensor_map, grid_spec)
 
-    def spatial_tiled_encode(self, x: torch.Tensor):
-        if not self.is_distributed_enabled():
-            return super().spatial_tiled_encode(x)
+    def encode_tile_batch(self, tile: torch.Tensor) -> torch.Tensor:
+        return self.encoder(tile.expand(-1, -1, self.ffactor_temporal, -1, -1))
 
-        logger.debug("Encode running with distributed executor")
-        return self.distributed_executor.execute(
-            x,
-            DistributedOperator(
-                split=self.encode_tile_split,
-                exec=self.encode_tile_exec,
-                merge=self.encode_tile_merge,
-            ),
-            broadcast_result=True,
-        )
+    tile_runner_name = "hunyuan-image3"
+    supports_tile_batch_decode = True
+    supports_tile_batch_encode = True
+
+    def tile_input_dtype(self, direction, config, autocast_dtype):
+        if autocast_dtype is None:
+            return None
+        if direction == "decode" and getattr(config, "step_execution", False):
+            return torch.bfloat16
+        return torch.float32
+
+    def tile_batch_input(self, tensor: torch.Tensor, operation: str) -> torch.Tensor | None:
+        if tensor.ndim != 5:
+            return None
+        if operation == "decode":
+            return super().tile_batch_input(tensor, operation)
+        if tensor.shape[2] != self.ffactor_temporal or (tensor.shape[2] > 1 and tensor.stride(2) != 0):
+            return None
+        return tensor[:, :, :1]
+
+    def spatial_tiled_encode(self, x: torch.Tensor):
+        return self.execute_tiled_encode(x, super().spatial_tiled_encode)
 
     def spatial_tiled_decode(self, z: torch.Tensor):
-        if not self.is_distributed_enabled():
-            return super().spatial_tiled_decode(z)
-
-        logger.debug("Decode running with distributed executor")
-        return self.distributed_executor.execute(
-            z,
-            DistributedOperator(split=self.tile_split, exec=self.tile_exec, merge=self.tile_merge),
-            broadcast_result=True,
-        )
+        return self.execute_tiled_decode(z, super().spatial_tiled_decode)

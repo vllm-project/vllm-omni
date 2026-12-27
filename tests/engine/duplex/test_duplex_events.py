@@ -8,10 +8,13 @@ from __future__ import annotations
 import base64
 import inspect
 
+import numpy as np
 import pytest
 
+from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
-from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
+from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, Commit, DeleteItem, TruncateItem
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     REALTIME_ERROR_TYPES_BY_CODE,
     AudioDelta,
@@ -44,15 +47,23 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.realtime_events import (
     RealtimeProjectionState,
     discard_pending_commit_item,
+    note_input_append,
     project_internal_event,
     realtime_session_payload,
     resolve_cancel_response,
     resolve_clear_output_audio,
+    resolve_commit,
     resolve_delete_item,
     resolve_truncate_item,
     retrieve_item_events,
 )
-from vllm_omni.protocol.realtime.audio import convert_output_audio
+from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult, apply_turn_detection_result
+from vllm_omni.protocol.duplex import (
+    encode_float32_mono_wav_base64,
+    encode_g711_alaw,
+    encode_g711_ulaw,
+    resample_pcm16_mono,
+)
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -277,142 +288,301 @@ def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
 
 
-def _project_pcm(
-    state: RealtimeProjectionState, response_id: str, pcm: bytes, *, final: bool = False
-) -> list[DuplexEvent]:
-    return project_internal_event(
-        state,
-        {
-            "type": "response.output_audio.delta",
-            "response_id": response_id,
-            "audio": base64.b64encode(pcm).decode("ascii"),
-            "format": "pcm16",
-            "sample_rate_hz": 24000,
-            "end_of_turn": final,
-        },
-    )
+def _pcm16_delta(response_id: str, raw: bytes, *, end_of_turn: bool = False) -> dict[str, object]:
+    return {
+        "type": "response.output_audio.delta",
+        "response_id": response_id,
+        "format": "pcm16",
+        "sample_rate_hz": 24_000,
+        "audio": base64.b64encode(raw).decode(),
+        "end_of_turn": end_of_turn,
+    }
 
 
-@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
-@pytest.mark.parametrize("finish_on_delta", [False, True])
-def test_g711_output_preserves_waveform_and_length_across_deltas(codec: str, finish_on_delta: bool):
-    state = RealtimeProjectionState(
-        session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec, output_sample_rate_hz=8000)
-    )
+def _project_split_audio(state, samples, split, end_of_turn, fmt, rate):
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    pcm = b"".join((((i * 193) % 20000) - 10000).to_bytes(2, "little", signed=True) for i in range(2400))
-
-    first = _project_pcm(state, "r", pcm[:2000])
-    second = _project_pcm(state, "r", pcm[2000:], final=finish_on_delta)
-    ending = project_internal_event(state, {"type": "response.done", "response_id": "r"})
-    events = [*first, *second, *ending]
-    deltas = [event for event in events if isinstance(event, AudioDelta)]
-    data = b"".join(base64.b64decode(event.delta) for event in deltas)
-    reference, _, _ = convert_output_audio(
-        base64.b64encode(pcm).decode("ascii"),
-        source_fmt="pcm16",
-        target_fmt=codec,
-        source_sample_rate_hz=24000,
-        target_sample_rate_hz=8000,
-    )
-
-    assert len(data) == 800
-    assert data == base64.b64decode(reference)
-    assert all(event.format == codec and event.sample_rate_hz == 8000 for event in deltas)
-    assert _types(events).count("response.output_audio.done") == 1
-    assert _types(events).count("response.done") == 1
-    assert events.index(deltas[-1]) < _types(events).index("response.output_audio.done")
+    first, last = np.split(samples, [split])
+    events = project_internal_event(state, _pcm16_delta("r", first.tobytes()))
+    assert any(isinstance(e, AudioDelta) for e in events)
+    events.extend(project_internal_event(state, _pcm16_delta("r", last.tobytes(), end_of_turn=end_of_turn)))
+    events.extend(project_internal_event(state, {"type": "response.done", "response_id": "r"}))
+    types = _types(events)
+    assert types.count("response.output_audio.done") == 1
+    done = types.index("response.output_audio.done")
+    actual = bytearray()
+    for index, event in enumerate(events):
+        if isinstance(event, AudioDelta):
+            assert index < done
+            assert isinstance(events[index + 1], TranscriptDelta)
+            assert (event.format, event.sample_rate_hz) == (fmt, rate)
+            chunk = event.audio
+            assert chunk
+            actual.extend(chunk)
+    return actual
 
 
-@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
-@pytest.mark.parametrize("terminal", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
-def test_g711_output_discards_the_tail_on_cancel_or_failure(codec: str, terminal: dict[str, str]):
-    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
-    project_internal_event(state, {"type": "response.created", "response_id": "old"})
-    pcm = b"\x12\x34" * 300
-    initial = _project_pcm(state, "old", pcm)
-    deltas = [event for event in initial if isinstance(event, AudioDelta)]
-    assert 0 < sum(len(base64.b64decode(event.delta)) for event in deltas) < 100
-
-    ending = project_internal_event(state, {**terminal, "response_id": "old"})
-    assert not any(isinstance(event, AudioDelta) for event in ending)
-    assert "old" not in state.response_states
-    assert _project_pcm(state, "old", pcm) == []
-
-    project_internal_event(state, {"type": "response.created", "response_id": "new"})
-    events = _project_pcm(state, "new", pcm, final=True)
-    next_audio = [event for event in events if isinstance(event, AudioDelta)]
-    reference, _, _ = convert_output_audio(
-        base64.b64encode(pcm).decode("ascii"), source_fmt="pcm16", target_fmt=codec, source_sample_rate_hz=24000
-    )
-    assert b"".join(base64.b64decode(event.delta) for event in next_audio) == base64.b64decode(reference)
+@pytest.mark.parametrize("end_of_turn", [False, True])
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        pytest.param({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}, id="realtime"),
+        pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
+    ],
+)
+def test_pcm16_applies_session_output_rate_to_each_delta(session_payload, end_of_turn):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults(session_payload)
+    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
+    actual = _project_split_audio(state, samples, 1000, end_of_turn, "pcm16", 16_000)
+    assert len(actual) == 1600 * 2
+    assert actual == resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=16_000)
 
 
-def test_g711_output_flushes_short_audio_before_an_empty_end_of_turn():
-    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format="g711_alaw"))
+@pytest.mark.parametrize("abort", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
+def test_pcm16_short_streams_flush_independently_and_discard_aborted_audio(abort):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
+    raw = b"\x00\x10" * 6
+    for response_id, chunk in (("old", bytes(len(raw))), ("new", raw)):
+        project_internal_event(state, {"type": "response.created", "response_id": response_id})
+        events = project_internal_event(state, _pcm16_delta(response_id, chunk))
+        assert not any(isinstance(e, AudioDelta) for e in events)
+    cancelled = project_internal_event(state, {**abort, "response_id": "old"})
+    assert not any(isinstance(e, AudioDelta) for e in cancelled)
+    completed = project_internal_event(state, _pcm16_delta("new", b"", end_of_turn=True))
+    [delta] = [e for e in completed if isinstance(e, AudioDelta)]
+    assert delta.response_id == "new"
+    assert delta.audio == resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=16_000)
+    types = _types(completed)
+    assert types.index("response.output_audio.delta") < types.index("response.output_audio.done")
+
+
+def test_pcm16_flushes_at_the_previous_rate_before_switching_to_g711():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    first = _project_pcm(state, "r", b"\x00\x10" * 10)
-    assert not any(isinstance(event, AudioDelta) for event in first)
-
-    state.apply_session_defaults({"audio": {"output": {"format": {"type": "audio/g711_alaw", "rate": 8000}}}})
-    events = _project_pcm(state, "r", b"", final=True)
-    delta = next(event for event in events if isinstance(event, AudioDelta))
-    assert len(base64.b64decode(delta.delta)) == 4
-    assert _types(events)[:3] == [
-        "response.output_audio.delta",
-        "response.output_audio_transcript.delta",
-        "response.output_audio.done",
-    ]
-
-
-def test_g711_output_discards_pending_audio_when_codec_changes():
-    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format="g711_alaw"))
-    project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    _project_pcm(state, "r", b"\x00\x10" * 10)
+    raw = b"\x00\x10" * 6
+    project_internal_event(state, _pcm16_delta("r", raw))
     state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
-    events = _project_pcm(state, "r", b"\x00\x00" * 30, final=True)
+    events = project_internal_event(state, _pcm16_delta("r", bytes(480), end_of_turn=True))
+    pcm, ulaw = [e for e in events if isinstance(e, AudioDelta)]
+    assert (pcm.format, pcm.sample_rate_hz) == ("pcm16", 16_000)
+    assert pcm.audio == resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=16_000)
+    assert (ulaw.format, ulaw.sample_rate_hz, ulaw.audio) == ("g711_ulaw", 8_000, b"\xff" * 80)
 
-    deltas = [event for event in events if isinstance(event, AudioDelta)]
-    assert len(deltas) == 1
-    assert deltas[0].format == "g711_ulaw"
-    assert base64.b64decode(deltas[0].delta) == b"\xff" * 10
 
-
-@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
-def test_g711_output_flushes_before_a_terminal_listen(codec: str):
-    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
+@pytest.mark.parametrize("rate", [16_001, 44_101])
+def test_pcm16_linear_fallback_keeps_the_sample_grid_across_deltas(rate):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": rate}}})
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    first = _project_pcm(state, "r", b"\x00\x10" * 300)
-
-    listen = project_internal_event(state, {"type": "response.listen", "response_id": "r", "response_terminal": True})
-    ending = project_internal_event(state, {"type": "response.done", "response_id": "r"})
-
-    assert _types(listen) == [
-        "response.output_audio.delta",
-        "response.output_audio_transcript.delta",
-        "response.listen",
-    ]
-    audio = [event.audio for event in [*first, *listen] if isinstance(event, AudioDelta)]
-    assert len(b"".join(audio)) == 100
-    assert "response_terminal" not in listen[-1].to_realtime()
-    assert not any(isinstance(event, AudioDelta) for event in ending)
+    samples = np.arange(24_000, dtype="<i2")
+    events = []
+    for chunk in np.split(samples, 24):
+        events.extend(project_internal_event(state, _pcm16_delta("r", chunk.tobytes())))
+    events.extend(project_internal_event(state, {"type": "response.output_item.done", "response_id": "r"}))
+    actual = b"".join(e.audio for e in events if isinstance(e, AudioDelta))
+    expected = np.rint(np.minimum(np.arange(rate) * 24_000 / rate, samples[-1])).astype("<i2")
+    assert actual == expected.tobytes()
+    assert _types(events).count("response.output_audio.done") == 1
 
 
-def test_g711_output_keeps_history_across_a_nonterminal_listen():
-    codec = "g711_alaw"
-    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
+@pytest.mark.parametrize(
+    "flat,expected_type,expected_rate",
+    [
+        ({"output_audio_format": "pcm16"}, "audio/pcm", 16_000),
+        ({"response_format": "pcm"}, "audio/pcm", 16_000),
+        ({"output_audio_format": "g711_ulaw"}, "audio/g711_ulaw", 8_000),
+        ({"output_audio_format": "g711_alaw"}, "audio/g711_alaw", 8_000),
+    ],
+)
+def test_flat_output_format_uses_only_a_matching_nested_rate(
+    flat: dict[str, str], expected_type: str, expected_rate: int
+) -> None:
+    payload = {**flat, "audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    state.apply_session_defaults(payload)
+    assert state.output_sample_rate_hz == expected_rate
+    assert RealtimeInputDefaults().with_session_payload(payload).output_sample_rate_hz == expected_rate
+    session = realtime_session_payload(state, payload)
+    assert session["audio"]["output"]["format"] == {"type": expected_type, "rate": expected_rate}
+
+
+@pytest.mark.parametrize("flat", [{}, {"output_audio_format": "pcm16"}, {"response_format": "pcm"}])
+@pytest.mark.parametrize(
+    "format_rate,aliases,expected",
+    [
+        ({"rate": 16_000}, {"sample_rate_hz": 24_000, "sample_rate": 22_050}, 16_000),
+        ({}, {"sample_rate_hz": 24_000, "sample_rate": 22_050}, 24_000),
+        ({}, {"sample_rate": 22_050}, 22_050),
+        ({}, {}, 32_000),
+    ],
+)
+def test_pcm16_output_rate_precedence_and_session_echo(flat, format_rate, aliases, expected):
+    output = {"format": {"type": "audio/pcm", **format_rate}, "voice": "alloy", **aliases}
+    payload = {**flat, "audio": {"output": output}}
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 32_000}}})
+    state.apply_session_defaults(payload)
+    assert state.output_sample_rate_hz == expected
+    session = realtime_session_payload(state, payload)
+    assert session["audio"]["output"] == {
+        "format": {"type": "audio/pcm", "rate": expected},
+        "voice": "alloy",
+        **dict.fromkeys(aliases, expected),
+    }
+    assert RealtimeInputDefaults().with_session_payload(session).output_sample_rate_hz == expected
+    assert output == {"format": {"type": "audio/pcm", **format_rate}, "voice": "alloy", **aliases}
+
+
+@pytest.mark.parametrize("rate", [16_000.5, 0, -1, 7_999, 192_001, True, "16000", None, float("inf"), float("nan")])
+@pytest.mark.parametrize("style", ["realtime", "sdk", "mixed"])
+def test_pcm16_rejects_invalid_output_rate_without_changing_session(style: str, rate: object) -> None:
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    before = state.defaults
+    patch: dict[str, object]
+    if style in {"realtime", "mixed"}:
+        output = {"format": {"type": "audio/pcm", "rate": rate}}
+        patch = {"audio": {"output": output}}
+        if style == "mixed":
+            patch = {"output_audio_format": "pcm16", "audio": {"output": {**output, "sample_rate_hz": 24_000}}}
+        field = "audio.output.format.rate"
+    else:
+        patch = {"output_audio_format": "pcm16", "audio": {"output": {"sample_rate_hz": rate}}}
+        field = "audio.output.sample_rate_hz"
+    config = DuplexSessionConfig.from_realtime(patch)
+    with pytest.raises(DuplexConfigError):
+        RealtimeProjectionState(session_id="new", default_payload=config.extra_body["realtime_session_payload"])
+    with pytest.raises(DuplexConfigError) as exc:
+        state.apply_session_defaults(patch)
+    assert exc.value.code == "bad_event"
+    assert field in str(exc.value)
+    assert state.defaults == before
+
+
+def test_pcm16_rate_only_update_distinguishes_invalid_and_omitted_rates():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 16_000}}})
+    with pytest.raises(DuplexConfigError):
+        state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 0}}})
+    state.apply_session_defaults({"output_audio_format": "pcm16"})
+    assert state.output_sample_rate_hz == 16_000
+
+
+def test_pcm16_rejects_an_invalid_rate_inherited_from_wav():
+    wav = {"audio": {"output": {"format": {"type": "audio/wav", "rate": 7_999}}}}
+    state = RealtimeProjectionState(session_id="s", default_payload=wav)
+    assert (state.output_audio_format, state.output_sample_rate_hz) == ("wav", 7_999)
+    before = state.defaults
+    with pytest.raises(DuplexConfigError) as exc:
+        state.apply_session_defaults({"output_audio_format": "pcm16"})
+    assert exc.value.code == "bad_event"
+    assert state.defaults == before
+    state.apply_session_defaults({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}})
+    assert (state.output_audio_format, state.output_sample_rate_hz) == ("pcm16", 16_000)
+
+
+@pytest.mark.parametrize("fmt", ["g711_ulaw", "g711_alaw"])
+def test_g711_rejects_non_8khz_output_rates_without_changing_session(fmt: str) -> None:
+    sdk = SessionConfig(output_audio=AudioFormat(fmt, 24_000)).to_session_payload(model="m")
+    config = DuplexSessionConfig.from_realtime(sdk)
+    with pytest.raises(DuplexConfigError):
+        RealtimeProjectionState(session_id="new", default_payload=config.extra_body["realtime_session_payload"])
+
+    state = RealtimeProjectionState(session_id="s", default_payload=SessionConfig().to_session_payload(model="m"))
+    before = state.defaults
+    nested = {"audio": {"output": {"format": {"type": f"audio/{fmt}", "rate": 16_000}}}}
+    for patch in (nested, {"output_audio_format": fmt, **nested}):
+        with pytest.raises(DuplexConfigError) as exc:
+            state.apply_session_defaults(patch)
+        assert exc.value.code == "bad_event"
+        assert state.defaults == before
+
+    state.apply_session_defaults(SessionConfig(output_audio=AudioFormat(fmt, 8_000)).to_session_payload(model="m"))
+    assert (state.output_audio_format, state.output_sample_rate_hz) == (fmt, 8_000)
+    before = state.defaults
+    with pytest.raises(DuplexConfigError):
+        state.apply_session_defaults({"audio": {"output": {"sample_rate_hz": 8_000.5}}})
+    assert state.defaults == before
+
+
+@pytest.mark.parametrize("fmt,encode", [("g711_ulaw", encode_g711_ulaw), ("g711_alaw", encode_g711_alaw)])
+@pytest.mark.parametrize("initial_payload", [None, SessionConfig().to_session_payload(model="m")], ids=["fresh", "sdk"])
+@pytest.mark.parametrize("end_of_turn", [False, True])
+@pytest.mark.parametrize("split", [1000, 1200])
+def test_g711_stream_matches_unsplit_conversion(fmt, encode, initial_payload, end_of_turn, split):
+    state = RealtimeProjectionState(session_id="s", default_payload=initial_payload)
+    state.apply_session_defaults({"output_audio_format": fmt})
+    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
+    actual = _project_split_audio(state, samples, split, end_of_turn, fmt, 8_000)
+    assert len(actual) == 800
+    assert actual == encode(resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=8_000))
+
+
+@pytest.mark.parametrize("fmt,encode", [("g711_ulaw", encode_g711_ulaw), ("g711_alaw", encode_g711_alaw)])
+@pytest.mark.parametrize("abort", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
+def test_g711_aborted_stream_drops_pending_tail_and_rejects_late_audio(fmt, encode, abort):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": fmt})
+    project_internal_event(state, {"type": "response.created", "response_id": "old"})
+    first = project_internal_event(state, _pcm16_delta("old", b"\x12\x34" * 300))
+    emitted_bytes = sum(len(e.audio) for e in first if isinstance(e, AudioDelta))
+    assert 0 < emitted_bytes < 100
+
+    ending = project_internal_event(state, {**abort, "response_id": "old"})
+    assert not any(isinstance(e, AudioDelta) for e in ending)
+    project_internal_event(state, {"type": "response.created", "response_id": "new"})
+    assert project_internal_event(state, _pcm16_delta("old", bytes(600))) == []
+
+    raw = b"\x00\x10" * 10
+    events = project_internal_event(state, _pcm16_delta("new", raw))
+    events.extend(project_internal_event(state, _pcm16_delta("new", b"", end_of_turn=True)))
+    [delta] = [e for e in events if isinstance(e, AudioDelta)]
+    assert delta.response_id == "new"
+    assert delta.audio == encode(resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=8_000))
+
+
+def test_g711_stream_uses_wav_header_rates_and_drains_on_rate_change():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
     project_internal_event(state, {"type": "response.created", "response_id": "r"})
-    pcm = b"\x00\x10" * 300 + b"\x00\x20" * 300
-    first = _project_pcm(state, "r", pcm[:600])
-    listen = project_internal_event(state, {"type": "response.listen", "response_id": "r"})
-    final = _project_pcm(state, "r", pcm[600:], final=True)
+    samples = np.arange(2400, dtype="<i2")
+    events = []
+    for chunk, rate in ((samples[:1000], 24_000), (samples[1000:], 24_000), (samples, 8_000)):
+        audio = encode_float32_mono_wav_base64(chunk / 32768.0, sample_rate_hz=rate)
+        event = {"type": "response.output_audio.delta", "response_id": "r", "format": "wav", "audio": audio}
+        events.extend(project_internal_event(state, event))
+    events.extend(project_internal_event(state, {"type": "response.done", "response_id": "r"}))
+    actual = b"".join(e.audio for e in events if isinstance(e, AudioDelta))
+    first = resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=8_000)
+    assert actual == encode_g711_ulaw(first + samples.tobytes())
 
-    assert _types(listen) == ["response.listen"]
-    audio = [event.audio for event in [*first, *final] if isinstance(event, AudioDelta)]
-    reference, _, _ = convert_output_audio(
-        base64.b64encode(pcm).decode("ascii"), source_fmt="pcm16", target_fmt=codec, source_sample_rate_hz=24000
-    )
-    assert b"".join(audio) == base64.b64decode(reference)
+
+def test_g711_flushes_the_previous_codec_before_switching_at_the_same_rate():
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    events = project_internal_event(state, _pcm16_delta("r", bytes(12)))
+    assert not any(isinstance(e, AudioDelta) for e in events)
+    state.apply_session_defaults({"output_audio_format": "g711_alaw"})
+    events = project_internal_event(state, _pcm16_delta("r", bytes(240), end_of_turn=True))
+    ulaw, alaw = [e for e in events if isinstance(e, AudioDelta)]
+    assert (ulaw.format, ulaw.sample_rate_hz, ulaw.audio) == ("g711_ulaw", 8_000, b"\xff" * 2)
+    assert (alaw.format, alaw.sample_rate_hz, alaw.audio) == ("g711_alaw", 8_000, b"\xd5" * 40)
+
+
+def test_g711_switch_does_not_echo_the_previous_output_rate():
+    sdk = SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m")
+    config = DuplexSessionConfig.from_realtime(sdk)
+    state = RealtimeProjectionState(session_id="s", default_payload=sdk)
+    for fmt, rate in (("g711_ulaw", 8_000), ("pcm16", None), ("g711_alaw", 8_000)):
+        patch = {"output_audio_format": fmt}
+        config.apply_realtime_update(patch)
+        state.apply_session_defaults(patch)
+        assert state.output_sample_rate_hz == rate
+        session = realtime_session_payload(state, {"audio": config.extra_body["realtime_audio"]})
+        assert session["audio"]["output"].get("sample_rate_hz") == rate
+    assert sdk["audio"]["output"]["sample_rate_hz"] == 16_000
 
 
 def test_projection_of_the_main_internal_event_sequence():
@@ -1103,3 +1273,136 @@ def test_completed_projections_release_buffers_and_reject_late_output(terminal):
     assert state.active_response_id == "active"
     project_internal_event(state, {"type": "response.done", "response_id": "active"})
     assert not state.response_states
+
+
+def test_audio_only_is_speech_false_commit_closes_the_speech_item() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    state.input_audio_buffer_has_audio = True
+    state.input_speech_started = True
+    state.active_input_item_id = "item_speech"
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == "item_speech"
+    assert state.input_speech_started is False
+    assert state.active_input_item_id is None
+    assert state.input_audio_buffer_has_audio is False
+
+
+_STICKY_CAMERA_CAPS = DuplexCapabilities(
+    required_input_modalities=frozenset({"video"}),
+    optional_input_modalities=frozenset({"audio"}),
+    drops_vad_silence_with_video=True,
+)
+
+
+def test_detector_tagged_silence_with_sticky_jpeg_is_not_an_independent_observation() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
+        capabilities=_STICKY_CAMERA_CAPS,
+    )
+    speech_item_id = state.active_input_item_id
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
+    assert payload["is_speech"] is False
+    assert state.input_audio_buffer_has_independent_video is False
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+    assert state.input_speech_started is False
+    assert state.input_audio_buffer_has_independent_video is False
+
+
+def test_mixed_av_is_speech_false_commit_closes_the_speech_item() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm", "video_frames": ["jpeg"]},
+        capabilities=_STICKY_CAMERA_CAPS,
+    )
+    assert state.input_speech_started is True
+    assert state.input_audio_buffer_has_independent_video is False
+    speech_item_id = state.active_input_item_id
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is True
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+    assert state.input_speech_started is False
+    assert state.active_input_item_id is None
+    assert state.input_audio_buffer_has_audio is False
+    assert state.input_audio_buffer_has_independent_video is False
+
+
+def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    state.input_speech_started = True
+    state.active_input_item_id = "item_speech"
+    note_input_append(
+        state,
+        {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
+        capabilities=_STICKY_CAMERA_CAPS,
+    )
+    assert state.input_audio_buffer_has_independent_video is True
+    resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert resolved.reset_vad is False
+    assert resolved.events == []
+    assert resolved.payload is not None
+    assert resolved.payload["is_speech"] is False
+    assert resolved.payload["realtime_item_id"] != "item_speech"
+    assert state.input_speech_started is True
+    assert state.active_input_item_id == "item_speech"
+    assert state.input_audio_buffer_has_audio is True
+    assert state.input_audio_buffer_has_independent_video is False
+
+
+def test_detector_tagged_silence_with_jpeg_does_not_make_empty_buffer_committable() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
+    assert state.input_audio_buffer_has_audio is False
+    assert state.input_audio_buffer_has_independent_video is False
+    empty = resolve_commit(state, Commit(create_response=True))
+    assert empty.payload is None
+    assert empty.events[0].code == "input_audio_buffer_empty"
+
+
+def test_detector_tagged_silence_does_not_clear_buffered_speech() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
+        capabilities=_STICKY_CAMERA_CAPS,
+    )
+    payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
+    vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
+    apply_turn_detection_result(payload, vad_result)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
+    speech_item_id = state.active_input_item_id
+    assert state.input_audio_buffer_has_audio is True
+    resolved = resolve_commit(state, Commit(create_response=True))
+    assert resolved.payload is not None
+    assert resolved.payload["realtime_item_id"] == speech_item_id
+
+
+def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:
+    state = RealtimeProjectionState(session_id="aura", model="aura")
+    note_input_append(
+        state,
+        {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
+        capabilities=_STICKY_CAMERA_CAPS,
+    )
+    assert state.input_audio_buffer_has_audio is True
+    observed = resolve_commit(state, Commit(is_speech=False, create_response=True))
+    assert observed.reset_vad is False
+    assert observed.payload is not None
+    assert state.input_audio_buffer_has_audio is False
+    empty = resolve_commit(state, Commit(create_response=True))
+    assert empty.payload is None
+    assert empty.events[0].code == "input_audio_buffer_empty"

@@ -184,9 +184,7 @@ above.
   as a structured-output model, drops FULL CUDA graph capture, and Stage 0
   falls back to PIECEWISE graphs: single-request latency was about twice as
   high (1.5 s instead of 0.9 s for the first prompt below, 3.8 s instead of
-  1.9 s for the last). Both stages also declare `supports_native_mrv2_data_plane`;
-  without it the stages use the legacy transport and the request never leaves
-  Stage 0.
+  1.9 s for the last). Both stages use the MRv2 data plane for streamed audio.
 - Stage 0 runs with the default async scheduling. A request that stops on its
   token budget (a 160-word input) and a `max_new_tokens=1` request both
   completed with async scheduling on and off, with identical audio lengths and
