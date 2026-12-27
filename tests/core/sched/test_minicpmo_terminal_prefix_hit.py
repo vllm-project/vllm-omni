@@ -49,6 +49,10 @@ def _speculative_config():
     spec = SimpleNamespace(
         method="dspark",
         prefill_context_kv_only=False,
+        # The pin's VllmConfig.num_spec_tokens_for_verification reads this
+        # field; False is the SpeculativeConfig default, so the stub keeps the
+        # full NUM_SPEC verification budget this fixture asserts on.
+        prefill_skip_draft_verification=False,
         custom_method=None,
         num_speculative_tokens=NUM_SPEC,
         num_speculative_tokens_per_batch_size=None,
