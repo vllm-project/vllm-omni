@@ -91,3 +91,28 @@ def connect(web_root):
             await runner.cleanup()
 
     return paired
+
+
+def grant_when_idle(trial, path, *, require_focus=False):
+    """Wait before the grant only. Never repeat a write or ignore an interruption."""
+    from apps.vlive.desktop.macos.edit import input_counts
+    from apps.vlive.desktop.macos.observe import UnavailableError
+
+    if trial.observer.capture is None:
+        trial.call("look")
+    deadline = time.monotonic() + 15
+    target = trial.observer.target
+    while time.monotonic() < deadline:
+        try:
+            layout = target.layout()
+            before = input_counts()
+            time.sleep(0.8)
+            if before != input_counts() or layout != target.layout():
+                continue
+            if require_focus and not target.focused():
+                pytest.fail("Selected window lost focus before grant")
+            trial.grant(path)
+            return
+        except UnavailableError:
+            time.sleep(0.1)
+    pytest.fail("No quiet interval for a real TextEdit trial")

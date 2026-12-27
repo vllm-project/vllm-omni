@@ -192,6 +192,8 @@ class EditTrial:
                     raise ValueError(
                         "Unsupported original text" if before == after else "Document changed during capture"
                     )
+                # A local grant permits editing, but the Web agent must still confirm each replacement.
+                sample["controls"][0]["asks"] = True
                 self._sources[sample["observation_id"]] = Source(
                     self.observer.layout,
                     sample["window_generation"],

@@ -132,3 +132,26 @@ event invalidates the run. There is no write fallback on timeout.
 ```sh
 VLIVE_TEST_WRITE=1 VLIVE_TEST_TAKEOVER=1 python -m pytest --confcutdir=tests/apps/vlive -o addopts='' -s tests/apps/vlive/test_edit.py -k test_foreground_takeover
 ```
+
+### Confirmations and corrections with a live vision model
+
+Use the bridge and Web checkout above, Input Monitoring and a dedicated
+foreground session. Install Python Playwright and run `python -m playwright
+install chromium`. Start a trusted local OpenAI-compatible vision server
+supporting image data URLs at `127.0.0.1`. Set its port and model ID below.
+Only use a local model that processes the screenshots on this Mac.
+
+```sh
+VLIVE_TEST_TEXTEDIT=1 VLIVE_TEST_AGENT=1 VLIVE_MODEL_PORT=8000 \
+  VLIVE_MODEL=Qwen3-VL-2B-Instruct python -m pytest --confcutdir=tests/apps/vlive \
+  -o addopts='' -s tests/apps/vlive/test_agent.py
+```
+
+These trials grant real input to temporary documents. Leave the keyboard
+and mouse idle. A granted Document field requests confirmation for a full
+replacement. The test uses typed turns and the Web Agent confirmation guard.
+It preserves the pending job while closing the first bridge and pairing a
+new one for the second window. A separate case corrects the pending job
+on the same window. Both require a new model plan, no outgoing action,
+zero native dispatches and unchanged AX values. A model that fails to
+propose the requested edits fails the test.
