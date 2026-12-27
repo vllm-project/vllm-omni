@@ -320,7 +320,12 @@ def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, 
         if images_ok and tasks_ok:
             verdict[key] = f"yes: {len(per_task)} values across {len(uniform)} trajectories"
         elif len(per_image) < 2:
-            verdict[key] = "no: one value only, nothing to compare"
+            # Named, because the file may well carry several values and have
+            # been reduced to one by the categories this run cannot score. A
+            # team reading "one value only" of a field it knows it varied has
+            # to go and find out which.
+            only = next(iter(per_image), "")
+            verdict[key] = f"no: every step left is {only!r}, so there is nothing to compare"
         elif len(per_image) > max_values:
             verdict[key] = f"no: {len(per_image)} values, too many to read"
         elif not tasks_ok and images_ok:

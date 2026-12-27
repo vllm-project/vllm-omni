@@ -736,7 +736,10 @@ def test_check_dataset_predicts_dimensions_by_the_rules_the_report_uses(tmp_path
     verdict = dimension_preview(runs)
 
     assert verdict["tier"].startswith("yes")
-    assert verdict["kind"].startswith("no: one value")
+    # Names the surviving value: a file may carry several and be reduced to
+    # one by the categories a run cannot score, and "one value only" sends a
+    # team looking for which.
+    assert verdict["kind"] == "no: every step left is 'book', so there is nothing to compare"
     assert verdict["note"].startswith("no:")
     assert verdict["task"].startswith("no: names the trajectory")
 
