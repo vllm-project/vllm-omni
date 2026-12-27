@@ -18,6 +18,8 @@ class Yue2LifecycleWorkerExtension:
         from vllm.config import CUDAGraphMode
         from vllm.forward_context import get_forward_context, is_forward_context_available
 
+        from vllm_omni.model_executor.models.yue2.batched_nar import BatchedCachedNAR
+
         model = self.model_runner.get_model()
         self.yue2_probe = {
             "preemptions": 0,
@@ -61,7 +63,7 @@ class Yue2LifecycleWorkerExtension:
         prepare = model.prepare_runner_inputs
         sample = model.sample
         queue = model._synthesis
-        velocity_step = queue._velocity_step
+        velocity = BatchedCachedNAR.velocity
         cancel_request = queue.cancel_request
 
         def sample_tokens(logits, sampling_metadata, **kwargs):
@@ -78,15 +80,19 @@ class Yue2LifecycleWorkerExtension:
                 previous[rid] = int(computed)
             return prepare(**kwargs)
 
-        def step(rows):
-            active = [slot for slot in rows if slot.state.request_id != self.yue2_cancel_id]
-            if not active:
-                return
-            velocity_step(active)
-            for slot in active:
-                if "cancel-synthesis" in slot.state.request_id:
-                    self.yue2_cancel_id = slot.state.request_id
-                    self.yue2_probe["synthesis_started"] = True
+        def observe_velocity(engine, *args, **kwargs):
+            result = velocity(engine, *args, **kwargs)
+            # The cancellation song runs alone. A contiguous job may yield
+            # prefill work first, so pause only after an actual velocity call.
+            job = queue.active
+            if job is not None and "cancel-synthesis" in job.request_id:
+                assert len(queue.members) == 1
+                self.yue2_cancel_id = job.request_id
+                # Stop advance() at its next yield. pump() still handles
+                # cancellation and records the real completion event.
+                job.MAX_INFLIGHT = 0
+                self.yue2_probe["synthesis_started"] = True
+            return result
 
         def cancel(request_id):
             result = cancel_request(request_id)
@@ -96,7 +102,8 @@ class Yue2LifecycleWorkerExtension:
 
         model.prepare_runner_inputs = prepare_inputs
         model.sample = sample_tokens
-        queue._velocity_step = step
+        self.yue2_velocity_patch = patch.object(BatchedCachedNAR, "velocity", observe_velocity)
+        self.yue2_velocity_patch.start()
         queue.cancel_request = cancel
         return True
 
@@ -106,12 +113,14 @@ class Yue2LifecycleWorkerExtension:
         if request_id is not None:
             model = self.model_runner.get_model()
             queue = model._synthesis
-            result["released"] = request_id not in queue.nar_tail and not any(
-                rid == request_id for _, _, rid in queue.releasing
+            result["released"] = request_id not in queue.nar_tail and all(
+                state.request_id != request_id for state in queue.members
             )
             result["removed"] = (
                 result["released"]
                 and request_id not in model._states
-                and not any(slot is not None and slot.state.request_id == request_id for slot in queue.slots)
+                and request_id not in queue.ready
+                and request_id not in queue.cancelled
+                and all(state.request_id != request_id for state in (*queue.waiting, *queue.retrying))
             )
         return result

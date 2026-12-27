@@ -57,6 +57,7 @@ def sampling_params(engine, *, phase, seed, max_frames, prompt_ids):
     """Deep-copy the stage defaults, then set the yue2_* keys for one phase."""
     params = copy.deepcopy(engine.resolve_sampling_params_list(None))[0]
     preset = ABC_SAMPLING if phase == "abc" else SEMANTIC_SAMPLING
+    budget = preset["max_tokens"] if phase == "abc" else max_frames
     params.extra_args = {
         **(params.extra_args or {}),
         KEY_PHASE: phase,
@@ -67,16 +68,16 @@ def sampling_params(engine, *, phase, seed, max_frames, prompt_ids):
         KEY_REPETITION_PENALTY: preset["repetition_penalty"],
         KEY_PENALTY_WINDOW: preset["penalty_window"],
         KEY_MIN_TOKENS: preset["min_tokens"],
-        KEY_MAX_AUDIO_FRAMES: max_frames,
+        KEY_MAX_AUDIO_FRAMES: budget,
         KEY_SKIP_SYNTHESIS: phase == "abc",
         # NAR conditioning needs the full prompt ids.
         KEY_PREFIX_IDS: list(prompt_ids),
     }
     if phase == "abc":
-        params.max_tokens = preset["max_tokens"]
+        params.max_tokens = budget
     else:
         # Acoustic completion no longer consumes AR tokens.
-        params.max_tokens = min(max_frames + 2, CONTEXT - len(prompt_ids))
+        params.max_tokens = min(budget + 2, CONTEXT - len(prompt_ids))
     params.stop_token_ids = [ABC_END] if phase == "abc" else list(STOP_TOKEN_IDS)
     params.detokenize = False
     return params

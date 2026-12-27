@@ -24,6 +24,7 @@ from vllm_omni.model_executor.models.yue2.yue2 import (
     ABC_SAMPLING,
     CODEC_OFFSET,
     CODEC_SIZE,
+    KEY_MAX_AUDIO_FRAMES,
     MUSIC_END,
     MUSIC_START,
     SEMANTIC_SAMPLING,
@@ -34,6 +35,19 @@ from vllm_omni.tokenizers.yue2_prompt import abc_prefix_ids, semantic_prefix_ids
 from vllm_omni.tokenizers.yue2_tokenizer import YuE2TextTokenizer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_offline_frame_limit_only_caps_semantic(mocker):
+    from examples.offline_inference.yue2.end2end import sampling_params
+
+    engine = mocker.Mock()
+    engine.resolve_sampling_params_list.return_value = [SamplingParams()]
+    abc = sampling_params(engine, phase="abc", seed=831001, max_frames=8, prompt_ids=[1])
+    semantic = sampling_params(engine, phase="semantic", seed=831001, max_frames=8, prompt_ids=[1])
+
+    assert abc.extra_args[KEY_MAX_AUDIO_FRAMES] == abc.max_tokens == ABC_SAMPLING["max_tokens"]
+    assert semantic.extra_args[KEY_MAX_AUDIO_FRAMES] == 8
+    assert semantic.max_tokens == 8 + 2
 
 
 def encode(text):
