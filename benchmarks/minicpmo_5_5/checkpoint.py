@@ -88,8 +88,10 @@ async def _turn(engine, model, frames):
         finished = False
         for i in range(16):
             start = time.perf_counter()
-            await client.append_audio(bytes(32000), video_frames=[frames[i % len(frames)]])
-            async for event in events:
+            event, _ = await asyncio.gather(
+                anext(events), client.append_audio(bytes(32000), video_frames=[frames[i % len(frames)]])
+            )
+            while True:
                 raw = event.raw
                 kind = raw["type"]
                 if kind == "error":
@@ -106,10 +108,12 @@ async def _turn(engine, model, frames):
                         raise RuntimeError(raw["response"]["status"])
                     finished = True
                 if kind == "input_audio_buffer.processed":
-                    if raw.get("decision") == "rejected":
+                    failed = {"cancelled", "aborted", "timed_out", "dropped"}
+                    if raw.get("decision") == "rejected" or any(unit["decision"] in failed for unit in raw["units"]):
                         raise RuntimeError(raw)
                     durations.append(1000 * (time.perf_counter() - start))
                     break
+                event = await anext(events)
             if finished:
                 pcm = torch.frombuffer(bytearray(b"".join(chunks)), dtype=torch.int16).float() / 32768
                 return durations, calls, pcm, len(chunks[-1]) // 2
@@ -118,6 +122,7 @@ async def _turn(engine, model, frames):
 
 async def checkpoint_run(model, config, stage, iterations):
     from PIL import Image
+    from vllm.utils.system_utils import set_env_var
 
     from vllm_omni.clients.duplex import image_data_url
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
@@ -138,7 +143,7 @@ async def checkpoint_run(model, config, stage, iterations):
                 peak[gpu] = max(peak[gpu], torch.cuda.device_memory_used(int(gpu)) / 2**20)
             await asyncio.sleep(0.01)
 
-    with TemporaryDirectory() as temp:
+    with set_env_var("VLLM_USE_BREAKABLE_CUDAGRAPH", "0"), TemporaryDirectory() as temp:
         path = Path(temp) / "sweep.yaml"
         path.write_text(config)
         engine = DuplexOmni(

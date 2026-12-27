@@ -562,8 +562,10 @@ This deployment supports realtime duplex only. Send 16 kHz audio in
 one-second units. Each unit can include a video frame. The session accepts
 audio and video inputs. It rejects `input.text.append`.
 The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
-Keep `enforce_eager: true` on stage 0 so the Thinker applies the current
-Canvas positions on every forward pass.
+Stage 0 defaults to eager. To try compiled PIECEWISE execution, export
+`VLLM_USE_BREAKABLE_CUDAGRAPH=0` before launch and set Stage 0
+`enforce_eager: false`. The Thinker still updates Canvas positions on
+every forward pass. Full CUDA graphs remain unsupported.
 Keep a session within the configured context length. Sliding-window eviction
 is disabled for the hybrid attention and recurrent state. Omit
 `sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's

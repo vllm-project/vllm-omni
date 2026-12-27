@@ -56,7 +56,7 @@ profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
 0.15 for the Talker and 0.18 for the vocoder. When running multiple
 instances, assign each instance a separate pair of visible GPUs.
 
-On two 80 GB H100s, the speech profile produced 24 kHz audio from
+On two 80 GB H100s, the original eager speech profile produced 24 kHz audio from
 interleaved audio and video. A separate run on the same server completed
 eight concurrent voice sessions with function calls and tool results.
 The Thinker-only profile has configuration test coverage.
@@ -68,6 +68,7 @@ for cold initialization. Reuse a writable FlashInfer cache across launches
 with the same CUDA and GPU configuration.
 
 ```bash
+export VLLM_USE_BREAKABLE_CUDAGRAPH=0
 export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$HOME/.cache/flashinfer}"
 ```
 
@@ -116,7 +117,12 @@ assume that the old request's KV cache survives cancellation.
 
 ## Compare one stage at a time
 
-The base profiles keep every stage eager. For a manual comparison, copy
+The base profiles keep every stage eager. Set
+`VLLM_USE_BREAKABLE_CUDAGRAPH=0` in the launching shell as shown above.
+vLLM resolves the capture mode before stage workers inherit their YAML
+environment. The benchmark sets the variable for the run.
+
+For a manual comparison, copy
 the speech YAML and change only the selected stage's `enforce_eager`
 from `true` to `false`. For Stage 1, use the
 [K-step overlay](../../vllm_omni/deploy/minicpmo_5_5_audio_kstep.yaml)

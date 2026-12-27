@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 import sys
 from types import SimpleNamespace
 
@@ -198,3 +199,32 @@ def test_checkpoint_probe_counts_only_completed_replays(monkeypatch):
     counts, trace, encoder_replays = probe.read_stage_probe()
     assert counts == [2, 1] and encoder_replays == 1
     assert trace == [[[0, 1]] * 3, [[3]] * 3]
+
+
+@pytest.mark.cpu
+@pytest.mark.asyncio
+async def test_checkpoint_turn_subscribes_before_append_and_waits_for_speech(monkeypatch):
+    from benchmarks.minicpmo_5_5.checkpoint import _turn
+    from vllm_omni.clients import inline_duplex
+
+    class Client(inline_duplex.InlineDuplexClient):
+        async def _open(self):
+            pass
+
+        async def _send_command(self, payload):
+            if payload["type"] == "session.update":
+                await self._dispatch(dict(type="session.created", session={}))
+            elif payload["type"] == "session.close":
+                await self._dispatch(dict(type="session.closed"))
+            elif payload["type"] == "input_audio_buffer.append":
+                first = payload["audio_end_ms"] == 1000
+                await self._dispatch(dict(type="response.output_audio.delta", response_id="speech", delta="AgA="))
+                await self._dispatch(
+                    dict(type="response.done", response=dict(id="tool" if first else "speech", status="completed"))
+                )
+                await self._dispatch(dict(type="input_audio_buffer.processed", units=[dict(decision="speak")]))
+
+    monkeypatch.setattr(inline_duplex, "InlineDuplexClient", Client)
+    durations, calls, pcm, tail = await asyncio.wait_for(_turn(None, "test", ["AQID"]), 2)
+    assert len(durations) == 2 and not calls and tail == 1
+    assert pcm.tolist() == [2 / 32768] * 2
