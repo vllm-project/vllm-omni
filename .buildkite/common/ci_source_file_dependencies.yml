@@ -567,6 +567,25 @@ x-sparse-fa4: &sparse_fa4
   - docker/Dockerfile.ci
 
 
+x-sparse-ulysses: &sparse_ulysses
+  - tests/conftest.py
+  - tests/helpers/
+  - tests/model_executor/helpers.py
+  - vllm_omni/diffusion/attention/
+  - vllm_omni/diffusion/compile.py
+  - vllm_omni/diffusion/config.py
+  - vllm_omni/diffusion/data.py
+  - vllm_omni/diffusion/distributed/
+  - vllm_omni/diffusion/forward_context.py
+  - vllm_omni/diffusion/hooks/
+  - vllm_omni/diffusion/layers/
+  - vllm_omni/diffusion/model_metadata.py
+  - vllm_omni/diffusion/offloader/
+  - vllm_omni/diffusion/utils/
+  - vllm_omni/platforms/
+  - pyproject.toml
+  - docker/Dockerfile.ci
+
 source_file_dependencies:
   lingbot_world_perf:
     - *test_infrastructure
@@ -779,13 +798,27 @@ source_file_dependencies:
     - vllm_omni/diffusion/quantization/
     - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 
-  diffusion_sparse_models: &diffusion_sparse_models
+  diffusion_sparse_ulysses_l4:
+    - *sparse_ulysses
+    - tests/diffusion/attention/test_sparse_ulysses.py
+    - tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py
+    - tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py
+    - tests/diffusion/models/minimax_h3/test_minimax_h3_strategy_ulysses.py
+
+  diffusion_sparse_models:
+    - *sparse_ulysses
+    - tests/diffusion/models/cosmos3/conftest.py
+    - tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py
+    - tests/diffusion/models/cosmos3/test_cosmos3_transformer.py
+    - tests/diffusion/models/minimax_h3/h3_vae_encoder_replica.py
+    - tests/diffusion/models/minimax_h3/test_minimax_h3_vae_encoder_fusion_cuda.py
+    - vllm_omni/diffusion/models/cosmos3/
+    - vllm_omni/diffusion/models/minimax_h3/ops/vae/
+
+  diffusion_model_test_h100:
     - *sparse_fa4
     - tests/diffusion/models/cosmos3/
     - tests/diffusion/models/minimax_h3/
-
-  diffusion_model_test_h100:
-    - *diffusion_sparse_models
     - recipes/attention/
     - requirements/
     - docker/Dockerfile.ci

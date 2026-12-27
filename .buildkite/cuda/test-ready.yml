@@ -90,7 +90,11 @@ steps:
           - >-
             python3 .buildkite/cuda/scripts/check_vllm_runtime.py --sm90-gpus 2 --require-callable
             flash_attn.cute.interface.flash_attn_func
-          - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/ tests/diffusion/models/minimax_h3/ -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
+          - >-
+            timeout 30m pytest -sv
+            tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_vae_encoder_fusion_cuda.py
+            -m 'core_model and cuda and H100 and cards_2' --run-level=core_model
         mirror_hardwares: h100_2
 
       - label: "Diffusion · Offloader Test"
@@ -131,6 +135,7 @@ steps:
           - diffusion_distributed_attention
           - diffusion_cosmos3_ring
           - diffusion_minimax_h3_adaln
+          - diffusion_sparse_ulysses_l4
           - ar_diffusion_kv
           - diffusion_ring_ce
         commands:
@@ -139,6 +144,7 @@ steps:
             pytest -sv tests/diffusion/attention/
             tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py
             tests/diffusion/models/minimax_h3/test_adaln_cache_device.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_strategy_ulysses.py
             -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
           - pytest -sv tests/diffusion/ar_diffusion/ -m 'core_model and cuda and L4 and cards_2' --run-level "core_model"
         mirror_hardwares: l4_2

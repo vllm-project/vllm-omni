@@ -158,8 +158,7 @@ def test_sparse_runtime_checks_each_gpu_and_required_operators(monkeypatch):
     _mock_runtime(monkeypatch, GOOD, VERSION, CUDNN)
     torch = sys.modules["torch"]
     capabilities = [(9, 0)]
-    torch.accelerator = ModuleType("torch.accelerator")
-    torch.accelerator.device_count = lambda: len(capabilities)
+    vars(torch)["accelerator"] = SimpleNamespace(device_count=lambda: len(capabilities))
     torch.cuda.get_device_capability = capabilities.__getitem__
     operator = "flashinfer.sparse.VariableBlockSparseAttentionWrapper"
     sparse = ModuleType("flashinfer.sparse")
@@ -172,8 +171,8 @@ def test_sparse_runtime_checks_each_gpu_and_required_operators(monkeypatch):
     with pytest.raises(AssertionError, match="SM90 on GPU 1"):
         runpy.run_path(str(SCRIPT), run_name="__main__")
     capabilities[1] = (9, 0)
-    sparse.VariableBlockSparseAttentionWrapper = None
+    vars(sparse)["VariableBlockSparseAttentionWrapper"] = None
     with pytest.raises(AssertionError, match="to be callable"):
         runpy.run_path(str(SCRIPT), run_name="__main__")
-    sparse.VariableBlockSparseAttentionWrapper = object
+    vars(sparse)["VariableBlockSparseAttentionWrapper"] = object
     runpy.run_path(str(SCRIPT), run_name="__main__")
