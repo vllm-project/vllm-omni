@@ -250,16 +250,16 @@ def test_speculative_decoding_is_rejected_before_backbone_initialization(mocker)
     initialize.assert_not_called()
 
 
-def test_acoustic_payload_owns_audio_after_job_release():
-    audio = torch.arange(12, dtype=torch.float32).reshape(2, 6)[:, ::2]
+@pytest.mark.parametrize("stride", [1, 2])
+def test_acoustic_payload_owns_audio_after_job_release(stride):
+    audio = torch.arange(12, dtype=torch.float32).reshape(2, 6)[:, ::stride]
     from vllm_omni.model_executor.models.yue2.batched_synthesis import BatchedSynthesisQueue
 
     payload = BatchedSynthesisQueue._payload(audio, False, True)
-    torch.testing.assert_close(payload["audio"], audio)
-    assert payload["audio"].is_contiguous() and payload["audio"]._base is None
-    assert payload["audio"].untyped_storage().data_ptr() != audio.untyped_storage().data_ptr()
+    assert payload["audio"].is_contiguous()
+    expected = audio.clone()
     audio.fill_(-1)
-    assert payload["audio"].tolist() == [[0, 2, 4], [6, 8, 10]]
+    torch.testing.assert_close(payload["audio"], expected)
     assert payload["sr"].item() == 48000 and payload["meta.truncated"].item() == 1
     assert payload["meta.error"].item() == 0
 

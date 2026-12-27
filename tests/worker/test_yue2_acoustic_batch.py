@@ -163,7 +163,14 @@ def test_paged_conditioning_reuses_ar_pages_and_matches_contiguous_solver(tiny_m
         yue2.PagedAcousticKV.bind(layers, [2, 0], 5, 4, attention, 2)
     with pytest.raises(ValueError, match="Invalid paged acoustic KV allocation"):
         yue2.PagedAcousticKV.bind(layers, [2, 0, 2], 5, 4, attention, 2)
-    actual = yue2.CachedNAR(tiny_model, chunk, paged_kv=view).solve(2)
+    torch.testing.assert_close(yue2.CachedNAR(tiny_model, chunk, paged_kv=view).solve(2), expected)
+    # Stale latent KV from the reference solve must not mask missing writes.
+    for keys, values in layers:
+        keys[pages[5:], offsets[5:]] = values[pages[5:], offsets[5:]] = torch.nan
+    engine = batched_nar.BatchedCachedNAR(tiny_model, [chunk], paged_views=[view])
+    yue2._drain(engine.prefill_iter())
+    actual = yue2._drain(engine.solve_iter(2))
+    assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected)
     for index, (keys, values) in enumerate(layers):
         torch.testing.assert_close(keys[pages[:5], offsets[:5]], condition_k[index, :5])
@@ -507,14 +514,18 @@ def test_batch_window_deadline_full_cancel_and_drain(monkeypatch, mocker):
             BatchedSynthesisQueue(None, 2, 1, 1024, batch_wait_ms=invalid)
 
 
-@pytest.mark.parametrize("frames", [7, 20000])
-def test_token_cost_matches_real_chunk_kv_lengths(frames, mocker):
+@pytest.mark.parametrize("frames,context,budget", [(7, yue2.CONTEXT, 100), (20000, yue2.CONTEXT, 100), (300, 512, 0)])
+def test_token_cost_matches_real_chunk_kv_lengths(frames, context, budget, mocker):
     state = yue2._RequestState(
         "cost", mocker.Mock(spec=yue2._RowConstants), prefix_ids=[1, 2, 3], history=[yue2.CODEC_OFFSET] * frames
     )
-    queue = BatchedSynthesisQueue(None, 4, 1, 1024, batch_max_tokens=100)
+    model = mocker.Mock(max_position_embeddings=context)
+    queue = BatchedSynthesisQueue(model, 4, 1, 1024, batch_max_tokens=budget)
+    mocker.patch.object(queue, "_start_job")
     queue.submit(state)
-    chunks = yue2.song_chunks(state.prefix_ids, [0] * frames, 17)
+    queue._admit()
+    assert queue.members == [state] and not queue.waiting
+    chunks = yue2.song_chunks(state.prefix_ids, [0] * frames, 17, context=context)
     assert state.acoustic_batch_tokens == max(len(c.ar_tokens) + len(c.noise) + 2 for c in chunks)
 
 
@@ -546,9 +557,12 @@ def test_token_budget_preserves_fifo_and_flushes_without_wait(monkeypatch, mocke
     submit("d", 8)  # Cost 20: exact budget, flush without waiting.
     queue.pump()
     assert [s.request_id for s in queue.members] == ["c", "d"]
-    queue.active, queue.members = None, []
     submit("oversize", 20)
     submit("tail", 3)
+    queue._admit()
+    assert [s.request_id for s in queue.members] == ["c", "d"]
+    assert [s.request_id for s in queue.waiting] == ["oversize", "tail"]
+    queue.active, queue.members = None, []
     queue.pump()
     assert [s.request_id for s in queue.members] == ["oversize"]
     assert [s.request_id for s in queue.waiting] == ["tail"]
@@ -729,30 +743,6 @@ def test_paged_cohort_retires_only_after_nar_fence_while_vae_is_pending(mocker):
     assert queue.active is not None
 
 
-def test_fixed_cohort_waits_for_all_members_then_admits_in_fcfs_order(mocker):
-    queue = BatchedSynthesisQueue(None, 2, 1, 1024, batch_max_tokens=100)
-    mocker.patch.object(queue, "_start_job")
-
-    def submit(name, frames):
-        queue.submit(
-            yue2._RequestState(name, mocker.Mock(seed=17), prefix_ids=[1], history=[yue2.CODEC_OFFSET] * frames)
-        )
-
-    submit("first", 13)
-    submit("second", 13)
-    queue._admit()
-    assert [state.request_id for state in queue.members] == ["first", "second"]
-    submit("head", 35)
-    submit("next", 17)
-    submit("short", 1)
-    queue._admit()
-    assert [state.request_id for state in queue.members] == ["first", "second"]
-    queue.active = None
-    queue._admit()
-    assert [state.request_id for state in queue.members] == ["head"]
-    assert [state.request_id for state in queue.waiting] == ["next", "short"]
-
-
 @pytest.mark.parametrize("cancel_paged", [False, True])
 @torch.inference_mode()
 def test_fixed_batch_tick_handles_paged_and_contiguous_requests(tiny_model, mocker, cancel_paged):
@@ -799,51 +789,6 @@ def test_fixed_batch_tick_handles_paged_and_contiguous_requests(tiny_model, mock
     else:
         assert [engine.paged_kv is not None for engine in engines] == [True, False]
         assert [call.args[-1] for call in velocity.call_args_list] == [20.0, 20.0]
-
-
-def test_private_page_admission_chunks_to_model_context(mocker):
-    queue = BatchedSynthesisQueue(mocker.Mock(max_position_embeddings=512), 1, 1, 1024)
-    mocker.patch.object(queue, "_start_job")
-    state = yue2._RequestState("song", mocker.Mock(seed=17), prefix_ids=[1], history=[yue2.CODEC_OFFSET] * 300)
-    queue.submit(state)
-    queue._admit()
-    assert not queue.waiting
-    assert queue.members == [state]
-    assert state.acoustic_batch_tokens == 512
-
-
-@torch.inference_mode()
-def test_batched_cached_nar_b1_paged_views(tiny_model, monkeypatch):
-    """Test B=1 BatchedCachedNAR works with paged_views."""
-    (chunk,), ((condition_k, condition_v),) = inputs([(5, 4)])
-
-    # Create paged view
-    page_size = 4
-    table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
-    positions = torch.arange(11)
-    pages = table[0, positions // page_size].long()
-    offsets = positions % page_size
-    layers = [(torch.zeros(4, 4, 2, 8), torch.zeros(4, 4, 2, 8)) for _ in range(2)]
-    for index, (keys, values) in enumerate(layers):
-        keys[pages[:5], offsets[:5]] = condition_k[index, :5]
-        values[pages[:5], offsets[:5]] = condition_v[index, :5]
-
-    def attention(q, k, v, **kwargs):
-        return yue2._attention(q, k[pages, offsets], v[pages, offsets], causal=False)
-
-    view = yue2.PagedAcousticKV.bind(layers, [2, 0, 3], 5, 4, attention, 2)
-
-    # Prevent prefill for paged view
-    monkeypatch.setattr(yue2.CachedNAR, "_prefill", lambda _: None)
-
-    # B=1 with paged view
-    engine_batched = batched_nar.BatchedCachedNAR(tiny_model, [chunk], paged_views=[view])
-    yue2._drain(engine_batched.prefill_iter())
-    result = yue2._drain(engine_batched.solve_iter(2))
-
-    # Should produce valid output
-    assert torch.isfinite(result).all()
-    assert result.shape == (4, 64)
 
 
 @pytest.fixture
