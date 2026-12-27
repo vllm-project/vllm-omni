@@ -1250,6 +1250,21 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         # projection; see _stage_timestep_projection.
         self._timestep_projection_buffers: dict[tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
 
+    def _block_graphs_installed(self) -> bool:
+        """Whether the regional compiler owns a block forward.
+
+        Those compiled forwards are the only graphs that take the timestep projection as an input. The
+        compiler stores its callable as the block's own ``forward``, or as ``_omni_original_forward`` when a
+        hook dispatcher occupies ``forward``. A wrapper that hides the compiled callable is treated as eager:
+        the blocks then read the fresh projection, which is always correct.
+        """
+        for block in self.blocks:
+            attributes = vars(block)
+            forward = attributes.get("_omni_original_forward", attributes.get("forward"))
+            if hasattr(forward, "_torchdynamo_orig_callable"):
+                return True
+        return False
+
     def _stage_timestep_projection(self, projection: torch.Tensor) -> torch.Tensor:
         """Hand the blocks the timestep projection from a buffer whose address never changes.
 
@@ -1258,6 +1273,11 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         480x832 with four Ulysses ranks that is a 72 MB copy per block, forty times per forward, two hundred
         times per AR chunk. Copying the projection once per forward into a buffer marked static lets every
         replay read it in place. The values the blocks see are the same; only where they live changes.
+
+        A captured graph records the buffer's address, not a reference to it, so this model keeps every
+        buffer it has handed to a graph for as long as it lives. Evicting one would free an address a
+        resident graph still reads and force a re-record on the next visit to that shape. Eager execution has
+        no such graph and must not call this: it would pin one buffer per shape for nothing.
         """
         key = (tuple(projection.shape), projection.dtype, projection.device)
         buffer = self._timestep_projection_buffers.get(key)
@@ -1760,7 +1780,8 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                     "LingBot SP input hooks did not shard all conditioning tensors consistently; "
                     f"expected {local_tokens} tokens per rank. Check SP hook registration and input dimensions."
                 )
-        timestep_projection = self._stage_timestep_projection(timestep_projection)
+        if not torch.compiler.is_compiling() and self._block_graphs_installed():
+            timestep_projection = self._stage_timestep_projection(timestep_projection)
         if not gather_sp2:
             rotary_emb = (cosine, sine)
         compact_camera = False

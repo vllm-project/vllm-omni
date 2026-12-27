@@ -266,6 +266,11 @@ own compact storage; cross-attention exchanges query/output layouts to use these
 shards. This retains the shared cache geometry and reduces text K/V storage at
 the cost of two all-to-all calls per layer.
 
+Regionally compiled blocks read timestep modulation from one static-address
+buffer per shape. A captured graph records that address, so the transformer
+retains each buffer for its own lifetime and never evicts one. Eager execution
+passes the fresh tensor to the blocks and retains nothing.
+
 The output head projects local tokens before gathering the flow values. For
 the 14B model this reduces the gathered width from 5120 to 64; frame modulation
 uses each shard's global token offset, including shards that split a frame. Only

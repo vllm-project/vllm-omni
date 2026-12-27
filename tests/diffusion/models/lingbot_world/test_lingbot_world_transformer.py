@@ -1134,6 +1134,87 @@ def test_timestep_projection_is_staged_into_one_static_buffer_per_shape() -> Non
     assert other is not staged_first and len(model._timestep_projection_buffers) == 2
 
 
+def _expand_timestep_projection_per_token(_module, _args, output):
+    """Give the blocks the per-token projection layout that Ulysses sharding produces.
+
+    The projection then follows the spatial size, as it does on every sequence-parallel rank.
+    """
+    hidden_states, camera_hidden_states, projection, cosine, sine = output
+    tokens_per_frame = hidden_states.shape[1] // projection.shape[1]
+    projection = projection.unsqueeze(2).expand(-1, -1, tokens_per_frame, -1, -1).flatten(1, 2)
+    return hidden_states, camera_hidden_states, projection, cosine, sine
+
+
+def _per_token_request(height: int, width: int, timestep: float) -> tuple[torch.Tensor, ...]:
+    return (
+        torch.randn(1, 36, 1, height, width),
+        torch.tensor([timestep]),
+        torch.randn(1, 3, 6),
+        torch.randn(1, 6 * 8 * 8, 1, height, width),
+    )
+
+
+def _run_per_token_request(module, model, request: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    tokens_per_frame = (request[0].shape[3] // 2) * (request[0].shape[4] // 2)
+    return model(
+        *request,
+        cache=_cache(module, model, max_tokens=3 * tokens_per_frame),
+        start_frame=0,
+        update_cache=False,
+    )
+
+
+@pytest.mark.cpu
+def test_eager_forwards_retain_no_static_timestep_buffer_as_shapes_change() -> None:
+    """No graph captures the projection in eager execution, so no shape may leave a buffer behind."""
+    module = attention_tests._load_module()
+    model = _tiny_model(module, num_layers=1).eval()
+    model.sp_prepare.register_forward_hook(_expand_timestep_projection_per_token)
+    block_inputs = attention_tests._record_inputs(model.blocks[0])
+
+    for height, width in ((4, 4), (4, 8), (8, 8)):
+        _run_per_token_request(module, model, _per_token_request(height, width, 1.0))
+
+    projections = [args[2] for args in block_inputs]
+    assert [projection.shape[1] for projection in projections] == [4, 8, 16]
+    assert not any(hasattr(projection, "_dynamo_static_input_type") for projection in projections)
+    assert model._timestep_projection_buffers == {}
+
+
+@pytest.mark.cpu
+def test_compiled_block_graphs_keep_their_static_timestep_buffers_as_shapes_change() -> None:
+    """Regionally compiled blocks read each shape's projection from one address that outlives other shapes."""
+    from vllm_omni.diffusion.compile import regionally_compile
+
+    module = attention_tests._load_module()
+    model = _tiny_model(module, num_layers=1).eval()
+    model.sp_prepare.register_forward_hook(_expand_timestep_projection_per_token)
+    requests = [
+        _per_token_request(height, width, timestep)
+        for height, width, timestep in ((4, 4, 1.0), (4, 8, 2.0), (4, 4, 3.0), (8, 8, 4.0), (4, 4, 5.0))
+    ]
+    references = [_run_per_token_request(module, model, request) for request in requests]
+    assert model._timestep_projection_buffers == {}
+
+    regionally_compile(model, backend="eager")
+    block_inputs = attention_tests._record_inputs(model.blocks[0])
+    addresses = []
+    with torch.compiler.set_stance("force_eager"):
+        for request, reference in zip(requests, references, strict=True):
+            output = _run_per_token_request(module, model, request)
+            torch.testing.assert_close(output, reference, rtol=0, atol=0)
+            addresses.append(block_inputs[-1][2].data_ptr())
+
+    projections = [args[2] for args in block_inputs]
+    assert all(hasattr(projection, "_dynamo_static_input_type") for projection in projections)
+    assert projections[2] is projections[0] and projections[4] is projections[0]
+    assert addresses[2] == addresses[0] and addresses[4] == addresses[0]
+    assert len({id(projection) for projection in projections}) == 3
+    retained = list(model._timestep_projection_buffers.values())
+    assert len(retained) == 3
+    assert all(any(buffer is projection for projection in projections) for buffer in retained)
+
+
 @pytest.mark.cpu
 @torch.no_grad()
 def test_block_condition_cache_reuses_pre_sp_projections_without_changing_output():
