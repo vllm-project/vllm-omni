@@ -3258,16 +3258,42 @@ def test_streamed_chunk_is_uint8_frames_whatever_pixel_output_type_was_asked(mon
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last_3d])
 def test_ring_rgb_matches_native_bytes(dtype, layout) -> None:
-    from vllm_omni.diffusion.ipc import LingBotRingRGB
+    from vllm_omni.diffusion.ipc import InlineRingArray
 
     video = torch.randn(1, 3, 12, 16, 32, generator=torch.Generator().manual_seed(42), dtype=dtype)
     video[0, :, 0, 0, :4] = torch.tensor([-1.0, 1.0, 0.0, 1 / 255 - 1.0])
     video = video.contiguous(memory_format=layout)
     expected = lingbot_pipeline._uint8_frames(video)
     actual = lingbot_pipeline._uint8_frames(video, ring=True)
-    assert isinstance(actual, LingBotRingRGB)
+    assert isinstance(actual, InlineRingArray)
     assert actual.flags.c_contiguous and actual.dtype == np.uint8
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("shape", [(9, 480, 832, 3), (12, 480, 832, 3)])
+def test_ring_rgb_admits_the_streamed_chunk_geometries(shape) -> None:
+    frames = np.empty(shape, dtype=np.uint8)
+    assert lingbot_pipeline._ring_rgb_chunk(frames) is frames
+
+
+@pytest.mark.parametrize(
+    "shape, dtype",
+    [((8, 480, 832, 3), np.uint8), ((12, 480, 832, 4), np.uint8), ((12, 480, 832, 3), np.uint16)],
+)
+def test_ring_rgb_rejects_unexpected_geometry(shape, dtype) -> None:
+    with pytest.raises(ValueError, match="Unexpected LingBot ring RGB"):
+        lingbot_pipeline._ring_rgb_chunk(np.empty(shape, dtype=dtype))
+
+
+@torch.inference_mode()
+def test_ring_rgb_reply_rank_rejects_an_unsupported_resolution() -> None:
+    """The reply rank refuses a chunk the ring is not sized for instead of handing it to the transport."""
+    pipeline = _streaming_pipeline(lingbot_pipeline)
+    pipeline._sp2_fast_path = True
+    pipeline._sp2_group_decode_logged = False
+    pipeline._lingbot_reply_rank = True
+    with pytest.raises(ValueError, match="Unexpected LingBot ring RGB"):
+        pipeline._decode_chunk_to_pixels(torch.zeros(1, 16, 3, 30, 52), session_id="test")
 
 
 @pytest.mark.parametrize("reply", [True, False])

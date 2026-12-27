@@ -34,6 +34,10 @@ from diffusers.models.autoencoders.vae import DecoderOutput
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.wan_decoder_utils import _persistent_input_buffer
+from vllm_omni.diffusion.distributed.autoencoders.wan_final_pixels import (
+    current_final_pixel_gather,
+    gather_final_pixels,
+)
 from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_context import _SPATIAL_SHARD_CONTEXT, SpatialShardContext
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.families import is_role
 from vllm_omni.diffusion.models.interface import DecodedChunkConsumer
@@ -1037,21 +1041,16 @@ def install_wan_spatial_shard_decode(
             out = orig_forward(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=first_chunk)
         finally:
             _SPATIAL_SHARD_CONTEXT.reset(token)
-        from vllm_omni.diffusion.models.lingbot_world.pixel_output import (
-            current_pixel_output_policy,
-            gather_final_pixels,
-        )
-
-        pixel_policy = current_pixel_output_policy()
-        if pixel_policy is not None:
-            if pixel_policy.group is not group or (pixel_policy.rank, pixel_policy.world_size) != (rank, world_size):
-                raise RuntimeError("Pixel output policy owner/group changed during VAE execution")
-            if pixel_policy.planar_uint8:
-                return gather_final_pixels(
-                    out, policy=pixel_policy, split_dim=split_dim, expected_extent=expected_extent
-                )
-            return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=0)
-        return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=dst)
+        pixel_gather = current_final_pixel_gather()
+        if pixel_gather is None:
+            return gather_and_trim_extent(
+                out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=dst
+            )
+        if pixel_gather.group is not group or (pixel_gather.rank, pixel_gather.world_size) != (rank, world_size):
+            raise RuntimeError("Pixel output policy owner/group changed during VAE execution")
+        if pixel_gather.planar_uint8:
+            return gather_final_pixels(out, gather=pixel_gather, split_dim=split_dim, expected_extent=expected_extent)
+        return gather_and_trim_extent(out, expected_extent=expected_extent, split_dim=split_dim, group=group, dst=0)
 
     decoder.forward = MethodType(_forward, decoder)
     vae._vllm_omni_wan_spatial_shard_installed = True

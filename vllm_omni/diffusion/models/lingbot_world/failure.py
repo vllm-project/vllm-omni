@@ -2,21 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Keep failed LingBot operations' device buffers alive until worker teardown.
 
-A submitted operation may still reference its buffers when it fails. Callers
-retain those owners here and propagate the original exception. Recovery requires
-fresh workers; this module does not retry work, roll back caches, or supervise
-processes.
+LingBot shares the communication layer's in-flight owner store, so a failed
+collective and the model operation around it are retained together. Recovery
+requires fresh workers; nothing here retries work, rolls back caches, or
+supervises processes.
 """
 
-from collections.abc import Iterable
-from threading import Lock
+from vllm_omni.diffusion.distributed.in_flight import retain_failure_owners
 
-_QUARANTINE: list[tuple[object, ...]] = []
-_LOCK = Lock()
-
-
-def retain_failure_owners(owners: Iterable[object]) -> None:
-    """Retain in-flight owners for the lifetime of the failed worker."""
-    owner_tuple = tuple(owners)
-    with _LOCK:
-        _QUARANTINE.append(owner_tuple)
+__all__ = ["retain_failure_owners"]

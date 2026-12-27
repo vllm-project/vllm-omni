@@ -230,8 +230,10 @@ execution failure abort the candidate; there is no mid-execution fallback.
 After a submitted operation fails, failure handling retains active tensor owners
 until process teardown, and the caller propagates the original exception.
 
-Failure handling is local to the LingBot model implementation and requires no
-environment variables or file-reporting channel. The serving deployment remains
+The retained owners live in the failed worker's communication layer
+(`vllm_omni/diffusion/distributed/in_flight.py`), which LingBot shares with the
+collectives it submits. No environment variables or file-reporting channel are
+involved. The serving deployment remains
 responsible for terminating its eight-worker launch and starting fresh workers
 before admitting another request after an irrecoverable execution failure.
 Automatic worker restart is not part of these experimental output paths.
@@ -252,6 +254,7 @@ The CPU contracts can be run without weights or NPU initialization:
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=1 python -m pytest \
   --noconftest -c pyproject.toml -o addopts='' \
+  tests/diffusion/distributed/test_wan_final_pixels.py \
   tests/diffusion/models/lingbot_world/test_lingbot_pixel_output.py \
   tests/diffusion/models/lingbot_world/test_lingbot_leased_post_attention.py \
   tests/diffusion/models/lingbot_world/test_lingbot_world_imports.py -q
