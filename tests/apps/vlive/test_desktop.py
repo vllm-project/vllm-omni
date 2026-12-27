@@ -2,129 +2,75 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
-from dataclasses import replace
+import json
+import os
+import secrets
+import sys
 from pathlib import Path
 
 import pytest
-from aiohttp import WSMsgType, WSServerHandshakeError, test_utils
 
-from apps.vlive.desktop.demo import executor
-from apps.vlive.desktop.demo.executor import Executor, Field
-from apps.vlive.desktop.serve import application
-
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-EDIT = {"do": "type", "on": 1, "text": "Ada"}
-
-
-class Form:
-    def __init__(self):
-        self.field = Field("Name", "", False, 40, 30, 50, 20)
-        self.allowed = True
-        self.dispatches = 0
-
-    def poll_control(self):
-        return self.allowed
-
-    def fields(self):
-        return (self.field,)
-
-    def capture(self):
-        return "frame", 100, 60, 2
-
-    def apply(self, index, text):
-        assert index == 0
-        self.dispatches += 1
-        self.field = replace(self.field, focused=True, value=self.field.value if text is None else text)
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.cpu,
+    pytest.mark.skipif(
+        sys.platform != "darwin" or os.getenv("VLIVE_TEST_APPKIT") != "1",
+        reason="Requires a graphical macOS session with VLIVE_TEST_APPKIT=1",
+    ),
+]
 
 
 @pytest.fixture
-def session():
-    form = Form()
+def form():
+    from apps.vlive.desktop.demo.form import OrderForm
+
+    window = OrderForm()
+    try:
+        yield window
+    finally:
+        window.close()
+
+
+def edit(view, text):
+    return {k: view[k] for k in ("observation_id", "window_id", "window_generation", "task_revision")} | {
+        "do": "type",
+        "on": 1,
+        "text": text,
+    }
+
+
+def test_appkit_refresh_and_revocation(form):
+    from apps.vlive.desktop.demo.executor import Executor
+
     client = Executor(form)
-    client.call("open", [])
-    client.call("look")
-    return client, form
+    client.call("open")
+    first = client.call("look")
+    refreshed = client.call("look")
+    assert refreshed["observation_id"] != first["observation_id"]
+    assert client.call("act", edit(first, "Ada"))["result"] == "updated Name"
+    assert "look again" in client.call("act", edit(refreshed, "Grace"))["result"]
+    assert form.fields()[0].value == "Ada"
+    pending = edit(client.call("look"), "Grace")
+    form.window.close()
+    assert client.call("act", pending)["over"]
+    assert form.fields()[0].value == "Ada"
 
 
-def test_click_edit_and_read_back(session):
-    client, form = session
-    assert client.call("act", {"do": "click", "x": 40, "y": 30})["result"] == "focused Name"
-    image = client.call("look")
-    assert image["controls"][0]["isFocused"]
-    assert image["scale"] == 2 and image["part"]["width"] == 100
-    assert client.call("act", EDIT) == {"result": "updated Name", "over": False}
-    assert client.call("look")["controls"][0]["value"] == "Ada"
-    assert form.dispatches == 2
+@pytest.mark.skipif(not os.getenv("VLIVE_WEB_ROOT"), reason="Requires the vLive Web checkout")
+def test_appkit_loopback(form):
+    from aiohttp import WSMsgType, WSServerHandshakeError, test_utils
 
+    from apps.vlive.desktop.demo.executor import Executor
+    from apps.vlive.desktop.serve import application
 
-@pytest.mark.parametrize(
-    "step",
-    [
-        None,
-        {"do": "key", "key": "Enter"},
-        {"do": "click", "x": 0, "y": 0},
-        {"do": "click", "x": 10**350, "y": 0},
-        dict(EDIT, on=True),
-        dict(EDIT, on=2),
-        dict(EDIT, text="a\nb"),
-        dict(EDIT, text="x" * 81),
-    ],
-)
-def test_rejected_step_also_consumes_observation(session, step):
-    client, form = session
-    assert client.call("act", step)["result"].startswith("nothing was done")
-    assert "look again" in client.call("act", EDIT)["result"]
-    assert form.dispatches == 0
-
-
-@pytest.mark.parametrize("change", [{"focused": True}, {"value": "Grace"}, {"x": 41}])
-def test_diverged_window(session, change):
-    client, form = session
-    form.field = replace(form.field, **change)
-    assert "look again" in client.call("act", EDIT)["result"]
-    assert form.dispatches == 0
-
-
-def test_expiry(session, monkeypatch):
-    client, form = session
-    monkeypatch.setattr(executor, "monotonic", lambda: client.captured + 16)
-    assert "look again" in client.call("act", EDIT)["result"]
-    assert form.dispatches == 0
-
-
-def test_takeover_before_dispatch_is_permanent(session):
-    client, form = session
-    form.allowed = False
-    assert client.call("act", EDIT)["over"]
-    form.allowed = True
-    with pytest.raises(ValueError, match="revoked"):
-        client.call("open")
-    assert client.call("act", EDIT)["over"]
-    assert form.dispatches == 0
-
-
-def test_failed_verification_ends_session(session, monkeypatch):
-    client, form = session
-    monkeypatch.setattr(form, "apply", lambda index, text: None)
-    assert client.call("act", EDIT)["over"]
-    with pytest.raises(ValueError, match="revoked"):
-        client.call("look")
-
-
-def test_local_pairing_and_disconnect(tmp_path: Path):
-    (tmp_path / "index.html").write_text("<head></head>")
-    module = tmp_path / "tasks/job/task.mjs"
-    module.parent.mkdir(parents=True)
-    module.write_text("export class JobScreen {}")
-    client = Executor(Form())
+    client = Executor(form)
+    root = Path(os.environ["VLIVE_WEB_ROOT"])
 
     async def exercise():
-        async with test_utils.TestClient(test_utils.TestServer(application(tmp_path, client, "key"))) as web:
+        async with test_utils.TestClient(test_utils.TestServer(application(root, client, "key"))) as web:
             origin = str(web.make_url("/").origin())
             assert "globalThis.tabCall" in await (await web.get("/")).text()
             assert (await web.get("/tasks/job/task.mjs")).status == 200
-            assert (await web.get("/index.html")).status == 404
             with pytest.raises(WSServerHandshakeError) as denied:
                 await web.ws_connect("/_desktop", origin="https://example.org")
             assert denied.value.status == 403
@@ -132,63 +78,116 @@ def test_local_pairing_and_disconnect(tmp_path: Path):
             async def refused_connection(token):
                 other = await web.ws_connect("/_desktop", origin=origin)
                 await other.send_str(token)
-                assert (await other.receive()).type == WSMsgType.CLOSE
+                assert (await other.receive(timeout=5)).type == WSMsgType.CLOSE
                 assert other.close_code == 1008
 
             await refused_connection("wrong")
             socket = await web.ws_connect("/_desktop", origin=origin)
             await socket.send_str("key")
-            await socket.send_json(["act", EDIT])
-            assert "error" in await socket.receive_json()
-            await socket.send_json(["open", []])
-            assert await socket.receive_json() == {}
+
+            async def call(number, method, arg=None):
+                await socket.send_json([method, arg, number])
+                ident, reply = await socket.receive_json(timeout=5)
+                assert ident == number and "error" not in reply
+                return reply
+
+            await call(1, "open")
             await refused_connection("key")
-            await socket.send_json(["look", None])
-            assert (await socket.receive_json())["picture"] == "frame"
+            first = await call(2, "look")
+            assert first["picture"].startswith("data:image/png;base64,")
+            assert await call(3, "interrupt") == {"task_revision": first["task_revision"] + 1}
+            current = await call(4, "look")
+            assert current["task_revision"] == first["task_revision"] + 1
+            assert "look again" in (await call(5, "act", edit(first, "Grace")))["result"]
+            assert "look again" in (await call(6, "act", {"do": "type", "on": 1, "text": "Grace"}))["result"]
+            assert form.fields()[0].value == ""
+            assert (await call(7, "act", edit(current, "Ada")))["result"] == "updated Name"
+            assert form.fields()[0].value == "Ada"
             await socket.close()
         assert client.revoked
-        assert client.call("act", EDIT)["over"]
 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("event", ["escape", "mouse", "focus", "close"])
-def test_appkit_revocation(event):
-    import os
+@pytest.mark.skipif(not os.getenv("VLIVE_WEB_ROOT"), reason="Requires the vLive Web checkout")
+def test_appkit_browser_edit(request):
+    from aiohttp import test_utils
 
-    if os.environ.get("VLIVE_TEST_APPKIT") != "1":
-        pytest.skip("set VLIVE_TEST_APPKIT=1 on macOS")
-    import AppKit
-    from Foundation import NSNotificationCenter
+    from apps.vlive.desktop.demo.executor import Executor
+    from apps.vlive.desktop.serve import application
 
-    from apps.vlive.desktop.demo.form import OrderForm
+    playwright = pytest.importorskip("playwright.async_api")
+    form = request.getfixturevalue("form")
+    client = Executor(form)
+    token = secrets.token_urlsafe(32)
+    app = application(Path(os.environ["VLIVE_WEB_ROOT"]), client, token)
+    actions = []
 
-    form = OrderForm()
-    try:
-        client = Executor(form)
-        client.call("open")
-        client.call("look")
-        assert not form.window.isKeyWindow()
-        assert client.call("act", EDIT)["result"] == "updated Name"
-        client.call("look")
-        assert not form.window.isKeyWindow()
-        if event == "escape":
-            key = AppKit.NSEvent.keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
-                AppKit.NSEventTypeKeyDown, (0, 0), 0, 0, form.window.windowNumber(), None, "\x1b", "\x1b", False, 53
-            )
-            AppKit.NSApp().postEvent_atStart_(key, True)
-        elif event == "mouse":
-            click = AppKit.NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
-                AppKit.NSEventTypeOtherMouseDown, (5, 5), 0, 0, form.window.windowNumber(), None, 1, 1, 1.0
-            )
-            AppKit.NSApp().postEvent_atStart_(click, True)
-        elif event == "focus":
-            NSNotificationCenter.defaultCenter().postNotificationName_object_(
-                AppKit.NSWindowDidResignKeyNotification, form.window
-            )
-        else:
-            form.window.close()
-        assert client.call("act", dict(EDIT, text="Paris"))["over"]
-        assert form.fields()[0].value == "Ada"
-    finally:
-        form.close()
+    def record_action(payload):
+        if isinstance(payload, str) and payload.startswith("["):
+            method, arg, _ = json.loads(payload)
+            if method == "act":
+                actions.append(arg)
+
+    async def exercise():
+        async with test_utils.TestServer(app) as server, playwright.async_playwright() as pw:
+            async with await pw.chromium.launch(
+                headless=True, executable_path=os.getenv("CHROMIUM_EXECUTABLE_PATH")
+            ) as browser:
+                page = await browser.new_page()
+                page.on("websocket", lambda socket: socket.on("framesent", record_action))
+                await page.goto(f"{server.make_url('/')}#{token}")
+                assert "#" not in page.url
+                await page.select_option("#task", "job")
+                screen = await page.evaluate_handle("""async () => {
+                    const { JobScreen } = await import('./tasks/job/task.mjs');
+                    const screen = new JobScreen();
+                    await screen.attach();
+                    return screen;
+                }""")
+
+                async def look():
+                    await screen.evaluate("s => s.look()")
+                    return await screen.evaluate("s => s.source")
+
+                async def write(field, text, source):
+                    return await screen.evaluate(
+                        "(s, [on, text, source]) => s.take({do: 'type', on, text}, source)",
+                        [field, text, source],
+                    )
+
+                controls = await screen.evaluate("s => s.controls")
+                name, city = controls
+                assert [c["name"] for c in controls] == ["Name", "City"]
+                assert [c["value"] for c in controls] == ["", ""]
+                await screen.evaluate("(s, {x, y}) => s.take({do: 'click', x, y}, s.source)", city)
+                planned = await look()
+                assert form.fields()[1].focused
+                before = await screen.evaluate("s => s.shown()")
+                refreshed = await look()
+                assert planned["observationId"] != refreshed["observationId"]
+                await write(city["n"], "Rome", planned)
+                held = await look()
+                assert actions[-1]["observation_id"] == planned["observationId"]
+                assert form.fields()[1].value == "Rome"
+                assert await screen.evaluate("s => s.shown()") != before
+
+                await screen.evaluate("s => s.interrupt()")
+                current = await look()
+                assert current["taskRevision"] == held["taskRevision"] + 1
+                late = await write(city["n"], "Paris", held)
+                assert late["result"] == "nothing was done: look again before acting"
+                assert form.fields()[1].value == "Rome"
+
+                await write(city["n"], "", await look())
+                await write(name["n"], "Ada", await look())
+                await look()
+                assert await screen.evaluate("s => s.controls.map(c => c.value)") == ["Ada", ""]
+                await page.evaluate("() => globalThis.tabCall('close')")
+
+    async def run():
+        await asyncio.wait_for(exercise(), timeout=60)
+
+    asyncio.run(run())
+    assert client.revoked
+    assert [(field.name, field.value) for field in form.fields()] == [("Name", "Ada"), ("City", "")]

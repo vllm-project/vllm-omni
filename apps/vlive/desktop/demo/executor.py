@@ -34,15 +34,13 @@ class Executor:
         self.window = window
         self.opened = False
         self.revoked = False
-        self.source: tuple[Field, ...] = ()
-        self.captured = 0.0
+        self.sources: dict[str, tuple[float, tuple[Field, ...]]] = {}
         self.revision = 0
         self.window_id = token_urlsafe(16)
-        self.token = None
 
     def advance_turn(self) -> int:
         self.revision += 1
-        self.source = ()
+        self.sources.clear()
         return self.revision
 
     def stop(self) -> None:
@@ -50,7 +48,7 @@ class Executor:
 
     def revoke(self) -> None:
         self.revoked = True
-        self.source = ()
+        self.sources.clear()
 
     def poll(self) -> None:
         if not self.window.poll_control():
@@ -75,10 +73,9 @@ class Executor:
         raise ValueError("invalid tabCall or session state")
 
     def look(self) -> dict:
-        self.source = ()
-        self.captured = monotonic()
+        captured = monotonic()
         picture, width, height, scale = self.window.capture()
-        self.source = self.window.fields()
+        source = self.window.fields()
         controls = [
             dict(
                 n=i,
@@ -96,33 +93,45 @@ class Executor:
                 place="",
                 out="",
             )
-            for i, f in enumerate(self.source, 1)
+            for i, f in enumerate(source, 1)
         ]
-        self.token = token_urlsafe(20)
+        token = token_urlsafe(20)
+        if self.sources and next(reversed(self.sources.values()))[1] != source:
+            self.sources.clear()
+        self.sources[token] = (captured, source)
+        if len(self.sources) > 48:
+            del self.sources[next(iter(self.sources))]
         return dict(
             picture=picture,
             scale=scale,
             part=dict(x=0, y=0, width=width, height=height),
             controls=controls,
-            observation_id=self.token,
+            observation_id=token,
             task_revision=self.revision,
             window_id=self.window_id,
             window_generation=1,
-            captured_at_ns=str(int(self.captured * 1_000_000_000)),
+            captured_at_ns=str(int(captured * 1_000_000_000)),
         )
 
     def act(self, step: object) -> dict:
+        if not isinstance(step, dict):
+            self.sources.clear()
+            return refused("expected an action")
+        token = step.get("observation_id")
         if (
-            isinstance(step, dict)
-            and "observation_id" in step
-            and (step["observation_id"] != self.token or step.get("task_revision") != self.revision)
+            not isinstance(token, str)
+            or token not in self.sources
+            or type(step.get("task_revision")) is not int
+            or step["task_revision"] != self.revision
+            or step.get("window_id") != self.window_id
+            or type(step.get("window_generation")) is not int
+            or step["window_generation"] != 1
         ):
             return refused("look again before acting")
-        source, self.source = self.source, ()
-        if not source or monotonic() - self.captured > 15 or source != self.window.fields():
+        captured, source = self.sources[token]
+        self.sources.clear()
+        if not source or monotonic() - captured > 15 or source != self.window.fields():
             return refused("look again before acting")
-        if not isinstance(step, dict):
-            return refused("expected an action")
         op, number = step.get("do"), step.get("on")
         if op not in ("click", "type"):
             return refused("only click and type are supported")

@@ -1,6 +1,6 @@
 # vLive desktop bridge and AppKit demo
 
-This experiment connects the [Web preview's JobScreen](https://github.com/lisawocado/vllm-omni/blob/b0bbd7e13eb1876116bb8cebf12f2bee48e18778/apps/vlive/web/tasks/job/task.mjs)
+This experiment connects the [Web preview's JobScreen](https://github.com/lisawocado/vllm-omni/blob/74bd2d3cebbb8f408bbad4e2a3b0b85f5dcb5d73/apps/vlive/web/tasks/job/task.mjs)
 to a native AppKit order form. It exercises the desktop adapter proposed in
 [#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a model or microphone.
 
@@ -14,36 +14,19 @@ requests Screen Recording or Accessibility permission. Selecting another app,
 global input monitoring, speech interruption and streaming inference are outside
 this experiment.
 
-## Run the scripted example
+## Run the AppKit form
 
 On a Mac with a graphical session, start in the repository root. Use Python
-3.12, Node 22 and a trusted copy of the Web preview. The Web code runs with
+3.12 and a trusted copy of the Web preview. The Web code runs with
 access to the test form. Only use sample data.
 
 ```bash
 python3 -m venv .venv-desktop
 source .venv-desktop/bin/activate
 python -m pip install -r apps/vlive/desktop/requirements.txt pytest
-git fetch --no-tags https://github.com/lisawocado/vllm-omni.git b0bbd7e13eb1876116bb8cebf12f2bee48e18778
+git fetch --no-tags https://github.com/lisawocado/vllm-omni.git 74bd2d3cebbb8f408bbad4e2a3b0b85f5dcb5d73
 git worktree add --detach ../vlive-preview FETCH_HEAD
 export WEB_ROOT=../vlive-preview/apps/vlive/web
-
-npm install --prefix "$VIRTUAL_ENV" playwright
-export NODE_PATH="$VIRTUAL_ENV/node_modules"
-"$NODE_PATH/.bin/playwright" install chromium
-node tests/apps/vlive/smoke.cjs "$WEB_ROOT"
-```
-
-Leave the form alone while the script runs. Chromium selects **Browser job**
-and uses the preview's unmodified `JobScreen` with scripted steps. It focuses
-City by coordinates, rejects a second action without a fresh observation,
-writes Ada and Rome, checks the changed image and reads both values back.
-It clears City, checks that Ada remains and verifies rejection of Enter and
-further actions after closing the session.
-
-## Check takeover manually
-
-```bash
 python -m apps.vlive.desktop.serve --web-root "$WEB_ROOT"
 ```
 
@@ -55,16 +38,19 @@ console, run the following commands one at a time.
 
 ```js
 await tabCall('open', [])
-await tabCall('look')
-await tabCall('act', {do: 'type', on: 1, text: 'Ada'})
-await tabCall('look')
+const plan = async (on, text) => {
+  const {observation_id, window_id, window_generation, task_revision} = await tabCall('look')
+  return {do: 'type', on, text, observation_id, window_id, window_generation, task_revision}
+}
+await tabCall('act', await plan(1, 'Ada'))
+const pending = await plan(2, 'Paris')
 ```
 
 Click the native form. Its title should change to **Control revoked**.
 Return to the console and try the pending write.
 
 ```js
-await tabCall('act', {do: 'type', on: 2, text: 'Paris'})
+await tabCall('act', pending)
 ```
 
 City should remain blank. Close the form and restart the agent to pair again.
@@ -79,19 +65,22 @@ in another application is outside the agent's event queue.
 - `act` accepts `click` by control number or point, or `type` by number
   to replace a value with up to 80 printable characters. It checks focus
   and reads back the field after dispatch.
-- Use a single sequential caller. Every action attempt consumes the latest
-  observation. A changed field, focus, geometry or age over 15 seconds
-  requires another look. The preview sends no observation ID, so concurrent
-  plans spanning multiple observations cannot be distinguished.
+- Keep the original observation ID, task revision, window ID and generation.
+  Up to 48 observations of unchanged fields can survive a refresh. A bound
+  attempt consumes all of them. Interrupting or revoking clears them too.
+  The original observation expires after 15 seconds.
 
 ```bash
-python -m pytest --noconftest -o addopts='' -q tests/apps/vlive/test_desktop.py
-VLIVE_TEST_APPKIT=1 python -m pytest --noconftest -o addopts='' -q tests/apps/vlive/test_desktop.py
+python -m pip install playwright
+python -m playwright install chromium
+VLIVE_TEST_APPKIT=1 VLIVE_WEB_ROOT="$WEB_ROOT" python -m pytest --noconftest -o addopts='' -q tests/apps/vlive/test_desktop.py
 ```
 
-The first command uses a fake window and a local socket. The second also
-opens native windows, queues synthetic input, posts a focus-loss notification
-and checks window closure. Both commands omit the engine fixtures.
+The tests open the AppKit form in a graphical macOS session. The two loopback
+cases require the Web checkout. The browser case also requires Python
+Playwright and Chromium. Set CHROMIUM_EXECUTABLE_PATH to use an existing
+Chromium binary. The browser runs headless. JobScreen sends form operations
+over the local bridge. Pytest checks the final values in the native controls.
 
 ### Interruptible providers
 
@@ -103,8 +92,5 @@ action can be in flight. Excess work is refused, never queued for later replay.
 An external provider has separate stop and cleanup methods. The AppKit demo
 stays on the main thread and still supports the sequential preview above.
 
-With the companion Web changes, keep `screen.planSource` when planning and pass
-it as the second argument to `screen.take(step, source)`. The smoke test also
-holds a plan across an interruption, refreshes the picture, then verifies the
-late edit was refused. Legacy form calls without a source retain the original
-sequential limitations. Do not use them for external edits.
+With the companion Web changes, keep `screen.source` when planning and pass
+it as the second argument to `screen.take(step, source)`.
