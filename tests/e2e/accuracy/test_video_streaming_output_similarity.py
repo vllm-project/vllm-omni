@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import pytest
+from huggingface_hub import constants as hf_constants
 
 from tests.e2e.accuracy.helpers import (
     assert_video_similarity_metrics,
@@ -18,6 +19,7 @@ from tests.e2e.accuracy.helpers import (
 )
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import DiffusionResponse, OmniServer, OnlineOmniClient, get_model_prefix
+from vllm_omni.transformers_utils.repo_utils import hf_api
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
@@ -31,6 +33,15 @@ NUM_INFERENCE_STEPS = 5
 SEED = 42
 MIN_PSNR_DB = 28.0
 MIN_SSIM = 0.95
+# Pipeline components the server loads; the repo's unused transformer_ode is left out.
+PREFETCH_PATTERNS = [
+    "model_index.json",
+    "tokenizer/*",
+    "text_encoder/*",
+    "vae/*",
+    "transformer/*",
+    "scheduler/*",
+]
 
 SINGLE_CARD_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI300"})
 
@@ -107,6 +118,12 @@ def test_helios_streaming_output_matches_non_streaming(
     tmp_path: Path,
     record_property,
 ):
+    # A cold Hub download inside the first server start consumes most of the
+    # 900s init timeout (#12692), so fill the HF cache under the same Hub id
+    # before starting it. Local prefixes, local paths and offline mode are left alone.
+    if not get_model_prefix() and not Path(model).exists() and not hf_constants.HF_HUB_OFFLINE:
+        hf_api().snapshot_download(repo_id=model, allow_patterns=PREFETCH_PATTERNS)
+
     model = get_model_prefix() + model
 
     with OmniServer(model, _server_args(streaming_output=True), use_omni=True) as server:
