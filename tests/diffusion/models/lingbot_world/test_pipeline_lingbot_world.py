@@ -10,6 +10,7 @@ import weakref
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -37,6 +38,7 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -2660,10 +2662,11 @@ def test_stepwise_trajectory_camera_matches_request_mode_under_non_uniform_speed
         torch.testing.assert_close(request, whole[:, :, start_frame : start_frame + 3], rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("worldkv", [False, True])
 @pytest.mark.parametrize("stepwise", [False, True])
 @pytest.mark.parametrize("offset", [1000.0, 10000.0])
 def test_recorded_replay_far_from_origin_matches_the_whole_path_embedding_exactly(
-    monkeypatch, stepwise: bool, offset: float
+    monkeypatch, stepwise: bool, offset: float, worldkv: bool
 ) -> None:
     """The first, middle and last block rendered from the retained prepared
     geometry must equal the whole interpolated path's FP32 embedding exactly,
@@ -2702,6 +2705,19 @@ def test_recorded_replay_far_from_origin_matches_the_whole_path_embedding_exactl
         )
     )
     assert whole.shape == (1, 384, 9, 2, 2)
+    memory = WorldKV(
+        WorldKVConfig(window_frames=9, sink_frames=3, retrieval_frames=3, bank_bytes=1 << 20),
+        num_layers=2,
+        tokens_per_frame=1,
+    )
+    set_pose = Mock(wraps=memory.set_pose)
+    monkeypatch.setattr(memory, "set_pose", set_pose)
+    if worldkv:
+        pipeline._worldkv_config = transformer.worldkv_config = memory.config
+        cache = _Cache(num_layers=2, max_tokens=6, num_local_heads=2, head_dim=4)
+        cache.worldkv = memory
+        monkeypatch.setattr(transformer, "allocate_cache", Mock(return_value=cache))
+        monkeypatch.setattr(_FakeARState, "worldkv", Mock(return_value=memory), raising=False)
 
     if stepwise:
         state = _stepwise_state(num_frames=33)
@@ -2729,6 +2745,16 @@ def test_recorded_replay_far_from_origin_matches_the_whole_path_embedding_exactl
             rtol=0.0,
             atol=0.0,
         )
+    if not worldkv:
+        set_pose.assert_not_called()
+        return
+    assert set_pose.call_count == 15
+    torch.testing.assert_close(
+        torch.stack([call.args[0] for call in set_pose.call_args_list]),
+        latent_trajectory.poses[[1, 4, 7]].repeat_interleave(5, dim=0),
+        rtol=0.0,
+        atol=0.0,
+    )
 
 
 def test_stepwise_emits_latents_without_touching_the_vae() -> None:
