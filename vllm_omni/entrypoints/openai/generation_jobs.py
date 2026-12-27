@@ -3,7 +3,6 @@
 """Shared lifecycle, storage, and access helpers for media generation jobs."""
 
 import asyncio
-import json
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
@@ -11,14 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, TypeVar
 
 from fastapi import HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
 from vllm.entrypoints.serve import create_error_response
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
-from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.entrypoints.openai import stores
 from vllm_omni.entrypoints.openai.protocol.jobs import (
     ImageJobDeleteResponse,
@@ -31,11 +28,9 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationStatus,
     VideoListResponse,
     VideoResponse,
-    file_extension,
 )
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle, SaveContext, StorageBaseManager
 from vllm_omni.errors import OmniClientError
-from vllm_omni.metrics.utils import iter_request_output_items
 
 logger = init_logger(__name__)
 MEDIA_ABORT_TIMEOUT_S = 2.0
@@ -69,36 +64,6 @@ def generation_error_from_exception(exc: Exception) -> VideoError:
         error = create_error_response(exc).error
         return VideoError(code=error.code, message=error.message)
     return VideoError(code=500, message=str(exc))
-
-
-@dataclass
-class MediaJobContext:
-    job_id: str
-    _started: bool = False
-
-    async def mark_started(self) -> None:
-        if self._started:
-            return
-        await stores.JOB_STORE.update_fields(self.job_id, {"status": VideoGenerationStatus.IN_PROGRESS})
-        self._started = True
-
-    async def consume_lifecycle(self, output: Any) -> bool:
-        if is_diffusion_request_started_output(output):
-            await self.mark_started()
-            return True
-        if getattr(output, "finished", False) and any(
-            getattr(item, "finish_reason", None) == "abort" for item in iter_request_output_items(output)
-        ):
-            raise HTTPException(500, "Image generation was aborted.")
-        return False
-
-
-async def submit_media_job(
-    job: ImageJobResponse,
-    generate: Callable[[], Awaitable[Response | ErrorResponse]],
-    app_state: Any,
-) -> ImageJobResponse:
-    return await register_job(job, lambda: _run_media_job(job, generate, app_state))
 
 
 async def register_job(
@@ -181,53 +146,6 @@ async def run_generation_job(
     finally:
         if cleanup_resources is not None:
             cleanup_resources()
-
-
-async def _run_media_job(
-    job: ImageJobResponse,
-    generate: Callable[[], Awaitable[Response | ErrorResponse]],
-    app_state: Any,
-) -> None:
-    async def generate_and_save() -> dict[str, Any]:
-        result = await generate()
-        if isinstance(result, ErrorResponse):
-            raise HTTPException(status_code=result.error.code, detail=result.error.message)
-        if result.status_code >= 400:
-            payload = json.loads(result.body)
-            error = payload.get("error", payload)
-            raise HTTPException(result.status_code, error.get("message", error))
-        if isinstance(result, StreamingResponse):
-            chunks = [chunk async for chunk in result.body_iterator]
-            data = b"".join(chunks)
-        else:
-            data = bytes(result.body)
-        if not data:
-            raise ValueError("Generation produced an empty file.")
-        media_type = result.media_type or "application/octet-stream"
-        extension = file_extension(media_type)
-        saved = await save_job_output(STORAGE_MANAGER, data, job.id)
-        return {
-            "completed_at": saved.created_at,
-            "expires_at": saved.expires_at,
-            "file_name": f"{job.id}.{extension}",
-            "media_type": media_type,
-            "output_headers": {
-                name: value
-                for name, value in result.headers.items()
-                if name.startswith("x-") or name == "access-control-expose-headers"
-            },
-        }
-
-    await run_generation_job(job, generate_and_save, _cleanup_media_job, app_state)
-
-
-async def _cleanup_media_job(job_id: str) -> bool:
-    try:
-        await STORAGE_MANAGER.delete(job_id)
-        return True
-    except Exception:
-        logger.exception("Could not clean up media job %s", job_id)
-        return False
 
 
 async def get_media_job(

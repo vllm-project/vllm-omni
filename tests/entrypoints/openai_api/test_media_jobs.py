@@ -16,6 +16,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 
 from vllm_omni.entrypoints.openai import generation_jobs as jobs
 from vllm_omni.entrypoints.openai import stores
+from vllm_omni.entrypoints.openai.images import jobs as image_jobs
 from vllm_omni.entrypoints.openai.protocol.jobs import ImageJobRequest, ImageJobResponse
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoGenerationStatus, VideoResponse
 from vllm_omni.entrypoints.openai.storage import LocalStorageManager, LocalStorageTTLManager
@@ -32,6 +33,7 @@ def media_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(stores, "JOB_STORE", store)
     monkeypatch.setattr(stores, "JOB_TASKS", TaskRegistry())
     monkeypatch.setattr(jobs, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(image_jobs, "STORAGE_MANAGER", storage)
     return storage
 
 
@@ -39,7 +41,7 @@ def media_storage(tmp_path, monkeypatch):
 async def test_submit_status_download_and_delete(media_storage, mocker):
     release = asyncio.Event()
     job = ImageJobResponse(id="image-test", model="test")
-    context = jobs.MediaJobContext(job.id)
+    context = image_jobs.ImageJobContext(job.id)
     updates = mocker.spy(stores.JOB_STORE, "update_fields")
 
     async def generate():
@@ -51,7 +53,7 @@ async def test_submit_status_download_and_delete(media_storage, mocker):
         assert (await jobs.get_media_job(job.id, "image")).status == VideoGenerationStatus.IN_PROGRESS
         return Response(b"generated-bytes", media_type="image/png", headers={"X-Request-Id": job.id})
 
-    accepted = await jobs.submit_media_job(job, generate, SimpleNamespace())
+    accepted = await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     assert accepted.status == VideoGenerationStatus.QUEUED
     task = await stores.JOB_TASKS.get(job.id)
     with pytest.raises(HTTPException) as pending:
@@ -83,7 +85,7 @@ async def test_failed_generation_is_queryable_and_cannot_be_downloaded(media_sto
             return ErrorResponse(error={"message": "invalid input", "type": "BadRequestError", "code": 400})
         raise ValueError("generation failed")
 
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     task = await stores.JOB_TASKS.get(job.id)
     if task is not None:
         await task
@@ -110,7 +112,7 @@ async def test_partial_save_is_cleaned_and_failure_recorded(media_storage, monke
     async def generate():
         return Response(b"image", media_type="image/png")
 
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     task = await stores.JOB_TASKS.get(job.id)
     await task
     assert (await stores.JOB_STORE.get(job.id)).status == VideoGenerationStatus.FAILED
@@ -138,9 +140,9 @@ async def test_delete_aborts_image_request_before_cancelling(media_storage):
     async def abort(request_id, *, timeout):
         events.append(request_id)
 
-    await jobs.submit_media_job(other, generate_other, SimpleNamespace())
+    await image_jobs.submit_image_job(other, generate_other, SimpleNamespace())
     other_task = await stores.JOB_TASKS.get(other.id)
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     await started.wait()
     await jobs.delete_media_job(job.id, "image", SimpleNamespace(abort=abort))
     assert events == [job.id, "cancel"]
@@ -167,7 +169,7 @@ async def test_cancellation_during_save_cannot_leave_an_orphan(media_storage, mo
     async def generate():
         return Response(b"image", media_type="image/png")
 
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     task = await stores.JOB_TASKS.get(job.id)
     await saving.wait()
     task.cancel()
@@ -187,7 +189,7 @@ async def test_delete_retries_unconfirmed_image_abort(media_storage):
         started.set()
         await asyncio.Event().wait()
 
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     await started.wait()
     task = await stores.JOB_TASKS.get(job.id)
 
@@ -225,7 +227,7 @@ async def test_image_completes_during_abort_timeout(media_storage):
         saved = media_storage.exists(job.id)
         raise asyncio.TimeoutError
 
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     task = await stores.JOB_TASKS.get(job.id)
     result = await jobs.delete_media_job(job.id, "image", SimpleNamespace(abort=abort))
     assert saved
@@ -308,7 +310,7 @@ async def test_registration_failure_rolls_back_job(media_storage, monkeypatch):
     monkeypatch.setattr(stores.JOB_TASKS, "upsert", fail_registration)
     job = ImageJobResponse(id="unregistered", model="test")
     with pytest.raises(RuntimeError, match="registration failed"):
-        await jobs.submit_media_job(job, generate, SimpleNamespace())
+        await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     assert not called
     assert await stores.JOB_STORE.get(job.id) is None
 
@@ -329,7 +331,7 @@ async def test_interrupted_delete_preserves_pending_cleanup(media_storage, disco
             raise
 
     engine = SimpleNamespace(abort=AsyncMock())
-    await jobs.submit_media_job(job, generate, SimpleNamespace())
+    await image_jobs.submit_image_job(job, generate, SimpleNamespace())
     task = await stores.JOB_TASKS.get(job.id)
     await started.wait()
     if disconnect:

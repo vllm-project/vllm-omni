@@ -138,13 +138,11 @@ from vllm_omni.entrypoints.openai.errors import (
 )
 from vllm_omni.entrypoints.openai.generation_jobs import (
     JobOutput,
-    MediaJobContext,
     delete_media_job,
     download_media_job,
     list_media_jobs,
     register_job,
     retrieve_media_job,
-    submit_media_job,
 )
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
@@ -167,6 +165,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext, submit_image_job
 from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
@@ -2556,7 +2555,7 @@ def _validate_image_generation_request(request: ImageGenerationRequest, raw_requ
 
 
 async def _generate_images(
-    request: ImageGenerationRequest, raw_request: Request, job_context: MediaJobContext | None = None
+    request: ImageGenerationRequest, raw_request: Request, job_context: ImageJobContext | None = None
 ) -> ImageGenerationResponse | StreamingResponse:
     """Generate images from text prompts using diffusion models.
 
@@ -2798,17 +2797,12 @@ async def create_image_job(request: ImageJobRequest, raw_request: Request):
         raise HTTPException(503, "openai_serving_chat is not initialized for multi-stage image generation.")
     request = request.model_copy(deep=True)
     job = ImageJobResponse(id=f"image-{uuid.uuid4().hex}", model=model_name)
-    context = MediaJobContext(job.id)
+    context = ImageJobContext(job.id)
     detached_request = _media_job_request(raw_request)
 
-    async def generate():
-        result = await _generate_images(request, detached_request, context)
-        # Without orjson, the synchronous handler leaves serialization to FastAPI.
-        if isinstance(result, ImageGenerationResponse):
-            return JSONResponse(content=result.model_dump(mode="json"))
-        return result
-
-    return await submit_media_job(job, generate, raw_request.app.state)
+    return await submit_image_job(
+        job, lambda: _generate_images(request, detached_request, context), raw_request.app.state
+    )
 
 
 def _media_job_request(raw_request: Request) -> Request:

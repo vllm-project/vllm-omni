@@ -18,6 +18,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import api_server, generation_jobs, stores
+from vllm_omni.entrypoints.openai.images import jobs as image_jobs
 from vllm_omni.entrypoints.openai.protocol.jobs import ImageJobResponse
 from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
@@ -37,6 +38,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(stores, "JOB_TASKS", TaskRegistry())
     storage = LocalStorageManager(str(tmp_path))
     monkeypatch.setattr(generation_jobs, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(image_jobs, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
     app = FastAPI()
     app.include_router(api_server.router)

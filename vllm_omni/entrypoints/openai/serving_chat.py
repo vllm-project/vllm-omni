@@ -38,7 +38,7 @@ from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
-from vllm_omni.entrypoints.openai.generation_jobs import MediaJobContext
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionRequest,
     OmniChatCompletionResponse,
@@ -3974,7 +3974,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         output_compression: int = 100,
         size: str = "auto",
         raw_request: Request | None = None,
-        job_context: MediaJobContext | None = None,
+        job_context: ImageJobContext | None = None,
     ) -> (
         tuple[list[Image.Image], dict[str, Any], float, str | None, dict[str, Any] | None]
         | ErrorResponse

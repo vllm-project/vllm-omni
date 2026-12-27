@@ -10,7 +10,7 @@ from typing import Any, cast
 from fastapi import HTTPException
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
-from vllm_omni.entrypoints.openai.generation_jobs import MediaJobContext
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -24,7 +24,7 @@ async def _generate_with_async_omni(
     engine_client: AsyncOmni | Any,
     gen_params: Any,
     stage_configs: list[Any],
-    job_context: MediaJobContext | None = None,
+    job_context: ImageJobContext | None = None,
     **kwargs,
 ):
     engine_client = cast(AsyncOmni, engine_client)
