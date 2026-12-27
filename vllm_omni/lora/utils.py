@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 def canonical_lora_path(lora_path: str) -> str:
     expanded = os.path.expanduser(lora_path)
-    return os.path.realpath(expanded) if os.path.exists(expanded) else lora_path
+    return os.path.realpath(expanded) if os.path.isabs(expanded) or os.path.exists(expanded) else lora_path
 
 
 def _adapter_files(path: str) -> list[str]:

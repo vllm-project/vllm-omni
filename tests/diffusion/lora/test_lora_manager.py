@@ -1432,6 +1432,22 @@ def test_lora_manager_rejects_cached_id_with_another_path(monkeypatch):
     assert manager.add_adapter(other)
 
 
+def test_cached_adapter_survives_a_vanished_path(monkeypatch, tmp_path):
+    manager = DiffusionLoRAManager(pipeline=torch.nn.Module(), device=torch.device("cpu"), dtype=torch.bfloat16)
+    monkeypatch.setattr(manager, "_load_adapter", lambda _req: (Mock(), Mock()))
+    monkeypatch.setattr(manager, "_replace_layers_with_lora", lambda _peft: None)
+    monkeypatch.setattr(manager, "_activate_adapter", lambda _adapter_id, scale: None)
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / "v1")
+    request = LoRARequest(lora_name="a", lora_int_id=1, lora_path=str(tmp_path / "current"))
+    manager.add_adapter(request)
+    (tmp_path / "v1").rmdir()
+
+    for path in (request.lora_path, f"{tmp_path / 'v1'}/"):
+        manager.set_active_adapter(LoRARequest(lora_name="a", lora_int_id=1, lora_path=path))
+
+
 def test_fixed_adapter_survives_a_repointed_symlink(monkeypatch, tmp_path):
     for name, value in (
         ("_load_adapter", (Mock(), Mock())),
