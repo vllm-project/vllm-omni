@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pybase64
 import pytest
 import torch
@@ -274,6 +275,9 @@ def thinker(monkeypatch):
         return state
 
     def prepare(self, ids, embeds, **kwargs):
+        duplex = kwargs["duplex"]
+        if duplex["session_id"] not in helper.sessions:
+            session_state(helper, duplex["session_id"], duplex)
         return ids, embeds, {"duplex": {"success": True}}
 
     monkeypatch.setattr(model, "_duplex_data_plane_helper", lambda: helper)
@@ -285,11 +289,15 @@ def thinker(monkeypatch):
 @pytest.mark.parametrize(
     "change", ["attention", "state", "other-state", "offset", "epoch", "session", "context", "replay", "request"]
 )
-def test_stale_hit_cannot_create_a_session(thinker, change):
+def test_stale_hit_fails_only_its_own_prefill(thinker, change):
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+
     scheduler = _scheduler()
     _prime_every_block(scheduler)
     scheduler.add_request(_request("one"))
-    (item,) = scheduler.schedule().scheduled_new_reqs
+    scheduler.add_request(_request("two"))
+    item, peer = scheduler.schedule().scheduled_new_reqs
     hit = item.local_duplex_hit
     assert hit.matches(item)
     env = item.model_intermediate_buffer["duplex"]
@@ -314,6 +322,35 @@ def test_stale_hit_cannot_create_a_session(thinker, change):
     thinker.accept_local_duplex_prefix(item)
     assert not thinker._duplex_data_plane_helper().sessions
     assert not thinker._minicpmo45_duplex_request_session_map()
+    thinker.accept_local_duplex_prefix(peer)
+
+    runner = OmniModelState.__new__(OmniModelState)
+    runner.has_preprocess = runner.preprocess_keeps_mm_inputs = True
+    runner.model = thinker
+    runner.intermediate_buffer = OmniIntermediateBuffer(2)
+    runner.intermediate_buffer.add_request(0, item)
+    runner.intermediate_buffer.add_request(1, peer)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens=2 * BLOCK,
+        req_ids=[item.req_id, peer.req_id],
+        idx_mapping_np=np.array([0, 1]),
+        query_start_loc_np=np.array([0, BLOCK, 2 * BLOCK]),
+        num_scheduled_tokens=np.array([BLOCK, BLOCK]),
+    )
+    reqs = SimpleNamespace(
+        prompt_len=np.array([PROMPT, PROMPT]),
+        num_computed_tokens_np=np.array([item.num_computed_tokens, peer.num_computed_tokens]),
+    )
+    inputs = {"input_ids": torch.zeros(2 * BLOCK, dtype=torch.long), "inputs_embeds": torch.zeros(2 * BLOCK, 8)}
+    runner.run_preprocess(batch, inputs, reqs)
+    failed, errors = runner.get_request_errors()
+    assert failed.tolist() == [True, False]
+    assert set(errors) == {item.req_id}
+    assert "scheduled at" in errors[item.req_id]
+    bad, good = runner.intermediate_buffer.gather(batch)
+    assert "canvas_positions" not in bad
+    assert torch.equal(good["canvas_positions"], torch.arange(STATIC, PROMPT).expand(3, -1))
 
 
 @pytest.mark.parametrize("ref", [None, 0])
