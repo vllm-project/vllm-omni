@@ -2628,6 +2628,7 @@ class DuplexSessionRunner:
         final: bool,
         precreate_response: bool = False,
         pcm_reservation: PcmAppendReservation | None = None,
+        prefix_reserved_bytes: int | None = None,
         operation_id: str | None = None,
         retained_committed_payload: dict[str, object] | None = None,
         silence_continuation: bool = False,
@@ -2764,7 +2765,9 @@ class DuplexSessionRunner:
                 input_us=(
                     0
                     if silence_continuation and self._input_clock is None
-                    else self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+                    else self._unit_input_us(
+                        payload, pcm_reservation, retained_committed_payload, prefix_reserved_bytes
+                    )
                 ),
                 epoch=append_epoch,
                 turn=operation_id if final else None,
@@ -2811,6 +2814,7 @@ class DuplexSessionRunner:
         payload: Mapping[str, object],
         pcm_reservation: PcmAppendReservation | None,
         retained_committed_payload: Mapping[str, object] | None,
+        prefix_reserved_bytes: int | None = None,
     ) -> Fraction:
         """Client input one submission consumes, in microseconds.
 
@@ -2820,10 +2824,9 @@ class DuplexSessionRunner:
         if not isinstance(sample_rate, int | float) or int(sample_rate) <= 0:
             return Fraction(0)
         model_state = self.model_state
-        if pcm_reservation is not None:
-            byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
-                payload.get("video_frames")
-            )
+        reserved_bytes = pcm_reservation.byte_count if pcm_reservation is not None else prefix_reserved_bytes
+        if reserved_bytes is not None:
+            byte_count = reserved_bytes - model_state.audio_buffer.joint_frame_bytes(payload.get("video_frames"))
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
             # The committed payload is padded to a whole unit; count the client's audio only.
             byte_count = model_state.committed_audio_reserved_bytes - model_state.audio_buffer.joint_frame_bytes(
@@ -3827,7 +3830,9 @@ class DuplexSessionRunner:
         held = getattr(self.model_state, "commit_prefix_payloads", None)
         prefix_bytes = getattr(self.model_state, "commit_prefix_reserved_bytes", None)
         while held:
-            await self._start_append(held[0], final=False)
+            await self._start_append(
+                held[0], final=False, prefix_reserved_bytes=prefix_bytes[0] if prefix_bytes else None
+            )
             if not await self._wait_for_append_tail():
                 self._emit_error(
                     "commit_aborted",

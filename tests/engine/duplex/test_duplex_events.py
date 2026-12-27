@@ -84,7 +84,6 @@ _SESSION_ID_ON_WIRE = {
 }
 #: Classes whose wire object carries ``epoch`` by contract.
 _EPOCH_ON_WIRE = {Listen, TurnEvent, OverlapDecision}
-#: Required fields of classes that cannot be built without arguments.
 _REQUIRED_FIELDS: dict[type[DuplexEvent], dict[str, object]] = {
     InputUnitDone: {"audio_end_us": 0, "decision": "listen"},
 }
