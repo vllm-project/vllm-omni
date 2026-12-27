@@ -10,6 +10,7 @@ import torch
 from .geometry import merged_grid
 
 
+@torch.compiler.disable
 def apply_canvas_positions(positions: torch.Tensor, buffers: list[dict], seq_token_counts: list[int]) -> None:
     """Consume this step's Canvas slices in batch order, leaving padding and warmup rows intact."""
     start = 0

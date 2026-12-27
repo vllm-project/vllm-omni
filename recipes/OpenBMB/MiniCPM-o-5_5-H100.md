@@ -114,6 +114,58 @@ or, when absent, `assets/ref_audio_zh.wav`. On explicit cancellation the
 runner discards the interrupted request and starts a new epoch. Do not
 assume that the old request's KV cache survives cancellation.
 
+## Compare one stage at a time
+
+The base profiles keep every stage eager. For a manual comparison, copy
+the speech YAML and change only the selected stage's `enforce_eager`
+from `true` to `false`. For Stage 1, use the
+[K-step overlay](../../vllm_omni/deploy/minicpmo_5_5_audio_kstep.yaml)
+in the same directory for both runs. It selects 25 frames per step
+and starts with only Stage 1 enabled. Set its `enforce_eager` to `true`
+for the matching baseline.
+
+| Stage | Capture boundary | What stays eager |
+| --- | --- | --- |
+| 0 · Thinker | Compiled `PIECEWISE` language model and steady streaming Whisper units | Canvas updates, variable frame grids and tool decisions. Keep `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. Full graphs are rejected. |
+| 1 · Talker | Native nonterminal K-step or decoder replay | Unsupported sampling and ineligible blocks can fall back. The base profile keeps single-frame scheduling. |
+| 2 · Code2Wav | StepAudio2 DiT blocks at 25 codes plus lookahead | Short chunks, the final flush and HiFT. Set `additional_config.token2wav_float16: true` separately to try native FP16 Flow. Both comparison modes default to FP32. |
+
+From the repository root, run the seed-55 synthetic test with PyTorch,
+PyYAML and Pydantic 2. It uses three image/audio units, constrained
+spoken and tool slots, two full chunks and a seven-code tail. On CPU,
+the graph cases measure fallback. The synthetic audio is a numeric
+fixture and cannot establish speech quality or checkpoint performance.
+
+```bash
+python -m benchmarks.minicpmo_5_5.bench_stage_cudagraph --draft-model --stage all --mode compare --iterations 10
+```
+
+Once the checkpoint and compatible vLLM build are available, run the
+same sweep on two dedicated 80 GB GPUs. A local snapshot path also works.
+
+```bash
+python -m benchmarks.minicpmo_5_5.bench_stage_cudagraph --model openbmb/MiniCPM-o-5_5 --stage all --mode compare --iterations 10
+```
+
+Choose `--stage 0`, `1` or `2` to isolate a pair. Use `--mode eager`
+or `graph` for a single run. Each JSON row excludes one warmup. Draft
+latency covers a whole sequence. Checkpoint latency spans each one-second
+input append through its processed event, including transport and all
+stages. Checkpoint VRAM is device-wide usage sampled every 10 ms in MiB.
+The draft reports the CUDA allocator peak or an empty map on CPU.
+
+Check `actual_replay_count` before interpreting latency. Checkpoint
+counts use rank zero of the selected stage. Stage 0 counts replayed
+language pieces and forwards without replay, with Whisper replays
+reported separately. Stage 1 counts K-step graph launches and eager
+fallback calls in the frame loop. Stage 2 counts DiT calls during
+streaming. The eager baseline has no fallback attempts. Compare all
+samples and the last chunk, and check exact positions and function
+calls. A missing comparison or absent calls in both runs produce
+`null`. The checkpoint run requires a completed speech response within
+16 input units. Hardware replay, speech parity and speedups remain
+unverified for these opt-in profiles.
+
 ## Supported features
 
 | Feature | Status |

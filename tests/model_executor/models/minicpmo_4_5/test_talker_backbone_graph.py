@@ -11,6 +11,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import M
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker import talker_multiframe
+from vllm_omni.worker.talker_cuda_graph import NARROW_STATS, CUDANarrowStep
 
 from .test_talker_kstep_feedback import _cuda_prepare_stub
 
@@ -139,7 +140,9 @@ def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(
         merge_frame_outputs=lambda frames, stops: frames[-1],
     )
     monkeypatch.setattr(talker_multiframe, "_write_frame_embeddings", lambda *args, **kwargs: None)
-    narrow = SimpleNamespace(spans=[(0, 1)], frame_zero_prepared=True, select=lambda frame: None)
+    frames = torch.zeros(1, 2, dtype=torch.long)
+    narrow = CUDANarrowStep(1, 2, inputs, positions, frames, frames, frames, {}, spans=[(0, 1)])
+    before = NARROW_STATS.copy()
     result = talker_multiframe.run(
         model=model,
         run_model=forward,
@@ -155,6 +158,8 @@ def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(
     assert owner.forward(None, positions.clone(), inputs) is None
     context.attn_metadata = {}
     assert owner.forward(None, positions, inputs) is None
+    assert NARROW_STATS["graph_replays"] - before["graph_replays"] == 2
+    assert NARROW_STATS["eager_fallbacks"] == before["eager_fallbacks"]
 
 
 @pytest.mark.parametrize(("max_num_seqs", "limit"), [(4, 4), (16, 16), (256, 16)])

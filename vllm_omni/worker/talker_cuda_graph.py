@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
@@ -17,7 +17,7 @@ from vllm.logger import init_logger
 from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
-NARROW_STATS: dict[str, int] = {}
+NARROW_STATS: Counter[str] = Counter()
 _Result = TypeVar("_Result")
 _State = TypeVar("_State")
 
@@ -46,7 +46,7 @@ def _graph_seq_bound(value: int) -> int:
 
 def _decline(reason: str) -> None:
     key = "decline:" + reason
-    NARROW_STATS[key] = NARROW_STATS.get(key, 0) + 1
+    NARROW_STATS[key] += 1
     if NARROW_STATS[key] == 1:
         logger.info("[kstep-cuda-narrow] declined reason=%s", reason)
     return None
@@ -174,8 +174,12 @@ class CUDANarrowStep:
         replay and must be cloned before retaining multiple frame outputs.
         """
         if not capture or self.inputs_embeds.device.type != "cuda":
-            self.eager_calls += 1
-            return forward()
+            before = NARROW_STATS["graph_replays"]
+            output = forward()
+            if NARROW_STATS["graph_replays"] == before:
+                self.eager_calls += 1
+                NARROW_STATS["eager_fallbacks"] += 1
+            return output
         captured = self.graphs.get(graph_key)
         if captured is None:
             if snapshot is None or restore is None:
@@ -193,6 +197,7 @@ class CUDANarrowStep:
         captured.graph.replay()
         captured.replays += 1
         self.replays += 1
+        NARROW_STATS["graph_replays"] += 1
         if captured.replays == 1 or captured.replays % 200 == 0:
             logger.info(
                 "[kstep-cuda-graph] rows=%d frames=%d captures=%d replays=%d eager=%d",
@@ -209,6 +214,7 @@ class CUDANarrowStep:
         output = forward_frames()
         for _ in range(1, repeats):
             output = forward_frames()
+        NARROW_STATS["eager_fallbacks"] += repeats
         return output
 
     def run_fused(
@@ -329,6 +335,7 @@ class CUDANarrowStep:
             captured.graph.replay()
         captured.replays += repeats
         self.replays += repeats
+        NARROW_STATS["graph_replays"] += repeats
         if previous_replays == 0 or previous_replays // log_interval != captured.replays // log_interval:
             logger.info(
                 "[kstep-cuda-graph] rows=%d frames=%d step_frames=%d captures=%d replays=%d eager=%d",
@@ -774,7 +781,7 @@ def begin_cuda_narrow_step(
     except BaseException:
         narrow.restore()
         raise
-    NARROW_STATS["engaged"] = NARROW_STATS.get("engaged", 0) + 1
+    NARROW_STATS["engaged"] += 1
     if NARROW_STATS["engaged"] == 1:
         logger.info(
             "[kstep-cuda-narrow] engaged rows=%d frames=%d device=%s; graph_replays=%d",

@@ -46,7 +46,7 @@ def test_canvas_chunked_prefill_and_decode():
 
 
 def test_canvas_positions_follow_batch_order_and_expire_after_forward():
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
     canvas = Canvas.build(0, 0, [2, 0, 0, 0, 0, 3], [(8, 8)], 2, 3)
     cache = OmniIntermediateBuffer(max_num_reqs=3)

@@ -2901,8 +2901,13 @@ settles or a submission fails. Only the last unit carries the commit ID.
 The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
 the position delta into decode. During preprocessing it stores the
 scheduled positions in each request's buffer. Its `forward()` consumes
-those slices in batch order using `seq_token_counts`. Both profiles use
-eager execution because full CUDA graph replay skips this update.
+those slices in batch order using `seq_token_counts`. Both profiles
+default to eager execution. With Stage 0 graphs enabled, Python still
+consumes the slices before the compiled language model runs. The
+compiled pieces read the updated position tensor on every replay. Full
+and breakable graphs would skip the host update and are rejected.
+Eligible steady Whisper units reuse the streaming encoder graphs.
+Frame preparation and tool decisions remain outside capture.
 Sliding-window eviction would require replaying the Canvas and recurrent
 state. A forced interruption starts a new epoch and discards the old
 request's KV cache. The Talker uses 1D rotary positions.
@@ -2914,11 +2919,17 @@ finishes within one codec unit. The Talker retains its KV cache across units
 and starts a fresh repetition window for each unit. The causal vocoder owns
 the lookahead, so the connector forwards only fresh codes. Empty initial
 chunks advance the sequence number without starting the vocoder.
-The StepAudio2 solver can return views into shared scratch buffers.
-Before serving another
-request the vocoder copies any such views into the current turn's state.
-The scratch buffers hold only the ten Euler steps used for synthesis so
-each session stores history for those steps alone.
+The optional K-step profile uses the shared Talker graph path for
+eligible blocks of 25 frames. Each stage honors its own `enforce_eager`.
+
+StepAudio2 runs ten Euler steps. For full non-final blocks, Stage 2 can
+replay the DiT blocks with the current timestep and turn's cache as
+tensor inputs. Up to three exact layouts per worker cover the growth
+to 100 history frames. Other shapes, short chunks and the final flush
+stay eager. HiFT and lookahead handling stay outside capture.
+The solver overwrites its full CNN scratch buffer each call, so the
+vocoder can hand it to the turn and allocate fresh scratch. Partial
+views into shared storage still require a copy before another turn runs.
 
 ## Realtime-Venus delegation speech condition
 

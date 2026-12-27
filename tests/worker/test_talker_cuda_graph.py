@@ -10,6 +10,7 @@ import torch
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import TalkerCudaKStepState
 from vllm_omni.worker.talker_cuda_graph import (
+    NARROW_STATS,
     CUDANarrowStep,
     FlashAttentionKVTransaction,
     begin_cuda_narrow_step,
@@ -181,6 +182,7 @@ class _FakeCUDA:
 @pytest.mark.parametrize("failure", ["warmup", "capture", "registration", None])
 @pytest.mark.parametrize("framewise", [False, True])
 def test_fused_trial_advances_state_once_and_failed_key_does_not_retry(monkeypatch, failure, framewise):
+    before = NARROW_STATS.copy()
     state = _State()
     narrow = _narrow(state, fake_cuda=True, frames=16)
     repeats = narrow.frames if framewise else 1
@@ -224,6 +226,8 @@ def test_fused_trial_advances_state_once_and_failed_key_does_not_retry(monkeypat
     state.assert_matches(expected_twice)
     assert state.calls == trial_calls + repeats
     assert cuda.captures == trial_captures
+    assert NARROW_STATS["graph_replays"] - before["graph_replays"] == narrow.replays
+    assert NARROW_STATS["eager_fallbacks"] - before["eager_fallbacks"] == narrow.eager_calls
     if failure is not None:
         assert ("fused", "state") in narrow.capture_failures
         assert narrow.capture_failure_eager == 1

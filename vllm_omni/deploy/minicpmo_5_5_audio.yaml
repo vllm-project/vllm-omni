@@ -24,7 +24,10 @@ stages:
     max_num_batched_tokens: 8192
     gpu_memory_utilization: 0.67
     enforce_eager: true
+    env:
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
     compilation_config:
+      cudagraph_mode: PIECEWISE
       custom_ops:
         - all
     async_scheduling: false
@@ -47,6 +50,8 @@ stages:
 
   - stage_id: 1
     hf_overrides:
+      duplex_talker_nonterminal_graph: true
+      duplex_talker_backbone_graph: true
       rope_parameters:
         rope_type: default
       text_config:
@@ -73,6 +78,10 @@ stages:
   - stage_id: 2
     additional_config:
       tts_silence_prefix: true
+      token2wav_float16: false
+    compilation_config:
+      mode: 0
+      cudagraph_mode: NONE
     max_num_seqs: 8
     gpu_memory_utilization: 0.18
     enforce_eager: true

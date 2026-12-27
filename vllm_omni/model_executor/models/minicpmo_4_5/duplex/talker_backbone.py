@@ -11,7 +11,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 
-from vllm_omni.worker.talker_cuda_graph import FlashAttentionKVTransaction, capture_after_warmup
+from vllm_omni.worker.talker_cuda_graph import NARROW_STATS, FlashAttentionKVTransaction, capture_after_warmup
 
 logger = init_logger(__name__)
 
@@ -81,6 +81,7 @@ class NativeTalkerGraphs:
             if positions is not bucket.positions:
                 return None
             bucket.graph.replay()
+            NARROW_STATS["graph_replays"] += 1
             return bucket.output
 
         def backbone():
@@ -108,5 +109,6 @@ class NativeTalkerGraphs:
         bucket.graph, bucket.positions, bucket.output = graph, positions, output
         logger.info("Captured native Talker decoder graph for %d rows", len(positions))
         graph.replay()
+        NARROW_STATS["graph_replays"] += 1
         # The K-step frame loop snapshots this buffer before the next replay.
         return output

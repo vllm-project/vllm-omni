@@ -1,0 +1,17 @@
+base_config: minicpmo_5_5_audio.yaml
+stages:
+  - stage_id: 1
+    enforce_eager: false
+    attention_backend: FLASH_ATTN
+    max_logprobs: 0
+    async_scheduling: false
+    compilation_config:
+      mode: 0
+      cudagraph_mode: NONE
+    speculative_config:
+      method: ngram
+      num_speculative_tokens: 24
+      prompt_lookup_min: 1
+      prompt_lookup_max: 1
+    default_sampling_params:
+      stop_token_ids: [1]

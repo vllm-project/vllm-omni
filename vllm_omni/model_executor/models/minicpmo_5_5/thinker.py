@@ -36,6 +36,8 @@ class DuplexThinker(MiniCPMO5_5):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._enforce_eager = vllm_config.model_config.enforce_eager
+        self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self.vpm.embeddings = DuplexVisionEmbeddings(self.config.vision_config)
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -48,10 +50,21 @@ class DuplexThinker(MiniCPMO5_5):
 
     get_audio_hidden_states = StreamingAudio.get_audio_hidden_states
     get_audio_embedding_streaming = StreamingAudio.get_audio_embedding_streaming
+    get_audio_embedding_streaming_batch = StreamingAudio.get_audio_embedding_streaming_batch
+    build_streaming_audio_graph_encoder = StreamingAudio.build_streaming_audio_graph_encoder
+    _duplex_audio_kv_page_positions = StreamingAudio._duplex_audio_kv_page_positions
     subsequent_chunk_mask = StreamingAudio.subsequent_chunk_mask
     _get_feat_extract_output_lengths = StreamingAudio._get_feat_extract_output_lengths
     _project_pooled_audio = StreamingAudio._project_pooled_audio
     _encode_audio_features = StreamingAudio._encode_audio_features
+
+    def supports_streaming_audio_batch(self, *, native_cache: bool = False) -> bool:
+        return (
+            not self._enforce_eager
+            and getattr(self.config, "duplex_audio_encoder_cuda_graph", True)
+            and StreamingAudio.supports_streaming_audio_batch(self, native_cache=native_cache)
+            and self.apm.conv1.weight.is_cuda
+        )
 
     def get_audio_embedding(self, data, chunk_length=None):
         return StreamingAudio.get_audio_hidden_states(self, data)
@@ -87,8 +100,15 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         graph_mode = vllm_config.compilation_config.cudagraph_mode
         if graph_mode is not None and graph_mode.has_full_cudagraphs():
             raise ValueError(
-                "MiniCPM-o 5.5 duplex updates Canvas positions in forward(). Set enforce_eager=True on stage 0."
+                "MiniCPM-o 5.5 duplex updates Canvas positions in forward(). "
+                "Use PIECEWISE CUDA graphs or enforce_eager=True on stage 0."
             )
+        if (
+            vllm_config.compilation_config.use_breakable_cudagraph
+            and graph_mode
+            and graph_mode.has_piecewise_cudagraphs()
+        ):
+            raise ValueError("Canvas updates require compiled PIECEWISE graphs. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0.")
         self.config = mc.hf_config
         self.multimodal_config = mc.multimodal_config
         self.quant_config = vllm_config.quant_config
@@ -144,6 +164,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
+        if not self.vllm_config.model_config.enforce_eager:
+            self._capture_duplex_audio_graphs()
         return {f"thinker.{name}" for name in loaded}
 
     def preprocess(self, input_ids, input_embeds=None, **kwargs):

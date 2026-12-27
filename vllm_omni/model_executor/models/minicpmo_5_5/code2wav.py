@@ -10,12 +10,16 @@ import torch
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     MiniCPMO45Code2Wav,
     _RequestState,
     _resolve_model_dir,
     _WorkItem,
 )
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
+from .flow_graph import FlowGraph
 
 SAMPLE_RATE = 24000
 SILENCE_CODE = 4218
@@ -34,7 +38,11 @@ class _TurnState(BatchedToken2WavState):
 class CausalVocoder:
     """Share weights and prompt features, keeping mutable stream caches per request."""
 
-    def __init__(self, model_path: Path, *, silence_prefix: bool = True):
+    flow_graph: FlowGraph | None = None
+
+    def __init__(
+        self, model_path: Path, *, silence_prefix: bool = True, enforce_eager: bool = True, float16: bool = False
+    ):
         try:
             from stepaudio2 import Token2wav
         except ImportError as exc:
@@ -42,11 +50,15 @@ class CausalVocoder:
 
         self.silence_prefix = silence_prefix
         with set_default_torch_dtype(torch.float32):
-            self.decoder = Token2wav(str(model_path), float16=False, n_timesteps=10)
+            self.decoder = Token2wav(str(model_path), float16=float16, n_timesteps=10)
         if not hasattr(self.decoder, "prefix_wave_notch"):
             raise ValueError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2")
         self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
         self._size_solver_workspace()
+        if not enforce_eager:
+            estimator = self.decoder.flow.decoder.estimator
+            self.flow_graph = FlowGraph(estimator.blocks_forward_chunk, capture_guard=pause_gc_during_capture)
+            estimator.blocks_forward_chunk = self.flow_graph
 
     def _size_solver_workspace(self) -> None:
         """Keep the per-session flow caches at the number of active Euler steps."""
@@ -99,11 +111,11 @@ class CausalVocoder:
             key = f"estimator_{kind}_cache"
             value = decoder.stream_cache.get(key)
             scratch = getattr(solver, f"{kind}_cache_buffer", None)
-            if (
-                value is not None
-                and scratch is not None
-                and value.untyped_storage().data_ptr() == scratch.untyped_storage().data_ptr()
-            ):
+            if value is None or scratch is None:
+                continue
+            if kind == "cnn" and value is scratch:
+                solver.cnn_cache_buffer = torch.empty_like(scratch)
+            elif value.untyped_storage().data_ptr() == scratch.untyped_storage().data_ptr():
                 decoder.stream_cache[key] = value.clone(memory_format=torch.contiguous_format)
 
     def _render(self, decoder, pending: list[int], flushed: bool, final: bool) -> torch.Tensor:
@@ -112,9 +124,13 @@ class CausalVocoder:
         parts = []
         while len(pending) >= (block if flushed or final or parts else FIRST_FLUSH_MIN):
             codes = pending[:block]
+            if self.flow_graph is not None:
+                self.flow_graph.canonical_chunk = len(codes) == block
             parts.append(decoder.stream(codes, last_chunk=False, return_waveform=True))
             del pending[: len(codes) - lookahead]
         if final:
+            if self.flow_graph is not None:
+                self.flow_graph.canonical_chunk = False
             if self.silence_prefix and not flushed and not parts and len(pending) < 8:
                 pending.extend([SILENCE_CODE] * (8 - len(pending)))
             parts.append(decoder.stream(pending.copy(), last_chunk=True, return_waveform=True))
@@ -145,9 +161,13 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             self.model_path = _resolve_model_dir(self.model_path, self._model_revision)
             self._default_prompt_missing = not Path(self._default_prompt_wav).is_file()
             self._ref_prefetch_enabled = False
+            extra = self.vllm_config.additional_config or {}
+            model_config = getattr(self.vllm_config, "model_config", None)
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
-                silence_prefix=(self.vllm_config.additional_config or {}).get("tts_silence_prefix", True),
+                silence_prefix=read_bool_flag(extra, "tts_silence_prefix", True),
+                enforce_eager=getattr(model_config, "enforce_eager", True),
+                float16=read_bool_flag(extra, "token2wav_float16", False),
             )
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:

@@ -17,7 +17,10 @@ stages:
     max_num_batched_tokens: 8192
     gpu_memory_utilization: 0.9
     enforce_eager: true
+    env:
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
     compilation_config:
+      cudagraph_mode: PIECEWISE
       custom_ops:
         - all
     async_scheduling: false
