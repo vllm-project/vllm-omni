@@ -115,6 +115,7 @@ def test_realtime_offload_reuses_host_storage(tmp_path, monkeypatch, mocker, dev
 def test_realtime_offload_preserves_other_paths(tmp_path, monkeypatch, mocker, residency, cuda, world_size, sm90, fp8):
     monkeypatch.setattr(vidu.current_omni_platform, "is_cuda", lambda: cuda)
     monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90.fp8_linear_supported", lambda _: True)
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90.sm90_int8_supported", lambda _: sm90)
     pipe = _pipeline(
         tmp_path, monkeypatch, torch.device("cpu"), residency=residency, world_size=world_size, sm90=sm90, fp8=fp8
     )

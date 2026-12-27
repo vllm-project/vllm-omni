@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch

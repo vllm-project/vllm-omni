@@ -27,7 +27,7 @@ from vllm_omni.diffusion.forward_context import (
     start_attention_schedule_sequence,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
-from vllm_omni.diffusion.sampler import SamplingState, sampler_object
+from vllm_omni.diffusion.sampler import RENOISE_SAMPLER, RenoiseNoiseSource, SamplingState, sampler_object
 from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
@@ -501,6 +501,7 @@ def minimax_h3_denoise_loop(
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
+    noise_source: RenoiseNoiseSource | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -515,7 +516,13 @@ def minimax_h3_denoise_loop(
     running target rows onto the image-only ``base`` branch and continues with
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
+
+    ``noise_source`` is required exactly when ``sampler`` is the re-noise sampler
+    (``ValueError`` otherwise). It becomes the sampling state's history, and the
+    model adapter then takes x0 at the grid sigmas, which rules out latent edits.
     """
+    if (sampler == RENOISE_SAMPLER) != (noise_source is not None):
+        raise ValueError("the renoise sampler requires a request noise source, and only it uses one")
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
@@ -600,8 +607,11 @@ def minimax_h3_denoise_loop(
             (video_rows, audio_rows),
             (video_edit, audio_edit),
             (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
+            grid_sigma_x0=noise_source is not None,
         )
-        state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
+        state = SamplingState(
+            (video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio), history=noise_source
+        )
 
         def write_back_and_update_progress(state):
             nonlocal video_rows, audio_rows, positive

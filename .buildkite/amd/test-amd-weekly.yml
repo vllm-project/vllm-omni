@@ -2681,6 +2681,31 @@ steps:
             tests/e2e/offline_inference/test_moss_tts_v1_5_expansion.py
             1 tts rocm-moss-tts-v15-weekly
 
+      - label: "Audex offline S2S · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 120
+        source_file_dependencies: tts_audex_s2s_weekly
+        env:
+          AUDEX_E2E_30B: "0"
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
+        artifact_paths:
+          - artifacts/rocm-audex-s2s-weekly/**/*
+        commands:
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          - export VLLM_USE_DEEP_GEMM="0"
+          - export VLLM_MOE_USE_DEEP_GEMM="0"
+          - >-
+            env ROCM_E2E_LEVEL_MARKER=slow ROCM_E2E_RUN_LEVEL=full_model ROCM_E2E_TIMEOUT_MINUTES=90
+            bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
+            tests/e2e/offline_inference/test_audex_s2s.py
+            1 tts rocm-audex-s2s-weekly
+
       - label: "MiniMax Music3 · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build

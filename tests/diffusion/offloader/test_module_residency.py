@@ -14,6 +14,10 @@ from vllm_omni.diffusion.offloader.module_residency import (
     PinnedHostAllocationError,
     PinnedModuleStager,
 )
+from vllm_omni.diffusion.offloader.sequential_backend import (
+    apply_sequential_offload,
+    sequential_offload_component,
+)
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -63,6 +67,30 @@ def _aliased_modules() -> tuple[nn.Module, nn.Module]:
     left.register_buffer("state", buffer_storage[:6])
     right.register_buffer("state", buffer_storage[2:])
     return left, right
+
+
+def test_pageable_fallback_requires_opt_in_and_preserves_aliases(patched_runtime, mocker):
+    left, right = _aliased_modules()
+    modules = (left, right)
+    device = torch.device("cpu")
+    mocker.patch.object(residency_module.current_omni_platform, "is_rocm", return_value=False)
+    mocker.patch.object(torch.Tensor, "is_pinned", return_value=False)
+    pin = mocker.patch.object(torch.Tensor, "pin_memory", side_effect=MemoryError("pin failed"))
+    with pytest.raises(MemoryError, match="pin failed"):
+        PinnedModuleStager(modules, device)
+
+    master = left.weight.data_ptr()
+    expected = right.weight.detach().clone()
+    stager = PinnedModuleStager(modules, device, fallback_to_pageable=True)
+    for _ in range(2):
+        stager.load()
+        assert left.weight.data_ptr() != master
+        assert left.weight[1].data_ptr() == right.weight[0].data_ptr()
+        torch.testing.assert_close(right.weight, expected)
+        stager.offload()
+        assert left.weight.data_ptr() == master
+        torch.testing.assert_close(right.weight, expected)
+    assert pin.call_count == 2
 
 
 @pytest.mark.parametrize("inference_parameter", [False, True])
@@ -491,8 +519,8 @@ def test_try_stage_modules_flushes_host_cache_on_second_module_pin_failure(patch
 
     assert PinnedModuleStager.try_stage_modules([first, second], torch.device("cpu")) is None
     assert calls == 2
-    assert empty_host_cache.call_count >= 1
-    assert first_released_at_flush[-1] is True
+    empty_host_cache.assert_called_once_with()
+    assert first_released_at_flush == [True]
 
 
 def test_empty_host_cache_prefers_public_api_with_private_fallback(monkeypatch, mocker):
@@ -501,6 +529,12 @@ def test_empty_host_cache_prefers_public_api_with_private_fallback(monkeypatch, 
     monkeypatch.setattr(torch.accelerator, "empty_host_cache", public_api, raising=False)
     monkeypatch.setattr(torch._C, "_host_emptyCache", private_api, raising=False)
 
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("mps"))
+    residency_module._empty_host_cache()
+    public_api.assert_not_called()
+    private_api.assert_not_called()
+
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("cuda"))
     residency_module._empty_host_cache()
     public_api.assert_called_once_with()
     private_api.assert_not_called()
@@ -544,3 +578,61 @@ def test_unpin_masters_while_loaded_synchronizes_before_releasing(patched_runtim
     stager.offload()
     assert not module.weight.is_pinned()
     assert torch.equal(module.weight, expected_weight)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_sequential_encode_forces_cache_release_before_retry(patched_runtime, mocker, cleanup_fails):
+    device = torch.device("cpu")
+    encoder = nn.Linear(2, 2)
+    cache = mocker.Mock(spec=BoundedAllocatorCache)
+    stager = PinnedModuleStager(encoder, device, pin_memory=False, cache_retention=cache)
+    master = encoder.weight.data_ptr()
+    mocker.patch.object(residency_module.current_omni_platform, "get_free_memory", return_value=0)
+    apply_sequential_offload(
+        dit_modules=[nn.Linear(2, 2)],
+        encoder_modules=[encoder],
+        device=device,
+        pin_memory=False,
+        encoder_stager_factories={encoder: lambda: stager},
+    )
+    if cleanup_fails:
+        cache.release_if_needed.side_effect = RuntimeError("cache release failed")
+    failure = RuntimeError("encode failed")
+    with pytest.raises(RuntimeError) as error:
+        with sequential_offload_component(encoder):
+            assert stager.loaded
+            raise failure
+    assert error.value is failure
+    assert not stager.loaded
+    assert encoder.weight.data_ptr() == master
+    cache.release_if_needed.assert_called_once_with(force=True)
+
+    cache.release_if_needed.reset_mock(side_effect=True)
+    with sequential_offload_component(encoder):
+        assert stager.loaded
+    assert encoder.weight.data_ptr() == master
+    cache.release_if_needed.assert_called_once_with(force=False)
+
+
+@pytest.mark.parametrize("retry_load", [False, True])
+def test_offload_sync_failure_keeps_device_ownership_until_rebound(patched_runtime, retry_load):
+    empty_cache, synchronize = patched_runtime
+    encoder = nn.Linear(2, 2)
+    stager = PinnedModuleStager(encoder, torch.device("cpu"), pin_memory=False)
+    master = encoder.weight.data_ptr()
+    stager.load()
+    resident = encoder.weight.data_ptr()
+    assert resident != master
+    synchronize.side_effect = [RuntimeError("delayed device error"), None, None]
+    with pytest.raises(RuntimeError, match="delayed device error"):
+        stager.offload()
+    assert stager.loaded and encoder.weight.data_ptr() == resident
+    assert any(storage.data_ptr() == resident for storage in stager._device_storages)
+    empty_cache.assert_not_called()
+    if retry_load:
+        stager.load()
+        assert synchronize.call_count == 2
+        assert stager.loaded
+    stager.offload()
+    assert not stager.loaded and not stager._device_storages
+    assert encoder.weight.data_ptr() == master
