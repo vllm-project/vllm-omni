@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.agentic import dataset  # noqa: E402
+from benchmarks.agentic.bench import (  # noqa: E402
+    breakdowns,
+    image_digest,
+    main,
+    parse_budget,
+    prompt_sensitivity,
+    run_one,
+    run_trajectory,
+    summarize,
+    tasks,
+)
+from benchmarks.agentic.scorers import coloring  # noqa: E402
+from benchmarks.agentic.scorers.coloring import score_coloring_page  # noqa: E402
+from benchmarks.agentic.scorers.photo_edit import score_photo_edit  # noqa: E402
+from benchmarks.agentic.steps import PAGE_FORMATS, Step, Trajectory, coloring_page_steps  # noqa: E402
+
+W, H = 896, 1152
+ASPECT = PAGE_FORMATS["us_letter_portrait"]["aspect"]
+
+
+def line_art(ink=(0, 0, 0), size=(W, H)) -> tuple[Image.Image, ImageDraw.ImageDraw]:
+    """A page of closed outlined shapes: a 4x5 grid of boxes, each with a circle inside."""
+    img = Image.new("RGB", size, "white")
+    d = ImageDraw.Draw(img)
+    w, h = size
+    bw, bh = (w - 80) // 4, (h - 80) // 5
+    for i in range(4):
+        for j in range(5):
+            x0, y0 = 40 + i * bw, 40 + j * bh
+            d.rectangle([x0 + 8, y0 + 8, x0 + bw - 8, y0 + bh - 8], outline=ink, width=5)
+            d.ellipse([x0 + 30, y0 + 30, x0 + bw - 30, y0 + bh - 30], outline=ink, width=5)
+    return img, d
+
+
+def test_clean_line_art_passes():
+    img, _ = line_art()
+    s = score_coloring_page(img, target_aspect=ASPECT, complexity="medium")
+    assert s.passed, s.to_dict()
+    assert s.closed_regions >= 40  # 20 boxes x (ring + disc)
+
+
+def test_colored_lines_fail_no_color():
+    img, _ = line_art(ink=(200, 30, 30))
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert not s.checks["no_color"]
+
+
+def test_gray_shading_fails():
+    img, d = line_art()
+    d.rectangle([100, 100, 700, 600], fill=(160, 160, 160))
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert not s.checks["no_shading"]
+
+
+def test_solid_black_fill_fails():
+    img, d = line_art()
+    d.ellipse([200, 300, 600, 700], fill="black")
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert not s.checks["no_solid_fill"]
+    assert s.checks["no_shading"]  # a solid fill is not shading
+
+
+def test_modest_solid_fill_still_fails():
+    """A blob far smaller than the obvious case must still trip the check.
+
+    Guards the threshold itself: at the original 0.05 default a blob over 3% of
+    the page passed, which a mock-endpoint run surfaced.
+    """
+    img, d = line_art()
+    d.ellipse([W // 4, H // 3, W // 2, H // 2], fill="black")
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert 0.02 < s.fill_fraction < 0.05, s.fill_fraction
+    assert not s.checks["no_solid_fill"]
+
+
+def test_tiny_solid_detail_passes():
+    """Legitimate small solid areas (pupils) must not trip the fill check."""
+    img, d = line_art()
+    for cx in (300, 360):
+        d.ellipse([cx, 400, cx + 24, 424], fill="black")
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert s.checks["no_solid_fill"], s.fill_fraction
+
+
+def test_open_strokes_have_no_regions():
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+    for k in range(30):  # parallel open strokes enclose nothing
+        d.line([(60, 40 + k * 36), (W - 60, 40 + k * 36 + 10)], fill="black", width=6)
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert not s.checks["enough_regions"]
+
+
+def test_wrong_aspect_fails():
+    img, _ = line_art(size=(1024, 1024))
+    s = score_coloring_page(img, target_aspect=ASPECT)
+    assert not s.checks["aspect_ratio"]
+    assert s.checks["no_color"] and s.checks["enough_regions"]
+
+
+def test_blank_page_fails_ink_amount():
+    s = score_coloring_page(Image.new("RGB", (W, H), "white"), target_aspect=ASPECT)
+    assert not s.checks["ink_amount"]
+
+
+def test_score_is_resolution_independent():
+    small, _ = line_art()
+    big = small.resize((W * 2, H * 2), Image.NEAREST)
+    a = score_coloring_page(small, target_aspect=ASPECT)
+    b = score_coloring_page(big, target_aspect=ASPECT)
+    assert a.passed and b.passed
+    assert a.closed_regions == b.closed_regions
+
+
+def test_instances_are_deterministic_and_agent_shaped():
+    a = coloring_page_steps(n=100, seed=0)
+    b = coloring_page_steps(n=100, seed=0)
+    assert [i.to_dict() for i in a] == [i.to_dict() for i in b]
+    assert len({i.id for i in a}) == 100
+    # Agent prompts are long and explicit; production median is ~450 characters.
+    lengths = sorted(len(i.prompt) for i in a)
+    assert 350 <= lengths[len(lengths) // 2] <= 700
+    for step in a:
+        assert step.width % 64 == 0 and step.height % 64 == 0
+        # Served size must pass the scorer's own aspect check for the requested format.
+        assert abs(step.width / step.height - step.target_aspect) / step.target_aspect <= 0.03
+    assert {i.meta["audience"] for i in a} == {"toddler", "kids", "adult"}
+    assert {i.meta["format"] for i in a} == set(PAGE_FORMATS)
+    # Category-specific knobs live in meta, so Step stays general.
+    assert {i.meta["complexity"] for i in a} == {"simple", "medium", "detailed"}
+    assert not hasattr(a[0], "complexity")
+
+
+def test_registry_scorer_reads_everything_from_the_instance():
+    step = coloring_page_steps(n=3, seed=0)[0]
+    img, _ = line_art(size=(step.width, step.height))
+    s = coloring.score(img, step)
+    assert s.checks["aspect_ratio"]  # it picked up target_aspect
+    # and the complexity bar, from meta rather than a field
+    assert s.closed_regions >= 1
+
+
+def test_digest_groups_lookalikes_and_separates_different_images():
+    plain, _ = line_art()
+    noisy = plain.copy()
+    ImageDraw.Draw(noisy).point([(5, 5), (7, 9)], fill=(250, 250, 250))
+    blank = Image.new("RGB", (W, H), "white")
+    assert image_digest(plain) == image_digest(noisy)  # sampling noise is not a new image
+    assert image_digest(plain) != image_digest(blank)
+
+
+def test_prompt_independent_model_is_flagged_degenerate():
+    # One image returned for every prompt: the structural checks still pass, so
+    # only this diagnostic can say the pass rate is meaningless.
+    same = [{"digest": "aaaa", "passed": True} for _ in range(20)]
+    flagged = prompt_sensitivity(same)
+    assert flagged["degenerate"]
+    assert flagged["distinct_images"] == 1
+
+    varied = [{"digest": f"d{i}", "passed": True} for i in range(20)]
+    assert not prompt_sensitivity(varied)["degenerate"]
+    assert prompt_sensitivity(varied)["distinct_ratio"] == 1.0
+
+
+def test_prompt_sensitivity_flags_a_dominant_cluster():
+    # A model with some variety but one generic fallback it returns a third of
+    # the time is still not answering the prompt.
+    mixed = [{"digest": "fallback"} for _ in range(7)] + [{"digest": f"d{i}"} for i in range(13)]
+    assert prompt_sensitivity(mixed)["degenerate"]
+
+
+def test_prompt_sensitivity_handles_no_results():
+    assert prompt_sensitivity([])["degenerate"] is None
+
+
+def test_summarize_goodput_and_cost():
+    class Args:
+        model, seed, num_inference_steps, concurrency = "m", 0, 20, 2
+        gpu_hour_price, num_gpus = 2.0, 1
+
+    results = [
+        {
+            "id": "a",
+            "subtype": "coloring_page",
+            "ok": True,
+            "latency_s": 4.0,
+            "passed": True,
+            "score": {"checks": {"no_color": True, "aspect_ratio": True}},
+            "meta": {"audience": "kids", "format": "square"},
+        },
+        {
+            "id": "b",
+            "subtype": "coloring_page",
+            "ok": True,
+            "latency_s": 6.0,
+            "passed": False,
+            "score": {"checks": {"no_color": False, "aspect_ratio": True}},
+            "meta": {"audience": "adult", "format": "square"},
+        },
+        {
+            "id": "c",
+            "subtype": "coloring_page",
+            "ok": True,
+            "latency_s": 5.0,
+            "passed": True,
+            "score": {"checks": {"no_color": True, "aspect_ratio": True}},
+            "meta": {"audience": "adult", "format": "square"},
+        },
+        {"id": "d", "subtype": "coloring_page", "ok": False, "latency_s": 1.0, "passed": False, "error": "500"},
+    ]
+    s = summarize(results, wall_s=3600.0, args=Args)
+    sub = s["subtypes"]["coloring_page"]
+    assert sub["pass_rate"] == pytest.approx(2 / 4, abs=1e-3)
+    assert sub["request_errors"] == 1
+    assert sub["check_rates"] == {"aspect_ratio": 1.0, "no_color": pytest.approx(2 / 3, abs=1e-3)}
+    assert sub["pass_rate_by"]["audience"] == {"adult": 0.5, "kids": 1.0}
+    # A single value across every row is not a split worth reporting.
+    assert "format" not in sub["pass_rate_by"]
+    assert s["goodput_images_per_hour"] == 2.0
+    assert s["cost_per_acceptable_image_usd"] == 1.0
+
+
+def write_jsonl(tmp_path, records):
+    p = tmp_path / "requests.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in records))
+    return p
+
+
+def test_load_takes_a_builtin_name_or_a_path(tmp_path):
+    built_in = dataset.load("coloring_page", n=5, seed=0)
+    assert len(built_in.steps) == 5
+    assert "built-in" in built_in.source
+
+    p = write_jsonl(tmp_path, [{"id": "a", "category": "coloring_page", "prompt": "a fox"}])
+    mine = dataset.load(str(p))
+    assert [i.id for i in mine.steps] == ["a"]
+    assert mine.source == str(p)
+
+    with pytest.raises(ValueError, match="no built-in dataset"):
+        dataset.load("not_a_dataset_or_path")
+
+
+def test_imported_records_keep_the_teams_own_fields_as_dimensions(tmp_path):
+    # Anything the team adds travels in meta, so their dimensions appear in the
+    # report without this repository knowing their names.
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "a", "category": "coloring_page", "prompt": "x", "campaign": "spring", "lang": "en"},
+            {"id": "b", "category": "coloring_page", "prompt": "y", "campaign": "spring", "lang": "de"},
+            {"id": "c", "category": "coloring_page", "prompt": "z", "campaign": "autumn", "lang": "en"},
+        ],
+    )
+    insts = dataset.load(str(p)).steps
+    assert insts[0].meta == {"campaign": "spring", "lang": "en"}
+    rows = [{"passed": i % 2 == 0, "meta": x.meta} for i, x in enumerate(insts)]
+    assert "campaign" in breakdowns(rows)  # a dimension this repo never named
+
+
+def test_shape_comes_from_the_request_not_our_rounding(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "ratio", "category": "coloring_page", "prompt": "x", "aspect_ratio": "3:4"},
+            {"id": "size", "category": "coloring_page", "prompt": "x", "size": "1024x512"},
+            {"id": "odd", "category": "coloring_page", "prompt": "x", "aspect_ratio": "8.5:11"},
+            {"id": "none", "category": "coloring_page", "prompt": "x"},
+        ],
+    )
+    by_id = {i.id: i for i in dataset.load(str(p)).steps}
+    # 3:4 is served exactly, not at a "near enough" size that fails its own check.
+    assert by_id["ratio"].width / by_id["ratio"].height == pytest.approx(0.75)
+    # An explicit size is honoured as given, odd ratio and all.
+    assert (by_id["size"].width, by_id["size"].height) == (1024, 512)
+    assert by_id["size"].target_aspect == 2.0
+    # An unusual ratio is still scored against what was asked for.
+    assert by_id["odd"].target_aspect == pytest.approx(8.5 / 11)
+    assert by_id["odd"].width % 64 == 0 and by_id["odd"].height % 64 == 0
+    assert (by_id["none"].width, by_id["none"].height) == (1024, 1024)
+
+
+def skewed(n_common=80, n_rare=20):
+    """A dataset like a real one: one plan dominates, another is a minority."""
+    mk = lambda i, tier: Step(  # noqa: E731
+        id=f"{tier}-{i}",
+        subtype="coloring_page",
+        prompt="x",
+        width=1024,
+        height=1024,
+        target_aspect=1.0,
+        meta={"tier": tier},
+    )
+    steps = [mk(i, "eco") for i in range(n_common)] + [mk(i, "auto") for i in range(n_rare)]
+    # One step each, so a count of trajectories is also a count of steps.
+    return dataset.group(steps)
+
+
+def test_sample_keeps_the_minority_stratum():
+    picked = dataset.sample(skewed(), 20, seed=0)
+    assert len(picked) == 20
+    tiers = Counter(t.steps[0].meta["tier"] for t in picked)
+    # Taking the first 20 would have been all eco. Balanced sampling must not
+    # let the common plan crowd the rare one out.
+    assert tiers["auto"] >= 8, tiers
+
+
+def test_a_budget_truncated_run_is_still_balanced():
+    # The shuffle is what makes this true: a prefix of a balanced, shuffled
+    # sample is itself roughly balanced, so stopping at a deadline does not
+    # silently report one stratum.
+    picked = dataset.sample(skewed(), 40, seed=0)
+    prefix = Counter(t.steps[0].meta["tier"] for t in picked[:12])
+    assert prefix["auto"] >= 3 and prefix["eco"] >= 3, prefix
+
+
+def test_sample_is_deterministic_and_bounded():
+    a = dataset.sample(skewed(), 30, seed=0)
+    b = dataset.sample(skewed(), 30, seed=0)
+    assert [t.task for t in a] == [t.task for t in b]
+    assert [t.task for t in dataset.sample(skewed(), 30, seed=1)] != [t.task for t in a]
+    everything = dataset.sample(skewed(), 999, seed=0)
+    assert len(everything) == 100  # never invents steps
+
+
+def test_budget_parsing():
+    assert parse_budget("90s") == 90
+    assert parse_budget("20m") == 1200
+    assert parse_budget("1h") == 3600
+    assert parse_budget("45") == 45  # bare number is seconds
+    assert parse_budget(None) is None
+    for bad in ("", "0m", "-5s", "soon"):
+        if bad == "":
+            assert parse_budget(bad) is None
+        else:
+            with pytest.raises(ValueError):
+                parse_budget(bad)
+
+
+def test_any_prefix_of_a_loaded_dataset_is_balanced(tmp_path):
+    """A budget stops the run mid-dataset, so the prefix has to stand alone.
+
+    This is why no size is estimated up front. Estimating needed a rate, and
+    the only moment to measure one is before the server has warmed up: that
+    read 3 images/min for a model steadily serving far more, and spent a
+    20-minute budget on 85% of the data. A balanced shuffle makes every prefix
+    balanced, so the clock alone can decide where to stop.
+    """
+    rows = [
+        {"id": f"{tier}-{i}", "category": "coloring_page", "prompt": "x", "task": f"{tier}-{i}", "tier": tier}
+        for tier, count in (("eco", 80), ("auto", 20))
+        for i in range(count)
+    ]
+    runs = dataset.load(str(write_jsonl(tmp_path, rows)), n=40, seed=0).trajectories
+
+    for cut in (10, 20, 30):
+        prefix = Counter(t.steps[0].meta["tier"] for t in runs[:cut])
+        assert prefix["auto"] >= 2, (cut, prefix)
+        assert prefix["eco"] >= 2, (cut, prefix)
+
+
+def test_a_small_localised_edit_counts_as_applied():
+    """The regression: a real edit covering ~2% of the frame was called "not applied".
+
+    An EdiVal run asked for "change the count of the ball to 3"; the model
+    plainly added two balls, and the whole-image correlation still read 0.986,
+    so the check said nothing had happened. An edit has to be detectable where
+    it occurred, not on the average of everything around it.
+    """
+    # A busy frame, like the photographs this is used on: the edit is small
+    # against everything else in the picture.
+    rng = np.random.default_rng(0)
+    src = Image.fromarray(rng.integers(0, 255, (512, 512, 3), dtype=np.uint8))
+    d = ImageDraw.Draw(src)
+    d.ellipse([60, 60, 110, 110], fill=(240, 240, 60))  # one ball
+    out = src.copy()
+    d2 = ImageDraw.Draw(out)
+    d2.ellipse([130, 60, 180, 110], fill=(240, 240, 60))  # two more
+    d2.ellipse([200, 60, 250, 110], fill=(240, 240, 60))
+
+    s = score_photo_edit(out, src, target_aspect=1.0)
+    assert s.checks["edit_applied"], s.to_dict()
+    # The edit occupies a few percent of the frame; it is detectable because it
+    # is measured where it happened, not averaged over everything else.
+    changed = np.abs(np.asarray(out, float) - np.asarray(src, float)).mean(axis=2)
+    assert (changed > 25).mean() < 0.05
+
+
+def test_a_redrawing_model_is_not_punished_for_redrawing():
+    """The regression: whole-frame preservation ranked doing nothing first.
+
+    Scored against EdiVal, Qwen-Image-Edit (which regenerates the frame) failed
+    a whole-frame preservation check on 89% of its images while MiniMax-H3-Image
+    (which frequently returned its input) passed it on nearly all of them —
+    reversing both the published ranking and this harness's own judge, which
+    put Qwen 17 points ahead on following the instruction.
+
+    So with no region named, nothing is checked for preservation. Name one and
+    it is checked, on that region only.
+    """
+    rng = np.random.default_rng(1)
+    src = Image.fromarray(rng.integers(0, 255, (512, 512, 3), dtype=np.uint8))
+    # A model that redraws the whole frame: nothing survives pixel-wise.
+    redrawn = Image.fromarray(rng.integers(0, 255, (512, 512, 3), dtype=np.uint8))
+
+    s = score_photo_edit(redrawn, src, target_aspect=1.0)
+    assert "subject_preserved" not in s.checks, s.to_dict()
+    assert s.keep_similarity is None
+    # It still has to have changed something, and that check does fire.
+    assert s.checks["edit_applied"]
+
+    # The same output, where the dataset does say what had to survive, is held
+    # to it -- the check is not gone, it is scoped.
+    scoped = score_photo_edit(redrawn, src, target_aspect=1.0, keep_box=(0.0, 0.0, 0.5, 0.5))
+    assert scoped.checks["subject_preserved"] is False
+    assert scoped.keep_similarity is not None
+
+    # And an edit that leaves that region alone passes it.
+    kept = src.copy()
+    ImageDraw.Draw(kept).rectangle([300, 300, 500, 500], fill=(10, 200, 10))
+    ok = score_photo_edit(kept, src, target_aspect=1.0, keep_box=(0.0, 0.0, 0.5, 0.5))
+    assert ok.checks["subject_preserved"], ok.to_dict()
+
+
+def test_an_untouched_image_is_still_not_applied():
+    src = Image.new("RGB", (512, 512), (120, 140, 160))
+    ImageDraw.Draw(src).ellipse([60, 60, 110, 110], fill=(240, 240, 60))
+    s = score_photo_edit(src.copy(), src, target_aspect=1.0)
+    assert not s.checks["edit_applied"]
+    assert s.local_change < 0.01
+
+
+def test_every_task_is_one_trajectory_in_step_order(tmp_path):
+    """One concept above the image, whether or not the steps depend on-each other.
+
+    A task whose steps are independent is still delivered as a whole, so it
+    stays one trajectory. Splitting those out as loose calls is what let one
+    run report three different counts, all called trajectories.
+    """
+    p = write_jsonl(
+        tmp_path,
+        [
+            # Steps arriving out of order, and step 2 edits step 1's output.
+            {"id": "c-2", "category": "coloring_page", "prompt": "y", "task": "c", "step": 2, "source_from_step": 1},
+            {"id": "c-1", "category": "coloring_page", "prompt": "x", "task": "c", "step": 1},
+            # A task whose two steps need nothing from each other.
+            {"id": "f-1", "category": "coloring_page", "prompt": "p", "task": "f", "step": 1},
+            {"id": "f-2", "category": "coloring_page", "prompt": "q", "task": "f", "step": 2},
+        ],
+    )
+    runs = dataset.load(str(p)).trajectories
+
+    assert sorted([s.id for s in t.steps] for t in runs) == [["c-1", "c-2"], ["f-1", "f-2"]]
+    # The dataset hands back trajectories, so nothing downstream has to regroup.
+    assert sorted(t.task for t in runs) == ["c", "f"]
+
+
+def test_a_trajectory_hands_each_output_to_the_next_step(tmp_path):
+    """Steps reach earlier images through what ran, not through their names.
+
+    Ids here do not end in ``-<step>``; deriving the previous step's filename
+    from the id would look for a file nobody wrote and blame the model.
+    """
+    calls = [
+        Step("first_one", "coloring_page", "x", 64, 64, 1.0, {"task": "t", "step": 1}),
+        Step("second_one", "coloring_page", "y", 64, 64, 1.0, {"task": "t", "step": 2, "source_from_step": 1}),
+    ]
+    seen: list[str | None] = []
+
+    class Client:
+        def generate_text_to_image(self, **kw):
+            return Image.new("RGB", (64, 64), (255, 255, 255))
+
+        def generate_image_edit(self, *, images, **kw):
+            seen.append("edit")
+            return Image.new("RGB", (64, 64), (255, 255, 255))
+
+    class Args:
+        model, image_seed, num_inference_steps, guidance_scale, gen_param = "m", 1, 6, None, {}
+
+    rows = run_trajectory(Trajectory(task="t", steps=calls), Client(), Args, tmp_path)
+
+    assert [r["ok"] for r in rows] == [True, True]
+    # The second step was an edit, so it did receive the first step's image.
+    assert seen == ["edit"]
+    assert rows[1]["meta"]["source_image"].endswith("first_one.png")
+
+
+def test_a_step_whose_source_never_arrived_is_a_trajectory_outcome(tmp_path):
+    # The earlier step failed, so this one had no input. That is the chain
+    # breaking, not the model refusing: it must be recorded, not raised.
+    step = Step(
+        id="c-2",
+        subtype="coloring_page",
+        prompt="x",
+        width=1024,
+        height=1024,
+        target_aspect=1.0,
+        meta={"task": "c", "step": 2, "source_from_step": 1},
+    )
+
+    class Args:
+        model, image_seed, num_inference_steps, guidance_scale = "m", 1, 6, None
+
+    row = run_one(client=None, args=Args, step=step, out=tmp_path)
+    assert row["ok"] is False and row["passed"] is False
+    assert "source step 1" in row["error"]
+
+
+def test_check_dataset_reports_without_touching_an_endpoint(tmp_path, capsys):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "a", "category": "coloring_page", "prompt": "x", "tier": "free"},
+            {"id": "b", "category": "coloring_page", "prompt": "y", "aspect_ratio": "3:4", "tier": "paid"},
+            {"id": "c", "category": "nope", "prompt": "z"},
+        ],
+    )
+    # base-url is deliberately unreachable: checking a dataset must not need a server.
+    code = main(["--base-url", "http://127.0.0.1:1", "--model", "m", "--dataset", str(p), "--check-dataset"])
+    assert code == 0
+    out = capsys.readouterr()
+    assert "2 trajectories, 2 steps" in out.err and "no scorer for category 'nope'" in out.err
+    assert "tier" in out.out  # the team's own field, named back to them
+    assert "ready: 2 requests" in out.out
+
+
+def test_every_ratio_gets_a_size_its_own_aspect_check_accepts():
+    # The regression this guards: a hand-written table mapped 3:4 to 896x1152,
+    # which is 0.778 and failed the scorer's 3% check, so an imported request
+    # was rejected for a shape the loader itself chose.
+    for ratio in ("1:1", "3:4", "4:3", "2:3", "3:2", "4:5", "5:4", "9:16", "16:9", "8.5:11", "21:9"):
+        a, b = (float(v) for v in ratio.split(":"))
+        target = a / b
+        w, h = dataset.size_for_ratio(target)
+        assert w % 64 == 0 and h % 64 == 0, ratio
+        assert abs(w / h - target) / target <= 0.03, f"{ratio} -> {w}x{h}"
+        assert 0.4e6 <= w * h <= 2.2e6, f"{ratio} -> {w}x{h}"  # near a megapixel, not 4
+
+
+def test_unusable_records_are_counted_and_named(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "ok", "category": "coloring_page", "prompt": "a fox"},
+            {"id": "dup", "category": "coloring_page", "prompt": "x"},
+            {"id": "dup", "category": "coloring_page", "prompt": "y"},
+            {"id": "nocat", "category": "poster_ad", "prompt": "x"},
+            {"id": "noprompt", "category": "coloring_page", "prompt": "   "},
+        ],
+    )
+    p.write_text(p.read_text() + "\n{ not json\n")
+    ds = dataset.load(str(p), n=99)
+    assert sorted(i.id for i in ds.steps) == ["dup", "ok"]
+    assert ds.skipped["duplicate id"] == 1
+    assert ds.skipped["no prompt"] == 1
+    assert ds.skipped["unparsable lines"] == 1
+    # An unscorable category is named in the report, never guessed at.
+    assert ds.skipped["no scorer for category 'poster_ad'"] == 1
+    assert "skipped" in ds.describe()
+
+
+def test_breakdowns_follow_the_instances_not_a_hardcoded_list():
+    # A category with entirely different meta keys gets its own breakdowns,
+    # with nothing in bench.py naming them.
+    rows = [
+        {"passed": True, "meta": {"paper": "matte", "ref": "a-001"}},
+        {"passed": False, "meta": {"paper": "gloss", "ref": "a-002"}},
+        {"passed": True, "meta": {"paper": "gloss", "ref": "a-003"}},
+    ]
+    b = breakdowns(rows)
+    assert b["paper"] == {"gloss": 0.5, "matte": 1.0}
+    # A key whose every value is distinct is an identifier, not a dimension.
+    assert "ref" not in b
+
+
+def test_breakdowns_ignore_non_string_meta():
+    rows = [{"passed": True, "meta": {"size": 1024, "tag": "x"}}, {"passed": False, "meta": {"size": 512, "tag": "y"}}]
+    assert "size" not in breakdowns(rows)
+
+
+def test_num_instances_applies_to_a_file_dataset_too(tmp_path):
+    """A small n used to reach only the built-in samples.
+
+    A file dataset ran whole however small a number was asked for, which is
+    the kind of silence discovered as an unexpected bill. Trajectories are
+    still taken whole, so the count may overshoot rather than split one.
+    """
+    rows = [
+        {"id": f"t{t}-{s}", "category": "coloring_page", "prompt": "x", "task": f"t{t}", "step": s}
+        for t in range(10)
+        for s in (1, 2)
+    ]
+    ds = dataset.load(str(write_jsonl(tmp_path, rows)), n=4, seed=0)
+
+    assert len(ds.steps) < len(rows)
+    whole = Counter(i.meta["task"] for i in ds.steps)
+    assert set(whole.values()) == {2}, whole
+
+
+def test_delivery_is_split_by_dimension_and_mixed_trajectories_are_left_out():
+    """One delivery rate cannot say which kind of task a model is fit for.
+
+    A model that delivers every book and no poster reads as "50% delivered"
+    until the rate is split. A trajectory that mixes kinds has no single kind,
+    so it is left out of that split rather than filed under its first step.
+    """
+
+    def steps(task, kind, passed):
+        return [
+            {"passed": p, "meta": {"task": task, "step": i, "task_steps": len(passed), "kind": k}}
+            for i, (p, k) in enumerate(zip(passed, kind), 1)
+        ]
+
+    results = (
+        steps("a", ["book", "book"], [True, True])
+        + steps("b", ["book", "book"], [True, True])
+        + steps("c", ["poster", "poster"], [True, False])
+        + steps("d", ["poster", "poster"], [False, False])
+        + steps("e", ["book", "poster"], [True, True])  # mixed: belongs to neither
+    )
+
+    at = tasks(results)
+
+    assert at["success_by"]["kind"]["book"] == {"rate": 1.0, "trajectories": 2}
+    assert at["success_by"]["kind"]["poster"] == {"rate": 0.0, "trajectories": 2}
+    # The mixed trajectory counts in the overall rate but in neither split.
+    assert at["tasks"] == 5
+    assert sum(c["trajectories"] for c in at["success_by"]["kind"].values()) == 4
+
+
+def test_a_server_error_fails_its_trajectory_rather_than_removing_it():
+    """A failed request used to inflate the headline rate, silently.
+
+    The error row carried no ``meta``, so it had no task. Its trajectory then
+    looked shorter than it was, was classified partly scorable, and was
+    dropped from both sides of the delivery rate: a run whose every second
+    trajectory hit a server error reported 100% delivered.
+    """
+    rows = [
+        {"id": "a-1", "ok": True, "passed": True, "meta": {"task": "a", "step": 1, "task_steps": 2}},
+        {"id": "a-2", "ok": True, "passed": True, "meta": {"task": "a", "step": 2, "task_steps": 2}},
+        {"id": "b-1", "ok": True, "passed": True, "meta": {"task": "b", "step": 1, "task_steps": 2}},
+        # What run_one returns when the endpoint refuses the request.
+        {"id": "b-2", "ok": False, "passed": False, "error": "500", "meta": {"task": "b", "step": 2, "task_steps": 2}},
+    ]
+
+    at = tasks(rows)
+
+    assert at["tasks"] == 2, "the failed trajectory still counts"
+    assert at["partial_tasks"] == 0, "a scored failure is not an unscorable step"
+    assert at["task_success_rate"] == 0.5
