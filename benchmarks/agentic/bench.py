@@ -663,6 +663,15 @@ def main(argv: list[str] | None = None) -> int:
         f"(a trajectory is delivered only if every step passes)",
         file=sys.stderr,
     )
+    # Said on every run, not only under --check-dataset. A team that labelled
+    # its export and then cannot find the label in the report has to guess
+    # whether the label was wrong or the benchmark ignored it.
+    verdict = dimension_preview(runs)
+    using = [k for k, v in verdict.items() if v.startswith("yes")]
+    print(f"[agentic] splitting the report by: {', '.join(using) or 'nothing (no usable labels)'}", file=sys.stderr)
+    for key, why in verdict.items():
+        if not why.startswith("yes"):
+            print(f"[agentic]   not {key}: {why.split(': ', 1)[1]}", file=sys.stderr)
 
     with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futures = [ex.submit(run_trajectory, c, client, args, out) for c in runs]
