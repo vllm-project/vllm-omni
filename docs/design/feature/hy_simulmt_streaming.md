@@ -1,12 +1,14 @@
 # Hy-SimulMT streaming session contract
 
-**Status: proposed; contract and fake-backend controller.** This is the serving
+**Status: proposed contract; controller and Realtime adapter implemented.** This is the serving
 increment for [RFC #9511](https://github.com/vllm-project/vllm-omni/issues/9511).
 It adds types, policy/backend interfaces and a synchronous metadata state
 machine in `vllm_omni/entrypoints/hy_simulmt.py`, with bounded execution in
-`vllm_omni/entrypoints/hy_simulmt_controller.py`. Realtime wiring, metrics
-export and concurrency benchmarks follow separately. Existing endpoints
-retain their behavior; no model or route is enabled here.
+`vllm_omni/entrypoints/hy_simulmt_controller.py`. The Realtime adapter
+selects `HYV3SpeechForCausalLM` on `/v1/realtime` and requires explicit
+translation negotiation. The [serving guide](../../serving/hy_simulmt_realtime.md)
+covers the wire protocol, metrics and concurrency harness. Checkpoint registration
+remains separate work.
 
 ## Hypotheses and identity
 
@@ -221,7 +223,7 @@ and cancellation-awaiting-release reservations. Metrics export can consume
 these hooks without changing scheduling. Counter values are per session;
 there are no unbounded metric label maps or retained timing samples.
 
-## Realtime compatibility (proposed adapter)
+## Realtime compatibility
 
 The installed upstream speech-to-text protocol has
 `input_audio_buffer.commit` with `final: bool = false`, append-only
@@ -254,8 +256,9 @@ audio rates and response semantics.
   this summary as non-additive; clients build the full translation from final
   segment events. No unbounded session transcript is retained.
 
-These wire choices need review before the adapter lands. This PR does not
-serialize events or claim endpoint compatibility tests have passed.
+The Realtime adapter serializes this extension without modifying shared
+upstream schemas. Fake-backend WebSocket tests exercise the negotiated
+fields, route selection, model-serving adapter and lifecycle cleanup.
 
 ### Audio command acknowledgement and retry
 
@@ -307,8 +310,8 @@ input, reset and cancellation. A
 controllable fake backend exercises late completion and cancellation without
 sleeps or model weights. Controller tests cover capacity
 release, partial coalescing, backend errors, delivery races, independent sessions,
-long-session storage bounds and disconnect cleanup; subsequent transport
-tests must cover negotiated schemas and acknowledgements. Model parity and
-concurrency 1/4/8 measurements belong to the later integration: report queue
-delay, inference and final/partial latency separately from translation quality
-and StreamLAAL. GPU/Kaggle testing is not needed for this fake-backend controller.
+long-session storage bounds and disconnect cleanup. Transport tests cover
+negotiated schemas, acknowledgements, malformed PCM, cancellation and the
+actual serving route with a fake engine. The harness exercises concurrency 1/4/8
+and reports serving timing. Translation quality, checkpoint parity and StreamLAAL
+require a model and separate evaluation.

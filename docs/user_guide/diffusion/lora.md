@@ -197,6 +197,20 @@ factor.
     [Turbo LoRA table](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#turbo-lora)
     for the declared `alpha` of every published artifact.
 
+### MiniMax-H3 FL2VA on Ascend 910B2
+
+On Ascend 910B2, runtime LoRA expansion for the standard unquantized BF16 FL2VA
+transformer (DiT tensor parallel size 1) is row-tiled automatically for 4,256 and
+4,312 flattened rows. Pass `--additional-config '{"minimax_h3_npu_lora_expand": false}'`
+to `vllm serve` to restore the original single `addmm`. Passing `true` widens tiling to
+4,096-6,144 rows that are divisible by 8; every other row count still uses the single
+`addmm`. Tiling also needs output slice widths of 5,376, 7,168 or 14,336 and a physical
+shrink buffer of 128 columns, which a smaller adapter can reach by occupying a slot
+allocated for a larger rank. Other shapes, compiled execution, epilogue-scaled
+projections and fused adapters keep the existing path; a request scale folded into B
+stays eligible, because MiniMax-H3 does not set `diffusion_lora_scale_in_epilogue`.
+Tiling can change BF16 rounding; verify output quality on your workload.
+
 ## Quick Start
 
 ### Offline Inference
@@ -497,6 +511,16 @@ MiniMax-H3 supports the following few-step mechanisms:
   schedule; step execution requires it explicitly, because the step scheduler
   derives the total step count from the request before the adapter schedule is
   known.
+- **Pika H3 Flex adapter**: the `ref2va/` directory of
+  [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex)
+  (`manifest.json` next to `adapter.safetensors`), given as the only
+  `--lora-path`, becomes the server's fixed startup adapter at scale 1 and
+  brings its own re-noising sampler. Requests run six transformer forwards and
+  may send `num_inference_steps=6` or omit it. The
+  adapter runs only as a runtime LoRA: `merged` and `startup-merge`
+  application, model-level CPU offload, layerwise offload and request-level
+  LoRAs are refused. See the
+  [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#pika-h3-flex-six-step-adapter).
 
 FlashGen native adapters support `--lora-application runtime` (the default)
 and `startup-merge`.

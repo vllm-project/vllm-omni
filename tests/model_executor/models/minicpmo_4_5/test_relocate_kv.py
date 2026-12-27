@@ -9,7 +9,7 @@ from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import rotate_keys
 from vllm_omni.model_executor.models.minicpmo_4_5.ops.relocate_kv import relocate_packed_kv
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
 
 def test_relocate_overlapping_paged_kv():

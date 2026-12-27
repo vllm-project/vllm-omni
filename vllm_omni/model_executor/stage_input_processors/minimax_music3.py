@@ -67,11 +67,11 @@ an undeclared key is a construction error rather than silent data loss::
     meta.stream_finished       BoolTensor  terminal marker that survives transport
     meta.audio_seed            int    seed for the acoustic stage's noise draw
     meta.req_id                list[str]   single-element external request id
-    meta.finished              BoolTensor  overwritten by the chunk adapter
+    meta.finished              BoolTensor  terminal marker for the runner
 
-``codes.audio`` is rank 2 on purpose: the chunk transfer adapter reroutes rank-1
-code tensors onto the token path (``.tolist()``), while rank-2 tensors ride the
-payload channel and leave a single ``[0]`` placeholder prompt token per chunk.
+``codes.audio`` keeps its ``[T, 8]`` shape in the payload channel for stage 1;
+the default scheduling metadata adapter flattens it into ``prompt_token_ids``
+for scheduler sizing unless ``meta.next_stage_prompt_ids`` overrides it.
 ``meta.finished`` is stripped before the payload reaches the stage-1 model, so
 ``meta.stream_finished`` and ``meta.last_chunk`` are what stage 1 reads.
 
@@ -359,12 +359,8 @@ def ar2acoustic_async_chunk(
     start frame, its length and the terminal flags, then hands the tensors to
     the connector.
 
-    This hook is the flush point for the request's tail. The AR scheduler calls
-    ``save_async`` on the step that stops the request, including when that
-    step produced no inter-stage output, so this function is guaranteed one
-    call with ``is_finished=True`` (omni_ar_scheduler.py:551, base
-    chunk_transfer_adapter.py:341). Whatever the talker published on that step
-    therefore reaches stage 1 in the same hop.
+    The runner sends the last span before the independent terminal call,
+    including when the step that stops generation produces no payload.
 
     Returns ``None`` on steps where the talker released no span and the request
     is still running.

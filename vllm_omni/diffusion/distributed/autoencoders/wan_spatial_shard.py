@@ -422,6 +422,8 @@ class WanDistConv2d(nn.Conv2d):
         group: dist.ProcessGroup,
         split_dim: str = "height",
         split_padding: tuple[int, int] | None = None,
+        *,
+        reuse_parameters: bool = False,
     ):
         super().__init__(
             source.in_channels,
@@ -433,10 +435,14 @@ class WanDistConv2d(nn.Conv2d):
             groups=source.groups,
             bias=source.bias is not None,
             padding_mode=source.padding_mode,
-            device=source.weight.device,
+            device="meta" if reuse_parameters else source.weight.device,
             dtype=source.weight.dtype,
         )
-        self.load_state_dict(source.state_dict())
+        if reuse_parameters:
+            self.weight = source.weight
+            self.bias = source.bias
+        else:
+            self.load_state_dict(source.state_dict())
         self.group = group
         self.split_dim = split_dim
         self.split_tensor_dim = _spatial_dim(split_dim)
@@ -547,6 +553,8 @@ class WanDistCausalConv3d(nn.Conv3d):
         source: nn.Conv3d,
         group: dist.ProcessGroup,
         split_dim: str = "height",
+        *,
+        reuse_parameters: bool = False,
     ):
         super().__init__(
             source.in_channels,
@@ -558,10 +566,14 @@ class WanDistCausalConv3d(nn.Conv3d):
             groups=source.groups,
             bias=source.bias is not None,
             padding_mode=source.padding_mode,
-            device=source.weight.device,
+            device="meta" if reuse_parameters else source.weight.device,
             dtype=source.weight.dtype,
         )
-        self.load_state_dict(source.state_dict())
+        if reuse_parameters:
+            self.weight = source.weight
+            self.bias = source.bias
+        else:
+            self.load_state_dict(source.state_dict())
         self.group = group
         self.split_dim = split_dim
         self.split_tensor_dim = _spatial_dim(split_dim)

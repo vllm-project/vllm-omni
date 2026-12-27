@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 
 import torch
@@ -192,6 +192,7 @@ def apply_sequential_offload(
     offload_encoder_modules: Collection[nn.Module] | None = None,
     persistent_dit_staging: bool = False,
     immutable_modules: Collection[nn.Module] = (),
+    encoder_stager_factories: Mapping[nn.Module, Callable[[], PinnedModuleStager | None]] | None = None,
 ) -> None:
     """Apply sequential offloading hooks to DiT and encoder modules.
 
@@ -210,6 +211,8 @@ def apply_sequential_offload(
             every DiT for backward compatibility.
         offload_encoder_modules: Encoder/stage modules allowed to move to CPU.
             None selects every supplied module for backward compatibility.
+        encoder_stager_factories: Build selected encoder stagers after initial DiT
+            offload, inside the hook and device placement rollback scope.
         persistent_dit_staging: Keep DiT weights on fixed device staging
             storage across swaps, so CUDA-graph-captured weight pointers stay
             valid.
@@ -290,6 +293,12 @@ def apply_sequential_offload(
                 if id(dit_mod) not in selected_dit_ids:
                     continue
                 _get_sequential_offload_hook(dit_mod)._to_cpu(dit_mod)
+
+        if encoder_stager_factories:
+            for encoder in selected_encoders:
+                factory = encoder_stager_factories.get(encoder)
+                if factory is not None:
+                    _get_sequential_offload_hook(encoder)._stager = factory()
     except BaseException:
         try:
             remove_sequential_offload(all_modules)
@@ -354,7 +363,10 @@ def sequential_offload_component(module: nn.Module) -> Iterator[None]:
     except BaseException:
         try:
             if hook.offload_after_context:
-                hook._to_cpu(module)
+                if hook._stager is not None:
+                    hook._stager.offload(force_cache_release=True)
+                else:
+                    hook._to_cpu(module)
         except Exception:
             logger.exception("Failed to release %s after component failure", module.__class__.__name__)
         raise
