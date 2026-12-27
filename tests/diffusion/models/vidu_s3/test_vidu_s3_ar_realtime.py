@@ -1083,3 +1083,133 @@ def test_vidu_avatar_cpu_offload_reference_swap_and_clear(tmp_path, monkeypatch)
         ("refiner", pipe.device),
     ]
     assert stage_transitions[-2:] == [("backbone", "cpu"), ("refiner", "cpu")]
+
+
+def _run_avatar_cp2(rank, rendezvous, image_path):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+    from vllm_omni.diffusion.models.vidu_s3.vae import ViduS3VideoCodec
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc, WorkerWrapperBase
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+
+    def broadcast_object(value, src):
+        values = [value]
+        dist.broadcast_object_list(values, src=src)
+        return values[0]
+
+    parallel_state._WORLD = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD, broadcast_object=broadcast_object)
+    prompt_calls = []
+
+    def encode_prompt(prompt, **kwargs):
+        prompt_calls.append(prompt)
+        dist.barrier()
+        return torch.ones(1, 4, 2), None
+
+    def encode_tile(pixels):
+        if rank == 1 and event_id in ("local-encode", "sharded-encode"):
+            raise RuntimeError("rank-local VAE failure")
+        return pixels[..., ::16, ::16]
+
+    codec = object.__new__(ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.vae = SimpleNamespace(_feat_map=[])
+    codec.mean = torch.zeros(1)
+    codec.encode_tile = encode_tile
+    codec.group = None
+    pipe = object.__new__(vidu.ViduS3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.task = "avatar"
+    pipe.ar_grid_tokens = 1152
+    pipe.vae = codec
+    pipe.encode_prompt = encode_prompt
+    pipe.od_config = SimpleNamespace(model_class_name="ViduS3Pipeline", step_execution=True, streaming_output=True)
+    state = StepRequestState(request_id="cp2", prompt="hello", sampling=OmniDiffusionSamplingParams())
+    state.prompt_embeds = torch.zeros(1, 4, 2)
+    state.extra["vidu_s3"] = SimpleNamespace(resolution="384")
+    runner = object.__new__(DiffusionModelRunner)
+    runner.od_config = pipe.od_config
+    runner.pipeline = pipe
+    runner.state_cache = {state.request_id: state}
+    coordinator = runner._interaction_coordinator = InteractionCoordinator.build(pipe, pipe.od_config)
+    proc = object.__new__(WorkerProc)
+    proc.gpu_id = rank
+    proc.result_mq = object() if rank == 0 else None
+    proc.worker = object.__new__(WorkerWrapperBase)
+    proc.worker.worker = object.__new__(DiffusionWorker)
+    proc.worker.worker.model_runner = runner
+    gather = proc._gather_rpc_rank_statuses
+
+    def vote(status):
+        if event_id == "reject" and rank == 1:
+            status["ok"] = False
+        if event_id == "vote-error":
+            raise RuntimeError("injected vote failure")
+        return gather(status)
+
+    proc._gather_rpc_rank_statuses = vote
+
+    def submit():
+        path = image_path + ".missing" if event_id == "read" and rank == 1 else image_path
+        event = {"prompt": event_id, "multi_modal_data": {"reference": {"reference_image_paths": [path]}}}
+        result, reply = proc._execute_rpc(
+            {
+                "method": "submit_interaction",
+                "args": ("cp2", {"event_id": event_id, "event": event}),
+                "output_rank": 0,
+                "exec_all_ranks": True,
+                "collect_rank_status": True,
+            }
+        )
+        assert reply == (rank == 0)
+        if reply:
+            assert all(item["ok"] for item in result["rank_statuses"]) == (
+                event_id in ("initial", "first", "pending", "next")
+            )
+
+    try:
+        event_id = "initial"
+        submit()
+        coordinator.apply_at_chunk_boundary(state, boundary_at=1)
+        for event_id in ("first", "pending"):
+            submit()
+        reference = state.interaction_sessions["reference"]
+        active = reference.active_latents
+        for event_id in ("read", "missing-vae", "local-encode", "reject", "vote-error", "sharded-encode"):
+            pipe.vae = None if rank == 1 and event_id == "missing-vae" else codec
+            if event_id == "sharded-encode":
+                codec.group = dist.group.WORLD
+            if event_id == "vote-error":
+                with pytest.raises(RuntimeError, match="injected vote failure"):
+                    submit()
+            else:
+                submit()
+            assert "read" not in prompt_calls and "missing-vae" not in prompt_calls
+            for session in (state.interaction_sessions["prompt"], reference):
+                assert session.pending_event.event_id == "pending"
+                assert session.coalesced_event_ids == ["first"]
+            assert reference.version == 1
+            assert reference.active_latents is active
+
+        event_id = "next"
+        submit()
+        meta = coordinator.apply_at_chunk_boundary(state, boundary_at=2)
+        assert meta.started_event_ids == ["next"]
+        assert meta.coalesced_event_ids == ["first", "pending"]
+        assert reference.version == 2
+        assert reference.pending_event is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_avatar_cp2_rank_local_interaction_failure_is_atomic(tmp_path):
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32)).save(reference)
+    torch.multiprocessing.spawn(_run_avatar_cp2, args=(str(tmp_path / "rendezvous"), str(reference)), nprocs=2)

@@ -82,12 +82,12 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
     def __init__(
         self,
         *,
-        encode_references: Callable[..., tuple[torch.Tensor, ...]],
+        prepare_references: Callable[..., Callable[[], tuple[torch.Tensor, ...]]],
         validate_references: Callable[..., list[tuple[str | Path | Image.Image, tuple[int, int]]]],
         task: str,
         check_ar_grid: bool = True,
     ) -> None:
-        self._encode_references = encode_references
+        self._prepare_references = prepare_references
         self._validate_references = validate_references
         self.task = task
         self._check_ar_grid = check_ar_grid
@@ -96,7 +96,7 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
     @override
     def from_pipeline(cls, pipeline) -> ViduS3ReferenceInteractionHandler:
         return cls(
-            encode_references=pipeline.encode_avatar_references,
+            prepare_references=pipeline.prepare_avatar_reference_encode,
             validate_references=pipeline.validate_avatar_references,
             task=pipeline.task,
             check_ar_grid=bool(pipeline.od_config.step_execution),
@@ -109,7 +109,7 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
         event_id: str,
         payload: InteractionPayload,
         transition_chunks: int | None,
-    ) -> tuple[list[tuple[str | Path | Image.Image, tuple[int, int]]], str]:
+    ) -> list[tuple[str | Path | Image.Image, tuple[int, int]]]:
         if self.task != "avatar":
             raise ValueError("Vidu S3 Editing does not support mid-stream reference updates")
         if not event_id:
@@ -163,9 +163,7 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
                     raise ValueError("reference images entries must be PIL images")
             items = list(raw_images)
 
-        resolution = rollout.resolution
-        prepared = self._validate_references(items, resolution=resolution, check_ar_grid=self._check_ar_grid)
-        return prepared, resolution
+        return self._validate_references(items, resolution=rollout.resolution, check_ar_grid=self._check_ar_grid)
 
     @override
     def validate_payload(
@@ -181,13 +179,14 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
     @override
     def prepare_payload(
         self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
-    ) -> tuple[list[tuple[str | Path | Image.Image, tuple[int, int]]], str]:
-        return self._validate_and_extract(
+    ) -> Callable[[], tuple[torch.Tensor, ...]]:
+        items = self._validate_and_extract(
             state,
             event_id=event_id,
             payload=payload,
             transition_chunks=transition_chunks,
         )
+        return self._prepare_references(items)
 
     @override
     def enqueue_prepared(
@@ -201,21 +200,9 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
         prepared: object,
     ) -> None:
         del payload, transition_chunks
-        if not isinstance(prepared, tuple) or len(prepared) != 2:
-            raise TypeError("Expected prepared Avatar reference payload tuple")
-        prepared_items, resolution = prepared
-        sources = [source for source, _ in prepared_items]
-        target_sizes = [size for _, size in prepared_items]
-        target_latents = (
-            self._encode_references(
-                sources,
-                resolution=resolution,
-                target_sizes=target_sizes,
-                check_ar_grid=self._check_ar_grid,
-            )
-            if sources
-            else ()
-        )
+        if not callable(prepared):
+            raise TypeError("Expected a prepared Avatar reference encoder")
+        target_latents = prepared()
 
         session = state.interaction_sessions.setdefault(self.modality, ReferenceSession())
         assert isinstance(session, ReferenceSession)

@@ -2413,7 +2413,9 @@ async def test_realtime_reference_timeline_allowlist(mocker: MockerFixture, tmp_
     outside_img = outside_dir / "secret.png"
     outside_img.touch()
 
-    no_allow = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock())
+    engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
+    no_allow = OmniStreamingVideoOutputHandler(engine_client=engine)
     ws_no_allow = _MockVideoOutputWebSocket(
         [
             json.dumps(
@@ -2430,7 +2432,7 @@ async def test_realtime_reference_timeline_allowlist(mocker: MockerFixture, tmp_
 
     escape_tl = allowed / "escape.json"
     escape_tl.write_text(json.dumps([{"start": 0.0, "images": ["../outside/secret.png"]}]))
-    handler = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock(), allowed_local_media_path=str(allowed))
+    handler = OmniStreamingVideoOutputHandler(engine_client=engine, allowed_local_media_path=str(allowed))
     ws_escape = _MockVideoOutputWebSocket(
         [
             json.dumps(
@@ -2509,7 +2511,9 @@ async def test_realtime_interaction_reference_paths_and_inline_images(mocker: Mo
     inside = allowed / "prop.png"
     inside.touch()
 
-    handler = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock(), allowed_local_media_path=str(allowed))
+    engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
+    handler = OmniStreamingVideoOutputHandler(engine_client=engine, allowed_local_media_path=str(allowed))
     ws = _MockVideoOutputWebSocket([])
 
     async def send_interaction(payload: dict[str, Any], event_id: str):
@@ -2557,7 +2561,7 @@ async def test_realtime_interaction_reference_paths_and_inline_images(mocker: Mo
     decoded = queued["event"]["multi_modal_data"]["reference"]["images"]
     assert len(decoded) == 1 and isinstance(decoded[0], Image.Image) and decoded[0].size == (16, 16)
 
-    no_allow = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock())
+    no_allow = OmniStreamingVideoOutputHandler(engine_client=engine)
     responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
     queue_out: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
     await no_allow._handle_interaction(
@@ -2579,6 +2583,32 @@ async def test_realtime_interaction_reference_paths_and_inline_images(mocker: Mo
     )
     assert responses.get_nowait()["type"] == "session.interaction.queued"
     assert queue_out.get_nowait()["event"]["multi_modal_data"]["reference"] == {"images": []}
+
+
+@pytest.mark.asyncio
+async def test_unsupported_reference_rejected_before_media_budget_or_decode(mocker, monkeypatch):
+    from vllm_omni.diffusion.interaction.registry import STRUCTURED_HANDLER_REGISTRY
+
+    engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="HeliosPipeline")
+    handler = OmniStreamingVideoOutputHandler(engine_client=engine)
+    decode = mocker.patch("vllm_omni.entrypoints.openai.serving_video_output_stream._decode_base64_image")
+    refs = [{"image_url": _png_data_url((320, 320), padding_bytes=1)}]
+    mm = {"reference": {"image_references": refs}}
+    msg = {"type": "session.interaction", "interaction": {"event_id": "ref", "event": {"multi_modal_data": mm}}}
+    raw = json.dumps(msg)
+    assert len(raw) > 128 * 1024
+    assert not handler._within_control_message_budget(raw, msg)
+    with pytest.raises(ValueError, match="does not support reference"):
+        await handler._normalize_interaction_multi_modal_data(mm)
+    request = VideoGenerationRequest(prompt="hello", extra_params={"reference_image_references": refs})
+    with pytest.raises(HTTPException, match="does not support reference"):
+        await handler._build_prompt_and_sampling_params(request)
+    decode.assert_not_called()
+
+    monkeypatch.setitem(STRUCTURED_HANDLER_REGISTRY["HeliosPipeline"], "reference", SimpleNamespace(max_images=None))
+    assert handler._within_control_message_budget(raw, msg)
+    assert handler._max_reference_interaction_images() is None
 
 
 @pytest.mark.asyncio
@@ -2604,6 +2634,7 @@ async def test_realtime_control_loop_large_image_reference_vs_prompt_limit(mocke
     stop_msg = json.dumps({"type": "session.stop"})
 
     engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
     engine.abort = mocker.AsyncMock()
     handler = OmniStreamingVideoOutputHandler(engine_client=engine)
     ws = _MockVideoOutputWebSocket([large_prompt_msg, large_ref_msg, stop_msg])
@@ -2636,6 +2667,7 @@ async def test_realtime_control_loop_large_image_reference_vs_prompt_limit(mocke
 @pytest.mark.asyncio
 async def test_realtime_start_reference_image_references_decoded_and_redacted(mocker: MockerFixture):
     engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
     engine.default_sampling_params_list = [OmniDiffusionSamplingParams()]
     handler = OmniStreamingVideoOutputHandler(engine_client=engine)
     data_url = _png_data_url((24, 24))
@@ -2769,6 +2801,7 @@ async def test_realtime_slow_reference_image_decode_does_not_block_other_session
     mocker.patch.object(stream_mod, "_decode_base64_image", side_effect=slow_decode)
 
     engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
     engine.abort = mocker.AsyncMock()
     handler = OmniStreamingVideoOutputHandler(engine_client=engine)
     data_url = _png_data_url((16, 16))

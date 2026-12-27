@@ -1036,11 +1036,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self._check_avatar_reference_grid(target_sizes)
             prepared = list(zip(references, target_sizes, strict=True))
 
+        encode = self.prepare_avatar_reference_encode(prepared, vae=vae)
+        return encode()
+
+    def prepare_avatar_reference_encode(
+        self,
+        prepared: Sequence[tuple[str | Path | Image.Image, tuple[int, int]]],
+        *,
+        vae: ViduS3VideoCodec | None = None,
+    ) -> Callable[[], tuple[torch.Tensor, ...]]:
+        """Finish rank-local image work before a composite event can enter model collectives."""
+        if not prepared:
+            return tuple
         codec = vae if vae is not None else self.vae
         if codec is None:
             raise RuntimeError("Vidu S3 VAE is not loaded")
-        pixel_batches = [load_avatar_reference(source, size) for source, size in prepared]
-        return tuple(codec.encode(pixels.to(self.device), image=True) for pixels in pixel_batches)
+        pixel_batches = [load_avatar_reference(source, size).to(self.device) for source, size in prepared]
+        return lambda: tuple(codec.encode(pixels, image=True) for pixels in pixel_batches)
 
     def _get_cached_avatar_reference(
         self,

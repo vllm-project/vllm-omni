@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
+from vllm_omni.diffusion.distributed.utils import sync_world_stage_errors
 from vllm_omni.diffusion.interaction.registry import STRUCTURED_HANDLER_REGISTRY
 from vllm_omni.diffusion.interaction.types import (
     InteractionChunkMetadata,
@@ -92,51 +94,39 @@ class InteractionCoordinator:
         event_id: str,
         received_at: float,
         transition_chunks: int | None,
-    ) -> None:
-        """Ensure every modality is supported and every payload validates, then enqueue.
+    ) -> ExitStack:
+        """Enqueue locally and hand rollback callbacks to the worker for its commit vote."""
+        with ExitStack() as rollback:
+            with sync_world_stage_errors("Interaction preparation"):
+                if not parts:
+                    raise ValueError("interaction event requires prompt and/or multi_modal_data")
+                modalities = [modality for modality, _ in parts]
+                repeated = sorted({modality for modality in modalities if modalities.count(modality) > 1})
+                if repeated:
+                    raise ValueError(f"interaction event carries more than one part for modality {repeated[0]!r}")
 
-        Composite events must not partially mutate queues when a later track is
-        unsupported or carries an invalid payload.
-        """
-        if not parts:
-            raise ValueError("interaction event requires prompt and/or multi_modal_data")
-        modalities = [modality for modality, _ in parts]
-        repeated = sorted({modality for modality in modalities if modalities.count(modality) > 1})
-        if repeated:
-            raise ValueError(f"interaction event carries more than one part for modality {repeated[0]!r}")
+                prepared_parts = []
+                for modality, payload in parts:
+                    handler = self.get_handler(modality)
+                    rollback.callback(handler.restore_state, state, handler.snapshot_state(state))
+                    prepared = handler.prepare_payload(
+                        state, event_id=event_id, payload=payload, transition_chunks=transition_chunks
+                    )
+                    prepared_parts.append((handler, payload, prepared))
 
-        # Reconcile rank-local samples so USP/SP shards share one arrival time.
-        received_at = synchronized_monotonic_time(received_at)
-
-        handlers = [(self.get_handler(modality), payload) for modality, payload in parts]
-        prepared_parts = [
-            (
-                handler,
-                payload,
-                handler.prepare_payload(
-                    state,
-                    event_id=event_id,
-                    payload=payload,
-                    transition_chunks=transition_chunks,
-                ),
-            )
-            for handler, payload in handlers
-        ]
-        snapshots = [(handler, handler.snapshot_state(state)) for handler, _, _ in prepared_parts]
-        try:
+            received_at = synchronized_monotonic_time(received_at)
             for handler, payload, prepared in prepared_parts:
-                handler.enqueue_prepared(
-                    state,
-                    event_id=event_id,
-                    received_at=received_at,
-                    payload=payload,
-                    transition_chunks=transition_chunks,
-                    prepared=prepared,
-                )
-        except Exception:
-            for handler, snapshot in reversed(snapshots):
-                handler.restore_state(state, snapshot)
-            raise
+                # A later track may enter a collective even if this one runs locally.
+                with sync_world_stage_errors(f"Interaction {handler.modality} enqueue"):
+                    handler.enqueue_prepared(
+                        state,
+                        event_id=event_id,
+                        received_at=received_at,
+                        payload=payload,
+                        transition_chunks=transition_chunks,
+                        prepared=prepared,
+                    )
+            return rollback.pop_all()
 
     def maybe_prepare_initial_session(
         self,

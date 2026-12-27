@@ -583,6 +583,8 @@ class OmniStreamingVideoOutputHandler:
             if not isinstance(references, list):
                 raise ValueError("reference_image_paths must be a list of local media paths.")
             extra_params["reference_image_paths"] = [self._resolve_local_media_path(path) for path in references]
+        if extra_params.get("reference_image_references") is not None:
+            self._max_reference_interaction_images()
         if (timeline := extra_params.get("reference_timeline")) is not None:
             extra_params["reference_timeline"] = self._validate_reference_timeline(timeline)
 
@@ -599,8 +601,7 @@ class OmniStreamingVideoOutputHandler:
         )
         return [{"start": change.start, "images": list(change.images)} for change in changes]
 
-    @staticmethod
-    def _allows_large_control_message(msg: dict[str, Any]) -> bool:
+    def _allows_large_control_message(self, msg: dict[str, Any]) -> bool:
         if msg.get("type") != "session.interaction":
             return False
         interaction = msg.get("interaction")
@@ -616,14 +617,19 @@ class OmniStreamingVideoOutputHandler:
         if not isinstance(ref, dict):
             return False
         image_refs = ref.get("image_references")
-        return isinstance(image_refs, list) and bool(image_refs)
+        if not isinstance(image_refs, list) or not image_refs:
+            return False
+        try:
+            limit = self._max_reference_interaction_images()
+        except InvalidInputReferenceError:
+            return False
+        return limit is None or len(image_refs) <= limit
 
-    @classmethod
-    def _within_control_message_budget(cls, raw: str, msg: dict[str, Any]) -> bool:
+    def _within_control_message_budget(self, raw: str, msg: dict[str, Any]) -> bool:
         raw_bytes = len(raw.encode("utf-8"))
         if raw_bytes <= _MAX_CONTROL_MESSAGE_SIZE:
             return True
-        if raw_bytes > _MAX_START_MESSAGE_SIZE or not cls._allows_large_control_message(msg):
+        if raw_bytes > _MAX_START_MESSAGE_SIZE or not self._allows_large_control_message(msg):
             return False
         interaction = dict(msg["interaction"])
         event = dict(interaction["event"])
@@ -1461,9 +1467,11 @@ class OmniStreamingVideoOutputHandler:
             for name in raw_names
             if isinstance(name, str) and name
             for handler_cls in (STRUCTURED_HANDLER_REGISTRY.get(name, {}).get("reference"),)
-            if handler_cls is not None and handler_cls.max_images is not None
+            if handler_cls is not None
         ]
-        return min(limits) if limits else None
+        if not limits:
+            raise InvalidInputReferenceError("This model does not support reference interactions.")
+        return min((limit for limit in limits if limit is not None), default=None)
 
     async def _normalize_interaction_multi_modal_data(self, multi_modal_data: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(multi_modal_data)

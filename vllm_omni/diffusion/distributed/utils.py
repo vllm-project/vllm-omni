@@ -48,6 +48,19 @@ def sync_stage_errors(stage: str, cpu_group: dist.ProcessGroup, status_tensor: t
         raise torch.OutOfMemoryError(f"{stage} failed: {detail}")
 
 
+@contextmanager
+def sync_world_stage_errors(stage: str) -> Iterator[None]:
+    """Vote on rank-local work before the next world collective."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        yield
+        return
+
+    from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+    with sync_stage_errors(stage, get_world_group().cpu_group, torch.zeros(1, dtype=torch.int32, device="cpu")):
+        yield
+
+
 def build_local_sp_padding_mask(
     batch_size: int,
     local_seq_len: int,
