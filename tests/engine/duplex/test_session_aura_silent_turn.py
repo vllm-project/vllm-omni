@@ -9,7 +9,7 @@ import pytest
 from vllm.outputs import CompletionOutput
 
 from tests.engine.duplex.test_session_manager import FakeClock
-from tests.engine.duplex.test_session_runner import close_harness, open_harness, types
+from tests.engine.duplex.test_session_runner import Harness, close_harness, open_harness, tts_output, types
 from tests.engine.duplex.test_session_runner_nemotron_voicechat import error_codes, output_item
 from tests.engine.duplex.test_tool_call_ledger import FakeTimerScheduler
 from vllm_omni.engine.duplex import commands
@@ -91,6 +91,30 @@ async def test_box_plus_tool_completes_the_response_and_admits_the_followup() ->
         await close_harness(h)
 
 
+async def _emit_tool_batch(h: Harness, plugin: AuraDuplexPlugin) -> tuple[str, str]:
+    fence = helpers.append_fence(h.session, None)
+    request_id = DuplexSessionManager.stage_request_id(fence, stage_id=1, resumable=False)
+    plugin.data_plane.begin_request(request_id)
+    h.session.bind_request(request_id)
+    text = (
+        "<|respond|>"
+        "<tool_call>\n<function=get_current_datetime>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=get_current_location>\n</function>\n</tool_call>"
+    )
+    output = OmniRequestOutput(
+        request_id=request_id,
+        finished=True,
+        stage_id=1,
+        outputs=[CompletionOutput(index=0, text=text, token_ids=[], cumulative_logprob=None, logprobs=None)],
+    )
+    for event in plugin.data_plane.project({"data_plane_outputs": [output]}):
+        await h.runner.model._send_one_model_output_event(event)
+    events = await h.settle()
+    ids = [event.call_id for event in events if event.type == "response.function_call_arguments.done"]
+    assert len(ids) == 2 and ids[0] != ids[1]
+    return ids[0], ids[1]
+
+
 @pytest.mark.asyncio
 async def test_early_response_create_keeps_the_rest_of_the_tool_batch() -> None:
     """A result for call A must not drop call B that has not arrived yet."""
@@ -98,38 +122,18 @@ async def test_early_response_create_keeps_the_rest_of_the_tool_batch() -> None:
     h = await open_harness(plugin=plugin, model="aura", modalities=("text", "audio"), stage_count=4)
     drop_session_history(h.session.session_id)
     try:
-        fence = helpers.append_fence(h.session, None)
-        request_id = DuplexSessionManager.stage_request_id(fence, stage_id=1, resumable=False)
-        plugin.data_plane.begin_request(request_id)
-        h.session.bind_request(request_id)
-        text = (
-            "<|respond|>"
-            "<tool_call>\n<function=get_current_datetime>\n</function>\n</tool_call>\n"
-            "<tool_call>\n<function=get_current_location>\n</function>\n</tool_call>"
-        )
-        output = OmniRequestOutput(
-            request_id=request_id,
-            finished=True,
-            stage_id=1,
-            outputs=[CompletionOutput(index=0, text=text, token_ids=[], cumulative_logprob=None, logprobs=None)],
-        )
-        for event in plugin.data_plane.project({"data_plane_outputs": [output]}):
-            await h.runner.model._send_one_model_output_event(event)
-        events = await h.settle()
-        done = [event for event in events if event.type == "response.function_call_arguments.done"]
-        assert len(done) == 2
-        assert len({event.call_id for event in done}) == 2
-        assert h.session.runtime_config["aura_tool_batch"] == [event.call_id for event in done]
+        first, second = await _emit_tool_batch(h, plugin)
+        assert h.session.runtime_config["aura_tool_batch"] == [first, second]
 
         before = len(h.port.submissions)
-        assert error_codes(await h.run(commands.CreateItem(item=output_item(done[0].call_id, "10:00")))) == []
+        assert error_codes(await h.run(commands.CreateItem(item=output_item(first, "10:00")))) == []
         early = await h.run(commands.CreateResponse())
         assert error_codes(early) == ["response_create_without_input"]
         assert len(h.port.submissions) == before
-        assert h.session.runtime_config["aura_tool_batch"] == [event.call_id for event in done]
-        assert [entry["call_id"] for entry in h.session.runtime_config["aura_tool_pending"]] == [done[0].call_id]
+        assert h.session.runtime_config["aura_tool_batch"] == [first, second]
+        assert [entry["call_id"] for entry in h.session.runtime_config["aura_tool_pending"]] == [first]
 
-        assert error_codes(await h.run(commands.CreateItem(item=output_item(done[1].call_id, "台北")))) == []
+        assert error_codes(await h.run(commands.CreateItem(item=output_item(second, "台北")))) == []
         follow = await h.run(commands.CreateResponse())
         assert error_codes(follow) == []
         assert len(h.port.submissions) == before + 1
@@ -172,48 +176,26 @@ async def test_abandoned_tool_call_allows_one_followup_in_call_order(
     h.runner.tool_calls.set_scheduler(scheduler)
     drop_session_history(h.session.session_id)
     try:
-        fence = helpers.append_fence(h.session, None)
-        request_id = DuplexSessionManager.stage_request_id(fence, stage_id=1, resumable=False)
-        plugin.data_plane.begin_request(request_id)
-        h.session.bind_request(request_id)
-        text = (
-            "<|respond|>"
-            "<tool_call>\n<function=get_current_datetime>\n</function>\n</tool_call>\n"
-            "<tool_call>\n<function=get_current_location>\n</function>\n</tool_call>"
-        )
-        output = OmniRequestOutput(
-            request_id=request_id,
-            finished=True,
-            stage_id=1,
-            outputs=[CompletionOutput(index=0, text=text, token_ids=[], cumulative_logprob=None, logprobs=None)],
-        )
-        for event in plugin.data_plane.project({"data_plane_outputs": [output]}):
-            await h.runner.model._send_one_model_output_event(event)
-        events = await h.settle()
-        done = [event for event in events if event.type == "response.function_call_arguments.done"]
-        assert len(done) == 2
+        call_ids = await _emit_tool_batch(h, plugin)
         outputs = ["10:00", "台北"]
-        accepted = done[answered_index]
-        abandoned = done[1 - answered_index]
+        accepted = call_ids[answered_index]
+        abandoned = call_ids[1 - answered_index]
 
         before = len(h.port.submissions)
-        assert (
-            error_codes(await h.run(commands.CreateItem(item=output_item(accepted.call_id, outputs[answered_index]))))
-            == []
-        )
+        assert error_codes(await h.run(commands.CreateItem(item=output_item(accepted, outputs[answered_index])))) == []
         if cancel_reason is None:
             clock.advance(5.0)
             scheduler.fire_all()
             events = await h.settle()
             assert error_codes(events) == ["tool_result_timeout"]
         else:
-            cancel = commands.CancelFunctionCall(call_id=abandoned.call_id, reason=cancel_reason)
+            cancel = commands.CancelFunctionCall(call_id=abandoned, reason=cancel_reason)
             events = await h.run(cancel)
             assert error_codes(events) == []
         settled = [event.to_realtime()["event"] for event in events if event.type == "duplex.function_call.settled"]
-        assert [(item["call_id"], item["reason"]) for item in settled] == [(abandoned.call_id, expected_reason.value)]
+        assert [(item["call_id"], item["reason"]) for item in settled] == [(abandoned, expected_reason.value)]
         assert len(h.port.submissions) == before
-        late = await h.run(commands.CreateItem(item=output_item(abandoned.call_id, "late")))
+        late = await h.run(commands.CreateItem(item=output_item(abandoned, "late")))
         assert error_codes(late) == ["invalid_function_call_output"]
 
         follow = await h.run(commands.CreateResponse())
@@ -226,6 +208,41 @@ async def test_abandoned_tool_call_allows_one_followup_in_call_order(
         assert [message["content"] for message in history.messages if message["role"] == "tool_response"] == expected
         rendered = history.render_prefix()
         assert rendered.index(expected[0]) < rendered.index(expected[1])
+    finally:
+        drop_session_history(h.session.session_id)
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_all_abandoned_tool_calls_allow_one_followup_in_call_order() -> None:
+    """A batch with no successful output still supplies one notice per call, exactly once."""
+    plugin = AuraDuplexPlugin(lambda audio, sample_rate, fmt, speed: "ZmFrZQ==")
+    h = await open_harness(plugin=plugin, model="aura", modalities=("text", "audio"), stage_count=4)
+    drop_session_history(h.session.session_id)
+    try:
+        first, second = await _emit_tool_batch(h, plugin)
+        before = len(h.port.submissions)
+        for call_id, reason in [(second, "cancelled"), (first, "failed")]:
+            events = await h.run(commands.CancelFunctionCall(call_id=call_id, reason=reason))
+            assert error_codes(events) == []
+            assert len(h.port.submissions) == before
+
+        assert error_codes(await h.run(commands.CreateResponse())) == []
+        assert len(h.port.submissions) == before + 1
+        history = get_or_create_session_history(h.session.session_id)
+        expected = [
+            abandoned_tool_call_notice(ToolCallAbandonReason.CLIENT_FAILED),
+            abandoned_tool_call_notice(ToolCallAbandonReason.CLIENT_CANCELLED),
+        ]
+        assert [message["content"] for message in history.messages if message["role"] == "tool_response"] == expected
+
+        request_id = h.port.submissions[-1].context.request_id
+        finished = await h.deliver_and_settle(tts_output(request_id, samples=0, text="", finished=True), stage_id=3)
+        assert "response.done" in types(finished)
+        prefix = history.render_prefix()
+        assert error_codes(await h.run(commands.CreateResponse())) == ["response_create_without_input"]
+        assert len(h.port.submissions) == before + 1
+        assert history.render_prefix() == prefix
     finally:
         drop_session_history(h.session.session_id)
         await close_harness(h)
