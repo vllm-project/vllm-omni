@@ -19,6 +19,8 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.agentic import dataset  # noqa: E402
 from benchmarks.agentic.bench import (  # noqa: E402
     breakdowns,
+    dimension_preview,
+    format_report,
     image_digest,
     main,
     parse_budget,
@@ -540,7 +542,7 @@ def test_check_dataset_reports_without_touching_an_endpoint(tmp_path, capsys):
     out = capsys.readouterr()
     assert "2 trajectories, 2 steps" in out.err and "no scorer for category 'nope'" in out.err
     assert "tier" in out.out  # the team's own field, named back to them
-    assert "ready: 2 requests" in out.out
+    assert "ready: 2 trajectories, 2 steps" in out.out
 
 
 def test_every_ratio_gets_a_size_its_own_aspect_check_accepts():
@@ -668,3 +670,80 @@ def test_a_server_error_fails_its_trajectory_rather_than_removing_it():
     assert at["tasks"] == 2, "the failed trajectory still counts"
     assert at["partial_tasks"] == 0, "a scored failure is not an unscorable step"
     assert at["task_success_rate"] == 0.5
+
+
+def test_the_report_shows_failure_rates_under_what_failed():
+    """The heading said "what failed" over a column of pass rates.
+
+    The best-behaved check therefore read as the worst: a check rejecting one
+    image in 169 printed 99% under a heading promising failures, which is how
+    it came to be reported as the leading cause.
+    """
+
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 1
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 2, None
+
+    results = [
+        {
+            "id": f"i{i}",
+            "subtype": "coloring_page",
+            "ok": True,
+            "passed": i == 0,
+            "latency_s": 1.0,
+            "digest": f"d{i}",
+            "checks_passed": i == 0,
+            "score": {"checks": {"ink_amount": True, "enough_regions": i == 0}},
+            "meta": {},
+        }
+        for i in range(2)
+    ]
+
+    report = format_report(summarize(results, 10.0, Args), Path("/tmp/x"))
+
+    # ink_amount never rejected anything, so it is absent, not printed at 100%.
+    assert "ink_amount" not in report
+    # enough_regions rejected half the images, and says so as a failure rate.
+    assert "enough_regions" in report
+    assert "50%" in report
+
+
+def test_check_dataset_predicts_dimensions_by_the_rules_the_report_uses(tmp_path):
+    """It used to list every string field, which is not the question asked.
+
+    Of four fields listed for one real export, one became a dimension. A field
+    is judged here under the rules the report applies, so what the check
+    promises is what arrives — and a field that will not appear says why.
+    """
+    rows = [
+        {
+            "id": f"{task}-{i}",
+            "category": "coloring_page",
+            "prompt": "x",
+            "task": task,
+            "step": i,
+            "task_steps": 2,
+            "tier": tier,  # 2 values over 3 trajectories: a dimension
+            "kind": "book",  # one value: nothing to compare
+            "note": f"{task}-{i}",  # all different: identifies rather than groups
+        }
+        for task, tier in (("a", "eco"), ("b", "eco"), ("c", "auto"))
+        for i in (1, 2)
+    ]
+    runs = dataset.load(str(write_jsonl(tmp_path, rows)), n=99).trajectories
+
+    verdict = dimension_preview(runs)
+
+    assert verdict["tier"].startswith("yes")
+    assert verdict["kind"].startswith("no: one value")
+    assert verdict["note"].startswith("no:")
+    assert verdict["task"].startswith("no: names the trajectory")
+
+    # And the promise holds: the report splits by exactly what was promised.
+    scored = [
+        {"id": s.id, "ok": True, "passed": True, "meta": s.meta}
+        for t in runs
+        for s in t.steps
+    ]
+    assert set(tasks(scored)["success_by"]) == {"tier"}

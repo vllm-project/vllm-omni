@@ -293,6 +293,46 @@ def parse_budget(text: str | None) -> float | None:
     return seconds
 
 
+def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, str]:
+    """Which of a team's own fields will become report dimensions, and why not.
+
+    ``--check-dataset`` used to list every string field in ``meta``, which is
+    not the question anyone was asking: of four fields listed for one real
+    export, one became a dimension. A field is reported here under the same
+    rules the report applies, so what it promises is what arrives.
+    """
+    steps = [s for t in runs for s in t.steps]
+    verdict: dict[str, str] = {}
+    keys = {k for s in steps for k, v in s.meta.items() if isinstance(v, str)}
+    for key in sorted(keys):
+        if key == "task":
+            verdict[key] = "no: names the trajectory rather than grouping it"
+            continue
+        per_image = {s.meta[key] for s in steps if isinstance(s.meta.get(key), str)}
+        uniform = {
+            t.task: next(iter(vals))
+            for t in runs
+            if len(vals := {s.meta.get(key) for s in t.steps}) == 1 and isinstance(next(iter(vals)), str)
+        }
+        per_task = set(uniform.values())
+        images_ok = 2 <= len(per_image) <= min(max_values, len(steps) - 1)
+        tasks_ok = 2 <= len(per_task) <= min(max_values, max(len(uniform) - 1, 0))
+        if images_ok and tasks_ok:
+            verdict[key] = f"yes: {len(per_task)} values across {len(uniform)} trajectories"
+        elif len(per_image) < 2:
+            verdict[key] = "no: one value only, nothing to compare"
+        elif len(per_image) > max_values:
+            verdict[key] = f"no: {len(per_image)} values, too many to read"
+        elif not tasks_ok and images_ok:
+            verdict[key] = (
+                f"images only: {len(per_task)} values across {len(uniform)} whole trajectories, "
+                "so delivery cannot be split by it"
+            )
+        else:
+            verdict[key] = f"no: {len(per_image)} values over {len(steps)} steps identifies them rather than grouping"
+    return verdict
+
+
 def format_report(summary: dict[str, Any], out: Path) -> str:
     """The report, in the terminal.
 
@@ -324,9 +364,9 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         # cannot say which kind of task the model is fit for.
         for key, values in (at.get("success_by") or {}).items():
             w("")
-            w(f"  delivered by {key}")
+            w(f"  trajectories delivered by {key}")
             for value, cell in sorted(values.items(), key=lambda kv: -kv[1]["rate"]):
-                w(f"      {value[:20]:<20} {cell['rate']:>5.0%}   {cell['trajectories']} trajectories")
+                w(f"      {value[:20]:<20} {cell['rate']:>5.0%}   of {cell['trajectories']}")
         w("")
     verdict = "images" if at else "IMAGES"
     w(f"  {verdict:<13} {summary['pass_rate']:>6.1%} accepted")
@@ -342,19 +382,27 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         w(f"  coverage      {cov['scored']}/{cov['available']} of the dataset ({cov['fraction']:.0%})")
 
     for sub, s in summary["subtypes"].items():
-        weak = [(k, v) for k, v in sorted(s["check_rates"].items(), key=lambda kv: kv[1]) if v < 1]
-        if weak:
+        # Failure rates, not pass rates. The heading said "what failed" over a
+        # column of pass rates, so the best-behaved check read as the worst:
+        # ink_amount at 99% looked like the leading cause of failure when it
+        # had rejected one image out of 169.
+        failed = sorted(((k, 1 - v) for k, v in s["check_rates"].items() if v < 1), key=lambda kv: -kv[1])
+        if failed:
             w("")
-            w(f"  what failed   ({sub})")
-            for name, rate in weak[:4]:
+            w(f"  what failed   ({sub})  share of images each check rejected")
+            for name, rate in failed[:4]:
                 w(f"      {name:<18} {rate:>5.0%}")
         for dim, vals in list(s.get("pass_rate_by", {}).items())[:2]:
             if dim == "task":
                 continue
             w("")
-            w(f"  by {dim}")
+            # Named apart from the delivery split above, which carries the same
+            # dimension over a different unit -- trajectories there, images
+            # here. Two sections both headed "by tier" invited reading one as
+            # the other.
+            w(f"  images by {dim}")
             for val, rate in sorted(vals.items(), key=lambda kv: kv[1]):
-                w(f"      {val:<18} {rate:>5.0%}")
+                w(f"      {val:<18} {rate:>5.0%} accepted")
 
     if at and at["first_failing_step"]:
         w("")
@@ -579,10 +627,15 @@ def main(argv: list[str] | None = None) -> int:
         # requests resolved to, and which dimensions their own fields will
         # produce in the report.
         shapes = Counter(f"{i.width}x{i.height}" for i in steps)
-        dims = sorted({k for i in steps for k, v in i.meta.items() if isinstance(v, str)})
         print(f"[agentic] shapes: {dict(shapes.most_common(6))}")
-        print(f"[agentic] your fields that can become report dimensions: {dims or 'none'}")
-        print(f"[agentic] ready: {len(steps)} requests would run")
+        verdict = dimension_preview(ds_trajectories)
+        if verdict:
+            print("[agentic] your own fields, and whether the report can split by them:")
+            for key, why in verdict.items():
+                print(f"             {key:<20} {why}")
+        else:
+            print("[agentic] your own fields: none beyond the reserved keys")
+        print(f"[agentic] ready: {len(ds_trajectories)} trajectories, {len(steps)} steps would run")
         return 0
     out = ensure_dir(
         Path(args.output_dir) / f"{args.model.replace('/', '_')}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
