@@ -389,10 +389,11 @@ def test_mot_rms_norm_int32_row_idx_avoids_int32_offset_wrap(head_norm: bool):
         num_heads, head_dim = 1, 128
         stride = head_dim
 
-    row = 2**31 // stride + 1  # smallest row whose element offset overflows int32
+    row = (2**31 + stride - 1) // stride  # first row whose element offset reaches 2**31 and wraps in int32
     num_tokens = row + 2
 
-    needed = 3 * num_tokens * stride * torch.tensor([], dtype=dtype).element_size()
+    # input + output footprints plus 1 GiB headroom for workspace/allocator effects
+    needed = 2 * num_tokens * stride * torch.tensor([], dtype=dtype).element_size() + 2**30
     free, _ = torch.cuda.mem_get_info()
     if free < needed:
         pytest.skip(f"needs ~{needed / 2**30:.1f} GiB free device memory, only {free / 2**30:.1f} GiB available")
@@ -418,5 +419,7 @@ def test_mot_rms_norm_int32_row_idx_avoids_int32_offset_wrap(head_norm: bool):
     # non-overflowing text rows: matches reference for both the buggy and fixed
     # kernel, but keeps the test meaningful when only these rows are touched.
     torch.testing.assert_close(out[1].float(), reference(1, W_text).float(), atol=2e-2, rtol=2e-2)
-    # the overflowing int32 row: wrong (NaN / garbage) when the offset wraps.
+    # the overflowing int32 row: the pre-fix kernel computed a negative/wrapped
+    # element offset, i.e. read and wrote an illegal, out-of-bounds device
+    # address, so this row's result was invalid without the int64 widening.
     torch.testing.assert_close(out[row].float(), reference(row, W_vae).float(), atol=2e-2, rtol=2e-2)
