@@ -1215,6 +1215,83 @@ def test_compiled_block_graphs_keep_their_static_timestep_buffers_as_shapes_chan
     assert all(any(buffer is projection for projection in projections) for buffer in retained)
 
 
+class _BlockWrapper(torch.nn.Module):
+    """Stands in for a block in ``model.blocks`` and holds the real block as a direct child."""
+
+    def __init__(self, block: torch.nn.Module, adapter: torch.nn.Module | None = None) -> None:
+        super().__init__()
+        self.block = block
+        if adapter is not None:
+            self.adapter = adapter
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(super().__getattr__("block"), name)
+
+    def forward(self, *args, **kwargs):
+        hidden_states, cross_cache = self.block(*args, **kwargs)
+        if "adapter" in self._modules:
+            hidden_states = hidden_states + self.adapter(hidden_states)
+        return hidden_states, cross_cache
+
+
+@pytest.mark.cpu
+def test_wrapped_compiled_block_uses_static_timestep_buffers_until_compilation_is_rolled_back() -> None:
+    """A compiled block behind a wrapper still reads staged projections; rolling the compile back stops that."""
+    from vllm_omni.diffusion.compile import (
+        capture_regional_forward_state,
+        regionally_compile,
+        restore_regional_forward_state,
+    )
+
+    module = attention_tests._load_module()
+    model = _tiny_model(module, num_layers=1).eval()
+    model.sp_prepare.register_forward_hook(_expand_timestep_projection_per_token)
+    block = model.blocks[0]
+    requests = [_per_token_request(height, width, 1.0) for height, width in ((4, 4), (4, 8), (8, 8))]
+    references = [_run_per_token_request(module, model, request) for request in requests]
+
+    state = capture_regional_forward_state(model)
+    regionally_compile(model, backend="eager")
+    model.blocks[0] = _BlockWrapper(block)
+    block_inputs = attention_tests._record_inputs(block)
+    with torch.compiler.set_stance("force_eager"):
+        for request, reference in zip(requests[:2], references[:2], strict=True):
+            torch.testing.assert_close(_run_per_token_request(module, model, request), reference, rtol=0, atol=0)
+    assert all(hasattr(args[2], "_dynamo_static_input_type") for args in block_inputs)
+    assert len(model._timestep_projection_buffers) == 2
+
+    restore_regional_forward_state(state)
+    del block_inputs[:]
+    for request, reference in zip(requests, references, strict=True):
+        torch.testing.assert_close(_run_per_token_request(module, model, request), reference, rtol=0, atol=0)
+    assert not any(hasattr(args[2], "_dynamo_static_input_type") for args in block_inputs)
+    assert len(model._timestep_projection_buffers) == 2
+
+
+@pytest.mark.cpu
+def test_compiled_projection_beside_an_eager_block_retains_no_static_timestep_buffer() -> None:
+    """Only a compiled block takes the timestep projection as a graph input; a compiled adapter does not."""
+    module = attention_tests._load_module()
+    model = _tiny_model(module, num_layers=1).eval()
+    model.sp_prepare.register_forward_hook(_expand_timestep_projection_per_token)
+    block = model.blocks[0]
+    adapter = torch.nn.Linear(model.dim, model.dim)
+    adapter.forward = torch.compile(adapter.forward, backend="eager")
+    model.blocks[0] = _BlockWrapper(block, adapter)
+    block_inputs = attention_tests._record_inputs(block)
+
+    with torch.compiler.set_stance("force_eager"):
+        for height, width in ((4, 4), (4, 8)):
+            _run_per_token_request(module, model, _per_token_request(height, width, 1.0))
+
+    assert [args[2].shape[1] for args in block_inputs] == [4, 8]
+    assert not any(hasattr(args[2], "_dynamo_static_input_type") for args in block_inputs)
+    assert model._timestep_projection_buffers == {}
+
+
 @pytest.mark.cpu
 @torch.no_grad()
 def test_block_condition_cache_reuses_pre_sp_projections_without_changing_output():

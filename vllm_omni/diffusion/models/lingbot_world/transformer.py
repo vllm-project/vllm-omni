@@ -1084,6 +1084,17 @@ class CameraModulationCache:
         self.prepared: tuple[tuple, tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 
 
+def _regional_forward_installed(module: nn.Module) -> bool:
+    """Whether ``regionally_compile`` currently has a compiled callable installed on ``module``.
+
+    Relies on the private ``_torchdynamo_orig_callable`` marker set by ``torch.compile``; if it is absent
+    this reports False and the model safely falls back to the eager path.
+    """
+    attributes = vars(module)
+    forward = attributes.get("_omni_original_forward", attributes.get("forward"))
+    return hasattr(forward, "_torchdynamo_orig_callable")
+
+
 class CausalLingBotWorldTransformer3DModel(nn.Module):
     """Checkpoint-compatible causal LingBot World video transformer."""
 
@@ -1253,16 +1264,22 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
     def _block_graphs_installed(self) -> bool:
         """Whether the regional compiler owns a block forward.
 
-        Those compiled forwards are the only graphs that take the timestep projection as an input. The
-        compiler stores its callable as the block's own ``forward``, or as ``_omni_original_forward`` when a
-        hook dispatcher occupies ``forward``. A wrapper that hides the compiled callable is treated as eager:
-        the blocks then read the fresh projection, which is always correct.
+        Those compiled forwards are the only graphs that take the timestep projection as an input. This reads
+        the live module state on every call, so a rollback of the regional compiler returns to eager at once.
+
+        An entry of ``self.blocks`` that is not itself a block is a wrapper around one; its compiled block is
+        then a direct child. Only block-typed children count, so a separately compiled projection inside a
+        wrapper does not, and the search goes no deeper. A compiled block hidden further down is treated as
+        eager: the blocks then read the fresh projection, which is always correct.
         """
-        for block in self.blocks:
-            attributes = vars(block)
-            forward = attributes.get("_omni_original_forward", attributes.get("forward"))
-            if hasattr(forward, "_torchdynamo_orig_callable"):
+        for entry in self.blocks:
+            if _regional_forward_installed(entry):
                 return True
+            if isinstance(entry, LingBotAttentionBlock):
+                continue
+            for child in entry.children():
+                if isinstance(child, LingBotAttentionBlock) and _regional_forward_installed(child):
+                    return True
         return False
 
     def _stage_timestep_projection(self, projection: torch.Tensor) -> torch.Tensor:
