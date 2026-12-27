@@ -417,6 +417,8 @@ def extract_turbo_decoder_state_dict(checkpoint: Mapping[str, Any]) -> dict[str,
 class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
     """Load and run MAGI-2's default distilled video decoder."""
 
+    _align_module_offload_tensors = True
+
     def __init__(
         self,
         config_path: str | Path,

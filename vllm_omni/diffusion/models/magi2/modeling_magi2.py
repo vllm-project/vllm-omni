@@ -706,6 +706,7 @@ class Magi2PreviewTransformer(nn.Module):
     # ``block`` is the registered child module containing the repeated
     # layers, exposed as the streamable blocks container for layerwise offload.
     _layerwise_offload_blocks_attrs = ["block"]
+    _align_module_offload_tensors = True
     _hsdp_shard_conditions = [_is_magi2_transformer_layer]
     _hsdp_preserve_parameter_dtypes = True
     _EP_SHARDED_SUFFIXES = (

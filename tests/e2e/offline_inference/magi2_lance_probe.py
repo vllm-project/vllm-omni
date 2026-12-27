@@ -25,12 +25,15 @@ class WeightParityProbe:
     weight_memory_report: Callable[[], WeightMemoryReport | None]
     _decoder_inputs: dict[str, list[tuple[list[int], str, str]]]
     _decoder_hooks: list[torch.utils.hooks.RemovableHandle]
+    _audio_latent: torch.Tensor
 
     def _capture_latent(self, name, module, args):
         from tests.diffusion.weight_management.baseline.snapshot import _hash
 
         latent = args[0].detach()
         self._decoder_inputs.setdefault(name, []).append((list(latent.shape), str(latent.dtype), _hash(latent, _CHUNK)))
+        if name == "audio":
+            self._audio_latent = latent
 
     def observe_decoders(self, directory: str, backend: str, request: int, *, finish: bool = False) -> bool:
         pipeline = self.model_runner.pipeline
@@ -49,6 +52,8 @@ class WeightParityProbe:
         if hasattr(pipeline, "audio_decoder"):
             targets = {"video": pipeline.video_decoder.module.decoder}
             if self.rank == 0:
+                if request:
+                    assert all(p.numel() == 0 for p in pipeline.audio_decoder.parameters())
                 targets["audio"] = pipeline.audio_decoder.module.decoder
         else:
             targets = {"wan": pipeline.vae.model.conv2}
@@ -56,6 +61,15 @@ class WeightParityProbe:
             module.register_forward_pre_hook(partial(self._capture_latent, name)) for name, module in targets.items()
         ]
         return True
+
+    def fail_audio_decode(self) -> bool:
+        if self.rank != 0:
+            return True
+        handle = self.model_runner.weight_runtime
+        assert handle is not None and handle.runtime is not None and handle.model is not None
+        with handle.runtime.grad_mode():
+            handle.model.audio_decoder(self._audio_latent.transpose(1, 2))
+        raise AssertionError("Stable Audio accepted an invalid channel count")
 
     @torch.inference_mode()
     def record_weight_state(self, directory: str, backend: str, phase: str, snapshot: bool) -> bool:

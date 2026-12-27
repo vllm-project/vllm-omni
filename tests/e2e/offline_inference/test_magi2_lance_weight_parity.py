@@ -65,7 +65,22 @@ def _check_weights(directory, family, ranks):
         print(f"{family} rank={rank} identical_tensors={len(legacy['tensors'])}")
 
 
-def _generate(model, backend, prompt, sampling, directory, **kwargs):
+def _check_video_tiles(directory, request, ranks, latents, reference):
+    assert latents["audio"] == reference["audio"]
+    chunks = reference["video"]
+    assert len({chunk[-1] for chunk in chunks}) == len(chunks)
+    assignments = []
+    for rank in range(ranks):
+        local = (
+            latents if rank == 0 else json.loads((directory / f"unified-{request}-rank{rank}.latents.json").read_text())
+        )
+        assignments.append([chunks.index(chunk) for chunk in local["video"]])
+    print(f"request={request} video_tiles_by_rank={assignments}")
+    assert all(assignments)
+    assert sorted(index for group in assignments for index in group) == list(range(len(chunks)))
+
+
+def _generate(model, backend, prompt, sampling, directory, *, repeats=1, snapshot=True, **kwargs):
     start = time.perf_counter()
     with OmniRunner(
         model,
@@ -83,16 +98,27 @@ def _generate(model, backend, prompt, sampling, directory, **kwargs):
             (result,) = runner.omni.engine.collective_rpc(method, **options)
             assert result == [True], result
 
-        rpc("record_weight_state", args=(str(directory), backend, "loaded", True), timeout=1200)
-        args = (str(directory), backend, 0)
-        rpc("observe_decoders", args=args, timeout=60)
-        (output,) = runner.generate([prompt], [OmniDiffusionSamplingParams(seed=42, **sampling)])
-        rpc("observe_decoders", args=args, kwargs={"finish": True}, timeout=60)
-        latents = json.loads((directory / f"{backend}-0.latents.json").read_text())
-        assert set(latents) == ({"wan"} if kwargs["model_class_name"] == "LancePipeline" else {"audio", "video"})
-        if backend == "unified":
-            assert latents == json.loads((directory / "legacy-0.latents.json").read_text())
+        rpc("record_weight_state", args=(str(directory), backend, "loaded", snapshot), timeout=1200)
+        outputs = []
+        for index in range(repeats):
+            args = (str(directory), backend, index)
+            rpc("observe_decoders", args=args, timeout=60)
+            (output,) = runner.generate([prompt], [OmniDiffusionSamplingParams(seed=42, **sampling)])
+            rpc("observe_decoders", args=args, kwargs={"finish": True}, timeout=60)
+            latents = json.loads((directory / f"{backend}-{index}.latents.json").read_text())
+            assert set(latents) == ({"wan"} if kwargs["model_class_name"] == "LancePipeline" else {"audio", "video"})
+            if backend == "unified":
+                reference = json.loads((directory / "legacy-0.latents.json").read_text())
+                if kwargs.get("vae_patch_parallel_size", 1) > 1:
+                    _check_video_tiles(directory, index, kwargs["num_gpus"], latents, reference)
+                else:
+                    assert latents == reference
+            if index + 1 < repeats:
+                (failure,) = runner.omni.engine.collective_rpc("fail_audio_decode", timeout=120)
+                assert failure["supported"] is False and "to have 64 channels" in failure["error"], failure
+            outputs.append(output)
         rpc("record_weight_state", args=(str(directory), backend, "generated", False), timeout=60)
+        policy = kwargs.get("diffusion_offload_policy")
         for rank in range(kwargs["num_gpus"]):
             memory = json.loads((directory / f"{backend}-{rank}.generated.json").read_text())
             print(f"{backend} rank={rank} {memory}")
@@ -101,9 +127,13 @@ def _generate(model, backend, prompt, sampling, directory, **kwargs):
                 continue
             report = memory["weights"]
             slots = report["device_slot_bytes"]
-            assert sum(report["host_bytes"].values()) == 0
-            assert slots["ring_rank_local"] == slots["ring_allgather"] == 0
-        return (output,)
+            layer = bool(policy and policy["components"]["dit"]["mode"] == "layer")
+            offloaded = bool(policy and (layer or len(memory["components"]) > 1))
+            assert (sum(report["host_bytes"].values()) > 0) == offloaded
+            allgather = layer and policy is not None and policy["components"]["dit"]["weight_transfer"] == "allgather"
+            assert (slots["ring_rank_local"] > 0) == (layer and not allgather)
+            assert (slots["ring_allgather"] > 0) == allgather
+        return outputs
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
@@ -183,7 +213,8 @@ def test_magi2_w13():
 
 @hardware_test(res={"cuda": ["H200", "B200"]}, num_cards=4)
 @pytest.mark.skipif(not MAGI2, reason="Set VLLM_OMNI_MAGI2_MODEL to the released MAGI-2 Preview directory")
-def test_magi2_weight_parity(tmp_path):
+@pytest.mark.parametrize("mode", ["resident", "module", "layer", "allgather", "vae_parallel"])
+def test_magi2_weight_parity(mode, tmp_path):
     prompt = {"prompt": "The rabbit hops forward.", "multi_modal_data": {"image": Image.open(IMAGE).convert("RGB")}}
     sampling = dict(
         height=256, width=448, num_frames=125, fps=12.5, num_inference_steps=1, extra_args={"resolution": "272p"}
@@ -191,17 +222,38 @@ def test_magi2_weight_parity(tmp_path):
     options = dict(
         model_class_name="Magi2Pipeline",
         num_gpus=4,
-        ulysses_degree=4,
-        tensor_parallel_size=1,
-        text_encoder_tp_size=4,
+        ulysses_degree=2 if mode == "allgather" else 4,
+        tensor_parallel_size=2 if mode == "allgather" else 1,
+        text_encoder_tp_size={"resident": 4, "allgather": 2}.get(mode, 1),
         additional_config={"magi2_deterministic": True},
+        snapshot=mode == "resident",
     )
-    (reference,) = _generate(MAGI2, "legacy", prompt, sampling, tmp_path, **options)
+    legacy: dict[str, bool] = {}
+    unified: dict[str, object] = {}
+    if mode in ("layer", "allgather"):
+        legacy.update(enable_distributed_layerwise_offload=True, dlo_use_allgather=False)
+    if mode == "vae_parallel":
+        unified["vae_patch_parallel_size"] = 4
+    if mode != "resident":
+        unified["diffusion_offload_policy"] = {
+            "components": {
+                "dit": {
+                    "mode": "module" if mode in ("module", "vae_parallel") else "layer",
+                    "weight_transfer": "allgather" if mode == "allgather" else "rank-local",
+                },
+                "text_encoder": {"mode": "module"},
+                "vae": {"mode": "module"},
+            }
+        }
+    (reference,) = _generate(MAGI2, "legacy", prompt, sampling, tmp_path, **options, **legacy)
     assert np.asarray(reference.images[0]).shape == (125, 256, 448, 3)
     audio = np.asarray(reference.multimodal_output["audio"])
     assert audio.ndim == 2 and audio.shape[1] == 2 and audio.size and np.isfinite(audio).all()
-    (output,) = _generate(MAGI2, "unified", prompt, sampling, tmp_path, **options)
-    assert output.multimodal_output["audio_sample_rate"] == 44100
-    np.testing.assert_array_equal(output.images[0], reference.images[0])
-    np.testing.assert_array_equal(output.multimodal_output["audio"], audio)
-    _check_weights(tmp_path, "magi2", 4)
+    for output in _generate(
+        MAGI2, "unified", prompt, sampling, tmp_path, repeats=1 if mode == "resident" else 2, **options, **unified
+    ):
+        assert output.multimodal_output["audio_sample_rate"] == 44100
+        np.testing.assert_array_equal(output.images[0], reference.images[0])
+        np.testing.assert_array_equal(output.multimodal_output["audio"], audio)
+    if mode == "resident":
+        _check_weights(tmp_path, "magi2", 4)
