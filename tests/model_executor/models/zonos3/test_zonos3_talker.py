@@ -11,7 +11,7 @@ from vllm import SamplingParams
 
 from vllm_omni.model_executor.models.zonos3.sampling import CONTINUE_TOKEN, NUM_CODEBOOKS, PAD, RequestAudio
 from vllm_omni.model_executor.models.zonos3.zonos3_talker import Zonos3Sampler, _check_supported_config
-from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
+from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

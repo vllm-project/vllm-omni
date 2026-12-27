@@ -42,8 +42,11 @@ parameters, so another model can reuse the same path with its own settings.
 
 The async-prefix benchmark profile uses MRv2 and enables async chunk and
 Thinker prefix caching only.
-CUDA uses two inference devices: Thinker TP1 on device 0, Talker and Code2Wav
-share device 1. CUDA Seed-TTS evaluators reuse device 1 after measurement.
+
+The CUDA nightly job inherits the production layout from `qwen3_omni_moe.yaml`.
+The Thinker (TP1) and Code2Wav share GPU 0 through MPS, and the Talker runs
+on GPU 1. The CUDA Seed-TTS evaluators reuse GPU 1 after measurement.
+
 NPU inherits the production topology and memory limits: Thinker TP2 on devices
 0 and 1, Talker and Code2Wav share device 2, and device 3 runs the evaluators.
 These IDs identify software Devices. Each A3 physical NPU contains two Devices
@@ -136,7 +139,6 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | Mean client RTF | 0.777752 | 0.794242 | +2.12% |
 | Mean audio RTF | 0.771014 | 0.788487 | +2.27% |
 | Mean stall ratio | 0.053411 | 0.053518 | +0.20% |
-| Mean client TTFT (ms) | 529.631 | 576.200 | +8.79% |
 | Mean client TTFP (ms) | 812.461 | 884.290 | +8.84% |
 | Mean response TTFT (ms) | 400.083 | 449.960 | +12.47% |
 | Mean response TTFP (ms) | 661.450 | 738.439 | +11.64% |

@@ -49,7 +49,7 @@ from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.openai import api_server as api_server_module
 from vllm_omni.entrypoints.openai import serving_speech as serving_speech_module
-from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioChunkMetadata,
@@ -68,7 +68,6 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _audio_duration_seconds,
     _audio_format_headers,
     _coerce_sample_rate,
-    _create_wav_header,
 )
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
@@ -5952,7 +5951,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_basic_structure(self):
         """Test basic WAV header structure with default parameters."""
-        header = _create_wav_header(sample_rate=24000, num_channels=1, bits_per_sample=16)
+        header = create_wav_header(sample_rate=24000, num_channels=1, bits_per_sample=16)
 
         # Verify header length (should be 44 bytes)
         assert len(header) == 44, f"Expected 44 bytes, got {len(header)}"
@@ -6004,7 +6003,7 @@ class TestWAVHeaderGeneration:
         ]
 
         for sample_rate, num_channels, bits_per_sample in test_cases:
-            header = _create_wav_header(sample_rate, num_channels, bits_per_sample)
+            header = create_wav_header(sample_rate, num_channels, bits_per_sample)
             assert len(header) == 44, f"Header length mismatch for {sample_rate} Hz"
 
             # Parse sample rate from header
@@ -6015,7 +6014,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_stereo(self):
         """Test WAV header with stereo audio."""
-        header = _create_wav_header(sample_rate=44100, num_channels=2, bits_per_sample=16)
+        header = create_wav_header(sample_rate=44100, num_channels=2, bits_per_sample=16)
 
         # Parse header
         parsed = struct.unpack("<4sI4s4sIHHIIHH4sI", header)
@@ -6029,7 +6028,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_placeholder_values(self):
         """Test that placeholder values are correctly set to 0xFFFFFFFF."""
-        header = _create_wav_header(sample_rate=24000)
+        header = create_wav_header(sample_rate=24000)
 
         # Extract size fields
         chunk_size = struct.unpack("<I", header[4:8])[0]
@@ -7097,6 +7096,42 @@ class TestTTSAsyncOffloading:
         yield server
         server.shutdown()
 
+    @pytest.fixture
+    def step_audio2_server(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
+            return_value=set(),
+        )
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
+            return_value=None,
+        )
+        mock_engine_client = mocker.MagicMock()
+        mock_engine_client.errored = False
+        mock_engine_client.model_config = mocker.MagicMock(
+            model="stepfun-ai/Step-Audio-2-mini",
+            hf_config=mocker.MagicMock(step_audio2_variant="mini"),
+        )
+        mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=1024)]
+        mock_engine_client.tts_batch_max_items = 32
+        mock_engine_client.generate = mocker.MagicMock(return_value="generator")
+        mock_engine_client.tts_max_instructions_length = None
+        mock_engine_client.stage_configs = [
+            SimpleNamespace(
+                engine_args=SimpleNamespace(model_stage="step_audio2_thinker"),
+                tts_args={},
+            )
+        ]
+        mock_models = mocker.MagicMock()
+        mock_models.is_base_model.return_value = True
+        server = OmniOpenAIServingSpeech(
+            engine_client=mock_engine_client,
+            models=mock_models,
+            request_logger=mocker.MagicMock(),
+        )
+        yield server
+        server.shutdown()
+
     @pytest.fixture(params=[True, False], ids=["stage-metrics-on", "stage-metrics-off"])
     def qwen3_stage_output(self, request, mocker: MockerFixture):
         """Use the real stage-stat builder and merge, not hand-written usage metadata."""
@@ -7269,6 +7304,8 @@ class TestTTSAsyncOffloading:
         adapter_model_type = "adapter_dummy_tts"
 
         class FakeAdapter:
+            sequential_full_payload = False
+
             def normalize(self, request):
                 return
 
@@ -7415,10 +7452,36 @@ class TestTTSAsyncOffloading:
 
         mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
 
+    @pytest.mark.parametrize(
+        ("async_chunk", "expected_output_kind"),
+        [
+            (False, "FINAL_ONLY"),
+            (True, "DELTA"),
+        ],
+        ids=["sequential-final-only", "async-chunk-delta"],
+    )
+    def test_prepare_speech_generation_step_audio2_output_kind(
+        self, step_audio2_server, async_chunk: bool, expected_output_kind: str
+    ):
+        """Step-Audio2 keeps Stage-0 FINAL_ONLY when async_chunk=False and coerces to DELTA when True."""
+        from vllm.sampling_params import RequestOutputKind
+
+        defaults = [SamplingParams(max_tokens=1024)]
+        step_audio2_server.engine_client.default_sampling_params_list = defaults
+        step_audio2_server.engine_client.model_config.async_chunk = async_chunk
+        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
+
+        asyncio.run(step_audio2_server._prepare_speech_generation(request))
+
+        params = step_audio2_server.engine_client.generate.call_args.kwargs["sampling_params_list"]
+        assert params[0].output_kind == getattr(RequestOutputKind, expected_output_kind)
+        assert defaults[0].output_kind == RequestOutputKind.CUMULATIVE
+        assert params[0] is not defaults[0]
+
     def test_prepare_speech_generation_no_async_chunk_stream_keeps_delta_for_non_qwen3(
         self, voxtral_server, mocker: MockerFixture
     ):
-        """FINAL_ONLY streaming for async_chunk=False is scoped to qwen3_tts only."""
+        """FINAL_ONLY streaming for async_chunk=False is scoped to full-payload TTS models only."""
         voxtral_server.engine_client.model_config.async_chunk = False
         mocker.patch.object(voxtral_server._get_tts_adapter(), "validate", return_value=None)
         voxtral_server._adapter._encoder_loaded = mocker.AsyncMock(return_value=False)

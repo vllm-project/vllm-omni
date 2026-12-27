@@ -4,6 +4,7 @@
 """Tests for process-scoped GPU memory accounting."""
 
 import os
+import sys
 
 import pytest
 from pytest_mock import MockerFixture
@@ -111,8 +112,27 @@ class TestGetProcessGpuMemory:
 
         mocker.patch("vllm_omni.worker.gpu_memory_utils.nvmlInit", side_effect=Exception("NVML unavailable"))
         mocker.patch("vllm_omni.worker.gpu_memory_utils.nvmlShutdown")
+        mocker.patch("vllm_omni.worker.gpu_memory_utils.current_omni_platform.is_rocm", return_value=False)
         result = get_process_gpu_memory(0)
         assert result is None
+
+    def test_rocm_reads_kfd_counter(self, mocker: MockerFixture, tmp_path):
+        from vllm_omni.worker import gpu_memory_utils
+
+        amdsmi = mocker.MagicMock()
+        amdsmi.amdsmi_get_processor_handles.return_value = [mocker.sentinel.gpu0, mocker.sentinel.gpu1]
+        amdsmi.amdsmi_get_gpu_kfd_info.return_value = {"kfd_id": 26434}
+        mocker.patch.dict(sys.modules, {"amdsmi": amdsmi})
+        mocker.patch.object(gpu_memory_utils, "nvmlInit", side_effect=Exception("NVML unavailable"))
+        mocker.patch.object(gpu_memory_utils.current_omni_platform, "is_rocm", return_value=True)
+        mocker.patch("vllm.platforms.current_platform.device_id_to_physical_device_id", return_value=1)
+        mocker.patch.object(gpu_memory_utils, "_KFD_PROC_DIR", str(tmp_path))
+        (tmp_path / str(os.getpid())).mkdir()
+        (tmp_path / str(os.getpid()) / "vram_26434").write_text("1073741824\n")
+
+        assert gpu_memory_utils.get_process_gpu_memory(0) == 1 << 30
+        amdsmi.amdsmi_get_gpu_kfd_info.assert_called_once_with(mocker.sentinel.gpu1)
+        amdsmi.amdsmi_shut_down.assert_called_once()
 
 
 class TestIsProcessScopedMemoryAvailable:

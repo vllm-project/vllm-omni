@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.logger import init_logger
@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _hyperflow_endpoints(times: torch.Tensor, sigma: float, next_sigma: float) -> torch.Tensor:
+    current = times.new_tensor(1.0 - sigma)
+    return torch.where(torch.isclose(times, current, atol=1e-6, rtol=0), 1.0 - next_sigma, times)
+
+
 def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) -> None:
     """``rows[mask] = values`` through the mask's precomputed row ``index``, which needs no host sync.
 
@@ -42,8 +47,28 @@ def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) 
     rows.index_copy_(0, index, values)
 
 
+class _PreparedEvaluation(NamedTuple):
+    """One evaluation's model inputs, made by :meth:`MiniMaxH3Model.prepare` for :meth:`MiniMaxH3Model.to_denoised`.
+
+    Per (video, audio) stream: ``rows`` are the model input buffers holding the evaluation's latents,
+    ``model_rows`` pairs each buffer with its latent-edit target timesteps (``None`` without an edit), and
+    ``times``, ``cond`` and ``sigmas`` are the target timesteps, condition timesteps and evaluation sigmas.
+    """
+
+    rows: tuple[torch.Tensor, ...]
+    model_rows: list[tuple[torch.Tensor, torch.Tensor | None]]
+    times: tuple[float, ...]
+    cond: tuple[float, ...]
+    sigmas: tuple[float, ...]
+
+
 class MiniMaxH3Model:
-    """Translate sampler evaluations into H3 inputs and raw velocity into x0."""
+    """Translate sampler evaluations into H3 inputs and raw velocity into x0.
+
+    With ``grid_sigma_x0``, :meth:`to_denoised` computes ``x_t + sigma * v``, the velocity upcast to fp32, at each
+    evaluation's grid sigma instead of converting through the timestep ``1 - sigma``; it cannot be combined with
+    latent ``edits`` (``ValueError``).
+    """
 
     def __init__(
         self,
@@ -56,7 +81,11 @@ class MiniMaxH3Model:
         attention_schedule=None,
         attention_sigma_schedule=(),
         attention_schedule_trace: AttentionScheduleTrace | None = None,
+        grid_sigma_x0: bool = False,
     ):
+        self.grid_sigma_x0 = bool(grid_sigma_x0)
+        if self.grid_sigma_x0 and any(edit is not None for edit in edits):
+            raise ValueError("grid-sigma x0 does not support latent edits")
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
@@ -96,8 +125,14 @@ class MiniMaxH3Model:
         return self._indices
 
     def prepare(self, evaluation: ModelEvaluation):
+        """Write ``evaluation``'s latents into the reusable model rows and derive each stream's timesteps.
+
+        Returns a :class:`_PreparedEvaluation`; its buffers stay valid until this request's next prediction.
+        """
         rows = self.rows_for(evaluation.latents)
         times = tuple(1.0 - sigma for sigma in evaluation.sigmas)
+        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
+            times = (times[0], 1.0)
         cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
         prepared = []
         for row, mask, edit, t, c, sigma in zip(
@@ -107,10 +142,19 @@ class MiniMaxH3Model:
             if edit is not None:
                 row[mask], target_timesteps = edit.prepare(row[mask], t, c, sigma=sigma)
             prepared.append((row, target_timesteps))
-        return rows, prepared, times, cond
+        return _PreparedEvaluation(rows, prepared, times, cond, tuple(float(sigma) for sigma in evaluation.sigmas))
 
     def to_denoised(self, prepared, velocities):
-        rows, model_rows, times, _ = prepared
+        """Return each stream's x0 for the target rows of ``prepared`` from the transformer's raw ``velocities``.
+
+        Uses the grid sigma under ``grid_sigma_x0``, else the timestep conversion or the stream's latent edit.
+        """
+        rows, model_rows, times = prepared.rows, prepared.model_rows, prepared.times
+        if self.grid_sigma_x0:
+            return tuple(
+                row.index_select(0, index) + sigma * v.float().index_select(0, index)
+                for row, index, sigma, v in zip(rows, self.indices, prepared.sigmas, velocities, strict=True)
+            )
         return tuple(
             minimax_h3_rf_v_to_x0(
                 row.index_select(0, index),
@@ -156,6 +200,8 @@ class MiniMaxH3ModelBatch:
         if pdd:
             # PDD heads take one request-local step index per forward.
             return logger.debug, "MiniMax H3 PDD heads execute requests separately with request-local step indices."
+        if any(isinstance(getattr(m.transformer, "hyperflow_gate", None), float) for m in models):
+            return logger.debug, "H3 HyperFlow executes each request with its own endpoint profile."
         if len({id(m.transformer) for m in models}) > 1:
             return logger.warning_once, "MiniMax H3 step batch contains requests for different task-specific DiTs."
         if any("reference_kv_state" in m.branch.static_kwargs for m in models):
@@ -229,7 +275,7 @@ class MiniMaxH3ModelBatch:
                     return [self([e])[0] for e in evaluations]
             prepared = [m.prepare(e) for m, e in zip(models, evaluations, strict=True)]
             if len(models) == 1:
-                _, rows, times, cond = prepared[0]
+                rows, times, cond = prepared[0].model_rows, prepared[0].times, prepared[0].cond
                 kwargs = models[0].branch.forward_kwargs(
                     video_rows=rows[0][0],
                     audio_rows=rows[1][0],
@@ -243,20 +289,27 @@ class MiniMaxH3ModelBatch:
             else:
                 kwargs = minimax_h3_batched_forward_kwargs(
                     branches=[m.branch for m in models],
-                    video_rows=[p[1][0][0] for p in prepared],
-                    audio_rows=[p[1][1][0] for p in prepared],
-                    t_video=[p[2][0] for p in prepared],
-                    t_audio=[p[2][1] for p in prepared],
-                    imgvid_cond_timesteps=[p[3][0] for p in prepared],
-                    audio_ref_cond_timesteps=[p[3][1] for p in prepared],
-                    video_target_timesteps=[p[1][0][1] for p in prepared],
-                    audio_target_timesteps=[p[1][1][1] for p in prepared],
+                    video_rows=[p.model_rows[0][0] for p in prepared],
+                    audio_rows=[p.model_rows[1][0] for p in prepared],
+                    t_video=[p.times[0] for p in prepared],
+                    t_audio=[p.times[1] for p in prepared],
+                    imgvid_cond_timesteps=[p.cond[0] for p in prepared],
+                    audio_ref_cond_timesteps=[p.cond[1] for p in prepared],
+                    video_target_timesteps=[p.model_rows[0][1] for p in prepared],
+                    audio_target_timesteps=[p.model_rows[1][1] for p in prepared],
                 )
             if pdd:
                 kwargs["pdd_step"] = evaluations[0].state.step_index
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
+            if isinstance(getattr(transformer, "hyperflow_gate", None), float):
+                evaluation = evaluations[0]
+                kwargs["endpoint_timesteps"] = _hyperflow_endpoints(
+                    kwargs["unique_timesteps"],
+                    evaluation.sigmas[0],
+                    evaluation.state.sigmas[0][evaluation.state.step_index + 1],
+                )
             video, audio = models[0].transformer(**kwargs)
             if scheduled:
                 record_attention_schedule_step(*(model.attention_schedule_trace for model in models))

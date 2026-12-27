@@ -9,7 +9,7 @@ from typing import Any
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
 __all__ = ["Zonos3ModelState"]
 

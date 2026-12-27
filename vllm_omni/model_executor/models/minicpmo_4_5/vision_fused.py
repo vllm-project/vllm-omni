@@ -26,6 +26,8 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderItemSpec,
 )
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 from .ops import residual_layer_norm
 
 logger = init_logger(__name__)
@@ -258,7 +260,7 @@ class VisionGraphEncoder:
             config.parallel_config.tensor_parallel_size = 1
 
             manager = EncoderCudaGraphManager(config, like.device, like.dtype, adapter)
-            with torch.cuda.stream(stream):
+            with pause_gc_during_capture(), torch.cuda.stream(stream):
                 manager.capture(graph_pool=current_platform.get_global_graph_pool())
             torch.cuda.current_stream(like.device).wait_stream(stream)
         except Exception:
