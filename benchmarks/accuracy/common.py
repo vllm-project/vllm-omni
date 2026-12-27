@@ -116,6 +116,7 @@ class VllmOmniImageClient:
         guidance_scale: float | None = None,
         seed: int | None = None,
         output_compression: int | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> Image.Image:
         payload: dict[str, Any] = {
             "model": model,
@@ -131,6 +132,9 @@ class VllmOmniImageClient:
             payload["seed"] = seed
         if output_compression is not None:
             payload["output_compression"] = output_compression
+        # See generate_image_edit: model-specific fields, named arguments win.
+        for key, value in (extra or {}).items():
+            payload.setdefault(key, value)
 
         response = requests.post(
             build_openai_url(self.base_url, "/images/generations"),
@@ -157,6 +161,7 @@ class VllmOmniImageClient:
         bot_task: str | None = None,
         sys_type: str | None = None,
         system_prompt: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> Image.Image:
         if not isinstance(images, list):
             images = [images]
@@ -182,6 +187,13 @@ class VllmOmniImageClient:
             data["sys_type"] = sys_type
         if system_prompt is not None:
             data["system_prompt"] = system_prompt
+        # Model-specific generation fields the server accepts but this signature
+        # does not name, such as Qwen-Image-Edit's ``true_cfg_scale``. Comparing
+        # models is only fair if each can be run at the settings its authors
+        # publish, so the caller needs a way to pass those through. Named
+        # arguments above win, so this cannot silently change existing calls.
+        for key, value in (extra or {}).items():
+            data.setdefault(key, str(value))
 
         files = [
             (
