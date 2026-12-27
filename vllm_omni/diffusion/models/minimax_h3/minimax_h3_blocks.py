@@ -250,14 +250,14 @@ class MiniMaxH3Attention(nn.Module):
             bias=False,
             input_is_parallel=True,
             params_dtype=_BF16_DTYPE,
-            quant_config=projection,
+            quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
         if requested is not None:
             from ...attention.backends.dense07 import log
             for tag, proj in (("qkv", self.qkv_proj), ("output", self.out_proj)):
                 method = type(proj.quant_method).__name__
-                if ("Int8" in method) != requested:
+                if tag == "qkv" and ("Int8" in method) != requested:
                     raise RuntimeError(f"Projection mismatch {prefix} {method}")
                 log("projection_config", prefix=prefix, tag=tag, method=method)
         # VSA compression gate. A FastH3 VSA artifact assigns this projection
@@ -454,13 +454,13 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
         if hasattr(self, "dense07_layer") and any(os.getenv(key) is not None for key in (
-            "H3_TRACE", "H3_DENSE07", "ATTN_QUANT_QK", "ATTN_QUANT_PV"
+            "H3_TRACE", "ATTN_QUANT_QK", "ATTN_QUANT_PV"
         )):
             from ...attention.backends.dense07 import log, dense_mode
             from ...forward_context import get_forward_context, is_forward_context_available
 
             step = get_forward_context().denoise_step_idx if is_forward_context_available() else None
-            mode = dense_mode(self.dense07_layer)
+            mode = dense_mode()
             extra["dense07_mode"]=mode
             extra["dense07_layer"] = self.dense07_layer
             extra["dense07_step"] = step
@@ -618,11 +618,15 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
+        if getattr(self, "dense07_layer", None) == 0:
+            from ...attention.backends.route10 import verify_switches
+
+            verify_switches(self, x.device)
         pending_rope = None
-        if os.getenv("ATTN_QUANT_ULYSSES") is not None:
+        if hasattr(self, "dense07_layer") and rope_table is not None and self.vdn is None and self.to_gate_compress is None:
             from ...attention.backends.route10 import requested
 
-            if requested(self) and rope_table is not None and self.vdn is None and self.to_gate_compress is None:
+            if requested(self):
                 raw, q_raw, k_raw, v = self._project_raw(x, vdn_window)
                 q, k = q_raw, k_raw
                 pending_rope = raw, rope_table

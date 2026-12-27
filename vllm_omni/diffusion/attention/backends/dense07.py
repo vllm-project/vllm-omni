@@ -121,16 +121,6 @@ def run(q, k, v, n, mode, layer=-1, step=None):
     return out
 
 
-_current="bf16"
-def select_mode(layer):
-    global _current
-    if layer==0:
-        with open(os.environ["H3_MODE_FILE"]) as f:
-            _current=f.read().strip()
-        if _current not in ("bf16","qk8","qk8_all","pv8","both"):
-            raise RuntimeError("invalid dense mode")
-    return _current
-
 def switch(name):
     value = os.getenv("ATTN_QUANT_" + name)
     if value not in (None, "0", "1"):
@@ -138,8 +128,6 @@ def switch(name):
     return None if value is None else value == "1"
 
 
-def dense_mode(layer):
+def dense_mode():
     qk, pv = switch("QK"), switch("PV")
-    if qk is None and pv is None:
-        return select_mode(layer) if os.getenv("H3_DENSE07") == "dynamic" else os.getenv("H3_DENSE07", "bf16")
     return ("bf16", "qk8_all", "pv8", "both")[int(bool(qk)) + 2 * int(bool(pv))]

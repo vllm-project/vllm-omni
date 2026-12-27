@@ -29,7 +29,7 @@ def project(x, wq, wk, table, eps):
 
 class CPU:
     @staticmethod
-    def statistics(x, wq, wk, table, eps, spec):
+    def statistics(x, wq, wk, table, eps, spec, *, qk8, pv8):
         n, h, w = spec.valid, spec.heads, spec.world
         all_stats = x.new_zeros((1 + 2*(w-1), h), dtype=torch.float32)
         q,k,v = project(x[:n],wq,wk,table[:n],eps)
@@ -41,7 +41,7 @@ class CPU:
                 end = 128 - spec.prefix if not side else n
                 for i,val in enumerate((q,k)):
                     all_stats[1+2*edge+i] = val[start:end].abs().amax((0,2))
-        return all_stats
+        return all_stats[int(not pv8):] if qk8 else all_stats[:1]
 
     @staticmethod
     def encode(x, wq, wk, table, eps, spec, stats):
@@ -63,6 +63,20 @@ class CPU:
         vscale = stats[0].clamp_min(1e-9) / 127
         result[2,:spec.valid] = (v[:spec.valid]/vscale[None,:,None]).round().to(torch.int8)
         return result, scales, vscale
+
+
+    @staticmethod
+    def encode_shards(x, wq, wk, table, eps, spec, pooled, *, qk8, pv8):
+        # Expand the selected statistics for the independent full-precision CPU oracle.
+        stats = pooled.new_zeros((1 + 2 * (spec.world - 1), spec.heads))
+        if pv8:
+            stats[0] = pooled[0]
+        if qk8:
+            stats[1:] = pooled[int(pv8):]
+        codes, scales, vs = CPU.encode(x, wq, wk, table, eps, spec, stats)
+        selected = codes[:2] if not pv8 else codes[2:] if not qk8 else codes
+        send = selected.view(-1, spec.rows, spec.world, spec.local_heads, 128).permute(2, 0, 1, 3, 4)
+        return send.contiguous(), scales if qk8 else None, vs if pv8 else None
 
 
 def source(rank, rows, heads):
@@ -101,9 +115,30 @@ def cpu_layout(x,transpose):
 
 
 def assert_agreement(rank, group):
-    from backends.route10 import agree
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backends.route10 import agree, verify_switches
     from backends.quant_abi import ContractError
 
+    strategy = SimpleNamespace(name="ulysses", enabled=True, _ulysses_pg=group)
+    attn = SimpleNamespace(use_ring=False, _get_active_parallel_strategy=lambda: strategy)
+    layer = SimpleNamespace(attention=attn)
+    for name in ("PROJECTION", "QK", "PV"):
+        with patch.dict(os.environ, {"ATTN_QUANT_" + name: str(int(rank == 0))}, clear=True):
+            try:
+                verify_switches(layer, "cpu")
+            except ContractError as exc:
+                assert str(exc) == "ulysses_rank_disagreement"
+            else:
+                raise AssertionError("inconsistent startup switches accepted")
+    with patch.dict(os.environ, {}, clear=True):
+        verify_switches(layer, "cpu")
+        with patch.object(dist, "all_gather_into_tensor", side_effect=AssertionError("duplicate check")):
+            verify_switches(layer, "cpu")
+    if rank == 0:
+        print("PASS startup agreement including disabled ranks and one-time check")
     extra = dict(dense07_layer=1, dense07_step=6, max_seqlen_q=1087)
     agree(group, "cpu", extra, None, 137, 1096)
     for reason, rows in (("sparse" if rank else None,137), (None,137+int(rank==1))):
@@ -113,6 +148,13 @@ def assert_agreement(rank, group):
             assert str(exc) == "ulysses_rank_disagreement"
         else:
             raise AssertionError("inconsistent route was accepted")
+    extra["dense07_mode"] = "pv8" if rank else "qk8_all"
+    try:
+        agree(group, "cpu", extra, None, 137, 1096)
+    except ContractError as exc:
+        assert str(exc) == "ulysses_rank_disagreement"
+    else:
+        raise AssertionError("inconsistent wire formats accepted")
     if rank==0:
         print("PASS all ranks reject mismatched schedule and geometry")
 
@@ -141,6 +183,35 @@ def worker(rank,world,url):
             for tensor,expected_values in zip((inputs.q,inputs.k,inputs.v),expected):
                 assert torch.equal(tensor.data,cpu_layout(expected_values,tensor.role=="v"))
                 tensor.audit_values()
+            def normalize(q, k, rope):
+                raw = torch.stack((q, k, torch.zeros_like(q)), dim=1).flatten(1)
+                a, b, _ = project(raw, wq, wk, rope, 1e-5)
+                return a.bfloat16(), b.bfloat16()
+
+            q, k, v = project(torch.cat([p[0] for p in shards])[:n], wq, wk,
+                               torch.cat([p[1] for p in shards])[:n], 1e-5)
+            floats = [tensor[:, rank * 2:rank * 2 + 2].bfloat16()[None] for tensor in (q, k, v)]
+            for mode in ("qk8_all", "pv8"):
+                qk8 = mode == "qk8_all"
+                received_mixed = transport(x, wq, wk, table, 1e-5, n, group, mode=mode,
+                                           kernels=CPU, normalize=normalize)
+                packed = pack_received(received_mixed, layout=cpu_layout)
+                assert packed.kernel == ("LaserTuned" if qk8 else "LaserPvOnly")
+                for i, (raw, item) in enumerate(zip(received_mixed, (packed.q, packed.k, packed.v))):
+                    quantized = (i < 2) == qk8
+                    assert raw.quantized == quantized
+                    if quantized:
+                        torch.testing.assert_close(raw.data, expected[i], rtol=0, atol=0)
+                        torch.testing.assert_close(raw.scale, scales[i], rtol=0, atol=0)
+                        assert torch.equal(item.data, cpu_layout(expected[i], i == 2))
+                    else:
+                        assert raw.dtype == torch.bfloat16 and raw.scale is None
+                        assert torch.equal(raw.data, floats[i])
+                        target_fp = cpu_layout(floats[i].float() / 256, False).to(item.data.dtype)
+                        assert torch.equal(item.data, target_fp)
+                    item.audit_values()
+            if rank == 0:
+                print("PASS QK-only and PV-only payload, packing, dtype, scale and consumer", rows)
             # Stand-in consumer returns head-specific codes for each source position.
             out=restore_padding(inputs.q.data.bfloat16(),n,rows*world)
             assert out.size(1)==world*rows and not out[:,n:].count_nonzero()

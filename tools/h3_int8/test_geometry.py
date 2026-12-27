@@ -56,7 +56,8 @@ def test():
             assert torch.equal(send[src],outgoing)
             out[src].copy_(part)
     with patch("torch.distributed.all_to_all_single",simulate):
-        received=exchange(payload,code_scales,local[:,-1].contiguous(),spec,123)
+        direct = payload.view(3, ROWS, W, 7, 128).permute(2, 0, 1, 3, 4).contiguous()
+        received=exchange(direct,code_scales,local[:,-1].contiguous(),spec,123)
     del payload
     for src in range(W):
         expected=markers(src,first,7)
@@ -75,7 +76,7 @@ def test():
     assert restored.shape==(1,105536,7,128) and not restored[:,N:].count_nonzero()
     assert size==[3*ROWS*H*128,H*(2*spec.slots+1)*4]
     print("PASS simulated 8 sources 13192x56 -> 105527x7 logical=825 physical=826 reverse=105536")
-    print("per-rank collective input bytes",size,"MAX",15*H*4,"route",9*4)
+    print("per-rank collective input bytes",size,"MAX",15*H*4,"route",11*4)
 
 if __name__=="__main__":
     test()

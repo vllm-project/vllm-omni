@@ -6,18 +6,16 @@ import warnings
 import torch
 import torch.distributed as dist
 
-from .dense07 import log, reason, switch
+from .dense07 import dense_mode, log, reason, switch
 from .int8_ulysses import attend, transport
 from .quant_abi import ContractError
 
 
+_WIRE_MODES = ("qk8_all", "pv8", "both")
+
+
 def requested(layer):
-    if switch("ULYSSES") is not True or not hasattr(layer, "dense07_layer"):
-        return False
-    q, v = switch("QK"), switch("PV")
-    if q is None and v is None:
-        return os.getenv("H3_DENSE07", "bf16") in ("both", "dynamic")
-    return q is True and v is True
+    return hasattr(layer, "dense07_layer") and dense_mode() in _WIRE_MODES
 
 
 def _defer(info, reason_code, *, strict=False):
@@ -87,17 +85,42 @@ def candidate(layer, metadata, x, table, total):
     return strategy, None
 
 
+def _check_ranks(group, status):
+    device = status.device
+    decisions = torch.empty((dist.get_world_size(group), len(status)), dtype=status.dtype, device=device)
+    dist.all_gather_into_tensor(decisions, status[None], group=group)
+    if not bool((decisions == decisions[0:1]).all()):
+        raise ContractError("ulysses_rank_disagreement")
+
+
+def verify_switches(module, device):
+    """Check the startup configuration once, including ranks taking the BF16 path."""
+    if not dist.is_initialized():
+        return
+    active = module.attention._get_active_parallel_strategy()
+    if active.name != "ulysses" or not active.enabled or module.attention.use_ring:
+        return
+    group = active._ulysses_pg
+    if getattr(module, "_checked_quant_group", None) is group:
+        return
+    projection = switch("PROJECTION")
+    status = torch.tensor([
+        -1 if projection is None else int(projection), int(bool(switch("QK"))), int(bool(switch("PV"))),
+    ], dtype=torch.int32, device=device)
+    _check_ranks(group, status)
+    module._checked_quant_group = group
+
+
 def agree(group, device, extra, reason_code, rows, length):
     """Check the per-layer route before ranks enter different payload collectives."""
     dense = reason_code is None
     status = torch.tensor([
         int(dense), int(reason_code == "sparse"), int(reason_code == "disabled"), int(os.getenv("H3_ABI_STRICT") == "1"),
         extra["dense07_layer"], extra.get("dense07_step") or 0, rows, length, extra["max_seqlen_q"],
+        int(extra.get("dense07_mode") in ("qk8_all", "both")),
+        int(extra.get("dense07_mode") in ("pv8", "both")),
     ], dtype=torch.int32, device=device)
-    decisions = torch.empty((dist.get_world_size(group), len(status)), dtype=status.dtype, device=device)
-    dist.all_gather_into_tensor(decisions, status[None], group=group)
-    if not bool((decisions == decisions[0:1]).all()):
-        raise ContractError("ulysses_rank_disagreement")
+    _check_ranks(group, status)
 
 
 def try_dense(module, metadata, x, table, total):
@@ -106,10 +129,18 @@ def try_dense(module, metadata, x, table, total):
     step = extra.get("dense07_step")
     from ..parallel.ulysses import _UlyssesCtx
 
-    ready = extra.get("dense07_mode") == "both"
+    mode = extra.get("dense07_mode")
+    ready = mode in _WIRE_MODES
     strategy, why = (None, "disabled")
     if ready:
         strategy, why = candidate(module.attention, metadata, x, table, total)
+        if not why:
+            try:
+                from mindiesd import laser_ulysses
+            except ImportError:
+                laser_ulysses = None
+            if not hasattr(laser_ulysses, "encode_shards"):
+                why = "missing_ulysses_encoder"
 
     wq, wk = module.q_norm.weight, module.k_norm.weight
     eps = module.q_norm.variance_epsilon
@@ -125,12 +156,16 @@ def try_dense(module, metadata, x, table, total):
         return None
     # All ranks have the same schedule and static geometry. No fallback after entering a collective.
     pg = strategy._ulysses_pg
-    items = transport(x, wq.contiguous(), wk.contiguous(), table.contiguous(), eps, extra["max_seqlen_q"], pg)
+    items = transport(
+        x, wq.contiguous(), wk.contiguous(), table.contiguous(), eps, extra["max_seqlen_q"], pg,
+        mode=mode, normalize=module._normalize_projection if mode == "pv8" else None,
+    )
+    payload_types = [str(t.dtype) for t in items]
     log("post_rope", layer=layer, step=step, rank_in_group=dist.get_rank(pg),
-        shape=[len(x), 56, 128], dtype=["torch.int8"] * 3, producer="laser_ulysses")
+        shape=[len(x), 56, 128], dtype=payload_types, producer="laser_ulysses")
     log("ulysses10_rx", layer=layer, step=step, rank_in_group=dist.get_rank(pg),
-        shape=list(items[0].data.shape), code=str(items[0].dtype),
-        scales=[list(t.scale.shape) for t in items], scale_dtype=str(items[0].scale.dtype))
+        shape=list(items[0].data.shape), code=str(items[0].dtype), mode=mode, dtypes=payload_types,
+        scales=[list(t.scale.shape) if t.scale is not None else None for t in items], scale_dtype="torch.float32")
     result = attend(items, total, layer, step)
     ctx = _UlyssesCtx(name=strategy.name, ulysses_pg=pg, scatter_idx=2, gather_idx=1,
                       use_sync=strategy._use_sync)

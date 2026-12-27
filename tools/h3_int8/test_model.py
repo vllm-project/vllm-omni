@@ -1,5 +1,6 @@
 """Replay actual patched H3 forward/packed-attention methods with CPU fixtures."""
 import ast
+import itertools
 import os
 import sys
 from pathlib import Path
@@ -81,10 +82,53 @@ def dense_standin(module,meta,x,table,total):
     impl,why=route._route(module.attention,meta)
     if why=="sparse":
         return None
-    assert impl is module.attention.dense_fallback and meta.extra["dense07_mode"]=="both"
+    assert impl is module.attention.dense_fallback and meta.extra["dense07_mode"] in ("both", "qk8_all", "pv8")
     assert total==105536 and meta.extra["max_seqlen_q"]==105527
     calls.append("dense")
     return torch.ones((len(x),56,128),dtype=torch.bfloat16)
+
+
+def test_projection_config():
+    """Exercise the real constructor with both BF16 and globally quantized configs."""
+    import types
+
+    path = ROOT.parents[1] / "vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    model = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3Attention")
+    init = next(node for node in model.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    end = next(i for i, node in enumerate(init.body)
+               if isinstance(node, ast.Assign) and any(isinstance(z, ast.Attribute) and z.attr == "out_proj"
+                                                      for z in node.targets))
+    init.body = init.body[:end + 2]
+    model.body = [init]
+    model.bases = []
+    model.decorator_list = []
+    tree.body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), model]
+
+    class Int8:
+        pass
+
+    def linear(*args, quant_config, **kw):
+        return NS(config=quant_config, quant_method=Int8() if quant_config is not None else object(),
+                  num_heads=56, num_kv_heads=56)
+
+    scope = dict(__package__=PREFIX + ".models.minimax_h3", QKVParallelLinear=linear, RowParallelLinear=linear,
+                 _BF16_DTYPE=torch.bfloat16, _norm=lambda *a, **kw: None, RotaryEmbedding=lambda **kw: None)
+    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), scope)
+    arch = NS(num_attention_heads=56, attention_head_dim=128, hidden_size=5376, rope_inv_freq_len=16, qk_norm_eps=1e-5)
+    config_module = types.ModuleType("vllm_omni.quantization.int8_config")
+    config_module.DiffusionInt8Config = Int8
+    with patch.dict(sys.modules, {config_module.__name__: config_module}):
+        for config, flag in itertools.product((None, Int8()), (None, "0", "1")):
+            env = {} if flag is None else {"ATTN_QUANT_PROJECTION": flag}
+            with patch.dict(os.environ, env, clear=True):
+                block = scope["MiniMaxH3Attention"](arch, config, prefix="blocks.0.attn")
+                assert block.out_proj.config is config
+                if flag is None:
+                    assert block.qkv_proj.config is config
+                else:
+                    assert isinstance(block.qkv_proj.config, Int8) == (flag == "1")
+    print("PASS projection only changes QKV, output follows model config")
 
 
 def test_model():
@@ -103,23 +147,39 @@ def test_model():
     module.attention.dense_fallback=object()
     table=torch.zeros((2,96),dtype=torch.bfloat16)
     cu=torch.tensor((0,105527,105536))
-    for mode,sparse,on,expected in [
-        ("both",False,True,["projection","plan","dense"]),
-        ("both",True,True,["projection","plan","normalized","old_path"]),
-        ("qk8_all",False,True,["projection","normalized","old_path"]),
-        ("pv8",False,True,["projection","normalized","old_path"]),
-        ("bf16",False,True,["projection","normalized","old_path"]),
-        ("both",False,False,["projection","normalized","old_path"]),
-    ]:
+    for projection, qk, pv, sparse in itertools.product((0, 1), repeat=4):
+        switches = dict(ATTN_QUANT_PROJECTION=str(projection), ATTN_QUANT_QK=str(qk), ATTN_QUANT_PV=str(pv))
+        expected = ["projection"]
+        if qk or pv:
+            expected.append("plan")
+        expected.extend(["dense"] if (qk or pv) and not sparse else ["normalized", "old_path"])
         calls.clear()
-        module.attention.sparse=sparse
-        with patch.dict(os.environ,{"H3_DENSE07":mode,"ATTN_QUANT_ULYSSES":str(int(on))},clear=True), \
-                patch.object(route,"try_dense",dense_standin):
+        module.attention.sparse = sparse
+        with patch.dict(os.environ, switches, clear=True), patch.object(route, "try_dense", dense_standin):
             y=module.forward(torch.zeros((2,128)),rope_table=table,cu_seqlens=cu,max_seqlen=105527,
                              packed_total=105536)
             assert y.shape==(2,56*128) and torch.all(y==1)
-            assert calls==expected,(calls,expected)
-            print("PASS model",mode,"sparse",sparse,"enabled",on,calls)
+            assert calls == expected, (switches, sparse, calls)
+    print("PASS 8 switch combinations, dense and sparse")
+    from vllm_omni.diffusion.attention.backends.dense07 import dense_mode
+    for qk, pv, target in (("0", "0", "bf16"), ("1", "0", "qk8_all"), ("0", "1", "pv8"), ("1", "1", "both")):
+        with patch.dict(os.environ, {"ATTN_QUANT_QK": qk, "ATTN_QUANT_PV": pv}, clear=True):
+            assert dense_mode() == target
+            assert route.requested(module) == (qk == "1" or pv == "1")
+    for legacy in ("0", "1"):
+        env = dict(ATTN_QUANT_ULYSSES=legacy, ATTN_QUANT_ULYSSES_DIRECT=legacy, H3_DENSE07="both")
+        with patch.dict(os.environ, env, clear=True):
+            assert dense_mode() == "bf16" and not route.requested(module)
+            os.environ["ATTN_QUANT_QK"] = "1"
+            assert dense_mode() == "qk8_all" and route.requested(module)
+    print("PASS obsolete switches cannot change routing")
+    with patch.dict(os.environ, {"ATTN_QUANT_QK": "2"}, clear=True):
+        try:
+            dense_mode()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid flag accepted")
     with patch.dict(os.environ,{"H3_ABI_STRICT":"1"},clear=True):
         try:
             route._defer({},"test_decline",strict=True)
@@ -176,7 +236,8 @@ def test_route():
         changes.enter_context(patch.object(route.dist,"get_world_size",lambda g:8))
         changes.enter_context(patch.object(route.dist,"get_rank",lambda g:0))
         changes.enter_context(patch.object(route,"agree",lambda *a:calls.append("agree")))
-        changes.enter_context(patch.object(route,"transport",lambda *a:items))
+        changes.enter_context(patch.dict(sys.modules, {"mindiesd": NS(laser_ulysses=NS(encode_shards=object()))}))
+        changes.enter_context(patch.object(route,"transport",lambda *a, **kw:items))
         changes.enter_context(patch.object(route,"attend",lambda *a:torch.zeros((1,1024,7,128),dtype=torch.bfloat16)))
         changes.enter_context(patch.object(route.torch.ops.mindiesd,"laser_vpack",object(),create=True))
         changes.enter_context(patch.object(route.torch.ops.mindiesd,"laser_pv_fuse",object(),create=True))
@@ -196,5 +257,6 @@ def test_route():
         print("PASS route selection, plan skip, laser entry, post_attention and strict rejection")
 
 if __name__=="__main__":
+    test_projection_config()
     test_model()
     test_route()
