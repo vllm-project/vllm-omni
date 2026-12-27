@@ -28,18 +28,24 @@ from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATMixedCon
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def test_ar_rejects_pacing_before_delayed_eos():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pacing", [{"streaming_pacing": {"max_lead_ms": 1000}}, {"streaming_buffer_seconds": 1.0}])
+async def test_ar_rejects_pacing_before_delayed_eos(pacing):
     from vllm_omni.diffusion.models.sparkstreamer_h3.pipeline import SparkStreamerH3Pipeline
+    from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 
+    request = VideoGenerationRequest(prompt="hi", num_frames=22, **pacing)
+    handler = OmniStreamingVideoOutputHandler(SimpleNamespace())
+    prompt, sampling, _ = await handler._build_prompt_and_sampling_params(request)
+    assert sampling.num_frames == 22
+    assert sampling.streaming_buffer_seconds == 1.0
     # The VAE emits nothing until the second chunk flushes all 22 frames.
     pipe = object.__new__(SparkStreamerH3Pipeline)
     pipe._ar_state = SimpleNamespace(session_id="short")
     pipe._stage_spec = SimpleNamespace(sampler="sgf")
-    state = SimpleNamespace(
-        prompt={"prompt": "hi"},
-        sampling=SimpleNamespace(num_frames=22, streaming_buffer_seconds=1.0),
-    )
-    with pytest.raises(ValueError, match="streaming_buffer_seconds"):
+    state = SimpleNamespace(prompt=prompt, sampling=sampling)
+    with pytest.raises(ValueError, match=next(iter(pacing))):
         pipe.prepare_encode(state)
 
 

@@ -2077,10 +2077,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 f"stage {self._stage_spec.stage} samples with the multi-step Euler path, "
                 "which runs as a full rollout, not as step execution"
             )
+        # VideoGenerationRequest normalizes enabled streaming_pacing to this lead.
         if getattr(state.sampling, "streaming_buffer_seconds", None) is not None:
             raise ValueError(
-                "SparkStreamer AR does not support streaming_buffer_seconds because the VAE "
-                "can delay frame output until the final flush. Omit it to stream without playback pacing."
+                "SparkStreamer AR does not support streaming_pacing or streaming_buffer_seconds. "
+                "The VAE can delay output until the final flush. Omit both options to stream without pacing."
             )
         inputs = parse_request(
             state.prompt, state.sampling, height=self.height, width=self.width, num_steps=self._stage_spec.steps
