@@ -297,9 +297,13 @@ these tail-guide limits apply, plain `continue_from` hops still run, so
 regenerate with `--onward`. Control, `keep_steps`, `latent_refine` and
 `regenerate` refuse `continue_from` too, so a film that uses them cannot be
 chained. A server started with a Pika H3 Flex adapter directory as
-`--lora-path` serves single requests and refuses `continue_from` and
-`continue_into`: only a film whose every shot fits one request runs there; a
-chain's first hop runs and the second fails with the server's 400. A
+`--lora-path` runs chains, `continue_from` and `continue_into` included, under
+the adapter's own sampler: `ref2va/` for Ref2VA films and `fl2va/` for T2VA
+films. It refuses other sampling settings (a `num_inference_steps` other than
+6, a `flow_shift` other than 12, an `audio_flow_shift` other than 3, `sampler`,
+or a `lora` field), so pass none of them in `--field` or `--extra-params`.
+`fl2va/` serves T2VA only: an FL2VA film (`--task fl2va`, or `--image` without
+`--task`) fails on its first hop with the server's 400. A
 `--kv-isolate` server, and latent-mask editing,
 also refuse the default `--pin-head video` and `all`: the first hop runs and
 the second fails with the server's 400. `run --resume` keeps the plan's pin,
