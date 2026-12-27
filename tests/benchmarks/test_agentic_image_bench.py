@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.agentic import dataset  # noqa: E402
 from benchmarks.agentic.bench import (  # noqa: E402
+    blame,
     breakdowns,
     dimension_preview,
     format_report,
@@ -750,3 +751,43 @@ def test_check_dataset_predicts_dimensions_by_the_rules_the_report_uses(tmp_path
         for s in t.steps
     ]
     assert set(tasks(scored)["success_by"]) == {"tier"}
+
+
+def test_a_check_that_rejects_few_images_can_still_cost_many_trajectories():
+    """The report gave two rates and no bridge between them.
+
+    A check rejecting one image in each of four trajectories rejects a small
+    share of images and costs four deliveries, while one rejecting four images
+    of a single trajectory costs one. The image rate cannot tell them apart,
+    and delivery is the headline.
+    """
+
+    def steps(task, failing):
+        return [
+            {
+                "id": f"{task}-{i}",
+                "subtype": "coloring_page",
+                "ok": True,
+                "passed": check is None,
+                "score": {"checks": {"spread": check != "spread", "clumped": check != "clumped"}},
+                "meta": {"task": task, "step": i, "task_steps": 2},
+            }
+            for i, check in enumerate(failing, 1)
+        ]
+
+    results = (
+        # "spread" rejects one image in each of two trajectories: two lost.
+        steps("a", ["spread", None])
+        + steps("b", ["spread", None])
+        # "clumped" rejects both images of one trajectory: one lost.
+        + steps("c", ["clumped", "clumped"])
+    )
+
+    cost = blame(results)
+
+    assert cost["spread"]["trajectories_lost"] == 2
+    assert cost["clumped"]["trajectories_lost"] == 1
+    # And on images alone the two look identical, which is the point.
+    assert cost["spread"]["images"] == cost["clumped"]["images"]
+    # Ordered by what it costs, not by how often it fires.
+    assert list(cost) == ["spread", "clumped"]

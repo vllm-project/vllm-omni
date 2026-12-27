@@ -293,6 +293,39 @@ def parse_budget(text: str | None) -> float | None:
     return seconds
 
 
+def blame(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per check: images it rejected, and trajectories it cost.
+
+    The report had the two halves and no bridge between them. It said 14% of
+    images failed and 33% of tasks did not arrive, and left the reader to
+    guess which check was responsible for the gap -- which is the only
+    question a rate like that leads to. A check can reject few images and
+    still sink most trajectories, if it rejects one image in each.
+    """
+    ok = [r for r in results if r.get("ok")]
+    if not ok:
+        return {}
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for r in ok:
+        task = r.get("meta", {}).get("task")
+        if task:
+            by_task.setdefault(str(task), []).append(r)
+    lost = {t for t, calls in by_task.items() if not all(c["passed"] for c in calls)}
+
+    out: dict[str, dict[str, Any]] = {}
+    names = {k for r in ok for k in (r["score"].get("checks") or {})}
+    for name in names:
+        rejected = [r for r in ok if (r["score"].get("checks") or {}).get(name) is False]
+        if not rejected:
+            continue
+        cost = {t for t in lost if any((c["score"].get("checks") or {}).get(name) is False for c in by_task[t])}
+        out[name] = {
+            "images": round(len(rejected) / len(ok), 4),
+            "trajectories_lost": len(cost),
+        }
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1]["trajectories_lost"], -kv[1]["images"])))
+
+
 def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, str]:
     """Which of a team's own fields will become report dimensions, and why not.
 
@@ -391,12 +424,14 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         # column of pass rates, so the best-behaved check read as the worst:
         # ink_amount at 99% looked like the leading cause of failure when it
         # had rejected one image out of 169.
-        failed = sorted(((k, 1 - v) for k, v in s["check_rates"].items() if v < 1), key=lambda kv: -kv[1])
-        if failed:
+        blamed = s.get("blame") or {}
+        if blamed:
             w("")
-            w(f"  what failed   ({sub})  share of images each check rejected")
-            for name, rate in failed[:4]:
-                w(f"      {name:<18} {rate:>5.0%}")
+            w(f"  what failed   ({sub})")
+            w("      check              images it rejected   trajectories it cost")
+            for name, cell in list(blamed.items())[:4]:
+                took = cell["trajectories_lost"]
+                w(f"      {name:<18} {cell['images']:>14.0%}   {took:>14}")
         for dim, vals in list(s.get("pass_rate_by", {}).items())[:2]:
             if dim == "task":
                 continue
@@ -567,6 +602,7 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
             "checks_pass_rate": round(len(checks_ok) / max(len(ok), 1), 4),
             "prompt_sensitivity": prompt_sensitivity(ok),
             "check_rates": {k: round(v / max(len(ok), 1), 4) for k, v in sorted(checks.items())},
+            "blame": blame(rs),
             "pass_rate_by": breakdowns(ok),
         }
     lat = [r["latency_s"] for r in results if r["ok"]]

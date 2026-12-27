@@ -30,8 +30,15 @@ python benchmarks/agentic/run_agentic_bench.py \
 
 Without `--dataset` it uses a built-in sample, so you can try it with nothing of your own.
 
-Everything lands in `outputs/agentic_bench/<model>_<timestamp>/`: the images, plus
-`results.json` (one row per image) and `summary.json`.
+Everything lands in `outputs/agentic_bench/<model>_<timestamp>/`. The terminal prints a summary;
+the files hold the rest:
+
+| File | What is in it |
+|---|---|
+| `images/` | every image produced, named by `id` |
+| `results.json` | one row per image: latency, every check, and the **measured value behind it** — `closed_regions: 8` where 12 was the floor — plus your own labels |
+| `summary.json` | every rate in the report, and some it does not print |
+| `steps.json` | the requests as the benchmark resolved them |
 
 ## Your data
 
@@ -90,8 +97,10 @@ Every run tells you which labels it used and why it dropped the rest:
   cost          $0.00205 per accepted image
   coverage      169/169 of the dataset (100%)
 
-  what failed   (coloring_page)  share of images each check rejected
-      enough_regions       12%
+  what failed   (coloring_page)
+      check              images it rejected   trajectories it cost
+      enough_regions                12%                9
+      no_solid_fill                  2%                4
 
   images by tier
       auto                 65% accepted
@@ -103,7 +112,7 @@ Every run tells you which labels it used and why it dropped the rest:
 | `AGENT TASKS … delivered` | **the headline**: tasks where every image passed. `[49%–81%]` is the 95% interval — 30 tasks is not many |
 | `only partly scorable` | tasks that mixed in a category with no scorer. Neither passed nor failed, so left out |
 | `images … accepted` | single images. Always higher than delivery, because one bad image sinks its whole task |
-| `what failed` | the share each check **rejected**. Checks that never rejected anything are not listed |
+| `what failed` | which check to go and fix. The second column is the bridge to the headline: of the 10 tasks that did not arrive, 9 lost an image to `enough_regions`. A check can reject few images and still cost many tasks, if it rejects one in each. Checks that never rejected anything are not listed |
 | `cost` | per **acceptable** image — failed images burn GPU too, so they are in the numerator of the price |
 | `coverage` | how much of your dataset was reached before the budget ran out |
 
