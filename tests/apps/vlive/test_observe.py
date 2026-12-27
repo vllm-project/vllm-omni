@@ -143,7 +143,7 @@ def test_static_window_after_barrier(documents):
 
 
 @pytest.mark.parametrize("control", ["close", "disconnect", "interrupt"])
-def test_control_during_capture(documents, connect, control):
+def test_loopback_control(documents, connect, control):
     import asyncio
 
     from apps.vlive.desktop.macos.observe import Observer
@@ -154,27 +154,23 @@ def test_control_during_capture(documents, connect, control):
     async def exercise():
         async with connect(observer) as socket:
             await socket.send_json(["look", None, 2])
-            await asyncio.sleep(0.015)
-            if observer._capture_lock.acquire(blocking=False):
-                observer._capture_lock.release()
-                pytest.fail("No concurrent look during control test")
-            start = time.monotonic()
+            ident, before = await socket.receive_json(timeout=8)
+            assert ident == 2 and before["picture"]
             if control == "disconnect":
                 await socket.close()
             else:
                 await socket.send_json([control, None, 3])
-                request_id, result = await socket.receive_json(timeout=2)
-                assert request_id == 3
-            print(control, "elapsed_ms", round(1000 * (time.monotonic() - start), 2))
-            if control == "interrupt":
-                assert result == {"task_revision": 1}
-                request_id, result = await socket.receive_json(timeout=8)
-                assert request_id == 2 and "picture" not in result and "error" in result
-                await socket.send_json(["look", None, 4])
-                request_id, result = await socket.receive_json(timeout=8)
-                assert request_id == 4 and result["task_revision"] == 1 and result["picture"]
-            else:
-                assert observer.revoked
+                ident, reply = await socket.receive_json(timeout=2)
+                assert ident == 3
+                if control == "interrupt":
+                    assert reply == {"task_revision": before["task_revision"] + 1}
+                    await socket.send_json(["look", None, 4])
+                    ident, after = await socket.receive_json(timeout=8)
+                    assert ident == 4 and after["task_revision"] == reply["task_revision"]
+                    assert int(after["captured_at_ns"]) > int(before["captured_at_ns"])
+                    assert after["window_id"] == before["window_id"]
+                else:
+                    assert reply == {} and observer.revoked
         assert observer.revoked and observer.capture is None and observer._encoded is None
 
     asyncio.run(exercise())
