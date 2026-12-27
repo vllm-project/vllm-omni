@@ -2428,6 +2428,11 @@ def test_set_active_adapters_composes_and_caches(monkeypatch):
     other = LoRARequest(lora_name="other", lora_int_id=2, lora_path="/tmp/other")
     with pytest.raises(ValueError, match="already used"):
         manager.set_active_adapters([req1, other], [0.5, 1.0])
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    manager.add_adapter(req1)
+    moved = LoRARequest(lora_name="moved", lora_int_id=1, lora_path="/tmp/other")
+    with pytest.raises(ValueError, match="already used"):
+        manager.set_active_adapters([moved, req2], [0.25, 1.0])
 
 
 def test_composition_validates_each_source_before_loading_the_next(monkeypatch):

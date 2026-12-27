@@ -102,6 +102,9 @@ class TestParseLoraRequests:
 
 
 class TestLocalAdapterId:
+    def test_repo_id_keeps_its_path_only_id(self) -> None:
+        assert stable_lora_int_id("org/adapter") == 6784778457121528385
+
     @staticmethod
     def _adapter(path):
         path.mkdir(parents=True, exist_ok=True)

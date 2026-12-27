@@ -292,7 +292,7 @@ single object (a single object remains valid):
 spellings of one local path share an ID, and rewriting the adapter files gives a
 new ID. This needs the files to be visible to the process that parses the
 request. A new revision behind a Hugging Face repo ID is not detected.
-Reusing a cached ID for a different path is rejected.
+Reusing an ID for a different path is rejected while that ID is still cached.
 
 #### Distill backend: fuse distilled LoRA at init
 
