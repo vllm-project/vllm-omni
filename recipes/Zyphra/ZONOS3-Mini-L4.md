@@ -51,8 +51,8 @@ the frames with the ZAC-1 codec.
 - OS: Linux x86_64
 - Python: 3.12
 - Driver / runtime: driver 580.82.07, CUDA 13.0, PyTorch 2.14.0, Triton 3.8.0
-- vLLM version: 0.35.0
-- vLLM-Omni version or commit: `104efd19e` (main) plus the ZONOS3-Mini integration
+- vLLM version: 0.36.0
+- vLLM-Omni version or commit: `99214dfcf` (main) plus the ZONOS3-Mini integration
 - Other packages: transformers 5.25.1, flashinfer-python 0.7.6.post1, zyphra-textnorm 0.3.2
 
 ## Command
@@ -93,7 +93,7 @@ pytest tests/e2e/online_serving/test_zonos3_mini.py -m "slow and L4 and tts" --r
 
 ## Notes
 
-- Memory usage: after the smoke test the L4 reported 14508 MiB used of 23034 MiB
+- Memory usage: after eight single requests the L4 reported 14608 MiB used of 23034 MiB
   with the default deploy config (bfloat16 stage 0, `gpu_memory_utilization`
   0.6 for stage 0 and 0.25 for stage 1).
 - Quality check: on this L4 the served pipeline gave a word error rate of 0.00%
