@@ -53,6 +53,8 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
     build_plucker_embedding,
     interpolate_camera_trajectory,
     load_camera_trajectory,
+    prepare_camera_geometry,
+    render_plucker_embedding,
     resolve_trusted_action_directory,
 )
 from vllm_omni.diffusion.models.lingbot_world.dmd_block import ARBlockContext, LingBotDMDBlockRunner, LingBotDMDStep
@@ -149,8 +151,8 @@ class _LingBotRequestInputs:
     - ``camera_actions`` is WASD key state for *one* three-latent-frame block:
       the unit the camera is embedded in. Pre-processing never fills it; step
       execution derives it per block by slicing ``camera_action_script``.
-      ``_prepare_camera`` also reads it as the signal that the trajectory it
-      was handed is already latent-aligned.
+      ``_prepare_camera`` embeds the latent-aligned trajectory integrated
+      from it.
     - ``camera_action_script`` holds one such action list *per generated chunk*
       for the whole rollout, which only step execution needs, because only it
       runs every block inside a single ``generate()``. ``forward()`` rejects a
@@ -972,6 +974,7 @@ class LingBotWorldCausalDMDPipeline(
                 + self._condition_prefix_bytes()
                 + 2 * self._condition_encoder_cache_bytes()  # Committed and in-flight histories.
                 + self._streaming_decode_bytes_per_session()
+                + _MAX_INITIAL_NOISE_BYTES
             ),
         )
 
@@ -1472,31 +1475,21 @@ class LingBotWorldCausalDMDPipeline(
         previous: CameraTrajectory | None = None,
         latent_aligned: bool = False,  # iff using realtime interaction inputs
     ) -> tuple[torch.Tensor, CameraTrajectory]:
-        """Convert raw camera frames to a latent-aligned ray tensor."""
+        """Embed one block of action or interaction poses as a folded ray tensor.
+
+        Recorded ``action_path`` trajectories go through
+        ``_prepare_camera_replay`` and ``_replay_camera_block`` instead.
+        """
 
         trajectory = inputs.camera_trajectory
         if trajectory is None:
             raise RuntimeError("LingBot camera trajectory was not prepared before camera embedding.")
         available_frames = int(trajectory.poses.shape[0])
-        if inputs.camera_actions is not None or latent_aligned:
-            if available_frames != inputs.num_latent_frames:
-                raise ValueError(
-                    "camera actions must produce exactly one pose per latent frame; "
-                    f"got camera_frames={available_frames}, latent_frames={inputs.num_latent_frames}."
-                )
-        else:
-            if available_frames < inputs.num_frames:
-                raise ValueError(
-                    "camera trajectory frames must be at least num_frames; "
-                    f"got camera_frames={available_frames}, num_frames={inputs.num_frames}."
-                )
-            trajectory = CameraTrajectory(
-                poses=trajectory.poses[: inputs.num_frames],
-                intrinsics=trajectory.intrinsics[: inputs.num_frames],
+        if available_frames != inputs.num_latent_frames:
+            raise ValueError(
+                "camera actions must produce exactly one pose per latent frame; "
+                f"got camera_frames={available_frames}, latent_frames={inputs.num_latent_frames}."
             )
-            trajectory = interpolate_camera_trajectory(trajectory, inputs.num_latent_frames)
-        embedding_trajectory = trajectory
-        drop_anchor = False
         if previous is not None:
             embedding_trajectory = CameraTrajectory(
                 poses=torch.cat((previous.poses, trajectory.poses), dim=0),
@@ -1505,8 +1498,7 @@ class LingBotWorldCausalDMDPipeline(
                     dim=0,
                 ),
             )
-            drop_anchor = True
-        elif inputs.camera_actions is not None or latent_aligned:
+        else:
             # Action/interaction integrators return post-action poses. Prepend the
             # known pre-action state (identity for a new session) so the first
             # pose still contributes a framewise delta.
@@ -1522,9 +1514,7 @@ class LingBotWorldCausalDMDPipeline(
                     dim=0,
                 ),
             )
-            drop_anchor = True
         # Realtime interaction cannot see future steps; use the controller translation unit to normalize speed.
-        # Full action_path keeps max-norm.
         camera_embedding = build_plucker_embedding(
             embedding_trajectory,
             height=inputs.height,
@@ -1535,13 +1525,68 @@ class LingBotWorldCausalDMDPipeline(
             dtype=dtype,
             translation_scale=LINGBOT_CONTROLLER_TRANSLATION_UNIT if latent_aligned else None,
         )
-        if drop_anchor:
-            camera_embedding = camera_embedding[1:]
         tail = CameraTrajectory(
             poses=trajectory.poses[-1:].clone(),
             intrinsics=trajectory.intrinsics[-1:].clone(),
         )
-        return _fold_camera_embedding(camera_embedding), tail
+        return _fold_camera_embedding(camera_embedding[1:]), tail
+
+    def _prepare_camera_replay(
+        self,
+        inputs: _LingBotRequestInputs,
+        *,
+        dtype: torch.dtype,
+    ) -> tuple[CameraTrajectory, CameraTrajectory]:
+        """Interpolate a recorded trajectory and prepare its whole-path geometry once."""
+
+        trajectory = inputs.camera_trajectory
+        if trajectory is None:
+            raise RuntimeError("LingBot camera trajectory was not prepared before camera embedding.")
+        available_frames = int(trajectory.poses.shape[0])
+        if available_frames < inputs.num_frames:
+            raise ValueError(
+                "camera trajectory frames must be at least num_frames; "
+                f"got camera_frames={available_frames}, num_frames={inputs.num_frames}."
+            )
+        trajectory = interpolate_camera_trajectory(
+            CameraTrajectory(
+                poses=trajectory.poses[: inputs.num_frames],
+                intrinsics=trajectory.intrinsics[: inputs.num_frames],
+            ),
+            inputs.num_latent_frames,
+        )
+        geometry = prepare_camera_geometry(
+            trajectory,
+            height=inputs.height,
+            width=inputs.width,
+            device=self.device,
+            dtype=dtype,
+        )
+        return trajectory, geometry
+
+    def _replay_camera_block(
+        self,
+        geometry: CameraTrajectory,
+        inputs: _LingBotRequestInputs,
+        *,
+        start_frame: int,
+        stop_frame: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Render latent frames ``[start_frame, stop_frame)`` of prepared whole-path geometry."""
+
+        camera_embedding = render_plucker_embedding(
+            CameraTrajectory(
+                poses=geometry.poses[start_frame:stop_frame],
+                intrinsics=geometry.intrinsics[start_frame:stop_frame],
+            ),
+            height=inputs.height,
+            width=inputs.width,
+            target_height=inputs.height,
+            target_width=inputs.width,
+            dtype=dtype,
+        )
+        return _fold_camera_embedding(camera_embedding)
 
     def advance_conditioning_projection_revision(self) -> None:
         """Call after changing text-encoder or cross-K/V projection dependencies."""
@@ -1776,12 +1821,7 @@ class LingBotWorldCausalDMDPipeline(
             dtype=dtype,
         )
         condition = self._prepare_condition(inputs, dtype=dtype)
-        camera, _ = self._prepare_camera(inputs, dtype=dtype)
-        if camera.shape[2:] != condition.shape[2:]:
-            raise RuntimeError(
-                "folded camera and image condition must share latent frame/height/width geometry; "
-                f"got camera={tuple(camera.shape)}, condition={tuple(condition.shape)}."
-            )
+        camera_trajectory, camera_geometry = self._prepare_camera_replay(inputs, dtype=dtype)
 
         block_frames = int(self.transformer.config.num_frames_per_block)
         # Direct/offline oracle keeps request-local contiguous K/V.
@@ -1795,12 +1835,7 @@ class LingBotWorldCausalDMDPipeline(
         retrieval_poses = None
         memory_config = getattr(self, "_worldkv_config", None)
         if memory_config is not None and memory_config.retrieval_frames:
-            trajectory = CameraTrajectory(
-                poses=inputs.camera_trajectory.poses[: inputs.num_frames],
-                intrinsics=inputs.camera_trajectory.intrinsics[: inputs.num_frames],
-            )
-            trajectory = interpolate_camera_trajectory(trajectory, inputs.num_latent_frames)
-            retrieval_poses = trajectory.poses
+            retrieval_poses = camera_trajectory.poses
         initial_noise = randn_tensor(
             noise_shape,
             generator=inputs.generator,
@@ -1815,10 +1850,23 @@ class LingBotWorldCausalDMDPipeline(
             # position and cache offset used by the Transformer.
             for start_frame in range(0, inputs.num_latent_frames, block_frames):
                 stop_frame = start_frame + block_frames
+                block_condition = condition[:, :, start_frame:stop_frame]
+                camera = self._replay_camera_block(
+                    camera_geometry,
+                    inputs,
+                    start_frame=start_frame,
+                    stop_frame=stop_frame,
+                    dtype=dtype,
+                )
+                if camera.shape[2:] != block_condition.shape[2:]:
+                    raise RuntimeError(
+                        "folded camera and image condition must share latent frame/height/width geometry; "
+                        f"got camera={tuple(camera.shape)}, condition={tuple(block_condition.shape)}."
+                    )
                 generated_blocks.append(
                     self._generate_block(
-                        condition=condition[:, :, start_frame:stop_frame],
-                        camera=camera[:, :, start_frame:stop_frame],
+                        condition=block_condition,
+                        camera=camera,
                         prompt_embeds=prompt_embeds,
                         cache=cache,
                         start_frame=start_frame,
@@ -2138,26 +2186,9 @@ class LingBotWorldCausalDMDPipeline(
             max_sequence_length=inputs.max_sequence_length,
             dtype=dtype,
         )
-        camera_trajectory_cache = None
-        camera_embedding_cache = None
+        camera_trajectory = camera_geometry = None
         if inputs.camera_trajectory is not None:
-            available_frames = int(inputs.camera_trajectory.poses.shape[0])
-            if available_frames < inputs.num_frames:
-                raise ValueError(
-                    "camera trajectory frames must be at least num_frames; "
-                    f"got camera_frames={available_frames}, num_frames={inputs.num_frames}."
-                )
-            truncated = CameraTrajectory(
-                poses=inputs.camera_trajectory.poses[: inputs.num_frames],
-                intrinsics=inputs.camera_trajectory.intrinsics[: inputs.num_frames],
-            )
-            camera_trajectory_cache = interpolate_camera_trajectory(truncated, inputs.num_latent_frames)
-            # Embed the whole trajectory once, exactly as request mode does, and
-            # slice it per block in ``_prepare_next_chunk``. Embedding each chunk
-            # on its own would normalize that block's framewise translations by
-            # its own largest step, so a slow block would be conditioned as
-            # full-speed motion and drift from offline replay of the same path.
-            camera_embedding_cache, _ = self._prepare_camera(inputs, dtype=dtype)
+            camera_trajectory, camera_geometry = self._prepare_camera_replay(inputs, dtype=dtype)
         state.prompt_embeds = prompt_embeds
         state.chunk_index = 0
         state.step_index = 0
@@ -2178,8 +2209,8 @@ class LingBotWorldCausalDMDPipeline(
             "camera_pitch": 0.0,
             "camera_tail": None,
             "camera_action_script": inputs.camera_action_script,
-            "camera_trajectory_cache": camera_trajectory_cache,
-            "camera_embedding_cache": camera_embedding_cache,
+            "camera_trajectory_cache": camera_trajectory,
+            "camera_embedding_cache": camera_geometry,
         }
         self._ar_text_caches(
             prompt_embeds,
@@ -2242,9 +2273,15 @@ class LingBotWorldCausalDMDPipeline(
                 and camera_session.has_received_input
             ):
                 raise ValueError("Cannot use mid-generation camera interaction together with camera_embedding_cache; ")
-            trajectory = extra["camera_trajectory_cache"]
+            trajectory: CameraTrajectory = extra["camera_trajectory_cache"]
             retrieval_pose = trajectory.poses[start_frame + block_frames // 2]
-            camera = extra["camera_embedding_cache"][:, :, start_frame:stop_frame]
+            camera = self._replay_camera_block(
+                extra["camera_embedding_cache"],
+                inputs,
+                start_frame=start_frame,
+                stop_frame=stop_frame,
+                dtype=extra["dtype"],
+            )
             camera_tail = CameraTrajectory(
                 poses=trajectory.poses[stop_frame - 1 : stop_frame].clone(),
                 intrinsics=trajectory.intrinsics[stop_frame - 1 : stop_frame].clone(),

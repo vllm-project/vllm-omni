@@ -422,6 +422,32 @@ def _prepare_framewise_poses(
     return relative_poses
 
 
+def prepare_camera_geometry(
+    trajectory: CameraTrajectory,
+    *,
+    height: int,
+    width: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    translation_scale: float | None = None,
+) -> CameraTrajectory:
+    """Prepare normalized framewise poses and requested-resolution intrinsics on ``device``."""
+
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"dtype must be floating point, got {dtype}")
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    poses = _prepare_framewise_poses(
+        trajectory.poses.to(device=device, dtype=compute_dtype),
+        translation_scale=translation_scale,
+    )
+    intrinsics = trajectory.intrinsics.to(device=device, dtype=compute_dtype).clone()
+    intrinsics[:, (0, 2)] *= width / _REFERENCE_WIDTH
+    intrinsics[:, (1, 3)] *= height / _REFERENCE_HEIGHT
+    if torch.any(intrinsics[:, :2] == 0):
+        raise ValueError("camera focal lengths fx and fy must be non-zero")
+    return CameraTrajectory(poses=poses, intrinsics=intrinsics)
+
+
 def build_plucker_embedding(
     trajectory: CameraTrajectory,
     *,
@@ -445,20 +471,38 @@ def build_plucker_embedding(
     for name, value in dimensions.items():
         if value <= 0:
             raise ValueError(f"{name} must be positive, got {value}")
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-        raise ValueError(f"dtype must be floating point, got {dtype}")
-
-    # Compute geometry in at least FP32, then cast at the model boundary.
-    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-    poses = _prepare_framewise_poses(
-        trajectory.poses.to(device=device, dtype=compute_dtype),
-        translation_scale=translation_scale,
+    return render_plucker_embedding(
+        prepare_camera_geometry(
+            trajectory,
+            height=height,
+            width=width,
+            device=device,
+            dtype=dtype,
+            translation_scale=translation_scale,
+        ),
+        height=height,
+        width=width,
+        target_height=target_height,
+        target_width=target_width,
+        dtype=dtype,
     )
-    intrinsics = trajectory.intrinsics.to(device=device, dtype=compute_dtype).clone()
-    intrinsics[:, (0, 2)] *= width / _REFERENCE_WIDTH
-    intrinsics[:, (1, 3)] *= height / _REFERENCE_HEIGHT
-    if torch.any(intrinsics[:, :2] == 0):
-        raise ValueError("camera focal lengths fx and fy must be non-zero")
+
+
+def render_plucker_embedding(
+    geometry: CameraTrajectory,
+    *,
+    height: int,
+    width: int,
+    target_height: int,
+    target_width: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Project geometry from ``prepare_camera_geometry`` to per-pixel ray channels."""
+
+    poses = geometry.poses
+    intrinsics = geometry.intrinsics
+    device = poses.device
+    compute_dtype = poses.dtype
 
     # Sample requested-pixel coordinates directly at the conditioning resolution.
     x_coordinates = (torch.arange(target_width, device=device, dtype=compute_dtype) + 0.5) * (width / target_width)

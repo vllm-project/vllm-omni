@@ -28,6 +28,8 @@ else:
 build_plucker_embedding = _CAMERA_MODULE.build_plucker_embedding
 interpolate_camera_trajectory = _CAMERA_MODULE.interpolate_camera_trajectory
 load_camera_trajectory = _CAMERA_MODULE.load_camera_trajectory
+prepare_camera_geometry = _CAMERA_MODULE.prepare_camera_geometry
+render_plucker_embedding = _CAMERA_MODULE.render_plucker_embedding
 resolve_trusted_action_directory = _CAMERA_MODULE.resolve_trusted_action_directory
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -481,6 +483,41 @@ def test_build_plucker_embedding_normalizes_framewise_translation_by_max_norm(
     wasd[1, 2, 3] = LINGBOT_CONTROLLER_TRANSLATION_UNIT
     wasd_origin = build_plucker_embedding(_trajectory(wasd), **kwargs)[1, :3, 0, 0]
     torch.testing.assert_close(wasd_origin, torch.tensor([0.0, 0.0, 1.0]))
+
+
+@pytest.mark.parametrize("offset", [1000.0, 10000.0])
+def test_sliced_prepared_geometry_renders_the_whole_path_embedding_exactly(offset: float) -> None:
+    yaw = 0.1 * torch.arange(9)
+    poses = torch.eye(4).repeat(9, 1, 1)
+    poses[:, 0, 0] = torch.cos(yaw)
+    poses[:, 0, 2] = torch.sin(yaw)
+    poses[:, 2, 0] = -torch.sin(yaw)
+    poses[:, 2, 2] = torch.cos(yaw)
+    poses[:, 0, 3] = offset + 0.01 * torch.arange(9)
+    poses[:, 2, 3] = offset
+    trajectory = _trajectory(poses)
+    kwargs = {"height": 8, "width": 12, "target_height": 4, "target_width": 6, "dtype": torch.float32}
+    whole = build_plucker_embedding(trajectory, device=torch.device("cpu"), **kwargs)
+
+    geometry = prepare_camera_geometry(
+        trajectory,
+        height=8,
+        width=12,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+
+    assert geometry.poses.shape == (9, 4, 4) and geometry.intrinsics.shape == (9, 4)
+    for start in (0, 3, 6):
+        block = render_plucker_embedding(
+            CameraTrajectory(
+                poses=geometry.poses[start : start + 3],
+                intrinsics=geometry.intrinsics[start : start + 3],
+            ),
+            **kwargs,
+        )
+        assert block.shape == (3, 6, 4, 6)
+        torch.testing.assert_close(block, whole[start : start + 3], rtol=0.0, atol=0.0)
 
 
 def test_build_plucker_embedding_interpolates_raw_poses_before_framewise_conversion() -> None:
