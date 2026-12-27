@@ -1818,7 +1818,16 @@ def test_truncate_transcript_falls_back_without_tokens_or_duration() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    ["during_created", "before_start", "before_submit", "revoked", "after_submit", "skip_cache", "submit_error"],
+    [
+        "during_created",
+        "created_error",
+        "before_start",
+        "before_submit",
+        "revoked",
+        "after_submit",
+        "skip_cache",
+        "submit_error",
+    ],
 )
 async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     websocket = _FakeWebSocket()
@@ -1837,10 +1846,6 @@ async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatc
             "mm_hashes": {"audio": ["old", "new_audio"], "image": ["new_image"]},
             "mm_kwargs": {"audio": [None, object()], "image": [object()]},
         }
-
-    async def cancel_send(event: Any) -> None:
-        assert event.type == "response.created"
-        raise asyncio.CancelledError
 
     async def abort(_request_id: str) -> None:
         if scenario == "revoked" and signal is not None and not signal.done():
@@ -1864,11 +1869,19 @@ async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatc
     connection.engine.default_sampling_params_list = []
 
     create = types.ResponseCreateEvent(type="response.create", event_id="evt_create")
-    if scenario == "during_created":
-        monkeypatch.setattr(connection, "_send_event", cancel_send)
-        with pytest.raises(asyncio.CancelledError):
+    if scenario in {"during_created", "created_error"}:
+        error = RuntimeError("send failed") if scenario == "created_error" else asyncio.CancelledError()
+
+        async def fail_send(event: Any) -> None:
+            assert event.type == "response.created"
+            raise error
+
+        monkeypatch.setattr(connection, "_send_event", fail_send)
+        with pytest.raises(type(error)) as caught:
             await connection._handle_response_create(create)
+        assert caught.value is error
         assert connection.session.active_response is None
+        assert connection._response_task is None
     elif scenario == "submit_error":
         await connection._handle_response_create(create)
         assert connection._response_task is not None
@@ -1882,7 +1895,7 @@ async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatc
         cancel = types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel")
         await connection._handle_response_cancel(cancel)
 
-    assert reached.is_set() == (scenario not in {"during_created", "before_start"})
+    assert reached.is_set() == (scenario not in {"during_created", "created_error", "before_start"})
     if scenario == "skip_cache":
         assert signal is None
     expected = [] if scenario in {"after_submit", "skip_cache"} else ["new_audio", "new_image"]

@@ -1312,7 +1312,7 @@ class OpenAIFullDuplexConnection:
                     response=self._response_object(response_id, response, "in_progress"),
                 )
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             invalidate_unsent()
             raise
 
