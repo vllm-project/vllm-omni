@@ -12,7 +12,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import ar_diff
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("used_blocks", [1, 2])
 def test_unaligned_noisy_block_matches_dense_cuda(monkeypatch, used_blocks):
     monkeypatch.delenv("VLLM_OMNI_AR_DIFFUSION_KV_GATHER", raising=False)

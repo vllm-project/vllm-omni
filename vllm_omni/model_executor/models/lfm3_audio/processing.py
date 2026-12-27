@@ -14,6 +14,8 @@ from vllm_omni.model_executor.models.lfm3_omni.processing import (
 
 
 class Lfm3AudioProcessingInfo(Lfm3OmniProcessingInfo):
+    _reference_processor = ("processing_lfm3_audio", "Lfm3AudioProcessor")
+
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None}
 

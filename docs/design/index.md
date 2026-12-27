@@ -19,6 +19,7 @@ implementation contract; it is not, by itself, a general support claim.
 
 - [Full-Duplex Runtime (MiniCPM-o 4.5)](fullduplex.md)
 - [Full-Duplex Runtime (PersonaPlex)](fullduplex-personaplex.md)
+- [Full-Duplex Runtime (AURA_v2)](aura_v2_duplex.md)
 - [Disaggregated Inference](feature/disaggregated_inference.md)
 - [Host Weight Runtime](feature/host_weight_runtime.md)
 - [Async Chunk](feature/async_chunk.md)
@@ -28,8 +29,11 @@ implementation contract; it is not, by itself, a general support claim.
 - [Automatic Prefix Caching in Omni Models](feature/prefix_caching.md)
 - [Mooncake KV and Hidden-State Cache](feature/mooncake_kv_hs_cache.md)
 - [Model-local KV Caches](feature/model_local_kv_caches.md)
-- [Hunyuan AR VAE Request RNG](feature/mm_request_rng.md)
+- [AR VAE Request RNG (HunyuanImage3, BAGEL)](feature/mm_request_rng.md)
 - [Realtime AR-Diffusion Sessions](feature/realtime_ar_diffusion.md)
+- [Hy-SimulMT Streaming Session Contract](feature/hy_simulmt_streaming.md)
+- [Automatic Idle Sleep](feature/consumer_idle_sleep.md)
+- [Duplex Action Capture](feature/duplex_action_capture.md)
 
 ### Communication
 
@@ -46,6 +50,7 @@ implementation contract; it is not, by itself, a general support claim.
 ### Quantization
 
 - [Quantization](feature/quantization.md)
+- [MiniMax-H3 QAT and SLA Inference](feature/minimax_h3_qat_sla.md)
 
 ### Diffusion acceleration
 
@@ -72,6 +77,7 @@ The design contracts separate selection mechanics from backend algorithms:
 
 - [Attention Backend Selection](feature/attention_backend_selection.md)
 - [Attention Execution Contract PoC](feature/attention_execution_contract_poc.md)
+- [MiniMax H3 Attention Strategies](feature/minimax_h3_attention_strategies.md)
 - [Skip-Softmax](feature/skip_softmax.md)
 
 #### CPU offloading
@@ -108,6 +114,7 @@ The design contracts separate selection mechanics from backend algorithms:
     - [Continuous Batching](module/diffusion/continuous_batching.md)
     - [Parallelism](module/diffusion/parallelism.md)
     - [Offloader](module/diffusion/offloader.md)
+    - [Weight Management](module/diffusion/weight_management.md)
 - [Execution Platforms](module/execution_platforms.md)
 - [Cache Management](module/cache_management.md)
 - [Host Weight Runtime](module/host_weight_runtime.md)
@@ -120,5 +127,5 @@ The pre-#5137 pages are preserved in the
 [legacy module archive](module/archive/README.md) for historical reference and
 are not active design contracts.
 
-- [Qwen3-Omni MRv2 performance](qwen3_omni_mrv2_performance.md)
-- [MiniCPM-o 4.5 turn-mode MRv2 performance](minicpm_o45_mrv2_performance.md)
+- [Qwen3-Omni streaming performance](qwen3_omni_streaming_performance.md)
+- [MiniCPM-o 4.5 turn-mode performance](minicpm_o45_turn_performance.md)

@@ -149,3 +149,23 @@ def test_level1_sleep_saves_nothing(monkeypatch):
     worker.sleep(level=1)
 
     assert getattr(worker, "_sleep_saved_tensors", None) is None
+
+
+def test_auxiliary_graphs_are_captured_before_extensible_kv_measurement(monkeypatch):
+    import inspect
+
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    # OmniGPUWorkerBase captures model-owned graphs from this vLLM hook. Fail
+    # if an upgrade moves it after the KV measurement or before graph capture.
+    source = inspect.getsource(GPUWorker._compile_or_warm_up_model)
+    capture = source.index("self.model_runner.capture_model()")
+    hook = source.index("self._maybe_activate_jit_monitor()")
+    measure = source.index("measure_kv_cache_blocks(")
+    assert capture < hook < measure
+
+    events: list[str] = []
+    monkeypatch.setattr(OmniGPUWorkerBase, "_capture_auxiliary_graphs", lambda self: events.append("auxiliary"))
+    monkeypatch.setattr(GPUWorker, "_maybe_activate_jit_monitor", lambda self: events.append("jit"))
+    OmniGPUWorkerBase._maybe_activate_jit_monitor(object.__new__(OmniGPUWorkerBase))
+    assert events == ["auxiliary", "jit"]

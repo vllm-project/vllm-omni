@@ -15,9 +15,9 @@ import math
 import os
 import re as re_module
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -71,6 +71,7 @@ from vllm_omni.experimental.world_models.session_state import (
     resolve_session_state_config,
 )
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 logger = logging.getLogger(__name__)
@@ -377,16 +378,19 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         """
         super().__init__()
 
-        # DreamZero is engine-only: every KV access in forward() routes through
-        # the AR-Diffusion engine's pool-backed state. Fail fast here — a stale
-        # or programmatic config that leaves engine_backend="default" would
-        # otherwise only crash mid-forward on the first KV access.
-        engine_backend = str(getattr(od_config, "engine_backend", "") or "")
-        if "ar_diffusion" not in engine_backend.lower().replace("-", "_"):
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+        from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+        # Every forward uses the AR runner's pool-backed KV state.
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(od_config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(od_config, "diffusion_model_runner_cls", None),
+        )
+        if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError(
-                "DreamZeroPipeline requires the AR-Diffusion engine; set "
-                "engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine "
-                f"in the deploy config (got engine_backend={engine_backend!r})."
+                "DreamZeroPipeline requires ARDiffusionModelRunner. Set "
+                "diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner "
+                f"in the deploy config (resolved runner: {runner_cls.__name__})."
             )
 
         model_path = od_config.model
@@ -405,6 +409,7 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         action_head_cfg = root_cfg["action_head_cfg"]
         ah_config = action_head_cfg["config"]
         diffusion_model_cfg = ah_config["diffusion_model_cfg"]
+        self._validate_policy_server_config(model_config.get("policy_server_config"), ah_config)
 
         # ---- Tokenizer ----
         tokenizer_source = od_config.model_paths.get("tokenizer", "google/umt5-xxl")
@@ -461,6 +466,9 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         transformer_kwargs["action_dim"] = ah_config["action_dim"]
         transformer_kwargs["max_state_dim"] = ah_config["max_state_dim"]
         transformer_kwargs["num_frame_per_block"] = ah_config["num_frame_per_block"]
+        transformer_kwargs["quant_config"] = resolve_component_quant_config(
+            od_config.quantization_config, "transformer"
+        )
         self.transformer = CausalWanModel(**transformer_kwargs)
 
         self.scheduler = FlowUniPCMultistepScheduler(
@@ -594,6 +602,43 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         except Exception:
             logger.warning("Failed to load %s from %s", relative_path, model_path)
             return None
+
+    def _validate_policy_server_config(
+        self, policy_server_config: Mapping[str, Any] | None, action_head_config: Mapping[str, Any]
+    ) -> None:
+        """Fail fast if the OpenPI handshake drifts from the loaded checkpoint.
+
+        ``policy_server_config`` is sent verbatim to OpenPI clients and bounds
+        every returned chunk. A returned chunk is ``action_horizon`` steps of
+        the checkpoint's ``action_dim`` values (from ``action_head_config``),
+        cut to the default embodiment transform's ``ACTION_DIM`` (8 for DROID).
+        Fields the handshake omits are not checked.
+
+        Raises:
+            ValueError: A declared ``action_horizon`` or ``action_dim`` differs
+                from the chunk shape the pipeline returns.
+            KeyError: ``action_dim`` is declared and the default embodiment has
+                no registered transform.
+        """
+        if not isinstance(policy_server_config, Mapping):
+            return
+        horizon = policy_server_config.get("action_horizon")
+        if horizon is not None and horizon != action_head_config["action_horizon"]:
+            raise ValueError(
+                f"policy_server_config.action_horizon={horizon!r} does not match "
+                f"the checkpoint's action_horizon ({action_head_config['action_horizon']})."
+            )
+        action_dim = policy_server_config.get("action_dim")
+        if action_dim is not None:
+            embodiment = self.default_robot_embodiment
+            transform_dim = get_transform(embodiment).ACTION_DIM
+            output_dim = min(action_head_config["action_dim"], transform_dim)
+            if action_dim != output_dim:
+                raise ValueError(
+                    f"policy_server_config.action_dim={action_dim!r} does not match the returned "
+                    f"action width ({output_dim}): checkpoint action_dim "
+                    f"{action_head_config['action_dim']}, {embodiment!r} transform ACTION_DIM {transform_dim}."
+                )
 
     # -----------------------------------------------------------------------
     # CFGParallelMixin overrides

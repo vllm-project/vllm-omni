@@ -38,6 +38,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.metrics.execution import execution_facts
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -127,11 +128,12 @@ class _PublishingRequestPipeline(DenoiseProgressMixin):
 
     supports_request_batch = True
 
-    def __init__(self, layer, *, fail_step=None, error=None, actual_steps=None):
+    def __init__(self, layer, *, fail_step=None, error=None, actual_steps=None, num_sequences=1):
         self.layer = layer
         self.actual_steps = actual_steps
         self.fail_step = fail_step
         self.error = error
+        self.num_sequences = num_sequences
         self.selected: list[tuple[Any, ...]] = []
         self.bound_schedules: list[Any] = []
 
@@ -144,13 +146,14 @@ class _PublishingRequestPipeline(DenoiseProgressMixin):
         if total is None:
             total = batch.requests[0].sampling_params.num_inference_steps
         self._select("encode")
-        begin_scheduled_denoise(total)
-        for step in range(total):
-            self.record_denoise_step(step, total_steps=total)
-            if step == self.fail_step:
-                raise self.error
-            self._select(step)
-        self.record_denoise_step(None)
+        for _ in range(self.num_sequences):
+            begin_scheduled_denoise(total)
+            for step in range(total):
+                self.record_denoise_step(step, total_steps=total)
+                if step == self.fail_step:
+                    raise self.error
+                self._select(step)
+            self.record_denoise_step(None)
         self._select("decode")
         return [DiffusionOutput(output={"request_id": request.request_id}) for request in batch.requests]
 
@@ -171,14 +174,19 @@ def test_request_runner_override_replaces_or_disables_default(
     attention_env, runner_platform, schedule, bound, expected
 ):
     config = _runner_config(_service())
+    config.enable_execution_summary = True
     layer = attention_env.build(config)
     pipeline = _PublishingRequestPipeline(layer)
     runner = _make_runner(pipeline, config)
 
-    DiffusionModelRunner.execute_model(runner, _request("req-a", schedule=schedule))
+    request = _request("req-a", schedule=schedule)
+    output = DiffusionModelRunner.execute_model(runner, request)
 
     assert pipeline.bound_schedules == [bound]
     assert [name for _phase, name in _names(layer, pipeline.selected)] == expected
+    runtime = execution_facts(request, output, None, config, None)["runtime"]
+    assert runtime["attention_schedule"] == (schedule or None)
+    assert runtime["prompt_embed_cache"] is False
 
 
 @pytest.mark.parametrize(
@@ -219,14 +227,33 @@ def test_request_runner_serves_an_inherited_default_longer_than_the_sequence(att
         profiles=_service().profiles, default=[{"start": 0, "end": 6, "profile": "dense"}]
     )
     config = _runner_config(service)
+    config.enable_execution_summary = True
     layer = attention_env.build(config)
     pipeline = _PublishingRequestPipeline(layer, actual_steps=4)
     runner = _make_runner(pipeline, config)
+    runner.prompt_embed_cache = SimpleNamespace(enabled=True, stats=dict)
 
-    output = DiffusionModelRunner.execute_model(runner, _request("req-a", steps=8))
+    request = _request("req-a", steps=8)
+    output = DiffusionModelRunner.execute_model(runner, request)
 
     assert output.error is None
     assert [name for _phase, name in _names(layer, pipeline.selected)] == ["base", *["dense"] * 4, "base"]
+    runtime = execution_facts(request, output, None, config, None)["runtime"]
+    assert runtime["attention_schedule"] == [{"start": 0, "end": 4, "profile": "dense"}]
+    assert runtime["prompt_embed_cache"] is True
+
+
+def test_execution_summary_retains_ranges_from_each_denoise_sequence(attention_env, runner_platform):
+    config = _runner_config(_service())
+    config.enable_execution_summary = True
+    layer = attention_env.build(config)
+    runner = _make_runner(_PublishingRequestPipeline(layer, num_sequences=2), config)
+    ranges = [{"start": 0, "end": 1, "profile": "dense"}]
+    request = _request("multi-sequence", schedule=ranges)
+
+    output = runner.execute_model(request)
+
+    assert execution_facts(request, output, None, config, None)["runtime"]["attention_schedule"] == ranges * 2
 
 
 @pytest.mark.parametrize("batch_size", [1, 2])

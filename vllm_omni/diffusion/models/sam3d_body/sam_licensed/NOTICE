@@ -1,0 +1,84 @@
+SAM 3D Body derived code
+========================
+
+The Python files in this directory are adapted from Meta's SAM 3D Body
+reference implementation:
+
+    https://github.com/facebookresearch/sam-3d-body
+    Revision: b5c765a0d89d789985e186d396315e7590887b94
+    Copyright (c) Meta Platforms, Inc. and affiliates.
+
+They are distributed under the SAM License, reproduced in the LICENSE file
+next to this notice, and NOT under the Apache License 2.0 that covers the rest
+of vLLM-Omni.
+
+The SAM License is not an open-source license. Among its terms, by section of
+the LICENSE file:
+
+  1.a: the license granted is "non-exclusive, worldwide, non-transferable and
+      royalty-free" and "limited".
+  1.b.i: if you distribute the SAM Materials or derivative works of them, or
+      make them available to a third party, "you may only do so under the terms
+      of this Agreement and you shall provide a copy of this Agreement with any
+      such SAM Materials".
+  1.b.ii: "If you submit for publication the results of research you perform
+      on, using, or otherwise in connection with SAM Materials, you must
+      acknowledge the use of SAM Materials in your publication."
+  1.b.iii: your use "must comply with applicable laws and regulations,
+      including Trade Control Laws and applicable privacy and data protection
+      laws".
+  1.b.iv: your use "will not involve or encourage others to reverse engineer,
+      decompile or discover the underlying components of the SAM Materials".
+  1.b.v: "You are not the target of Trade Controls and your use of SAM
+      Materials must comply with Trade Controls. You agree not to use, or
+      permit others to use, SAM Materials for any activities subject to the
+      International Traffic in Arms Regulations (ITAR) or end uses prohibited
+      by Trade Controls, including those related to military or warfare
+      purposes, nuclear industries or applications, espionage, or the
+      development or use of guns or illegal weapons."
+  5.b: if you institute "litigation or other proceedings against Meta or any
+      entity" alleging that the SAM Materials, outputs or results infringe
+      rights "owned or licensable by you", then "any licenses granted to you
+      under this Agreement shall terminate as of the date such litigation or
+      claim is filed or instituted"; and "You will indemnify and hold harmless
+      Meta from and against any claim by any third party arising out of or
+      related to your use or distribution of the SAM Materials."
+  6: "Meta may terminate this Agreement if you are in breach of any term or
+      condition of this Agreement. Upon termination of this Agreement, you
+      shall delete and cease use of the SAM Materials."
+  8: "Meta may modify this Agreement from time to time"; "All such changes will
+      be effective immediately. Your continued use of the SAM Materials after
+      any modification to this Agreement constitutes your agreement to such
+      modification."
+
+This list is not complete and is not legal advice. Read the license before
+using, modifying or redistributing the checkpoints or the derived code.
+
+Each file names the upstream files it is derived from in its module docstring:
+
+    sam3d_body_model.py  network, heads and decoder (body-only inference)
+    mhr_params.py        continuous pose -> MHR rig parameter conversions
+    transforms.py        person-crop preprocessing and default intrinsics
+    keypoints.py         the 70 keypoint names and skeleton links
+
+The LICENSE file is the upstream LICENSE (sha256
+b3a5a0e2d973ab80e6610ccf1cffc40756050d0ace3cd4fec879b3ec290b2e9b) with
+trailing whitespace removed from line ends; the wording is unchanged.
+
+Not covered by this notice, and not derived from the SAM-licensed code:
+
+  * The image encoder (../backbone.py) is built from the Apache-2.0
+    DINOv3 implementation in Hugging Face Transformers. Its weights are part
+    of the SAM-licensed checkpoint.
+  * The body rig (loaded in ../pipeline_sam3d_body.py) is `assets/mhr_model.pt` from the
+    checkpoint repository. That file is byte-identical to
+    assets/mhr_model.pt in the assets.zip of Meta's MHR release v1.2.2
+    (https://github.com/facebookresearch/MHR; sha256
+    352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc), which
+    is licensed under Apache-2.0.
+  * The pipeline, request handling, API route, tests and documentation are
+    vLLM-Omni contributions under Apache-2.0.
+
+The model weights (`facebook/sam-3d-body-dinov3`) are not part of this
+repository; they are downloaded from the Hugging Face Hub under the SAM
+License.

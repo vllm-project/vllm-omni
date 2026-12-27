@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch.nn as nn
 
 from vllm_omni.diffusion.models.magi2.turbo_vae import (
     Magi2TurboVAEDecoder,
+    _RMSNorm,
     extract_turbo_decoder_state_dict,
     turbo_unpatchify,
 )
@@ -64,3 +69,45 @@ def test_turbo_temporal_tiles_preserve_chunk_overlap_contract():
     decoder.latent_std = torch.ones(1, device="meta")
     prepared, _ = decoder._prepare_latent(latent)
     assert prepared.device.type == "meta"
+
+
+@pytest.mark.parametrize("activation", [None, nn.SiLU(), nn.ReLU()])
+def test_turbo_norm_cpu_fallback(activation):
+    eps = 1e-6 if activation is None else 1e-8
+    norm = _RMSNorm(eps)
+    x = torch.randn(2, 64, 2, 3, 5, dtype=torch.bfloat16).transpose(-1, -2)
+    with torch.inference_mode():
+        expected = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + eps)).to(x.dtype)
+        if activation is not None:
+            expected = activation(expected)
+        torch.testing.assert_close(norm(x, activation), expected, rtol=0, atol=0)
+    assert not norm.state_dict()
+
+
+@pytest.mark.parametrize("package", [None, ModuleType("mindiesd")])
+def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
+    pytest.importorskip("torch_npu")
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    monkeypatch.setitem(sys.modules, "mindiesd", package)
+    assert turbo_vae_norm.try_rmsnorm_activation(torch.ones(1), 1e-8, None) is None
+
+
+@pytest.mark.parametrize(("activation", "name"), [(None, None), (nn.SiLU(), "silu"), (nn.ReLU(), "relu")])
+def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
+    pytest.importorskip("torch_npu")
+    from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
+
+    sd = ModuleType("mindiesd")
+    op = Mock()
+    monkeypatch.setattr(sd, "channel_rms_norm_act", op, raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", sd)
+    x = torch.ones(1, 64, 1, 1, 1)
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
+    op.assert_not_called()
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is op.return_value
+    op.assert_called_once_with(x, 1e-8, name, fused=None)
+    for error in (RuntimeError, ImportError):
+        op.side_effect = error("launch failed")
+        with pytest.raises(error, match="launch failed"):
+            turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)

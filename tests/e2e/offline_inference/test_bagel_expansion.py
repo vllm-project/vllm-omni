@@ -56,6 +56,7 @@ _OMNI_RUNNER_PARAM = (
 def _configure_sampling_params(omni: Omni, num_inference_steps: int = 10) -> list[OmniSamplingParams]:
     params_list = omni.default_sampling_params_list
     if len(params_list) > 1:
+        params_list[1].seed = 52
         params_list[1].num_inference_steps = num_inference_steps
         params_list[1].extra_args = {
             "cfg_text_scale": 4.0,
@@ -141,7 +142,7 @@ def _make_file_lora_request(adapter_dir: Path) -> LoRARequest:
 @pytest.mark.slow
 @pytest.mark.diffusion
 @pytest.mark.parametrize("omni_runner", [_OMNI_RUNNER_PARAM], indirect=True)
-@hardware_test(res={"cuda": "H100", "rocm": "MI325"})
+@hardware_test(res={"cuda": "H100", "rocm": "MI300"})
 def test_bagel_lora_scale_and_deactivation(omni_runner: OmniRunner, tmp_path) -> None:
     """Validate LoRA effect, bounded perturbation, and clean deactivation."""
     omni = omni_runner.omni
