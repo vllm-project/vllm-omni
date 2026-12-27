@@ -35,11 +35,8 @@ for the visibility contract.
 
 The `duo` topology runs Intent, Realization and Codec in that order; the `codec`
 stage is the only `final_output` because a chunk publishes an MP4 carrying both
-tracks. Online serving is opt-in through a deploy config that selects
-`session_mode: duplex` — `vllm_omni/deploy/duo_dmd.yaml` (4 DMD evaluations,
-flow shift 5) and `vllm_omni/deploy/duo_tp8_shared.yaml` (ASR + Intent TP4 +
-Realization TP8 + four codec tile lanes). Check the device assignments and
-memory budgets against your own system before using them.
+tracks. The bundled `duo_causal_4gpu.yaml` exercises Realization only. Full duplex
+serving requires a separate deployment configuration and remains unverified.
 
 The default offline sampler for the causal-base checkpoint is Euler, 50 steps,
 flow shift 1.0 — that is what `realization/complete.json` records.

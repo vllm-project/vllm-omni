@@ -57,8 +57,6 @@ DUO_OPTIONS = {
     "max_sessions": 1,
     "sampling_stage": "causal",
     "flow_shift": 1.0,
-    "fp8_gemm": False,
-    "joint_execution": False,
     "prefix_capacity": 0,
     # The trained causal-base LoRA is exported from realization/dcp/ and applied
     # on top of the frozen backbone; the backbone itself is unadapted.

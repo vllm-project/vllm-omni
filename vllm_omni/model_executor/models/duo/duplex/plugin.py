@@ -356,7 +356,6 @@ class DuoDuplexPlugin(DuplexModelPlugin):
         state.audio_buffer.max_frames = self._frames_per_block()
         state.intent_ready = asyncio.Event()
         state.intent_ready.set()
-        # Admit the sole successor on latent-ready for joint clean execution.
         state.realization_credit = asyncio.Semaphore(1)
         state.capacity = asyncio.Semaphore(3)
         state.schedule = DuoPhaseSchedule(
@@ -874,10 +873,6 @@ class DuoDuplexPlugin(DuplexModelPlugin):
                 raise ValueError("Realization early output requires video/audio latents")
             if state.awaiting_clean or meta.get("commit_nfe") != 0:
                 raise ValueError("Invalid/duplicate final Euler snapshot")
-            if self.options.get("realization_joint_execution", False) and not state.clean_released:
-                # Admission credit only. AV publication still requires clean ACK.
-                state.clean_released = True
-                state.owner.realization_credit.release()
             state.awaiting_clean = True
             mm["realization_codec_route"] = {
                 "height": state.owner.reference.shape[2] * 16,

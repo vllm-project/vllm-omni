@@ -10,7 +10,6 @@ _PROCESSOR = "vllm_omni.model_executor.stage_input_processors.duo"
 DUO_PIPELINE = PipelineConfig(
     model_type="duo",
     model_arch="DuoIntentForConditionalGeneration",
-    default_deploy_config_name="duo_dmd.yaml",
     duplex_plugin="vllm_omni.model_executor.models.duo.duplex.plugin.DuoDuplexPlugin",
     stages=(
         StagePipelineConfig(
@@ -49,7 +48,6 @@ DUO_PIPELINE = PipelineConfig(
 DUO_ASR_PIPELINE = PipelineConfig(
     model_type="duo_asr",
     model_arch="Qwen3ASRForConditionalGeneration",
-    default_deploy_config_name="duo_tp8_shared.yaml",
     duplex_plugin=DUO_PIPELINE.duplex_plugin,
     stages=(
         StagePipelineConfig(

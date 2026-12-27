@@ -30,10 +30,3 @@ def query_partition(query_rows):
     if query_rows >= 128 and 0 < tail < 32:
         return query_rows - tail, tail
     return query_rows, 0
-
-
-def fp8_split_budget(query_rows, heads, sm_count):
-    """One wave of 128-row FP8 tiles, with official FA3 clipping short KV."""
-    tasks = heads * ((query_rows + 127) // 128)
-    ratio = max(1, sm_count // tasks)
-    return min(128, 1 << (ratio.bit_length() - 1))

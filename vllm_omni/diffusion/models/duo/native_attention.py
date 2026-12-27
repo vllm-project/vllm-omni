@@ -36,9 +36,6 @@ def gather_history(
     capacity: tl.constexpr,
     hd: tl.constexpr,
     B: tl.constexpr,  # noqa: N803
-    scales=None,
-    head_dim: tl.constexpr = 128,
-    fp8: tl.constexpr = False,
 ):
     x = tl.program_id(0) * B + tl.arange(0, B)
     # A 512-page TP4 pool has more than 2**31 elements across 50 layers.
@@ -49,10 +46,6 @@ def gather_history(
     channel = x % hd
     slot = tl.load(slots + group * slot_cap + row, row < past_rows, 0)
     value = tl.load(storage + (layer * 2 + side) * physical_rows * hd + slot * hd + channel, row < past_rows, 0)
-    if fp8:
-        h = hd // head_dim
-        descale = tl.load(scales + (layer * 2 + side) * h + channel // head_dim)
-        value = tl.minimum(tl.maximum(value.to(tl.float32) / descale, -448.0), 448.0)
     tl.store(workspace + (layer * 2 + side) * capacity * hd + x, value, row < past_rows)
 
 
@@ -71,9 +64,6 @@ def append_current(
     vs0: tl.constexpr,
     vs1: tl.constexpr,
     B: tl.constexpr,  # noqa: N803
-    k_scale=None,
-    v_scale=None,
-    fp8: tl.constexpr = False,
     text_capacity: tl.constexpr = 0,
     text_valid_rows=None,
 ):
@@ -84,9 +74,6 @@ def append_current(
     offset = tl.load(past_rows)
     key = tl.load(k + row * ks0 + head * ks1 + dim, row < n, 0)
     value = tl.load(v + row * vs0 + head * vs1 + dim, row < n, 0)
-    if fp8:
-        key = tl.minimum(tl.maximum(key.to(tl.float32) / tl.load(k_scale + head), -448.0), 448.0)
-        value = tl.minimum(tl.maximum(value.to(tl.float32) / tl.load(v_scale + head), -448.0), 448.0)
     target = row
     active = row < n
     if text_capacity:
@@ -144,17 +131,6 @@ class RealizationNativeAttention:
             raise ValueError("Realization attention policy must be legacy, fa3_auto or fa3_unified")
         if self.policy in ("fa3_auto", "fa3_unified") and version != 3:
             raise ValueError(f"{self.policy} policy requires official FA3")
-        self.fp8_attention = os.environ.get("DUO_FP8_ATTENTION", "0") == "1"
-        self.fp8_precondition = self.fp8_attention and os.environ.get("DUO_FP8_PRECONDITION", "0") != "0"
-        self.fp8_incremental = self.fp8_attention and os.environ.get("DUO_FP8_PRECONDITION") == "incremental"
-        self.fp8_fa3_library = None
-        fp8_library = os.environ.get("DUO_FP8_FA3_LIBRARY")
-        if self.fp8_incremental and fp8_library:
-            if self.policy not in ("fa3_auto", "fa3_unified"):
-                raise ValueError("FP8 FA3 library requires official FA3 scheduling")
-            from .fp8_fa3 import load_library
-
-            self.fp8_fa3_library = load_library(fp8_library)
         self.plan, self.version, self.function = plan, version, function
         self.metadata_version = -1
         self.state = None
@@ -240,8 +216,6 @@ class RealizationNativeAttention:
         p.lengths.copy_(torch.tensor(lengths, dtype=torch.int32))
 
     def prepare(self, groups, cache, pool):
-        if self.plan.text_valid_rows is not None and (self.fp8_attention and not self.fp8_incremental):
-            raise ValueError("Text graph buckets support dense BF16 or incremental FP8 FA3")
         p = self.plan
         if self.metadata_version != p.metadata_updates:
             layout = _layout(p, groups, cache)
@@ -255,19 +229,6 @@ class RealizationNativeAttention:
                 dtype=pool.storage.dtype,
             )
         n = self.past_count
-        if self.fp8_attention:
-            if self.fp8_incremental:
-                self.calibration = pool._realization_fp8_calibration
-                self.kv_scales = self.calibration["scales"][:, 1:]
-                self.clip_counts = pool._realization_fp8_clips
-                self.audit = pool._realization_fp8_audit
-            elif self.fp8_precondition:
-                from .fp8_precondition import prepare
-
-                prepare(self, pool)
-            else:
-                self.kv_scales = pool._realization_fp8_scales
-            self.text_backend = "fa3"
         if self.policy == "fa3_unified" and not hasattr(self, "unified_geometry"):
             from .fa3_policy import query_partition, split_budget
 
@@ -278,36 +239,18 @@ class RealizationNativeAttention:
             sms = current_platform.num_compute_units(pool.storage.device.index)
             self.media_partitions = split_budget(main, pool.storage.shape[-2], sms)
             # Single-row text is a bandwidth-oriented decode workload.
-            if self.text_rows == 1 and not self.fp8_attention:
+            if self.text_rows == 1:
                 self.text_backend = "flashinfer_fa2"
             self.broadcast_partition_q = self.media_partitions > 1
             self.unified_geometry = (main, tail)
-        if self.fp8_precondition:
-            if self.policy == "fa3_unified":
-                from vllm.platforms import current_platform
-
-                from .fa3_policy import fp8_split_budget
-
-                sms = current_platform.num_compute_units(pool.storage.device.index)
-                self.media_splits = fp8_split_budget(self.rows - self.text_rows, pool.storage.shape[-2], sms)
-            self.media_partitions = 1
-            self.broadcast_partition_q = False
-        if self.fp8_fa3_library is not None:
-            self.media_splits = 1
-        if self.fp8_attention and not self.fp8_precondition and not hasattr(self, "fp8_partition_scales"):
-            self.fp8_partition_scales = (
-                self.kv_scales[:, :, None, :].expand(-1, -1, self.media_partitions, -1).contiguous()
-            )
         stream = torch.cuda.current_stream(pool.storage.device).cuda_stream
         if not hasattr(pool, "_realization_native_attention"):
             layers, _, _, _, h, d = pool.storage.shape
             pool._realization_native_attention = dict(
-                buffer=None
-                if self.fp8_precondition and not self.fp8_incremental
-                else torch.empty(
+                buffer=torch.empty(
                     (layers, 2, p.capacity, h, d),
                     device=p.slots.device,
-                    dtype=torch.float8_e4m3fn if self.fp8_attention else pool.storage.dtype,
+                    dtype=pool.storage.dtype,
                 ),
                 capacity=p.capacity,
                 cache=None,
@@ -320,14 +263,10 @@ class RealizationNativeAttention:
         if state["capacity"] != p.capacity or state["stream"] != stream:
             raise RuntimeError("Native Realization attention staging capacity or serialized stream changed")
         self.state = state
-        if self.fp8_incremental and not getattr(self, "joint_private", False):
-            from .fp8_incremental import stage_history
-
-            stage_history(self, pool, cache, state)
         needs_pack = state["cache"] is not cache or state["spans"] != self.spans
         if state.get("base", 0) + n + self.rows > p.capacity:
             needs_pack = True
-        if (needs_pack and not self.fp8_incremental) or (self.fp8_precondition and not self.fp8_incremental):
+        if needs_pack:
             state["base"] = 0
         base = state.get("base", 0)
         if not hasattr(self, "past_rows"):
@@ -381,8 +320,6 @@ class RealizationNativeAttention:
                     if self.policy == "fa3_unified"
                     else (128 if self.media_query_split and count > 128 else count)
                 )
-                if self.fp8_attention:
-                    self.media_main_rows = count
                 self.media_tail_rows = count - self.media_main_rows
                 if self.media_tail_rows and not hasattr(self, "tail_cuq"):
                     self.tail_cuq = torch.tensor([0, self.media_tail_rows], device=p.slots.device, dtype=torch.int32)
@@ -426,7 +363,7 @@ class RealizationNativeAttention:
             self.origin = base
         if needs_pack:
             hd = pool.storage.shape[-2] * pool.storage.shape[-1]
-            if n and not self.fp8_precondition:
+            if n:
                 gather_history[(triton.cdiv(n * hd, 4096), 2, pool.storage.shape[0])](
                     pool.storage,
                     state["buffer"],
@@ -438,9 +375,6 @@ class RealizationNativeAttention:
                     p.capacity,
                     hd,
                     4096,
-                    scales=self.kv_scales if self.fp8_attention else None,
-                    head_dim=pool.storage.shape[-1],
-                    fp8=self.fp8_attention,
                     num_warps=8,
                 )
             state["cache"], state["spans"] = cache, self.spans
@@ -460,26 +394,19 @@ class RealizationNativeAttention:
         h, d = pool.storage.shape[-2:]
         for i, current in enumerate((self.text_rows, self.rows)):
             length = self.cuk[i][1:] - self.cuk[i][:1]
-            if i == 1 and self.fp8_fa3_library is not None:
-                from .fp8_fa3 import library_metadata
-
-                metadata = library_metadata(
-                    self.fp8_fa3_library, self.rows - self.text_rows, self.plan.capacity, h, d, length, self.cuq[i]
-                )
-            else:
-                metadata = get_scheduler_metadata(
-                    1,
-                    self.text_rows if i == 0 else self.rows - self.text_rows,
-                    self.plan.capacity,
-                    h,
-                    h,
-                    d,
-                    length,
-                    qkv_dtype=torch.float8_e4m3fn if self.fp8_attention else pool.storage.dtype,
-                    cu_seqlens_q=self.cuq[i],
-                    causal=False,
-                    num_splits=self.text_splits if i == 0 else self.media_splits,
-                )
+            metadata = get_scheduler_metadata(
+                1,
+                self.text_rows if i == 0 else self.rows - self.text_rows,
+                self.plan.capacity,
+                h,
+                h,
+                d,
+                length,
+                qkv_dtype=pool.storage.dtype,
+                cu_seqlens_q=self.cuq[i],
+                causal=False,
+                num_splits=self.text_splits if i == 0 else self.media_splits,
+            )
             saved = self.scheduler_metadata[i]
             if saved is None:
                 self.scheduler_metadata[i] = metadata
@@ -492,10 +419,6 @@ class RealizationNativeAttention:
         p = self.plan
         if self.state is None or k.shape[0] != self.rows:
             raise ValueError("Native Realization attention requires prepared matching geometry")
-        if self.fp8_attention:
-            from .fp8_attention import fp8_forward
-
-            return fp8_forward(self, q, k, v, layer, scale)
         output = torch.empty_like(q)
         h, d = q.shape[1:]
         ko, vo = self.state["buffer"][layer, 0], self.state["buffer"][layer, 1]

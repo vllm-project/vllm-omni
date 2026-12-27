@@ -160,10 +160,6 @@ class RealizationPagedCachePool:
         if count > self.native.get_num_free_blocks():
             raise MemoryError("Realization page pool exhausted; no partial reservation")
         blocks = tuple(self.native.get_new_blocks(count))
-        if hasattr(self, "_realization_fp8_generations"):
-            self._realization_fp8_allocation += 1
-            for block in blocks:
-                self._realization_fp8_generations[block.block_id] = self._realization_fp8_allocation
         spans, slots, offset = [], [], 0
         for g in new_groups:
             n = g.end - g.start
@@ -186,14 +182,9 @@ class RealizationPagedCachePool:
         if not isinstance(tx, RealizationGraphWriteBinding) and (tx is not self._pending or not tx.pending):
             raise RuntimeError("Stale Realization page write transaction")
         # Only new rows. Never gather/copy historical K/V. index_copy is graph safe.
-        if getattr(self, "_realization_fp8_active", False):
-            from .fp8_incremental import write_layer
-
-            write_layer(self, tx, layer, k, v)
-        else:
-            for side, value in enumerate((k, v)):
-                flat = self.storage[layer, side].flatten(0, 1)
-                flat.index_copy_(0, tx.slots, value.index_select(0, tx.retain).to(flat.dtype))
+        for side, value in enumerate((k, v)):
+            flat = self.storage[layer, side].flatten(0, 1)
+            flat.index_copy_(0, tx.slots, value.index_select(0, tx.retain).to(flat.dtype))
         if not isinstance(tx, RealizationGraphWriteBinding):
             tx.written_layers.add(layer)
 

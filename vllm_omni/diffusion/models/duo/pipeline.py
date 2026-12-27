@@ -53,8 +53,6 @@ class _Session:
     next_block: int
     cache: object
     active: str | None = None
-    active_state: object = None
-    lookahead_state: object = None
     tenant: str = "local"
     touched: float = 0.0
     history_costs: list[tuple[int, int]] = field(default_factory=list)
@@ -157,30 +155,17 @@ class DuoPipeline(nn.Module):
             "fused_denoise",
             "reuse_static_text",
             "merge_fixed_adapter",
-            "joint_execution",
             "defer_clean_until_codec",
-            "joint_early_clean_ack",
-            "fp8_gemm",
-            "joint_separate_projections",
         ):
             self.options.setdefault(name, False)
             if type(self.options[name]) is not bool:
                 raise ValueError("Realization option must be boolean: " + name)
-        if self.options["defer_clean_until_codec"] and self.options["joint_execution"]:
-            raise ValueError("Deferred clean and joint execution are separate scheduling modes")
-        if self.options["joint_execution"] and (
-            od_config.max_num_seqs < 2
-            or not self.options["fused_denoise"]
-            or not self.options["reuse_static_text"]
-            or self.options.get("training_token_budget") is not None
-        ):
-            raise ValueError("Joint Realization requires fused four-step static-text execution and fixed history")
+        if self.options.get("joint_execution") or self.options.get("fp8_gemm"):
+            raise ValueError("Duo does not support joint execution or online FP8 conversion")
         clean_history = self.options.get("clean_history_chunks")
         if clean_history is not None:
             if type(clean_history) is not int or clean_history < 0:
                 raise ValueError("Realization clean_history_chunks must be a nonnegative integer")
-            if self.options["joint_execution"]:
-                raise ValueError("Realization clean_history_chunks requires separate clean execution")
         if self.options["reuse_static_text"] and not self.options["fused_denoise"]:
             raise ValueError("Realization static text reuse requires fused denoise")
         if type(self.options["reuse_time_conditioning"]) is not bool:
@@ -207,10 +192,8 @@ class DuoPipeline(nn.Module):
         )
         self.transformer = DuoTransformer(od_config, quant_config=transformer_quant_config)
         if self.transformer.quant_config is not None:
-            if self.options.get("adapter_path") or self.options["merge_fixed_adapter"] or self.options["fp8_gemm"]:
-                raise ValueError(
-                    "Merged Realization checkpoint cannot apply an adapter, merge, or online FP8 conversion again"
-                )
+            if self.options.get("adapter_path") or self.options["merge_fixed_adapter"]:
+                raise ValueError("Merged Realization checkpoint cannot apply or merge another adapter")
         root = Path(od_config.model)
         subfolder = _resolve_weights_subfolder(root)
         self.weights_sources = [
@@ -228,7 +211,6 @@ class DuoPipeline(nn.Module):
         self.graphs = {}
         self.serial_graph_captures_total = 0
         self._text_graph_prewarm_signatures = {}
-        self.joint_graphs = {}
         self.weight_identity = None
 
     def load_weights(self, weights):
@@ -259,10 +241,6 @@ class DuoPipeline(nn.Module):
                 "quant_method": self.transformer.quant_config.get_name(),
                 "quant_algo": self.transformer.quant_config.quant_method,
             }
-        elif self.options["fp8_gemm"]:
-            from .fp8_linear import install_fp8_body
-
-            fp8_identity = install_fp8_body(self.transformer)
         return self._finish_weight_load(loaded, identity, merge_identity, fp8_identity)
 
     def _load_fixed_adapter(self):
@@ -323,24 +301,6 @@ class DuoPipeline(nn.Module):
         return identity, merge_identity
 
     def _finish_weight_load(self, loaded, identity, merge_identity, fp8_identity):
-        from vllm.distributed import get_tp_group
-
-        fp8_scales_identity = None
-        if os.environ.get("DUO_FP8_ATTENTION", "0") == "1" and os.environ.get("DUO_FP8_PRECONDITION", "0") in (
-            "0",
-            "incremental",
-        ):
-            from vllm.distributed import get_tp_group
-
-            from .weights import file_sha256
-
-            scales_path = os.environ["DUO_FP8_SCALES"].format(rank=get_tp_group().rank_in_group)
-            fp8_scales_identity = file_sha256(scales_path)
-        fp8_fa3_library_identity = None
-        if os.environ.get("DUO_FP8_FA3_LIBRARY"):
-            from .weights import file_sha256
-
-            fp8_fa3_library_identity = file_sha256(os.environ["DUO_FP8_FA3_LIBRARY"])
         self.weight_identity = hashlib.sha256(
             json.dumps(
                 {
@@ -348,12 +308,6 @@ class DuoPipeline(nn.Module):
                     "adapter": identity,
                     "merge": merge_identity,
                     "fp8_gemm": fp8_identity,
-                    # Keep the existing cache identity for supported FA3 paths.
-                    "fp8_fa3": None,
-                    **({"fp8_fa3_library": fp8_fa3_library_identity} if fp8_fa3_library_identity else {}),
-                    "fp8_attention": os.environ.get("DUO_FP8_ATTENTION", "0"),
-                    "fp8_scales": fp8_scales_identity,
-                    "fp8_precondition": os.environ.get("DUO_FP8_PRECONDITION", "0"),
                     "architecture": asdict(self.transformer.arch),
                     "dtype": str(next(self.transformer.parameters()).dtype),
                     "tp": self.od_config.parallel_config.tensor_parallel_size,
@@ -393,20 +347,6 @@ class DuoPipeline(nn.Module):
                 device=next(self.transformer.parameters()).device,
                 prefix_capacity=self.options.get("prefix_capacity", 2),
             )
-            if os.environ.get("DUO_FP8_ATTENTION", "0") == "1" and os.environ.get("DUO_FP8_PRECONDITION", "0") in (
-                "0",
-                "incremental",
-            ):
-                from vllm.distributed import get_tp_group
-
-                path = os.environ["DUO_FP8_SCALES"].format(rank=get_tp_group().rank_in_group)
-                profile = torch.load(path, map_location=self.pool.storage.device, weights_only=True)
-                if os.environ.get("DUO_FP8_PRECONDITION") == "incremental":
-                    from .fp8_incremental import install
-
-                    install(self.pool, profile, layout=self.options.get("fp8_cache_layout"))
-                else:
-                    self.pool._realization_fp8_scales = profile["scales"]
         return self.pool
 
     # Session ids arrive either bare or epoch-qualified (`<id>/epoch/<n>`, see
@@ -590,22 +530,11 @@ class DuoPipeline(nn.Module):
             except Exception:
                 pool.release(cache)
                 raise
-        previous = session.active_state
-        lookahead = bool(
-            self.options["joint_execution"]
-            and previous is not None
-            and session.lookahead_state is None
-            and not previous.extra["realization_condition"].final
-            and previous.extra.get("realization_latent_ready_emitted", False)
-            and previous.step_index == previous.extra["realization_denoise_segments"]
-            and not previous.extra["realization_ack"]
-            and c.block == session.next_block + 1
-        )
         if (
             session.fence != c.fence
             or session.tenant != c.tenant
-            or (session.next_block != c.block and not lookahead)
-            or (session.active is not None and not lookahead)
+            or session.next_block != c.block
+            or session.active is not None
         ):
             raise ValueError("Duplicate/out-of-order Realization block or stale fence")
         if c.reset_media_cache and c.block:
@@ -680,11 +609,7 @@ class DuoPipeline(nn.Module):
             self._prewarm_text_graphs(state, raw_sequence, buckets)
         elif buckets and self.options.get("prewarm_text_graphs", False):
             self._prewarm_text_graphs(state, raw_sequence, buckets)
-        if lookahead:
-            session.lookahead_state = state
-        else:
-            session.active = state.request_id
-            session.active_state = state
+        session.active = state.request_id
         session.touched = now
         return state
 
@@ -749,7 +674,7 @@ class DuoPipeline(nn.Module):
         keys = self._text_graph_prewarm_signatures.get(signature)
         if keys is not None and keys.issubset(self.graphs):
             return
-        if self.options["joint_execution"] or not self.options["fused_denoise"]:
+        if not self.options["fused_denoise"]:
             raise ValueError("Text bucket prewarming requires serial fused four-NFE execution")
         if 2 * len(buckets) > self.options.get("max_graphs", 8):
             raise ValueError("Graph cache must retain chain and clean for every text bucket")
@@ -817,16 +742,9 @@ class DuoPipeline(nn.Module):
     def denoise_step(self, input_batch, *, states=None, **kwargs):
         if not states:
             raise ValueError("Realization step needs runner states")
-        from .joint_execution import execute_joint_pairs
-
-        paired = execute_joint_pairs(self, states) if self.options["joint_execution"] else {}
         outputs = {}
-        # Clean must precede denoise on a geometry-fallback batch too.
         work = sorted(states, key=lambda x: x.extra["realization_condition"].block)
         for state in work:
-            if state.request_id in paired:
-                outputs[state.request_id] = paired[state.request_id]
-                continue
             c = state.extra["realization_condition"]
             try:
                 pool = self._pool()
@@ -851,21 +769,14 @@ class DuoPipeline(nn.Module):
                             state.extra["realization_flow_shift"],
                         )
                         captures_before = slot.capture_count
-                        if (
-                            not commit
-                            and steps == 4
-                            and (segments == 1 or state.extra.get("realization_joint_first_nfe"))
-                        ):
+                        if not commit and steps == 4 and segments == 1:
                             video, audio = slot.run_chain(
                                 seq,
                                 cache=session.cache,
                                 steps=steps,
                                 reuse_static_text=self.options.get("reuse_static_text", False),
-                                start_step=1 if state.extra.get("realization_joint_first_nfe") else 0,
-                                text_cache=state.extra.get("realization_joint_text_output"),
                                 noises=state.extra["realization_noises"],
                             )
-                            state.extra.pop("realization_joint_text_output", None)
                         else:
                             video, audio = slot.run(
                                 seq,
@@ -983,8 +894,6 @@ class DuoPipeline(nn.Module):
                 "metadata": {
                     **output_metadata(self, state, c),
                     "commit_nfe": 0,
-                    "joint_denoise": state.extra.get("realization_joint_denoise", False),
-                    "joint_early_clean_ack": self.options["joint_early_clean_ack"],
                     "graph_text_valid_rows": state.extra["realization_text_valid_rows"],
                     "graph_text_capacity": state.extra["realization_text_capacity"],
                     "serial_graph_captures_total": self.serial_graph_captures_total,
@@ -1023,8 +932,6 @@ class DuoPipeline(nn.Module):
                 "metadata": {
                     **output_metadata(self, state, c),
                     "commit_nfe": 1,
-                    "joint_clean": state.extra.get("realization_joint_clean", False),
-                    "joint_early_clean_ack": self.options["joint_early_clean_ack"],
                     "graph_text_valid_rows": state.extra["realization_text_valid_rows"],
                     "graph_text_capacity": state.extra["realization_text_capacity"],
                     "serial_graph_captures_total": self.serial_graph_captures_total,
@@ -1039,9 +946,7 @@ class DuoPipeline(nn.Module):
             }
         )
         session.next_block += 1
-        session.active_state = session.lookahead_state
-        session.lookahead_state = None
-        session.active = None if session.active_state is None else session.active_state.request_id
+        session.active = None
         session.touched = time.monotonic()
         if c.final:
             self.close_session(c.session_id, c.fence)
@@ -1054,14 +959,13 @@ class DuoPipeline(nn.Module):
 
     def release_request(self, request_id):
         for sid, session in tuple(self.sessions.items()):
-            if session.active == request_id or getattr(session.lookahead_state, "request_id", None) == request_id:
+            if session.active == request_id:
                 self.close_session(sid, session.fence)
 
     def release_captured_graphs(self):
         if self.graphs:
             torch.accelerator.synchronize(next(self.transformer.parameters()).device)
         self.graphs.clear()
-        self.joint_graphs.clear()
         self._text_graph_prewarm_signatures = {}
 
     def close(self):
@@ -1110,9 +1014,6 @@ def get_duo_pre_process_func(od_config):
 
         validate_condition(request.prepared_layout)
         c = request.prepared_layout
-        if od_config.model_config.get("duo", {}).get("joint_execution", False):
-            request.step_lookahead_key = ("realization", c.session_id, c.fence, c.tenant)
-            request.step_lookahead_index = c.block
         s = c.sequence
         # Runner InputBatch stacks latents/text. Model-specific geometry must
         # be part of native scheduler admission, not discovered after stacking.
@@ -1139,19 +1040,12 @@ def output_metadata(self, state, c):
         "media_cache_reset": c.reset_media_cache,
         "sampling_stage": state.extra["realization_sampling_stage"],
         "flow_shift": state.extra["realization_flow_shift"],
-        "fp8_gemm": self.options["fp8_gemm"] or self.transformer.quant_config is not None,
-        "fp8_attention": os.environ.get("DUO_FP8_ATTENTION", "0") == "1",
-        "fp8_fa3_library": Path(os.environ["DUO_FP8_FA3_LIBRARY"]).name
-        if os.environ.get("DUO_FP8_FA3_LIBRARY")
-        else None,
+        "fp8_gemm": self.transformer.quant_config is not None,
         "kv_workspace": {
             key: workspace.get(key, 0)
             for key in ("base", "packs", "packed_rows", "incremental_rows", "compactions", "prefix_moves")
         },
         "attention_policy": os.environ.get("DUO_ATTENTION_POLICY", "legacy"),
-        "joint_graph_slots": len(self.joint_graphs),
-        "joint_graph_captures": sum(g.capture_count for g in self.joint_graphs.values()),
-        "joint_graph_replays": sum(g.replay_count for g in self.joint_graphs.values()),
         "fused_denoise": self.options["fused_denoise"],
         "reuse_static_text": self.options["reuse_static_text"],
         "merge_fixed_adapter": self.options["merge_fixed_adapter"],

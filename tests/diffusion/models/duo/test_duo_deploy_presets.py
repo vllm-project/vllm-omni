@@ -30,7 +30,7 @@ from vllm_omni.config.stage_config import load_deploy_config
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 DEPLOY_DIR = Path("vllm_omni/deploy")
-DUO_PRESETS = ("duo_causal_4gpu.yaml", "duo_dmd.yaml", "duo_tp8_shared.yaml")
+DUO_PRESETS = ("duo_causal_4gpu.yaml",)
 
 
 def _resolved_stage_engine(stage_id: int, preset: str) -> dict:
@@ -171,3 +171,25 @@ def test_manifest_adapter_modules_handles_all_released_variants(tmp_path):
 
     merged = write({"models": {"realization": {"mode": "full"}}})
     assert _manifest_adapter_modules(merged) is None
+
+
+@pytest.mark.parametrize("option", ["joint_execution", "fp8_gemm"])
+def test_removed_optimizations_fail_before_weight_loading(option):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.duo.pipeline import DuoPipeline
+
+    config = SimpleNamespace(
+        cache_backend="none",
+        enable_cpu_offload=False,
+        enable_layerwise_offload=False,
+        enable_distributed_layerwise_offload=False,
+        parallel_config=SimpleNamespace(use_hsdp=False),
+        lora_path=None,
+        step_execution=True,
+        enable_sleep_mode=False,
+        host_weight_runtime_mode="disabled",
+        model_config={"duo": {option: True}},
+    )
+    with pytest.raises(ValueError, match="joint execution or online FP8"):
+        DuoPipeline(config)

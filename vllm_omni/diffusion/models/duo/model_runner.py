@@ -47,7 +47,7 @@ class DuoModelRunner(DiffusionModelRunner):
     def _execute_stepwise_core(self, *args, **kwargs):
         output = super()._execute_stepwise_core(*args, **kwargs)
         deferred = self.pipeline.options.get("defer_clean_until_codec", False)
-        if not deferred and not self.pipeline.options.get("joint_execution", False):
+        if not deferred:
             return output
         from vllm_omni.diffusion.worker.utils import StepWait
 
@@ -61,17 +61,9 @@ class DuoModelRunner(DiffusionModelRunner):
                 and not row.finished
                 and state.extra.get("realization_latent_ready_emitted")
                 and not state.extra["realization_ack"]
-                and (
-                    deferred
-                    or (
-                        self.pipeline.options.get("joint_execution", False)
-                        and not state.extra["realization_condition"].final
-                    )
-                )
+                and deferred
             ):
-                row.wait_for_interaction = (
-                    StepWait() if deferred else StepWait(self.pipeline.options.get("joint_wait_ms", 8.0) / 1000)
-                )
+                row.wait_for_interaction = StepWait()
         return output
 
     def submit_interaction(self, request_id: str, interaction: OmniInteractionPrompt) -> None:
