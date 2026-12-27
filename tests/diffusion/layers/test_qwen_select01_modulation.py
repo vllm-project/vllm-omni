@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import qwen_select01_modulation
 from vllm_omni.diffusion.layers.qwen_select01_modulation import (
     can_use_qwen_select01_triton,
@@ -261,6 +262,7 @@ def test_qwen_select01_triton_broadcasts_single_index_batch(dtype: torch.dtype, 
 
 
 @pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("with_residual", [False, True])
 def test_qwen_select01_large_row_offset(with_residual: bool):
     if not current_omni_platform.is_cuda() or not qwen_select01_modulation.HAS_TRITON:
