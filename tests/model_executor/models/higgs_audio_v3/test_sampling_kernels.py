@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU,
 def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
     import weakref
 
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
 
     from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import (
         HiggsAudioSamplingParams,

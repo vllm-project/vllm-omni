@@ -19,7 +19,7 @@ from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.envs import PACKAGES_CHECKER
 
 # Importing CudaOmniPlatform pulls in vllm.platforms.cuda, which imports the
-# CUDA-only ``vllm._C_stable_libtorch`` extension at module top level. That
+# CUDA-only ``vllm._C`` extension at module top level. That
 # extension is absent on non-CUDA builds (e.g. Intel/XPU), so skip the whole
 # module there before the import can crash collection. ``is_cuda()`` resolves
 # the platform without importing cuda.py.

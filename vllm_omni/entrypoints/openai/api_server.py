@@ -36,7 +36,12 @@ from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
-from vllm.entrypoints.common.cli_args import make_arg_parser, resolve_default_chat_template_kwargs
+from vllm.entrypoints.common.cli_args import (
+    make_arg_parser,
+    resolve_default_chat_template_kwargs,
+    resolve_keep_alive_on_engine_death,
+    resolve_skip_model_name_validation,
+)
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.launchers.app import build_app as build_openai_app
 from vllm.entrypoints.launchers.launcher import serve_http
@@ -891,13 +896,17 @@ async def _init_duplex_app_state(
     """Minimal app state for a duplex server: only the surfaces a duplex session backs."""
     state.vllm_config = vllm_config
     state.diffusion_engine = None
+    skip_model_name_validation = resolve_skip_model_name_validation(getattr(args, "skip_model_name_validation", False))
     if engine_client.session_only:
-        state.openai_serving_models = openai_models_serving.SessionServingModels(base_model_paths)
+        state.openai_serving_models = openai_models_serving.SessionServingModels(
+            base_model_paths, skip_model_name_validation=skip_model_name_validation
+        )
     else:
         state.openai_serving_models = OpenAIServingModels(
             engine_client=engine_client,  # type: ignore[arg-type]
             base_model_paths=base_model_paths,
             lora_modules=None,
+            skip_model_name_validation=skip_model_name_validation,
         )
     state.serving_tokenization = None
     state.serving_tokens = None
@@ -1074,8 +1083,9 @@ def _init_chat_services(
     reasoning_parser = args.structured_outputs_config.reasoning_parser
     # Upstream moved the startup chat-template settings onto the renderer's
     # ChatTemplateConfig (applied in init_app_state), so the renderers and the
-    # serving constructors no longer take them.
-    renderer_kwargs = dict(
+    # serving constructors no longer take them. The OnlineRenderer also owns the
+    # tool/reasoning parser that every serving class shares.
+    state.online_renderer = OnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
@@ -1085,13 +1095,10 @@ def _init_chat_services(
         tool_strict_level=tool_strict_level,
         reasoning_parser=reasoning_parser,
         log_error_stack=args.log_error_stack,
-    )
-    state.online_renderer = OnlineRenderer(
-        **renderer_kwargs,
         enable_prompt_token_ids=getattr(args, "enable_prompt_token_ids", False),
     )
     state.online_derenderer = OnlineDerenderer(
-        **renderer_kwargs,
+        state.online_renderer,
         response_role=args.response_role,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
@@ -1102,11 +1109,6 @@ def _init_chat_services(
         online_renderer=state.online_renderer,
         request_logger=request_logger,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=tool_strict_level,
-        reasoning_parser=reasoning_parser,
         enable_prompt_tokens_details=args.enable_prompt_tokens_details,
         enable_force_include_usage=args.enable_force_include_usage,
         enable_log_outputs=args.enable_log_outputs,
@@ -1202,6 +1204,10 @@ async def omni_init_app_state(
     state.openai_realtime_handler = OpenAIRealtimeHandler.from_engine_client(engine_client)
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
+    # Upstream's error handlers and watchdog read this flag from the app state.
+    state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
+        getattr(args, "keep_alive_on_engine_death", False)
+    )
     state.args = args
     state.sleeping_stages = set()
     state.live_session_config = None
@@ -1221,7 +1227,12 @@ async def omni_init_app_state(
     if is_pure_diffusion:
         state.vllm_config = None
         state.diffusion_engine = engine_client
-        state.openai_serving_models = openai_models_serving._DiffusionServingModels(base_model_paths)
+        state.openai_serving_models = openai_models_serving._DiffusionServingModels(
+            base_model_paths,
+            skip_model_name_validation=resolve_skip_model_name_validation(
+                getattr(args, "skip_model_name_validation", False)
+            ),
+        )
         # OMNI: tokenization endpoints are not supported in pure diffusion mode.
         state.serving_tokenization = None
         # OMNI: the Anthropic Messages API is LLM-only; reject it with a clear
@@ -1321,7 +1332,6 @@ async def omni_init_app_state(
     state.vllm_config = vllm_config
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
-    tool_strict_level = getattr(args, "tool_strict_level", None)
 
     # Upstream moved the startup chat-template settings off the serving
     # constructors and onto the renderer (``set_chat_template_config``), and
@@ -1394,6 +1404,9 @@ async def omni_init_app_state(
         engine_client=engine_client,
         base_model_paths=base_model_paths,
         lora_modules=lora_modules,
+        skip_model_name_validation=resolve_skip_model_name_validation(
+            getattr(args, "skip_model_name_validation", False)
+        ),
     )
     await state.openai_serving_models.init_static_loras()
     init_live_app_state(engine_client, state)
@@ -1416,11 +1429,7 @@ async def omni_init_app_state(
             state.online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-            enable_auto_tools=args.enable_auto_tool_choice,
-            tool_parser=args.tool_call_parser,
-            tool_strict_level=tool_strict_level,
             tool_server=tool_server,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_per_request_metrics=getattr(args, "enable_per_request_metrics", False),
@@ -1525,10 +1534,6 @@ async def omni_init_app_state(
             online_renderer=state.online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-            enable_auto_tools=args.enable_auto_tool_choice,
-            tool_parser=args.tool_call_parser,
-            tool_strict_level=tool_strict_level,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=getattr(args, "enable_log_outputs", False),

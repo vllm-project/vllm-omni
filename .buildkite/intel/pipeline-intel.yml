@@ -39,12 +39,13 @@ common_xpu_env: &common_xpu_env
   DOCKER_BUILDKIT: "1"
   # Buildkite will automatically replace this with the actual commit hash
   VLLM_IMAGE_TAG: "${BUILDKITE_COMMIT}"
-  # vLLM release under test, the same tag and commit the CUDA and ROCm builds
-  # target. VLLM_VERSION also selects the vllm/vllm-openai-xpu base image, and
+  # vLLM under test, the same version and commit the CUDA and ROCm builds
+  # target. VLLM_VERSION also selects the vllm/vllm-openai-xpu base image;
+  # without a published one, run-xpu-test.sh builds it from VLLM_COMMIT.
   # docker/Dockerfile.xpu asserts the base's vLLM matches VLLM_COMMIT. Keep
   # both aligned with docker/Dockerfile.xpu on every rebase.
-  VLLM_VERSION: "v0.36.0"
-  VLLM_COMMIT: "770a0d5eab903ce8c34f7fd24334cb190dabae94"
+  VLLM_VERSION: "v0.36.0rc1.dev902"
+  VLLM_COMMIT: "f7096899436ed16da368e23166aa175aab414acc"
   # The CI image is local-only and the run's trap deletes it, so compressing
   # its ~37GB of layers only costs test time.
   EXPORT_COMPRESSION: "uncompressed"

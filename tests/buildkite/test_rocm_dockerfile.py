@@ -71,7 +71,7 @@ def test_rocm_restores_the_rocm_mooncake_build_at_the_dev_pin() -> None:
 
 
 def test_rocm_rebuilds_the_same_vllm_revision_as_cuda_by_default() -> None:
-    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "0"
+    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "1"
     assert (
         _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION_OR_COMMIT_HASH")
         == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
@@ -367,5 +367,5 @@ def test_rocm_dockerfile_contains_vllm_api_canary() -> None:
     canary = "\n".join(lines[canary_index:]).split("\nPYTHON", 1)[0]
     assert "from vllm.v1.kv_cache_interface import compute_layout_strides" in canary
     assert "from vllm.v1.kv_cache_layout import KVCacheLayout" in canary
-    assert "import vllm._rocm_C" in canary
+    assert "import vllm._C" in canary
     assert "expected_commit.startswith(commit)" in canary

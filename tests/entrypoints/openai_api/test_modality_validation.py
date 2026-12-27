@@ -15,9 +15,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+
+from tests.helpers.serving_chat import make_online_renderer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -48,14 +50,10 @@ def _make_serving_chat(output_modalities: list[str], stage_configs=None):
         trust_request_chat_template=True,
     )
     instance.renderer = renderer
-    instance.online_renderer = MagicMock()
-    instance.online_renderer.validate_chat_template.return_value = None
+    instance.online_renderer = make_online_renderer()
 
-    instance.parser_cls = None
     instance.use_harmony = False
     instance.default_chat_template_kwargs = {}
-    instance.enable_auto_tools = False
-    instance.exclude_tools_when_tool_choice_none = False
     instance._check_model = AsyncMock(return_value=None)
     return instance
 
@@ -127,14 +125,11 @@ async def _preprocess_chat(mocker, request_modalities, client_template_modalitie
     # Upstream resolves startup defaults (template, content format, default
     # template kwargs) inside BaseRenderer.resolve_chat_params; mirror the
     # no-config branch so the stub returns real ChatParams.
-    renderer.resolve_chat_params = lambda params, **kwargs: params.with_defaults(
-        kwargs.get("template_kwargs"),
-        default_mm_processor_kwargs=kwargs.get("mm_processor_kwargs"),
-    )
+    renderer.resolve_chat_params = lambda params: params.resolve(ChatTemplateConfig())
     renderer.render_chat.return_value = ([[]], [{}])
     serving.model_config.stage_connector_config = {"extra": {"inline_short_text": inline}}
 
-    chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
+    chat_params = RawChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)
     request.messages = [{"role": "user", "content": content}]
     request.modalities = request_modalities

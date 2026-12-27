@@ -822,12 +822,12 @@ async def test_llm_weight_rpc_preserves_votes_and_timeout(engine_count):
     config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
     pool = StagePool(stage_id=0, clients=[client], stage_vllm_config=config)
     client.call_utility_all_async = AsyncMock(return_value=[[True], [False]][:engine_count])
-    client.call_utility_async = AsyncMock(return_value=["ordinary"])
     votes = await pool.collective_rpc(0, "abort_weight_update", timeout=30, args=("A",))
     assert votes == [True, False][:engine_count]
     client.call_utility_all_async.assert_awaited_once_with("collective_rpc", "abort_weight_update", 30, ("A",), {})
-    assert await pool.collective_rpc(0, "get_supported_tasks") == ["ordinary"]
-    client.call_utility_async.assert_awaited_once_with("collective_rpc", "get_supported_tasks", None, (), {})
+    client.call_utility_all_async = AsyncMock(return_value=[["ordinary"]] * engine_count)
+    assert await pool.collective_rpc(0, "get_supported_tasks") == ["ordinary"] * engine_count
+    client.call_utility_all_async.assert_awaited_once_with("collective_rpc", "get_supported_tasks", None, (), {})
 
 
 @pytest.mark.asyncio

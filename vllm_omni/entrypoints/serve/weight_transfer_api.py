@@ -24,6 +24,7 @@ from typing import Any
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from vllm.entrypoints.rl.online.api_router import is_paused, pause_generation, resume_generation
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.serve.utils.routes import remove_route_from_app
@@ -32,6 +33,12 @@ from vllm_omni.errors import WeightUpdateConflictError, WeightUpdateUnavailableE
 logger = init_logger(__name__)
 
 router = APIRouter()
+
+# Trainer engines pause generation around every update through these routes, which
+# vLLM itself mounts only in dev mode.
+router.add_api_route("/pause", pause_generation, methods=["POST"])
+router.add_api_route("/resume", resume_generation, methods=["POST"])
+router.add_api_route("/is_paused", is_paused, methods=["GET"])
 
 RESERVED_UPDATE_ID = "__unnamed__"
 
@@ -48,6 +55,7 @@ def register_routes(app: FastAPI, api_server_count: int) -> None:
     for path in (
         "/weight_checker",
         "/update_weight_version",
+        "/stage_weights",
         "/start_draft_weight_update",
         "/shutdown_weight_transfer_engine",
     ):

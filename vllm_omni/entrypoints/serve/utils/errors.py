@@ -58,6 +58,7 @@ def _create_engine_error_json_response(
     terminate_if_errored(
         server=req.app.state.server,
         engine=engine,
+        keep_alive_on_engine_death=req.app.state.keep_alive_on_engine_death,
     )
 
     payload, status_code = _build_engine_error_payload(exc, request_id=request_id)

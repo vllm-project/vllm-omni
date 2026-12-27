@@ -24,6 +24,7 @@ from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 from tests.helpers.serving_chat import (
     build_serving_chat,
     collect_stream,
+    make_online_renderer,
     make_text_omni_output,
     parse_sse_chunks,
 )
@@ -125,9 +126,10 @@ async def _stream(
         for output in outputs:
             yield output
 
-    serving = build_serving_chat(engine_client=engine_client, enable_auto_tools=enable_auto_tools)
-    if parser_cls is not None:
-        serving.parser_cls = parser_cls
+    serving = build_serving_chat(
+        engine_client=engine_client,
+        online_renderer=make_online_renderer(parser=parser_cls, enable_auto_tools=enable_auto_tools),
+    )
     serving._create_audio_choice = OmniOpenAIServingChat._create_audio_choice.__get__(serving, OmniOpenAIServingChat)
 
     raw_lines = await collect_stream(
@@ -587,8 +589,8 @@ async def test_required_tool_choice_routes_qwen3_omni_hermes_format_via_tool_par
 
 
 def test_nonstreaming_required_tool_choice_uses_hermes_parser():
-    serving = build_serving_chat(enable_auto_tools=False)
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
+    parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
+    serving = build_serving_chat(online_renderer=make_online_renderer(parser=parser_cls))
     request = _request()
     request.stream = False
     result = make_text_omni_output(
@@ -641,11 +643,12 @@ async def test_required_tool_choice_propagates_structured_outputs_to_comprehensi
         engine_client=engine_client,
         base_model_paths=[BaseModelPath(name="test-model", model_path="test-model")],
     )
-    serving = build_serving_chat(engine_client=engine_client, models=models)
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
+    parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
+    serving = build_serving_chat(
+        engine_client=engine_client, models=models, online_renderer=make_online_renderer(parser=parser_cls)
+    )
     serving._check_model = AsyncMock(return_value=None)
     serving._maybe_get_adapters = MagicMock(return_value=None)
-    serving.online_renderer.validate_chat_template.return_value = None
     serving.renderer = MagicMock()
     serving.renderer.tokenizer = MagicMock()
     serving.renderer.get_tokenizer.return_value = MagicMock()

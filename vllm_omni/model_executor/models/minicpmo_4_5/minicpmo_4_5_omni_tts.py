@@ -1279,6 +1279,7 @@ class MiniCPMO45TalkerRejectionSampler(RejectionSampler):
         logits: torch.Tensor,
         input_batch: Any,
         draft_logits: DraftLogitsCache | None = None,
+        num_drafts: torch.Tensor | None = None,
     ) -> Any:
         # The runner calls this only for steps that carry draft codes. The Talker
         # DSpark e2e asserts on this exact message.
@@ -1292,7 +1293,7 @@ class MiniCPMO45TalkerRejectionSampler(RejectionSampler):
                 input_batch.expanded_idx_mapping[:num_logits].long(),
                 input_batch.expanded_local_pos[:num_logits].long(),
             ] = forced
-        return super().__call__(logits, input_batch, draft_logits)
+        return super().__call__(logits, input_batch, draft_logits, num_drafts)
 
 
 class _MiniCPMTTSProjector(nn.Module):

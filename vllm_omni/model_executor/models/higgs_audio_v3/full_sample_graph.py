@@ -273,7 +273,7 @@ def capture_sample_graphs(model, max_num_reqs):
         else range(1, max_num_reqs + 1)
     )
     if model.vllm_config.speculative_config is not None:
-        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
         rows = max(buckets) * model.num_codebooks
         logits = torch.zeros((rows, model.modality_head.vocab_size), dtype=torch.float32, device=device)

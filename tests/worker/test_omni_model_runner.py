@@ -1205,6 +1205,7 @@ def test_dummy_forward_uses_upstream_execution_state(
     runner.eplb = MagicMock()
     runner.kv_connector = MagicMock()
     runner.pcp_manager = None
+    runner.max_model_len, runner.max_num_reqs = 8, 4
     runner.input_buffers = object()
     runner.kv_cache_config = object()
     runner.attn_groups = []
@@ -1214,6 +1215,9 @@ def test_dummy_forward_uses_upstream_execution_state(
         num_tokens=1,
         num_tokens_after_padding=1,
         is_padding=None,
+        num_reqs=1,
+        query_start_loc_np=np.array([0, 1]),
+        has_prefill=False,
     )
     runner.prepare_dummy_attn = MagicMock(return_value=((), torch.empty(0)))
     runner.gather_batch_req_state = MagicMock(return_value=(None, 1))
@@ -1274,6 +1278,46 @@ def test_dummy_forward_uses_upstream_execution_state(
         assert runner.execute_model_state.aux_hidden_states is None
 
 
+@pytest.mark.parametrize(
+    "num_dummy_reqs, graph_reqs, num_tokens, max_query_len, expected",
+    [
+        (None, 4, 8, None, 4),  # a graph's own request count
+        (2, 4, 8, None, 2),  # callers timing a batch shape ask for fewer
+        (1, 4, 24, None, 3),  # each request fits the model length
+        (1, 4, 8, 2, 4),  # each request fits the graph's query bound
+        (None, None, 80, None, 4),  # never more than the runner's slots
+    ],
+)
+def test_dummy_batch_request_count(num_dummy_reqs, graph_reqs, num_tokens, max_query_len, expected):
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.max_model_len, runner.max_num_reqs, runner.pcp_manager = 8, 4, None
+    runner._make_dummy_input_batch = MagicMock()
+    batch_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=graph_reqs, max_query_len=max_query_len
+    )
+    runner._prepare_dummy_batch(batch_desc, 1, num_dummy_reqs, None, is_profile=False)
+    call = runner._make_dummy_input_batch.call_args
+    assert call.args == (expected, num_tokens)
+    assert call.kwargs["num_reqs_after_padding"] == graph_reqs
+
+
+def test_dummy_batch_partitions_pcp_profile_and_keeps_its_dp_sync_state():
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.max_model_len, runner.max_num_reqs = 8, 4
+    runner._make_dummy_input_batch = MagicMock()
+    shard, shard_sync, dp_sync = object(), object(), object()
+    runner.pcp_manager = MagicMock()
+    runner.pcp_manager.should_partition_profile.return_value = True
+    runner.pcp_manager.prepare_inputs_for_capture_or_profile.return_value = (shard, shard_sync)
+    batch_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=8, num_reqs=1)
+    result = runner._prepare_dummy_batch(batch_desc, 1, None, dp_sync, is_profile=True)
+    assert result == (shard, shard_sync)
+    assert runner._make_dummy_input_batch.call_args.kwargs["is_prefill"] is True
+    runner.pcp_manager.prepare_inputs_for_capture_or_profile.assert_called_once_with(
+        runner._make_dummy_input_batch.return_value, batch_desc, dp_sync
+    )
+
+
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_drafter_target_layers_reach_execute_state(cg_mode, monkeypatch):
     """Layers a drafter reads leave the forward tuple; the Omni aux slot stays empty."""
@@ -1288,6 +1332,7 @@ def test_drafter_target_layers_reach_execute_state(cg_mode, monkeypatch):
     # This separate test enables the drafter tuple, unlike Omni-owned aux above.
     runner.use_aux_hidden_state_outputs = True
     runner.pcp_manager = None
+    runner.max_model_len, runner.max_num_reqs = 8, 4
     runner.model_config = SimpleNamespace()
     runner.vllm_config = SimpleNamespace()
     runner.req_states = SimpleNamespace()
@@ -1308,6 +1353,9 @@ def test_drafter_target_layers_reach_execute_state(cg_mode, monkeypatch):
         num_tokens=1,
         num_tokens_after_padding=1,
         is_padding=None,
+        num_reqs=1,
+        query_start_loc_np=np.array([0, 1]),
+        has_prefill=False,
     )
     monkeypatch.setattr(InputBatch, "make_dummy", MagicMock(return_value=input_batch))
     runner.prepare_dummy_attn = MagicMock(return_value=((), torch.empty(0)))

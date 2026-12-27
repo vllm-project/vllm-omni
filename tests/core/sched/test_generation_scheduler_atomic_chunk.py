@@ -52,7 +52,7 @@ OVERSIZED_TOKENS = BUDGET + 16  # 65552: can never fit a full step
 
 
 class FakeBlocks:
-    def get_block_ids(self, allow_none: bool = False):
+    def get_block_ids(self, allow_none: bool = False, *, packed: bool = False):
         return ()
 
 

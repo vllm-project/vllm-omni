@@ -155,6 +155,9 @@ class ARDiffusionRequestAdapter:
         # advances num_computed_tokens on on_chunk_committed(), so there are
         # never optimistically-counted in-flight tokens to subtract.
         self.num_in_flight_tokens = 0
+        # Position where another request's cached prefix ends; 0 means none, since
+        # AR-Diffusion requests do not share prefixes across requests yet.
+        self.shared_prefix_boundary = 0
 
     @property
     def absolute_num_computed_tokens(self) -> int:

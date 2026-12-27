@@ -5,6 +5,7 @@
 import threading
 import time
 import uuid
+from array import array
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
@@ -1666,7 +1667,7 @@ def test_native_request_preserves_streaming_flag_and_reference_audio(plane, fact
         mm_features=[],
         sampling_params=SamplingParams(stop_token_ids=[6561]),
         pooling_params=None,
-        block_ids=([],),
+        packed_block_ids=(array("i", []),),
         num_computed_tokens=0,
         lora_request=None,
         # The pin made the full prefill token list a required field.
@@ -1683,7 +1684,7 @@ def test_native_request_preserves_streaming_flag_and_reference_audio(plane, fact
     data = (
         OmniNewRequestData.from_base(base, owner)
         if factory == "from_base"
-        else OmniNewRequestData.from_request(owner, ([],), prefill_token_ids=[0, 0])
+        else OmniNewRequestData.from_request(owner, (array("i"),), prefill_token_ids=[0, 0])
     )
     plane.register_request(data)
     state = plane._native_requests["internal"]

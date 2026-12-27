@@ -5,6 +5,7 @@
 import inspect
 import time
 import uuid
+from array import array
 from collections.abc import Iterator
 
 import pytest
@@ -229,7 +230,7 @@ def streamed_payloads(
     attributes = set(vars(plane))
     request = stage0_request(prompt, external_id, len(tokens) if capped else MAX_TOKENS)
     plane.register_request(
-        OmniNewRequestData.from_request(request, ([],), prefill_token_ids=prompt["prompt_token_ids"])
+        OmniNewRequestData.from_request(request, (array("i"),), prefill_token_ids=prompt["prompt_token_ids"])
     )
     # A decode step's payload for the request, as stage 0's ``make_omni_output`` leaves the runner.
     step_payload = {"meta.codec_frame_valid": torch.zeros(1, dtype=torch.bool)}
@@ -419,7 +420,7 @@ def test_a_stream_aborted_between_chunks_is_flushed_and_freed(
     external_id = f"external-{uuid.uuid4().hex}"
     plane.register_request(
         OmniNewRequestData.from_request(
-            stage0_request(prompt, external_id), ([],), prefill_token_ids=prompt["prompt_token_ids"]
+            stage0_request(prompt, external_id), (array("i"),), prefill_token_ids=prompt["prompt_token_ids"]
         )
     )
     for token in tokens:
@@ -473,7 +474,7 @@ def test_tokens_sampled_but_never_shown_are_an_error(plane: OmniRunnerDataPlane)
     external_id = f"external-{uuid.uuid4().hex}"
     plane.register_request(
         OmniNewRequestData.from_request(
-            stage0_request(prompt, external_id), ([],), prefill_token_ids=prompt["prompt_token_ids"]
+            stage0_request(prompt, external_id), (array("i"),), prefill_token_ids=prompt["prompt_token_ids"]
         )
     )
     state = plane._native_requests["internal-id"]
@@ -533,7 +534,7 @@ def test_two_requests_interleaved_keep_their_own_schedule_and_voice(
     for name, request in requests.items():
         request.request_id = name
         plane.register_request(
-            OmniNewRequestData.from_request(request, ([],), prefill_token_ids=prompts[name]["prompt_token_ids"])
+            OmniNewRequestData.from_request(request, (array("i"),), prefill_token_ids=prompts[name]["prompt_token_ids"])
         )
 
     def feed(name: str) -> None:

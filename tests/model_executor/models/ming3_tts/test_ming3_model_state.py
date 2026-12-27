@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from array import array
 from types import SimpleNamespace
 
 import numpy as np
@@ -451,7 +452,7 @@ def test_api_controls_reach_mrv2_admission_and_final_flush(monkeypatch, cfg, tem
         mm_features=[],
         sampling_params=sampling,
         pooling_params=None,
-        block_ids=([],),
+        packed_block_ids=(array("i", []),),
         num_computed_tokens=0,
         lora_request=None,
         additional_information=serialize_additional_information(prepared.prompt["additional_information"]),

@@ -12,6 +12,8 @@ from vllm import SamplingParams
 from vllm.renderers.types import ChatTemplateConfig
 
 import vllm_omni.entrypoints.openai.serving_chat as serving_chat_module
+from tests.helpers.serving_chat import make_online_renderer
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.model_extras.registry import get_ar_max_tokens_builder
 
@@ -119,15 +121,13 @@ def _build_chat(monkeypatch, engine):
             trust_request_chat_template=False,
         ),
     )
-    chat.online_renderer = SimpleNamespace(validate_chat_template=lambda **kwargs: None)
-    chat.parser_cls = None
+    chat.online_renderer = make_online_renderer()
     chat.use_harmony = False
     chat.enable_prompt_tokens_details = False
     chat.request_logger = None
     monkeypatch.setattr(chat, "_input_modalities", lambda messages: ["image"])
     monkeypatch.setattr(chat, "_check_model", _async_none)
     monkeypatch.setattr(chat, "_maybe_get_adapters", lambda request, supports_default_mm_loras: None)
-    monkeypatch.setattr(chat, "_effective_chat_template_kwargs", lambda request: {})
     monkeypatch.setattr(chat, "_preprocess_chat", _async_preprocess)
     monkeypatch.setattr(
         chat,
@@ -154,20 +154,12 @@ async def _async_preprocess(*args, **kwargs):
     return (None, [])
 
 
-def _chat_request(modalities: list[str]) -> SimpleNamespace:
-    return SimpleNamespace(
+def _chat_request(modalities: list[str]) -> OmniChatCompletionRequest:
+    return OmniChatCompletionRequest(
+        model="glm-image",
         request_id="req-1",
         messages=[{"role": "user", "content": "a cat"}],
         modalities=modalities,
-        stream=False,
-        tool_choice=None,
-        tools=None,
-        add_generation_prompt=True,
-        continue_final_message=False,
-        add_special_tokens=False,
-        chat_template=None,
-        chat_template_kwargs={},
-        watermarking=None,
     )
 
 

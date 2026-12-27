@@ -11,6 +11,7 @@ wire-channel merge. The opt-in lift in ``StageEngineCoreProc`` is covered in
 the diffusion ingress getters in ``tests/config/test_omni_config.py``.
 """
 
+from array import array
 from types import SimpleNamespace
 from typing import Any
 
@@ -114,7 +115,7 @@ def test_scheduler_new_request_data_carries_flag():
         mm_features=[],
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
-        block_ids=((),),
+        packed_block_ids=(array("i", ()),),
         num_computed_tokens=0,
         lora_request=None,
         prefill_token_ids=[1, 2, 3],

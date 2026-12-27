@@ -30,22 +30,17 @@ def apply_img2img_mm_prefix_patch() -> None:
 
     @wraps(original)
     def compute_mm_prefix_ranges(
-        mm_features_per_req: Sequence[Sequence[MultiModalFeatureSpec]],
+        mm_features: Sequence[MultiModalFeatureSpec],
         sliding_window: int | None = None,
-        clamp_sliding_window: bool = False,
-        span_pad: int = 0,
-    ) -> dict[int, list[tuple[int, int]]]:
+    ) -> list[tuple[int, int]]:
         # Alias only the prefix builder's host-side views. Encoder batching,
         # kwargs, caches, and embedding modality tags keep their native keys.
-        if any(feature.modality == "img2img" for features in mm_features_per_req for feature in features):
-            mm_features_per_req = [
-                [
-                    replace(feature, modality="image") if feature.modality == "img2img" else feature
-                    for feature in features
-                ]
-                for features in mm_features_per_req
+        if any(feature.modality == "img2img" for feature in mm_features):
+            mm_features = [
+                replace(feature, modality="image") if feature.modality == "img2img" else feature
+                for feature in mm_features
             ]
-        return original(mm_features_per_req, sliding_window, clamp_sliding_window, span_pad)
+        return original(mm_features, sliding_window)
 
     # Validate previously imported aliases before changing any module binding.
     loaded_runners = []

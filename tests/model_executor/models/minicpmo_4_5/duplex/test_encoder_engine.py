@@ -4,9 +4,11 @@
 import base64
 import socket
 import subprocess
+from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from pathlib import Path
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -43,6 +45,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport impor
     _Channel,
     _connector,
     _consume,
+    _ec_entry_directory,
     _pack_embeddings,
     _receive,
     _send,
@@ -436,7 +439,7 @@ def test_only_tp_leader_contacts_encoder_and_all_ranks_receive_errors(monkeypatc
 
 
 def test_ipc_connector_routes_by_id_and_falls_back_on_overflow(tmp_path, monkeypatch):
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import ECExampleConnector
 
     save = Mock()
     monkeypatch.setattr(ECExampleConnector, "save_caches", save)
@@ -501,9 +504,11 @@ def test_native_ec_save_error_only_fails_its_audio_session(tmp_path, monkeypatch
     good = _Work("audio", [("good", 1, inputs)])
     save = safetensors.torch.save_file
 
+    bad_entry = _ec_entry_directory(tmp_path, "bad-entry")
+
     def fail_one(tensors, filename):
-        if "bad-entry" in filename:
-            (tmp_path / "bad-entry" / "partial").touch()
+        if bad_entry in Path(filename).parents:
+            (bad_entry / "partial").touch()
             raise (safetensors.SafetensorError if overflow else OSError)("tmpfs full")
         save(tensors, filename)
 
@@ -532,10 +537,11 @@ def test_native_ec_save_error_only_fails_its_audio_session(tmp_path, monkeypatch
     _Connection(Mock(), None, server)
     ok, error = send.call_args.args[1]
     assert not ok and "tmpfs full" in error
-    assert not (tmp_path / "bad-entry").exists()
+    assert not bad_entry.exists()
     assert set(model.runtime.sessions) == {"good"}
     assert good.result.result() == (True, good.descriptor)
-    assert (tmp_path / good.key / "encoder_cache.safetensors").is_file()
+    assert Path(connector._generate_filename_debug(good.key, create_folder=False)).is_file()
+    assert [p.name for p in tmp_path.iterdir()] == [_ec_entry_directory(tmp_path, good.key).name]
     following = _Work("audio", [("good", 2, inputs)])
     _step(engine, model, [following])
     assert following.result.result() == (True, following.descriptor)
@@ -792,7 +798,7 @@ def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkey
     request = OmniRequest("request", [1], SamplingParams(max_tokens=1), None, model_intermediate_buffer=buffer)
     step = OmniSchedulerOutput.make_empty()
     step.num_scheduled_tokens["request"] = 1
-    step.scheduled_new_reqs.append(OmniNewRequestData.from_request(request, ([],), [1]))
+    step.scheduled_new_reqs.append(OmniNewRequestData.from_request(request, (array("i"),), [1]))
     output = OmniEngineCoreOutput(request_id="request", new_token_ids=[])
     recorder.step_begin(step, {"request": request})
     runtime.stage_prefill_batch([(state, waveform, {"epoch": 1, "seq": 6})])

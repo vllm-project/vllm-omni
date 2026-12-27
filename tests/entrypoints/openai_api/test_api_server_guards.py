@@ -75,6 +75,7 @@ from vllm.model_executor import model_loader
 from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from tests.helpers.serving_chat import make_online_renderer
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server, stores
@@ -96,6 +97,7 @@ class _FakeVllmConfig:
 class _FakeModels:
     def __init__(self, *args, **kwargs):
         self.base_model_paths = kwargs.get("base_model_paths") or []
+        self.skip_model_name_validation = kwargs["skip_model_name_validation"]
 
     async def init_static_loras(self):
         return None
@@ -1681,8 +1683,7 @@ async def test_chat_completion_preprocessing_validation_returns_bad_request(
     mocker.patch.object(renderer, "render_messages_async", return_value=([], {"prompt_token_ids": [1] * input_tokens}))
     engine_client.renderer = renderer
     models = OpenAIServingModels(engine_client, [BaseModelPath(name="demo-model", model_path="unused")])
-    online_renderer = mocker.Mock()
-    online_renderer.validate_chat_template.return_value = None
+    online_renderer = make_online_renderer()
 
     path = "/v1/chat/completions"
     messages = [{"role": "user", "content": "hello"}]
@@ -1818,6 +1819,7 @@ def test_engine_error_json_response_includes_request_and_stage_fields(monkeypatc
     serve_errors._register_omni_exception_handlers(app)
     app.state.engine_client = SimpleNamespace(errored=True, engine=SimpleNamespace(is_alive=lambda: False))
     app.state.server = object()
+    app.state.keep_alive_on_engine_death = False
     app.state.args = SimpleNamespace(log_error_stack=False)
 
     req = _request_for(app, method="POST", path="/v1/chat/completions")
@@ -1847,6 +1849,7 @@ def test_engine_dead_error_handler_registered_returns_json(monkeypatch) -> None:
     serve_errors._register_omni_exception_handlers(app)
     app.state.engine_client = SimpleNamespace(errored=True, engine=SimpleNamespace(is_alive=lambda: False))
     app.state.server = object()
+    app.state.keep_alive_on_engine_death = False
     app.state.args = SimpleNamespace(log_error_stack=False)
 
     monkeypatch.setattr(serve_errors, "terminate_if_errored", lambda **_kwargs: None)

@@ -22,6 +22,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     get_ep_all2all_manager,
@@ -307,6 +308,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
@@ -326,6 +328,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             skip_attn_for_dummy_run=skip_attn_for_dummy_run,
             is_profile=is_profile,
             context_len=context_len,
+            num_dummy_reqs=num_dummy_reqs,
             valid_dummy_state_slots=valid_dummy_state_slots,
             randomize_inputs=randomize_inputs,
         )
@@ -396,7 +399,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
             )
         pending_aux_output = None
         if self.aux_output_connector is not None:
-            pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
+            aux_hidden_states = self.execute_model_state.aux_hidden_states
+            pending_aux_output = self.aux_output_connector.prepare_output(
+                input_batch,
+                FieldCaptureContext(
+                    hidden_states=hidden_states if aux_hidden_states is None else (hidden_states, aux_hidden_states)
+                ),
+            )
         self.execute_model_state = None
 
         # --- Omni: reconstruct raw model output and post-process ---
@@ -812,6 +821,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if self.draft_early_exit is not None:
+                self.draft_early_exit.record_num_drafted(input_batch.idx_mapping, num_spec_tokens)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(self.speculator.draft_token_confidence_probs, input_batch)
 

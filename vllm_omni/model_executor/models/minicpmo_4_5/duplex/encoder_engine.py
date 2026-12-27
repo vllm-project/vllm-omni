@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 import json
 import queue
-import shutil
 import signal
 import socket
 import socketserver
@@ -27,7 +26,7 @@ from transformers import BatchFeature
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer import get_ec_transfer
-from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
+from vllm.distributed.ec_transfer.ec_connector.example.connector import ECExampleConnector
 from vllm.logger import init_logger
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal.inputs import (
@@ -50,6 +49,7 @@ from .encoder_transport import (
     _DEFAULT_ENCODER_TOKEN_BUDGET,
     _audio_rows,
     _check_socket_directory,
+    _discard_ec_entry,
     _ec_temp_dir,
     _encoder_revision,
     _IpcSlot,
@@ -424,7 +424,7 @@ class _Connection(socketserver.BaseRequestHandler):
                 else:
                     if not reply[0] and operation == "audio":
                         sessions.difference_update(sid for sid, _, _ in payload if sid is not None)
-                    shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
+                    _discard_ec_entry(self.server.directory, work.key)
                     last_key = None
                 if reply[0] and timed:
                     reply = (True, (reply[1], work.spans))
@@ -435,7 +435,7 @@ class _Connection(socketserver.BaseRequestHandler):
             for session in sessions:
                 self.server.inbox.put(_Work("release", session))
             if last_key:
-                shutil.rmtree(self.server.directory / last_key, ignore_errors=True)
+                _discard_ec_entry(self.server.directory, last_key)
             resources.close()
 
 

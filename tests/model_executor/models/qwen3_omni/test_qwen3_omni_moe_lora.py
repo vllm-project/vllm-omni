@@ -77,6 +77,7 @@ class _CpuFusedMoE3DWithLoRA(FusedMoE3DWithLoRA):
                 tp_size=1,
                 tp_rank=0,
                 ep_rank=0,
+                ep_size=1,
                 use_ep=False,
             ),
         )

@@ -24,9 +24,9 @@ from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.perf import PerfStats
-from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from vllm_omni.core.sched.dtps_scheduler import _DEFAULT_DIT_LOAD_THRESHOLD, DTPSScheduler
 from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer, set_request_perf_chunk
@@ -510,9 +510,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
-            # vLLM's deferred-free drain reverses this list before returning
-            # it to BlockPool, so store the inverse of the desired order.
-            blocks.sort(key=lambda block: block.block_id, reverse=True)
+            # vLLM's deferred-free drain returns this list to BlockPool as is.
+            blocks.sort(key=lambda block: block.block_id)
             self.deferred_frees.append((self.sched_step_seq, blocks))
 
     def _resolve_kv_connector_type(self) -> str:
@@ -1708,6 +1707,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # the wrong request. The helper returns an empty set when the
             # failure is being recomputed, matching _handle_failed_kv_load_outputs.
             failed_kv_load_req_ids.update(self._handle_failed_recving(kv_connector_output.failed_recving))
+        failed_kv_load_req_ids.update(
+            OmniSchedulerMixin._settle_sync_kv_loads(self, kv_connector_output, num_scheduled_tokens)
+        )
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
@@ -2348,9 +2350,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         self._cleanup_kv_tracking(req.request_id for req in stopped_running_reqs | stopped_preempted_reqs)
 
-        # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        # KV Connector: update state for finished KV Transfers. The scheduler-side
+        # connector may hold completions even when the worker reports none.
+        if getattr(self, "connector", None) is not None:
+            self._update_from_kv_xfer_finished(kv_connector_output or KVConnectorOutput())
 
         # EC Connector: update state from worker-side EC connector output.
         # Use getattr for safety with test __new__/SimpleNamespace code paths.

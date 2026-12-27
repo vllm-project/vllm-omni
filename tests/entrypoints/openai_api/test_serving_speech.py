@@ -5906,6 +5906,7 @@ def test_api_server_create_speech_engine_error_response_includes_request_and_sta
         errored=True,
     )
     raw_request.app.state.server = SimpleNamespace()
+    raw_request.app.state.keep_alive_on_engine_death = False
     raw_request.state.request_metadata = SimpleNamespace(request_id="speech-req-1")
     request = OpenAICreateSpeechRequest(input="Hello")
 
@@ -5929,6 +5930,7 @@ def test_omni_engine_error_handler_includes_request_and_stage_id(mocker: MockerF
         errored=True,
     )
     app.state.server = SimpleNamespace()
+    app.state.keep_alive_on_engine_death = False
 
     terminate_mock = mocker.patch.object(serve_errors, "terminate_if_errored")
     serve_errors._register_omni_exception_handlers(app)

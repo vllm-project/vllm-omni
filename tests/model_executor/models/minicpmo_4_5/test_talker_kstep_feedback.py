@@ -1089,7 +1089,7 @@ def test_top_k_then_top_p_matches_single_frame_order():
 
     The single-frame path applies top-k first and then computes top-p over the
     top-k-filtered distribution, keeping at least one candidate
-    (vllm/v1/sample/ops/topk_topp_sampler.py:392/:404/:415). Filtering top-p
+    (vllm/v1/worker/gpu/sample/topk_topp_sampler.py). Filtering top-p
     first -- or holding a floor of three candidates -- changes the sampling
     distribution even for identical logits and sampling parameters, so enabling
     K-step decoding would silently alter the single-frame contract

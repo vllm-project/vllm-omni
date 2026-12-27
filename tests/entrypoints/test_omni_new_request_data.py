@@ -1,3 +1,4 @@
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ def test_omni_new_request_data_copies_payloads():
         additional_information=additional_information,
     )
 
-    data = OmniNewRequestData.from_request(request, ([0, 1],), prefill_token_ids=[101, 102])
+    data = OmniNewRequestData.from_request(request, (array("i", [0, 1]),), prefill_token_ids=[101, 102])
 
     assert data.prompt_embeds is prompt_embeds
     assert data.additional_information is additional_information
@@ -50,7 +51,7 @@ def test_omni_new_request_data_allows_missing_payloads():
         additional_information=None,
     )
 
-    data = OmniNewRequestData.from_request(request, ([0],), prefill_token_ids=None)
+    data = OmniNewRequestData.from_request(request, (array("i", [0]),), prefill_token_ids=None)
 
     assert data.prompt_embeds is None
     assert data.additional_information is None
@@ -64,7 +65,7 @@ def test_from_base_preserves_every_upstream_field_and_adds_omni_payloads():
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([3, 4],),
+        packed_block_ids=(array("i", [3, 4]),),
         num_computed_tokens=1,
         lora_request=None,
         prompt_embeds=prompt_embeds,
@@ -93,7 +94,7 @@ def test_rewrap_converts_fallback_entries_and_keeps_fast_path_entries():
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([2],),
+        packed_block_ids=(array("i", [2]),),
         num_computed_tokens=0,
         lora_request=None,
         prompt_embeds=None,
@@ -106,7 +107,7 @@ def test_rewrap_converts_fallback_entries_and_keeps_fast_path_entries():
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([4],),
+        packed_block_ids=(array("i", [4]),),
         num_computed_tokens=0,
         lora_request=None,
         prompt_embeds=None,

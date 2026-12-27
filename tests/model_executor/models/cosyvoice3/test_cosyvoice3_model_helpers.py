@@ -578,7 +578,7 @@ def _reference_ras_one(weighted_scores, history, *, top_p, top_k, win_size, tau_
         "vllm.v1.sample.sampler",
         reason="Retired V1 sampler/runner contract; native V2 and model-domain tests remain separate",
     )
-    from vllm.v1.sample.ops.topk_topp_sampler import random_sample
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import random_sample
 
     native_sample = getattr(random_sample, "__wrapped__", random_sample)
     probs, ids = weighted_scores.softmax(dim=0).sort(descending=True, stable=True)

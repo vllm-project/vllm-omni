@@ -22,8 +22,9 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, set_dummy_context
 from vllm.v1.worker.gpu.lora_utils import get_num_active_loras_for_dispatch
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
@@ -783,6 +784,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         *,
         max_query_len: int | None,
         is_padding: bool,
+        is_prefill: bool,
+        num_reqs_after_padding: int | None,
     ) -> InputBatch:
         return InputBatch.make_dummy(
             num_reqs,
@@ -790,7 +793,42 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             self.input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
+            is_prefill=is_prefill,
+            num_reqs_after_padding=num_reqs_after_padding,
         )
+
+    def _prepare_dummy_batch(
+        self,
+        batch_desc: BatchExecutionDescriptor,
+        num_reqs: int,
+        num_dummy_reqs: int | None,
+        dp_sync: DPSyncState | None,
+        *,
+        is_profile: bool,
+        randomize_inputs: bool = False,
+    ) -> tuple[InputBatch, DPSyncState | None]:
+        """Build one dummy step's inputs, sized as the parent runner's ``execute_model`` does."""
+        needed_num_reqs = max(
+            num_dummy_reqs or batch_desc.num_reqs or num_reqs,
+            cdiv(batch_desc.num_tokens, self.max_model_len),
+            # Padding must still fit the graph's per-request query bound.
+            cdiv(batch_desc.num_tokens, batch_desc.max_query_len or batch_desc.num_tokens),
+        )
+        input_batch = self._make_dummy_input_batch(
+            min(needed_num_reqs, self.max_num_reqs),
+            batch_desc.num_tokens,
+            max_query_len=batch_desc.max_query_len,
+            is_padding=not is_profile,
+            is_prefill=self.pcp_manager is not None and self.pcp_manager.should_partition_profile(is_profile),
+            num_reqs_after_padding=batch_desc.num_reqs,
+        )
+        if randomize_inputs:
+            input_batch.input_ids.random_(0, self.vocab_size)
+        if self.pcp_manager is not None:
+            input_batch, dp_sync = self.pcp_manager.prepare_inputs_for_capture_or_profile(
+                input_batch, batch_desc, dp_sync
+            )
+        return input_batch, dp_sync
 
     def _forward_context(self, attn_metadata: Any, vllm_config: Any, **kwargs: Any):
         """Forward-context scope. NPU replaces this with the Ascend context."""
@@ -1025,6 +1063,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
@@ -1147,16 +1186,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 dummy_run=False,
             )
         else:
-            input_batch = self._make_dummy_input_batch(
-                batch_desc.num_reqs or num_reqs,
-                batch_desc.num_tokens,
-                max_query_len=batch_desc.max_query_len,
-                is_padding=not is_profile,
+            input_batch, dp_sync = self._prepare_dummy_batch(
+                batch_desc,
+                num_reqs,
+                num_dummy_reqs,
+                dp_sync,
+                is_profile=is_profile,
+                randomize_inputs=randomize_inputs,
             )
-            if randomize_inputs:
-                input_batch.input_ids.random_(0, self.vocab_size)
-            if self.pcp_manager is not None:
-                input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
             if not skip_attn_for_dummy_run:
                 block_tables, slot_mappings = self.prepare_dummy_attn(input_batch, valid_dummy_state_slots)
                 if context_len:
@@ -1226,7 +1263,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 self._dispatch_mtp_batch_descriptor,
             )
 
-        self.eplb.prepare_forward(self.model_config, input_batch.num_tokens)
+        self.eplb.prepare_forward(self.model_config, input_batch.num_tokens, has_prefill=input_batch.has_prefill)
 
         # Dummy/profile batches have no real codec history. Real K-step
         # batches use the frame loop's graph instead of the MRv2 graph manager.
@@ -1302,6 +1339,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     slot_mapping=slot_mappings_by_layer,
                     skip_compiled=skip_compiled,
                     is_padding=input_batch.is_padding,
+                    query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np[: input_batch.num_reqs + 1]),
                 ):
                     self.kv_connector.pre_forward(scheduler_output)
                     if kstep_frames > 1:

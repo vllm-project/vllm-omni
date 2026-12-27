@@ -673,6 +673,11 @@ class OmniGPUWorkerBase(GPUWorker):
 
     # Provide memory pool context
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
+        if tag == "kv_cache" and self.cache_config.kv_cache_host_pinned:
+            self._check_host_pinned_kv_cache()
+            # The KV cache is registered host memory, outside any pool.
+            return nullcontext()
+
         v1_config_enabled = False
         if hasattr(self, "vllm_config"):
             model_cfg = getattr(self.vllm_config, "model_config", None)
@@ -699,6 +704,10 @@ class OmniGPUWorkerBase(GPUWorker):
                 and other non-parameter tensors come back on ``wake_up``).
         """
         from vllm.device_allocator import get_mem_allocator_instance
+
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
 
         # Drain in-flight kernels before CuMem unmap. Abort/decode can still
         # have GPU work after the scheduler reports idle; unmapping then

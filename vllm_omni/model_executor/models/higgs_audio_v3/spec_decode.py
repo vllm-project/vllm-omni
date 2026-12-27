@@ -11,7 +11,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 from vllm_omni.model_executor.stage_input_processors.higgs_audio_v3 import parse_async_chunk_config

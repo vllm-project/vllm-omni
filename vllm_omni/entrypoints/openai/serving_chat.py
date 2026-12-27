@@ -110,7 +110,7 @@ from vllm.entrypoints.serve.utils.tool_calls_utils import (
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
-from vllm.multimodal.media.connector import MediaConnector
+from vllm.multimodal.media.connector import MediaConnector, merge_media_io_kwargs
 from vllm.outputs import RequestOutput
 from vllm.parser.mistral import MistralToolCall
 from vllm.reasoning import ReasoningParser
@@ -289,7 +289,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         return bool(getattr(config, "trust_request_chat_template", False))
 
     def _tool_parser_supports_required_and_named(self) -> bool:
-        tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+        tp_cls = self.online_renderer.parser.tool_parser_cls if self.online_renderer.parser is not None else None
         return bool(getattr(tp_cls, "supports_required_and_named", True))
 
     def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
@@ -300,12 +300,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         as the upstream fallback for ``tool_choice="required"`` when the
         configured parser has ``supports_required_and_named = False``.
         """
-        # parser_cls may be None (no tool parser configured); guard accordingly
-        tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+        # The parser may be None (no tool parser configured); guard accordingly
+        tp_cls = self.online_renderer.parser.tool_parser_cls if self.online_renderer.parser is not None else None
         if not request.tools or tp_cls is None:
             return False
         if request.tool_choice in ["auto", None]:
-            return bool(self.enable_auto_tools)
+            return bool(self.online_renderer.enable_auto_tools)
         if request.tool_choice == "required" and not self._tool_parser_supports_required_and_named():
             return True
         return False
@@ -791,14 +791,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 tokenizer = await self.engine_client.get_tokenizer()
 
             reasoning_parser: ReasoningParser | None = None
-            if self.parser_cls is not None and self.parser_cls.reasoning_parser_cls is not None:
-                chat_template_kwargs = self._effective_chat_template_kwargs(request)
-                reasoning_parser = self.parser_cls.reasoning_parser_cls(
+            if self.online_renderer.parser is not None and self.online_renderer.parser.reasoning_parser_cls is not None:
+                chat_template_kwargs = self.online_renderer.effective_chat_params(request).chat_template_kwargs
+                reasoning_parser = self.online_renderer.parser.reasoning_parser_cls(
                     tokenizer,
                     chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
                 )
 
-            tool_parser = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+            tool_parser = (
+                self.online_renderer.parser.tool_parser_cls if self.online_renderer.parser is not None else None
+            )
 
             if isinstance(tokenizer, MistralTokenizer):
                 # because of issues with pydantic we need to potentially
@@ -818,7 +820,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 None,
                 "none",
             ):
-                if request.tool_choice == "auto" and not self.enable_auto_tools:
+                if request.tool_choice == "auto" and not self.online_renderer.enable_auto_tools:
                     # for hf tokenizers, "auto" tools requires
                     # --enable-auto-tool-choice and --tool-call-parser
                     return self.create_error_response(
@@ -830,7 +832,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         f'tool_choice="{request.tool_choice}" requires --tool-call-parser to be set'
                     )
 
-            if request.tools is None or (request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none):
+            if request.tools is None or (
+                request.tool_choice == "none" and self.online_renderer.exclude_tools_when_tool_choice_none
+            ):
                 tool_dicts = None
             else:
                 tool_dicts = [tool.model_dump() for tool in request.tools]
@@ -844,8 +848,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     return error_check_ret
 
                 # Effective kwargs fold request.chat_template_kwargs, reasoning_effort,
-                # and server defaults — mirrors OpenAIServingChat._effective_chat_template_kwargs.
-                merged_template_kwargs = self._effective_chat_template_kwargs(request)
+                # and server defaults — mirrors OnlineRenderer.effective_chat_params.
+                merged_template_kwargs = self.online_renderer.effective_chat_params(request).chat_template_kwargs
                 conversation, engine_prompts = await self._preprocess_chat(
                     request,
                     request.messages,
@@ -1192,25 +1196,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         tok_params = request.build_tok_params(self.model_config)
         mm_config = self.model_config.multimodal_config
-        # Upstream moved the startup defaults (chat template, content format,
-        # default template kwargs, reasoning effort) into
-        # ``BaseRenderer.resolve_chat_params``; ``build_chat_params()`` no
-        # longer takes them. ``default_template`` /
-        # ``default_template_content_format`` stay authoritative for omni's
-        # own callers, which already resolved them from the renderer config.
+        # ``resolve_chat_params`` applies the startup defaults (chat template,
+        # content format, default template kwargs, reasoning effort) beneath the
+        # raw request values, so omni's template kwargs join the request's own
+        # and yield to them. ``default_template`` /
+        # ``default_template_content_format`` only fill what is still unset:
+        # omni's callers already resolved them from the renderer config.
+        raw_params = request.build_chat_params()
         chat_params = renderer.resolve_chat_params(
-            request.build_chat_params(),
-            template_kwargs=resolved_template_kwargs,
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+            replace(
+                raw_params,
+                chat_template_kwargs=merge_kwargs(resolved_template_kwargs, raw_params.chat_template_kwargs),
+            )
         )
         if chat_params.chat_template is None:
             chat_params = replace(chat_params, chat_template=default_template)
         if chat_params.chat_template_content_format == "auto":
             chat_params = replace(chat_params, chat_template_content_format=default_template_content_format)
-        chat_params = chat_params.with_defaults(
-            None,
-            default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
-        )
+        if mm_config is not None and mm_config.media_io_kwargs:
+            # A deferred render skips ``render_chat_async``, which applies these.
+            chat_params = replace(
+                chat_params,
+                media_io_kwargs=merge_media_io_kwargs(mm_config.media_io_kwargs, chat_params.media_io_kwargs),
+            )
         # HF templates such as MiMo-Audio's use output modalities to select
         # model task tokens. Apply this server-owned value after request-level
         # chat_template_kwargs so clients cannot select a task that disagrees
@@ -1697,9 +1705,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """
         return (
             output.finish_reason is not None
-            and (self.enable_auto_tools or not self._tool_parser_supports_required_and_named())
-            and self.parser_cls is not None
-            and self.parser_cls.tool_parser_cls is not None
+            and (self.online_renderer.enable_auto_tools or not self._tool_parser_supports_required_and_named())
+            and self.online_renderer.parser is not None
+            and self.online_renderer.parser.tool_parser_cls is not None
             and delta_message is not None
             and delta_message.tool_calls
         )
@@ -1798,9 +1806,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if reasoning_parser is None or num_choices == 1:
             return [reasoning_parser] * num_choices
 
-        parser_cls = self.parser_cls.reasoning_parser_cls if self.parser_cls is not None else None
+        parser_cls = (
+            self.online_renderer.parser.reasoning_parser_cls if self.online_renderer.parser is not None else None
+        )
         if parser_cls is not None and isinstance(reasoning_parser, parser_cls):
-            kwargs = self._effective_chat_template_kwargs(request)
+            kwargs = self.online_renderer.effective_chat_params(request).chat_template_kwargs
             return [
                 reasoning_parser,
                 *(parser_cls(tokenizer, chat_template_kwargs=kwargs) for _ in range(1, num_choices)),
@@ -1878,7 +1888,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             all_previous_token_ids = None
         try:
             reasoning_parsers = self._make_choice_reasoning_parsers(reasoning_parser, num_choices, tokenizer, request)
-            tool_parser_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+            tool_parser_cls = (
+                self.online_renderer.parser.tool_parser_cls if self.online_renderer.parser is not None else None
+            )
             if tool_choice_auto and tool_parser_cls is not None:
                 tool_parsers: list[ToolParser | None] = [
                     tool_parser_cls(tokenizer, request.tools) for _ in range(num_choices)
@@ -1921,7 +1933,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                 # Initialize role before conditional blocks to avoid UnboundLocalError
                 # when handling audio/image responses
-                role = self.get_chat_request_role(request)
+                role = self.online_renderer.get_chat_response_role(request, self.response_role)
 
                 # Compute prompt_text once at first iteration (upstream #42052)
                 prompt_text = getattr(res, "prompt", None) if getattr(request, "return_prompt_text", None) else None
@@ -2586,7 +2598,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             now_ts=now_ts,
                         )
 
-                    role = self.get_chat_request_role(request)
+                    role = self.online_renderer.get_chat_response_role(request, self.response_role)
                     choices_data, header_emitted_indices = self._create_audio_choice(
                         omni_res,
                         role,
@@ -2645,7 +2657,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     yield f"data: {data}\n\n"
 
                 elif final_output_type == "image":
-                    role = self.get_chat_request_role(request)
+                    role = self.online_renderer.get_chat_response_role(request, self.response_role)
                     choices_data = []
                     for choice in self._create_image_choice(omni_res, role, request, stream=True):
                         delta = DeltaMessage.model_construct(role=role)
@@ -2800,6 +2812,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 terminate_if_errored(
                     server=raw_request.app.state.server,
                     engine=self.engine_client,
+                    keep_alive_on_engine_death=raw_request.app.state.keep_alive_on_engine_death,
                 )
         except Exception as e:
             logger.exception("Error in chat completion stream generator.")
@@ -2837,7 +2850,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         choices: list[ChatCompletionResponseChoice] = []
 
         usage = UsageInfo(prompt_tokens=0, completion_tokens=0, total_tokens=0)
-        role = self.get_chat_request_role(request)
+        role = self.online_renderer.get_chat_response_role(request, self.response_role)
         prompt_logprobs = None
         prompt_token_ids = None
         kv_transfer_params = None
@@ -3031,12 +3044,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logprobs = None
 
             if self.use_harmony:
-                # Use upstream's HarmonyParser (inherited as self.parser_cls for
+                # Use upstream's HarmonyParser (inherited as self.online_renderer.parser for
                 # gpt_oss/harmony models) instead of vendoring a copy of the
                 # pre-refactor parse_chat_output. We take only reasoning+content;
                 # tool calls are extracted by omni's own path below.
-                if self.parser_cls is not None:
-                    parser = self.parser_cls(tokenizer, request.tools)
+                if self.online_renderer.parser is not None:
+                    parser = self.online_renderer.parser(tokenizer, request.tools)
                     reasoning, content, _ = parser.parse(
                         "",
                         request,
@@ -3047,8 +3060,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if not request.include_reasoning:
                     reasoning = None
 
-                if self.parser_cls is not None and self.parser_cls.tool_parser_cls is not None:
-                    tool_parser = self.parser_cls.tool_parser_cls(tokenizer, request.tools)
+                if self.online_renderer.parser is not None and self.online_renderer.parser.tool_parser_cls is not None:
+                    tool_parser = self.online_renderer.parser.tool_parser_cls(tokenizer, request.tools)
                     # NOTE: We use token_ids for openai tool parser
                     tool_call_info = tool_parser.extract_tool_calls(
                         "",
@@ -3099,7 +3112,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
-            if (not self.enable_auto_tools or self.parser_cls is None or self.parser_cls.tool_parser_cls is None) and (
+            if (
+                not self.online_renderer.enable_auto_tools
+                or self.online_renderer.parser is None
+                or self.online_renderer.parser.tool_parser_cls is None
+            ) and (
                 not isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
                 and request.tool_choice != "required"
             ):
@@ -3163,14 +3180,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif (
                 request.tools
                 and (
-                    ((request.tool_choice == "auto" or request.tool_choice is None) and self.enable_auto_tools)
+                    (
+                        (request.tool_choice == "auto" or request.tool_choice is None)
+                        and self.online_renderer.enable_auto_tools
+                    )
                     or (request.tool_choice == "required" and not self._tool_parser_supports_required_and_named())
                 )
-                and self.parser_cls is not None
-                and self.parser_cls.tool_parser_cls is not None
+                and self.online_renderer.parser is not None
+                and self.online_renderer.parser.tool_parser_cls is not None
             ):
                 try:
-                    tool_parser = self.parser_cls.tool_parser_cls(tokenizer, request.tools)
+                    tool_parser = self.online_renderer.parser.tool_parser_cls(tokenizer, request.tools)
                 except RuntimeError as e:
                     logger.exception("Error in tool parser creation.")
                     return self.create_error_response(e)
@@ -4169,6 +4189,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 terminate_if_errored(
                     server=raw_request.app.state.server,
                     engine=self.engine_client,
+                    keep_alive_on_engine_death=raw_request.app.state.keep_alive_on_engine_death,
                 )
             else:
                 logger.warning(

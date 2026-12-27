@@ -11,8 +11,10 @@
 For ROCm, vLLM-Omni currently recommends the setup steps through Docker Images.
 
 vLLM-Omni depends on the matching major/minor release of vLLM. This source
-checkout targets vLLM 0.36.0. The Dockerfile builds the target vLLM from
-source using the digest-pinned `vllm/vllm-openai-rocm:v0.34.0` base image.
+checkout targets vLLM `main` at commit
+`f7096899436ed16da368e23166aa175aab414acc` (version `0.36.0rc1.dev902`). The Dockerfile
+builds the target vLLM from source using the digest-pinned
+`vllm/vllm-openai-rocm:v0.36.0` base image.
 Omni model validation on this ROCm runtime is pending.
 The pre-built Omni wheel instructions below retain the published 0.30.0
 release with its matching vLLM dependency.
@@ -55,9 +57,10 @@ uv pip install onnxruntime-rocm
 
 #### Installation of vLLM
 
-Build vLLM from the official 0.34.0 source tag using upstream's matching
-ROCm/PyTorch requirements, or use the Docker source build below. The older
-0.32.0 ROCm wheel does not provide the 0.34 APIs used by this checkout.
+Build vLLM from commit `f7096899436ed16da368e23166aa175aab414acc` using
+upstream's matching ROCm/PyTorch requirements, or use the Docker source build
+below. No ROCm wheel is published for this commit, and released wheels do not
+provide the APIs used by this checkout.
 ROCm runtime validation remains pending.
 
 #### Installation of vLLM-Omni
@@ -91,7 +94,7 @@ If you want to check, modify or debug with source code of vLLM, install the libr
 ```bash
 git clone https://github.com/vllm-project/vllm.git
 cd vllm
-git checkout v0.36.0
+git checkout f7096899436ed16da368e23166aa175aab414acc
 python3 -m pip install -r requirements/rocm.txt
 python3 setup.py develop
 ```
@@ -102,9 +105,9 @@ python3 setup.py develop
 
 #### Build docker image
 
-The Dockerfile starts from the published `vllm/vllm-openai-rocm:v0.34.0`
+The Dockerfile starts from the published `vllm/vllm-openai-rocm:v0.36.0`
 image, pinned by digest. The default `USE_NIGHTLY_BUILD=1` builds vLLM from
-release commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`.
+commit `f7096899436ed16da368e23166aa175aab414acc`.
 Its development dependency install builds the hash-pinned temporary Gradio
 source backport and installs the resulting local wheel with the normal resolver.
 ROCm model validation remains pending.
@@ -120,7 +123,7 @@ To select the upstream ROCm base explicitly, pass `BASE_IMAGE`:
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   -f docker/Dockerfile.rocm \
-  --build-arg BASE_IMAGE=vllm/vllm-openai-rocm:v0.34.0 \
+  --build-arg BASE_IMAGE=vllm/vllm-openai-rocm:v0.36.0 \
   -t vllm-omni-rocm .
 ```
 

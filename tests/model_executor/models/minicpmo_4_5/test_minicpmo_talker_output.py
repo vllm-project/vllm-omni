@@ -650,8 +650,9 @@ def test_draft_verification_forces_codec_eos_after_processing(mocker, with_draft
     rejection = MiniCPMO45TalkerRejectionSampler(sampler, spec_config, talker)
     seen = {}
 
-    def verify(self, logits, input_batch, draft_logits):
+    def verify(self, logits, input_batch, draft_logits, num_drafts):
         seen["draft_logits"] = draft_logits
+        seen["num_drafts"] = num_drafts
         seen["processed"] = self.sampler.apply_sampling_params(
             logits,
             input_batch.expanded_idx_mapping,
@@ -668,8 +669,10 @@ def test_draft_verification_forces_codec_eos_after_processing(mocker, with_draft
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
     draft_logits = DraftLogitsCache(4, 1, 8, dtype=torch.float32, fill=0.0, device="cpu") if with_draft_logits else None
-    assert rejection(torch.zeros(3, 8), batch, draft_logits) == "verified"
+    num_drafts = torch.tensor([1, 0, 0, 0])
+    assert rejection(torch.zeros(3, 8), batch, draft_logits, num_drafts=num_drafts) == "verified"
     assert seen["draft_logits"] is draft_logits
+    assert seen["num_drafts"] is num_drafts
     talker.take_mrv2_forced_eos.assert_called_once_with(batch, sampler.req_states, 3)
     processed = seen["processed"]
     # An unforced row keeps the processors' result; a forced row's target is codec EOS alone.

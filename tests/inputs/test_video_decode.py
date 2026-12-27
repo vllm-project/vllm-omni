@@ -21,12 +21,21 @@ from vllm_omni.inputs.video import _AFFECTED_VLLM_VERSIONS, apply_opencv_capture
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-# 0.36.0rc0, 0.36.0rc1 and 0.36.0 were reviewed against vllm#66466.
+# 0.36.0rc0, 0.36.0rc1, 0.36.0 and 0.36.0rc1.dev902 were reviewed against vllm#66466.
 # The pinned build ships native capture reuse
 # (OpenCVVideoBackendMixin.get_video_metadata(data, *, cap=None)), so the omni
 # workaround stays inert for it and only the retirement checks apply.
 _REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS = frozenset(
-    {"0.35.0rc0", "0.35.0rc1", "0.35.0rc2", "0.35.0", "0.36.0rc0", "0.36.0rc1", "0.36.0"}
+    {
+        "0.35.0rc0",
+        "0.35.0rc1",
+        "0.35.0rc2",
+        "0.35.0",
+        "0.36.0rc0",
+        "0.36.0rc1",
+        "0.36.0",
+        "0.36.0rc1.dev902",
+    }
 )
 
 requires_capture_reuse_workaround = pytest.mark.skipif(
@@ -138,6 +147,8 @@ def test_native_video_decode_capture_count(video_bytes, native_decoder, monkeypa
         return original(stream, backend, params)
 
     monkeypatch.setattr(cv2, "VideoCapture", track_capture)
+    # vLLM decodes in a spawned process, where the tracker is not installed.
+    monkeypatch.setattr(opencv, "_run_in_opencv_decode_process", lambda fn, *args, **kwargs: fn(*args, **kwargs))
     VideoBackend.load_bytes(video_bytes, num_frames=4, backend="opencv")
     has_native_reuse = (
         Version(vllm.__version__).public in _REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS

@@ -142,7 +142,11 @@ async def run_generation_job(
             },
         )
         if app_state is not None and isinstance(exc, EngineDeadError):
-            terminate_if_errored(server=app_state.server, engine=app_state.engine_client)
+            terminate_if_errored(
+                server=app_state.server,
+                engine=app_state.engine_client,
+                keep_alive_on_engine_death=app_state.keep_alive_on_engine_death,
+            )
     finally:
         if cleanup_resources is not None:
             cleanup_resources()

@@ -15,8 +15,8 @@ from vllm.config import ModelConfig, ObservabilityConfig, SpeculativeConfig, Vll
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.engine.orchestrator import Orchestrator

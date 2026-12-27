@@ -3,6 +3,7 @@
 """OmniModelState: mixed-batch reorder, state isolation/slot reuse, MTP
 graph/eager paths with per-request seed independence, async snapshot ownership."""
 
+from array import array
 from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
@@ -1155,7 +1156,7 @@ def test_precomputed_rope_resume_builds_grid_from_original_prompt():
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([],),
+        packed_block_ids=(array("i", []),),
         num_computed_tokens=2,
         lora_request=None,
         prefill_token_ids=[11, 22, 33, 44],

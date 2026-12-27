@@ -4,13 +4,17 @@
 
 import asyncio
 import queue
+import threading
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
+import numpy as np
 import pytest
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as mc
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import MooncakeWorkerConfig, resolve_connector_config
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -35,10 +39,10 @@ def producer(monkeypatch, mooncake_clock):
     worker.shutdown = Mock()  # No hardware constructor, sockets or listener thread.
     worker.is_kv_consumer = False
     worker.tp_rank, worker.tp_size = 0, 1
-    # vLLM 0.34 lease bookkeeping read by record_send_reqs / heartbeats;
-    # None = lease disabled, so send deadlines fall back to the
-    # monkeypatched VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT below.
-    worker._kv_lease_duration = None
+    # Default request-wise mode with the lease disabled, so send deadlines fall
+    # back to the abort timeout.
+    worker.connector_config = resolve_connector_config(KVTransferConfig())
+    worker.worker_config = Mock(spec=MooncakeWorkerConfig, abort_request_timeout=0.05, kv_retention_timeout=0.05)
     worker._lease_reqs = {}
     worker._last_heartbeat_time = 0.0
     # vLLM 0.35 _expire_sends parks expired tickets here.
@@ -54,28 +58,13 @@ def producer(monkeypatch, mooncake_clock):
     # vLLM 0.30 send_kv_to_decode also reads the PP size (ce08bb5b34,
     # #56033), the MLA/Mamba flags and the head-resharding validator.
     worker.pp_size = 1
-    worker.opaque_packed_storages = set()
-    worker._prepared_transfer_regions = {}
-    worker.region_shared_groups = []
-    worker.region_row_offsets = []
     worker.use_mla = False
-    # The pin reports whether the speculator projects context KV in the layout
-    # it sends to D; this producer runs no speculator.
-    worker.projects_draft_context_kv = False
     worker.kv_cache_config = SimpleNamespace(has_mamba_layers=False)
-    worker._validate_head_resharding_layout = Mock(return_value=None)
     worker.reqs_need_send, worker.finished_sending_reqs = {}, set()
-    for name in (
-        "kv_caches_base_addr",
-        "block_len_per_layer",
-        "kv_block_len_per_layer",
-        "registered_layer_names",
-        "registered_layer_indices",
-        "registered_group_indices",
-    ):
-        setattr(worker, name, [])
-    worker._get_transfer_regions = Mock(return_value=[])
-    worker._producer_cache_is_replicated = Mock(return_value=False)
+    # Address planning needs registered memory; the accounting under test does not.
+    worker._prepare_push_plan = Mock()
+    worker._plan_writes = Mock(return_value=(*(np.array([n], dtype=np.uint64) for n in (1, 2, 16)), [], None))
+    worker._sender_transfer_semaphore = asyncio.Semaphore(8)
     worker._encoder = msgspec.msgpack.Encoder()
     worker._sender_executor = None
     # _send_blocks returns "why it failed, or None on success" at this pin
@@ -83,12 +72,6 @@ def producer(monkeypatch, mooncake_clock):
     # that the send path stringified itself.
     worker._send_blocks = Mock(return_value=None)
     worker.xfer_stats = Mock()
-    worker._build_transfer_params = AsyncMock(return_value=([1], [2], [16], [], None))
-    # vLLM ce08bb5b34 (#56033) calls _align_transfer_regions with the
-    # allow_partial_layers keyword; the stub must accept it.
-    monkeypatch.setattr(mc, "_align_transfer_regions", lambda *_, **__: ([], [], None))
-    monkeypatch.setattr(mc, "_validate_asymmetric_region_lengths", lambda **_: None)
-    monkeypatch.setattr(mc.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0.05)
     connector = object.__new__(mc.MooncakeConnector)
     connector.connector_worker = worker
     return connector
@@ -130,9 +113,7 @@ def packet(rank, ranks, tickets, empty=False):
             for ticket, rows in tickets.items()
             for row in range(rows)
         },
-        kv_caches_base_addr=[],
-        block_lens=[],
-        kv_block_lens=[],
+        regions=[],
     )
 
 
@@ -150,20 +131,19 @@ async def send(worker, rank, ranks, tickets, empty=False):
 @pytest.mark.parametrize("in_flight", [False, True])
 async def test_source_pages_wait_for_every_rank_and_row(producer, rows, ranks, in_flight):
     worker = producer.connector_worker
-    entered, release = asyncio.Event(), asyncio.Event()
-    original = worker._build_transfer_params
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
 
-    async def plan(ready, meta, *regions):
-        if in_flight and meta.remote_tp_rank == ranks - 1:
-            entered.set()
-            await release.wait()
-        return await original(ready, meta, *regions)
+    def write(remote_session, *_):  # Runs on an executor thread, like the real engine call.
+        if in_flight and remote_session == f"localhost:{1234 + ranks - 1}":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
 
-    worker._build_transfer_params = plan
+    worker._send_blocks = write
     install_mooncake_cfg_fanout(producer)
-    adapted = worker._build_transfer_params
+    adapted = worker.resolve_need_send
     install_mooncake_cfg_fanout(producer)
-    assert worker._build_transfer_params is adapted  # Do not multiply twice.
+    assert worker.resolve_need_send is adapted  # Do not multiply twice.
     ticket = await register(worker, "request")
     pending = asyncio.create_task(send(worker, ranks - 1, ranks, {"request": rows})) if in_flight else None
     try:
@@ -202,7 +182,7 @@ async def test_source_pages_wait_for_every_rank_and_row(producer, rows, ranks, i
 async def test_mixed_tickets_and_empty_block_notifications(producer, empty, ranks):
     worker = producer.connector_worker
     if empty:
-        worker._build_transfer_params.return_value = ([], [], [], [], None)
+        worker._plan_writes.return_value = (*(np.empty(0, dtype=np.uint64) for _ in range(3)), [], None)
     install_mooncake_cfg_fanout(producer)
     single, cfg = await register(worker, "single"), await register(worker, "cfg")
     await asyncio.gather(*(send(worker, rank, ranks, {"single": 1, "cfg": 2}, empty) for rank in range(ranks)))
@@ -233,6 +213,20 @@ async def test_failed_rank_does_not_report_source_complete(producer, mooncake_cl
 
 
 @pytest.mark.asyncio
+async def test_repeated_pull_by_one_rank_does_not_replace_another_rank(producer):
+    worker = producer.connector_worker
+    install_mooncake_cfg_fanout(producer)
+    ticket = await register(worker, "request")
+    await send(worker, 0, 2, {"request": 2})
+    responses = await send(worker, 0, 2, {"request": 2})
+    assert sorted(req for response in responses for req in response.err_reqs) == ["request/0", "request/1"]
+    assert (ticket.need_send, ticket.sent, ticket.sending) == (4, 2, 0)
+    assert not finished_sending(producer)
+    await send(worker, 1, 2, {"request": 2})
+    assert finished_sending(producer) == {"request"}
+
+
+@pytest.mark.asyncio
 async def test_expired_ticket_waits_for_in_flight_writes(producer, mooncake_clock):
     worker = producer.connector_worker
     install_mooncake_cfg_fanout(producer)
@@ -252,12 +246,12 @@ def test_worker_installs_adapter_after_native_initialization(producer, monkeypat
     import vllm.distributed.kv_transfer as kv_transfer
 
     worker = producer.connector_worker
-    original = worker._build_transfer_params
+    original = worker._plan_writes
 
     class UpstreamWorker:
         def initialize_from_config(self, config):
             assert config == "config"
-            assert worker._build_transfer_params is original
+            assert worker._plan_writes is original
 
     class OmniWorker(OmniWorkerMixin, UpstreamWorker):
         pass
@@ -265,16 +259,16 @@ def test_worker_installs_adapter_after_native_initialization(producer, monkeypat
     monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda: producer)
     object.__new__(OmniWorker).initialize_from_config("config")
-    assert worker._build_transfer_params is not original
+    assert worker._plan_writes is not original
 
 
 @pytest.mark.parametrize("role", ["other_connector", "scheduler", "consumer"])
 def test_adapter_leaves_other_roles_untouched(producer, role):
     worker = producer.connector_worker
-    original = worker._build_transfer_params
+    original = worker._plan_writes
     if role == "scheduler":
         producer.connector_worker = None
     elif role == "consumer":
         worker.is_kv_consumer = True
     install_mooncake_cfg_fanout(object() if role == "other_connector" else producer)
-    assert worker._build_transfer_params is original
+    assert worker._plan_writes is original

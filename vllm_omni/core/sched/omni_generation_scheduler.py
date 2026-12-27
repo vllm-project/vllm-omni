@@ -20,8 +20,9 @@ from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.core.sched.utils import remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.metrics.perf import PerfStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer, set_request_perf_chunk
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
@@ -744,7 +745,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         new_reqs_data = [
             OmniNewRequestData.from_request(
-                req, req_to_new_blocks[req.request_id].get_block_ids(), req.prefill_token_ids
+                req, req_to_new_blocks[req.request_id].get_block_ids(packed=True), req.prefill_token_ids
             )
             for req in scheduled_new_reqs
         ]
@@ -918,6 +919,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # the wrong request. The helper returns an empty set when the
             # failure is being recomputed, matching _handle_failed_kv_load_outputs.
             failed_kv_load_req_ids.update(self._handle_failed_recving(kv_connector_output.failed_recving))
+        failed_kv_load_req_ids.update(
+            OmniSchedulerMixin._settle_sync_kv_loads(self, kv_connector_output, num_scheduled_tokens)
+        )
         if kv_connector_output and getattr(kv_connector_output, "invalid_block_ids", None):
             failed_kv_load_req_ids.update(self._handle_invalid_blocks(kv_connector_output.invalid_block_ids))
 
@@ -1208,9 +1212,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             outputs,
         )
 
-        # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        # KV Connector: update state for finished KV Transfers. The scheduler-side
+        # connector may hold completions even when the worker reports none.
+        if getattr(self, "connector", None) is not None:
+            self._update_from_kv_xfer_finished(kv_connector_output or KVConnectorOutput())
 
         # EC Connector: update state from worker-side EC connector output.
         # Use getattr for safety with test __new__/SimpleNamespace code paths.

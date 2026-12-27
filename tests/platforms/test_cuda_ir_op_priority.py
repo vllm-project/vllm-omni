@@ -6,7 +6,7 @@ from vllm.config import CompilationConfig, CompilationMode, DeviceConfig, VllmCo
 from vllm.platforms import current_platform
 
 # Importing CudaOmniPlatform pulls in vllm.platforms.cuda, which imports the
-# CUDA-only ``vllm._C_stable_libtorch`` extension at module top level. That
+# CUDA-only ``vllm._C`` extension at module top level. That
 # extension is absent on non-CUDA builds (e.g. XPU), so skip the whole module
 # there before the import can crash collection. ``is_cuda()`` resolves the
 # platform without importing cuda.py.

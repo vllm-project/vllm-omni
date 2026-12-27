@@ -32,7 +32,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorProm, KVConnectorPromMetrics
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.perf import PerfMetricsProm
-from vllm.v1.spec_decode.metrics import SpecDecodingProm
+from vllm.v1.metrics.spec_decode import SpecDecodingProm
 
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.outputs import StagePostWarmupMemoryStats

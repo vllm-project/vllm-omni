@@ -446,7 +446,7 @@ async def test_duplex_app_state_wires_only_the_session_surfaces(
     renderer_ctor.assert_called_once()
     derenderer_ctor.assert_called_once()
     assert renderer_ctor.call_args.kwargs["log_error_stack"] is log_error_stack
-    assert derenderer_ctor.call_args.kwargs["log_error_stack"] is log_error_stack
+    assert derenderer_ctor.call_args.args == (renderer_ctor.return_value,)
     assert state.openai_serving_chat.online_renderer is state.online_renderer is renderer_ctor.return_value
     state.online_renderer.warmup.assert_called_once_with()
     assert state.engine_client is engine

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from array import array
+
 import pytest
 import torch
 
@@ -148,7 +150,7 @@ def test_accepted_prompts_still_satisfy_the_talker_after_ipc(prompt, talker_info
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([],),
+        packed_block_ids=(array("i", []),),
         num_computed_tokens=0,
         lora_request=None,
         additional_information=serialize_additional_information(prompt["additional_information"]),

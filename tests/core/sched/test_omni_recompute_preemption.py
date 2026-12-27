@@ -582,7 +582,7 @@ def test_reserve_counts_async_speculative_headroom_once(monkeypatch, num_blocks,
     scheduler.add_request(a)
     scheduler.add_request(b)
     scheduler.schedule()
-    assert scheduler._spec_decode_step_blocks == 1
+    assert scheduler._decode_step_tokens == 1 + 2 + 4
     assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert b.status == (RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING)
 

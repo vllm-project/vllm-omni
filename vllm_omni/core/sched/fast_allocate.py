@@ -63,6 +63,7 @@ def install_decode_allocate_fast_path(kv_cache_manager: KVCacheManager) -> bool:
         reserved_blocks=0,
         has_scheduled_reqs=True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_decode_step_tokens: int = 0,
     ):
         if (
             num_new_tokens > 0
@@ -89,6 +90,7 @@ def install_decode_allocate_fast_path(kv_cache_manager: KVCacheManager) -> bool:
             reserved_blocks=reserved_blocks,
             has_scheduled_reqs=has_scheduled_reqs,
             skip_zeroing_group_ids=skip_zeroing_group_ids,
+            num_decode_step_tokens=num_decode_step_tokens,
         )
 
     kv_cache_manager.allocate_slots = allocate_slots

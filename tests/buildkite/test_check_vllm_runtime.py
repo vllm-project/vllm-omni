@@ -66,6 +66,7 @@ WRONG_VERSIONS = [
         f"{BASE}rc2",
         f"{BASE}rc3",
         f"{BASE}.dev1+{GOOD}",
+        f"{VERSION}.post1+{GOOD}",
         f"{BASE}.post1",
     )
     if version != VERSION
@@ -87,6 +88,7 @@ def _case(case_id, expected, *, commit=GOOD, version=VERSION, cudnn=CUDNN, pream
     [
         _case("accepted-9-char", None),
         _case("accepted-8-char", None, commit=f"g{SHA[:8]}"),
+        _case("accepted-local-suffix", None, version=f"{VERSION}+{GOOD}"),
         _case("accepted-cudnn-preamble", None, preamble=PREAMBLE),
         *(_case(f"wrong-version-{version}", VERSION_ERROR, version=version) for version in WRONG_VERSIONS),
         _case("wrong-version-first", VERSION_ERROR, version=WRONG_VERSIONS[0], cudnn=CUDNN + 1, abi=True),
@@ -130,7 +132,7 @@ def test_release_wheel_commit_check(monkeypatch, commit, lmcache_abi_error, vers
             cuda=SimpleNamespace(is_available=lambda: True, get_device_name=lambda: "test GPU"),
         ),
     )
-    for name in ("flashinfer", "vllm._C_stable_libtorch", "lmcache.cuda_ops"):
+    for name in ("flashinfer", "vllm._C", "lmcache.cuda_ops"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     if lmcache_abi_error:
         original_import = importlib.import_module

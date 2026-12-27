@@ -55,6 +55,17 @@ def test_valid_object_forwards_backend_payload(endpoint):
     call.assert_awaited_once_with(payload)
 
 
+def test_weight_transfer_serves_trainer_pause_routes():
+    engine = AsyncMock()
+    engine.is_paused.return_value = True
+    with _weight_transfer_api_client(engine) as client:
+        assert client.post("/pause", params={"mode": "keep", "clear_cache": "true"}).status_code == 200
+        assert client.get("/is_paused").json() == {"is_paused": True}
+        assert client.post("/resume").status_code == 200
+    engine.pause_generation.assert_awaited_once_with(mode="keep", clear_cache=True)
+    engine.resume_generation.assert_awaited_once_with()
+
+
 def test_weight_transfer_rejects_multiple_api_servers():
     app = FastAPI()
     with pytest.raises(ValueError, match="single API server"):
@@ -206,6 +217,7 @@ def test_dev_routes_use_omni_lifecycle_and_upstream_weight_info():
     with TestClient(app) as client:
         for route in (
             "weight_checker",
+            "stage_weights",
             "start_draft_weight_update",
             "update_weight_version",
             "shutdown_weight_transfer_engine",
@@ -276,7 +288,7 @@ def test_http_client_can_abort_after_lost_start_response(monkeypatch):
     trainer = OmniHTTPWeightSyncClient("http://testserver")
     with _weight_transfer_api_client(omni) as server:
 
-        def post(url, json, timeout):
+        def post(url, json, params, timeout):
             response = server.post(url, json=json)
             if url.endswith("/start_weight_update") and json["update_id"] == "A":
                 assert response.status_code == 200

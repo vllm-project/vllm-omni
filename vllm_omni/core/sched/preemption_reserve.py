@@ -125,19 +125,18 @@ class PreemptionReserve:
             grown = request.num_tokens - entry.prompt_tokens
             self.max_growth = grown if self.max_growth is None else max(self.max_growth, grown)
 
-    def admission_blocks(self, request: Request, covered_tokens: int, caller_reserved: int, load_reserved: int) -> int:
+    def admission_blocks(self, request: Request, covered_tokens: int, caller_reserved: int) -> int:
         """Blocks to reserve on top of ``caller_reserved`` before ``request`` gets blocks.
 
         Zero for requests that are not held back: admitted ones, resumable sessions
         (also once their input has ended) and the first admission into an empty
-        stage. An async load already reserves ``load_reserved`` blocks for its
-        own speculative step, separate from other requests' reservations.
+        stage. ``covered_tokens`` are the tokens the allocator itself makes room for.
         """
         rid = request.request_id
         if rid in self.admitted or rid in self.sessions or request.resumable or not self.admitted:
             return 0
         own = self.final_blocks(request, request.num_prompt_tokens) - self.blocks(covered_tokens)
-        return self.reserved_blocks(caller_reserved - load_reserved) + max(0, own - load_reserved)
+        return self.reserved_blocks(caller_reserved) + max(0, own)
 
     def record(self, request: Request, allocated: bool, held: int) -> None:
         """Track a newly admitted request, or log (rate-limited) that ``held`` blocks kept it waiting."""
@@ -195,6 +194,7 @@ def install_preemption_reserve(scheduler: OmniARScheduler) -> PreemptionReserve 
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_decode_step_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         covered = (
             request.num_computed_tokens
@@ -203,8 +203,11 @@ def install_preemption_reserve(scheduler: OmniARScheduler) -> PreemptionReserve 
             + num_new_tokens
             + num_lookahead_tokens
         )
-        load_reserved = min(reserved_blocks, scheduler._spec_decode_step_blocks) if delay_cache_blocks else 0
-        held = reserve.admission_blocks(request, covered, reserved_blocks, load_reserved)
+        if full_sequence_must_fit:
+            # The allocator also fits the full sequence and its first decode step
+            # beside ``reserved_blocks``, so only growth past them is still uncovered.
+            covered = max(covered, request.num_tokens + num_decode_step_tokens)
+        held = reserve.admission_blocks(request, covered, reserved_blocks)
         result = original(
             request,
             num_new_tokens,
@@ -218,6 +221,7 @@ def install_preemption_reserve(scheduler: OmniARScheduler) -> PreemptionReserve 
             reserved_blocks=reserved_blocks + held,
             has_scheduled_reqs=has_scheduled_reqs,
             skip_zeroing_group_ids=skip_zeroing_group_ids,
+            num_decode_step_tokens=num_decode_step_tokens,
         )
         reserve.record(request, result is not None, held)
         return result

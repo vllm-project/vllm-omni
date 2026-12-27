@@ -167,6 +167,12 @@ def test_trainer_engine_rejects_packed_mode():
         MergedLoRAIPCTrainerInitInfo(rank=0, packed=True)
 
 
+@pytest.mark.parametrize("option", [{"pause_mode": "wait"}, {"pause_clear_cache": False}])
+def test_trainer_engine_rejects_pause_options_it_would_ignore(option):
+    with pytest.raises(ValueError, match="does not pause generation"):
+        MergedLoRAIPCTrainerInitInfo(rank=0, **option)
+
+
 def test_trainer_to_worker_end_to_end_cpu_with_msgspec_and_ref_lifetime(monkeypatch):
     """Drive trainer factory -> msgspec wire -> worker engine -> merged weights on CPU."""
     for mod in (linear, parameter):
@@ -222,6 +228,18 @@ def test_trainer_to_worker_end_to_end_cpu_with_msgspec_and_ref_lifetime(monkeypa
             def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
                 events.append("init")
                 worker_engine.init_transfer_engine(worker_engine.parse_init_info(init_info))
+
+            def stage_weights(self, update_info: dict[str, Any]) -> None:
+                raise AssertionError("omni_lora_ipc does not stage weights ahead of an update")
+
+            def pause_generation(self, mode: str = "keep", clear_cache: bool = True) -> None:
+                events.append("pause")
+
+            def resume_generation(self) -> None:
+                events.append("resume")
+
+            def is_paused(self) -> bool:
+                return False
 
             def start_weight_update(self) -> None:
                 events.append("start")
@@ -835,7 +853,9 @@ def test_trainer_http_client_start_failure_never_aborts_other_session(
 
         posted: list[tuple[str, Any]] = []
 
-        def fake_post(url: str, json: dict[str, Any] | None = None, timeout: float = 300):
+        def fake_post(
+            url: str, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, timeout: float = 300
+        ):
             path = url.rsplit("/", 1)[-1]
             posted.append((path, json))
             resp = requests.Response()
@@ -1085,6 +1105,7 @@ def test_ar_worker_abort_weight_update_drops_staged_without_committing(monkeypat
                 super().close()
 
         worker = object.__new__(OmniGPUWorkerBase)
+        worker._staging_future = None
         worker.vllm_config = vllm_config
         worker.weight_transfer_engine = engine
         worker._weight_update_active = False
@@ -1214,6 +1235,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
             worker._weight_update_active = False
         else:
             worker = object.__new__(OmniGPUWorkerBase)
+            worker._staging_future = None
             worker.vllm_config = vllm_config
             worker.weight_transfer_engine = worker_engine
             worker._weight_update_active = False
@@ -1438,6 +1460,7 @@ def test_trainer_mismatched_update_id_preserves_other_session(
             worker._weight_update_active = False
         else:
             worker = object.__new__(OmniGPUWorkerBase)
+            worker._staging_future = None
             worker.vllm_config = vllm_config
             worker.weight_transfer_engine = worker_engine
             worker._weight_update_active = False
@@ -1458,7 +1481,9 @@ def test_trainer_mismatched_update_id_preserves_other_session(
             worker_engine._kind = "adapter"
             worker_engine._staged.tensors["caller_a_tensor"] = torch.ones(2, 4)
 
-        def fake_post(url: str, json: dict[str, Any] | None = None, timeout: float = 300):
+        def fake_post(
+            url: str, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, timeout: float = 300
+        ):
             path = url.rsplit("/", 1)[-1]
             resp = requests.Response()
             resp.url = url
@@ -1597,6 +1622,7 @@ def test_mismatched_chunk_update_id_rejected_without_closing_active_session(
             worker._weight_update_active = False
         else:
             worker = object.__new__(OmniGPUWorkerBase)
+            worker._staging_future = None
             worker.vllm_config = vllm_config
             worker.weight_transfer_engine = engine
             worker._weight_update_active = False

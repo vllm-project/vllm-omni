@@ -275,7 +275,6 @@ def test_mixed_chat_rejects_non_list_sampling_params_list(
     serving_chat = build_serving_chat(
         engine_client=mock_engine_client,
         models=SimpleNamespace(model_name=lambda _: "test"),
-        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
         trust_request_chat_template=True,
     )
     serving_chat._diffusion_extra_body_params = frozenset()
@@ -283,7 +282,6 @@ def test_mixed_chat_rejects_non_list_sampling_params_list(
         serving_chat,
         _check_model=mocker.AsyncMock(return_value=None),
         _maybe_get_adapters=mocker.Mock(return_value=None),
-        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
         _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
         _base_request_id=mocker.Mock(return_value="test"),
         _log_inputs=mocker.Mock(),
@@ -410,7 +408,6 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
     serving_chat = build_serving_chat(
         engine_client=mock_engine_client,
         models=SimpleNamespace(model_name=lambda _: "test"),
-        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
         trust_request_chat_template=True,
     )
     serving_chat._diffusion_mode = False
@@ -419,7 +416,6 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
         serving_chat,
         _check_model=mocker.AsyncMock(return_value=None),
         _maybe_get_adapters=mocker.Mock(return_value=None),
-        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
         _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
         _base_request_id=mocker.Mock(return_value="test"),
         _extract_diffusion_prompt_and_images_from_messages=mocker.Mock(return_value=("prompt", [])),
@@ -482,7 +478,6 @@ def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engi
     serving_chat = build_serving_chat(
         engine_client=mock_engine_client,
         models=SimpleNamespace(model_name=lambda _: "test"),
-        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
         trust_request_chat_template=True,
     )
     serving_chat._diffusion_mode = False
@@ -491,7 +486,6 @@ def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engi
         serving_chat,
         _check_model=mocker.AsyncMock(return_value=None),
         _maybe_get_adapters=mocker.Mock(return_value=None),
-        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
         _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
         _base_request_id=mocker.Mock(return_value="test"),
         _log_inputs=mocker.Mock(),

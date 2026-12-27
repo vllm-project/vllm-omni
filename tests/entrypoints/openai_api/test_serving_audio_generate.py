@@ -127,6 +127,7 @@ def _make_api_server_test_app(handler, *, request_id: str = "audio-gen-req-1"):
         errored=True,
     )
     app.state.server = SimpleNamespace()
+    app.state.keep_alive_on_engine_death = False
 
     @app.middleware("http")
     async def add_request_metadata(request: Request, call_next):

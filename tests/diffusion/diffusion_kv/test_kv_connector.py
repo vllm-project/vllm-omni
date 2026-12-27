@@ -8,6 +8,7 @@ from unittest import mock
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import resolve_connector_config
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -273,6 +274,7 @@ def test_partial_mooncake_registration_is_replaced_by_empty_notifications(cfg_re
     )
 
     scheduler = object.__new__(MooncakeConnectorScheduler)
+    scheduler.connector_config = resolve_connector_config(KVTransferConfig())
     scheduler.is_kv_producer = False
     scheduler.is_kv_consumer = True
     scheduler._reqs_need_recv = {}

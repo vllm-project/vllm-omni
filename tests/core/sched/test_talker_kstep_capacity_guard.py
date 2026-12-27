@@ -112,7 +112,7 @@ def _dynamic_sched(*, device="cuda", eager=True):
     sched = _sched(running=[], waiting=[], max_num_running_reqs=16)
     sched.num_spec_tokens = 7
     from vllm.config import SpeculativeConfig
-    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+    from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 
     config = SpeculativeConfig(
         method="ngram",

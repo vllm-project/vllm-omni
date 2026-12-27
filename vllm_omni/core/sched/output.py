@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from array import array
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -63,14 +64,14 @@ class OmniNewRequestData(NewRequestData):
     def from_request(
         cls,
         request: Request,
-        block_ids: tuple[list[int], ...],
+        packed_block_ids: "tuple[array[int], ...]",
         prefill_token_ids: list[int] | None = None,
     ) -> "OmniNewRequestData":
         """Create OmniNewRequestData from a Request object.
 
         Args:
             request: Request object to convert
-            block_ids: Tuple of block ID lists for KV cache allocation
+            packed_block_ids: One int32 array of block IDs per KV cache group
             prefill_token_ids: Optional prefill token IDs for v2 model runner
 
         Returns:
@@ -83,7 +84,7 @@ class OmniNewRequestData(NewRequestData):
             mm_features=request.mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
-            block_ids=block_ids,
+            packed_block_ids=packed_block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
             prompt_embeds=getattr(request, "prompt_embeds", None),
