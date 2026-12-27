@@ -221,8 +221,10 @@ Weight Runtime and ordinary-loader weights keep their existing placement.
 
 To stream Qwen on a single GPU, explicitly select both `dit` and
 `text_encoder` with rank-local transfers. The video pipeline uses the
-existing one-shot encoder plan. Selecting only `dit` leaves text encoder
-and VAE loading unchanged. If only the text encoder fails mmap preflight,
+existing one-shot encoder plan. The encoder reuses the mapped CPU weights
+for embeddings and other non-block modules across device transfers.
+Selecting only `dit` leaves text encoder and VAE loading unchanged.
+If only the text encoder fails mmap preflight,
 the loader rebuilds that encoder on CPU and keeps the DiT mapped. The
 explicit H3 file-backed switch still requires valid bindings.
 
@@ -232,9 +234,10 @@ the upload. With no cache space, the two staging slots still serve misses.
 
 The pipeline calls `begin_step` once per sampling step. The first step
 records the existing request peak and runs without extra device blocks.
-Subsequent steps account for the measured workspace, reusable allocator
-pages and the host space needed to pack mapped blocks. The runner retains
-its request-wide high-water mark. The ring leaves the
+Subsequent steps account for the measured workspace and reusable allocator
+pages. The host budget reserves 1 GiB of headroom. Available RAM already
+reflects the two shared pinned staging slots.
+The runner retains its request-wide high-water mark. The ring leaves the
 first block of the next pass to its first-use hook so that it observes the
 new plan. Denoise exit releases cached blocks, including live views from a
 failed forward. If hook installation fails on a meta-built pipeline, DLO

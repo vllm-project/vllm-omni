@@ -37,7 +37,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     TensorBinding,
     build_checkpoint_mmap_plan,
 )
-from vllm_omni.diffusion.offloader import plan_resolver
+from vllm_omni.diffusion.offloader import block_cache, plan_resolver
 from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
 from vllm_omni.diffusion.offloader.chunked_transport import build_part_manifest, pack_local_shard
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import (
@@ -2085,6 +2085,33 @@ class TestMmapWeightLoading:
             backend.offload_resident_layers()
             assert all(hook.block_cache is None for hook in hooks)
             assert all(p.numel() == 0 for p in dit.blocks.parameters())
+        finally:
+            backend.shutdown()
+
+    def test_tiered_cache_does_not_reserve_allocated_host_slots_twice(self, tiered_dit, monkeypatch):
+        pipeline, backend, weights = tiered_dit
+        size = weights["transformer.blocks.0.weight"].nbytes
+        monkeypatch.setattr(block_cache, "_available_ram", Mock(side_effect=[(1 << 30) + size, 1 << 30]))
+        monkeypatch.setattr(block_cache, "_device_headroom", lambda device, reserved: 0)
+        for name in ("memory_allocated", "memory_reserved", "max_memory_allocated"):
+            monkeypatch.setattr(torch.accelerator, name, lambda _: 0)
+        hook_type = DistributedLayerwiseOffloadHook
+        pack = Mock(wraps=hook_type._pack_mmap_sources)
+        monkeypatch.setattr(hook_type, "_pack_mmap_sources", staticmethod(pack))
+        backend.enable(pipeline)
+        try:
+            slots = backend._cache_groups["transformer"][0].cpu_staging_buffers
+            assert [slot[torch.bfloat16].nbytes for slot in slots] == [size, size]
+            controller = backend.load_resident_layers()
+            x = torch.ones(1, 2, dtype=torch.bfloat16)
+            for step, reads in enumerate((3, 2)):
+                controller.begin_step(step, 2 - step)
+                for block in pipeline.transformer.blocks:
+                    block(x)
+                assert len(backend.cache.ram) == 1
+                assert pack.call_count == reads
+                pack.reset_mock()
+            backend.offload_resident_layers()
         finally:
             backend.shutdown()
 

@@ -1343,7 +1343,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             stager = getattr(self, "_omni_non_block_stager", None)
             if stager is None:
                 hooks = getattr(self, "_omni_layerwise_hooks", ())
-                pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
+                hook = hooks[0] if hooks else None
+                pin_memory = getattr(hook, "pin_memory", True) and not getattr(hook, "rank_local_mmap", False)
                 stager = PinnedModuleStager(
                     self._omni_non_block_modules(),
                     self.device_target,

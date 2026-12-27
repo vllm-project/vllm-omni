@@ -1438,7 +1438,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         cache = self.cache
         if cache is None:
             sizes = [hook._ag_output_sizes[torch.bfloat16] * 2 for hook in self._cache_hooks]
-            cache = BlockCache(sizes, self.device, workspace=workspace, host_workspace=2 * max(sizes))
+            cache = BlockCache(sizes, self.device, workspace=workspace)
             for index, hook in enumerate(self._cache_hooks):
                 hook.cache_index = index
                 hook.block_cache = cache
