@@ -162,7 +162,10 @@ def startup(tmp_path, monkeypatch):
         partition = "Ref2VA" if task_type == "ref2va" else "FL2VA"
         path = tmp_path / partition
         path.mkdir(exist_ok=True)
-        (path / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": partition, "tasks": tasks}}))
+        release = {"partition": partition}
+        if tasks is not None:
+            release["tasks"] = tasks
+        (path / "model_index.json").write_text(json.dumps({"_minimax_h3": release}))
         additional_config = {"minimax_h3_file_backed_offload": file_backed}
         if enabled is not ...:
             additional_config["minimax_h3_dormant_vision_mmap"] = enabled
@@ -256,6 +259,8 @@ def startup(tmp_path, monkeypatch):
         ({"enabled": None}, "must be a boolean"),
         ({"task_type": "combined"}, "FL2VA partition"),
         ({"task_type": "ref2va"}, "FL2VA partition"),
+        ({"tasks": None}, "t2va support"),
+        ({"tasks": []}, "t2va support"),
         ({"tasks": ["fl2va"]}, "t2va support"),
         ({"stage_id": 1}, "single-stage"),
         ({"model_loaded": {"vae_encoder": False}}, "single-stage"),
@@ -276,6 +281,30 @@ def test_incompatible_startup(startup, options, message):
     _write_checkpoint(startup.component, startup.weights)
     with pytest.raises(ValueError, match=message):
         startup.load(**options)
+
+
+@pytest.mark.parametrize("tasks", [None, []], ids=["missing", "empty"])
+def test_ordinary_startup_preserves_task_fallback(startup, tasks):
+    _write_checkpoint(startup.component, startup.weights)
+    model, _ = startup.load(enabled=False, tasks=tasks)
+    assert model.supported_tasks == {"t2va", "fl2va"}
+
+
+@pytest.mark.parametrize("component", ["transformer", "video_vae", "audio_vae"])
+def test_offline_component_rejected_before_encoder_only_with_mmap(startup, monkeypatch, component):
+    _write_checkpoint(startup.component, startup.weights)
+    checkpoint = Mock(execution_mode="dequantize", path=startup.component, diffusers_weights=False)
+    monkeypatch.setattr(startup.pipeline, "resolve_offline_components", Mock(return_value={component: checkpoint}))
+    encoder = Mock(wraps=startup.pipeline.MiniMaxH3Qwen3VLEncoder)
+    monkeypatch.setattr(startup.pipeline, "MiniMaxH3Qwen3VLEncoder", encoder)
+
+    with pytest.raises(ValueError, match="offline H3 component overrides"):
+        startup.load()
+    encoder.assert_not_called()
+
+    model, _ = startup.load(enabled=False)
+    encoder.assert_called_once()
+    assert model._offline_checkpoints[component] is checkpoint
 
 
 @pytest.mark.parametrize(

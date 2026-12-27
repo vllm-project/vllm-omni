@@ -1857,12 +1857,12 @@ class MiniMaxH3Pipeline(
             release = self._transformer_checkpoint.release
 
         supported_tasks = {str(task).lower() for task in release.get("tasks", [])}
-        if not supported_tasks:
-            supported_tasks = {"ref2va"} if partition == "ref2va" else {"t2va", "fl2va"}
         if mmap_requested:
             if self.partition != "fl2va" or "t2va" not in supported_tasks:
                 raise ValueError("MiniMax H3 vision mmap requires the FL2VA partition with t2va support")
             self._t2va_only = True
+        if not supported_tasks:
+            supported_tasks = {"ref2va"} if partition == "ref2va" else {"t2va", "fl2va"}
         ref2va_model_path = None
         if self.partition == "combined":
             ref2va_model_path = model_root / "Ref2VA"
