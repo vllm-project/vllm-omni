@@ -134,6 +134,7 @@ def _baseline(name: str, tmp_path: Path, trials: int) -> dict:
 
 def test_baselines_bound_the_score(tmp_path, capsys):
     oracle, chance = _baseline("oracle", tmp_path, 20), _baseline("random", tmp_path, 150)
+    assert all("tool_trace" not in r["summary"] for r in (oracle, chance))
     for kind, count in ((FIRST, 20), (FOLLOW_UP, 100), (CORRECTION, 20)):
         row = oracle["summary"]["kinds"][kind]
         assert (row["targets"], row["hits"], row["first_click_right"]) == (count, count, 1.0)
@@ -354,7 +355,7 @@ def _play(path: str, server: _ScriptedServer, monkeypatch, *, timeout_s: float =
     asyncio.run(asyncio.wait_for(session.run(_voice()), 30))
     trial = {"failure": None, "opportunities": [t.as_dict() for t in world.episode.opportunities], "trace": world.trace}
     json.dumps(trial)
-    return world, aggregate([trial], follow_ups=FOLLOW_UPS)
+    return world, aggregate([trial], follow_ups=FOLLOW_UPS, tool_trace=PATHS[path].tool_trace)
 
 
 @pytest.mark.parametrize("frame_mode", ["paired", "standalone"])
@@ -761,7 +762,7 @@ def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
     assert calls["first"]["first_frame_at_s"] == moved["at_s"]
     assert all(row["result_sent_at_s"] >= row["at_s"] for row in calls.values())
     assert all("first_frame_id" not in calls[k] for k in ("invalid", "miss", "stale", "retry"))
-    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2), tool_trace=PATHS["native-tools"].tool_trace)
     assert summary["tool_trace"] == {"calls": 5, "rejected": 1, "results_sent": 5, "verified_silent_hits": 1}
     assert summary["clicks"]["with_known_frame"] == 0
 
@@ -775,7 +776,7 @@ def test_unseen_layout_or_timeout_cannot_supply_a_follow_up_frame():
     world.episode.tick(world.episode.opportunities[-1].deadline)
     world.capture("camera")
     assert all("first_frame_id" not in row for row in world.trace)
-    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2), tool_trace=PATHS["native-tools"].tool_trace)
     assert summary["kinds"][FOLLOW_UP]["hits"] == 1
     assert summary["tool_trace"]["verified_silent_hits"] == 0
 
@@ -792,6 +793,8 @@ def test_tool_trace_does_not_claim_failed_send():
         asyncio.run(path._on_click_call({"call_id": "broken", "name": "click", "arguments": {}}))
     assert world.trace[-1]["call_id"] == "broken"
     assert "result_sent_at_s" not in world.trace[-1]
+    summary = aggregate([cli._trial(3, world, "closed")], follow_ups=(3, 2), tool_trace=path.tool_trace)
+    assert summary["tool_trace"] == {"calls": 1, "results_sent": 0, "rejected": 1, "verified_silent_hits": 0}
 
 
 @pytest.mark.parametrize("mode", ["paired", "standalone"])
@@ -839,7 +842,99 @@ def test_tool_trace_requires_ordered_send_completions(mode, order, monkeypatch):
             await click("b")
 
     asyncio.run(play())
-    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2))
+    summary = aggregate([cli._trial(3, world, None)], follow_ups=(3, 2), tool_trace=PATHS["native-tools"].tool_trace)
     assert summary["kinds"][FOLLOW_UP]["hits"] == 1
     assert summary["tool_trace"]["verified_silent_hits"] == int(order == "success")
     assert sum(r["kind"] == "frame_sent" for r in world.trace) == int(order not in ("failed", "no_frame"))
+
+
+@pytest.mark.parametrize("path", ["native-tools", "qwen-vad"])
+def test_tool_measurement_in_result_json(tmp_path, monkeypatch, path):
+    server = _TurnServer() if path == "qwen-vad" else _NativeServer(lambda server, frame: None)
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    monkeypatch.setattr(cli, "_FOLLOW_UPS", FOLLOW_UPS)
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+    args = cli._parser().parse_args(
+        [
+            "run",
+            "--path",
+            path,
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--seed",
+            "7",
+            "--trials",
+            "1",
+            "--warmup",
+            "0",
+            "--timeout-s",
+            "0.3" if path == "native-tools" else "5",
+        ]
+    )
+    asyncio.run(cli.run_path(args, connect=server.connect))
+    summary = json.loads((tmp_path / "result.json").read_text())["summary"]
+    assert summary["failed_trials"] == 0
+    calls = sum(m.get("item", {}).get("type") == "function_call_output" for m in server.sent)
+    trace = summary["tool_trace"]
+    assert trace["calls"] == trace["results_sent"] == calls
+    assert trace["rejected"] == 0
+    if path == "native-tools":
+        assert calls == 0
+        assert "no click tool calls recorded" in (tmp_path / "result.md").read_text()
+        assert summary["kinds"][FOLLOW_UP]["misses"] == 2
+        assert trace["verified_silent_hits"] == 0
+    else:
+        assert calls > 0
+        assert summary["kinds"][FOLLOW_UP]["hits"] == 2
+        assert trace["verified_silent_hits"] is None
+
+
+@pytest.mark.parametrize("path", sorted(PATHS))
+def test_empty_click_measurements_follow_path_capability(path):
+    trial = {"trace": [], "opportunities": [], "failure": "connection closed"}
+    summary = aggregate([trial], follow_ups=FOLLOW_UPS, tool_trace=PATHS[path].tool_trace)
+    assert summary["failed_trials"] == 1
+    if path in ("native-tools", "qwen-vad"):
+        assert summary["tool_trace"] == {
+            "calls": 0,
+            "results_sent": 0,
+            "rejected": 0,
+            "verified_silent_hits": 0 if path == "native-tools" else None,
+        }
+    else:
+        assert "tool_trace" not in summary
+
+
+def test_tool_measurements_are_session_local():
+    first = {
+        "failure": None,
+        "trace": [
+            {"kind": "click", "call_id": "1", "layout": 0, "outcome": "hit", "result_sent_at_s": 0.0},
+            {"kind": "tool_result_sent", "for_call_id": "1", "moved_to_layout": 1},
+            {"kind": "frame_sent", "layout": 1},
+        ],
+        "opportunities": [],
+    }
+    second = {
+        "failure": None,
+        "trace": [
+            {"kind": "click", "call_id": "1", "layout": 1, "outcome": "hit", "result_sent_at_s": 1.0},
+        ],
+        "opportunities": [
+            {
+                "kind": FOLLOW_UP,
+                "layout": 1,
+                "hit": True,
+                "clicks": ["hit"],
+                "opened_at": 0.0,
+                "closed_at": 1.0,
+                "first_frame_at": None,
+            }
+        ],
+    }
+    empty: dict[str, object] = {"failure": None, "trace": [], "opportunities": []}
+    summary = aggregate([first, empty, second], follow_ups=FOLLOW_UPS, tool_trace=PATHS["native-tools"].tool_trace)
+    assert summary["kinds"][FOLLOW_UP]["targets"] == 6
+    assert summary["tool_trace"] == {"calls": 2, "results_sent": 2, "rejected": 0, "verified_silent_hits": 0}

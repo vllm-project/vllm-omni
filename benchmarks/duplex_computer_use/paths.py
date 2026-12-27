@@ -15,6 +15,7 @@ import time
 from collections import deque
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
+from typing import Literal
 
 import pybase64 as base64
 
@@ -23,6 +24,8 @@ from benchmarks.duplex_computer_use.screen import is_unreadable_click, parse_cli
 from vllm_omni.benchmarks.duplex_session_inputs import SERVER_VAD_FRAME_MS, session_turn_detection
 from vllm_omni.clients.duplex import AudioFormat, DuplexClient, DuplexClientError, DuplexEvent, SessionConfig
 from vllm_omni.model_executor.models.sage_interaction.duplex.delegation import SAGE_INTERACTION_DEFAULT_INSTRUCTIONS
+
+ToolTrace = Literal["calls", "ordered"]
 
 SAMPLE_RATE = 16_000
 LEAD_IN_S = 2.0
@@ -133,6 +136,7 @@ class DuplexPath:
     output is acknowledged as played, because nobody listens and it would hold back the next turn.
     """
 
+    tool_trace: ToolTrace | None = None
     follow_up_trigger = "the model"
     audio_chunk_ms = 200
     instructions = (
@@ -479,6 +483,7 @@ class NativeToolPath(DuplexPath):
     no frame.
     """
 
+    tool_trace: ToolTrace = "ordered"
     instructions = (
         _TASK + f"Always click with the click tool. {_COORDINATES} Stay silent when there is nothing to click."
     )
@@ -507,6 +512,7 @@ class QwenVadPath(DuplexPath):
     its result.
     """
 
+    tool_trace: ToolTrace = "calls"
     follow_up_trigger = "the client's tool loop"
     audio_chunk_ms = SERVER_VAD_FRAME_MS
     instructions = _TASK + f"Always click with the click tool. {_COORDINATES} Do not describe what you do."

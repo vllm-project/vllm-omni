@@ -104,6 +104,7 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
         "notes": dict(note.split("=", 1) for note in args.note),
     }
     trials = []
+    tool_trace = None
     if args.path in BASELINES:
         config |= {"follow_up_trigger": "a timer", "click_interval_s": args.click_interval_s}
         for seed in config["seeds"]:
@@ -122,6 +123,7 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
             planner_model=args.planner_model,
         )
         path_type = PATHS[args.path]
+        tool_trace = path_type.tool_trace
         config |= {
             "follow_up_trigger": path_type.follow_up_trigger,
             "model": args.model,
@@ -160,7 +162,7 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
                     print(f"{args.path} {name}: {hits} hits, failure: {trial['failure']}", flush=True)
                     if index >= 0:
                         trials.append(trial)
-    result = {"config": config, "summary": aggregate(trials, follow_ups=_FOLLOW_UPS)}
+    result = {"config": config, "summary": aggregate(trials, follow_ups=_FOLLOW_UPS, tool_trace=tool_trace)}
     if args.path in PATHS:
         result["session_overlap"] = session_overlap(trials, args.concurrency)
     _write(args.output_dir / "result.json", result)

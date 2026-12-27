@@ -7,8 +7,12 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from benchmarks.duplex_computer_use.episode import AFTER_END, CORRECTION, FIRST, FOLLOW_UP, HIT, KINDS
+
+if TYPE_CHECKING:
+    from benchmarks.duplex_computer_use.paths import ToolTrace
 
 _MIN_FOR_P95 = 20
 
@@ -18,7 +22,9 @@ def percentile(values: Sequence[float], q: float) -> float | None:
     return ordered[math.ceil(q * len(ordered)) - 1] if ordered else None
 
 
-def aggregate(trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, int]) -> dict[str, object]:
+def aggregate(
+    trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, int], tool_trace: ToolTrace | None = None
+) -> dict[str, object]:
     """Score finished and failed trials alike: a target a failed trial never reached is a miss."""
     per_trial = {FIRST: 1, FOLLOW_UP: sum(follow_ups), CORRECTION: 1}
     summary: dict[str, object] = {
@@ -48,17 +54,21 @@ def aggregate(trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, 
         or (row["kind"] == "server_event" and row["event"].get("type") == "error")
         for row in rows
     )
-    if any("call_id" in row for row in rows):
-        totals = Counter()
-        for trial in trials:
-            totals.update(_tool_trace(trial))
-        summary["tool_trace"] = dict(totals)
+    if tool_trace is not None:
+        calls = [row for row in rows if "call_id" in row and row["kind"] in ("click", "unusable_action")]
+        summary["tool_trace"] = {
+            "calls": len(calls),
+            "results_sent": sum("result_sent_at_s" in row for row in calls),
+            "rejected": sum(row["kind"] == "unusable_action" for row in calls),
+            "verified_silent_hits": sum(_verified_silent_hits(trial) for trial in trials)
+            if tool_trace == "ordered"
+            else None,
+        }
     return summary
 
 
-def _tool_trace(trial: Mapping[str, object]) -> Counter:
-    """A tool reply alone cannot establish a hit, or tie an action to a consumed frame."""
-    calls = [row for row in trial["trace"] if "call_id" in row]
+def _verified_silent_hits(trial: Mapping[str, object]) -> int:
+    """Count ordered hits within one session. Layout and call IDs may recur across sessions."""
     # The reader can receive a click while the writer awaits send(). Use event
     # order even when a replay clock gives several callbacks the same timestamp.
     silent = {target["layout"] for target in _of_kind(trial, FOLLOW_UP)}
@@ -76,12 +86,7 @@ def _tool_trace(trial: Mapping[str, object]) -> Counter:
             layout = row["layout"]
             if layout in silent and first_sends.get(layout):
                 verified += 1
-    return Counter(
-        calls=len(calls),
-        results_sent=sum("result_sent_at_s" in row for row in calls),
-        rejected=sum(row["kind"] == "unusable_action" for row in calls),
-        verified_silent_hits=verified,
-    )
+    return verified
 
 
 def _of_kind(trial: Mapping[str, object], kind: str) -> list[Mapping[str, object]]:
@@ -201,8 +206,13 @@ def markdown(results: Sequence[Mapping[str, object]]) -> str:
         )
     for result in results:
         trace = result["summary"].get("tool_trace")
-        if trace and result["config"]["path"] == "native-tools":
+        if trace and result["config"]["path"] == "native-tools" and trace.get("verified_silent_hits") is not None:
             targets = result["summary"]["kinds"][FOLLOW_UP]["targets"]
+            if not trace["calls"]:
+                lines.append(
+                    f"\n{label(result['config'])}: no click tool calls recorded, 0/{targets} verified silent hits."
+                )
+                continue
             lines.append(
                 f"\n{label(result['config'])}: {trace['results_sent']}/{trace['calls']} tool results sent, "
                 f"{trace['rejected']} rejected calls, {trace['verified_silent_hits']}/{targets} silent targets "

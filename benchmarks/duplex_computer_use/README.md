@@ -101,6 +101,18 @@ event.
 
 ### Click tool trace
 
+In `result.json`, interpret `summary.tool_trace` according to the selected path:
+
+| Path | Calls, results sent, rejections | `verified_silent_hits` |
+| --- | --- | --- |
+| `native-tools` | Counts, including zero | Count, including zero |
+| `qwen-vad` | Counts, including zero | `null` (no comparable frame-send evidence) |
+| Other paths | No click tool trace | Omitted with its parent |
+
+Zero means no qualifying events were recorded. Check `failed_trials` and misses separately, since a failed
+connection can also produce zero calls. Older reports can omit the trace for zero calls or report a misleading
+zero for Qwen. Do not infer a verified count from ordinary hits.
+
 Use the trial seed and `call_id` together. Different sessions may reuse the same call ID.
 A published click tool call produces a local `click` row (with layout and outcome), or an
 `unusable_action` row for an unsupported call or unreadable coordinates. Both get the same
