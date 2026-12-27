@@ -29,7 +29,7 @@ def stable_lora_int_id(lora_path: str) -> int:
     vLLM uses `lora_int_id` as the adapter's cache key. Python's built-in
     `hash()` is intentionally randomized per process (PYTHONHASHSEED), which
     makes it unsuitable for persistent IDs. This helper derives a stable
-    63-bit positive integer from the adapter path.
+    63-bit positive integer from the adapter path and files.
     """
     path = canonical_lora_path(lora_path)
     identity = [path]
