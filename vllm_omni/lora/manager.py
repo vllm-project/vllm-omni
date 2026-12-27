@@ -514,6 +514,8 @@ class LoRAManager:
         return sub_suffixes
 
     def _check_adapter_path(self, lora_request: LoRARequest) -> None:
+        if lora_request in (self._fixed_adapter_request, *self._fixed_bank_requests.values()):
+            return
         cached = self._adapter_paths.get(lora_request.lora_int_id)
         if cached is not None and cached != canonical_lora_path(lora_request.lora_path):
             raise ValueError(

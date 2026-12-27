@@ -1432,6 +1432,27 @@ def test_lora_manager_rejects_cached_id_with_another_path(monkeypatch):
     assert manager.add_adapter(other)
 
 
+def test_fixed_adapter_survives_a_repointed_symlink(monkeypatch, tmp_path):
+    for name, value in (
+        ("_load_adapter", (Mock(), Mock())),
+        ("_validate_adapter_targets", None),
+        ("_replace_layers_with_lora", None),
+        ("_activate_adapter", None),
+    ):
+        monkeypatch.setattr(DiffusionLoRAManager, name, Mock(return_value=value))
+    pipeline = torch.nn.Module()
+    pipeline.diffusion_lora_fixed_adapter = True
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v2").mkdir()
+    current = tmp_path / "current"
+    current.symlink_to(tmp_path / "v1")
+    manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16, lora_path=str(current))
+    current.unlink()
+    current.symlink_to(tmp_path / "v2")
+
+    manager.set_request_adapter(None)
+
+
 def test_lora_manager_does_not_evict_pinned_adapter(monkeypatch):
     manager = DiffusionLoRAManager(
         pipeline=torch.nn.Module(),
