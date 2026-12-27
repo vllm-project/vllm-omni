@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import json
+import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from torch import nn
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+class _VideoModel(nn.Module):
+    @classmethod
+    def load_config(cls, path):
+        return {}
+
+    @classmethod
+    def from_config(cls, config, **kwargs):
+        model = cls()
+        model.encoder = nn.Linear(2, 2, bias=False)
+        model.quant_conv = nn.Linear(2, 2, bias=False)
+        model.post_quant_conv = nn.Linear(2, 2, bias=False)
+        model.decoder = nn.Linear(2, 2, bias=False)
+        model.decoder.register_buffer("inv_freq", torch.arange(2, dtype=torch.float32), persistent=False)
+        model.decoder.register_buffer("mask_token", torch.zeros(2))
+        assert all(p.is_meta for p in model.parameters())
+        return model, {}
+
+
+class _VideoComponent(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_file_backed_video_decoder_binds_only_decoder_weights(tmp_path, monkeypatch, missing):
+    from vllm_omni.diffusion.models.minimax_h3 import vae
+
+    monkeypatch.setattr(sys.modules[__name__], "_SOURCE_CLASSES", {"VideoModel": _VideoModel}, raising=False)
+    monkeypatch.setattr(vae, "get_class_from_dynamic_module", lambda *args: _VideoComponent)
+    config = {
+        "auto_map": {"AutoModel": "modeling_vae.VideoComponent"},
+        "source_class_name": "VideoModel",
+        "source_path": ".",
+        "source_safetensors_path": "model.safetensors",
+        "latent_channels": 1,
+        "latents_mean": [0.0],
+        "latents_std": [1.0],
+        "vae_clip_length": 17,
+        "vae_token_drop": 0,
+        "vae_encoder_tiling": 1,
+        "vae_decoder_tiling": 1,
+        "vae_parallel_tiling": 0,
+        "vae_tile_size": 256,
+        "vae_tile_overlap_min": 32,
+        "vae_encoder_parallel": 0,
+        "vae_decoder_parallel": 0,
+        "vae_chunk_dim": 2,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = {
+        "encoder.weight": torch.ones(2, 2),
+        "quant_conv.weight": torch.ones(2, 2),
+        "post_quant_conv.weight": torch.eye(2),
+        "decoder.weight": torch.arange(4, dtype=torch.float32).view(2, 2),
+        "decoder.mask_token": torch.ones(2),
+    }
+    if missing:
+        del weights["post_quant_conv.weight"]
+    save_file(weights, tmp_path / "model.safetensors")
+    mapped = {}
+
+    @contextmanager
+    def track_mappings(*args, **kwargs):
+        with safe_open(*args, **kwargs) as checkpoint:
+
+            def get_tensor(name):
+                mapped[name] = checkpoint.get_tensor(name)
+                return mapped[name]
+
+            yield SimpleNamespace(keys=checkpoint.keys, get_tensor=get_tensor)
+
+    monkeypatch.setattr(vae, "safe_open", track_mappings)
+    kwargs = dict(device=torch.device("cpu"), decode_only=True, file_backed=True, pin_memory=False)
+    with pytest.raises(ValueError, match="trust-remote-code"):
+        vae.MiniMaxH3VideoVAE(str(tmp_path), **kwargs)
+    if missing:
+        with pytest.raises(RuntimeError, match="post_quant_conv.weight"):
+            vae.MiniMaxH3VideoVAE(str(tmp_path), trust_remote_code=True, **kwargs)
+        return
+
+    video = vae.MiniMaxH3VideoVAE(str(tmp_path), trust_remote_code=True, **kwargs)
+    assert not hasattr(video.model, "encoder") and not hasattr(video.model, "quant_conv")
+    assert set(mapped) == {"decoder.weight", "post_quant_conv.weight", "decoder.mask_token"}
+    for name, tensor in video.model.state_dict().items():
+        assert tensor.data_ptr() == mapped[name].data_ptr()
+        torch.testing.assert_close(tensor, weights[name])
+    torch.testing.assert_close(video.model.decoder.inv_freq, torch.tensor([0.0, 1.0]))

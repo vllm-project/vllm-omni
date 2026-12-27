@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import fnmatch
+import gc
 import glob
 import inspect
 import json
@@ -297,6 +298,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         weight_iterator_factory: Callable[[], Iterable[tuple[str, torch.Tensor]]] | None = None
         """Optional streaming reader yielding unprefixed names; bypasses default prep and DLO mmap."""
+
+        cpu_fallback_factory: Callable[[], nn.Module] | None = None
+        """Rebuild a meta component on CPU when only its source fails mmap preflight."""
 
         _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
             default=None, init=False, repr=False, compare=False
@@ -1078,6 +1082,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
                     )
                     if stranded:
+                        for source in weight_sources:
+                            name = source.prefix.removesuffix(".")
+                            if name in stranded and source.cpu_fallback_factory is not None:
+                                with torch.device("cpu"):
+                                    model.set_submodule(name, source.cpu_fallback_factory())
+                                stranded.remove(name)
+                    if stranded:
                         raise RuntimeError(
                             "DLO checkpoint-mmap planning left meta tensors in component(s) "
                             f"{stranded} whose weight sources are outside the host-weight plan; "
@@ -1132,6 +1143,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                        if getattr(model, "_requires_checkpoint_mmap", False):
+                            del model, modules, dit_mmap_modules, encoder_mmap_modules
+                            del selected_encoders, allgather_modules
+                            gc.collect()
+                            model = self._init_from_load_format(
+                                load_format, torch.device("cpu"), custom_pipeline_name, force_canonical_load=True
+                            )
                         meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
                         if meta_tensors and not has_online_quantization(model):
                             raise RuntimeError(
@@ -1656,8 +1674,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         custom_pipeline_name: str | type[nn.Module] | None = None,
         is_hsdp: bool = False,
         backbone_meta: bool = False,
+        force_canonical_load: bool = False,
     ) -> nn.Module:
         """Initialize the model from a specified load format."""
+        model_init_kwargs: dict[str, Any] = {"force_canonical_load": True} if force_canonical_load else {}
         if load_format == "custom_pipeline":
             # NOTE: Custom pipelines call HuggingFace `from_pretrained(...).to(device)`
             # internally. If we construct them under `with target_device:` (CUDA),
@@ -1673,12 +1693,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # tracked by CuMemAllocator.
             model_cls = _resolve_custom_pipeline_cls(custom_pipeline_name)
             with set_current_diffusion_config(self.od_config):
-                kwargs = (
-                    {"checkpoint_loader": self}
-                    if "checkpoint_loader" in inspect.signature(model_cls).parameters
-                    else {}
-                )
-                model = model_cls(od_config=self.od_config, **kwargs)
+                if "checkpoint_loader" in inspect.signature(model_cls).parameters:
+                    model_init_kwargs["checkpoint_loader"] = self
+                model = model_cls(od_config=self.od_config, **model_init_kwargs)
             # HSDP normally defers GPU placement to apply_hsdp_to_model to keep peak
             # load-time memory on CPU. Online quantization (e.g. fp8) runs CUDA-only
             # kernels inside load_weights via the layerwise loader, so when a quant
@@ -1692,8 +1709,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             device_ctx = contextlib.nullcontext() if hsdp_defer_to_cpu else target_device
             with device_ctx:
                 if load_format == "default":
-                    model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
-                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
+                    if backbone_meta:
+                        model_init_kwargs["backbone_meta"] = True
+                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs or None, loader=self)
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:

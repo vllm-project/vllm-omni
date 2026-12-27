@@ -273,6 +273,7 @@ from .time_request import (
 from .vae import (
     MiniMaxH3AudioVAE,
     MiniMaxH3VideoVAE,
+    _check_trust_remote_code,
     _encoder_fastpath_enabled,
     _load_component_config,
     _VideoVAEPartProxy,
@@ -343,6 +344,24 @@ def _resolve_minimax_h3_text_encoder_quant_config(
 ) -> QuantizationConfig | None:
     resolved = _resolve_component_quant_config(quant_config, "text_encoder")
     return _resolve_encoder_quant_config(resolved)
+
+
+def _can_init_dit_on_meta(od_config: OmniDiffusionConfig, offload: ResolvedOffload) -> bool:
+    """Defer native H3 DiT storage until the loader validates the checkpoint layout."""
+    return (
+        offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        and offload.offloads(DIT_COMPONENT)
+        and not offload.uses_allgather(DIT_COMPONENT)
+        and od_config.dtype == torch.bfloat16
+        and od_config.parallel_config.tensor_parallel_size == 1
+        and not od_config.parallel_config.use_hsdp
+        and od_config.quantization_config is None
+        and not od_config.lora_path
+        and od_config.lora_application == "runtime"
+        and od_config.host_weight_runtime_mode == "disabled"
+        and od_config.weight_transfer_config is None
+        and getattr(od_config, "weight_sharing", None) is None
+    )
 
 
 def _minimax_h3_partition_for_task(
@@ -963,6 +982,7 @@ class MiniMaxH3Pipeline(
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
+    _requires_checkpoint_mmap: bool = False
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
@@ -1562,6 +1582,7 @@ class MiniMaxH3Pipeline(
         *,
         od_config: OmniDiffusionConfig,
         prefix: str = "",
+        force_canonical_load: bool = False,
     ) -> None:
         del prefix
         super().__init__()
@@ -1958,8 +1979,29 @@ class MiniMaxH3Pipeline(
             )
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
+        self._requires_checkpoint_mmap = (
+            not file_backed
+            and not force_canonical_load
+            and _can_init_dit_on_meta(od_config, resolved_offload)
+            and type(self)._transformer_cls is None
+            and not modular
+            and not self._offline_checkpoints
+            and transformer_quant_config is None
+            and ref_quant_config is None
+        )
+        stage_components = file_backed or (
+            self._requires_checkpoint_mmap
+            and current_omni_platform.is_cuda()
+            and self.device.type == "cuda"
+            and od_config.num_gpus == 1
+            and od_config.enforce_eager
+            and not od_config.step_execution
+            and not od_config.streaming_output
+            and resolved_offload.offloads(TEXT_ENCODER_COMPONENT)
+            and not resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+        )
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
+        with torch.device("meta") if file_backed or self._requires_checkpoint_mmap else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
@@ -1988,12 +2030,13 @@ class MiniMaxH3Pipeline(
                 spec.vsa_tile_size,
             )
         if ref2va_model_path is not None:
-            self.transformers_ref = MiniMaxH3DiTModel(
-                od_config,
-                quant_config=ref_quant_config,
-                diffusers_weights=modular,
-                attention_component="transformers_ref",
-            )
+            with torch.device("meta") if self._requires_checkpoint_mmap else nullcontext():
+                self.transformers_ref = MiniMaxH3DiTModel(
+                    od_config,
+                    quant_config=ref_quant_config,
+                    diffusers_weights=modular,
+                    attention_component="transformers_ref",
+                )
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
@@ -2098,16 +2141,18 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
-            with torch.device("meta") if file_backed else nullcontext():
-                self.text_encoder = MiniMaxH3Qwen3VLEncoder(
-                    os.path.join(encoder_model_path, "text_encoder"),
-                    device=self.device,
-                    load_model=rank < text_encoder_tp_size,
-                    encoder_group=self.text_encoder_group,
-                    quant_config=self._record_component_quantization(
-                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
-                    ),
-                )
+            encoder_factory = partial(
+                MiniMaxH3Qwen3VLEncoder,
+                os.path.join(encoder_model_path, "text_encoder"),
+                device=self.device,
+                load_model=rank < text_encoder_tp_size,
+                encoder_group=self.text_encoder_group,
+                quant_config=self._record_component_quantization(
+                    "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+                ),
+            )
+            with torch.device("meta") if stage_components else nullcontext():
+                self.text_encoder = encoder_factory()
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
@@ -2116,6 +2161,7 @@ class MiniMaxH3Pipeline(
                         revision=od_config.revision,
                         prefix="text_encoder.",
                         fall_back_to_pt=False,
+                        cpu_fallback_factory=encoder_factory if stage_components and not file_backed else None,
                     )
                 )
         else:
@@ -2123,11 +2169,13 @@ class MiniMaxH3Pipeline(
             self.text_encoder_group = None
             self.text_encoder = None
             self._encoder_modules = []
-        legacy_manual_components = od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
+        legacy_manual_components = (
+            not stage_components and od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
+        )
         # Preserve the legacy MiniMax-H3 low-residency path. The compact API
         # deliberately limits explicit component selection to dit/text_encoder,
         # so VAEs stay resident for new configurations.
-        component_load_device = torch.device("cpu") if file_backed or legacy_manual_components else self.device
+        component_load_device = torch.device("cpu") if stage_components or legacy_manual_components else self.device
         self.video_vae = None
         self.audio_vae = None
         if self.load_vae_decoder:
@@ -2172,7 +2220,11 @@ class MiniMaxH3Pipeline(
                 build_fp32=vae_build_fp32,
                 offline_checkpoint=self._offline_checkpoints.get("audio_vae"),
             )
-            if file_backed:
+            if stage_components:
+                if not od_config.trust_remote_code:
+                    for name in ("video_vae", "audio_vae"):
+                        path = os.path.join(vae_model_path, name)
+                        _check_trust_remote_code(path, _load_component_config(path), od_config.trust_remote_code)
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
             else:
                 self.video_vae = video_vae_factory()
@@ -2314,7 +2366,7 @@ class MiniMaxH3Pipeline(
         )
 
     @contextmanager
-    def _file_backed_vaes(self, *, encode_only: bool = False, encode_audio: bool = False):
+    def _file_backed_vaes(self, *, encode_only: bool = False, media: MiniMaxH3EncoderMediaInput | None = None):
         """Load and release native VAEs per stage only for file-backed offload."""
         factories = getattr(self, "_file_backed_vae_factories", None)
         if factories is None:
@@ -2323,18 +2375,24 @@ class MiniMaxH3Pipeline(
         video_factory, audio_factory = factories
         try:
             if encode_only:
-                self.video_vae = video_factory(
-                    encode_only=True,
-                    decode_only=False,
-                    decoder_source=None,
-                    pin_memory=False,
-                )
-                if encode_audio:
+                if (
+                    media is None
+                    or media.images
+                    or media.videos
+                    or media.video_edit is not None
+                    or any(guide.frames is not None for guide in media.timeline_guides)
+                ):
+                    self.video_vae = video_factory(
+                        encode_only=True,
+                        decode_only=False,
+                        decoder_source=None,
+                        pin_memory=False,
+                    )
+                if self._media_requires_audio_encoder(media):
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
-                # Reuse full native loading, including the unused video encoder.
-                self.video_vae = video_factory(decode_only=False, pin_memory=False)
-                self.audio_vae = audio_factory(decode_only=False, pin_memory=False)
+                self.video_vae = video_factory(decode_only=True, file_backed=True, pin_memory=False)
+                self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
             self.vae = self.video_vae
             yield
         finally:
@@ -3056,7 +3114,7 @@ class MiniMaxH3Pipeline(
         )
 
     @contextmanager
-    def _resident_dit_layers_on_device(self, *, enabled: bool = True):
+    def _resident_dit_layers_on_device(self, *, enabled: bool = True, dit_path: str | None = None):
         offloader = getattr(self, "_file_backed_dit", None)
         if offloader is not None and enabled:
             try:
@@ -3066,13 +3124,14 @@ class MiniMaxH3Pipeline(
                 offloader.deactivate()
             return
         controller = getattr(self, "_dlo_residency_controller", None)
-        if controller is not None and enabled:
-            controller.load_resident_layers()
-        try:
+        if controller is None or not enabled:
             yield
+            return
+        cache = controller.load_resident_layers(dit_path) if dit_path else controller.load_resident_layers()
+        try:
+            yield cache
         finally:
-            if controller is not None and enabled:
-                controller.offload_resident_layers()
+            controller.offload_resident_layers()
 
     def _load_refinement_adapter(self, od_config):
         return resolve_regenerate_adapter(od_config, self.transformer)
@@ -3624,7 +3683,10 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
-        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer) as offloader:
+        primary = transformer is self.transformer
+        with self._resident_dit_layers_on_device(
+            enabled=primary or self._requires_checkpoint_mmap, dit_path=None if primary else "transformers_ref"
+        ) as offloader:
             workspaces = None
             if offloader is not None and request_context is not None:
                 layout = (task, latent_t, latent_h, latent_w, audio_t, branch.seq_len, branch.used_len)
@@ -4308,7 +4370,7 @@ class MiniMaxH3Pipeline(
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
         group, rank, world_size = _dit_cpu_rank_world()
-        distributed_video = self.video_vae.is_distributed_enabled()
+        distributed_video = self.video_vae is not None and self.video_vae.is_distributed_enabled()
         if distributed_video:
             media = self._distribute_media_inputs(media)
         conditioning = None
@@ -4347,6 +4409,8 @@ class MiniMaxH3Pipeline(
         self,
         media: MiniMaxH3EncoderMediaInput,
     ) -> tuple[tuple[int, int, int], ...]:
+        if media.videos and self.video_vae is None:
+            return ()
         shapes = [(1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images]
         for video in media.videos:
             frames = np.asarray(video.detach().cpu().to(torch.uint8).contiguous().numpy())
@@ -4723,13 +4787,7 @@ class MiniMaxH3Pipeline(
             elif later_text is not None:
                 window_text = [(hidden, tags), *([later_text] * text_only_windows)]
             media_input = prepared.media if prepared is not None else None
-            # Only file-backed offload loads VAEs per stage; the resident path
-            # keeps both VAEs and needs no audio inspection.
-            file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
-            with self._file_backed_vaes(
-                encode_only=True,
-                encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
-            ):
+            with self._file_backed_vaes(encode_only=True, media=media_input):
                 media = self._encode_local_media(media_input, reference_audio=reference_audio)
             if initial_noise is not None:
                 assert request_context is not None

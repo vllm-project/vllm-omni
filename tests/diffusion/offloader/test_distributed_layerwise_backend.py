@@ -6,8 +6,10 @@
 import gc
 import json
 import weakref
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1209,8 +1211,10 @@ class TestDistributedLayerwiseOffloadHook:
         next_block = nn.Linear(2, 2, bias=False)
         next_block.weight.data.copy_(torch.arange(4, dtype=torch.float32).view(2, 2))
         source_storage = next_block.weight.untyped_storage().data_ptr()
+        transform_devices = []
 
         def transform(tensor):
+            transform_devices.append(tensor.device.type)
             return tensor.t()
 
         hook = DistributedLayerwiseOffloadHook(
@@ -1225,6 +1229,7 @@ class TestDistributedLayerwiseOffloadHook:
         )
         hook.initialize_hook(current_block)
 
+        assert transform_devices == ["meta"]
         source = hook.cpu_sources[torch.float32][0]["tensor"]
         assert source.untyped_storage().data_ptr() == source_storage
         assert hook.cpu_shards == {}
@@ -1236,6 +1241,7 @@ class TestDistributedLayerwiseOffloadHook:
         ]
         hook.prefetch_layer(slot=0, non_blocking=False)
 
+        assert transform_devices == ["meta", "cpu"]
         assert torch.equal(
             next_block.weight,
             torch.tensor([[0.0, 2.0], [1.0, 3.0]]),
@@ -1941,6 +1947,147 @@ class _MmapPostLoadPipeline(nn.Module):
 
 
 class TestMmapWeightLoading:
+    @pytest.fixture
+    def tiered_dit(self, tmp_path, patched_offload_runtime):
+        pipeline = _MmapPostLoadPipeline()
+        pipeline._offload_plan = OffloadPlan(resident_dit_paths=frozenset({"transformer"}))
+        dit = pipeline.transformer
+        dit.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False, device="meta", dtype=torch.bfloat16) for _ in range(3)])
+        file = str(tmp_path / "model.safetensors")
+        weights = {
+            name: torch.eye(2, dtype=p.dtype) * (i + 1) for i, (name, p) in enumerate(pipeline.named_parameters())
+        }
+        save_file(weights, file)
+        plan = HostWeightPlan("checkpoint_mmap", {name: TensorBinding(name, file) for name in weights})
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False, dlo_use_allgather=False
+            ),
+            torch.device("cpu"),
+            host_weight_plan=plan,
+        )
+        return pipeline, backend, weights
+
+    def test_tiered_partial_enable_failure_never_restores_host_weights(self, tiered_dit, monkeypatch):
+        pipeline, backend, _ = tiered_dit
+        pipeline._requires_checkpoint_mmap = True
+        hook_type = DistributedLayerwiseOffloadHook
+        restore = Mock()
+        monkeypatch.setattr(hook_type, "restore_next_block_to_cpu", restore)
+        apply = dist_backend_module.apply_distributed_block_hook
+
+        def fail_after_first(*args, **kwargs):
+            if backend._all_hook_groups[0]:
+                raise RuntimeError("failed installing second hook")
+            return apply(*args, **kwargs)
+
+        monkeypatch.setattr(dist_backend_module, "apply_distributed_block_hook", fail_after_first)
+        with pytest.raises(RuntimeError, match="failed installing second hook"):
+            backend.enable(pipeline)
+        restore.assert_not_called()
+        assert not backend._all_hook_groups
+        assert not hasattr(backend, "_mmap_file_cache")
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    @pytest.mark.parametrize("meta_init", [False, True])
+    def test_direct_mmap_preserves_fixed_residency(self, tiered_dit, meta_init, monkeypatch):
+        monkeypatch.setattr(dist_backend_module.BlockCache, "budget", lambda self, ram, gpu: (0, 0))
+        pipeline, backend, _ = tiered_dit
+        pipeline._requires_checkpoint_mmap = meta_init
+        backend.config = replace(backend.config, dlo_resident_layers=1)
+        backend.enable(pipeline)
+        try:
+            assert backend._resident_blocks == [pipeline.transformer.blocks[0]]
+            controller = pipeline._dlo_residency_controller.load_resident_layers()
+            assert len(backend._cache_groups["transformer"]) == 2
+            if meta_init:
+                controller.begin_step(0, 2)
+                assert backend.cache is not None
+                assert len(backend.cache.sizes) == 2
+            else:
+                assert backend.cache is None
+            backend.offload_resident_layers()
+        finally:
+            backend.shutdown()
+
+    def test_direct_mmap_cache_follows_selected_dit(self, tiered_dit, tmp_path, monkeypatch):
+        pipeline, backend, weights = tiered_dit
+        pipeline._dit_modules = ["transformer", "transformers_ref"]
+        pipeline._encoder_modules = []
+        pipeline._vae_modules = []
+        pipeline._resident_modules = []
+        pipeline.transformers_ref = deepcopy(pipeline.transformer)
+        ref = {k.replace("transformer.", "transformers_ref."): v + 1 for k, v in weights.items()}
+        file = str(tmp_path / "ref.safetensors")
+        save_file(ref, file)
+        backend.host_weight_plan.bindings.update({k: TensorBinding(k, file) for k in ref})
+        monkeypatch.setattr(dist_backend_module.BlockCache, "budget", lambda self, ram, gpu: (0, 0))
+        backend.enable(pipeline)
+        try:
+            assert set(backend._cache_groups) == set(pipeline._dit_modules)
+            for path in reversed(pipeline._dit_modules):
+                controller = backend.load_resident_layers(path)
+                controller.begin_step(0, 1)
+                for name, hooks in backend._cache_groups.items():
+                    assert all((hook.block_cache is not None) == (name == path) for hook in hooks)
+                x = torch.ones(1, 2, dtype=torch.bfloat16)
+                source = weights if path == "transformer" else ref
+                for i, block in enumerate(getattr(pipeline, path).blocks):
+                    torch.testing.assert_close(block(x), x @ source[f"{path}.blocks.{i}.weight"].T)
+                backend.offload_resident_layers()
+                assert all(h.block_cache is None for h in backend._cache_groups[path])
+        finally:
+            backend.shutdown()
+
+    def test_tiered_cache_reuses_packed_blocks_and_releases_bindings(self, tiered_dit, monkeypatch):
+        pipeline, backend, weights = tiered_dit
+        dit = pipeline.transformer
+        hook_type = DistributedLayerwiseOffloadHook
+        pack = Mock(wraps=hook_type._pack_mmap_sources)
+        monkeypatch.setattr(hook_type, "_pack_mmap_sources", staticmethod(pack))
+        uploads = []
+        stage = hook_type._stage_mmap_sources
+
+        def record_stage(hook, slot):
+            uploads.append(hook.cache_index)
+            return stage(hook, slot)
+
+        monkeypatch.setattr(hook_type, "_stage_mmap_sources", record_stage)
+        size = weights["transformer.blocks.0.weight"].nbytes
+        allocations = count(0, size)
+        monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: next(allocations))
+        budgets = iter([(size, 0), (size, 2 * size), (size, 3 * size), (0, 3 * size), (0, 0)])
+        monkeypatch.setattr(dist_backend_module.BlockCache, "budget", lambda self, ram, gpu: next(budgets))
+        backend.enable(pipeline)
+        try:
+            assert not pack.called
+            assert not backend._resident_blocks
+            hooks = backend._cache_groups["transformer"]
+            assert len(hooks) == 3
+            assert all(not hook.cpu_shards for hook in hooks)
+            controller = pipeline._dlo_residency_controller.load_resident_layers()
+            for step, (reads, staged) in enumerate([(3, [0, 1, 2]), (2, [0, 1, 2]), (0, [1]), (0, []), (3, [0, 1, 2])]):
+                controller.begin_step(step, 5 - step)
+                x = torch.ones(1, 2, dtype=torch.bfloat16)
+                for i, block in enumerate(dit.blocks):
+                    torch.testing.assert_close(block(x), x @ weights[f"transformer.blocks.{i}.weight"].T)
+                assert uploads == staged
+                assert pack.call_count == reads
+                uploads.clear()
+                pack.reset_mock()
+            backend.offload_resident_layers()
+            assert all(hook.block_cache is None for hook in hooks)
+            monkeypatch.setattr(dist_backend_module.BlockCache, "budget", lambda self, ram, gpu: (0, 3 * size))
+            backend.load_resident_layers().begin_step(1, 2)
+            with pytest.raises(RuntimeError):
+                dit.blocks[0](torch.ones(1, 3, dtype=torch.bfloat16))
+            backend.offload_resident_layers()
+            assert all(hook.block_cache is None for hook in hooks)
+            assert all(p.numel() == 0 for p in dit.blocks.parameters())
+        finally:
+            backend.shutdown()
+
     @pytest.mark.parametrize("initial_device", ["cpu", "meta"])
     @pytest.mark.parametrize("use_allgather", [False, True])
     def test_mmap_keeps_undeclared_nested_blocks_streamed(
@@ -2152,7 +2299,7 @@ class TestMmapWeightLoading:
             def _remap_ckpt_key(key):
                 return key
 
-        pipeline = Pipeline()
+        pipeline = Pipeline().bfloat16()
         weights = {name: torch.ones_like(param) for name, param in pipeline.named_parameters()}
         checkpoint_file = tmp_path / "model.safetensors"
         save_file(weights, str(checkpoint_file))
@@ -2180,6 +2327,7 @@ class TestMmapWeightLoading:
         backend.enable(pipeline)
 
         assert backend._using_rank_local_mmap
+        assert not backend._cache_groups
         assert backend.dp_group is None
         assert all(hook.rank_local_mmap for group in backend._all_hook_groups for hook in group)
         backend.disable()

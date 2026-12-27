@@ -8,8 +8,8 @@ This module implements the RFC-1 "Distributed Layerwise Offload" mechanism that:
   with AllGather, or streams a complete rank-local block without a collective.
 * Can retain compatible checkpoint tensors as node-shared mmap sources instead
   of creating a persistent private host copy in every rank.
-* Uses a fixed double-buffer scheme that keeps only two layers' worth of
-  weights on each device at any time.
+* Uses two shared device buffers, optionally supplemented by a denoise-scoped
+  cache for rank-local mmap blocks.
 * Pipelines H2D transfers and, when enabled, AllGather communications on
   dedicated streams, overlapping them with computation.
 * Is hardware-agnostic, supporting both NVIDIA GPU (CUDA) and Ascend NPU
@@ -43,6 +43,7 @@ from vllm_omni.host_weight_runtime import HostWeightLease
 from vllm_omni.platforms import current_omni_platform
 
 from .base import OffloadBackend, OffloadConfig, run_cleanup_steps
+from .block_cache import BlockCache
 from .chunked_transport import PartManifest, build_part_manifest, pack_local_shard
 from .component_utils import (
     clear_encoder_layerwise_state,
@@ -52,7 +53,7 @@ from .component_utils import (
     prepare_pipeline_components,
     set_encoder_layerwise_state,
 )
-from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT
+from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, OffloadStrategy
 from .host_registration import (
     HostRegistration,
     HostRegistrationCleanupError,
@@ -259,6 +260,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.rank = rank
         self.pin_memory = pin_memory
         self.rank_local_mmap = rank_local_mmap
+        self.block_cache: BlockCache | None = None
+        self.cache_index = -1
         self.pack_rank_local_bf16 = pack_rank_local_bf16
         self.packed_bf16: torch.Tensor | None = None
         self.packed_bf16_scratch: torch.Tensor | None = None
@@ -498,7 +501,10 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
             offset = offsets.get(dtype, 0)
             transform = (tensor_transforms or {}).get(id(target))
-            runtime_source = transform(source) if callable(transform) else source
+            runtime_source = source
+            if callable(transform):
+                layout = torch.empty_strided(source.shape, source.stride(), dtype=source.dtype, device="meta")
+                runtime_source = transform(layout)
             # Rank-local staging is sized from the recorded ``numel``/``shape``
             # of the transformed tensor and re-validated at pack time, so a
             # model-declared runtime layout may legitimately be smaller than the
@@ -737,6 +743,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         slot_buffers = self.cpu_staging_buffers[slot]
         if slot_buffers is None:
             raise RuntimeError(f"cpu_staging_buffers[{slot}] was not allocated")
+        if self.block_cache is not None:
+            staging = slot_buffers[torch.bfloat16][: self._ag_output_sizes[torch.bfloat16]]
+            source, missing = self.block_cache.host_buffer(self.cache_index, staging)
+            if missing:
+                self._pack_mmap_sources(self.cpu_sources, self.metadata, {torch.bfloat16: source})
+            if source is not staging:
+                staging.copy_(source)
+            return {torch.bfloat16: staging}
         return self._pack_mmap_sources(self.cpu_sources, self.metadata, slot_buffers)
 
     @staticmethod
@@ -769,18 +783,21 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:
         """Prepare next block's weights into the shared device buffer for *slot*.
 
-        Uses the pre-allocated ``self.gpu_buffers[slot]`` instead of
-        allocating fresh tensors every layer.  This enforces the fixed
-        double-buffer memory bound (exactly 2 blocks on device).
+        Use the shared slot unless the step plan reserved a device block.
         """
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
 
         evt = current_omni_platform.Event()
         gpu_weights = self.gpu_buffers[slot]
         assert gpu_weights is not None, f"gpu_buffers[{slot}] not allocated"
+        cache = self.block_cache
+        if cache is not None and self.cache_index in cache.gpu:
+            gpu_weights = {torch.bfloat16: cache.gpu[self.cache_index]}
 
         if self.dp_size <= 1 or self.dp_group is None:
-            if self.rank_local_mmap and self.registered_mmap:
+            if cache is not None and self.cache_index in cache.ready:
+                evt.record(self.copy_stream)
+            elif self.rank_local_mmap and self.registered_mmap:
                 with current_omni_platform.stream(self.copy_stream):
                     self._copy_mmap_sources_to_device(
                         self.cpu_sources,
@@ -808,6 +825,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                     # The CPU slot may be overwritten only after this H2D copy has
                     # finished.  The shared event protects reuse by another hook.
                     self.cpu_staging_events[slot] = evt
+                    if cache is not None and self.cache_index in cache.gpu:
+                        cache.ready.add(self.cache_index)
         else:
             shard_bufs = self.gpu_shard_buffers[slot]
             assert shard_bufs is not None, f"gpu_shard_buffers[{slot}] not allocated"
@@ -1014,8 +1033,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # layer's H2D/AllGather, which is sufficient to ensure compute_stream
         # waits for weights before reading them.  The redundant wait_event
         # caused cascading NPU stream synchronization stalls (~10ms/layer).
-        next_slot = 1 - self.current_slot
-        self.prefetch_layer(next_slot, non_blocking=True)
+        if self.block_cache is None or self.cache_index != 0:
+            self.prefetch_layer(1 - self.current_slot, non_blocking=True)
 
         return args, kwargs
 
@@ -1366,6 +1385,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self.rank = 0
         self._blocks: list[list[nn.Module]] = []
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
+        self._cache_groups: dict[str, list[DistributedLayerwiseOffloadHook]] = {}
+        self._cache_hooks: list[DistributedLayerwiseOffloadHook] = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks: list[nn.Module] = []
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
@@ -1383,15 +1404,19 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._mmap_fused_by_tensor_id: dict[int, _FusedMmapSource] = {}
         self._poisoned_reason: str | None = None
 
-    def load_resident_layers(self) -> None:
-        """Load the model-declared leading blocks for the denoise stage."""
+    def load_resident_layers(self, dit_path: str | None = None) -> DistributedLayerwiseOffloadBackend | None:
+        """Enter the denoise stage and expose the step callback for a tiered DiT."""
+        if self._cache_groups:
+            self._cache_hooks = (
+                next(iter(self._cache_groups.values())) if dit_path is None else self._cache_groups.get(dit_path, [])
+            )
         resident = self._resident_layer_group
         if resident is None:
-            return
+            return self if self._cache_hooks else None
         tp = get_tp_group() if model_parallel_is_initialized() else None
         if tp is None or tp.world_size == 1:
             resident.load()
-            return
+            return self if self._cache_hooks else None
 
         # A peer may have no device memory left. Agree on the CPU group before
         # any rank enters the DiT's first tensor-parallel collective.
@@ -1403,8 +1428,35 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             resident.offload(release_storage=True)
             raise
 
+        return self if self._cache_hooks else None
+
+    @property
+    def cache(self) -> BlockCache | None:
+        return self._cache_hooks[0].block_cache if self._cache_hooks else None
+
+    def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
+        cache = self.cache
+        if cache is None:
+            sizes = [hook._ag_output_sizes[torch.bfloat16] * 2 for hook in self._cache_hooks]
+            cache = BlockCache(sizes, self.device, workspace=workspace, host_workspace=2 * max(sizes))
+            for index, hook in enumerate(self._cache_hooks):
+                hook.cache_index = index
+                hook.block_cache = cache
+        self.copy_stream.wait_stream(current_omni_platform.current_stream())
+        with current_omni_platform.stream(self.copy_stream):
+            cache.begin_step(step, remaining)
+
     def offload_resident_layers(self) -> None:
         """Release leading blocks before VAE decode to bound peak HBM."""
+        if (cache := self.cache) is not None:
+            for hook in self._cache_hooks:
+                if hook.is_materialized:
+                    hook.offload_layer()
+                hook.block_cache = None
+            self.copy_stream.wait_stream(current_omni_platform.current_stream())
+            cache.ram.clear()
+            cache.gpu.clear()
+        self._cache_hooks = []
         if self._resident_layer_group is not None:
             self._resident_layer_group.offload()
 
@@ -2222,8 +2274,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if self.dp_group is None and self._has_multirank_allgather():
             self._init_dp_group()
 
-        # One resolver call validates the whole topology; an explicit selection
-        # has already failed by the time any of the checks below run.
+        direct = (
+            self.config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            and not self.config.uses_allgather(DIT_COMPONENT)
+            and self.host_weight_plan is not None
+            and self.host_weight_plan.backing_kind == "checkpoint_mmap"
+        )
         resolved = resolve_offload_plan(pipeline, self.config)
         if self.host_weight_plan is not None and resolved.tensor_inventory.contains_independent(pipeline):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
@@ -2350,10 +2406,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         dit_started = time.monotonic()
         resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
+            use_mmap = self._component_mmap_eligible(component, DIT_COMPONENT)
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
-                resident_eligibility.add(self._component_mmap_eligible(component, DIT_COMPONENT))
+                resident_eligibility.add(use_mmap)
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -2367,9 +2424,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(
-                streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
-            )
+            hooks = self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=use_mmap)
+            if direct and use_mmap and all(set(hook.metadata) == {torch.bfloat16} for hook in hooks):
+                self._cache_groups[component.path] = hooks
+                logger.info(
+                    "Rank-local DLO: dynamic checkpoint mmap cache for %s (%d blocks)", component.path, len(hooks)
+                )
         if selected_dits:
             logger.info(
                 "DLO setup phase done: DiT block placement configured in %.1fs global_rank=%d",
@@ -2404,6 +2464,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 retain_device_storage=resolved.retain_resident_storage,
                 fused_sources=self._mmap_fused_by_tensor_id,
             )
+        if self._resident_blocks or self._cache_groups:
             pipeline._dlo_residency_controller = self
             self._residency_pipeline_ref = weakref.ref(pipeline)
 
@@ -2701,6 +2762,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         self._blocks.clear()
         self._all_hook_groups.clear()
+        self._cache_groups.clear()
+        self._cache_hooks = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks.clear()
         self._resident_layer_group = None
@@ -2736,9 +2799,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         """Allocate exactly 2 shared device buffers sized to the largest block.
 
         All hooks share these 2 buffers. At any time, slot 0 holds the current
-        layer's weights and slot 1 holds the next layer's weights (or vice
-        versa). This ensures only 2 layers' worth of weights reside on device,
-        regardless of the total number of blocks.
+        streamed layer's weights and slot 1 holds the next layer's weights
+        (or vice versa). Cache hits bypass these slots.
         """
         max_sizes: dict[torch.dtype, int] = {}
         for hook in hooks:

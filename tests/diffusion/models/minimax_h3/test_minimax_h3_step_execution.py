@@ -305,12 +305,16 @@ def test_file_backed_workspace_is_scoped_to_request_and_layout(mocker):
     assert workspaces == [None, 1024, None, None]
 
 
-def test_file_backed_dlo_dispatch_runs_the_denoise_loop_without_adaptive_cache(mocker):
+@pytest.mark.parametrize("cached", [True, False])
+def test_file_backed_dlo_dispatch_uses_the_controller_step_cache(mocker, cached):
     model = _SegmentMeanModel()
     pipeline = _step_pipeline(model)
     pipeline._cache_dit_runtime.refresh = mocker.Mock()
     pipeline._file_backed_offload = True
+    cache = mocker.Mock()
+    cache.cache.workspace = 1024
     controller = mocker.Mock()
+    controller.load_resident_layers.return_value = cache if cached else None
     pipeline._dlo_residency_controller = controller
     context: dict = {}
 
@@ -318,7 +322,11 @@ def test_file_backed_dlo_dispatch_runs_the_denoise_loop_without_adaptive_cache(m
 
     controller.load_resident_layers.assert_called_once()
     controller.offload_resident_layers.assert_called_once()
-    assert "dit_workspace_bytes" not in context
+    if cached:
+        assert cache.begin_step.call_args_list == [mocker.call(i, 3 - i, workspace=None) for i in range(3)]
+        assert list(context["dit_workspace_bytes"].values()) == [1024]
+    else:
+        assert "dit_workspace_bytes" not in context
     assert len(model.calls) == 5
 
 

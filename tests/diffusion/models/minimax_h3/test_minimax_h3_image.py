@@ -837,6 +837,41 @@ def test_text_init_device_only_changes_text_tower_placement(monkeypatch, text_in
 
 
 @pytest.mark.parametrize(
+    ("canonical", "host_adaln", "online_adaln", "expected"),
+    [
+        (False, False, False, "meta"),
+        (True, False, False, "cpu"),
+        (False, True, False, "cpu"),
+        (False, False, True, "cpu"),
+    ],
+)
+def test_image_meta_init_respects_adaln_backing_and_canonical_load(
+    tmp_path, monkeypatch, canonical, host_adaln, online_adaln, expected
+):
+    release = {"partition": "image", "tasks": ["t2i"], "pdd_fused_heads": "pdd_fused_heads.safetensors"}
+    index = {"_class_name": "MiniMaxH3ImagePipeline", "_minimax_h3": release}
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+        cache_config={"minimax_h3_adaln_offload": host_adaln},
+        additional_config={"minimax_h3_adaln_online": online_adaln},
+    )
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(h3i, "_can_init_dit_on_meta", lambda config, resolved: True)
+
+    def inspect_dit_device(*args, **kwargs):
+        assert torch.empty(1).device.type == expected
+        raise RuntimeError("stop after device check")
+
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", inspect_dit_device)
+    with torch.device("cpu"), pytest.raises(RuntimeError, match="stop after device check"):
+        h3i.MiniMaxH3ImagePipeline(od_config=config, force_canonical_load=canonical)
+
+
+@pytest.mark.parametrize(
     ("size", "ok"), [((1024, 8192), True), ((8192, 1024), True), ((32, 16384), False), ((9000, 1000), False)]
 )
 def test_reference_aspect_ratio_is_bounded(size, ok):
@@ -1154,6 +1189,40 @@ def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
     pipe.od_config = OmniDiffusionConfig()
     pipe.progress_bar = lambda total: nullcontext(SimpleNamespace(update=lambda *a, **k: None))
     return pipe
+
+
+@pytest.mark.parametrize("fail_at", [None, 2])
+def test_image_dlo_cache_tracks_pdd_steps_and_releases_on_exit(fail_at):
+    from contextlib import nullcontext
+    from unittest.mock import Mock, call
+
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+
+    controller = Mock()
+    cache = controller.load_resident_layers.return_value
+
+    def transformer(*, pdd_step, **kwargs):
+        assert cache.begin_step.call_count == pdd_step + 1
+        cache.begin_step.assert_called_with(pdd_step, 6 - pdd_step)
+        controller.offload_resident_layers.assert_not_called()
+        if pdd_step == fail_at:
+            raise RuntimeError("denoise failed")
+        return torch.zeros((4, 96)), None
+
+    pipe = _make_stub_denoise_pipeline(transformer)
+    pipe._dlo_residency_controller = controller
+    pipe.num_steps = 6
+    pipe.supported_tasks = {"t2i"}
+    pipe.min_generation_area = None
+    pipe._encode_text = lambda prompt, refs: (torch.zeros((2, 5120)), torch.zeros(2, dtype=torch.long))
+    params = OmniDiffusionSamplingParams(width=64, height=64, generator_device="cpu", output_type="latent")
+    request = OmniDiffusionRequest(prompt="test image", sampling_params=params, request_id="image-dlo")
+    with pytest.raises(RuntimeError, match="denoise failed") if fail_at is not None else nullcontext():
+        pipe.forward(DiffusionRequestBatch(requests=[request]))
+    controller.load_resident_layers.assert_called_once_with()
+    steps = fail_at + 1 if fail_at is not None else 6
+    assert cache.begin_step.call_args_list == [call(step, 6 - step) for step in range(steps)]
+    controller.offload_resident_layers.assert_called_once_with()
 
 
 def test_denoise_publishes_and_clears_forward_context_progress():

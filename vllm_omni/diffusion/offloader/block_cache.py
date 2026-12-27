@@ -67,7 +67,9 @@ def _device_headroom(device: torch.device, reserved: int) -> int:
 class BlockCache:
     """Keep raw host blocks and converted device blocks across one denoise pass."""
 
-    def __init__(self, sizes: list[int], device: torch.device, *, workspace: int | None = None):
+    def __init__(
+        self, sizes: list[int], device: torch.device, *, workspace: int | None = None, host_workspace: int = 0
+    ):
         self.device = device
         self.sizes = sizes
         self.gpu_sizes = sizes.copy()
@@ -75,6 +77,7 @@ class BlockCache:
         self.gpu: dict[int, torch.Tensor] = {}
         self.ready: set[int] = set()
         self.workspace = workspace
+        self.host_workspace = host_workspace
         self._peak_allocated: int | None = 0 if workspace is None else None
         self._peak_without_cache = 0
         self._peak_gpu_bytes = 0
@@ -95,7 +98,7 @@ class BlockCache:
         self.workspace = workspace
         self._peak_gpu_bytes = max(self._peak_gpu_bytes, gpu_bytes)
         reusable = min(peak - live, reserved - live, workspace + self._peak_gpu_bytes - gpu_bytes)
-        ram = ram_bytes + available - _GIB
+        ram = ram_bytes + available - _GIB - self.host_workspace
         gpu = gpu_bytes + _device_headroom(self.device, reserved) - 2 * _GIB
         return max(0, ram), max(0, gpu - (workspace - reusable))
 

@@ -143,7 +143,7 @@ service downloads both; `--task-type fl2va` or `--task-type ref2va` downloads
 only the selected partition.
 
 CPU offload and distributed layerwise offload reduce GPU residency; they do
-not make the model weights disappear. With `--dlo-no-use-allgather`, each
+not make the model weights disappear. In the two-GPU TP2 recipe, each
 worker retains its standard-loader rank-local weights in host memory, including
 pinned CPU buffers used for H2D streaming. Use at least **200 GiB available
 system RAM** before starting the two-GPU recipe; a **384 GiB host is
@@ -151,8 +151,38 @@ recommended** to leave room for the OS, CUDA/PyTorch allocations, request
 inputs, and filesystem cache. Do not run the FL2VA and Ref2VA servers at the
 same time on a host sized for this minimum.
 
-The consumer-GPU profiles below are HBM budgets only. They still require the
-host-RAM budget above.
+The two-GPU consumer profiles below are HBM budgets only. They still
+require the host-RAM budget above.
+
+### Single GPU: rank-local DLO with a dynamic block cache
+
+Point `MODEL` at a local native BF16 FL2VA checkpoint. Use full-request
+execution with `quality=lossless` and leave Host Weight Runtime disabled.
+
+```bash
+export MODEL=/path/to/MiniMax-H3/FL2VA
+vllm serve "${MODEL}" --omni --trust-remote-code \
+  --task-type fl2va --num-gpus 1 --enforce-eager \
+  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"],"layer_options":{"dit":{"weight_transfer":"rank-local","resident_layers":1},"text_encoder":{"weight_transfer":"rank-local"}}}'
+```
+
+Use this configuration on its own. The resident layer selects the distributed
+backend for rank-local transfers and stays on the GPU during denoising.
+DLO adjusts the cache size for the remaining DiT blocks. Selecting
+`text_encoder` also lets Qwen use the one-shot checkpoint mapping and
+loads VAEs per stage. Selecting only `dit` or using the legacy DLO flags
+leaves Qwen on its ordinary loading path, which needs more host RAM.
+
+If only Qwen is incompatible with direct mmap, the loader rebuilds Qwen
+on CPU and keeps the DiT mapped. If the DiT layout is incompatible, the
+ordinary loader needs enough host RAM for all materialized weights.
+
+The DiT streams uncached blocks through two host and two device buffers. At each
+denoising step it adjusts the weight cache to available RAM and VRAM. The
+first step can cache host weights while measuring workspace usage. Later
+steps reuse device weights without another upload. With no cache headroom,
+blocks stream through the original buffers. The cache is released before
+VAE decoding.
 
 ### Single GPU: blockwise capacity path
 

@@ -111,14 +111,15 @@ accepted only when preflight proves all of the following:
 
 The exact plan object is handed to DLO. The backend does not rescan checkpoint
 files, repeat the capability decision, or reconstruct names from its block
-topology. If preflight fails, the loader materializes weights normally and DLO
-consumes those runtime tensors.
+topology. When DiT preflight fails, the ordinary loader materializes the
+weights. If MiniMax-H3 built the DiT on meta automatically, the loader
+first discards the pipeline and rebuilds it once on CPU to initialize
+buffers and defaults. It skips a second mmap preflight.
 
-The plan owns only dedicated DiT component sources. If a pipeline also exposes
-ordinary sources for a text encoder or another non-DiT component, the loader
-still consumes those sources and includes their loaded names in its strict
-coverage check. Only the source prefixes covered by the plan skip ordinary
-materialization. A source that mixes DiT and non-DiT weights fails closed to
+The plan can cover dedicated DiT sources and eligible text encoders.
+Only source prefixes in the plan skip ordinary materialization. The loader
+still loads all remaining sources and includes their names in its strict
+coverage check. A source that mixes DiT and non-DiT weights fails closed to
 the complete ordinary-loader path because it cannot be skipped safely as a
 unit.
 
@@ -188,9 +189,8 @@ Incompressible BF16 shards and other dtypes keep their regular storage path.
 For direct mmap, each process retains immutable safetensors views and uses two
 bounded pinned host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes
-the persistent private full-model copy per pure-DP process, but each process
-still packs and transfers every complete block. Sharing is node-local; each
-node has its own page cache.
+the persistent private full-model copy per pure-DP process. Each process
+packs and transfers uncached blocks. Each node has its own page cache.
 
 When direct mmap preflight fails, the regular model loader remains responsible
 for preparing each rank's weights, including TP-local tensors or HSDP-managed
@@ -209,6 +209,41 @@ This mode means:
   mmap is selected; the ordinary-loader fallback keeps one private runtime
   copy per rank.
 - The scheduler does not require a synchronized DP request wave for DLO.
+
+### Denoise-scoped block cache
+
+Rank-local DLO can keep streamed BF16 DiT blocks in RAM and GPU memory
+during full-request denoising. Native MiniMax-H3 and MiniMax-H3-Image
+advance the cache on each sampling step when the loader supplies a direct
+`checkpoint_mmap` plan. The configured leading resident blocks stay outside
+the dynamic budget. Pipelines without step callbacks, AllGather, Host
+Weight Runtime and ordinary-loader weights keep their existing placement.
+
+To stream Qwen on a single GPU, explicitly select both `dit` and
+`text_encoder` with rank-local transfers. The video pipeline uses the
+existing one-shot encoder plan. Selecting only `dit` leaves text encoder
+and VAE loading unchanged. If only the text encoder fails mmap preflight,
+the loader rebuilds that encoder on CPU and keeps the DiT mapped. The
+explicit H3 file-backed switch still requires valid bindings.
+
+DLO infers the block layout on meta. On a miss it packs the runtime layout
+from checkpoint views. A RAM hit skips packing. A device hit also skips
+the upload. With no cache space, the two staging slots still serve misses.
+
+The pipeline calls `begin_step` once per sampling step. The first step
+records the existing request peak and runs without extra device blocks.
+Subsequent steps account for the measured workspace, reusable allocator
+pages and the host space needed to pack mapped blocks. The runner retains
+its request-wide high-water mark. The ring leaves the
+first block of the next pass to its first-use hook so that it observes the
+new plan. Denoise exit releases cached blocks, including live views from a
+failed forward. If hook installation fails on a meta-built pipeline, DLO
+discards the partial installation and propagates the error.
+
+On the single-GPU MiniMax-H3 path with a file-backed text encoder, VAEs
+load per stage. Text-only requests skip both VAE encoders. For native
+video decoding, the pipeline builds meta parameters, preserves buffers on
+CPU and binds only decoder and post-quantization weights from safetensors.
 
 ### Independently staged CPU projections
 

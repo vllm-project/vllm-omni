@@ -223,13 +223,15 @@ def _load_selected_state_dict(
     model: nn.Module,
     weights_path: Path,
     prefixes: tuple[str, ...],
+    *,
+    assign: bool = False,
 ) -> None:
     with safe_open(str(weights_path), framework="pt", device="cpu") as checkpoint:
         selected = sorted(name for name in checkpoint.keys() if name.startswith(prefixes))
         if not selected:
             raise ValueError(f"{weights_path}: no VAE weights match prefixes {prefixes!r}")
         state_dict = {name: checkpoint.get_tensor(name) for name in selected}
-    model.load_state_dict(state_dict, strict=True)
+    model.load_state_dict(state_dict, strict=True, assign=assign)
 
 
 def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
@@ -242,6 +244,8 @@ def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
 def _build_video_vae_model(
     component_path: str,
     config: dict[str, Any],
+    *,
+    meta_parameters: bool = False,
 ) -> tuple[type[nn.Module], nn.Module]:
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
@@ -273,7 +277,13 @@ def _build_video_vae_model(
     }
     source_cls = source_classes[source_class_name]
     source_config = source_cls.load_config(str(source_path))
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"):
+    if meta_parameters:
+        from vllm.model_executor.models.transformers.utils import init_on_device_without_buffers
+
+        init = init_on_device_without_buffers("meta")
+    else:
+        init = nullcontext()
+    with set_default_torch_dtype(torch.float32), torch.device("cpu"), init:
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
     return component_cls, model
 
@@ -286,6 +296,15 @@ def _load_video_vae_encoder(
     weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
     _remove_modules(model, ("decoder", "post_quant_conv"))
     _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."))
+    model.eval()
+    return component_cls(model)
+
+
+def _load_file_backed_video_decoder(component_path: str, config: dict[str, Any]) -> nn.Module:
+    component_cls, model = _build_video_vae_model(component_path, config, meta_parameters=True)
+    weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
+    _remove_modules(model, ("encoder", "quant_conv"))
+    _load_selected_state_dict(model, weights_path, ("decoder.", "post_quant_conv."), assign=True)
     model.eval()
     return component_cls(model)
 
@@ -494,6 +513,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         encode_only: bool = False,
         decode_only: bool = False,
         pin_memory: bool = True,
+        file_backed: bool = False,
         trust_remote_code: bool = False,
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
@@ -540,6 +560,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         elif offline_checkpoint is not None:
             self.remote = _load_offline_video_vae(component_path, self.config_dict, offline_checkpoint)
+        elif (
+            file_backed
+            and self.decode_only
+            and decoder_path is None
+            and lightvae_decoder_path is None
+            and decoder_quant is None
+        ):
+            self.remote = _load_file_backed_video_decoder(component_path, self.config_dict)
         else:
             with _vae_build_dtype(build_fp32):
                 self.remote = _load_remote_component(

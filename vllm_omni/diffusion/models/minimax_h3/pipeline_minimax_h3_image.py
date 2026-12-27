@@ -29,8 +29,9 @@ from __future__ import annotations
 import json
 import os
 import weakref
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import cached_property
 from itertools import groupby
@@ -83,7 +84,13 @@ from .minimax_h3_blocks import MiniMaxH3Attention
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
+from .pipeline_minimax_h3 import (
+    MiniMaxH3Pipeline,
+    _broadcast_tensor,
+    _can_init_dit_on_meta,
+    _dit_cpu_rank_world,
+    _dit_rank_world,
+)
 from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
@@ -365,7 +372,7 @@ class MiniMaxH3ImagePipeline(
     _uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload
     _component_on_device = MiniMaxH3Pipeline._component_on_device
 
-    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
+    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "", force_canonical_load: bool = False) -> None:
         del prefix
         super().__init__()
         self.od_config = od_config
@@ -432,9 +439,17 @@ class MiniMaxH3ImagePipeline(
                 from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
                 attention_cls = MiniMaxH3ImageNPUAttention
-        self.transformer = MiniMaxH3DiTModel(
-            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+        resolved_offload = resolve_offload(od_config)
+        self._requires_checkpoint_mmap = (
+            not force_canonical_load
+            and _can_init_dit_on_meta(od_config, resolved_offload)
+            and not getattr(od_config.cache_config, "minimax_h3_adaln_offload", False)
+            and not additional.get("minimax_h3_adaln_online", False)
         )
+        with torch.device("meta") if self._requires_checkpoint_mmap else nullcontext():
+            self.transformer = MiniMaxH3DiTModel(
+                od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+            )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         can_reuse_text = (
@@ -474,9 +489,8 @@ class MiniMaxH3ImagePipeline(
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
-        if retain:
-            if not independent or resolve_offload(od_config).resident_layers <= 0:
-                raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+        if retain and (not independent or resolved_offload.resident_layers <= 0):
+            raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
         if type(pack_bf16) is not bool:
             raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
@@ -856,6 +870,7 @@ class MiniMaxH3ImagePipeline(
         latent_h: int,
         latent_w: int,
         num_steps: int,
+        begin_step: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         text_len = int(hidden.shape[0])
         blocks = [{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids]
@@ -903,6 +918,8 @@ class MiniMaxH3ImagePipeline(
             with self.progress_bar(total=num_steps) as progress_bar:
                 for step in range(num_steps):
                     check_request_cancellation()
+                    if begin_step is not None:
+                        begin_step(step, num_steps - step)
                     minimax_h3_publish_denoise_progress(step, float(sigmas[step]), num_steps)
                     t = 1.0 - sigmas[step]
                     kwargs = branch.forward_kwargs(
@@ -974,7 +991,7 @@ class MiniMaxH3ImagePipeline(
             hidden, text_tags = self._encode_text(parsed["prompt"], references, prepared=prepared_text)
             del prepared_text
         # DLO keeps resident DiT layers on the host outside the denoise loop.
-        with self._resident_dit_layers_on_device():
+        with self._resident_dit_layers_on_device() as offloader:
             target = self._denoise(
                 hidden=hidden,
                 text_tags=text_tags,
@@ -984,6 +1001,7 @@ class MiniMaxH3ImagePipeline(
                 latent_h=latent_h,
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
+                begin_step=offloader.begin_step if offloader is not None else None,
             )
         del hidden, text_tags, anchors, target_noise
         latent = minimax_h3_unpatchify_video_tokens(

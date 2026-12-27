@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import tempfile
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -1643,6 +1644,73 @@ def test_taomate_inherited_hook_does_not_enable_startup_fusion(mocker, applicati
         read_weights.assert_called_once_with(model)
         load.assert_called_once()
     prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("preflight_error", [False, True])
+def test_dlo_meta_pipeline_rebuilds_only_on_mmap_incompatibility(monkeypatch, preflight_error):
+    config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config=None,
+        weight_transfer_config=None,
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    calls = []
+    discarded: list[weakref.ReferenceType[nn.Module]] = []
+
+    def initialize(od_config, *, model_init_kwargs, loader):
+        assert loader.od_config is od_config is config
+        canonical = model_init_kwargs == {"force_canonical_load": True}
+        calls.append("cpu" if canonical else "meta")
+        if canonical:
+            assert all(ref() is None for ref in discarded)
+        with torch.device("cpu" if canonical else "meta"):
+            model = _DummyPipelineModel(source_prefix="transformer.")
+            model.transformer.register_buffer("offset", torch.arange(2), persistent=False)
+        model._requires_checkpoint_mmap = not canonical
+        if not canonical:
+            model.text_encoder = nn.Linear(2, 2, bias=False, device="meta")
+            model._offload_plan = OffloadPlan(
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+                one_shot_component_paths=frozenset({"text_encoder"}),
+            )
+            model.cycle = [model]
+            discarded.extend(weakref.ref(m) for m in (model, model.transformer, model.text_encoder))
+        return model
+
+    def plan(model, **kwargs):
+        calls.append("plan")
+        assert model.transformer.weight.is_meta
+        assert kwargs["encoder_modules"] == ()
+        if preflight_error:
+            raise RuntimeError("unexpected preflight failure")
+        return HostWeightPlanResult(None, "not direct-compatible")
+
+    def get_weights(model):
+        calls.append("load")
+        assert model.transformer.weight.device.type == "cpu"
+        yield "transformer.weight", torch.full((2, 2), 7.0)
+
+    monkeypatch.setattr(loader_module, "initialize_model", initialize)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", plan)
+    monkeypatch.setattr(loader, "get_all_weights", get_weights)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda model: None)
+    if preflight_error:
+        with pytest.raises(RuntimeError, match="unexpected preflight failure"):
+            loader.load_model(load_device="cpu")
+        assert calls == ["meta", "plan"]
+        return
+
+    model = loader.load_model(load_device="cpu")
+    assert calls == ["meta", "plan", "cpu", "load"]
+    torch.testing.assert_close(model.transformer.weight, torch.full((2, 2), 7.0))
+    torch.testing.assert_close(model.transformer.offset, torch.arange(2))
+    assert not model.training
+    assert loader.take_host_weight_plan() is None
 
 
 def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeypatch):
@@ -3605,7 +3673,8 @@ def test_host_weight_plan_transfer_matches_the_source_group(uses_allgather, grou
     assert _host_weight_plan_transfer(uses_allgather, group_size) == expected
 
 
-def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
+@pytest.mark.parametrize("use_allgather", [False, True])
+def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch, use_allgather):
     """Do not hand a meta-built component to the ordinary loader.
 
     A pipeline that built its components for mmap streaming (for example the
@@ -3620,7 +3689,7 @@ def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
         dtype=torch.float32,
         parallel_config=DiffusionParallelConfig(data_parallel_size=2, sequence_parallel_size=1),
         enable_distributed_layerwise_offload=True,
-        dlo_use_allgather=True,
+        dlo_use_allgather=use_allgather,
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()

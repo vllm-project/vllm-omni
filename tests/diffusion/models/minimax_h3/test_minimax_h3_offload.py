@@ -43,36 +43,84 @@ def test_file_backed_media_requires_audio_encoder(media, expected):
     assert MiniMaxH3Pipeline._media_requires_audio_encoder(media) is expected
 
 
-@pytest.mark.parametrize("encode_audio", [False, True])
-def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
+@pytest.mark.parametrize("external_text", [False, True])
+def test_file_backed_text_only_conditioning_skips_vae_encoders(external_text):
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.supported_tasks = frozenset({"t2va", "fl2va"})
+    pipeline.load_text_encoder = not external_text
+    pipeline.load_vae_encoder = True
+    pipeline.video_vae = pipeline.audio_vae = None
+    video_factory, audio_factory = Mock(), Mock()
+    pipeline._file_backed_vae_factories = (video_factory, audio_factory)
+    pipeline._release_stage_cache = Mock()
+    hidden = torch.ones(2, 5120, dtype=torch.bfloat16)
+    tags = torch.tensor([0, 1])
+    pipeline.encode_prompt = Mock(return_value=(hidden, tags))
+    prompt: dict[str, Any] = {"prompt": "A person waves."}
+    if external_text:
+        prompt["additional_information"] = {"text_encoder_output": {"hidden_states": hidden, "token_tags": tags}}
+    sampling = OmniDiffusionSamplingParams(
+        height=768,
+        width=1344,
+        num_frames=124,
+        extra_args={"task": "t2va", "aspect_ratio": "16:9"},
+    )
+
+    conditioning, _ = pipeline._prepare_local_conditioning(prompt, sampling, require_external_text=external_text)
+
+    video_factory.assert_not_called()
+    audio_factory.assert_not_called()
+    pipeline._release_stage_cache.assert_called_once_with()
+    assert pipeline.encode_prompt.call_count == int(not external_text)
+    torch.testing.assert_close(conditioning.hidden_states, hidden)
+    torch.testing.assert_close(conditioning.token_tags, tags)
+    assert (conditioning.task, conditioning.height, conditioning.width) == ("t2va", 768, 1344)
+    assert (conditioning.num_frames, conditioning.latent_t, conditioning.audio_t) == (124, 37, 207)
+    assert conditioning.visual_condition is conditioning.audio_condition is None
+
+
+@pytest.mark.parametrize(
+    ("media", "encode_video", "encode_audio"),
+    [
+        (None, True, False),
+        (_media(images=(torch.zeros(32, 32, 3),)), True, False),
+        (_media(videos=(torch.zeros(1, 32, 32, 3),), video_audios=((torch.ones(32), 16_000),)), True, True),
+        (_media(video_edit=torch.zeros(1, 32, 32, 3)), True, False),
+        (_media(timeline_guides=(MiniMaxH3TimelineGuide(start=0, frames=torch.zeros(1, 32, 32, 3)),)), True, False),
+        (_media(audios=((torch.ones(32), 16_000),)), False, True),
+    ],
+)
+def test_file_backed_encode_only_vae_stages_codecs_on_demand(media, encode_video, encode_audio):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
     video_vae = Mock()
     audio_vae = Mock()
     video_factory = Mock(return_value=video_vae)
     audio_factory = Mock(return_value=audio_vae)
-    pipeline = SimpleNamespace(
-        video_vae=None,
-        audio_vae=None,
-        vae=None,
-        _file_backed_vae_factories=(video_factory, audio_factory),
-        _release_stage_cache=Mock(),
-    )
-    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.video_vae = pipeline.audio_vae = None
+    pipeline._file_backed_vae_factories = (video_factory, audio_factory)
+    pipeline._release_stage_cache = Mock()
 
-    with pipeline._file_backed_vaes(encode_only=True, encode_audio=encode_audio):
-        assert pipeline.video_vae is video_vae
-        if encode_audio:
-            assert pipeline.audio_vae is audio_vae
-        else:
-            assert pipeline.audio_vae is None
+    with pipeline._file_backed_vaes(encode_only=True, media=media):
+        assert pipeline.video_vae is (video_vae if encode_video else None)
+        assert pipeline.audio_vae is (audio_vae if encode_audio else None)
 
-    video_factory.assert_called_once_with(
-        encode_only=True,
-        decode_only=False,
-        decoder_source=None,
-        pin_memory=False,
-    )
+    if encode_video:
+        video_factory.assert_called_once_with(
+            encode_only=True,
+            decode_only=False,
+            decoder_source=None,
+            pin_memory=False,
+        )
+    else:
+        video_factory.assert_not_called()
     if encode_audio:
         audio_factory.assert_called_once_with(encode_only=True, decode_only=False, pin_memory=False)
     else:
