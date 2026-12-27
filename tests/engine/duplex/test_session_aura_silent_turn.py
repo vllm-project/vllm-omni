@@ -146,8 +146,18 @@ async def test_early_response_create_keeps_the_rest_of_the_tool_batch() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answered_index", [0, 1])
-async def test_timed_out_tool_call_settles_so_the_accepted_result_can_follow_up(answered_index: int) -> None:
-    """One call expires; the other's result still starts one follow-up, in call order."""
+@pytest.mark.parametrize(
+    ("cancel_reason", "expected_reason"),
+    [
+        (None, ToolCallAbandonReason.TIMEOUT),
+        ("failed", ToolCallAbandonReason.CLIENT_FAILED),
+        ("cancelled", ToolCallAbandonReason.CLIENT_CANCELLED),
+    ],
+)
+async def test_abandoned_tool_call_allows_one_followup_in_call_order(
+    answered_index: int, cancel_reason: str | None, expected_reason: ToolCallAbandonReason
+) -> None:
+    """A settled sibling must not strand the accepted result or trigger a reply on its own."""
     plugin = AuraDuplexPlugin(lambda audio, sample_rate, fmt, speed: "ZmFrZQ==")
     clock = FakeClock(100.0)
     scheduler = FakeTimerScheduler()
@@ -184,25 +194,34 @@ async def test_timed_out_tool_call_settles_so_the_accepted_result_can_follow_up(
         assert len(done) == 2
         outputs = ["10:00", "台北"]
         accepted = done[answered_index]
-        expired = done[1 - answered_index]
+        abandoned = done[1 - answered_index]
 
         before = len(h.port.submissions)
         assert (
             error_codes(await h.run(commands.CreateItem(item=output_item(accepted.call_id, outputs[answered_index]))))
             == []
         )
-        clock.advance(5.0)
-        scheduler.fire_all()
-        timed_out = await h.settle()
-        assert error_codes(timed_out) == ["tool_result_timeout"]
-        late = await h.run(commands.CreateItem(item=output_item(expired.call_id, "late")))
+        if cancel_reason is None:
+            clock.advance(5.0)
+            scheduler.fire_all()
+            events = await h.settle()
+            assert error_codes(events) == ["tool_result_timeout"]
+        else:
+            cancel = commands.CancelFunctionCall(call_id=abandoned.call_id, reason=cancel_reason)
+            events = await h.run(cancel)
+            assert error_codes(events) == []
+        settled = [event.to_realtime()["event"] for event in events if event.type == "duplex.function_call.settled"]
+        assert [(item["call_id"], item["reason"]) for item in settled] == [(abandoned.call_id, expected_reason.value)]
+        assert len(h.port.submissions) == before
+        late = await h.run(commands.CreateItem(item=output_item(abandoned.call_id, "late")))
         assert error_codes(late) == ["invalid_function_call_output"]
 
         follow = await h.run(commands.CreateResponse())
         assert error_codes(follow) == []
         assert len(h.port.submissions) == before + 1
+        assert not plugin.has_pending_tool_followup(h.session.runtime_config)
         history = get_or_create_session_history(h.session.session_id)
-        notice = abandoned_tool_call_notice(ToolCallAbandonReason.TIMEOUT)
+        notice = abandoned_tool_call_notice(expected_reason)
         expected = [notice if index != answered_index else outputs[index] for index in range(2)]
         assert [message["content"] for message in history.messages if message["role"] == "tool_response"] == expected
         rendered = history.render_prefix()
