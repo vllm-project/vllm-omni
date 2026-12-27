@@ -19,8 +19,6 @@ def _sync_if_useful() -> None:
     # Level Zero rejects a host synchronize inside a graph capture with
     # UR_RESULT_ERROR_UNSUPPORTED_FEATURE. Skipping it there costs nothing:
     # capture records kernels without running them.
-    # UnspecifiedOmniPlatform (CPU-only PyTorch) reports is_available() == True
-    # while leaving synchronize() unimplemented.
     is_unspecified = getattr(current_omni_platform, "is_unspecified", None)
     if callable(is_unspecified) and is_unspecified():
         return

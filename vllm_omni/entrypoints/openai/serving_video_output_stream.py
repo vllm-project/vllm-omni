@@ -825,10 +825,6 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.gather(response_task, return_exceptions=True)
                 if control_task is not None:
                     if should_drain_stall_watchdog:
-                        # response_task has already been cancelled and reaped, freeing
-                        # send_lock if a blocked control writer (e.g. session.pong) held
-                        # it. Give the stall watchdog a bounded window to finish sending
-                        # the terminal stall error before cancelling it.
                         _, pending = await asyncio.wait(
                             {control_task},
                             timeout=_STALL_WATCHDOG_DRAIN_TIMEOUT,
@@ -1182,8 +1178,6 @@ class OmniStreamingVideoOutputHandler:
             _cleanup_acquire()
             raise
 
-        # Synchronous from here to return (zero awaits) so CancelledError cannot
-        # split lock acquisition from the caller's release block.
         _cancel_waiters()
 
         if acquire_task in done:

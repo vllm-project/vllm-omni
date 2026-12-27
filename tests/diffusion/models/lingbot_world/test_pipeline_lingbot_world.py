@@ -3531,7 +3531,6 @@ def test_unpaced_stepwise_runner_preserves_prepare_next_chunk_stage_durations(mo
     chunk0_durations = out0.runner_outputs[0].result.stage_durations
     assert chunk0_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.02)
     assert chunk0_durations["Fake._streaming_decode_chunk"] == pytest.approx(0.03)
-    # Inline prepare_next_chunk ran after chunk 0 snapshot and merged chunk 1 prep into req state.
     assert runner.state_cache["req-unpaced"].stage_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.04)
 
     sched_chunk1 = SimpleNamespace(
@@ -3542,7 +3541,6 @@ def test_unpaced_stepwise_runner_preserves_prepare_next_chunk_stage_durations(mo
     )
     out1 = runner._execute_stepwise_core(sched_chunk1, record_output_peak_memory=False)
     chunk1_durations = out1.runner_outputs[0].result.stage_durations
-    # Chunk 1 snapshot must preserve the inline prepare_next_chunk duration (not erased by clear_pipeline_stage_durations).
     assert chunk1_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.04)
     assert chunk1_durations["Fake.diffuse"] == pytest.approx(0.2)
     assert chunk1_durations["Fake._dmd_blocks.commit_block_kv"] == pytest.approx(0.02)

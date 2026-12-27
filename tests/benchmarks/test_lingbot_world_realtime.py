@@ -1201,7 +1201,6 @@ def test_finalize_summarizes_perf_diagnostics_for_all_and_steady_chunks() -> Non
     workload = _workload(num_chunks=9, fps=16)
     options = RealtimeVideoOptions(warmup_chunks=6)
     records = _records([1.0] + [0.5] * 8)
-    # Chunk indices 0..8; warmup_chunks=6 -> steady chunks are 6 and 7 (excluding terminal chunk 8).
     events: list[dict[str, object]] = []
     for i, rec in enumerate(records):
         diffuse_ms = 100.0 if i < 6 else (300.0 + 10.0 * (i - 6))
@@ -1273,7 +1272,6 @@ def test_finalize_summarizes_perf_diagnostics_for_all_and_steady_chunks() -> Non
     all_diffuse = agg_diag["stage_durations_ms"]["all"]["LingBot.diffuse"]
     steady_diffuse = agg_diag["stage_durations_ms"]["steady"]["LingBot.diffuse"]
     assert all_diffuse["count"] == 9
-    # Steady chunks are indices 6 (300.0) and 7 (310.0); chunk 8 (320.0) is terminal and excluded.
     assert steady_diffuse["count"] == 2
     assert steady_diffuse["mean"] == pytest.approx(305.0)
     assert steady_diffuse["p50"] == pytest.approx(305.0)
@@ -1286,7 +1284,6 @@ def test_finalize_summarizes_perf_diagnostics_for_all_and_steady_chunks() -> Non
     assert "cancelled_send_wait_ms" not in agg_diag
     assert agg_diag["trailer_flush_ms"]["mean"] == pytest.approx(4.25)
     assert agg_diag["max_peak_memory_mb"] == pytest.approx(2080.0)
-    # Timed benchmark metrics remain intact.
     assert result["mean_video_ttfc_ms"] == pytest.approx(1000.0)
     assert result["mean_video_steady_interval_ms"] == pytest.approx(500.0)
 
@@ -1296,7 +1293,6 @@ def test_diagnostics_consumes_pending_samples_by_generation_index_and_on_done() 
     from vllm_omni.benchmarks.realtime_video.client import SessionResult
     from vllm_omni.benchmarks.realtime_video.serving import _build_session_diagnostics
 
-    # warmup_chunks=6, num_chunks=9 -> steady chunks are 6 and 7; chunk 5 is warmup; chunk 8 is terminal.
     events = [
         {
             "type": "video.chunk_metadata",
@@ -1362,9 +1358,7 @@ def test_diagnostics_consumes_pending_samples_by_generation_index_and_on_done() 
     )
     diag = _build_session_diagnostics(session_result, warmup_chunks=6, num_chunks=9)
     assert diag is not None
-    # All 4 samples (5, 6, 7, 8) appear in all.
     assert diag["stage_durations_ms"]["all"]["LingBot.diffuse"]["count"] == 4
-    # Only steady indices 6 (200.0) and 7 (220.0) appear in steady; warmup 5 (500.0) and terminal 8 (900.0) are excluded.
     steady = diag["stage_durations_ms"]["steady"]["LingBot.diffuse"]
     assert steady["count"] == 2
     assert steady["mean"] == pytest.approx(210.0)

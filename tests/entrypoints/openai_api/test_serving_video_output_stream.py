@@ -2630,7 +2630,6 @@ def test_video_stream_perf_enabled_from_typed_stage0_diffusion_config_out_of_pro
             self.generate = generate
 
         def get_diffusion_od_config(self) -> Any:
-            # Matches OmniEngineBase.get_diffusion_od_config(): metadata-only view without profiler flag.
             return SimpleNamespace(
                 model_class_name="LingBotWorldPipeline",
                 supports_multimodal_inputs=True,
@@ -2700,7 +2699,6 @@ def test_video_stream_perf_multi_packet_and_zero_packet_accounting(mocker: Mocke
         peak_memory_mb=500.0,
     )
     res0.chunk_index = 5  # type: ignore[attr-defined]
-    # Zero packets emitted for res0 -> keep keyed by its own generation_chunk_index.
     state.attach_media_perf(res0, [], encode_queue_ms=1.0, media_encode_ms=2.0)
 
     res1 = OmniRequestOutput.from_diffusion(
@@ -2715,7 +2713,6 @@ def test_video_stream_perf_multi_packet_and_zero_packet_accounting(mocker: Mocke
     state.attach_media_perf(res1, [(b"a", pkt_a), (b"b", pkt_b)], encode_queue_ms=1.5, media_encode_ms=3.0)
 
     assert pkt_a["perf"]["generation_chunk_index"] == 6
-    # Chunk 6 keeps ONLY its own delta (150ms); warmup chunk 5 stays separate in pending_samples.
     assert pkt_a["perf"]["stage_durations_ms"] == {"LingBot.diffuse": 150.0}
     assert pkt_a["perf"]["encode_queue_ms"] == 1.5
     assert pkt_a["perf"]["media_encode_ms"] == 3.0
@@ -2732,14 +2729,12 @@ def test_video_stream_perf_multi_packet_and_zero_packet_accounting(mocker: Mocke
             "memory_rank": 0,
         }
     ]
-    # Second packet of same generation result must NOT double-count stage_durations_ms
     assert pkt_b["perf"] == {
         "schema_version": 1,
         "generation_chunk_index": 6,
         "worker_metrics_emitted": False,
     }
 
-    # Trailing zero-packet results without trailer bytes are preserved in build_done_perf with indices.
     res2 = OmniRequestOutput.from_diffusion(
         request_id="req",
         images=[],
@@ -2761,7 +2756,6 @@ def test_video_stream_perf_multi_packet_and_zero_packet_accounting(mocker: Mocke
             "memory_rank": 0,
         }
     ]
-    # Flushing via trailer clears pending samples so done_perf does not duplicate them.
     trailer_perf = state.build_trailer_perf()
     assert len(trailer_perf["pending_samples"]) == 1
     assert trailer_perf["pending_samples"][0]["generation_chunk_index"] == 7
@@ -2775,7 +2769,6 @@ def test_video_stream_perf_truncates_send_wait_entries_at_512():
     for i in range(600):
         state.record_send_wait(i, float(i + 1))
 
-    # Server-side sample retention must stay bounded to 512 entries.
     assert len(state.send_wait_retained_ms) == 512
     assert len(state.send_wait_entries) == 512
 
@@ -2982,7 +2975,6 @@ async def test_video_stream_perf_early_stop_close_wait_is_bounded(mocker: Mocker
         session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
         await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
         ws.enqueue(json.dumps({"type": "session.stop"}))
-        # Must complete promptly even though encoder.close() is blocked.
         await asyncio.wait_for(session_task, timeout=1.0)
     finally:
         release_close.set()
@@ -3027,7 +3019,6 @@ async def test_video_stream_perf_preserved_on_paced_send_timeout_error(mocker: M
     ]
     engine.validate_streaming_playback_request = mocker.MagicMock()
 
-    # Replace initial session.start message with paced streaming_pacing idle_timeout_s.
     ws._messages.get_nowait()
     ws.enqueue(
         json.dumps(
@@ -3099,7 +3090,6 @@ def test_video_stream_perf_typed_stage0_false_skips_get_diffusion_od_config(mock
     assert handler._is_video_stream_perf_enabled() is False
     engine_client.get_diffusion_od_config.assert_not_called()
 
-    # Legacy stage config without the flag still falls back to get_diffusion_od_config().
     legacy_client = SimpleNamespace(
         stage_configs=[SimpleNamespace(stage_type="diffusion", final_output=True, final_output_type="video")],
         get_diffusion_od_config=mocker.MagicMock(return_value=SimpleNamespace(enable_diffusion_pipeline_profiler=True)),
@@ -3233,12 +3223,10 @@ async def test_stall_watchdog_publishes_error_before_delayed_abort_when_generati
         await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
         await asyncio.wait_for(abort_started.wait(), timeout=2.0)
 
-        # Stall error must already be published before abort acknowledgement returns.
         pre_resume_errors = [m for m in ws.sent_json if m.get("type") == "error"]
         assert len(pre_resume_errors) == 1
         assert "Stall timeout" in pre_resume_errors[0]["message"]
 
-        # Resume generation while engine abort acknowledgement is still pending.
         resume_generation.set()
         await asyncio.sleep(0.05)
 
@@ -3336,7 +3324,6 @@ async def test_stall_watchdog_not_cancelled_while_publishing_error_on_resume(moc
         await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
         await asyncio.wait_for(stall_send_entered.wait(), timeout=2.0)
 
-        # Resume generation while the stall error send is still in flight.
         resume_generation.set()
         await asyncio.sleep(0.05)
 
@@ -3419,7 +3406,6 @@ async def test_stall_watchdog_preserves_error_across_send_lock_backpressure_past
     session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
     try:
         await asyncio.wait_for(media_send_started.wait(), timeout=2.0)
-        # Hold send_lock past both stall_timeout (0.05s) and the 1.0s send deadline.
         await asyncio.sleep(1.15)
         release_media_send.set()
         await asyncio.wait_for(session_task, timeout=3.0)
@@ -3649,9 +3635,7 @@ async def test_unpaced_blocked_pong_does_not_block_stall_abort_or_teardown(
         ws.enqueue(json.dumps({"type": "session.ping"}))
         await asyncio.wait_for(pong_blocked.wait(), timeout=2.0)
 
-        # Engine abort must run promptly even though session.pong permanently holds send_lock.
         await asyncio.wait_for(abort_called.wait(), timeout=1.0)
-        # Teardown must cancel the blocked pong writer and finish within bounded time.
         await asyncio.wait_for(session_task, timeout=4.0)
     finally:
         abort_called.set()
@@ -3840,9 +3824,7 @@ async def test_unpaced_wedged_media_send_aborts_and_tears_down_promptly(
     session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
     try:
         await asyncio.wait_for(media_send_wedged.wait(), timeout=2.0)
-        # Engine abort must run promptly even though send_bytes() permanently holds send_lock.
         await asyncio.wait_for(abort_called.wait(), timeout=1.0)
-        # After the post-stall media grace window, send_chunk is cancelled and session tears down cleanly.
         await asyncio.wait_for(session_task, timeout=6.0)
     finally:
         abort_called.set()
@@ -3903,7 +3885,6 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
                     images=[_fake_video_frames(2)],
                     finished=False,
                 )
-            # No further engine progress: only the stall abort can end this request.
             await abort_called.wait()
         finally:
             generator_closed.set()
@@ -3943,10 +3924,8 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
     session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
     try:
         await asyncio.wait_for(media1_send_started.wait(), timeout=2.0)
-        # The stall watchdog aborts the engine request while the media send holds send_lock.
         await asyncio.wait_for(abort_called.wait(), timeout=1.0)
         assert not any(m.get("type") == "error" for m in ws.sent_json)
-        # A recoverable send completes inside the grace window; a wedged one is cancelled after it.
         release_media1.set()
         await asyncio.wait_for(session_task, timeout=4.0)
     finally:
@@ -3961,7 +3940,6 @@ async def test_diagnostics_off_stalled_send_sends_one_terminal_and_aborts_engine
     assert terminal_frames[0]["type"] == "error"
     assert "Stall timeout" in terminal_frames[0]["message"]
     assert ws.sent[-1] is terminal_frames[0]
-    # Diagnostics off: no frame carries perf data.
     assert not any("perf" in m for m in ws.sent_json)
     perf_counter_spy.assert_not_called()
     assert b"media0" in ws.sent
@@ -4296,7 +4274,6 @@ async def test_acquire_send_lock_unless_never_strands_lock_across_cancellation_t
         else:
             supervisor_task = asyncio.create_task(worker())
 
-        # Let acquire_task park on send_lock before releasing it.
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         send_lock.release()
@@ -4370,7 +4347,6 @@ async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
         )
     )
 
-    # Capture the session's real send_lock without altering asyncio.Lock semantics.
     real_lock_cls = asyncio.Lock
     captured_locks: list[asyncio.Lock] = []
 
@@ -4381,8 +4357,6 @@ async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
 
     mocker.patch("vllm_omni.entrypoints.openai.serving_video_output_stream.asyncio.Lock", side_effect=capture_lock)
 
-    # Observe when send_chunk() actually parks waiting on the contended send_lock,
-    # without altering _acquire_send_lock_unless behavior.
     orig_acquire_unless = OmniStreamingVideoOutputHandler._acquire_send_lock_unless
 
     async def spy_acquire_unless(send_lock: asyncio.Lock, *abort_events: asyncio.Event) -> bool:
@@ -4396,7 +4370,6 @@ async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
         staticmethod(spy_acquire_unless),
     )
 
-    # Keep control_response_loop from timing out session.pong before send_chunk's idle_timeout fires.
     orig_control_response_loop = handler._control_response_loop
 
     async def control_response_loop_with_headroom(
@@ -4436,8 +4409,6 @@ async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
             await orig_send_json(data)
             return
         if data.get("type") == "video.chunk_metadata" and data.get("transport_chunk_index") == 1:
-            # If send_chunk acquires send_lock just before its idle_timeout expires,
-            # keep chunk 1 blocked so send_chunk still terminates via idle_timeout.
             await asyncio.Future()
         await orig_send_json(data)
 
@@ -4451,7 +4422,6 @@ async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
         ws.enqueue(json.dumps({"type": "session.ping"}))
         await asyncio.wait_for(pong_holding_lock.wait(), timeout=2.0)
         await asyncio.wait_for(chunk1_waiting_for_lock.wait(), timeout=2.0)
-        # Release send_lock right as send_chunk's idle_timeout expires.
         await asyncio.sleep(idle_timeout_s)
         release_pong.set()
         await asyncio.wait_for(session_task, timeout=2.0)
