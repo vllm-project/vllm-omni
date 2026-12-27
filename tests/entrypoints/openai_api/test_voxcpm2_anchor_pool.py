@@ -4,6 +4,8 @@
 """Unit tests for the VoxCPM2 anchor pool (zero-shot round-robin)."""
 
 import itertools
+import sys
+import types
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.tts_adapters import voxcpm2
 from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2 import (
     VoxCPM2Adapter,
@@ -191,6 +194,16 @@ def test_named_voice_that_cannot_load_raises_instead_of_pool(monkeypatch, tmp_pa
         resolve_ref_with_anchor_pool(None, None, None, None, request_voice="picked-voice")
 
 
+def test_named_voice_without_a_pool_is_left_unchanged(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", raising=False)
+    assert resolve_ref_with_anchor_pool(None, None, None, None, request_voice="alice") == (None, None, None, None)
+
+
+def test_named_voice_without_a_readable_pool_is_left_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", str(tmp_path / "missing"))
+    assert resolve_ref_with_anchor_pool(None, None, None, None, request_voice="alice") == (None, None, None, None)
+
+
 def test_default_voice_placeholder_is_anchored(monkeypatch, tmp_path):
     _write_wav(tmp_path / "a.wav")
     monkeypatch.setenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", str(tmp_path))
@@ -252,3 +265,53 @@ async def test_warmup_runs_once_without_a_pool(monkeypatch):
     adapter.ctx = SimpleNamespace(server=_FakeServer())
     await adapter.warmup()
     assert calls == [("speech-warmup", False)]
+
+
+@pytest.mark.asyncio
+async def test_build_prompt_tags_live_anchor_and_skips_prime_and_own_reference(monkeypatch, tmp_path):
+    _write_wav(tmp_path / "a.wav")
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", str(tmp_path))
+    monkeypatch.delenv("VLLM_OMNI_SPEECH_ANCHOR_POOL_TEXT", raising=False)
+    captured: list[dict] = []
+
+    def fake_build_voxcpm2_prompt(**kwargs):
+        captured.append(kwargs)
+        return {"additional_information": {}}
+
+    fake_talker = types.ModuleType("vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker")
+    fake_talker.build_voxcpm2_prompt = fake_build_voxcpm2_prompt
+    monkeypatch.setitem(sys.modules, "vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker", fake_talker)
+
+    class _Server:
+        async def _resolve_ref_audio_array(self, ref_audio):
+            return np.zeros(16, dtype=np.float32), _SR, None
+
+    ctx = SimpleNamespace(
+        server=_Server(),
+        engine_client=SimpleNamespace(model_config=SimpleNamespace(hf_config=object())),
+    )
+    adapter = VoxCPM2Adapter(ctx)
+    adapter._tokenizer = object()
+    adapter._split_map = {}
+    adapter._encode = lambda text: []
+
+    # Warmup prime: anchored (the clip reaches the prompt builder) but untagged.
+    adapter._anchor_cache_untagged = True
+    prime_prompt = await adapter._build_prompt(OpenAICreateSpeechRequest(input="你好"))
+    assert prime_prompt["additional_information"] == {}
+    assert captured[-1]["ref_audio"] is not None
+
+    # Live zero-shot: per-member speaker-cache tag + transcript discriminator.
+    adapter._anchor_cache_untagged = False
+    live_prompt = await adapter._build_prompt(OpenAICreateSpeechRequest(input="你好", ref_text="转写"))
+    live_tags = live_prompt["additional_information"]
+    assert live_tags["voice_name"] == "default_ref_anchor_0_a.wav"
+    assert live_tags["voice_created_at"] == anchor_cache_created_at("转写")
+    assert captured[-1]["ref_text"] == "转写"
+
+    # Own reference audio bypasses the pool and gets no anchor tag.
+    own_prompt = await adapter._build_prompt(
+        OpenAICreateSpeechRequest(input="你好", ref_audio="data:audio/wav;base64,AAAA")
+    )
+    assert "voice_name" not in own_prompt["additional_information"]
+    assert "voice_created_at" not in own_prompt["additional_information"]

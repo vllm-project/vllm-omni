@@ -156,9 +156,9 @@ def resolve_ref_with_anchor_pool(
     """
     ref_text = request_ref_text
     anchor_speaker = None
-    if ref_audio is None and voice_profile is None:
+    if ref_audio is None and voice_profile is None and _anchor_pool():
         if request_voice is not None and request_voice.strip().lower() != "default":
-            raise ValueError(f"Voice '{request_voice}' could not be loaded; refusing to substitute an anchor-pool clip")
+            raise ValueError(f"Voice '{request_voice}' could not be loaded; refusing to substitute the anchor clip")
         clip = _next_anchor_pool_clip()
         if clip is not None:
             idx, name, clip_bytes, clip_sr = clip
