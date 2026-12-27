@@ -37,7 +37,7 @@ from vllm_omni.lora.binding import (
 from vllm_omni.lora.capability import MergedLoRASpec, resolve_merged_lora_spec
 from vllm_omni.lora.merged_weights import MergedLinearWeights
 from vllm_omni.lora.request import TensorLoRARequest
-from vllm_omni.lora.utils import round_lora_scale, stable_lora_int_id
+from vllm_omni.lora.utils import canonical_lora_path, round_lora_scale, stable_lora_int_id
 
 logger = init_logger(__name__)
 
@@ -202,6 +202,7 @@ class LoRAManager:
         self._active_adapter_id: int | None = None
         self._active_scale = 1.0
         self._adapter_scales: dict[int, float] = {}  # adapter_id -> external scale
+        self._adapter_paths: dict[int, str] = {}  # adapter_id -> canonical source path
 
         # LRU cache tracking (adapter_id -> last_used_time)
         self._adapter_access_order: OrderedDict[int, float] = OrderedDict()
@@ -376,6 +377,7 @@ class LoRAManager:
         self._lora_modules.clear()
         self._registered_adapters.clear()
         self._adapter_scales.clear()
+        self._adapter_paths.clear()
         self._adapter_access_order.clear()
         self._pinned_adapters.clear()
         self._active_adapter_id = self._suspended_adapter_id = None
@@ -511,6 +513,14 @@ class LoRAManager:
             return None
         return sub_suffixes
 
+    def _check_adapter_path(self, lora_request: LoRARequest) -> None:
+        """Refuse to serve cached weights for an id that now names a different adapter."""
+        cached = self._adapter_paths.get(lora_request.lora_int_id)
+        if cached is not None and cached != canonical_lora_path(lora_request.lora_path):
+            raise ValueError(
+                f"LoRA id {lora_request.lora_int_id} is already used by {cached!r}, not {lora_request.lora_path!r}"
+            )
+
     def set_active_adapter(self, lora_request: LoRARequest | None, lora_scale: float = 1.0) -> None:
         """Set the active LoRA adapter for the pipeline.
 
@@ -556,6 +566,7 @@ class LoRAManager:
             # Add the adapter + add to the cache
             self.add_adapter(lora_request)
         else:
+            self._check_adapter_path(lora_request)
             # Just touch the cache access order
             self._touch_adapter_info(adapter_id)
 
@@ -610,12 +621,16 @@ class LoRAManager:
 
         key = tuple(sorted((req.lora_int_id, LoRAManager._get_rounded_scale(scale)) for req, scale in pairs))
         composed_id = self._composed_adapters.get(key)
+        sources = repr(sorted((req.lora_int_id, canonical_lora_path(req.lora_path)) for req, _ in pairs))
         if composed_id is not None and composed_id in self._registered_adapters:
+            if self._adapter_paths.get(composed_id) != sources:
+                raise ValueError(f"LoRA ids in this stack are already used by {self._adapter_paths.get(composed_id)}")
             self._composed_adapters.move_to_end(key)
             self._touch_adapter_info(composed_id)
         else:
             self._composed_adapters.pop(key, None)
             composed_id = self._register_composed_adapter(key, pairs)
+            self._adapter_paths[composed_id] = sources
 
         self._activate_adapter(composed_id, 1.0)
 
@@ -637,6 +652,7 @@ class LoRAManager:
         for request, scale in pairs:
             lora_model = self._registered_adapters.get(request.lora_int_id)
             if lora_model is not None:
+                self._check_adapter_path(request)
                 self._touch_adapter_info(request.lora_int_id)
             else:
                 # Transient load for composition only; never registered, so it
@@ -847,6 +863,7 @@ class LoRAManager:
             self._merged_bank.close()
         self._registered_adapters.clear()
         self._adapter_scales.clear()
+        self._adapter_paths.clear()
         self._adapter_access_order.clear()
         self._pinned_adapters.clear()
 
@@ -1956,6 +1973,7 @@ class LoRAManager:
         adapter_id = lora_request.lora_int_id
 
         if adapter_id in self._registered_adapters:
+            self._check_adapter_path(lora_request)
             logger.debug("Adapter %d already registered, skipping", adapter_id)
             return False
 
@@ -1979,6 +1997,7 @@ class LoRAManager:
             self._registered_adapters.pop(adapter_id, None)
             self._adapter_access_order.pop(adapter_id, None)
             raise
+        self._adapter_paths[adapter_id] = canonical_lora_path(lora_request.lora_path)
 
         logger.debug(
             "Adapter %d added, cache size: %d/%d", adapter_id, len(self._registered_adapters), self.max_cached_adapters
@@ -2013,6 +2032,7 @@ class LoRAManager:
             bank.close()
 
         del self._registered_adapters[adapter_id]
+        self._adapter_paths.pop(adapter_id, None)
         self._adapter_scales.pop(adapter_id, None)
         self._adapter_access_order.pop(adapter_id, None)
         self._pinned_adapters.discard(adapter_id)

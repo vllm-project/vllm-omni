@@ -3,6 +3,9 @@
 
 """Unit tests for request-level LoRA parsing helpers (single + stacked)."""
 
+import os
+from unittest.mock import Mock
+
 import pytest
 from fastapi import HTTPException
 
@@ -96,6 +99,39 @@ class TestParseLoraRequests:
                     {"name": "a", "path": "/tmp/a", "scale": 0.5},
                 ]
             )
+
+
+class TestLocalAdapterId:
+    @staticmethod
+    def _adapter(path):
+        path.mkdir(parents=True, exist_ok=True)
+        weights = path / "adapter_model.safetensors"
+        weights.write_bytes(b"v1")
+        os.utime(weights, (1, 1))
+        return weights
+
+    @staticmethod
+    def _id(path) -> int:
+        return parse_lora_request({"name": "a", "path": str(path)})[0].lora_int_id
+
+    def test_path_spellings_share_an_id(self, tmp_path) -> None:
+        foo = tmp_path / "foo"
+        self._adapter(foo)
+        (tmp_path / "link").symlink_to(foo)
+        assert len({self._id(p) for p in (foo, f"{foo}/", tmp_path / "link")}) == 1
+
+    @pytest.mark.parametrize("subdir", ["", "cold"])
+    def test_in_place_rewrite_changes_id(self, tmp_path, subdir) -> None:
+        root = tmp_path / "foo"
+        weights = self._adapter(root / subdir)
+        before = self._id(root)
+        weights.write_bytes(b"v2")  # same size
+        assert self._id(root) != before
+
+    def test_unreadable_adapter_is_a_value_error(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr("vllm_omni.lora.utils._adapter_files", Mock(side_effect=PermissionError))
+        with pytest.raises(ValueError, match="Cannot read"):
+            self._id(tmp_path)
 
 
 class TestGetLoraFromJsonStr:

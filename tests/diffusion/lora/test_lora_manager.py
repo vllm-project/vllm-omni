@@ -1415,6 +1415,23 @@ def test_lora_manager_evicts_lru_adapter_when_cache_full(monkeypatch):
     assert set(manager.list_adapters()) == {1, 3}
 
 
+def test_lora_manager_rejects_cached_id_with_another_path(monkeypatch):
+    manager = DiffusionLoRAManager(pipeline=torch.nn.Module(), device=torch.device("cpu"), dtype=torch.bfloat16)
+    monkeypatch.setattr(manager, "_load_adapter", lambda _req: (Mock(), Mock()))
+    monkeypatch.setattr(manager, "_replace_layers_with_lora", lambda _peft: None)
+    monkeypatch.setattr(manager, "_activate_adapter", lambda _adapter_id, scale: None)
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    manager.add_adapter(_dummy_lora_request(1))
+    other = LoRARequest(lora_name="other", lora_int_id=1, lora_path="/tmp/other")
+
+    for call in (manager.add_adapter, manager.set_active_adapter):
+        with pytest.raises(ValueError, match="already used"):
+            call(other)
+
+    manager.remove_adapter(1)
+    assert manager.add_adapter(other)
+
+
 def test_lora_manager_does_not_evict_pinned_adapter(monkeypatch):
     manager = DiffusionLoRAManager(
         pipeline=torch.nn.Module(),
@@ -2386,6 +2403,11 @@ def test_set_active_adapters_composes_and_caches(monkeypatch):
     manager.set_active_adapters([req1, req2], [0.5, 1.0])
     assert len(manager._composed_adapters) == 2
     assert activations[-1][0] != composed_id
+
+    # Same ids and scales, different path: must not reuse the cached stack.
+    other = LoRARequest(lora_name="other", lora_int_id=2, lora_path="/tmp/other")
+    with pytest.raises(ValueError, match="already used"):
+        manager.set_active_adapters([req1, other], [0.5, 1.0])
 
 
 def test_composition_validates_each_source_before_loading_the_next(monkeypatch):
