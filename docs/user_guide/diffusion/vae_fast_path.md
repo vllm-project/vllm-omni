@@ -1,7 +1,7 @@
 # Wan VAE Encoder and Decoder Fast Paths
 
 Video pipelines built on the Wan 2.1/2.2 causal VAE (Cosmos3, Wan2.2, LingBot,
-Helios, SANA-Video, LongCat-Video, DreamZero) spend a large share of their
+Helios, SANA-Video, LongCat-Video, DreamZero, Vidu-S3) spend a large share of their
 end-to-end time decoding latents to pixels. The decoder is a chunked 3D
 convolutional network whose reference implementation in diffusers moves every
 activation through memory several times per layer (normalization, activation,
@@ -48,7 +48,14 @@ stages:
 
 - Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
-  initialized. It rebinds the forwards of the loaded decoder modules; parameter
+  initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
+  its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU
+  offline Mini (disable with `model_config={"enable_vae_fast_path": False}` or
+  `--vae-fast-path off --vae-encode-fast-path off`), while multi-GPU Mini, Pro,
+  and realtime (stepwise) execution stay opt-in via
+  `model_config={"enable_vae_fast_path": True}` (once enabled, `vae_fast_path`
+  and `vae_encode_fast_path` still select the decoder/encoder levels).
+  Installation rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
 - Installation is skipped, with a logged reason, if a custom forward wrapper
   or forward hook would be replaced or bypassed by the fused paths. Wrappers
@@ -75,7 +82,11 @@ stages:
   reference spatial numerics and the original chunking.
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
-  `lossless` when bitwise reproducibility against diffusers matters.
+  `lossless` when bitwise reproducibility against diffusers matters. For
+  autoregressive pipelines such as `ViduS3Pipeline` that re-encode each
+  decoded window's trailing frame as the next window's reference, `channels_last`
+  rounding differences can compound across windows; keep the default `lossless`
+  level when exact parity or tight multi-window fidelity is required.
 - `channels_last` also skips internal decoder bitwise padding checks to reduce
   first-decode peak memory. Lossless decoding retains all of its checks.
 - For a supported causal convolution with one input frame and no history,
@@ -122,10 +133,10 @@ stages:
 
 `--vae-encode-fast-path` selects the encoder level independently of the decoder.
 The engine/deploy-config field is `vae_encode_fast_path`. The supported target
-is Cosmos3's residual Wan2.2 VAE: 2x2 patchification, 4x temporal compression,
-16x spatial compression, and four residual downsampling stages. The real
-Cosmos3 encoder uses 160/320/640 channels and produces 48 latent channels.
-Other Wan architectures retain their reference encoding path.
+is the residual Wan2.2 VAE used by Cosmos3 and Vidu-S3: 2x2 patchification, 4x
+temporal compression, 16x spatial compression, and four residual downsampling
+stages. The real encoder uses 160/320/640 channels and produces 48 latent
+channels. Other Wan architectures retain their reference encoding path.
 
 | Encoder level | Default | Behavior |
 | --- | --- | --- |

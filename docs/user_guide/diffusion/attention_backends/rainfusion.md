@@ -15,7 +15,8 @@ globally.
 
 | Key | Valid values | Meaning |
 | --- | --- | --- |
-| `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction; default `0.8`; `0` disables sparsity |
+| `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction for video; default `0.8` |
+| `image_sparsity` | finite, `[0, 1]` | Reference-image block sparsity for MiniMax-H3. Default `0` keeps image blocks dense. See [packet KV](../parallelism/mindiesd.md#minimax-h3-reference-images-and-packet-kv). |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
 | `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |

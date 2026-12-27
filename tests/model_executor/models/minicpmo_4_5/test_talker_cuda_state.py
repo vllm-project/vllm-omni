@@ -461,6 +461,8 @@ def test_model_binding_commit_and_batch_compaction():
     assert rebound is state
     assert rebound.storage_key() == storage_key
     assert rebound.history.data_ptr() == address
+    assert [delta.flatten().tolist() for delta in deltas_out] == [[3, VOCAB_SIZE - 1], [4, 5]]
+    assert [v.tolist() for v in valids_out] == [[True, False], [True, True]]
     assert [flag.item() for flag in output.multimodal_outputs["meta"]["finished"]] == [True, False]
     assert rebound.history[0, -2:].tolist() == [4, 5]
     assert rebound.history[1].tolist() == [-1] * HISTORY_WINDOW
@@ -480,6 +482,46 @@ def test_model_binding_commit_and_batch_compaction():
     assert not refreshed.emits[0, 0]
     assert refreshed.history[0, -2:].tolist() == [4, 5]
     assert [flag.item() for flag in output.multimodal_outputs["meta"]["finished"]] == [True, False]
+
+
+def test_commit_cuda_kstep_carries_live_metadata():
+    """The fused graph must publish the Live rows the processor flushes on."""
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = SimpleNamespace(
+        _request_audio_states={},
+        _request_codec_history={},
+        _request_generators={},
+        _codec_min_tokens=0,
+        _codec_max_tokens=10,
+        _codec_temperature=0,
+        _codec_repetition_penalty=1,
+        _codec_top_k=0,
+        _codec_top_p=1,
+        _codec_seed=7,
+        _codec_eos_id=VOCAB_SIZE - 1,
+        _codec_fused_prelude=True,
+        _codec_fused_tail=True,
+        _merge_request_codec_params=lambda *args, **kwargs: None,
+    )
+    hidden = torch.zeros(2, 4)
+    infos = [
+        {"request_id": "a", "minicpmo_live": {"turn_end": True}},
+        {"request_id": "b", "minicpmo_live": {"turn_end": False}},
+    ]
+    kwargs = {"model_intermediate_buffer": infos, "request_token_spans": [(0, 1), (1, 2)]}
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 2, **kwargs)
+    assert state is not None
+    state.sample(logits([3, 4]), 0, VOCAB_SIZE - 1)
+
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [flag.item() for flag in meta["minicpmo_live"]] == [True, True]
+    assert [flag.item() for flag in meta["live_turn_end"]] == [True, False]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -640,3 +682,29 @@ def test_model_binding_declines_unsupported_sampling_without_rng(params):
     assert result is None
     assert not hasattr(model, "_cuda_kstep_workspaces")
     assert torch.equal(generator.get_state(), before)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA")
+def test_cuda_advance_matches_eager_across_frames():
+    pytest.importorskip("triton")
+    eos = VOCAB_SIZE - 1
+    rows, frames = 6, 4
+    device = torch.device("cuda")
+    eager = TalkerCudaKStepState.allocate(rows, frames, device)
+    eager.history.copy_(torch.arange(rows * HISTORY_WINDOW, device=device).view_as(eager.history))
+    eager.steps.copy_(torch.arange(rows, device=device))
+    eager.last_tokens.copy_(eager.history[:, -1])
+    eager.max_tokens.fill_(32)
+    eager.max_tokens[1] = 2
+    eager.finished[-1] = True
+    eager.stop_mask[2, 13] = True
+    fused = TalkerCudaKStepState.allocate(rows, frames, device)
+    fused.restore(eager.snapshot())
+    assert fused.warmup_native_prelude(eos)
+    for frame in range(frames):
+        tokens = torch.tensor([4 + frame, 7, 12 + frame, eos if frame == 2 else 2, 0, 1], device=device)
+        expected = eager.advance(tokens, frame, eos)
+        actual = fused.advance(tokens, frame, eos)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for field in ("tokens", "finished", "history", "steps", "emits", "stops", "last_tokens"):
+        torch.testing.assert_close(getattr(fused, field), getattr(eager, field), rtol=0, atol=0)

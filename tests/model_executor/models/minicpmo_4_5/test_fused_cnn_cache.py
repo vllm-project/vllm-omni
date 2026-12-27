@@ -10,6 +10,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.ops.fused_cnn_cache import upd
 pytestmark = pytest.mark.core_model
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("shape", [(1, 3, 5, 7, 5), (8, 50, 512, 512, 2), (3, 200, 256, 512, 3)])

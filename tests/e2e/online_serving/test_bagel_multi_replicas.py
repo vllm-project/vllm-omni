@@ -15,6 +15,7 @@ import pytest
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -24,7 +25,9 @@ ROUTE_STRESS_REQUESTS = 6
 
 pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
 
-_SKIP_ISSUE_11584 = pytest.mark.skip(
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_11584 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
     reason="https://github.com/vllm-project/vllm-omni/issues/11584",
 )
 
@@ -34,6 +37,11 @@ test_params = [
         stage_config_path=MULTI_REPLICA_DEPLOY,
         server_args=["--disable-log-stats"],
         use_stage_cli=True,
+        # The thinker and three DiT replicas read the same 27.5 GiB checkpoint
+        # at once. From a cold NFS page cache the thinker's load alone took
+        # 517-542 s on MI300, leaving no room for compile inside the 600 s default.
+        stage_init_timeout=1800,
+        init_timeout=2400,
     )
 ]
 

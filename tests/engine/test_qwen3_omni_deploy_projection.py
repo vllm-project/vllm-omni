@@ -242,7 +242,8 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
     assert [stage.model_stage for stage in resolved_stages] == ["thinker", "talker", "code2wav"]
     assert code2wav.final_output_type == "audio"
     assert thinker.runtime_config.devices == "0"
-    assert talker.runtime_config.devices == code2wav.runtime_config.devices == "1"
+    assert talker.runtime_config.devices == "1"
+    assert code2wav.runtime_config.devices == ("0" if platform == "cuda" else "1")
     assert talker.connector_config.input_connectors == {"from_stage_0": "connector_of_shared_memory"}
     assert code2wav.connector_config.input_connectors == {"from_stage_1": "connector_of_shared_memory"}
 

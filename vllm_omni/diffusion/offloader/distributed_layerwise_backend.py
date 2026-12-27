@@ -240,6 +240,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         materialization_probe_tensor: torch.Tensor | None = None,
         chunk_size_bytes: int = 64 * 1024 * 1024,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
+        pack_rank_local_bf16: bool = False,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
         if type(dp_size) is not int or dp_size < 1:
@@ -258,6 +259,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.rank = rank
         self.pin_memory = pin_memory
         self.rank_local_mmap = rank_local_mmap
+        self.pack_rank_local_bf16 = pack_rank_local_bf16
+        self.packed_bf16: torch.Tensor | None = None
+        self.packed_bf16_scratch: torch.Tensor | None = None
         self.registered_mmap = False
         self.tensor_transforms = tensor_transforms or {}
         # Runtime tensors fused from several checkpoint slices during staging;
@@ -384,11 +388,24 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 self.rank,
                 self.pin_memory,
                 self.tensor_transforms,
+                unpinned_bf16=self.pack_rank_local_bf16,
             )
+            if self.pack_rank_local_bf16 and torch.bfloat16 in self.cpu_shards:
+                from .bf16_transfer import pack_bf16
+
+                master = self.cpu_shards[torch.bfloat16]
+                self.packed_bf16 = pack_bf16(master, pin_memory=self.pin_memory)
+                if self.packed_bf16 is None:
+                    if self.pin_memory:
+                        self.cpu_shards[torch.bfloat16] = master.pin_memory()
+                else:
+                    del self.cpu_shards[torch.bfloat16]
 
         # Allocate device buffers only if not using shared buffers from backend
         if self._owns_buffers:
             self._allocate_device_buffers()
+            if self.packed_bf16 is not None:
+                self.packed_bf16_scratch = torch.empty_like(self.packed_bf16, device=self.device)
 
         # Cache parameter re-pointing metadata to avoid per-layer dict lookups.
         self._cached_repoint = tuple(
@@ -411,7 +428,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         for dtype, metas in self.metadata.items():
             total_numel = sum(m["numel"] for m in metas)
-            if self.rank_local_mmap:
+            if self.rank_local_mmap or (dtype == torch.bfloat16 and self.packed_bf16 is not None):
                 self._ag_output_sizes[dtype] = total_numel
             elif self.manifest is not None:
                 dtype_manifest = next(dm for dm in self.manifest.dtypes if dm.dtype == dtype)
@@ -574,6 +591,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         rank: int,
         pin_memory: bool,
         tensor_transforms: dict[int, Any] | None = None,
+        *,
+        unpinned_bf16: bool = False,
     ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
         """Flatten params+buffers by dtype, split into DP shards, store local shard.
 
@@ -596,7 +615,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
             # Allocate ONLY the shard (1/dp_size), zero-padded to ceil.
             # Avoids materialising the full block on CPU.
-            shard = zeros_for_storage(shard_size, dtype, pin_memory=pin_memory)
+            pinnable = pin_memory and (dtype != torch.bfloat16 or not unpinned_bf16)
+            shard = zeros_for_storage(shard_size, dtype, pin_memory=pinnable)
 
             current_offset = 0
             for spec in specs:
@@ -776,6 +796,13 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         gw = gpu_weights[dtype]
                         async_copy = non_blocking and cpu_shard.is_pinned()
                         gw[: cpu_shard.numel()].copy_(cpu_shard, non_blocking=async_copy)
+                    if self.packed_bf16 is not None:
+                        from .bf16_transfer import unpack_bf16
+
+                        assert self.packed_bf16_scratch is not None
+                        buffer = self.packed_bf16_scratch[: self.packed_bf16.numel()]
+                        buffer.copy_(self.packed_bf16, non_blocking=non_blocking)
+                        unpack_bf16(buffer, gpu_weights[torch.bfloat16], self._ag_output_sizes[torch.bfloat16])
                     evt.record(self.copy_stream)
                 if self.rank_local_mmap:
                     # The CPU slot may be overwritten only after this H2D copy has
@@ -908,7 +935,12 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         if self.dp_size <= 1:
             for dtype, metas in self.metadata.items():
-                flat = self.cpu_shards[dtype]
+                if dtype == torch.bfloat16 and self.packed_bf16 is not None:
+                    from .bf16_transfer import restore_bf16
+
+                    flat = restore_bf16(self.packed_bf16, self._ag_output_sizes[dtype])
+                else:
+                    flat = self.cpu_shards[dtype]
                 for meta in metas:
                     value = torch.as_strided(
                         flat[meta["offset"] : meta["offset"] + meta["numel"]],
@@ -1014,6 +1046,7 @@ def apply_distributed_block_hook(
     materialization_probe_tensor: torch.Tensor | None = None,
     chunk_size_bytes: int = 64 * 1024 * 1024,
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
+    pack_rank_local_bf16: bool = False,
 ) -> DistributedLayerwiseOffloadHook:
     """Register a DistributedLayerwiseOffloadHook on *module*."""
     registry = HookRegistry.get_or_create(module)
@@ -1033,6 +1066,7 @@ def apply_distributed_block_hook(
         materialization_probe_tensor=materialization_probe_tensor,
         chunk_size_bytes=chunk_size_bytes,
         tensor_inventory=tensor_inventory,
+        pack_rank_local_bf16=pack_rank_local_bf16,
     )
     registry.register_hook(DistributedLayerwiseOffloadHook._HOOK_NAME, hook)
     return hook
@@ -1341,6 +1375,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False
+        self._pack_rank_local_bf16 = False
         self.host_weight_plan = host_weight_plan
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
@@ -1772,6 +1807,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             coord.ranks,
         )
 
+    @staticmethod
+    def _global_worker_rank() -> int:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank()
+        return 0
+
     def _component_transport(
         self,
         component: str,
@@ -1804,20 +1845,41 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             and any(name.startswith(f"{component.path}.") for name in plan.bindings)
         )
 
-    def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
+    def _component_mmap_eligible(self, component: ResolvedComponent, component_type: str) -> bool:
         """Whether a resolved component streams its checkpoint-mmap source rank-locally.
 
         This selects the transport only.  The plan's checkpoint transforms are
         required by every transport, because the loader skipped ordinary
         loading for every planned tensor.
 
-        This composes the loader-side rank-local preflight (TP=1, non-quantized,
-        HSDP-free, single-rank transfer) that ``_using_rank_local_mmap`` already
-        encodes with the resolver-side ``backing`` declaration. A component that
-        resolved to a non-mmapped backing is ineligible even when the loader
-        produced a plan.
+        Eligibility is resolved per component, not inherited from the DiT
+        transport. The loader-side rank-local preflight (TP=1, non-quantized,
+        HSDP-free, single-rank transfer) is encoded by ``self._using_mmap`` plus
+        the resolver-side ``backing`` declaration, while single-rank transfer
+        must hold for this component's own transport group. A rank-local
+        encoder therefore stays eligible even when the DiT streams via a
+        multi-rank AllGather, but only if the loader planned it: the loader's
+        ``dit_mmap_ready`` gate keeps that topology on the ordinary loader in
+        this release, so the mixed case is reachable only through a plan built
+        outside the loader (the direct backend test does that).
+
+        An encoder additionally requires the loader's checkpoint-mmap plan to
+        own its weights: the loader only plans the components its own
+        resolution selected, so a legacy DLO flag must leave the
+        ordinary-loaded encoder unstreamed instead of moving it to ``meta``
+        with no bindings to fill it from.
         """
-        return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
+        if not (
+            component.selected
+            and self._using_mmap
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and self._component_transport(component_type)[1] <= 1
+        ):
+            return False
+        if component_type is TEXT_ENCODER_COMPONENT:
+            plan = self.host_weight_plan
+            return plan is not None and f"{component.path}." in plan.planned_source_prefixes
+        return True
 
     def _reject_fused_bindings_on_collective_transport(
         self,
@@ -1870,6 +1932,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
 
         group, group_size, group_rank = self._component_transport(component)
+        global_rank = self._global_worker_rank()
+        rank_local_mmap = use_dit_mmap
         hooks: list[DistributedLayerwiseOffloadHook] = []
         self._all_hook_groups.append(hooks)
         self._blocks.append(block_list)
@@ -1878,10 +1942,24 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             for block in block_list
             for owned in (self._tensor_inventory.owned(block),)
         }
-        for block, next_block in zip(
-            chain((block_list[-1],), block_list[:-1]),
-            block_list,
-            strict=True,
+        started = time.monotonic()
+        progress_stride = max(1, len(block_list) // 10)
+        packed_buffer_bytes = 0
+        logger.info(
+            "DLO ring setup: component=%s global_rank=%d transport_rank=%d/%d blocks=%d",
+            component,
+            global_rank,
+            group_rank,
+            group_size,
+            len(block_list),
+        )
+        for done, (block, next_block) in enumerate(
+            zip(
+                chain((block_list[-1],), block_list[:-1]),
+                block_list,
+                strict=True,
+            ),
+            start=1,
         ):
             hooks.append(
                 apply_distributed_block_hook(
@@ -1895,14 +1973,57 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self.comm_stream,
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
-                    rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
+                    rank_local_mmap=rank_local_mmap,
                     tensor_transforms=self._mmap_transforms_by_tensor_id,
                     fused_sources=self._mmap_fused_by_tensor_id if use_dit_mmap else None,
                     materialization_probe_tensor=probes[id(block)],
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
+                    pack_rank_local_bf16=self._pack_rank_local_bf16 and component == DIT_COMPONENT,
                 )
             )
+            if not rank_local_mmap:
+                packed_buffer_bytes += sum(t.numel() * t.element_size() for t in hooks[-1].cpu_shards.values())
+            if done % progress_stride and done != len(block_list):
+                continue
+            elapsed = time.monotonic() - started
+            if not rank_local_mmap:
+                packed_buffer_mib = packed_buffer_bytes / (1 << 20)
+                logger.info(
+                    "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
+                    "blocks=%d/%d packed_buffer_mib=%.3f elapsed=%.2fs packed_buffer_mib_per_s=%.3f",
+                    component,
+                    global_rank,
+                    group_rank,
+                    group_size,
+                    done,
+                    len(block_list),
+                    packed_buffer_mib,
+                    elapsed,
+                    packed_buffer_mib / elapsed if elapsed > 0 else 0.0,
+                )
+            else:
+                logger.info(
+                    "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
+                    "blocks=%d/%d source=rank-local-mmap elapsed=%.1fs",
+                    component,
+                    global_rank,
+                    group_rank,
+                    group_size,
+                    done,
+                    len(block_list),
+                    elapsed,
+                )
+
+        logger.info(
+            "DLO ring hooks installed: component=%s global_rank=%d transport_rank=%d/%d blocks=%d elapsed=%.1fs",
+            component,
+            global_rank,
+            group_rank,
+            group_size,
+            len(block_list),
+            time.monotonic() - started,
+        )
 
         # hooks = [last -> first, block0 -> block1, ...]. Alternating slots
         # keep a prefetch from overwriting the current block for any ring size.
@@ -1932,7 +2053,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self._install_hook_group(
                     blocks,
                     TEXT_ENCODER_COMPONENT,
-                    use_dit_mmap=self._component_mmap_eligible(component),
+                    use_dit_mmap=self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT),
                 )
             )
         # Track the module before placement, which may fail, so outer rollback
@@ -1979,7 +2100,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+        self._install_hook_group(
+            stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+        )
 
     def _prepare_dit_non_block_modules(
         self,
@@ -2073,8 +2196,16 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         try:
             self._enable(pipeline)
         except BaseException:
+            restore_host_weights = not (
+                self._using_rank_local_mmap
+                or (self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap)
+                or any(hook.rank_local_mmap for group in self._all_hook_groups for hook in group)
+            )
             try:
-                self._disable(restore_allgather_weights=restore_allgather_weights)
+                self._disable(
+                    restore_allgather_weights=restore_allgather_weights,
+                    restore_host_weights=restore_host_weights,
+                )
             except BaseException:
                 logger.exception("DistributedLayerwiseOffloadBackend cleanup failed while handling an enable failure")
             raise
@@ -2097,6 +2228,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if self.host_weight_plan is not None and resolved.tensor_inventory.contains_independent(pipeline):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
         self._tensor_inventory = resolved.tensor_inventory
+        self._pack_rank_local_bf16 = resolved.pack_rank_local_bf16
+        if self._pack_rank_local_bf16:
+            from vllm.triton_utils import HAS_TRITON
+
+            if not current_omni_platform.is_cuda() or not HAS_TRITON or self.host_weight_plan is not None:
+                raise ValueError("Packed BF16 offload requires CUDA with Triton and ordinary-loader host weights")
         if not resolved.dits and self.config.offloads(DIT_COMPONENT):
             if self.host_weight_plan is not None:
                 raise RuntimeError(
@@ -2104,6 +2241,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.warning("No DiT/transformer modules found for selected DiT offload")
 
+        global_rank = self._global_worker_rank()
+        logger.info("DLO setup phase start: preparing weight sources global_rank=%d", global_rank)
+        source_started = time.monotonic()
         # Storage selection belongs to the loader.  DLO consumes the exact
         # prevalidated plan that caused the loader to skip materialization;
         # without a plan, all weights must already come from the ordinary
@@ -2137,7 +2277,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
                 planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
                 planned_encoders = tuple(
-                    component for component in resolved.encoders if self._component_mmap_eligible(component)
+                    component
+                    for component in resolved.encoders
+                    if self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT)
                 )
                 if planned_dits or planned_encoders:
                     self._load_weights_via_mmap(
@@ -2174,28 +2316,44 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.info("DLO is using host tensors materialized by the ordinary loader")
 
+        logger.info(
+            "DLO setup phase done: weight sources prepared in %.1fs global_rank=%d",
+            time.monotonic() - source_started,
+            global_rank,
+        )
+
         # Apply each selected encoder transfer while keeping explicit VAEs and
         # unselected components resident.
+        logger.info("DLO setup phase start: preparing pipeline components global_rank=%d", global_rank)
+        phase_started = time.monotonic()
         prepare_pipeline_components(
             resolved,
             device=self.device,
             staged_components=self._staged_components,
             enable_encoder_blocks=self._try_layerwise_offload_encoder,
         )
+        logger.info(
+            "DLO setup phase done: pipeline components prepared in %.1fs global_rank=%d",
+            time.monotonic() - phase_started,
+            global_rank,
+        )
 
-        if any(component.selected for component in resolved.dits):
+        selected_dits = any(component.selected for component in resolved.dits)
+        if selected_dits:
             logger.info(
                 "Applying distributed layer-wise offloading on %s",
                 [component.path for component in resolved.dits],
             )
+            logger.info("DLO setup phase start: configuring DiT block placement global_rank=%d", global_rank)
 
         # Apply hooks for each DiT module
+        dit_started = time.monotonic()
         resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
-                resident_eligibility.add(self._component_mmap_eligible(component))
+                resident_eligibility.add(self._component_mmap_eligible(component, DIT_COMPONENT))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -2209,7 +2367,18 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+            self._install_hook_group(
+                streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+            )
+        if selected_dits:
+            logger.info(
+                "DLO setup phase done: DiT block placement configured in %.1fs global_rank=%d",
+                time.monotonic() - dit_started,
+                global_rank,
+            )
+
+        logger.info("DLO setup phase start: finalizing offload resources global_rank=%d", global_rank)
+        finalization_started = time.monotonic()
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
@@ -2245,18 +2414,43 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
             if self._using_mmap and not self.enabled:
                 self._release_mmap_handles()
+            logger.info(
+                "DLO setup phase done: offload resources finalized in %.1fs "
+                "(global_rank=%d, enabled=%s, no streaming groups)",
+                time.monotonic() - finalization_started,
+                global_rank,
+                self.enabled,
+            )
             return
 
         # Unified allocation: 2 shared output buffers + 2 shared shard buffers
         # sized to the max block across ALL module groups (gen_layers +
         # language_model).  Groups execute sequentially, so 2 buffers suffice.
         unified_buffers = self._allocate_shared_buffers(all_hooks)
+        packed_hooks = [
+            (hook, payload.numel()) for hook in all_hooks if (payload := getattr(hook, "packed_bf16", None)) is not None
+        ]
+        if packed_hooks:
+            scratch_size = max(size for _, size in packed_hooks)
+            scratch = torch.empty(scratch_size, dtype=torch.uint8, device=self.device)
+            for hook, _ in packed_hooks:
+                hook.packed_bf16_scratch = scratch
+            original_bytes = sum(2 * hook._ag_output_sizes[torch.bfloat16] for hook, _ in packed_hooks)
+            logger.info(
+                "Packed rank-local BF16 weights for %d hooks from %.2f to %.2f GiB",
+                len(packed_hooks),
+                original_bytes / 1024**3,
+                sum(size for _, size in packed_hooks) / 1024**3,
+            )
         allgather_hooks = [hook for hook in all_hooks if hook.dp_size > 1]
         mmap_hooks = [hook for hook in all_hooks if hook.rank_local_mmap]
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
         unified_cpu_staging = None
         cpu_staging_events = None
-        if self._using_rank_local_mmap and not self._using_registered_mmap:
+        needs_staging = bool(mmap_hooks) or (
+            self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap
+        )
+        if needs_staging and not self._using_registered_mmap:
             unified_cpu_staging = self._allocate_shared_cpu_staging_buffers(
                 mmap_hooks,
                 self._resident_layer_group,
@@ -2302,12 +2496,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             f"{component}: {self.config.transfer_for(component).value}"
             for component in sorted(self.config.components or {DIT_COMPONENT})
         )
-        logger.info(
-            f"Distributed layer-wise offloading enabled on {total_blocks} blocks "
-            f"across {len(self._all_hook_groups)} group(s), "
-            f"transfers={{{transfer_summary}}}, "
-            f"unified shared_buffers=2"
-        )
 
         self.enabled = True
 
@@ -2318,6 +2506,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._release_mmap_handles()
 
         self._cleanup_after_loading()
+        logger.info(
+            "Distributed layer-wise offloading enabled on %d blocks across %d group(s), "
+            "transfers={%s}, unified shared_buffers=2, finalization=%.1fs, global_rank=%d",
+            total_blocks,
+            len(self._all_hook_groups),
+            transfer_summary,
+            time.monotonic() - finalization_started,
+            global_rank,
+        )
 
     def _release_mmap_handles(self) -> None:
         """Release source handles and the transport-owned HWR lease."""
@@ -2356,6 +2553,18 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         restore_allgather_weights: bool,
         restore_host_weights: bool = True,
     ) -> None:
+        """Tear down hooks, staging state, and plan resources.
+
+        ``restore_allgather_weights`` and ``restore_host_weights`` select
+        whether collectivized and rank-local blocks are restored to their host
+        masters. Cleanup drops the host-weight plan and its fused sources, so
+        a skipped restoration is unrecoverable and poisons the backend; a
+        poisoned backend forces both flags off so a cleanup retry cannot
+        re-materialize mmap blocks in host memory.
+        """
+        if self._poisoned_reason is not None:
+            restore_allgather_weights = False
+            restore_host_weights = False
         has_open_lease = self._host_weight_lease is not None and not self._host_weight_lease.closed
         has_registration = self._host_registration is not None
         has_carrier = (
@@ -2399,7 +2608,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         allgather_hooks = [hook for hook in unique_hooks if hook.dp_size > 1]
         rank_local_hooks = [hook for hook in unique_hooks if hook.dp_size <= 1]
         skipped_allgather = bool(allgather_hooks) and not restore_allgather_weights
-        if skipped_allgather:
+        orphaned_allgather_sources = (
+            not restore_allgather_weights and self._using_mmap and not self._using_rank_local_mmap
+        )
+        if self._poisoned_reason is None and (skipped_allgather or orphaned_allgather_sources):
             # Startup rollback cannot safely enter a collective that a failed
             # peer may never reach, and shutdown has no later user. Those blocks
             # cannot be reconstructed, so make accidental reuse explicit
@@ -2408,7 +2620,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 "Distributed layerwise offload skipped AllGather weight restoration; "
                 "recreate the backend and reload the pipeline before retrying"
             )
-        elif not restore_host_weights and (rank_local_hooks or self._resident_layer_group is not None):
+        elif (
+            self._poisoned_reason is None
+            and not restore_host_weights
+            and (rank_local_hooks or self._resident_layer_group is not None or self._using_rank_local_mmap)
+        ):
             # Shutdown has no later user either. Restoring a rank-local mmap
             # block re-materializes its runtime weights, fused ones included,
             # in host memory. Leave the placeholders and poison the backend.
@@ -2494,6 +2710,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # disable can rebuild from restored CPU tensors; a poisoned backend is
         # guarded above and must be recreated.
         self.host_weight_plan = None
+        self._pack_rank_local_bf16 = False
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False
