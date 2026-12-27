@@ -189,11 +189,16 @@ def test_bsa_load_probes_api_signatures_and_families(monkeypatch):
         bsa_attn._load_bsa_api.cache_clear()
 
     modules = _fake_deepklox_modules(has_fp8=False, has_bf16=False)
+    setattr(
+        modules[0],
+        "_C",
+        SimpleNamespace(bsa64_attn=_fake_bsa_method, bsa_bf16_attn=_fake_bsa_method),
+    )
     monkeypatch.setitem(sys.modules, "deepklox", modules[0])
     monkeypatch.setitem(sys.modules, "deepklox.bsa_interface", modules[1])
     bsa_attn._load_bsa_api.cache_clear()
     try:
-        with pytest.raises(ImportError, match="DeepKLOX built for Xe3P"):
+        with pytest.raises(ImportError, match="_HAS_BSA64/_HAS_BSA_BF16 capability flags"):
             bsa_attn._load_bsa_api()
     finally:
         bsa_attn._load_bsa_api.cache_clear()

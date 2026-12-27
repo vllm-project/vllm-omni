@@ -32,8 +32,9 @@ from vllm_omni.platforms.xpu import utils as xpu_utils
 
 _MISSING_BSA = (
     "The BSA XPU adapter requires DeepKLOX built for Xe3P with BSA support "
-    "(DEEPKLOX_BSA=1), exposing BSA.block_sparse_attention_forward and "
-    "BSA.block_sparse_attention_fp8_forward."
+    "(DEEPKLOX_BSA=1), exposing BSA.block_sparse_attention_forward, "
+    "BSA.block_sparse_attention_fp8_forward, and the "
+    "deepklox.bsa_interface._HAS_BSA64/_HAS_BSA_BF16 capability flags."
 )
 _SUPPORTED_HEAD_SIZES = (128,)
 _SUPPORTED_BLOCK_SIZES = {
@@ -71,13 +72,6 @@ def _load_bsa_api():
         for family, attr in (("fp8", "_HAS_BSA64"), ("bf16", "_HAS_BSA_BF16"))
         if getattr(bsa_interface, attr, False)
     )
-    if not families:
-        native = getattr(deepklox, "_C", None)
-        families = frozenset(
-            family
-            for family, attr in (("fp8", "bsa64_attn"), ("bf16", "bsa_bf16_attn"))
-            if callable(getattr(native, attr, None))
-        )
     if not families:
         raise ImportError(_MISSING_BSA)
     try:
