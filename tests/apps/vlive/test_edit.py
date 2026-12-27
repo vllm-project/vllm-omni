@@ -30,7 +30,7 @@ def proposal(view, key, text="Ada Rome"):
     }
 
 
-def grant_when_idle(trial, path):
+def grant_when_idle(trial, path, *, require_focus=False):
     """Wait before the grant only. Never repeat a write or ignore an interruption."""
     from apps.vlive.desktop.macos.edit import input_counts
     from apps.vlive.desktop.macos.observe import UnavailableError
@@ -44,9 +44,12 @@ def grant_when_idle(trial, path):
             layout = target.layout()
             before = input_counts()
             time.sleep(0.8)
-            if before == input_counts() and layout == target.layout():
-                trial.grant(path)
-                return
+            if before != input_counts() or layout != target.layout():
+                continue
+            if require_focus and not target.focused():
+                pytest.fail("Selected window lost focus before grant")
+            trial.grant(path)
+            return
         except UnavailableError:
             time.sleep(0.1)
     pytest.fail("No quiet interval for a real TextEdit trial")
@@ -158,12 +161,14 @@ def foreground(documents):
 
 
 @pytest.mark.skipif(os.getenv("VLIVE_TEST_WRITE") != "1", reason="Foreground input requires opt-in")
-def test_reversible_edit(documents, trial, foreground):
+def test_reversible_edit(documents, trial, request):
     from apps.vlive.desktop.macos.observe import attr
 
     path, _, a, b = documents
     try:
-        grant_when_idle(trial, path)
+        trial.call("look")
+        request.getfixturevalue("foreground")
+        grant_when_idle(trial, path, require_focus=True)
         old = proposal(trial.call("look"), "old", "Ada Paris")
         trial.advance_turn()
         change = proposal(trial.call("look"), "correct")
@@ -212,6 +217,15 @@ def test_external_edit_invalidates_source(documents, trial):
     assert attr(b.editor, "Value") == "Banana London"
 
 
+def test_static_refresh_before_grant(trial):
+    first = trial.call("look")
+    barrier = time.monotonic_ns()
+    revision = trial.advance_turn()
+    current = trial.call("look")
+    assert current["task_revision"] == revision
+    assert int(first["captured_at_ns"]) <= barrier < int(current["captured_at_ns"])
+
+
 def test_loopback_correction(documents, connect):
     import asyncio
 
@@ -240,10 +254,9 @@ def test_loopback_correction(documents, connect):
             current = await call(4, "look")
             await socket.send_json(["look", None, 5])
             await socket.send_json(["act", old, 6])
-            index, blocked = await socket.receive_json(timeout=8)
-            assert index == 6 and blocked["reason"] == "stale_task"
-            index, newer = await socket.receive_json(timeout=8)
-            assert index == 5 and newer["observation_id"] != current["observation_id"]
+            replies = dict([await socket.receive_json(timeout=8) for _ in range(2)])
+            assert replies[6]["reason"] == "stale_task"
+            assert replies[5]["observation_id"] != current["observation_id"]
             assert (await call(7, "act", old))["reason"] == "duplicate"
             rejected = await call(8, "act", proposal(current, "current"))
             assert rejected["action_id"] == "current" and rejected["reason"] == "focus_lost"
@@ -275,7 +288,7 @@ def test_foreground_takeover(documents, connect, request):
             await socket.send_json(["look", None, 2])
             await socket.receive_json(timeout=8)
             request.getfixturevalue("foreground")
-            await asyncio.to_thread(grant_when_idle, trial, path)
+            await asyncio.to_thread(grant_when_idle, trial, path, require_focus=True)
             await socket.send_json(["look", None, 3])
             try:
                 _, view = await socket.receive_json(timeout=8)

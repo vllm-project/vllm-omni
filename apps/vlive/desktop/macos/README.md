@@ -54,11 +54,9 @@ or later). A cached image never acquires a new timestamp.
 
 To run the browser test install Playwright for
 Node and Chromium, export `VLIVE_WEB_ROOT`, and repeat the pytest command.
-The test drives the real JobScreen directly without a model or microphone.
-It requires a desktop source and checks that interruption advances the task
-revision. Leave VLIVE_TEST_MEDIA unset for this Web checkout. Set it to 1
-only for the experimental desktop Web branch (868695781) to exercise recorded
-PCM interruption and video frame boundaries instead.
+The test drives JobScreen against the selected TextEdit document. It checks
+the task revision after interruption, reads the actual WebSocket request
+after a refresh and verifies that the document remains unchanged.
 
 ## Local edit trials
 

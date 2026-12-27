@@ -168,11 +168,12 @@ class EditTrial:
     def _look(self):
         with self._lock:
             turn = self._revision
+            barrier = self._barrier_ns
             granted = self._baseline is not None
         target = self.observer.target
         before = attr(target.editor, "Value") if granted else None
         try:
-            sample = self.observer.look(after_ns=time.monotonic_ns() if granted else 0)
+            sample = self.observer.look(after_ns=time.monotonic_ns() if granted else barrier)
         except ValueError:
             with self._lock:
                 self._stop_input("capture_failed")
