@@ -275,6 +275,20 @@ async def test_session_token_budget_reset(reset, with_tools, default, overhead):
         assert runtime["duplex_stage_max_tokens"]["0"] == expected + overhead
 
 
+@pytest.mark.asyncio
+async def test_proactive_speech_is_per_session():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    config = DuplexSessionConfig(modalities=("text",), extra_body={"allow_proactive_speech": True})
+    proactive = await plugin.prepare_runtime_config(config)
+    ordinary = await plugin.prepare_runtime_config(DuplexSessionConfig(modalities=("text",)))
+    assert proactive[OPTIONS_KEY]["allow_proactive_speech"] is True
+    assert ordinary[OPTIONS_KEY]["allow_proactive_speech"] is False
+    config.apply_realtime_update({"extra_body": {"allow_proactive_speech": False}})
+    updated = plugin.runtime_config_for_update(config, proactive)
+    assert updated[OPTIONS_KEY]["allow_proactive_speech"] is False
+    assert proactive[OPTIONS_KEY]["allow_proactive_speech"] is True
+
+
 def test_session_update_preserves_other_parameters():
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
     original = DuplexOptions(sampling_dtype="float32", ls_decision_mode="binary_sample", slot_protocol=False, top_k=5)

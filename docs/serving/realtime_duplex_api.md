@@ -586,6 +586,13 @@ is disabled for the hybrid attention and recurrent state. Omit
 in `extra_body`, set it at session creation. It controls the boundary tokens
 between consecutive units and must stay constant for the session.
 
+By default, a session without tools keeps listening when the audio is
+classified as silent and no reply is pending or in progress. Camera frames
+sent with silent audio do not start a new reply. For proactive narration,
+set `extra_body={"allow_proactive_speech": true}` to let the model decide
+whether to speak during silence. Standalone video observations, explicit
+response requests and tool sessions keep their native decisions.
+
 By default, a free decision starts speech when the probability of Speak
 among Listen and Speak exceeds 0.3. An unfinished turn continues speaking
 until turn EOS. Set `ls_speak_threshold`, `force_listen_count` or

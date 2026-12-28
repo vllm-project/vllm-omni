@@ -42,6 +42,7 @@ def model():
             options=DuplexOptions(slot_protocol=tools),
             tools_enabled=tools,
             current_turn_ended=True,
+            pending_speech_context=False,
             generated_tokens=[],
             pending_terminator_token=6,
         )
@@ -102,7 +103,53 @@ def test_missing_marker(missing):
         SlotDecoder.from_tokenizer(tokenizer)
 
 
-def test_silent_turn(model):
+def test_idle_camera_waits_for_speech(model):
+    state = model._minicpmo45_duplex_state_for_row(0)
+    row = DuplexSamplingRow(0, "r", "plain", 1, {"is_speech": False, "video_frames": ["frame"]}, None)
+    scores = torch.zeros(1, 12)
+    scores[0, SAMPLER.speak] = 100
+    meta = SimpleNamespace(output_token_ids=[[]], generators={})
+    model.prepare_duplex_sampling(scores, meta, (row,))
+    output = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0])
+    assert output.sampled_token_ids.item() == SAMPLER.listen
+    assert state.pending_terminator_token == SAMPLER.listen
+    assert state.current_turn_ended
+
+
+@pytest.mark.parametrize(
+    "payload,ended,pending,expected",
+    [
+        ({"is_speech": True}, True, False, SAMPLER.speak),
+        ({"is_speech": False}, True, True, SAMPLER.speak),
+        ({"is_speech": False}, False, False, SAMPLER.speak),
+        ({"is_speech": False, "open_assistant_turn": True}, True, False, SAMPLER.speak),
+        ({"is_speech": False, "force_listen": True}, False, True, SAMPLER.listen),
+        ({}, True, False, SAMPLER.speak),
+    ],
+)
+def test_silence_gate_respects_turn_state(model, payload, ended, pending, expected):
+    state = model._minicpmo45_duplex_state_for_row(0)
+    state.current_turn_ended = ended
+    state.pending_speech_context = pending
+    row = DuplexSamplingRow(0, "r", "plain", 1, payload, None)
+    scores = torch.zeros(1, 12)
+    meta = SimpleNamespace(output_token_ids=[[]], generators={})
+    model.prepare_duplex_sampling(scores, meta, (row,))
+    assert model._sample_unit(scores[0], meta, 0) == expected
+
+
+def test_mixed_silent_rows_keep_tool_decision(model):
+    rows = [DuplexSamplingRow(i, name, name, 1, {"is_speech": False}, None) for i, name in enumerate(("plain", "tool"))]
+    scores = torch.zeros(2, 12)
+    meta = SimpleNamespace(output_token_ids=[[], []], generators={})
+    model.prepare_duplex_sampling(scores, meta, rows)
+    output = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0, 1])
+    assert output.sampled_token_ids.tolist() == [[SAMPLER.listen], [SAMPLER.speak]]
+
+
+def test_proactive_silent_turn(model):
+    state = model._minicpmo45_duplex_state_for_row(0)
+    state.options = DuplexOptions(slot_protocol=False, allow_proactive_speech=True)
     row = DuplexSamplingRow(0, "r", "plain", 1, {"is_speech": False}, None)
     scores = torch.zeros(1, 12)
     meta = SimpleNamespace(output_token_ids=[[]], generators={})

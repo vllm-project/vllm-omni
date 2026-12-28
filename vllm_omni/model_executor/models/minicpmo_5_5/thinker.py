@@ -251,7 +251,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return ids, embeds, updates
 
     def prepare_duplex_sampling(self, logits, sampling_metadata, rows):
-        """Bind sessions without the 4.5 VAD gate. The 5.5 decision is made in _sample_unit."""
+        """Bind sessions for the unit-boundary Listen/Speak decision in _sample_unit_token."""
         self._minicpmo45_active_duplex_rows = [row.row_idx for row in rows]
         self._minicpmo45_duplex_row_sessions = {
             row.row_idx: row.session_id for row in rows if row.session_id is not None
@@ -336,6 +336,16 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 return sampler.listen
             if not state.current_turn_ended:
                 return sampler.speak
+            # Camera frames with silent audio must not reopen an idle turn.
+            # Stage 0 marks speech and standalone vision as pending until answered.
+            if (
+                payload.get("is_speech") is False
+                and not state.tools_enabled
+                and not options.allow_proactive_speech
+                and not state.pending_speech_context
+                and not payload.get("open_assistant_turn")
+            ):
+                return sampler.listen
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)

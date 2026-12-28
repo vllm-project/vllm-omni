@@ -2887,6 +2887,13 @@ tools, the next append closes the previous spoken slot. Forced listening
 counts from the start of the current epoch across natural turn boundaries.
 A forced interruption starts a fresh epoch and restarts the count.
 
+At the start of each unit, the Thinker honors forced listening first and
+continues an unfinished answer next. In a session without tools, an idle
+turn stays in Listen on a non-speech unit unless a reply is pending, the
+client requests a response, or `allow_proactive_speech` is enabled. Stage 0
+marks user speech and standalone video as pending input, so a quiet unit
+can still start the answer. The gate does not run during token decoding.
+
 MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
 `slot_protocol`. The Thinker closes the spoken slot within the unit and
 continues decoding a non-spoken slot. Only spoken tokens condition the
