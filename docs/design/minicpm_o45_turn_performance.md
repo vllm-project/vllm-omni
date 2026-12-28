@@ -355,8 +355,9 @@ reports DELTA outputs, and the orchestrator forwards each one to a bridge that
 sets `accepts_partial_source_outputs`. Non-streaming and streaming-input
 requests keep the whole-reply handoff. Audio differs from the default profile,
 since each block is conditioned on part of the reply, as in the reference
-streaming path. The Talker entry of `return_stage_metrics` covers only the last
-block of a chunked reply.
+streaming path. The Talker entry of `return_stage_metrics` counts the codes of
+every block, each block's stop code included. Its `vllm_*` phase split covers
+only the last block.
 
 ## Thinker speculative decoding
 
