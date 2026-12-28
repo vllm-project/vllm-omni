@@ -22,6 +22,8 @@ import torch.nn as nn
 from diffusers import AutoencoderOobleck
 from safetensors import safe_open
 
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
 _CHECKPOINT_PREFIX = "pretransform.model.decoder."
 _BLOCK_COMPONENTS = {
     0: "snake1",
@@ -166,14 +168,21 @@ class Magi2AudioDecoder(nn.Module):
         weights_path = model_path / "model.safetensors"
         if not weights_path.is_file():
             raise FileNotFoundError(f"Stable Audio weights do not exist: {weights_path}")
-        selected: dict[str, torch.Tensor] = {}
-        with safe_open(weights_path, framework="pt", device=str(device)) as checkpoint:
-            for key in checkpoint.keys():
-                if key.startswith(_CHECKPOINT_PREFIX):
-                    selected[key] = checkpoint.get_tensor(key)
-        converted = convert_stable_audio_decoder_state_dict(selected)
-        converted = {key: value.to(dtype=dtype) for key, value in converted.items()}
-        self.decoder.load_state_dict(converted, strict=True)
+        self._input_dtype = None
+        if using_unified_weights():
+            from .unified_build import declare_audio_decoder
+
+            self._input_dtype = dtype
+            declare_audio_decoder(self.decoder, weights_path)
+        else:
+            selected: dict[str, torch.Tensor] = {}
+            with safe_open(weights_path, framework="pt", device=str(device)) as checkpoint:
+                for key in checkpoint.keys():
+                    if key.startswith(_CHECKPOINT_PREFIX):
+                        selected[key] = checkpoint.get_tensor(key)
+            converted = convert_stable_audio_decoder_state_dict(selected)
+            converted = {key: value.to(dtype=dtype) for key, value in converted.items()}
+            self.decoder.load_state_dict(converted, strict=True)
         self.eval().requires_grad_(False)
 
     @property
@@ -182,6 +191,8 @@ class Magi2AudioDecoder(nn.Module):
 
     @torch.inference_mode()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        if self._input_dtype is not None:
+            return self.decoder(latents.to(dtype=self._input_dtype))
         parameter = next(self.decoder.parameters())
         return self.decoder(latents.to(device=parameter.device, dtype=parameter.dtype))
 

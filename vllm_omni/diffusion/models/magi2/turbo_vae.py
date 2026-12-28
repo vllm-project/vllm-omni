@@ -26,6 +26,7 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     GridSpec,
     TileTask,
 )
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 
 _WAN22_LATENT_MEAN = (
     -0.2289,
@@ -456,14 +457,19 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"TurboVAED checkpoint does not exist: {checkpoint_path}")
-        checkpoint = torch.load(
-            checkpoint_path,
-            map_location="cpu",
-            weights_only=True,
-            mmap=True,
-        )
-        state = extract_turbo_decoder_state_dict(checkpoint)
-        self.load_state_dict(state, strict=True)
+        if using_unified_weights():
+            from .unified_build import declare_turbo_decoder
+
+            declare_turbo_decoder(self, checkpoint_path)
+        else:
+            checkpoint = torch.load(
+                checkpoint_path,
+                map_location="cpu",
+                weights_only=True,
+                mmap=True,
+            )
+            state = extract_turbo_decoder_state_dict(checkpoint)
+            self.load_state_dict(state, strict=True)
         self.eval().requires_grad_(False)
         self.use_tiling = False
         self.use_slicing = False

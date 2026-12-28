@@ -105,6 +105,15 @@ def _shard_linear(src: nn.Linear, style: str, group: GroupCoordinator) -> nn.Lin
         cls, in_features, out_features = RowShardedLinear, src.in_features // tp_size, src.out_features
         part = slice(tp_rank * in_features, (tp_rank + 1) * in_features)
         weight, bias = src.weight[:, part], src.bias
+    if src.weight.is_meta:
+        dst = cls(in_features, out_features, bias=src.bias is not None, device="meta", dtype=src.weight.dtype)
+        dst.weight.checkpoint_slice = (slice(None), part) if style == _ROWWISE else part
+        if dst.bias is not None and style != _ROWWISE:
+            dst.bias.checkpoint_slice = part
+        dst.requires_grad_(src.weight.requires_grad)
+        if isinstance(dst, (RowShardedLinear, GatherShardedLinear)):
+            dst.tp_group = group
+        return dst
     dst = skip_init(
         cls,
         in_features,
@@ -127,6 +136,12 @@ def _replicate_kv_linear(src: nn.Linear, head_dim: int, num_kv_heads: int, group
     """Keep the single KV head this rank's query heads attend to (``tp_size > num_kv_heads``)."""
     kv_index = group.rank_in_group * num_kv_heads // group.world_size
     part = slice(kv_index * head_dim, (kv_index + 1) * head_dim)
+    if src.weight.is_meta:
+        dst = nn.Linear(src.in_features, head_dim, bias=src.bias is not None, device="meta", dtype=src.weight.dtype)
+        dst.weight.checkpoint_slice = part
+        if dst.bias is not None:
+            dst.bias.checkpoint_slice = part
+        return dst.requires_grad_(src.weight.requires_grad)
     dst = skip_init(
         nn.Linear,
         src.in_features,
