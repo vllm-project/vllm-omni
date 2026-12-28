@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
     from vllm_omni.diffusion.data import DiffusionParallelConfig
 
+    from .layers.musa.offline_int4 import Magi2Int4Checkpoint
+
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -1265,10 +1267,18 @@ class Magi2HyperConnection(nn.Module):
             from .layers.cuda.mhc_kernels import mhc_mean_square, mhc_pre_mix, mhc_sinkhorn
 
             # The norm is one scale per row: apply it to the logits, not to the streams.
-            projection_input = torch.empty_like(s.flatten(1), dtype=torch.float32)
-            mean = mhc_mean_square(s, cast_out=projection_input)
-            logits = self.proj(projection_input, ctx.sizes)
-            del projection_input
+            projected = None
+            if s.device.type == "musa":
+                from .layers.musa.mhc import mhc_project
+
+                projected = mhc_project(s, self.proj)
+            if projected is None:
+                projection_input = torch.empty_like(s.flatten(1), dtype=torch.float32)
+                mean = mhc_mean_square(s, cast_out=projection_input)
+                logits = self.proj(projection_input, ctx.sizes)
+                del projection_input
+            else:
+                mean, logits = projected
             h = logits * torch.rsqrt(mean + 1e-6)[:, None] + self.bias
         else:
             streams = s.flatten(1)
@@ -1509,6 +1519,8 @@ class Magi2TransformerBlock(nn.Module):
 class Magi2Transformer(nn.Module):
     """Native MAGI-2 DiT with the released checkpoint hierarchy."""
 
+    int4_checkpoint: Magi2Int4Checkpoint | None = None
+
     def __init__(
         self, config: Magi2Config | None = None, *, parallel_config: DiffusionParallelConfig | None = None
     ) -> None:
@@ -1669,11 +1681,14 @@ class Magi2Transformer(nn.Module):
 
         from safetensors import safe_open
 
-        index_path = os.path.join(checkpoint_dir, CHECKPOINT_INDEX_FILE)
-        if not os.path.isfile(index_path):
-            raise FileNotFoundError(f"no {CHECKPOINT_INDEX_FILE} under {checkpoint_dir}")
-        with open(index_path) as handle:
-            weight_map = json.load(handle)["weight_map"]
+        if self.int4_checkpoint is not None:
+            weight_map = self.int4_checkpoint.weight_map
+        else:
+            index_path = os.path.join(checkpoint_dir, CHECKPOINT_INDEX_FILE)
+            if not os.path.isfile(index_path):
+                raise FileNotFoundError(f"no {CHECKPOINT_INDEX_FILE} under {checkpoint_dir}")
+            with open(index_path) as handle:
+                weight_map = json.load(handle)["weight_map"]
 
         targets = self.state_dict(keep_vars=True)
         skipped = set(skip)
@@ -1690,6 +1705,11 @@ class Magi2Transformer(nn.Module):
                     target = targets[name]
                     moe, local = self._moe_owner(name)  # type: ignore[misc]
                     first, last = moe.checkpoint_rows(local)
+                    if self.int4_checkpoint is not None and name in self.int4_checkpoint.packed_names:
+                        self.int4_checkpoint.load_expert(
+                            handle, name, target, first, last, moe.num_heads * moe.num_experts
+                        )
+                        continue
                     source = handle.get_slice(name)
                     moe.check_global_rows(source.get_shape())
                     rows = moe.fit_rows(source[first:last], target.shape[0])
@@ -1711,6 +1731,8 @@ class Magi2Transformer(nn.Module):
 
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
+        if self.int4_checkpoint is not None:
+            weights = self.int4_checkpoint.dense_weights(weights, targets)
         for raw_name, tensor in weights:
             name = raw_name.removeprefix("transformer.")
             if name not in targets:

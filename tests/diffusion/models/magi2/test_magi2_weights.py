@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,8 +10,10 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from safetensors.torch import save_file
 
 import vllm_omni.diffusion.models.magi2.modeling as modeling
+import vllm_omni.diffusion.models.magi2.weight_loading as weight_loading
 from tests.diffusion.models.magi2.test_magi2_model import (
     _checkpoint_dir,
     _inputs,
@@ -17,6 +21,7 @@ from tests.diffusion.models.magi2.test_magi2_model import (
     _oracle,
     _tiny_config,
 )
+from vllm_omni.diffusion.component_staging import BackingKind, OffloadPlan
 from vllm_omni.diffusion.data import DiffusionParallelConfig, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
@@ -64,6 +69,102 @@ def test_online_expert_banks_are_rank_local_and_scale_by_output_row(tmp_path):
         torch.testing.assert_close(scale, expected.abs().amax(-1) / 448)
         torch.testing.assert_close(value.float() * scale[..., None], expected, rtol=0.065, atol=1e-5)
     assert torch.isfinite(model(*_inputs())).all()
+
+
+@pytest.mark.parametrize("world_size, rank", [(2, 1), (3, 2), (6, 5)])
+def test_musa_int4_loads_dense_and_rank_local_experts(tmp_path, monkeypatch, world_size, rank):
+    from compressed_tensors.compressors import pack_to_int32
+    from compressed_tensors.quantization import DEFAULT_QUANTIZATION_METHOD
+
+    config = _tiny_config()
+    config = replace(config, moe=replace(config.moe, expert_intermediate_size=256, split_merge_intermediate_size=512))
+    state = modeling.Magi2Transformer(config).state_dict()
+    dense = "block.layers.0.attention.linear_proj.weight"
+    router = "block.layers.1.mlp.moe_mlp.router.weight"
+    expert = "block.layers.1.mlp.moe_mlp.W_down"
+    tensors = {name: value for name, value in state.items() if _is_expert_bank(name) and name != expert}
+    router_rows = state[router].shape[0]
+    router_scale = torch.linspace(1, 2, router_rows, dtype=torch.bfloat16).unsqueeze(-1)
+    targets = [name.removesuffix(".weight") for name in (dense, router, expert)]
+    base = tmp_path / "base"
+    base.mkdir()
+    weight_spec = {"num_bits": 4, "type": "int", "strategy": "group", "group_size": 128, "symmetric": True}
+    spec = {
+        "quant_method": DEFAULT_QUANTIZATION_METHOD,
+        "format": "pack-quantized",
+        "config_groups": {"group_0": {"targets": targets, "weights": weight_spec}},
+    }
+    (base / "config.json").write_text(json.dumps({"quantization_config": spec}))
+    for name, module in zip((dense, router, expert), targets):
+        shape = state[name].shape
+        codes = torch.tensor([-8, 7], dtype=torch.int8).repeat(shape[-1] // 2).expand(shape).clone()
+        scale = torch.ones(*shape[:-1], shape[-1] // 128, dtype=torch.bfloat16)
+        if name == router:
+            scale = router_scale
+        elif name == expert:
+            codes[..., 128:] = torch.tensor([-1, -8], dtype=torch.int8).repeat(64)
+            scale[12:, ..., 1] = 2
+        tensors[f"{module}.weight_packed"] = pack_to_int32(codes, 4)
+        tensors[f"{module}.weight_scale"] = scale
+        tensors[f"{module}.weight_shape"] = torch.tensor(shape)
+    save_file(tensors, base / "model.safetensors")
+    index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
+    (base / modeling.CHECKPOINT_INDEX_FILE).write_text(json.dumps(index))
+
+    monkeypatch.setattr(modeling, "get_magi2_ulysses_group", lambda: Magi2ParallelGroup(None, world_size, rank))
+    monkeypatch.setattr(
+        weight_loading, "current_omni_platform", SimpleNamespace(is_musa=lambda: True, is_npu=lambda: False)
+    )
+    parallel = DiffusionParallelConfig(data_parallel_size=1, ulysses_degree=world_size, ulysses_mode="advanced_uaa")
+    od_config = _config(
+        model=str(tmp_path),
+        parallel_config=parallel,
+        dtype=torch.bfloat16,
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+    )
+    model = build_base_transformer(config, od_config)
+    checkpoint = model.int4_checkpoint
+    assert checkpoint is not None
+    plan = checkpoint.offload_plan(OffloadPlan())
+    assert plan.component_backing["transformer"] is BackingKind.PINNED
+    pipeline = _pipeline(model)
+    pipeline.checkpoint_root = str(tmp_path)
+    pipeline._flashinfer_packed = False
+    pipeline._moe_precision = None
+    pipeline._offload_plan = plan
+    pipeline._parallel_group = Magi2ParallelGroup(None, world_size, rank)
+    ordinary = {key: value for key, value in state.items() if key not in (dense, router) and not _is_expert_bank(key)}
+    assert set(checkpoint.dense_keys) == {
+        f"{module}.{part}" for module in targets[:2] for part in ("weight_packed", "weight_scale", "weight_shape")
+    }
+    ordinary.update((key, tensors[key]) for key in reversed(checkpoint.dense_keys))
+    loaded = pipeline.load_weights((f"transformer.{name}", value) for name, value in ordinary.items())
+    assert loaded == {f"transformer.{name}" for name in state}
+    weights = model.state_dict()
+    expected = torch.tensor([-8, 7] * 64, dtype=torch.bfloat16)
+    assert torch.equal(weights[dense], expected.expand_as(weights[dense]))
+    assert weights[router].dtype == torch.float32
+    assert weights[router].shape == (24 if world_size == 2 else 36, 128)
+    assert torch.equal(weights[router][:router_rows], router_scale.float() * expected.float())
+    assert not torch.count_nonzero(weights[router][router_rows:])
+    if world_size == 2:
+        row = torch.cat((expected, torch.tensor([-2, -16] * 64, dtype=torch.bfloat16)))
+        assert torch.equal(weights[expert], row.expand_as(weights[expert]))
+    else:
+        assert not torch.count_nonzero(weights[expert])
+    with pytest.raises(ValueError, match="duplicate"):
+        pipeline.load_weights([(f"transformer.{dense}", state[dense])])
+    with pytest.raises(ValueError, match="Incomplete"):
+        pipeline.load_weights([(f"transformer.{targets[0]}.weight_shape", torch.tensor(state[dense].shape))])
+    tensors[f"{expert}.weight_shape"] += 1
+    save_file(tensors, base / "model.safetensors")
+    with pytest.raises(ValueError, match="weight_shape"):
+        pipeline.load_weights([])
+    del index["weight_map"][f"{expert}.weight_scale"]
+    (base / modeling.CHECKPOINT_INDEX_FILE).write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="same shard"):
+        build_base_transformer(config, od_config)
 
 
 def test_check_source_geometry_before_expert_partitioning(monkeypatch):

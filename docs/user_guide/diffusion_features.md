@@ -333,7 +333,9 @@ The following tables show which models support each feature:
 
 > Helios and MAGI-2 require `max_num_seqs=1` for step execution.
 
-> On MUSA, MAGI-2 supports BF16 and W8A8-FP8 (Block-128). See the
+> On MUSA, MAGI-2 loads BF16, W8A8-FP8 (Block-128) and W4A16 (INT4, group size 128) checkpoints.
+> For W4A16, use the BF16 command with DiT TP1, rank-local offload and `magi2_dlo_cache_gib=0`.
+> Each rank unpacks its weights to BF16 on the host and keeps the router in FP32. See the
 > [MUSA recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md).
 
 > MAGI-2 can select [RainFusion](diffusion/attention_backends/rainfusion.md)

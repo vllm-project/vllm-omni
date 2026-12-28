@@ -611,6 +611,10 @@ class Magi2VideoPipeline(
         config = _base_transformer_config(od_config)
         config.validate()
         self.transformer = build_base_transformer(config, od_config)
+        dense_patterns = _DENSE_WEIGHT_PATTERNS
+        if self.transformer.int4_checkpoint is not None:
+            self._offload_plan = self.transformer.int4_checkpoint.offload_plan(self._offload_plan)
+            dense_patterns += self.transformer.int4_checkpoint.dense_keys
         if current_omni_platform.is_npu():
             from .layers.npu.mh_moe import enable_mhmoe_if_available
 
@@ -696,7 +700,7 @@ class Magi2VideoPipeline(
                 revision=None,
                 prefix="transformer.",
                 fall_back_to_pt=False,
-                weight_name_patterns=_DENSE_WEIGHT_PATTERNS,
+                weight_name_patterns=dense_patterns,
             )
         ]
         self.setup_diffusion_pipeline_profiler(

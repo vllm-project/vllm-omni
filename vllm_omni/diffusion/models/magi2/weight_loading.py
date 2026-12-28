@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -308,6 +309,13 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
 
     parallel = od_config.parallel_config
     online, offline = _quantization_mode(od_config.quantization_config)
+    int4_checkpoint = None
+    if offline is None and current_omni_platform.is_musa() and getattr(od_config, "model", None):
+        from .layers.musa.offline_int4 import Magi2Int4Checkpoint
+
+        int4_checkpoint = Magi2Int4Checkpoint.from_directory(Path(od_config.model).expanduser() / "base")
+        if int4_checkpoint is not None:
+            online, offline = None, "int4"
     if offline is None and flashinfer_precision(od_config) is not None:
         config = replace(config, moe=replace(config.moe, stage_experts_on_cpu=True))
     elif online == "mxfp8":
@@ -326,8 +334,14 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
             "MAGI-2 offline FP8 block-128: E4M3 weights and *_scale_inv tensors; "
             "MUSA attention and routed-expert W8A8 with reference dequantization for dense MLP"
         )
+    elif offline == "int4":
+        from .layers.musa.offline_int4 import validate_offline_int4
+
+        validate_offline_int4(od_config)
+        logger.info("MAGI-2 offline INT4: decode packed W4A16 weights into the rank-local BF16 layout")
     with torch.device("cpu") if getattr(parallel, "use_hsdp", False) else nullcontext():
         model = Magi2Transformer(config, parallel_config=parallel)
+    model.int4_checkpoint = int4_checkpoint
     if getattr(od_config, "lora_application", "runtime") == "merged":
         from .lora import enable_merged_projections
 

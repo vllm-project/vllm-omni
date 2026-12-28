@@ -10,11 +10,34 @@ from collections.abc import Callable
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 _ALIGNMENT = 128
-_TOKEN_CHUNK = 1024
+_MIN_TOKEN_CHUNK = 1024
+_MAX_TOKEN_CHUNK = 49152
 _ACT_CHUNK = 8192
+
+
+def _token_chunk(x: torch.Tensor, top_k: int, intermediate: int) -> int:
+    """Bound the BF16 gate/up and activation or FP32 route reduction by available memory."""
+    tokens, heads, width = x.shape
+    if tokens <= _MIN_TOKEN_CHUNK:
+        return tokens
+    try:
+        free = current_omni_platform.get_free_memory(x.device)
+        cached = torch.accelerator.memory_reserved(x.device) - torch.accelerator.memory_allocated(x.device)
+    except RuntimeError as exc:
+        logger.warning_once("MAGI-2 MoE memory query failed, using %d tokens: %s", _MIN_TOKEN_CHUNK, exc)
+        return _MIN_TOKEN_CHUNK
+
+    budget = int((free + max(0, cached)) * 0.55)
+    bytes_per_route = max(3 * intermediate * x.element_size(), width * (x.element_size() + 3 * 4)) + 16
+    chunk = min(tokens, _MAX_TOKEN_CHUNK)
+    while chunk > _MIN_TOKEN_CHUNK and chunk * heads * top_k * bytes_per_route > budget:
+        chunk = max(_MIN_TOKEN_CHUNK, chunk // 2)
+    return chunk
 
 
 def routed_experts_bf16(
@@ -52,21 +75,21 @@ def routed_experts_bf16(
 
     if not can_use_bf16_tilelang(x[0], ids[0], experts):
         return None
-    logger.info_once("Using MUSA BF16 grouped GEMMs for MAGI-2 routed experts.")
     head_offsets = torch.arange(heads, device=x.device, dtype=torch.int32) * (experts // heads)
     output = torch.empty_like(x)
+    chunk = _token_chunk(x, top_k, intermediate)
+    logger.info_once("Using MUSA BF16 per-expert GEMMs for MAGI-2 with %d tokens per chunk.", chunk)
 
-    for start in range(0, tokens, _TOKEN_CHUNK):
-        end = min(start + _TOKEN_CHUNK, tokens)
+    for start in range(0, tokens, chunk):
+        end = min(start + chunk, tokens)
         hidden = x[start:end].reshape(-1, width).contiguous()
         route_ids = ids[:, start:end].transpose(0, 1).to(torch.int32) + head_offsets[None, :, None]
         route_ids = route_ids.reshape(-1, top_k).contiguous()
 
-        # Each expert can leave up to _ALIGNMENT - 1 unused rows.
-        capacity = ((route_ids.numel() + experts * (_ALIGNMENT - 1) + _ALIGNMENT - 1) // _ALIGNMENT) * _ALIGNMENT
+        capacity = route_ids.numel()
         permuted = x.new_empty(capacity, width)
         layout = route_ids.new_empty(capacity)
-        src_to_dest = route_ids.new_empty(route_ids.numel())
+        src_to_dest = route_ids.new_empty(capacity)
         counts = route_ids.new_empty(experts)
         cursor = torch.empty_like(counts)
         deep_gemm_contig_preprocess_bf16_tilelang(
@@ -79,22 +102,27 @@ def routed_experts_bf16(
             counts,
             cursor,
             experts,
-            _ALIGNMENT,
+            1,
         )
+        del hidden, route_ids, layout, cursor
 
         gate_up = x.new_empty(capacity, projected)
-        m_grouped_bf16_gemm_nt_contiguous(permuted, gate_up_weight, gate_up, layout, alignment_m=_ALIGNMENT)
+        m_grouped_bf16_gemm_nt_contiguous(permuted, gate_up_weight, gate_up, counts, grouped_mode="per_expert")
+        del permuted
         activated = x.new_empty(capacity, intermediate)
         for offset in range(0, capacity, _ACT_CHUNK):
             block = slice(offset, offset + _ACT_CHUNK)
             activated[block].copy_(activation(gate_up[block]))
-        del gate_up, permuted
+        del gate_up
 
         down = x.new_empty(capacity, width)
-        m_grouped_bf16_gemm_nt_contiguous(activated, down_weight, down, layout, alignment_m=_ALIGNMENT)
+        m_grouped_bf16_gemm_nt_contiguous(activated, down_weight, down, counts, grouped_mode="per_expert")
+        del activated
         routed = down.index_select(0, src_to_dest).reshape(end - start, heads, top_k, width)
+        del down, src_to_dest, counts
         weights = probs[:, start:end].transpose(0, 1).unsqueeze(-1)
         output[start:end].copy_((routed.float() * weights.float()).sum(dim=2))
+        del routed
     return output
 
 
