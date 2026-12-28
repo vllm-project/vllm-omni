@@ -347,7 +347,9 @@ def test_rocm_source_ref_tracks_cuda_vllm_release() -> None:
 
 
 def test_xpu_pipeline_and_dockerfile_track_cuda_vllm_release() -> None:
-    intel_env = yaml.safe_load(INTEL_PIPELINE.read_text(encoding="utf-8"))["common_xpu_env"]
+    intel_steps = yaml.safe_load(INTEL_PIPELINE.read_text(encoding="utf-8"))["steps"]
+    (image_build,) = [step for step in intel_steps if step.get("key") == "intel-xpu-image-build"]
+    intel_env = image_build["env"]
     cuda_version = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
     cuda_commit = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
 
