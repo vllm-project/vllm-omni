@@ -2601,6 +2601,7 @@ def test_stepwise_progress_metadata_and_commit_trace(reuse_last_step_kv: bool) -
     assert [call["update_cache"] for call in transformer.calls] == ([False] * (calls_per_chunk - 1) + [True]) * 2
     assert [call["start_frame"] for call in transformer.calls] == [0] * calls_per_chunk + [3] * calls_per_chunk
     assert fake.commits == ["main", "main"]
+    assert "camera" not in state.extra
     for chunk_index, output in enumerate(outputs):
         metadata = output.output["metadata"]["ar_diffusion"]
         assert metadata == {
@@ -2704,6 +2705,13 @@ def test_stepwise_decodes_each_chunk_for_streaming_consumers(monkeypatch) -> Non
     state.sampling.output_type = "np"
     fake = _FakeARState(state.request_id)
 
+    decode = pipeline._decode_chunk_to_pixels
+
+    def decode_after_camera_release(*args, **kwargs):
+        assert "camera" not in state.extra
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_decode_chunk_to_pixels", decode_after_camera_release)
     with pipeline.bind_ar_diffusion_state(state.request_id, fake):
         outputs = _run_stepwise(pipeline, state)
 
