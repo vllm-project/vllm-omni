@@ -19,7 +19,9 @@ and ordered image references:
 * optionally (``taomate_r1_condition_kv_cache``), the first warm chunk stores
   the condition K/V of each forward phase and later warm chunks run the media
   rows only (see ``condition_kv``); ``--kv-offload-config`` keeps that cache in
-  pinned host memory and restores it layer by layer.
+  pinned host memory and restores it layer by layer, and
+  ``taomate_r1_condition_kv_host_layers`` limits the host tier to the last
+  layers.
 
 The streaming attention, persistent KV policy and incremental decoders are
 TaoMate-H3's; this pipeline replaces the conditioning, chunk plan, adapters
@@ -129,6 +131,7 @@ _MAX_CHUNK_VIDEO_LATENTS = 12
 _MAX_CHUNK_AUDIO_LATENTS = 66
 # Forward phases of a chunk: the student steps, then the clean commit.
 _COMMIT_PHASE = STUDENT_STEPS
+_PHASE_NAMES = (*(f"denoise step {step}" for step in range(STUDENT_STEPS)), "clean commit")
 
 
 @dataclass
@@ -331,6 +334,38 @@ def condition_kv_host_quantization(cache_enabled: bool, kv_offload_config: dict[
     return offload.kv_host_quantization
 
 
+def condition_kv_host_layers(value: Any, cache_enabled: bool, host_quantization: str | None) -> int | None:
+    """Validated ``taomate_r1_condition_kv_host_layers``; None keeps one tier for every layer.
+
+    The split keeps the last ``value`` layers' condition K/V in pinned host
+    memory and the layers before them in GPU memory. It needs the cache and
+    the lossless host tier; the transformer's layer count bounds it when the
+    cache is sized.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"taomate_r1_condition_kv_host_layers must be a positive integer, got {value!r}")
+    if not cache_enabled or host_quantization != "none":
+        raise ValueError(
+            "taomate_r1_condition_kv_host_layers requires taomate_r1_condition_kv_cache: true and "
+            'kv_offload_config with mode "on" and kv_host_quantization "none"'
+        )
+    return value
+
+
+def condition_kv_overlap_d2d(value: Any, host_layers: int | None) -> bool:
+    """Validated ``taomate_r1_condition_kv_overlap_d2d``.
+
+    It restores the GPU-resident layers of a split cache on a second stream,
+    so it needs ``taomate_r1_condition_kv_host_layers``.
+    """
+    enabled = bool(value)
+    if enabled and host_layers is None:
+        raise ValueError("taomate_r1_condition_kv_overlap_d2d requires taomate_r1_condition_kv_host_layers")
+    return enabled
+
+
 def _single_lora_path(od_config: OmniDiffusionConfig) -> str | None:
     lora_path = getattr(od_config, "lora_path", None)
     if isinstance(lora_path, (list, tuple)):
@@ -395,6 +430,24 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         self._r1_condition_kv_host = condition_kv_host_quantization(
             self._r1_condition_kv_enabled, getattr(od_config, "kv_offload_config", None)
         )
+        # Opt-in split of the lossless host tier: the last N layers in host
+        # memory, the layers before them in GPU memory.
+        self._r1_condition_kv_host_layers = condition_kv_host_layers(
+            model_config.get("taomate_r1_condition_kv_host_layers"),
+            self._r1_condition_kv_enabled,
+            self._r1_condition_kv_host,
+        )
+        # Opt-in: restore the split cache's GPU layers on a second stream.
+        self._r1_condition_kv_overlap_d2d = condition_kv_overlap_d2d(
+            model_config.get("taomate_r1_condition_kv_overlap_d2d", False), self._r1_condition_kv_host_layers
+        )
+        # Opt-in attention paths, read from the stream context by the transformer.
+        self._r1_fa3 = bool(model_config.get("taomate_r1_fa3", False))
+        self._r1_pack_qkv = bool(model_config.get("taomate_r1_pack_qkv", False))
+        self._r1_direct_fa3_output = bool(model_config.get("taomate_r1_direct_fa3_output", False))
+        # Changes the attention output exchange of the media-only forwards; every
+        # rank must set it alike (checked at session admission).
+        self._r1_direct_output_exchange = bool(model_config.get("taomate_r1_direct_output_exchange", False))
         self._r1_warmup_chunks = int(model_config.get("taomate_r1_warmup_chunks", 3))
         if self._r1_warmup_chunks < 1:
             raise ValueError("taomate_r1_warmup_chunks must be at least 1")
@@ -519,12 +572,29 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             "head_dim": int(self.transformer.arch.attention_head_dim),
             "dtype": torch.bfloat16,
             "host_quantization": self._r1_condition_kv_host,
+            "host_layers": self._r1_condition_kv_host_layers,
+            "overlap_d2d": getattr(self, "_r1_condition_kv_overlap_d2d", False),
         }
 
     def _condition_kv_bytes(self) -> int:
         if not self._r1_condition_kv_enabled:
             return 0
         return R1ConditionKVCache.device_bytes(**self._condition_kv_shape())
+
+    def _agree_direct_output_exchange(self, pool: Any) -> None:
+        """Fail on every rank unless all ranks set ``taomate_r1_direct_output_exchange`` alike.
+
+        The switch changes what the ranks send each other, so a mixed setting
+        would corrupt or hang the exchange. Both votes always run: every rank
+        issues the same two collectives whatever its own setting.
+        """
+        enabled = getattr(self, "_r1_direct_output_exchange", False)
+        all_enabled = pool.agree_segmented_allocation(enabled)
+        all_disabled = pool.agree_segmented_allocation(not enabled)
+        if all_enabled == all_disabled:
+            raise RuntimeError(
+                "TaoMate-R1 workers disagree on taomate_r1_direct_output_exchange; set it alike on every rank"
+            )
 
     def _claim_condition_kv(self, session_id: str, condition_rows: int) -> bool:
         if not self._r1_condition_kv_enabled:
@@ -723,6 +793,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             self._release_session(session_id)
             bound.reset()
         self._reserve_condition_staging(self._bound_segmented_cache(session_id), text_len + reference_rows)
+        self._agree_direct_output_exchange(self._bound_segmented_cache(session_id).cache)
         condition_cached = self._claim_condition_kv(session_id, text_len + reference_rows)
         session = _R1Session(
             session_id=session_id,
@@ -832,6 +903,11 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             branch = chunk_state.branch
             visual_rows = torch.cat((session.anchors, video_rows), dim=0)
             context = session.stream_context(mode)
+        context.use_fa3 = getattr(self, "_r1_fa3", False)
+        context.pack_qkv = getattr(self, "_r1_pack_qkv", False)
+        context.direct_fa3_output = getattr(self, "_r1_direct_fa3_output", False)
+        # Only the staged-condition (media-only) forwards use the direct exchange.
+        context.direct_output_exchange = restore and getattr(self, "_r1_direct_output_exchange", False)
         if "rope_table" not in branch.static_kwargs:
             branch.prepare_rope_table(self.transformer)
         if not hasattr(branch, "taomate_embed_plan"):
@@ -859,6 +935,12 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         ):
             velocity_video, velocity_audio = self.transformer(**forward_kwargs)
         if restore:
+            # Once per phase and process: the message carries the phase only, so
+            # it never varies with the session, its prompt or its row count.
+            logger.info_once(
+                "TaoMate-R1 condition K/V restore ran a media-only forward: %s",
+                _PHASE_NAMES[phase],
+            )
             return velocity_video, velocity_audio
         if condition_kv is not None:
             condition_kv.store(session.session_id, phase, session.cache)

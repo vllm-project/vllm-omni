@@ -165,6 +165,65 @@ condition rows. The optional `fp8` and `int8` formats are lossy. Without
 `kv_refresh_interval` does not apply. Remove the offload block when disabling
 the cache to avoid a configuration error at startup.
 
+### Experimental two-GPU streaming
+
+The [USP2 example](../../vllm_omni/deploy/taomate_r1_usp2_realtime.yaml)
+targets 34 frames every 1.417 seconds at 24 fps. Measure it with your own
+inputs. Every `model_config` option in this section is off by default in the
+pipeline class, and the USP4 deployments do not set any of them. The example
+enables all six, three in each table below.
+
+| Key | Requirements | Behavior |
+| --- | --- | --- |
+| `taomate_r1_condition_kv_host_layers` | An integer from 1 to one less than the layer count. Enable the condition cache with the lossless host settings above. | Keep the last N layers in pinned host memory and the rest on the GPU. Invalid settings fail at startup. |
+| `taomate_r1_pack_qkv` | Eager NVIDIA CUDA with Triton, Ulysses 2 or 4, BF16 rows with 56 heads of 128 dimensions. | Pack Q, K and V directly into the send buffer. Unsupported inputs use the original stacked all-to-all. |
+| `taomate_r1_fa3` | CUDA BF16 on SM90 with vLLM's bundled FlashAttention-3. | Use FA3 for streaming attention. Unsupported inputs use the default attention path. |
+
+Two square references at the release short edge leave room for 256 text rows
+in the example's 16,640-row cache. Each rank holds four phases of K and V,
+with 28 heads of width 128 and two bytes per element. The 34 GPU layers
+therefore need 30.2 GiB and the 16 host layers need 14.2 GiB per rank, in
+addition to staging. Larger inputs may fall back to recomputing the conditions.
+
+The other three options are booleans under `model_config`. They act on
+media-only forwards or cached warm chunks, so each needs the condition cache
+to take effect.
+
+| Key | Requirements | Behavior |
+| --- | --- | --- |
+| `taomate_r1_condition_kv_overlap_d2d` | `taomate_r1_condition_kv_host_layers`. Startup fails without it. | Restore the cache layers held on the GPU on a second side stream, alongside the host layers' copies. Each layer waits for its own copy before reading its condition rows. |
+| `taomate_r1_direct_fa3_output` | Media-only forwards whose media rows start the document. Writing in place also needs `taomate_r1_fa3` and an FA3 build that accepts an `out` buffer. | Allocate the attention output once and let FA3 write the media rows into it. Without in-place support the result is copied into that buffer. Other layouts and full forwards use the default output path. |
+| `taomate_r1_direct_output_exchange` | Media-only forwards on NVIDIA CUDA with BF16 rows, Ulysses 2 or 4, equal row counts per rank and all heads on each rank in a count divisible by the Ulysses degree. | Send the attention output in sequence order with a single all-to-all. Full forwards and unsupported inputs use the original reverse all-to-all. |
+
+`taomate_r1_direct_output_exchange` changes what the ranks send each other, so
+every rank must use the same value. Every session start checks this, and a
+mismatch fails on all ranks with
+`workers disagree on taomate_r1_direct_output_exchange`. The other two flags
+affect only a rank's own copies.
+
+Check the worker logs at INFO level for the actual QKV exchange path on full
+and media-only forwards, the FA3 dispatcher and the four cache restores
+(three denoise steps and the clean commit). Each of the three flags above logs
+its path once per process:
+
+- `condition K/V restore copies the device layers on a second stream`
+- `staged attention output path`, with `FA3 direct output` or
+  `copy attention output`
+- `output exchange path`, with `direct sequence-order exchange` or
+  `legacy reverse all-to-all`
+
+To assess one option, run the same two-GPU configuration twice and change only
+that option, keeping the revision, hardware, references, prompt, seed and
+frame count fixed. Setting a boolean to `false` or deleting its key disables
+it. Removing `taomate_r1_condition_kv_host_layers` also requires removing
+`taomate_r1_condition_kv_overlap_d2d`, since startup fails otherwise. Use
+`taomate_h3_log_timings` for chunk times and `taomate_r1_dump_latents_dir` to
+compare each chunk's final rows.
+
+For the two-GPU baseline without any option in this section, remove all six
+keys and `kv_offload_config` and disable the condition cache. Check numerical
+drift from FA3 separately from the row-count effects described above.
+
 ## Validation and limits
 
 - Image references only. Video and audio references, and image/video interleaving, are

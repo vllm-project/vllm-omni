@@ -420,6 +420,133 @@ def test_dense_attention_keeps_cpu_rows_off_the_platform_layer():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(("query_rows", "kv_rows"), [(7, 7), (5, 11)], ids=["condition", "media"])
+def test_dense_attention_runs_one_unpadded_document_through_requested_fa3(query_rows, kv_rows):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import _dense_attention
+
+    query, key, value = _streaming_rows(query_rows, kv_rows)
+    assert not query.is_contiguous() and query.stride(-1) == 1
+    expected = _dense_attention(query, key, value, scale=0.25, flash_attn_func=None)
+
+    def varlen_kernel(*, q, k, v, softmax_scale, **_):
+        return _dense_attention(q, k, v, scale=softmax_scale, flash_attn_func=None)
+
+    kernel = Mock(side_effect=varlen_kernel)
+    dense, platform_attention = Mock(), Mock()
+
+    actual = _dense_attention(
+        query,
+        key,
+        value,
+        scale=0.25,
+        flash_attn_func=dense,
+        platform_attention=platform_attention,
+        fa3_varlen_func=kernel,
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    dense.assert_not_called()
+    platform_attention.assert_not_called()
+    kernel.assert_called_once()
+    assert not kernel.call_args.args
+    kwargs = dict(kernel.call_args.kwargs)
+    # The strided rows reach the kernel without a copy.
+    assert kwargs.pop("q") is query and kwargs.pop("k") is key and kwargs.pop("v") is value
+    bounds_q, bounds_k = kwargs.pop("cu_seqlens_q"), kwargs.pop("cu_seqlens_k")
+    assert bounds_q.dtype == bounds_k.dtype == torch.int32
+    assert (bounds_q.tolist(), bounds_k.tolist()) == ([0, query_rows], [0, kv_rows])
+    assert kwargs == {
+        "max_seqlen_q": query_rows,
+        "max_seqlen_k": kv_rows,
+        "softmax_scale": 0.25,
+        "causal": False,
+        "fa_version": 3,
+    }
+
+
+def _stream_fa3_probes(monkeypatch, *, major=9, resolve=None, dispatcher="kernel"):
+    """Replace every probe of ``_stream_fa3`` and give it a cache of its own."""
+    from functools import lru_cache
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.attention.backends.utils import fa
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+
+    kernel = Mock(name="vllm_flash_attn_varlen")
+    probes = SimpleNamespace(
+        kernel=kernel,
+        capability=Mock(return_value=(major, 0)),
+        resolve=Mock(return_value=3) if resolve is None else Mock(side_effect=resolve),
+        dispatcher=Mock(return_value=kernel if dispatcher == "kernel" else None),
+        logger=Mock(),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", probes.capability)
+    monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", probes.resolve)
+    monkeypatch.setattr(fa, "_vllm_flash_attn_varlen", probes.dispatcher)
+    monkeypatch.setattr(streaming, "logger", probes.logger)
+    # A private cache: nothing resolved here outlives the test.
+    monkeypatch.setattr(streaming, "_stream_fa3", lru_cache(maxsize=16)(streaming._stream_fa3.__wrapped__))
+    return streaming, probes
+
+
+def test_stream_fa3_resolves_bundled_fa3_once_per_sm90_device(monkeypatch):
+    streaming, probes = _stream_fa3_probes(monkeypatch)
+    first, second = torch.device("cuda", 0), torch.device("cuda", 1)
+
+    assert streaming._stream_fa3(first, torch.bfloat16) is probes.kernel
+    assert streaming._stream_fa3(first, torch.bfloat16) is probes.kernel
+    probes.capability.assert_called_once_with(first)
+    probes.resolve.assert_called_once_with(3)
+    probes.logger.info.assert_called_once()
+
+    assert streaming._stream_fa3(second, torch.bfloat16) is probes.kernel
+    assert [call.args for call in probes.capability.call_args_list] == [(first,), (second,)]
+    probes.logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [("cpu", torch.bfloat16), ("cuda:0", torch.float16), ("cuda:0", torch.float32)],
+    ids=["cpu", "fp16", "fp32"],
+)
+def test_stream_fa3_leaves_other_devices_and_dtypes_alone(monkeypatch, device, dtype):
+    streaming, probes = _stream_fa3_probes(monkeypatch)
+
+    assert streaming._stream_fa3(torch.device(device), dtype) is None
+
+    probes.capability.assert_not_called()
+    probes.resolve.assert_not_called()
+    probes.dispatcher.assert_not_called()
+    probes.logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("probe_kwargs", "resolves"),
+    [
+        ({"major": 8}, False),
+        ({"major": 10}, False),
+        ({"resolve": RuntimeError("FlashAttention 3 is unavailable on this device")}, True),
+        ({"resolve": ImportError("No module named 'vllm.vllm_flash_attn'")}, True),
+        ({"dispatcher": None}, True),
+    ],
+    ids=["sm80", "sm100", "fa3-unsupported", "fa3-missing", "no-dispatcher"],
+)
+def test_stream_fa3_reports_an_unavailable_kernel_once(monkeypatch, probe_kwargs, resolves):
+    streaming, probes = _stream_fa3_probes(monkeypatch, **probe_kwargs)
+    device = torch.device("cuda", 0)
+
+    assert streaming._stream_fa3(device, torch.bfloat16) is None
+    assert streaming._stream_fa3(device, torch.bfloat16) is None
+
+    probes.capability.assert_called_once_with(device)
+    assert probes.resolve.call_count == int(resolves)
+    probes.logger.warning.assert_called_once()
+    probes.logger.info.assert_not_called()
+
+
 @pytest.mark.parametrize("is_npu", [False, True], ids=["other", "npu"])
 def test_streaming_attention_builds_the_platform_layer_only_on_npu(monkeypatch, is_npu):
     from unittest.mock import Mock
@@ -1738,20 +1865,14 @@ def test_streaming_attention_preserves_minimax_forward_contract() -> None:
             )
 
 
-def test_staged_condition_attention_matches_the_full_document():
-    """Media rows see the same keys whether the condition rows run in the document
-    or their K/V were written into the staging beforehand."""
-    from vllm_omni.diffusion.models.taomate_h3.attention import (
-        StreamContext,
-        StreamMode,
-        TaoMateH3StreamingAttention,
-    )
+def _segmented_streaming_case(*, heads: int, dim: int, conditions: int, media: int):
+    """One weightless streaming layer over an empty segmented KV pool, and its q/k/v rows."""
+    from vllm_omni.diffusion.models.taomate_h3.attention import TaoMateH3StreamingAttention
     from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
     from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
     from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
-    heads, dim, conditions, media = 2, 4, 5, 6
     cache = ARDiffusionKVCache(
         ARDiffusionKVConfig(enable=True, chunk_size=16, window_chunks=2),
         num_layers=1,
@@ -1782,6 +1903,16 @@ def test_staged_condition_attention_matches_the_full_document():
     attention.platform_attention = None
     generator = torch.Generator().manual_seed(0)
     q, k, v = (torch.randn(conditions + media + 1, heads, dim, generator=generator) for _ in range(3))
+    return attention, segmented, q, k, v
+
+
+def test_staged_condition_attention_matches_the_full_document():
+    """Media rows see the same keys whether the condition rows run in the document
+    or their K/V were written into the staging beforehand."""
+    from vllm_omni.diffusion.models.taomate_h3.attention import StreamContext, StreamMode
+
+    heads, dim, conditions, media = 2, 4, 5, 6
+    attention, segmented, q, k, v = _segmented_streaming_case(heads=heads, dim=dim, conditions=conditions, media=media)
 
     full = attention._streaming_attention(
         q,
@@ -1828,3 +1959,124 @@ def test_staged_condition_attention_matches_the_full_document():
     assert restored == [0]
     torch.testing.assert_close(staged[:media], full[conditions : conditions + media], rtol=0, atol=0)
     assert torch.equal(staged[media:], torch.zeros_like(staged[media:]))
+
+
+@pytest.mark.parametrize(
+    ("padding", "prefix", "supports_out"),
+    [(0, True, True), (3, True, True), (3, True, False), (3, False, True)],
+)
+def test_staged_attention_direct_fa3_output(padding, prefix, supports_out):
+    from vllm_omni.diffusion.models.taomate_h3.attention import StreamContext, StreamMode
+
+    conditions, media = 5, 6
+    attention, cache, q, k, v = _segmented_streaming_case(heads=2, dim=4, conditions=conditions, media=media)
+    tokens = media + padding
+    start = 0 if prefix else 1
+    context = StreamContext(
+        cache=cache,
+        mode=StreamMode.NOISY,
+        condition_rows=torch.empty(0, dtype=torch.long),
+        media_rows=torch.arange(start, start + media),
+        seq_len=tokens,
+        media_span=(start, media),
+        condition_staged=True,
+    )
+    qkv = q[:tokens], k[:tokens], v[:tokens]
+    destinations = []
+
+    def with_out(*, q, k, v, out=None, **_):
+        assert k.shape[0] == v.shape[0] == media + conditions
+        destinations.append(out)
+        if out is None:
+            return -q
+        return torch.neg(q, out=out)
+
+    def without_out(*, q, k, v, **kwargs):
+        assert "out" not in kwargs
+        return with_out(q=q, k=k, v=v, **kwargs)
+
+    kernel = with_out if supports_out else without_out
+    assert StreamContext.direct_fa3_output is False
+    assert StreamContext.direct_output_exchange is False
+    baseline = attention._staged_condition_attention(*qkv, context, 0.5, kernel)
+    context.direct_fa3_output = True
+    actual = attention._staged_condition_attention(*qkv, context, 0.5, kernel)
+    assert torch.equal(actual, baseline)
+    assert actual.is_contiguous()
+    assert torch.count_nonzero(actual[:start]).item() == 0
+    assert torch.count_nonzero(actual[start + media :]).item() == 0
+    assert destinations[0] is None
+    if prefix and supports_out:
+        assert destinations[1] is not None and destinations[1].data_ptr() == actual.data_ptr()
+    else:
+        assert destinations[1] is None
+
+
+def test_streaming_attention_sends_all_three_dense_calls_to_requested_fa3(monkeypatch):
+    """``use_fa3`` moves the condition, media and staged-condition calls to the
+    resolved kernel; without the flag, or without a kernel, nothing changes."""
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+    from vllm_omni.diffusion.models.taomate_h3.attention import StreamContext, StreamMode
+
+    heads, dim, conditions, media = 2, 4, 5, 6
+    attention, segmented, q, k, v = _segmented_streaming_case(heads=heads, dim=dim, conditions=conditions, media=media)
+    lengths = []
+
+    def varlen_kernel(*, q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, **options):
+        assert options == {"causal": False, "fa_version": 3}
+        assert softmax_scale == 0.5
+        assert cu_seqlens_q.tolist() == [0, q.shape[0]] and max_seqlen_q == q.shape[0]
+        assert cu_seqlens_k.tolist() == [0, k.shape[0]] and max_seqlen_k == k.shape[0]
+        assert v.shape == k.shape
+        lengths.append((q.shape[0], k.shape[0]))
+        return streaming._dense_attention(q, k, v, scale=softmax_scale, flash_attn_func=None)
+
+    resolver = Mock(return_value=varlen_kernel)
+    monkeypatch.setattr(streaming, "_stream_fa3", resolver)
+
+    def run(*, staged, **flags):
+        if staged:
+            rows = slice(conditions, conditions + media + 1)
+            layout = {
+                "condition_rows": torch.arange(0),
+                "media_rows": torch.arange(media),
+                "seq_len": media + 1,
+                "condition_span": (0, 0),
+                "media_span": (0, media),
+                "condition_staged": True,
+            }
+        else:
+            rows = slice(None)
+            layout = {
+                "condition_rows": torch.arange(conditions),
+                "media_rows": torch.arange(conditions, conditions + media),
+                "seq_len": conditions + media + 1,
+                "condition_span": (0, conditions),
+                "media_span": (conditions, media),
+            }
+        context = StreamContext(cache=segmented, mode=StreamMode.NOISY, **layout, **flags)
+        return attention._streaming_attention(q[rows], k[rows], v[rows], context)
+
+    # Default: the flag is off, so the kernel is not even resolved.
+    assert StreamContext.use_fa3 is False
+    default_full = run(staged=False)
+    default_staged = run(staged=True)
+    resolver.assert_not_called()
+    assert not lengths
+
+    fa3_full = run(staged=False, use_fa3=True)
+    assert lengths == [(conditions, conditions), (media, media + conditions)]
+    fa3_staged = run(staged=True, use_fa3=True)
+    assert lengths[2:] == [(media, media + conditions)]
+    assert [call.args for call in resolver.call_args_list] == [(q.device, q.dtype)] * 2
+    torch.testing.assert_close(fa3_full, default_full)
+    torch.testing.assert_close(fa3_staged, default_staged)
+
+    # Requested, but the kernel is unavailable for these rows: the default path runs.
+    resolver.return_value = None
+    del lengths[:]
+    torch.testing.assert_close(run(staged=False, use_fa3=True), default_full, rtol=0, atol=0)
+    torch.testing.assert_close(run(staged=True, use_fa3=True), default_staged, rtol=0, atol=0)
+    assert not lengths

@@ -16,6 +16,14 @@ every layer's host-to-device copy up front, and each layer's attention waits
 only for its own layer (``wait_layer``), so the copies overlap the earlier
 layers' compute. FP8 and INT8 host storage are dequantized on the copy stream
 into the staging rows.
+
+``host_layers`` splits the lossless host tier: the first layers stay in GPU
+memory and only the last ``host_layers`` live in pinned host memory. A restore
+issues the host layers' copies first, then copies the resident layers on the
+compute stream; the host copies overlap those and the resident layers' compute.
+``overlap_d2d`` moves the resident layers' copies to a second side stream, so
+they overlap the earlier layers' compute as well; every layer is then waited
+for like a host layer.
 """
 
 from __future__ import annotations
@@ -72,13 +80,32 @@ def _register_host_memory(storage: torch.Tensor) -> None:
         raise RuntimeError(f"cudaHostRegister of {nbytes} bytes failed with cudaError {error}")
 
 
+def resident_layer_count(num_layers: int, host_layers: int | None, host_quantization: str | None) -> int:
+    """Leading layers a ``host_layers`` split keeps in GPU memory; 0 without a split."""
+    if host_layers is None:
+        return 0
+    if isinstance(host_layers, bool) or not isinstance(host_layers, int):
+        raise ValueError(f"host_layers must be an integer, got {host_layers!r}")
+    if host_quantization != "none":
+        raise ValueError(
+            f'host_layers needs the lossless host tier (host_quantization "none"), got {host_quantization!r}'
+        )
+    if not 1 <= host_layers < num_layers:
+        raise ValueError(f"host_layers must be between 1 and {num_layers - 1}, got {host_layers}")
+    return num_layers - host_layers
+
+
 class R1ConditionKVCache:
     """Worker-wide storage for one session's condition K/V, one entry per forward phase.
 
     The storage holds ``capacity_rows`` rows of this rank's head shard for every
     layer and phase. A session whose condition rows exceed it runs uncached.
     ``host_quantization`` None keeps the storage on the device; "none", "fp8"
-    or "int8" keep it in pinned host memory in that format.
+    or "int8" keep it in pinned host memory in that format. ``host_layers``
+    (lossless host tier only) keeps just the last ``host_layers`` layers in host
+    memory and the layers before them on the device. ``overlap_d2d`` (with
+    ``host_layers``, on a GPU) restores those device layers on a second side
+    stream instead of the compute stream.
     """
 
     def __init__(
@@ -92,6 +119,8 @@ class R1ConditionKVCache:
         dtype: torch.dtype,
         device: torch.device,
         host_quantization: str | None = None,
+        host_layers: int | None = None,
+        overlap_d2d: bool = False,
     ) -> None:
         if phases <= 0 or num_layers <= 0 or capacity_rows <= 0:
             raise ValueError("Condition K/V cache needs positive phases, layers and capacity")
@@ -105,10 +134,19 @@ class R1ConditionKVCache:
         self.dtype = dtype
         self.device = torch.device(device)
         self.host_quantization = host_quantization
+        # Layers [0, _resident_layers) live in _resident, the rest in _storage.
+        self._resident_layers = resident_layer_count(self.num_layers, host_layers, host_quantization)
+        if overlap_d2d and not self._resident_layers:
+            raise ValueError("overlap_d2d needs host_layers: only a split cache keeps layers on the device")
+        # Read by every restore; the second stream is only created when this is
+        # set at construction.
+        self.overlap_d2d = bool(overlap_d2d)
+        self._resident: torch.Tensor | None = None
         self._storage: torch.Tensor | None = None
         self._scales: torch.Tensor | None = None
         self._ring: torch.Tensor | None = None
         self._copy_stream = None
+        self._d2d_stream = None
         self._layer_ready: list | None = None
         self._owner: str | None = None
         self._rows = 0
@@ -139,12 +177,16 @@ class R1ConditionKVCache:
         head_dim: int,
         dtype: torch.dtype,
         host_quantization: str | None = None,
+        host_layers: int | None = None,
+        overlap_d2d: bool = False,
     ) -> int:
         """GPU memory the cache holds per session."""
-        if host_quantization is None:
+        del overlap_d2d  # A second stream, no tensors.
+        resident_layers = resident_layer_count(num_layers, host_layers, host_quantization)
+        if host_quantization is None or resident_layers:
             return R1ConditionKVCache.storage_bytes(
                 phases=phases,
-                num_layers=num_layers,
+                num_layers=resident_layers or num_layers,
                 capacity_rows=capacity_rows,
                 heads=heads,
                 head_dim=head_dim,
@@ -218,27 +260,75 @@ class R1ConditionKVCache:
             for layer in range(self.num_layers):
                 self._restore_layer(phase, layer, segmented)
             return
+        if self.overlap_d2d and self._d2d_stream is not None:
+            self._restore_overlapped(phase, segmented)
+            return
         compute = current_omni_platform.current_stream()
         free = current_omni_platform.Event()
         free.record(compute)
         # The previous forward may still read the staging rows.
         self._copy_stream.wait_event(free)
-        events = []
+        resident_layers = self._resident_layers
+        # Resident layers are restored on the compute stream and need no wait.
+        events: list = [None] * resident_layers
         with current_omni_platform.stream(self._copy_stream):
-            for layer in range(self.num_layers):
+            for layer in range(resident_layers, self.num_layers):
                 self._restore_layer(phase, layer, segmented)
                 event = current_omni_platform.Event()
                 event.record(self._copy_stream)
                 events.append(event)
         self._layer_ready = events
+        # Issued after the host copies, which they overlap: the two streams write
+        # different layers' staging rows, and every store of the resident tier
+        # is fenced on the compute stream.
+        for layer in range(resident_layers):
+            self._restore_layer(phase, layer, segmented)
+
+    def _restore_overlapped(self, phase: int, segmented: ARDiffusionSegmentedKVState) -> None:
+        """Restore the host layers on the copy stream and the resident layers on the D2D stream.
+
+        Neither runs on the compute stream, so every layer gets a ready event.
+        The two streams write different layers' staging rows and read different
+        storage; every store is fenced on the compute stream, which has waited
+        for each layer it read.
+        """
+        logger.info_once("TaoMate-R1 condition K/V restore copies the device layers on a second stream")
+        compute = current_omni_platform.current_stream()
+        free = current_omni_platform.Event()
+        free.record(compute)
+        # The previous forward may still read the staging rows.
+        self._copy_stream.wait_event(free)
+        self._d2d_stream.wait_event(free)
+        resident_layers = self._resident_layers
+        events: list = [None] * self.num_layers
+        try:
+            # Host layers first: their copies are the slower ones.
+            for side, layers in (
+                (self._copy_stream, range(resident_layers, self.num_layers)),
+                (self._d2d_stream, range(resident_layers)),
+            ):
+                with current_omni_platform.stream(side):
+                    for layer in layers:
+                        self._restore_layer(phase, layer, segmented)
+                        # After both the K and the V copy of the layer.
+                        event = current_omni_platform.Event()
+                        event.record(side)
+                        events[layer] = event
+        except BaseException:
+            # Nothing waits for the copies already issued; finish them before
+            # the caller can reuse the staging.
+            self._sync_copies()
+            raise
+        self._layer_ready = events
 
     def wait_layer(self, layer: int) -> None:
         """Make the compute stream wait for ``layer``'s restored condition rows."""
-        if self._layer_ready is not None:
+        if self._layer_ready is not None and self._layer_ready[layer] is not None:
             current_omni_platform.current_stream().wait_event(self._layer_ready[layer])
 
     def _allocate(self) -> None:
-        shape = (self.phases, self.num_layers, 2, self.capacity_rows, self.heads, self.head_dim)
+        host_layers = self.num_layers - self._resident_layers
+        shape = (self.phases, host_layers, 2, self.capacity_rows, self.heads, self.head_dim)
         if not self.offloaded:
             self._storage = torch.empty(shape, dtype=self.dtype, device=self.device)
             return
@@ -248,8 +338,12 @@ class R1ConditionKVCache:
         storage = torch.empty(shape, dtype=storage_dtype, device="cpu", pin_memory=pin and not register)
         if register:
             _register_host_memory(storage)
-        scales = ring = copy_stream = None
+        resident = scales = ring = copy_stream = d2d_stream = None
         try:
+            if self._resident_layers:
+                resident = torch.empty(
+                    (self.phases, self._resident_layers, *shape[2:]), dtype=self.dtype, device=self.device
+                )
             if self.host_quantization == "int8":
                 scales = torch.empty(
                     (self.phases, self.num_layers, 2, self.heads), dtype=torch.float32, device="cpu", pin_memory=pin
@@ -262,6 +356,8 @@ class R1ConditionKVCache:
                 )
             if self.device.type != "cpu":
                 copy_stream = current_omni_platform.Stream()
+                if self.overlap_d2d:
+                    d2d_stream = current_omni_platform.Stream()
             if register:
                 weakref.finalize(self, _unregister_host_memory, storage)
         except BaseException:
@@ -270,26 +366,40 @@ class R1ConditionKVCache:
             raise
 
         # claim() treats non-null storage as a fully initialized pool.
+        self._resident = resident
         self._scales = scales
         self._ring = ring
         self._copy_stream = copy_stream
+        self._d2d_stream = d2d_stream
         self._storage = storage
         logger.info(
-            "TaoMate-R1 condition K/V host tier: %.2f GiB pinned (%s), device ring %.2f GiB",
+            "TaoMate-R1 condition K/V host tier: %.2f GiB pinned (%s, %d of %d layers), "
+            "device ring %.2f GiB, device layers %.2f GiB",
             self._storage.numel() * self._storage.element_size() / 2**30,
             self.host_quantization,
+            host_layers,
+            self.num_layers,
             0 if self._ring is None else self._ring.numel() * self._ring.element_size() / 2**30,
+            0 if resident is None else resident.numel() * resident.element_size() / 2**30,
         )
 
-    def _store_layers(self, phase: int, segmented: ARDiffusionSegmentedKVState) -> None:
+    def _layer_storage(self, phase: int, layer: int) -> torch.Tensor:
+        """The ``[2, capacity_rows, heads, dim]`` K/V block of one layer, on its tier."""
         assert self._storage is not None
+        if layer < self._resident_layers:
+            assert self._resident is not None
+            return self._resident[phase, layer]
+        return self._storage[phase, layer - self._resident_layers]
+
+    def _store_layers(self, phase: int, segmented: ARDiffusionSegmentedKVState) -> None:
         rows = self._rows
         for layer in range(self.num_layers):
             key, value = segmented.condition_views(layer)
             self._check_rows(key)
             # K and V separately: each is one contiguous block of the storage.
-            target_key = self._storage[phase, layer, 0, :rows]
-            target_value = self._storage[phase, layer, 1, :rows]
+            storage = self._layer_storage(phase, layer)
+            target_key = storage[0, :rows]
+            target_value = storage[1, :rows]
             if not self.offloaded or self.host_quantization == "none":
                 target_key.copy_(key, non_blocking=True)
                 target_value.copy_(value, non_blocking=True)
@@ -302,12 +412,12 @@ class R1ConditionKVCache:
                 self._scales[phase, layer].copy_(scales, non_blocking=True)
 
     def _restore_layer(self, phase: int, layer: int, segmented: ARDiffusionSegmentedKVState) -> None:
-        assert self._storage is not None
         rows = self._rows
         key, value = segmented.condition_views(layer)
         self._check_rows(key)
-        source_key = self._storage[phase, layer, 0, :rows]
-        source_value = self._storage[phase, layer, 1, :rows]
+        storage = self._layer_storage(phase, layer)
+        source_key = storage[0, :rows]
+        source_value = storage[1, :rows]
         if self._ring is None:
             key.copy_(source_key, non_blocking=True)
             value.copy_(source_value, non_blocking=True)
@@ -327,8 +437,9 @@ class R1ConditionKVCache:
 
     def _sync_copies(self) -> None:
         self._layer_ready = None
-        if self._copy_stream is not None:
-            self._copy_stream.synchronize()
+        for side in (self._copy_stream, self._d2d_stream):
+            if side is not None:
+                side.synchronize()
 
     def _check_owner(self, session_id: str) -> None:
         if self._owner != session_id:
@@ -339,4 +450,4 @@ class R1ConditionKVCache:
             raise RuntimeError(f"Staged condition rows {int(key.shape[0])} != cached rows {self._rows}")
 
 
-__all__ = ["HOST_QUANTIZATIONS", "R1ConditionKVCache"]
+__all__ = ["HOST_QUANTIZATIONS", "R1ConditionKVCache", "resident_layer_count"]

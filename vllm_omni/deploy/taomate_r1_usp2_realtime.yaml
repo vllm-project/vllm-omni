@@ -1,0 +1,90 @@
+# Experimental USP2 setup. Validate memory use, output quality and throughput
+# against an identical two-GPU run with the cache, QKV packing and FA3 off, and
+# with the opt-in two-GPU path below (taomate_r1_condition_kv_overlap_d2d,
+# taomate_r1_direct_fa3_output, taomate_r1_direct_output_exchange) off.
+# Remove kv_offload_config and taomate_r1_condition_kv_host_layers for that run.
+#
+# TaoMate-R1 streaming: MiniMax-H3 Ref2VA + opening/continuation LoRA banks.
+# USP2 on two GPUs, tensor parallel 1, FP8 DiT, 480x864, release references
+# (2048-pixel short edge, the default; two square references). Point the model
+# at MiniMax-H3/Ref2VA and --lora-path at the TaoMate-R1 directory (the one
+# holding config.json, cold/ and warm/). Background: recipes/TaoLiveAIGC/TaoMate-R1.md.
+# Warmup runs one three-chunk session (cold, warm, terminal) before serving.
+
+pipeline: taomate_r1
+async_chunk: false
+distributed_executor_backend: mp
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0,1"
+    max_num_seqs: 1
+    enforce_eager: true
+    model_class_name: TaoMateR1Pipeline
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    step_execution: true
+    streaming_output: true
+    parallel_config:
+      tensor_parallel_size: 1
+      sequence_parallel_size: 2
+      ulysses_degree: 2
+      ring_degree: 1
+      text_encoder_tp_size: 2
+      vae_patch_parallel_size: 2
+      vae_parallel_mode: tile
+    default_sampling_params:
+      num_inference_steps: 3
+      output_type: np
+      num_frames: 240
+      seed: 42
+      fps: 24
+    # FP8 DiT weights (per channel) with per-token activations; the embedding,
+    # AdaLN and output projections stay BF16.
+    quantization:
+      transformer:
+        method: fp8_per_channel
+        ignore:
+          - "*patch_proj*"
+          - "*condition_proj*"
+          - "*time_embedder*"
+          - "*token_refiner*"
+          - "*final_layer*"
+          - "*adaln_proj*"
+      text_encoder: null
+    # The Qwen3-VL text encoder streams its layers from host memory.
+    diffusion_offload_config:
+      mode: layer
+      components: [text_encoder]
+    # Lossless (BF16) host tier of the condition K/V cache; required by
+    # taomate_r1_condition_kv_host_layers below.
+    kv_offload_config:
+      mode: "on"
+      kv_host_quantization: none
+    model_config:
+      taomate_r1_width: 480
+      taomate_r1_height: 864
+      # Condition K/V of the three student steps and the clean commit, stored
+      # by the first warm chunk. The 16,640-row limit covers the two square
+      # 2048-pixel references (8,192 rows each) plus up to 256 text rows;
+      # larger inputs may run uncached.
+      taomate_r1_condition_kv_cache: true
+      taomate_r1_condition_tokens: 16640
+      # The last 16 layers' cache lives in pinned host memory; the 34 layers
+      # before them stay in GPU memory.
+      taomate_r1_condition_kv_host_layers: 16
+      # Opt-in attention paths (default false).
+      taomate_r1_fa3: true
+      taomate_r1_pack_qkv: true
+      # Opt-in two-GPU path (default false). The D2D overlap requires
+      # taomate_r1_condition_kv_host_layers.
+      taomate_r1_condition_kv_overlap_d2d: true
+      taomate_r1_direct_fa3_output: true
+      taomate_r1_direct_output_exchange: true
+      taomate_h3_decode_overlap: true
+      taomate_h3_vae_decoder_tile_overlap_min: 32
+      # The reference encoder produces mixed tile sizes, so keep global stacking off.
+      taomate_h3_vae_stack_tiling: false
+      ar_diffusion_kv_config:
+        gpu_memory_fraction: 0.02
+        warmup_cudagraph: true
