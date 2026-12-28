@@ -18,7 +18,7 @@ import torch
 from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from PIL import Image
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from vllm.exceptions import RetryableRequestError
 from vllm.parser.utils import (
     count_chat_history_tool_calls as get_history_tool_calls_cnt,
@@ -3125,10 +3125,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif request.tool_choice == "required" and self._tool_parser_supports_required_and_named():
                 tool_call_class = MistralToolCall if isinstance(tokenizer, MistralTokenizer) else ToolCall
 
-                # the fields of FunctionDefinition are a superset of the
-                # tool call outputs and can be used for parsing
-                assert content is not None
-                tool_calls: list[FunctionDefinition] = TypeAdapter(list[FunctionDefinition]).validate_json(content)
+                tool_calls: list[FunctionDefinition] = []
+                if content is not None:
+                    try:
+                        tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(content)
+                    except ValidationError:
+                        if output.finish_reason != "length":
+                            raise
                 tool_call_ids = []
                 for tool_call in tool_calls:
                     tool_call_ids.append(
